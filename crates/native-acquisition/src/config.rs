@@ -17,8 +17,11 @@ pub const MAX_DISPLAY_ACCUMULATION_MS: u32 = 10_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigurationError {
     InvalidSensorConfiguration(configuration::ConfigurationError),
-    NativeValidation(String),
     RegisterOutOfRange { field: BiasField },
+    BiasOutOfBounds { field: BiasField },
+    BiasNotWritable { field: BiasField },
+    UnsupportedClock { clock: wire::ClockValue },
+    RequiresReopen,
     RateLimiterExceedsRegister,
     Evk4Capabilities(configuration::ConfigurationError),
     Evk3HdCapabilities(configuration::ConfigurationError),
@@ -26,7 +29,7 @@ pub enum ConfigurationError {
     AccumulationMsOutOfRange { actual: u32 },
     UnknownSamplingPolicy,
     UnknownDisplayMode,
-    DisplayPresetUnsupported(String),
+    DisplayPresetUnsupported(crate::display_policy::DisplayPolicyError),
     InitialState(configuration::ConfigurationError),
     MissingInitialSensorConfiguration,
     SessionGenerationExhausted,
@@ -41,13 +44,25 @@ impl fmt::Display for ConfigurationError {
             Self::InvalidSensorConfiguration(error) => {
                 write!(formatter, "invalid native sensor configuration: {error}")
             }
-            Self::NativeValidation(message) => {
-                write!(formatter, "invalid native sensor configuration: {message}")
-            }
             Self::RegisterOutOfRange { field } => write!(
                 formatter,
                 "invalid native sensor configuration: {} raw register value must fit u8 (0..=255)",
                 field.path()
+            ),
+            Self::BiasOutOfBounds { field } => write!(
+                formatter,
+                "invalid native sensor configuration: EVK4 {field:?} bias is outside the supported bounds"
+            ),
+            Self::BiasNotWritable { field } => write!(
+                formatter,
+                "invalid native sensor configuration: EVK4 {field:?} bias is not user-writable"
+            ),
+            Self::UnsupportedClock { clock } => write!(
+                formatter,
+                "invalid native sensor configuration: EVK4 clock mode {clock:?} is not supported"
+            ),
+            Self::RequiresReopen => formatter.write_str(
+                "invalid native sensor configuration: EVK4 external trigger, clock and event-rate control require reopen",
             ),
             Self::RateLimiterExceedsRegister => formatter.write_str(
                 "invalid native sensor configuration: rate_limiter.maximum_events_per_period must fit 22 bits",
@@ -70,7 +85,9 @@ impl fmt::Display for ConfigurationError {
                 formatter.write_str("native display only supports replace-latest sampling")
             }
             Self::UnknownDisplayMode => formatter.write_str("unknown native display mode"),
-            Self::DisplayPresetUnsupported(error) => formatter.write_str(error),
+            Self::DisplayPresetUnsupported(error) => {
+                write!(formatter, "native display preset is unsupported: {error}")
+            }
             Self::InitialState(error) => {
                 write!(formatter, "invalid initial native camera state: {error}")
             }
@@ -91,7 +108,18 @@ impl fmt::Display for ConfigurationError {
     }
 }
 
-impl std::error::Error for ConfigurationError {}
+impl std::error::Error for ConfigurationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidSensorConfiguration(error) => Some(error),
+            Self::Evk4Capabilities(error) => Some(error),
+            Self::Evk3HdCapabilities(error) => Some(error),
+            Self::DisplayPresetUnsupported(error) => Some(error),
+            Self::InitialState(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<ConfigurationError> for String {
     fn from(error: ConfigurationError) -> Self {
@@ -153,7 +181,7 @@ pub fn validate_visualization_settings(
         wire::DisplayMode::Manual | wire::DisplayMode::Automatic => {}
     }
     DisplayPolicy::try_for_preset(settings.display_preset)
-        .map_err(|error| ConfigurationError::DisplayPresetUnsupported(error.to_string()))?;
+        .map_err(ConfigurationError::DisplayPresetUnsupported)?;
     Ok(())
 }
 

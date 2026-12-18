@@ -163,9 +163,13 @@ pub(crate) fn context() -> Result<Arc<MetalContext>, MetalError> {
     })?;
     let registry_id = device.registry_id();
     {
-        let contexts = context_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let contexts = match context_cache().lock() {
+            Ok(contexts) => contexts,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(MetalError::ContextCachePoisoned);
+            }
+        };
         if let Some(entry) = contexts
             .iter()
             .find(|entry| entry.registry_id == registry_id)
@@ -173,12 +177,14 @@ pub(crate) fn context() -> Result<Arc<MetalContext>, MetalError> {
             return Ok(Arc::clone(&entry.context));
         }
     }
-    let context = build_context(device)
-        .map(Arc::new)
-        .map_err(|detail| MetalError::Unavailable { detail })?;
-    let mut contexts = context_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let context = Arc::new(build_context(device)?);
+    let mut contexts = match context_cache().lock() {
+        Ok(contexts) => contexts,
+        Err(poisoned) => {
+            drop(poisoned);
+            return Err(MetalError::ContextCachePoisoned);
+        }
+    };
     if let Some(entry) = contexts
         .iter()
         .find(|entry| entry.registry_id == registry_id)
@@ -192,11 +198,11 @@ pub(crate) fn context() -> Result<Arc<MetalContext>, MetalError> {
     Ok(context)
 }
 
-fn build_context(device: Device) -> Result<MetalContext, String> {
+fn build_context(device: Device) -> Result<MetalContext, MetalError> {
     autoreleasepool(|| {
         let library = device
             .new_library_with_source(SHADER_SOURCE, &CompileOptions::new())
-            .map_err(|error| error.to_string())?;
+            .map_err(|detail| MetalError::Unavailable { detail })?;
         let clear_pipeline = build_pipeline(&device, &library, CLEAR_KERNEL)?;
         let accumulate_pipeline = build_pipeline(&device, &library, ACCUMULATE_KERNEL)?;
         let reduce_pipeline = build_pipeline(&device, &library, REDUCE_KERNEL)?;
@@ -219,11 +225,13 @@ fn build_pipeline(
     device: &Device,
     library: &Library,
     name: &str,
-) -> Result<ComputePipelineState, String> {
-    let function = library.get_function(name, None)?;
+) -> Result<ComputePipelineState, MetalError> {
+    let function = library
+        .get_function(name, None)
+        .map_err(|detail| MetalError::Unavailable { detail })?;
     device
         .new_compute_pipeline_state_with_function(&function)
-        .map_err(|error| error.to_string())
+        .map_err(|detail| MetalError::Unavailable { detail })
 }
 
 fn pipeline_threads(pipeline: &ComputePipelineState) -> u64 {

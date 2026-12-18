@@ -568,6 +568,7 @@ pub mod raw {
         SinkDetached,
         WriterUnavailable,
         IncompleteEvidence,
+        MissingEvidencePath,
         FinalizationPanic,
         PiezoSpool,
     }

@@ -49,6 +49,7 @@ pub enum MetalError {
     FrameReductionFailed { status: String },
     CountStagingAllocationFailed,
     CountReadbackFailed,
+    ContextCachePoisoned,
 }
 
 impl Display for MetalError {
@@ -121,6 +122,9 @@ impl Display for MetalError {
                 formatter.write_str("Metal preview count staging allocation failed")
             }
             Self::CountReadbackFailed => formatter.write_str("Metal preview count readback failed"),
+            Self::ContextCachePoisoned => {
+                formatter.write_str("Metal preview context cache lock was poisoned")
+            }
         }
     }
 }
@@ -162,7 +166,7 @@ pub enum PreviewError {
     FrameSequenceExhausted,
     FrameMemoryExceeded,
     BucketCountChanged,
-    FrameContract(String),
+    FrameContract(native_acquisition::PreviewFailure),
     Metal(MetalError),
 }
 
@@ -233,13 +237,21 @@ impl Display for PreviewError {
             Self::BucketCountChanged => {
                 formatter.write_str("preview bucket count changed unexpectedly")
             }
-            Self::FrameContract(message) => formatter.write_str(message),
+            Self::FrameContract(failure) => Display::fmt(failure, formatter),
             Self::Metal(error) => Display::fmt(error, formatter),
         }
     }
 }
 
-impl std::error::Error for PreviewError {}
+impl std::error::Error for PreviewError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::FrameContract(failure) => Some(failure),
+            Self::Metal(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<MetalError> for PreviewError {
     fn from(error: MetalError) -> Self {

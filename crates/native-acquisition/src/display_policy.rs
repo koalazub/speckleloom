@@ -5,7 +5,7 @@ use std::ops::Deref;
 use capture_protocol_core::configuration::VisualizationSettings;
 use capture_protocol_core::wire;
 
-use crate::config::validate_visualization_settings;
+use crate::config::{ConfigurationError, validate_visualization_settings};
 use crate::preview::DisplayCadenceCore;
 use crate::time::MonoTime;
 
@@ -87,7 +87,7 @@ pub struct DisplayPolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisplayPolicyError {
-    InvalidSettings(String),
+    InvalidSettings(Box<ConfigurationError>),
     InvalidBounds,
     InvalidObjective,
     InvalidRate,
@@ -97,7 +97,9 @@ pub enum DisplayPolicyError {
 impl fmt::Display for DisplayPolicyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidSettings(message) => formatter.write_str(message),
+            Self::InvalidSettings(error) => {
+                write!(formatter, "native display settings are invalid: {error}")
+            }
             Self::InvalidBounds => formatter.write_str("native display window bounds are invalid"),
             Self::InvalidObjective => formatter.write_str("native display objective is invalid"),
             Self::InvalidRate => formatter.write_str("native display event rate is invalid"),
@@ -108,7 +110,14 @@ impl fmt::Display for DisplayPolicyError {
     }
 }
 
-impl std::error::Error for DisplayPolicyError {}
+impl std::error::Error for DisplayPolicyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidSettings(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl From<DisplayPolicyError> for String {
     fn from(error: DisplayPolicyError) -> Self {
@@ -310,7 +319,10 @@ impl AppliedDisplay {
                 }
                 PolicyProvenance::ManualRequest => wire::DisplayAdjustmentProvenance::ManualRequest,
             },
-            observed_batches: u32::try_from(self.observed_batches()).ok(),
+            observed_batches: match u32::try_from(self.observed_batches()) {
+                Ok(batches) => Some(batches),
+                Err(_overflow) => None,
+            },
             median_events_per_us: self.median_events_per_us(),
         }
     }
@@ -339,10 +351,12 @@ fn median_rate(rates: &mut [f64]) -> Option<f64> {
     }
     rates.sort_unstable_by(f64::total_cmp);
     let middle = rates.len() / 2;
+    let upper = *rates.get(middle)?;
     Some(if rates.len().is_multiple_of(2) {
-        (rates[middle - 1] + rates[middle]) / 2.0
+        let lower = *rates.get(middle.checked_sub(1)?)?;
+        (lower + upper) / 2.0
     } else {
-        rates[middle]
+        upper
     })
 }
 
@@ -413,7 +427,7 @@ impl AutomaticDisplayController {
 
     pub fn try_new(settings: VisualizationSettings) -> Result<Self, DisplayPolicyError> {
         validate_visualization_settings(&settings)
-            .map_err(|error| DisplayPolicyError::InvalidSettings(error.to_string()))?;
+            .map_err(|error| DisplayPolicyError::InvalidSettings(Box::new(error)))?;
         let policy = DisplayPolicy::try_for_preset(settings.display_preset)?;
         let applied = if settings.display_mode == wire::DisplayMode::Automatic {
             AppliedDisplay::awaiting(settings.accumulation_ms)
@@ -465,7 +479,7 @@ impl AutomaticDisplayController {
         for (target, rate) in sorted.iter_mut().zip(&self.rates) {
             *target = *rate;
         }
-        let rate = median_rate(&mut sorted[..self.rates.len()])?;
+        let rate = median_rate(sorted.get_mut(..self.rates.len())?)?;
         Some((batch.sensor_clock_us(), rate))
     }
 
@@ -501,7 +515,10 @@ impl AutomaticDisplayController {
         }
         self.track_sensor_clock(batch.sensor_clock_us());
         let (sensor_clock_us, rate) = self.observe_rate(batch)?;
-        let desired = desired_accumulation(rate, self.policy.objective, self.policy.bounds).ok()?;
+        let desired = match desired_accumulation(rate, self.policy.objective, self.policy.bounds) {
+            Ok(desired) => desired,
+            Err(_display_policy_error) => return None,
+        };
         let current_ms = self.applied.accumulation_ms;
         if within_deadband(current_ms, desired.accumulation_ms, self.policy.bounds) {
             return None;

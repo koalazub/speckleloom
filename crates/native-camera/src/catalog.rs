@@ -556,6 +556,14 @@ fn map_driver_update_result(
         .map_err(|source| NativeAcquisitionError::Driver { source })
 }
 
+fn decoder_width<E>(_conversion: E, width: u32) -> CameraOpenError {
+    CameraOpenError::UnsupportedWidth { width }
+}
+
+fn decoder_height<E>(_conversion: E, height: u32) -> CameraOpenError {
+    CameraOpenError::UnsupportedHeight { height }
+}
+
 struct Evk4Runtime {
     device: Box<prophesee_evk4::Device>,
 }
@@ -575,7 +583,7 @@ impl CameraRuntime for Evk4Runtime {
     ) -> Result<(), NativeAcquisitionError> {
         let driver_configuration = configuration
             .to_driver_configuration()
-            .map_err(NativeConfigurationError::from)?;
+            .map_err(NativeConfigurationError::InvalidConfiguration)?;
         map_driver_update_result(self.device.update_configuration(driver_configuration))
     }
 }
@@ -685,15 +693,11 @@ impl CameraProvider for PropheseeEvk4Provider {
                 device: Box::new(opened),
             }),
             decoder: Box::new(Evt3Decoder::new(
-                u16::try_from(capabilities.sensor_width).map_err(|_| {
-                    CameraOpenError::UnsupportedWidth {
-                        width: capabilities.sensor_width,
-                    }
+                u16::try_from(capabilities.sensor_width).map_err(|conversion| {
+                    decoder_width(conversion, capabilities.sensor_width)
                 })?,
-                u16::try_from(capabilities.sensor_height).map_err(|_| {
-                    CameraOpenError::UnsupportedHeight {
-                        height: capabilities.sensor_height,
-                    }
+                u16::try_from(capabilities.sensor_height).map_err(|conversion| {
+                    decoder_height(conversion, capabilities.sensor_height)
                 })?,
                 capabilities.transport.buffer_bytes,
             )),
@@ -786,15 +790,11 @@ impl CameraProvider for PropheseeEvk3HdProvider {
             flag: context.flag.clone(),
             runtime: Box::new(Evk3HdRuntime { device: opened }),
             decoder: Box::new(Evt3Decoder::new(
-                u16::try_from(capabilities.sensor_width).map_err(|_| {
-                    CameraOpenError::UnsupportedWidth {
-                        width: capabilities.sensor_width,
-                    }
+                u16::try_from(capabilities.sensor_width).map_err(|conversion| {
+                    decoder_width(conversion, capabilities.sensor_width)
                 })?,
-                u16::try_from(capabilities.sensor_height).map_err(|_| {
-                    CameraOpenError::UnsupportedHeight {
-                        height: capabilities.sensor_height,
-                    }
+                u16::try_from(capabilities.sensor_height).map_err(|conversion| {
+                    decoder_height(conversion, capabilities.sensor_height)
                 })?,
                 capabilities.transport.buffer_bytes,
             )),
@@ -936,8 +936,8 @@ impl CameraCatalog {
             .filter(|camera| camera.is_supported())
             .cloned()
             .collect::<Vec<_>>();
-        match supported.len() {
-            0 => match discovered.into_iter().next() {
+        match supported.as_slice() {
+            [] => match discovered.into_iter().next() {
                 Some(camera) => Err(CameraOpenError::UnsupportedDevice {
                     identity: camera.identity(),
                     reason: match camera.support {
@@ -947,8 +947,10 @@ impl CameraCatalog {
                 }),
                 None => Err(CameraOpenError::NoDevice { identity: None }),
             },
-            1 => self.open(&supported[0].identity(), configuration),
-            count => Err(CameraOpenError::MultipleDevices { count }),
+            [camera] => self.open(&camera.identity(), configuration),
+            _ => Err(CameraOpenError::MultipleDevices {
+                count: supported.len(),
+            }),
         }
     }
 
@@ -964,10 +966,12 @@ impl CameraCatalog {
             .filter(|camera| camera.is_supported())
             .filter(|camera| camera.serial.known() == Some(serial))
             .collect::<Vec<_>>();
-        match matches.len() {
-            0 => Err(CameraOpenError::NoDevice { identity: None }),
-            1 => self.open(&matches[0].identity(), configuration),
-            count => Err(CameraOpenError::MultipleDevices { count }),
+        match matches.as_slice() {
+            [] => Err(CameraOpenError::NoDevice { identity: None }),
+            [camera] => self.open(&camera.identity(), configuration),
+            _ => Err(CameraOpenError::MultipleDevices {
+                count: matches.len(),
+            }),
         }
     }
 }

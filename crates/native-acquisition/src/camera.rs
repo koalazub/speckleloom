@@ -85,15 +85,18 @@ impl CameraCatalog {
             .iter()
             .filter(|camera| camera.is_supported())
             .collect();
-        match supported.len() {
-            0 => Err(CameraOpenFailure::new(
+        match supported.as_slice() {
+            [] => Err(CameraOpenFailure::new(
                 CameraOpenErrorKind::Unavailable,
                 "no supported camera was found",
             )),
-            1 => Ok(supported[0]),
-            count => Err(CameraOpenFailure::new(
+            [camera] => Ok(*camera),
+            _ => Err(CameraOpenFailure::new(
                 CameraOpenErrorKind::OpenFailure,
-                format!("multiple cameras matched the requested identity: {count}"),
+                format!(
+                    "multiple cameras matched the requested identity: {}",
+                    supported.len()
+                ),
             )),
         }
     }
@@ -477,13 +480,13 @@ impl CameraReconciler {
                     .into_iter()
                     .filter(|device| device.model.as_str() == "prophesee_evk4")
                     .collect();
-                match supported.len() {
-                    0 => {
+                match supported.as_slice() {
+                    [] => {
                         self.connection = CameraConnection::WaitingForDevice { generation };
                         CameraReconcileAction::Noop
                     }
-                    1 => {
-                        let identity = supported[0].identity(provider);
+                    [device] => {
+                        let identity = device.identity(provider);
                         self.connection = CameraConnection::Opening {
                             generation,
                             identity: identity.clone(),

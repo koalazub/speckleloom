@@ -819,6 +819,21 @@ fn discovery_rejects_unconfirmed_generic_rp2040_candidates_without_guessing() {
 }
 
 #[test]
+fn spool_record_length_overflow_preserves_conversion_source() {
+    let source = u32::try_from(u64::MAX).expect_err("u64 max exceeds u32");
+    let error = PiezoSpoolError::RecordLengthOverflow {
+        bytes: usize::MAX,
+        limit: MAX_PIEZO_SPOOL_RECORD_BYTES,
+        source,
+    };
+    assert!(matches!(
+        std::error::Error::source(&error),
+        Some(source) if source.downcast_ref::<std::num::TryFromIntError>().is_some()
+    ));
+    assert!(error.to_string().contains("cannot be encoded"));
+}
+
+#[test]
 fn discovery_prefers_explicit_piezo_product_over_generic_rp2040_in_any_order() {
     let orders = [
         vec![

@@ -42,9 +42,10 @@ impl Default for SystemReaderClock {
 
 impl ReaderClock for SystemReaderClock {
     fn now(&self) -> MonoTime {
-        MonoTime::from_nanoseconds(
-            u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX),
-        )
+        match u64::try_from(self.origin.elapsed().as_nanos()) {
+            Ok(nanoseconds) => MonoTime::from_nanoseconds(nanoseconds),
+            Err(_overflow) => MonoTime::from_nanoseconds(u64::MAX),
+        }
     }
 }
 
@@ -397,8 +398,19 @@ impl PiezoMachine {
                 return PiezoStep::failed(error);
             }
             let batch = self.buffers.take_batch();
-            if !matches!(self.phase, PiezoPhase::Absent) {
-                let _ = self.phase.transition(PiezoPhase::Absent);
+            let transition_error = if matches!(self.phase, PiezoPhase::Absent) {
+                None
+            } else {
+                self.phase
+                    .transition(PiezoPhase::Absent)
+                    .err()
+            };
+            if let Some(transition_error) = transition_error {
+                let error = self.latch(
+                    &port,
+                    format!("cannot clear piezo phase after stop: {transition_error}"),
+                );
+                return PiezoStep::failed(error);
             }
             self.stage = Stage::Stopped;
             self.stop_requested = false;
@@ -454,7 +466,16 @@ impl PiezoMachine {
                     }
                     Ok(count) => {
                         self.ready_backoff = Duration::from_millis(1);
-                        self.lines.push(&chunk[..count]);
+                        let Some(received) = chunk.get(..count) else {
+                            let error = self.latch(
+                                &port,
+                                format!(
+                                    "piezo serial read reported {count} bytes for a {READ_BUFFER_BYTES}-byte buffer"
+                                ),
+                            );
+                            return PiezoStep::failed(error);
+                        };
+                        self.lines.push(received);
                         for line in self.lines.take_lines() {
                             if line.contains("# piezo") && line.contains("state=ready") {
                                 self.handshake_ready = true;
@@ -523,7 +544,16 @@ impl PiezoMachine {
                     }
                     Ok(count) => {
                         self.zero_backoff = Duration::from_millis(1);
-                        self.lines.push(&chunk[..count]);
+                        let Some(received) = chunk.get(..count) else {
+                            let error = self.latch(
+                                &port,
+                                format!(
+                                    "piezo serial read reported {count} bytes for a {READ_BUFFER_BYTES}-byte buffer"
+                                ),
+                            );
+                            return PiezoStep::failed(error);
+                        };
+                        self.lines.push(received);
                         let mut output = None;
                         for line in self.lines.take_lines() {
                             let Some((ticks_us, raw)) = parse_sample_line(&line) else {
@@ -572,14 +602,18 @@ impl PiezoMachine {
     }
 
     fn latch(&mut self, port: &str, message: String) -> PiezoCoreError {
-        let error = PiezoCoreError {
+        let mut error = PiezoCoreError {
             message: message.clone(),
         };
-        if !matches!(self.phase, PiezoPhase::Failed { .. }) {
-            let _ = self.phase.transition(PiezoPhase::Failed {
+        if !matches!(self.phase, PiezoPhase::Failed { .. })
+            && let Err(transition_error) = self.phase.transition(PiezoPhase::Failed {
                 port: port.to_owned(),
                 message: message.clone(),
-            });
+            })
+        {
+            error = PiezoCoreError {
+                message: format!("{message}; {transition_error}"),
+            };
         }
         self.failed = Some(error.clone());
         self.stage = Stage::Stopped;

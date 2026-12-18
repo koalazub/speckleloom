@@ -12,10 +12,10 @@ pub use native_acquisition::ConfigurationError;
 const MAX_DISPLAY_TARGET_FPS: u16 = 240;
 
 pub fn session_generation() -> u64 {
-    let unix_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
-        .unwrap_or(1);
+    let unix_ns = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos().min(u64::MAX as u128) as u64,
+        Err(_before_epoch) => 1,
+    };
     native_acquisition::session_generation_from_nanoseconds(unix_ns)
 }
 
@@ -35,6 +35,13 @@ fn conversion_error(error: NativeConfigurationValidationError) -> ConfigurationE
         NativeConfigurationValidationError::BiasRegisterOutOfRange { field, .. } => {
             ConfigurationError::RegisterOutOfRange { field }
         }
+        NativeConfigurationValidationError::BiasOutOfBounds { field } => {
+            ConfigurationError::BiasOutOfBounds { field }
+        }
+        NativeConfigurationValidationError::BiasNotWritable { field } => {
+            ConfigurationError::BiasNotWritable { field }
+        }
+        NativeConfigurationValidationError::RequiresReopen => ConfigurationError::RequiresReopen,
         NativeConfigurationValidationError::MaskWordCount { mask, .. } => {
             ConfigurationError::InvalidSensorConfiguration(
                 configuration::ConfigurationError::InvalidMaskLength(mask.name()),
@@ -80,12 +87,9 @@ fn conversion_error(error: NativeConfigurationValidationError) -> ConfigurationE
                 configuration::ConfigurationError::BoundsViolation("pixel_mask.entry"),
             )
         }
-        NativeConfigurationValidationError::UnsupportedClock { .. } => {
-            ConfigurationError::InvalidSensorConfiguration(
-                configuration::ConfigurationError::InvalidField("clock value"),
-            )
+        NativeConfigurationValidationError::UnsupportedClock { clock } => {
+            ConfigurationError::UnsupportedClock { clock }
         }
-        other => ConfigurationError::NativeValidation(other.to_string()),
     }
 }
 
@@ -149,6 +153,7 @@ fn initial_configuration_state_checked(
 ) -> Result<ConfigurationState, ConfigurationError> {
     let sensor = camera
         .initial_sensor_configuration()
+        .map_err(conversion_error)?
         .ok_or(ConfigurationError::MissingInitialSensorConfiguration)?;
     initial_state_from_sensor(&sensor, generation, accumulation_ms, target_fps)
 }
@@ -185,6 +190,7 @@ pub fn reopened_configuration_state(
 ) -> Result<ConfigurationState, ConfigurationError> {
     let sensor = camera
         .initial_sensor_configuration()
+        .map_err(conversion_error)?
         .ok_or(ConfigurationError::MissingInitialSensorConfiguration)?;
     let configuration = application_sensor_configuration(&sensor);
     native_acquisition::reopened_state_from_sensor(&configuration, previous, generation)
@@ -280,6 +286,41 @@ mod tests {
             native_sensor_configuration(&invalid_mask)
                 .unwrap_err()
                 .contains("x_mask mask has an unexpected length")
+        );
+    }
+
+    #[test]
+    fn native_configuration_conversion_preserves_initial_state_and_clock_causes() {
+        let clock = wire::ClockValue::External;
+        assert_eq!(
+            conversion_error(NativeConfigurationValidationError::UnsupportedClock { clock }),
+            ConfigurationError::UnsupportedClock { clock }
+        );
+        let initial = ConfigurationError::TargetFpsOutOfRange { actual: 0 };
+        assert_eq!(
+            conversion_error(NativeConfigurationValidationError::InitialState(
+                initial.clone()
+            )),
+            initial
+        );
+        let bias = conversion_error(NativeConfigurationValidationError::BiasOutOfBounds {
+            field: BiasField::Fo,
+        });
+        assert_eq!(
+            bias,
+            ConfigurationError::BiasOutOfBounds {
+                field: BiasField::Fo
+            }
+        );
+        assert!(
+            std::error::Error::source(&ConfigurationError::InvalidSensorConfiguration(
+                configuration::ConfigurationError::InvalidField("probe")
+            ))
+            .is_some()
+        );
+        assert_eq!(
+            conversion_error(NativeConfigurationValidationError::RequiresReopen),
+            ConfigurationError::RequiresReopen
         );
     }
 

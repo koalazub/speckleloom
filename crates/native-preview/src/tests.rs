@@ -1155,6 +1155,54 @@ fn reusable_frame_buffer_enforces_memory_bound_and_rejects_oversized_buffer() {
 }
 
 #[test]
+fn preview_errors_preserve_typed_sources_and_send_sync_static() {
+    fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+    assert_send_sync_static::<PreviewError>();
+    assert_send_sync_static::<MetalError>();
+
+    let contract_failure =
+        PreviewError::FrameContract(native_acquisition::PreviewFailure::FrameExceedsSensor);
+    assert_eq!(
+        std::error::Error::source(&contract_failure)
+            .and_then(|source| source.downcast_ref::<native_acquisition::PreviewFailure>()),
+        Some(&native_acquisition::PreviewFailure::FrameExceedsSensor)
+    );
+    let metal_failure = PreviewError::Metal(MetalError::ClearFailed);
+    assert_eq!(
+        std::error::Error::source(&metal_failure)
+            .and_then(|source| source.downcast_ref::<MetalError>()),
+        Some(&MetalError::ClearFailed)
+    );
+
+    let backend = native_acquisition::PreviewFailure::backend(
+        native_acquisition::PreviewFailureKind::Update,
+        PreviewError::SensorClockRegressed,
+    );
+    let wrapper = std::error::Error::source(&backend)
+        .and_then(|source| source.downcast_ref::<native_acquisition::PreviewBackendError>())
+        .expect("backend wrapper source");
+    assert_eq!(
+        wrapper.downcast_ref::<PreviewError>(),
+        Some(&PreviewError::SensorClockRegressed)
+    );
+    assert_eq!(
+        std::error::Error::source(wrapper)
+            .and_then(|source| source.downcast_ref::<PreviewError>()),
+        Some(&PreviewError::SensorClockRegressed)
+    );
+
+    let config = PreviewConfig {
+        resolution: PreviewResolution::LongestEdge(WIRE_PREVIEW_MAX_EDGE),
+        accumulator: PreviewAccumulator::Cpu,
+        memory_limit_bytes: 0,
+    };
+    assert_eq!(
+        NativePreview::new_with_config(2, 2, 10, config).err(),
+        Some(PreviewError::MemoryLimitOutOfRange { limit_bytes: 0 })
+    );
+}
+
+#[test]
 fn reusable_frame_buffer_preserves_failed_backend_error_without_committing() {
     let mut preview = NativePreview::new(2, 2, 10).unwrap();
     let mut buffer = PreviewFrameBuffer::new();

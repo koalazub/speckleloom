@@ -132,11 +132,10 @@ impl<T: RetainedBytes> LatestSlot<T> {
                 self.shared.changed.notify_all();
                 return None;
             }
-            state = self
-                .shared
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = match self.shared.changed.wait(state) {
+                Ok(state) => state,
+                Err(poisoned) => self.recover_poisoned_wait(poisoned),
+            };
         }
     }
 
@@ -144,13 +143,22 @@ impl<T: RetainedBytes> LatestSlot<T> {
         let mut state = self.lock_state();
         state.waiting_consumers = state.waiting_consumers.saturating_add(1);
         self.shared.changed.notify_all();
-        let (mut state, _) = self
+        let (mut state, _) = match self
             .shared
             .changed
             .wait_timeout_while(state, timeout, |state| {
                 state.pending.is_none() && !state.closed
-            })
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }) {
+            Ok(result) => result,
+            Err(poisoned) => {
+                let (mut state, _timeout) = poisoned.into_inner();
+                state.closed = true;
+                state.pending = None;
+                state.pending_bytes = 0;
+                self.shared.changed.notify_all();
+                (state, ())
+            }
+        };
         state.waiting_consumers = state.waiting_consumers.saturating_sub(1);
         let item = state.pending.take();
         if item.is_some() {
@@ -180,22 +188,40 @@ impl<T: RetainedBytes> LatestSlot<T> {
         }
     }
 
+    fn recover_poisoned_wait(
+        &self,
+        poisoned: std::sync::PoisonError<MutexGuard<'_, LatestSlotState<T>>>,
+    ) -> MutexGuard<'_, LatestSlotState<T>> {
+        let mut state = poisoned.into_inner();
+        state.closed = true;
+        state.pending = None;
+        state.pending_bytes = 0;
+        self.shared.changed.notify_all();
+        state
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, LatestSlotState<T>> {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        match self.shared.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                state.closed = true;
+                state.pending = None;
+                state.pending_bytes = 0;
+                self.shared.changed.notify_all();
+                state
+            }
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn wait_until_consumer_waiting(&self) {
         let mut state = self.lock_state();
         while state.waiting_consumers == 0 {
-            state = self
-                .shared
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = match self.shared.changed.wait(state) {
+                Ok(state) => state,
+                Err(poisoned) => self.recover_poisoned_wait(poisoned),
+            };
         }
     }
 }

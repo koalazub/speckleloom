@@ -154,10 +154,10 @@ impl DiagnosticsCoalescerCore {
 
     fn open_at(&self, now: MonoTime) -> MonoTime {
         self.last_published.map_or(now, |previous| {
-            previous
-                .checked_add_duration(DIAGNOSTICS_MIN_INTERVAL)
-                .unwrap_or(now)
-                .max(now)
+            match previous.checked_add_duration(DIAGNOSTICS_MIN_INTERVAL) {
+                Some(deadline) => deadline.max(now),
+                None => now,
+            }
         })
     }
 

@@ -4,11 +4,13 @@ use std::time::Duration;
 
 use capture_protocol_core::configuration::VisualizationSettings;
 use capture_protocol_core::wire;
-use native_stream_types::{NativeBatch, NativePreviewFrame, SensorGeometry};
+use native_stream_types::{NativeBatch, NativePreviewFrame, SensorGeometry, SensorGeometryError};
 
 use crate::category::FailureCategory;
-use crate::config::validate_visualization_settings;
-use crate::display_policy::{AppliedDisplay, AutomaticDisplayController, SensorBatch};
+use crate::config::{ConfigurationError, validate_visualization_settings};
+use crate::display_policy::{
+    AppliedDisplay, AutomaticDisplayController, DisplayPolicyError, SensorBatch,
+};
 use crate::ports::CapturedBatch;
 use crate::time::MonoTime;
 
@@ -51,7 +53,7 @@ impl PreviewSettings {
 
     pub fn validate(&self) -> Result<(), PreviewFailure> {
         validate_visualization_settings(&self.visualization())
-            .map_err(|error| PreviewFailure::new(PreviewFailureKind::Settings, error.to_string()))
+            .map_err(|source| PreviewFailure::Settings { source })
     }
 }
 
@@ -65,22 +67,155 @@ pub enum PreviewFailureKind {
     Protocol,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreviewFailure {
-    pub kind: PreviewFailureKind,
-    pub message: String,
+impl PreviewFailureKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Init => "init",
+            Self::Settings => "settings",
+            Self::Update => "update",
+            Self::Frame => "frame",
+            Self::Slot => "slot",
+            Self::Protocol => "protocol",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PreviewBackendError {
+    source: Arc<dyn std::error::Error + Send + Sync + 'static>,
+}
+
+impl PreviewBackendError {
+    pub fn new<E>(source: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self {
+            source: Arc::new(source),
+        }
+    }
+
+    pub fn downcast_ref<E>(&self) -> Option<&E>
+    where
+        E: std::error::Error + 'static,
+    {
+        self.source.downcast_ref::<E>()
+    }
+}
+
+impl std::fmt::Display for PreviewBackendError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.source.as_ref(), formatter)
+    }
+}
+
+impl PartialEq for PreviewBackendError {
+    fn eq(&self, other: &Self) -> bool {
+        self.source.to_string() == other.source.to_string()
+    }
+}
+
+impl Eq for PreviewBackendError {}
+
+impl std::error::Error for PreviewBackendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        let source: &(dyn std::error::Error + 'static) = self.source.as_ref();
+        Some(source)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+struct PreviewMessageError(String);
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PreviewFailure {
+    #[error("preview settings are invalid: {source}")]
+    Settings {
+        #[source]
+        source: ConfigurationError,
+    },
+    #[error("invalid preview transition from {from:?} to {to:?}")]
+    IllegalTransition {
+        from: PreviewLifecycleState,
+        to: PreviewLifecycleState,
+    },
+    #[error("preview display policy failed: {source}")]
+    DisplayPolicy {
+        #[source]
+        source: DisplayPolicyError,
+    },
+    #[error("preview input was rejected: {source}")]
+    Slot {
+        #[source]
+        source: SlotError,
+    },
+    #[error("preview frame geometry is invalid: {source}")]
+    FrameGeometry {
+        #[source]
+        source: SensorGeometryError,
+    },
+    #[error("preview frame exceeds the sensor geometry")]
+    FrameExceedsSensor,
+    #[error("preview frame pixel count is invalid: expected {expected} pixels, received {actual}")]
+    FramePixelCount { expected: usize, actual: usize },
+    #[error("preview frame pixels are invalid: {source}")]
+    FramePixels {
+        #[source]
+        source: capture_protocol_core::ProtocolError,
+    },
+    #[error("preview frame packet failed: {source}")]
+    FramePacket {
+        #[source]
+        source: capture_protocol_core::ProtocolError,
+    },
+    #[error("preview backend {kind:?} failed: {source}")]
+    Backend {
+        kind: PreviewFailureKind,
+        #[source]
+        source: PreviewBackendError,
+    },
 }
 
 impl PreviewFailure {
     pub fn new(kind: PreviewFailureKind, message: impl Into<String>) -> Self {
-        Self {
+        Self::Backend {
             kind,
-            message: message.into(),
+            source: PreviewBackendError::new(PreviewMessageError(message.into())),
         }
     }
 
+    pub fn backend<E>(kind: PreviewFailureKind, source: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self::Backend {
+            kind,
+            source: PreviewBackendError::new(source),
+        }
+    }
+
+    pub fn kind(&self) -> PreviewFailureKind {
+        match self {
+            Self::Settings { .. }
+            | Self::IllegalTransition { .. }
+            | Self::DisplayPolicy { .. } => PreviewFailureKind::Settings,
+            Self::Slot { .. } => PreviewFailureKind::Slot,
+            Self::FrameGeometry { .. }
+            | Self::FrameExceedsSensor
+            | Self::FramePixelCount { .. }
+            | Self::FramePixels { .. } => PreviewFailureKind::Frame,
+            Self::FramePacket { .. } => PreviewFailureKind::Protocol,
+            Self::Backend { kind, .. } => *kind,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        self.to_string()
+    }
+
     pub fn category(&self) -> FailureCategory {
-        match self.kind {
+        match self.kind() {
             PreviewFailureKind::Init => FailureCategory::PreviewInit,
             PreviewFailureKind::Settings | PreviewFailureKind::Slot => {
                 FailureCategory::PreviewSettings
@@ -92,14 +227,6 @@ impl PreviewFailure {
         }
     }
 }
-
-impl std::fmt::Display for PreviewFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for PreviewFailure {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewLifecycleState {
@@ -252,9 +379,11 @@ impl<B> PreviewSlotItem for PreviewInput<B> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SlotError {
+    #[error("preview replace-latest slot is closed")]
     Closed,
+    #[error("preview input of {bytes} bytes exceeded the {limit}-byte replace-latest slot bound")]
     ItemTooLarge { bytes: usize, limit: usize },
 }
 
@@ -565,11 +694,8 @@ pub trait PreviewBackend {
         sensor_clock_us: u64,
     ) -> Result<Self::Frame<'a>, PreviewFailure>;
 
-    fn frame_packet_failure(error: &str) -> PreviewFailure {
-        PreviewFailure::new(
-            PreviewFailureKind::Protocol,
-            format!("preview frame packet failed: {error}"),
-        )
+    fn frame_packet_failure(error: capture_protocol_core::ProtocolError) -> PreviewFailure {
+        PreviewFailure::FramePacket { source: error }
     }
 }
 
@@ -784,13 +910,10 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
             PreviewLifecycleState::Live
         };
         if !preview_transition_legal(previous, next) {
-            let failure = PreviewFailure::new(
-                PreviewFailureKind::Settings,
-                format!(
-                    "invalid preview transition from {:?} to {:?}",
-                    previous, next
-                ),
-            );
+            let failure = PreviewFailure::IllegalTransition {
+                from: previous,
+                to: next,
+            };
             self.fail(failure.clone());
             return Ok(PreviewWorkerOutput::Failed(failure));
         }
@@ -838,19 +961,15 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
             settings,
         };
         let result = self.slot.publish(input);
-        match PreviewCore::submit_outcome(&result) {
-            PreviewSubmitOutcome::Replaced => {
+        match result {
+            Ok(Some(_replaced)) => {
                 self.stats.skipped_batches = self.stats.skipped_batches.saturating_add(1);
                 PreviewSubmitOutcome::Replaced
             }
-            PreviewSubmitOutcome::Published => PreviewSubmitOutcome::Published,
-            PreviewSubmitOutcome::SkippedFailed => PreviewSubmitOutcome::SkippedFailed,
-            PreviewSubmitOutcome::SkippedPaused => PreviewSubmitOutcome::SkippedPaused,
-            PreviewSubmitOutcome::Rejected => {
-                let failure = PreviewFailure::new(
-                    PreviewFailureKind::Slot,
-                    "preview input exceeded the replace-latest byte bound",
-                );
+            Ok(None) => PreviewSubmitOutcome::Published,
+            Err(SlotError::Closed) => PreviewSubmitOutcome::SkippedFailed,
+            Err(error @ SlotError::ItemTooLarge { .. }) => {
+                let failure = PreviewFailure::Slot { source: error };
                 self.fail(failure);
                 PreviewSubmitOutcome::Rejected
             }
@@ -860,7 +979,7 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
     pub fn submit_settings(
         &mut self,
         settings: PreviewSettings,
-        now: MonoTime,
+        _now: MonoTime,
     ) -> Result<PreviewSubmitOutcome, PreviewFailure> {
         settings.validate()?;
         let input = PreviewInput {
@@ -872,15 +991,11 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
                 self.stats.paused = settings.paused;
                 self.stats.applied_generation = settings.generation;
                 self.stats.applied_settings = Some(settings.visualization());
-                let _ = now;
                 Ok(PreviewSubmitOutcome::Published)
             }
             Err(SlotError::Closed) => Ok(PreviewSubmitOutcome::SkippedFailed),
-            Err(SlotError::ItemTooLarge { .. }) => {
-                let failure = PreviewFailure::new(
-                    PreviewFailureKind::Slot,
-                    "preview settings exceeded the replace-latest byte bound",
-                );
+            Err(error @ SlotError::ItemTooLarge { .. }) => {
+                let failure = PreviewFailure::Slot { source: error };
                 self.fail(failure.clone());
                 Err(failure)
             }
@@ -927,8 +1042,8 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
                 let controller =
                     match AutomaticDisplayController::new(work.settings.visualization()) {
                         Ok(controller) => controller,
-                        Err(error) => {
-                            let failure = PreviewFailure::new(PreviewFailureKind::Settings, error);
+                        Err(source) => {
+                            let failure = PreviewFailure::DisplayPolicy { source };
                             return self.fail_and_return(failure);
                         }
                     };
@@ -1075,7 +1190,7 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
                 sensor_clock_us,
                 pixels: frame.pixels(),
             })
-            .map_err(|error| R::frame_packet_failure(&error.to_string()))?;
+            .map_err(R::frame_packet_failure)?;
         Ok(RenderedFrameParts {
             packet,
             width,
@@ -1123,7 +1238,7 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
             generation,
             failure: failure.clone(),
         };
-        self.stats.error = Some(failure.message.clone());
+        self.stats.error = Some(failure.message());
         self.stats.paused = false;
         self.slot.close();
     }
@@ -1164,43 +1279,26 @@ pub fn validate_frame_contract(
     pixels: &[u8],
     sensor: SensorGeometry,
 ) -> Result<(), PreviewFailure> {
-    let frame = native_stream_types::SensorGeometry::new(width, height).map_err(|error| {
-        PreviewFailure::new(
-            PreviewFailureKind::Frame,
-            format!("preview frame geometry is invalid: {error}"),
-        )
-    })?;
+    let frame = SensorGeometry::new(width, height)
+        .map_err(|source| PreviewFailure::FrameGeometry { source })?;
     if width > sensor.width()
         || height > sensor.height()
         || sensor_width != sensor.width()
         || sensor_height != sensor.height()
     {
-        return Err(PreviewFailure::new(
-            PreviewFailureKind::Frame,
-            "preview frame exceeds the sensor geometry",
-        ));
+        return Err(PreviewFailure::FrameExceedsSensor);
     }
-    let expected = frame.pixel_count_usize().map_err(|error| {
-        PreviewFailure::new(
-            PreviewFailureKind::Frame,
-            format!("preview frame pixel count is invalid: {error}"),
-        )
-    })?;
+    let expected = frame
+        .pixel_count_usize()
+        .map_err(|source| PreviewFailure::FrameGeometry { source })?;
     if pixels.len() != expected {
-        return Err(PreviewFailure::new(
-            PreviewFailureKind::Frame,
-            format!(
-                "preview frame pixel count is invalid: expected {expected} pixels, received {}",
-                pixels.len()
-            ),
-        ));
+        return Err(PreviewFailure::FramePixelCount {
+            expected,
+            actual: pixels.len(),
+        });
     }
-    capture_protocol_core::validate_frame_pixels(pixels).map_err(|error| {
-        PreviewFailure::new(
-            PreviewFailureKind::Frame,
-            format!("preview frame pixels are invalid: {error}"),
-        )
-    })?;
+    capture_protocol_core::validate_frame_pixels(pixels)
+        .map_err(|source| PreviewFailure::FramePixels { source })?;
     Ok(())
 }
 
@@ -1233,6 +1331,253 @@ impl PreviewCore {
             Ok(_) => PreviewSubmitOutcome::Published,
             Err(SlotError::Closed) => PreviewSubmitOutcome::SkippedFailed,
             Err(SlotError::ItemTooLarge { .. }) => PreviewSubmitOutcome::Rejected,
+        }
+    }
+
+    pub fn submit_failure<T: PreviewSlotItem>(
+        result: &Result<Option<T>, SlotError>,
+    ) -> Option<PreviewFailure> {
+        match result {
+            Ok(_) => None,
+            Err(error) => Some(PreviewFailure::Slot {
+                source: error.clone(),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FrameImage, PreviewBackend, PreviewBackendError, PreviewFailure, PreviewFailureKind,
+        PreviewPipeline, PreviewRenderer, PreviewSettings, PreviewState, PreviewSubmitOutcome,
+        PreviewWorkerOutput, ReplaceLatestSlot,
+    };
+    use crate::category::FailureCategory;
+    use crate::config::ConfigurationError;
+    use crate::display_policy::DisplayPolicyError;
+    use crate::ports::CapturedBatch;
+    use crate::time::MonoTime;
+    use native_stream_types::{NativeEvent, SensorGeometry, SensorGeometryError};
+    use std::sync::Arc;
+
+    struct TestRenderer;
+
+    impl PreviewRenderer for TestRenderer {
+        fn configure(
+            &mut self,
+            _geometry: SensorGeometry,
+            _accumulation_ms: u32,
+        ) -> Result<(), PreviewFailure> {
+            Ok(())
+        }
+
+        fn reset(&mut self) -> Result<(), PreviewFailure> {
+            Ok(())
+        }
+
+        fn update(
+            &mut self,
+            _batch: &CapturedBatch,
+            _now: MonoTime,
+        ) -> Result<(), PreviewFailure> {
+            Ok(())
+        }
+
+        fn render(
+            &mut self,
+            _sequence: u64,
+            sensor_clock_us: u64,
+        ) -> Result<FrameImage, PreviewFailure> {
+            Ok(FrameImage {
+                width: 2,
+                height: 2,
+                sensor_width: 2,
+                sensor_height: 2,
+                sensor_clock_us,
+                pixels: vec![0; 4],
+            })
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+    #[error("backend source leaf")]
+    struct BackendSource;
+
+    fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+
+    #[test]
+    fn preview_failures_preserve_typed_sources_and_kinds() {
+        assert_send_sync_static::<PreviewFailure>();
+        assert_send_sync_static::<PreviewBackendError>();
+
+        let invalid = PreviewSettings {
+            accumulation_ms: 0,
+            ..PreviewSettings::default()
+        };
+        let settings = invalid.validate().expect_err("invalid settings");
+        assert_eq!(settings.kind(), PreviewFailureKind::Settings);
+        assert_eq!(settings.category(), FailureCategory::PreviewSettings);
+        assert_eq!(
+            std::error::Error::source(&settings)
+                .and_then(|source| source.downcast_ref::<ConfigurationError>()),
+            Some(&ConfigurationError::AccumulationMsOutOfRange { actual: 0 })
+        );
+        assert!(settings.message().contains("accumulation"));
+
+        let sensor = SensorGeometry::new(2, 2).expect("sensor geometry");
+        let geometry_failure =
+            super::validate_frame_contract(0, 2, 2, 2, &[], sensor).expect_err("zero width");
+        assert_eq!(geometry_failure.kind(), PreviewFailureKind::Frame);
+        assert!(matches!(
+            &geometry_failure,
+            PreviewFailure::FrameGeometry {
+                source: SensorGeometryError::ZeroDimension { .. }
+            }
+        ));
+        let mismatch = super::validate_frame_contract(2, 2, 2, 2, &[0; 3], sensor)
+            .expect_err("pixel mismatch");
+        assert_eq!(
+            mismatch,
+            PreviewFailure::FramePixelCount {
+                expected: 4,
+                actual: 3,
+            }
+        );
+        let pixels = super::validate_frame_contract(2, 2, 2, 2, &[0, 1, 2, 3], sensor)
+            .expect_err("invalid pixel");
+        assert_eq!(pixels.kind(), PreviewFailureKind::Frame);
+        assert!(matches!(
+            &pixels,
+            PreviewFailure::FramePixels {
+                source: capture_protocol_core::ProtocolError::InvalidFramePixels
+            }
+        ));
+
+        let packet = <TestRenderer as PreviewBackend>::frame_packet_failure(
+            capture_protocol_core::ProtocolError::TooLarge,
+        );
+        assert_eq!(packet.kind(), PreviewFailureKind::Protocol);
+        assert_eq!(
+            std::error::Error::source(&packet)
+                .and_then(|source| source.downcast_ref::<capture_protocol_core::ProtocolError>()),
+            Some(&capture_protocol_core::ProtocolError::TooLarge)
+        );
+
+        let backend = PreviewFailure::backend(PreviewFailureKind::Update, BackendSource);
+        assert_eq!(backend.kind(), PreviewFailureKind::Update);
+        assert_eq!(backend.category(), FailureCategory::PreviewUpdate);
+        assert!(backend.message().contains("backend source leaf"));
+        let wrapper = std::error::Error::source(&backend).expect("backend wrapper source");
+        assert_eq!(
+            std::error::Error::source(wrapper)
+                .and_then(|source| source.downcast_ref::<BackendSource>()),
+            Some(&BackendSource)
+        );
+        let compatibility = PreviewFailure::new(PreviewFailureKind::Init, "compat message");
+        assert_eq!(compatibility.kind(), PreviewFailureKind::Init);
+        assert!(compatibility.message().contains("compat message"));
+    }
+
+    #[test]
+    fn preview_slot_rejection_and_transition_failures_are_typed() {
+        let geometry = SensorGeometry::new(2, 2).expect("sensor geometry");
+        let mut pipeline = PreviewPipeline::new(
+            geometry,
+            PreviewSettings::default(),
+            TestRenderer,
+            MonoTime::ZERO,
+        )
+        .expect("preview pipeline");
+        *pipeline.slot_mut() = ReplaceLatestSlot::new(0);
+        let batch = Arc::new(CapturedBatch {
+            events: vec![NativeEvent {
+                t_us: 1,
+                x: 0,
+                y: 0,
+                on: true,
+            }],
+            triggers: Vec::new(),
+            sensor_clock_us: 1,
+            received_monotonic_ns: 1,
+            health: None,
+        });
+        let bytes = std::mem::size_of::<super::PreviewInput<CapturedBatch>>()
+            .saturating_add(batch.retained_bytes());
+        assert_eq!(
+            pipeline.submit_batch(batch, MonoTime::ZERO),
+            PreviewSubmitOutcome::Rejected
+        );
+        match pipeline.state() {
+            PreviewState::Failed { failure, .. } => {
+                assert_eq!(
+                    failure,
+                    &PreviewFailure::Slot {
+                        source: super::SlotError::ItemTooLarge { bytes, limit: 0 }
+                    }
+                );
+                assert_eq!(failure.kind(), PreviewFailureKind::Slot);
+                assert_eq!(
+                    std::error::Error::source(failure)
+                        .and_then(|source| source.downcast_ref::<super::SlotError>()),
+                    Some(&super::SlotError::ItemTooLarge { bytes, limit: 0 })
+                );
+            }
+            other => panic!("expected failed preview state, got {other:?}"),
+        }
+        let transition = pipeline
+            .update_settings(
+                PreviewSettings {
+                    paused: true,
+                    ..PreviewSettings::default()
+                },
+                MonoTime::ZERO,
+            )
+            .expect("legal return shape");
+        assert!(matches!(
+            transition,
+            PreviewWorkerOutput::Failed(PreviewFailure::IllegalTransition { .. })
+        ));
+    }
+
+    #[test]
+    fn preview_display_policy_failure_preserves_display_policy_source() {
+        let geometry = SensorGeometry::new(2, 2).expect("sensor geometry");
+        let mut pipeline = PreviewPipeline::new(
+            geometry,
+            PreviewSettings::default(),
+            TestRenderer,
+            MonoTime::ZERO,
+        )
+        .expect("preview pipeline");
+        let output = pipeline.worker_step_with(
+            Some(super::PreviewInput::<CapturedBatch> {
+                batch: None,
+                settings: PreviewSettings {
+                    accumulation_ms: 0,
+                    ..PreviewSettings::default()
+                },
+            }),
+            || MonoTime::ZERO,
+        );
+        match output {
+            PreviewWorkerOutput::Failed(failure) => {
+                assert_eq!(
+                    failure,
+                    PreviewFailure::DisplayPolicy {
+                        source: DisplayPolicyError::InvalidSettings(Box::new(
+                            ConfigurationError::AccumulationMsOutOfRange { actual: 0 }
+                        ))
+                    }
+                );
+                assert_eq!(failure.kind(), PreviewFailureKind::Settings);
+                assert!(
+                    std::error::Error::source(&failure)
+                        .and_then(|source| source.downcast_ref::<DisplayPolicyError>())
+                        .is_some()
+                );
+            }
+            other => panic!("expected display policy failure, got {other:?}"),
         }
     }
 }

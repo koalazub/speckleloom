@@ -87,8 +87,11 @@ pub struct HotPixelBaselineReport {
 pub enum HotPixelGeometryError {
     #[error("hot-pixel baseline geometry {width}x{height} is outside the supported sensor bounds")]
     OutsideSensorBounds { width: u32, height: u32 },
-    #[error("hot-pixel baseline geometry overflows")]
-    Overflow,
+    #[error("hot-pixel baseline geometry overflows: {source}")]
+    Overflow {
+        #[source]
+        source: SensorGeometryError,
+    },
     #[error("{0}")]
     MaskProfile(#[from] PixelMaskProfileError),
     #[error("{0}")]
@@ -147,14 +150,13 @@ impl HotPixelDetector {
                         HotPixelGeometryError::OutsideSensorBounds { width, height }
                     }
                     SensorGeometryError::PixelCountOverflow { .. } => {
-                        HotPixelGeometryError::Overflow
+                        HotPixelGeometryError::Overflow { source: error }
                     }
                 }
             })?;
         let pixels = geometry
             .pixel_count_usize()
-            .ok()
-            .ok_or(HotPixelGeometryError::Overflow)?;
+            .map_err(|source| HotPixelGeometryError::Overflow { source })?;
         profile.mask.validate()?;
         profile.detection.validate()?;
         Ok(Self {
@@ -455,7 +457,10 @@ fn median_event_count(counts: &mut [u64]) -> f64 {
     if length % 2 == 1 {
         upper as f64
     } else {
-        let lower = counts[..middle].iter().copied().max().unwrap_or(0);
+        let lower = counts
+            .get(..middle)
+            .and_then(|lower_half| lower_half.iter().copied().max())
+            .unwrap_or(0);
         (lower as f64 + upper as f64) / 2.0
     }
 }
@@ -999,6 +1004,21 @@ mod tests {
             unsupported,
             super::HotPixelGeometryError::MaskProfile(PixelMaskProfileError::UnsupportedEncoding)
         );
+    }
+
+    #[test]
+    fn geometry_overflow_preserves_sensor_geometry_source() {
+        let source = native_stream_types::SensorGeometryError::PixelCountOverflow {
+            width: 65_536,
+            height: 65_536,
+        };
+        let error = super::HotPixelGeometryError::Overflow { source };
+        assert_eq!(
+            std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<native_stream_types::SensorGeometryError>()),
+            Some(&source)
+        );
+        assert!(error.to_string().contains("overflows"));
     }
 
     #[test]

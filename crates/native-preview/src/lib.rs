@@ -116,9 +116,8 @@ impl NativePreview {
         sensor_height: u32,
         accumulation_ms: u32,
         config: PreviewConfig,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PreviewError> {
         Self::try_with_config(sensor_width, sensor_height, accumulation_ms, config)
-            .map_err(String::from)
     }
 
     fn try_with_config(
@@ -201,8 +200,10 @@ impl NativePreview {
         self.ensure_frame_memory(pixels.capacity())?;
         self.backend.render(&self.model, pixels.as_mut_slice())?;
         let sensor = SensorGeometry::new(self.model.sensor_width(), self.model.sensor_height())
-            .map_err(|error| {
-                PreviewError::FrameContract(format!("preview sensor geometry is invalid: {error}"))
+            .map_err(|source| {
+                PreviewError::FrameContract(native_acquisition::PreviewFailure::FrameGeometry {
+                    source,
+                })
             })?;
         native_acquisition::validate_frame_contract(
             self.model.width(),
@@ -212,7 +213,7 @@ impl NativePreview {
             pixels.as_slice(),
             sensor,
         )
-        .map_err(|failure| PreviewError::FrameContract(failure.to_string()))?;
+        .map_err(PreviewError::FrameContract)?;
         let pixel_bytes = pixels.len();
         self.model.commit_frame(sequence, pixel_bytes);
         Ok((last_batch, sequence))

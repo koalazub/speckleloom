@@ -15,14 +15,22 @@ pub(crate) fn estimated_allocated_bytes(
     height: u32,
     bucket_count: usize,
 ) -> Option<usize> {
-    let width = usize::try_from(width).ok()?;
-    let height = usize::try_from(height).ok()?;
+    let Ok(width) = usize::try_from(width) else {
+        return None;
+    };
+    let Ok(height) = usize::try_from(height) else {
+        return None;
+    };
     let cells = width.checked_mul(height)?;
     let histogram_entries = cells.checked_mul(bucket_count)?;
     let histogram_bytes = histogram_entries.checked_mul(size_of::<u32>())?;
     let event_bytes = MAX_NATIVE_BATCH_EVENTS.checked_mul(size_of::<MetalEvent>())?;
-    let sensor_width = usize::try_from(sensor_width).ok()?;
-    let sensor_height = usize::try_from(sensor_height).ok()?;
+    let Ok(sensor_width) = usize::try_from(sensor_width) else {
+        return None;
+    };
+    let Ok(sensor_height) = usize::try_from(sensor_height) else {
+        return None;
+    };
     let x_bytes = sensor_width.checked_mul(size_of::<u32>())?;
     let y_bytes = sensor_height.checked_mul(size_of::<u32>())?;
     histogram_bytes
@@ -39,6 +47,18 @@ fn mapping_length_error<E>(_error: E) -> MetalError {
 
 fn cell_count_out_of_range_error<E>(_error: E) -> MetalError {
     MetalError::CellCountOutOfRange
+}
+
+fn bucket_count_out_of_range_error<E>(_error: E) -> MetalError {
+    MetalError::BucketCountOutOfRange
+}
+
+fn parameters_out_of_range_error<E>(_error: E) -> MetalError {
+    MetalError::ParametersOutOfRange
+}
+
+fn event_buffer_size_error<E>(_error: E) -> MetalError {
+    MetalError::EventBufferSizeOverflow
 }
 
 pub(crate) struct MetalAccumulatorConfiguration<'a> {
@@ -87,9 +107,9 @@ impl MetalAccumulator {
         let cells = width
             .checked_mul(height)
             .ok_or(MetalError::CellCountOverflow)?;
-        let cells_u32 = u32::try_from(cells).map_err(|_| MetalError::CellCountOutOfRange)?;
+        let cells_u32 = u32::try_from(cells).map_err(cell_count_out_of_range_error)?;
         let bucket_count_u32 =
-            u32::try_from(bucket_count).map_err(|_| MetalError::BucketCountOutOfRange)?;
+            u32::try_from(bucket_count).map_err(bucket_count_out_of_range_error)?;
         let context = metal_ffi::context()?;
         let buffers = MetalBuffers::try_new(
             context,
@@ -149,11 +169,10 @@ impl MetalAccumulator {
             return Ok(());
         }
         let clear_count =
-            u32::try_from(advance.clear_count).map_err(|_| MetalError::ParametersOutOfRange)?;
+            u32::try_from(advance.clear_count).map_err(parameters_out_of_range_error)?;
         let clear_start_slot = u32::try_from(advance.clear_start_slot)
-            .map_err(|_| MetalError::ParametersOutOfRange)?;
-        let event_count =
-            u32::try_from(self.event_count).map_err(|_| MetalError::EventBufferSizeOverflow)?;
+            .map_err(parameters_out_of_range_error)?;
+        let event_count = u32::try_from(self.event_count).map_err(event_buffer_size_error)?;
         let parameters = PreviewParameters {
             cells: self.cells,
             bucket_count: self.bucket_count,

@@ -254,8 +254,8 @@ fn mask_words<const N: usize>(
 pub enum NativeConfigurationValidationError {
     #[error("EVK4 y_mask selects rows beyond its 720-pixel geometry")]
     YMaskBeyondGeometry,
-    #[error("invalid initial native camera state")]
-    InitialState(#[from] native_acquisition::ConfigurationError),
+    #[error("invalid initial native camera state: {0}")]
+    InitialState(#[source] native_acquisition::ConfigurationError),
     #[error("{mask} selects bits beyond the EVK4 sensor geometry")]
     MaskTrailingBits { mask: SensorMaskField },
     #[error(
@@ -529,6 +529,8 @@ pub enum NativeConfigurationError {
     CallOutstanding,
     #[error("EVK4 initial sensor configuration is unavailable")]
     InitialConfigurationUnavailable,
+    #[error("camera initial sensor configuration is invalid: {0}")]
+    InitialConfigurationInvalid(#[source] NativeConfigurationValidationError),
     #[error("camera configuration queue is full")]
     QueueFull,
     #[error("camera configuration requester is closed")]
@@ -536,7 +538,7 @@ pub enum NativeConfigurationError {
     #[error("camera configuration submission notifications are closed")]
     SubmissionNotificationsClosed,
     #[error("{0}")]
-    InvalidConfiguration(#[from] NativeConfigurationValidationError),
+    InvalidConfiguration(#[source] NativeConfigurationValidationError),
 }
 
 struct NativeConfigurationCommand {
@@ -572,7 +574,9 @@ impl NativeConfigurationQueueSender {
         if !ticket.is_valid() {
             return Err(NativeConfigurationError::ZeroTicketIdentifier);
         }
-        configuration.validate()?;
+        configuration
+            .validate()
+            .map_err(NativeConfigurationError::InvalidConfiguration)?;
         match self.sender.try_send(NativeConfigurationCommand {
             ticket,
             configuration: configuration.clone(),
@@ -719,26 +723,38 @@ struct TransportTelemetryRecorder {
 }
 
 fn microseconds(duration: Duration) -> u64 {
-    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+    match u64::try_from(duration.as_micros()) {
+        Ok(microseconds) => microseconds,
+        Err(_overflow) => u64::MAX,
+    }
 }
 
 fn nanoseconds(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+    match u64::try_from(duration.as_nanos()) {
+        Ok(nanoseconds) => nanoseconds,
+        Err(_overflow) => u64::MAX,
+    }
 }
 
 fn unix_time_ns() -> Option<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(nanoseconds)
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => Some(nanoseconds(duration)),
+        Err(_before_epoch) => None,
+    }
 }
 
 fn byte_count(bytes: usize) -> u64 {
-    u64::try_from(bytes).unwrap_or(u64::MAX)
+    match u64::try_from(bytes) {
+        Ok(bytes) => bytes,
+        Err(_overflow) => u64::MAX,
+    }
 }
 
 fn element_count(elements: usize) -> u64 {
-    u64::try_from(elements).unwrap_or(u64::MAX)
+    match u64::try_from(elements) {
+        Ok(elements) => elements,
+        Err(_overflow) => u64::MAX,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1388,7 +1404,9 @@ impl NativeCamera {
         &self.capabilities
     }
 
-    pub fn initial_sensor_configuration(&self) -> Option<NativeSensorConfiguration> {
+    pub fn initial_sensor_configuration(
+        &self,
+    ) -> Result<Option<NativeSensorConfiguration>, NativeConfigurationValidationError> {
         self.configuration.initial_configuration()
     }
 
@@ -1580,7 +1598,10 @@ impl Drop for NativeCamera {
     fn drop(&mut self) {
         self.cancel.interrupt();
         if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+            match reader.join() {
+                Ok(()) => {}
+                Err(_panic) => self.queue.interrupt(),
+            }
         }
     }
 }
@@ -1607,10 +1628,15 @@ impl NativeCamera {
             decoder,
             initial_configuration,
         } = opened;
-        u16::try_from(info.width)
-            .map_err(|_| CameraOpenError::UnsupportedWidth { width: info.width })?;
-        u16::try_from(info.height).map_err(|_| CameraOpenError::UnsupportedHeight {
-            height: info.height,
+        u16::try_from(info.width).map_err(|conversion| {
+            let _conversion = conversion;
+            CameraOpenError::UnsupportedWidth { width: info.width }
+        })?;
+        u16::try_from(info.height).map_err(|conversion| {
+            let _conversion = conversion;
+            CameraOpenError::UnsupportedHeight {
+                height: info.height,
+            }
         })?;
         let telemetry = Arc::new(TransportTelemetryRecorder::default());
         let recording_active = Arc::new(AtomicBool::new(false));
@@ -1732,9 +1758,10 @@ fn publish_configuration_submission(
     ticket: NativeConfigurationTicket,
     queue: &BatchQueue,
 ) -> Result<(), NativeConfigurationError> {
-    submission_sender
-        .send(ticket)
-        .map_err(|_| NativeConfigurationError::RequesterClosed)?;
+    submission_sender.send(ticket).map_err(|submission| {
+        let _submission = submission;
+        NativeConfigurationError::RequesterClosed
+    })?;
     queue.wake();
     Ok(())
 }
@@ -1849,7 +1876,10 @@ fn acquisition_loop(
         let raw_bytes = buffer.slice.len();
         let received_at = buffer.instant;
         let oldest_block_age = buffer.delay();
-        let backlog_blocks = u64::try_from(runtime.backlog()).unwrap_or(u64::MAX);
+        let backlog_blocks = match u64::try_from(runtime.backlog()) {
+            Ok(blocks) => blocks,
+            Err(_overflow) => u64::MAX,
+        };
         let health = Some(NativeDriverHealth {
             backlog_packets: backlog_blocks,
             dropped_packets: None,
@@ -2377,7 +2407,7 @@ mod tests {
             session_generation: 73,
             request_id: 2,
         };
-        let mut invalid = camera.initial_sensor_configuration().unwrap();
+        let mut invalid = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
         invalid.pixel_mask[0] = 1280 * 720 + 1;
         assert!(
             camera
@@ -2390,7 +2420,7 @@ mod tests {
             Err(TryRecvError::Empty)
         ));
 
-        let mut valid = camera.initial_sensor_configuration().unwrap();
+        let mut valid = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
         valid.biases.fo = valid.biases.fo.saturating_add(1);
         camera.submit_sensor_configuration(ticket, &valid).unwrap();
         assert!(matches!(
@@ -2410,7 +2440,7 @@ mod tests {
             session_generation: 73,
             request_id: 2,
         };
-        let mut valid = camera.initial_sensor_configuration().unwrap();
+        let mut valid = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
         valid.biases.fo = valid.biases.fo.saturating_add(1);
         camera.submit_sensor_configuration(pending, &valid).unwrap();
         let stale = NativeConfigurationTicket {
@@ -2454,7 +2484,7 @@ mod tests {
             session_generation: 73,
             request_id: 2,
         };
-        let valid = camera.initial_sensor_configuration().unwrap();
+        let valid = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
 
         assert_eq!(
             camera.submit_sensor_configuration(
@@ -2714,7 +2744,7 @@ mod tests {
     fn lost_configuration_completion_quarantines_without_commit_until_reopen_reset() {
         let (mut camera, receiver, _sender) = configuration_test_camera();
         let start = Instant::now();
-        let initial = camera.initial_sensor_configuration().unwrap();
+        let initial = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
         let ticket = NativeConfigurationTicket {
             session_generation: 73,
             request_id: 2,
@@ -2747,7 +2777,7 @@ mod tests {
         );
         assert!(camera.recording_requires_reopen());
         assert!(camera.configuration_quarantined());
-        assert_eq!(camera.initial_sensor_configuration(), Some(initial.clone()));
+        assert_eq!(camera.initial_sensor_configuration().expect("initial configuration query"), Some(initial.clone()));
 
         let retry = NativeConfigurationTicket {
             session_generation: 73,
@@ -2768,7 +2798,7 @@ mod tests {
             .expect("explicit reopen resets quarantine");
         assert!(!camera.configuration_quarantined());
         assert_eq!(camera.configuration_call(), NativeConfigurationCall::Idle);
-        assert_eq!(camera.initial_sensor_configuration(), Some(initial));
+        assert_eq!(camera.initial_sensor_configuration().expect("initial configuration query"), Some(initial));
         assert!(!camera.recording_requires_reopen());
 
         camera
@@ -2909,7 +2939,7 @@ mod tests {
     fn live_setter_follows_core_pending_and_returned_reopen_policy() {
         let (mut camera, receiver, sender) = configuration_test_camera();
         assert!(!camera.recording_requires_reopen());
-        let initial = camera.initial_sensor_configuration().unwrap();
+        let initial = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
         let mut configuration = initial.clone();
         configuration.biases.fo = configuration.biases.fo.saturating_add(1);
         let ticket = NativeConfigurationTicket {
@@ -2920,7 +2950,7 @@ mod tests {
             .submit_sensor_configuration(ticket, &configuration)
             .unwrap();
         assert!(camera.recording_requires_reopen());
-        assert_eq!(camera.initial_sensor_configuration(), Some(initial.clone()));
+        assert_eq!(camera.initial_sensor_configuration().expect("initial configuration query"), Some(initial.clone()));
         let command = receiver.receiver.try_recv().unwrap();
         publish_configuration_submission(&sender, command.ticket, &camera.queue).unwrap();
         assert_eq!(
@@ -2937,7 +2967,7 @@ mod tests {
         );
         assert!(camera.recording_requires_reopen());
         assert_eq!(
-            camera.initial_sensor_configuration(),
+            camera.initial_sensor_configuration().expect("initial configuration query"),
             Some(configuration.clone())
         );
     }

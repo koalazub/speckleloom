@@ -26,6 +26,11 @@ pub enum PiezoSpoolError {
         bytes: usize,
         limit: usize,
     },
+    RecordLengthOverflow {
+        bytes: usize,
+        limit: usize,
+        source: std::num::TryFromIntError,
+    },
     Closed,
     TruncatedHeader {
         offset: usize,
@@ -61,6 +66,14 @@ impl fmt::Display for PiezoSpoolError {
                 formatter,
                 "piezo spool record of {bytes} bytes exceeds the {limit}-byte limit"
             ),
+            Self::RecordLengthOverflow {
+                bytes,
+                limit,
+                source,
+            } => write!(
+                formatter,
+                "piezo spool record of {bytes} bytes with limit {limit} cannot be encoded: {source}"
+            ),
             Self::Closed => formatter.write_str("piezo spool writer is closed"),
             Self::TruncatedHeader { offset } => {
                 write!(
@@ -94,6 +107,7 @@ impl std::error::Error for PiezoSpoolError {
             Self::Io { source, .. } => Some(source),
             Self::Encode { source } => Some(source),
             Self::InvalidPayload { source, .. } => Some(source),
+            Self::RecordLengthOverflow { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -160,12 +174,13 @@ pub fn encode_spool_record(batch: &PiezoBatch) -> Result<Vec<u8>, PiezoSpoolErro
             limit: MAX_PIEZO_SPOOL_RECORD_BYTES,
         });
     }
-    let length = u32::try_from(payload.len())
-        .ok()
-        .ok_or(PiezoSpoolError::InvalidRecordSize {
+    let length = u32::try_from(payload.len()).map_err(|source| {
+        PiezoSpoolError::RecordLengthOverflow {
             bytes: payload.len(),
             limit: MAX_PIEZO_SPOOL_RECORD_BYTES,
-        })?;
+            source,
+        }
+    })?;
     let mut record = Vec::with_capacity(4 + payload.len());
     record.extend_from_slice(&length.to_le_bytes());
     record.extend_from_slice(&payload);
@@ -309,21 +324,22 @@ pub fn read_spool(path: &Path) -> Result<PiezoSpoolSummary, PiezoSpoolError> {
     let mut records = 0u64;
     let mut payload_bytes = 0u64;
     while offset < bytes.len() {
-        if bytes.len() - offset < 4 {
+        if bytes.len().saturating_sub(offset) < 4 {
             return Err(PiezoSpoolError::TruncatedHeader { offset });
         }
-        let length = u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]);
+        let Some(header) = bytes.get(offset..offset.saturating_add(4)) else {
+            return Err(PiezoSpoolError::TruncatedHeader { offset });
+        };
+        let Ok(length_bytes) = <[u8; 4]>::try_from(header) else {
+            return Err(PiezoSpoolError::TruncatedHeader { offset });
+        };
+        let length = u32::from_le_bytes(length_bytes);
         let length_usize = length as usize;
         if length_usize == 0 || length_usize > MAX_PIEZO_SPOOL_RECORD_BYTES {
             return Err(PiezoSpoolError::InvalidRecordLength { offset, length });
         }
-        let payload_start = offset + 4;
-        let remaining = bytes.len() - payload_start;
+        let payload_start = offset.saturating_add(4);
+        let remaining = bytes.len().saturating_sub(payload_start);
         if remaining < length_usize {
             return Err(PiezoSpoolError::TruncatedPayload {
                 offset: payload_start,
@@ -331,14 +347,21 @@ pub fn read_spool(path: &Path) -> Result<PiezoSpoolSummary, PiezoSpoolError> {
                 remaining,
             });
         }
-        let payload = &bytes[payload_start..payload_start + length_usize];
+        let payload_end = payload_start.saturating_add(length_usize);
+        let Some(payload) = bytes.get(payload_start..payload_end) else {
+            return Err(PiezoSpoolError::TruncatedPayload {
+                offset: payload_start,
+                declared: length,
+                remaining,
+            });
+        };
         decode_piezo_batch(payload).map_err(|source| PiezoSpoolError::InvalidPayload {
             offset: payload_start,
             source,
         })?;
         records = records.saturating_add(1);
         payload_bytes = payload_bytes.saturating_add(length_usize as u64);
-        offset = payload_start + length_usize;
+        offset = payload_end;
     }
     Ok(PiezoSpoolSummary {
         path: path.to_path_buf(),

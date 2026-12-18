@@ -9,7 +9,7 @@ use crate::hot_pixel::HotPixelRuntime;
 use crate::piezo::PiezoPhase;
 use crate::ports::CapturedBatch;
 use crate::preview::{PreviewSettings, ReplaceLatestSlot};
-use crate::queue::RecordingQueueCore;
+use crate::queue::{QueueError, RecordingQueueCore};
 use crate::recording::channel::{ChannelHealth, ChannelHealthState, ChannelId, ChannelRegistry};
 use crate::recording::ledger::LosslessLedger;
 use crate::recording::mcap::{
@@ -516,18 +516,48 @@ impl RecordingBatchOutcome {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RecordingAdmissionError {
+    #[error("recording batch admission failed: {source}")]
+    Queue {
+        #[source]
+        source: QueueError,
+    },
+}
+
+impl RecordingAdmissionError {
+    pub fn queue(source: QueueError) -> Self {
+        Self::Queue { source }
+    }
+
+    pub fn queue_error(&self) -> &QueueError {
+        match self {
+            Self::Queue { source } => source,
+        }
+    }
+}
+
+impl From<QueueError> for RecordingAdmissionError {
+    fn from(source: QueueError) -> Self {
+        Self::queue(source)
+    }
+}
+
 pub trait RecordingBatchSink<B: RoutingBatch + ?Sized> {
-    fn admit_recording_batch(&mut self, batch: &Arc<B>) -> Result<(), String>;
-    fn take_unreported_admission_failure(&mut self) -> Option<String>;
+    fn admit_recording_batch(&mut self, batch: &Arc<B>) -> Result<(), RecordingAdmissionError>;
+    fn take_unreported_admission_failure(&mut self) -> Option<QueueError>;
 }
 
 impl RecordingBatchSink<CapturedBatch> for RecordingQueueCore {
-    fn admit_recording_batch(&mut self, batch: &Arc<CapturedBatch>) -> Result<(), String> {
+    fn admit_recording_batch(
+        &mut self,
+        batch: &Arc<CapturedBatch>,
+    ) -> Result<(), RecordingAdmissionError> {
         self.push_batch(Arc::clone(batch))
-            .map_err(|error| error.to_string())
+            .map_err(RecordingAdmissionError::from)
     }
 
-    fn take_unreported_admission_failure(&mut self) -> Option<String> {
+    fn take_unreported_admission_failure(&mut self) -> Option<QueueError> {
         self.take_unreported_failure()
     }
 }
@@ -559,15 +589,15 @@ where
         },
         Err(error) => {
             runtime.deactivate_request();
-            let (message, publish) = match queue.take_unreported_admission_failure() {
-                Some(message) => (message, true),
-                None => (error, false),
+            let (cause, publish) = match queue.take_unreported_admission_failure() {
+                Some(reported) => (reported, true),
+                None => (error.queue_error().clone(), false),
             };
             RecordingBatchRoute::Overflow {
                 channel_failure: ChannelFailureTransition {
                     channel: ChannelId::DerivedMcap,
                     category: FailureCategory::RecordingOverflow,
-                    message,
+                    message: cause.to_string(),
                     publish,
                 },
                 derived_failure: DerivedOutputFailure::new(
@@ -598,7 +628,7 @@ pub enum PiezoBatchRoute {
         channel_failure: ChannelFailureTransition,
     },
     DerivedQueueOverflow {
-        channel_failure: Option<ChannelFailureTransition>,
+        channel_failure: ChannelFailureTransition,
     },
 }
 
@@ -614,7 +644,7 @@ impl PiezoBatchOutcome {
             PiezoBatchRoute::RawQueueOverflow {
                 channel_failure, ..
             } => Some(channel_failure),
-            PiezoBatchRoute::DerivedQueueOverflow { channel_failure } => channel_failure.as_ref(),
+            PiezoBatchRoute::DerivedQueueOverflow { channel_failure } => Some(channel_failure),
             PiezoBatchRoute::Ignored
             | PiezoBatchRoute::RawQueued { .. }
             | PiezoBatchRoute::DerivedQueued { .. } => None,
@@ -626,15 +656,42 @@ impl PiezoBatchOutcome {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PiezoAdmissionError {
+    #[error("piezo batch admission failed: {source}")]
+    Queue {
+        #[source]
+        source: QueueError,
+    },
+}
+
+impl PiezoAdmissionError {
+    pub fn queue(source: QueueError) -> Self {
+        Self::Queue { source }
+    }
+
+    pub fn queue_error(&self) -> &QueueError {
+        match self {
+            Self::Queue { source } => source,
+        }
+    }
+}
+
+impl From<QueueError> for PiezoAdmissionError {
+    fn from(source: QueueError) -> Self {
+        Self::queue(source)
+    }
+}
+
 pub trait PiezoBatchSink {
     fn admit_raw_piezo(
         &mut self,
         epoch: RecordEpoch,
         batch: &Arc<PiezoBatch>,
-    ) -> Result<(), String>;
-    fn admit_derived_piezo(&mut self, batch: &Arc<PiezoBatch>) -> Result<(), String>;
-    fn report_raw_piezo_fatal(&mut self, message: String);
-    fn take_unreported_admission_failure(&mut self) -> Option<String>;
+    ) -> Result<(), PiezoAdmissionError>;
+    fn admit_derived_piezo(&mut self, batch: &Arc<PiezoBatch>) -> Result<(), PiezoAdmissionError>;
+    fn report_raw_piezo_fatal(&mut self, error: &PiezoAdmissionError);
+    fn take_unreported_admission_failure(&mut self) -> Option<QueueError>;
 }
 
 impl PiezoBatchSink for RecordingQueueCore {
@@ -642,21 +699,21 @@ impl PiezoBatchSink for RecordingQueueCore {
         &mut self,
         epoch: RecordEpoch,
         batch: &Arc<PiezoBatch>,
-    ) -> Result<(), String> {
+    ) -> Result<(), PiezoAdmissionError> {
         self.push_raw_piezo(epoch, Arc::clone(batch))
-            .map_err(|error| error.to_string())
+            .map_err(PiezoAdmissionError::from)
     }
 
-    fn admit_derived_piezo(&mut self, batch: &Arc<PiezoBatch>) -> Result<(), String> {
+    fn admit_derived_piezo(&mut self, batch: &Arc<PiezoBatch>) -> Result<(), PiezoAdmissionError> {
         self.push_piezo(Arc::clone(batch))
-            .map_err(|error| error.to_string())
+            .map_err(PiezoAdmissionError::from)
     }
 
-    fn report_raw_piezo_fatal(&mut self, message: String) {
-        self.request_raw_fatal_failure(message);
+    fn report_raw_piezo_fatal(&mut self, error: &PiezoAdmissionError) {
+        self.request_raw_fatal_failure(error.to_string());
     }
 
-    fn take_unreported_admission_failure(&mut self) -> Option<String> {
+    fn take_unreported_admission_failure(&mut self) -> Option<QueueError> {
         self.take_unreported_failure()
     }
 }
@@ -674,13 +731,13 @@ where
         match queue.admit_raw_piezo(epoch, batch) {
             Ok(()) => PiezoBatchRoute::RawQueued { epoch, samples },
             Err(error) => {
-                queue.report_raw_piezo_fatal(error.clone());
+                queue.report_raw_piezo_fatal(&error);
                 PiezoBatchRoute::RawQueueOverflow {
                     epoch,
                     channel_failure: ChannelFailureTransition {
                         channel: ChannelId::PiezoSpool,
                         category: FailureCategory::PiezoSpool,
-                        message: error,
+                        message: error.queue_error().to_string(),
                         publish: true,
                     },
                 }
@@ -689,17 +746,20 @@ where
     } else if runtime.is_requested() {
         match queue.admit_derived_piezo(batch) {
             Ok(()) => PiezoBatchRoute::DerivedQueued { samples },
-            Err(_) => {
+            Err(error) => {
                 runtime.deactivate_request();
-                let channel_failure = queue.take_unreported_admission_failure().map(|message| {
-                    ChannelFailureTransition {
+                let (cause, publish) = match queue.take_unreported_admission_failure() {
+                    Some(reported) => (reported, true),
+                    None => (error.queue_error().clone(), false),
+                };
+                PiezoBatchRoute::DerivedQueueOverflow {
+                    channel_failure: ChannelFailureTransition {
                         channel: ChannelId::DerivedMcap,
                         category: FailureCategory::RecordingOverflow,
-                        message,
-                        publish: true,
-                    }
-                });
-                PiezoBatchRoute::DerivedQueueOverflow { channel_failure }
+                        message: cause.to_string(),
+                        publish,
+                    },
+                }
             }
         }
     } else {
@@ -776,14 +836,81 @@ pub struct AcquisitionCore {
     routing: BatchRoutingState,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawRecordingCompletionOutcome<'a> {
+    Complete,
+    Failed { reason: &'a str },
+    Incomplete,
+}
+
+impl RawRecordingCompletionOutcome<'_> {
+    pub fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawRecordingCompletion<'a> {
     pub epoch: RecordEpoch,
-    pub complete: bool,
     pub blocks_admitted: u64,
     pub blocks_written: u64,
     pub bytes_written: u64,
-    pub failure: Option<&'a str>,
+    pub outcome: RawRecordingCompletionOutcome<'a>,
     pub now: MonoTime,
+}
+
+impl<'a> RawRecordingCompletion<'a> {
+    pub fn complete(
+        epoch: RecordEpoch,
+        blocks_admitted: u64,
+        blocks_written: u64,
+        bytes_written: u64,
+        now: MonoTime,
+    ) -> Self {
+        Self {
+            epoch,
+            blocks_admitted,
+            blocks_written,
+            bytes_written,
+            outcome: RawRecordingCompletionOutcome::Complete,
+            now,
+        }
+    }
+
+    pub fn failed(
+        epoch: RecordEpoch,
+        blocks_admitted: u64,
+        blocks_written: u64,
+        bytes_written: u64,
+        reason: &'a str,
+        now: MonoTime,
+    ) -> Self {
+        Self {
+            epoch,
+            blocks_admitted,
+            blocks_written,
+            bytes_written,
+            outcome: RawRecordingCompletionOutcome::Failed { reason },
+            now,
+        }
+    }
+
+    pub fn incomplete(
+        epoch: RecordEpoch,
+        blocks_admitted: u64,
+        blocks_written: u64,
+        bytes_written: u64,
+        now: MonoTime,
+    ) -> Self {
+        Self {
+            epoch,
+            blocks_admitted,
+            blocks_written,
+            bytes_written,
+            outcome: RawRecordingCompletionOutcome::Incomplete,
+            now,
+        }
+    }
 }
 
 impl AcquisitionCore {
@@ -960,49 +1087,65 @@ impl AcquisitionCore {
         self.ledger.record_raw_block(epoch, bytes);
     }
 
+    fn fail_raw_recording(&mut self, failure: RawFinalizeFailure) {
+        let message = failure.message().to_owned();
+        self.stats.raw.fail_finalization(failure);
+        self.channels.latch_failure(
+            ChannelId::RawEvidence,
+            FailureCategory::RecordingRawFinalize,
+            message,
+        );
+    }
+
     pub fn complete_raw_recording(&mut self, completion: RawRecordingCompletion<'_>) {
         let RawRecordingCompletion {
             epoch,
-            complete,
             blocks_admitted,
             blocks_written,
             bytes_written,
-            failure,
-            now,
+            outcome,
+            now: _now,
         } = completion;
         if self.runtime.active_raw_epoch() == Some(epoch) {
             self.runtime.raw_mut().detach();
             self.runtime.raw_mut().begin_finalization();
         }
         self.runtime.deactivate_request();
-        if complete && failure.is_none() {
-            let path = self.stats.raw.path().map(str::to_owned).unwrap_or_default();
-            self.stats.raw = RawTrialState::Complete {
-                path,
-                bytes_written,
-                blocks_admitted,
-                blocks_written,
-            };
-            self.ledger.mark_raw_complete(epoch);
-        } else {
-            let message = failure
-                .map(str::to_owned)
-                .unwrap_or_else(|| "raw EVT3 evidence is incomplete".to_owned());
-            let typed = RawFinalizeFailure::new(
-                RawFinalizeFailureKind::IncompleteEvidence,
-                wire::RecordingOutcome::FailedIncomplete,
-                message,
-            );
-            self.stats.raw.fail_finalization(typed);
-            self.channels.latch_failure(
-                ChannelId::RawEvidence,
-                FailureCategory::RecordingRawFinalize,
-                "raw EVT3 evidence is incomplete",
-            );
+        match outcome {
+            RawRecordingCompletionOutcome::Complete => match self.stats.raw.path().map(str::to_owned)
+            {
+                Some(path) => {
+                    self.stats.raw = RawTrialState::Complete {
+                        path,
+                        bytes_written,
+                        blocks_admitted,
+                        blocks_written,
+                    };
+                    self.ledger.mark_raw_complete(epoch);
+                }
+                None => self.fail_raw_recording(RawFinalizeFailure::new(
+                    RawFinalizeFailureKind::MissingEvidencePath,
+                    wire::RecordingOutcome::FailedIncomplete,
+                    "raw EVT3 evidence path is missing",
+                )),
+            },
+            RawRecordingCompletionOutcome::Failed { reason } => {
+                self.fail_raw_recording(RawFinalizeFailure::new(
+                    RawFinalizeFailureKind::IncompleteEvidence,
+                    wire::RecordingOutcome::FailedIncomplete,
+                    reason,
+                ));
+            }
+            RawRecordingCompletionOutcome::Incomplete => {
+                self.fail_raw_recording(RawFinalizeFailure::new(
+                    RawFinalizeFailureKind::IncompleteEvidence,
+                    wire::RecordingOutcome::FailedIncomplete,
+                    "raw EVT3 evidence is incomplete",
+                ));
+            }
         }
         self.runtime.raw_mut().complete_finalization();
         self.ledger.end_trial();
-        let _ = now;
     }
 
     pub fn complete_derived_recording(
@@ -1038,7 +1181,7 @@ impl AcquisitionCore {
         &mut self,
         batch: Arc<CapturedBatch>,
         membership: Option<RecordEpoch>,
-        now: MonoTime,
+        _now: MonoTime,
     ) -> BatchRouting {
         let accepted = match self
             .routing
@@ -1092,7 +1235,6 @@ impl AcquisitionCore {
             RerunSubmission::Submit => self.rerun.submit_batch(Arc::clone(&batch)),
             RerunSubmission::Skip => {}
         }
-        let _ = now;
         BatchRouting::Accepted {
             queued_for_recording,
             raw_membership: membership,
@@ -1104,8 +1246,8 @@ impl AcquisitionCore {
     pub fn route_piezo(
         &mut self,
         batch: Arc<PiezoBatch>,
-        membership: Option<RecordEpoch>,
-        now: MonoTime,
+        _membership: Option<RecordEpoch>,
+        _now: MonoTime,
     ) -> PiezoDrainOutcome {
         let PiezoBatchOutcome { route, rerun } =
             route_piezo_batch(&mut self.runtime, &batch, &mut self.queue);
@@ -1131,10 +1273,11 @@ impl AcquisitionCore {
                 PiezoDrainOutcome::RawQueueOverflow { epoch }
             }
             PiezoBatchRoute::DerivedQueueOverflow { channel_failure } => {
-                if let Some(failure) = channel_failure {
-                    self.channels
-                        .latch_failure(failure.channel, failure.category, failure.message);
-                }
+                self.channels.latch_failure(
+                    channel_failure.channel,
+                    channel_failure.category,
+                    channel_failure.message,
+                );
                 PiezoDrainOutcome::DerivedQueueOverflow
             }
         };
@@ -1142,8 +1285,6 @@ impl AcquisitionCore {
             RerunSubmission::Submit => self.rerun.submit_piezo(batch),
             RerunSubmission::Skip => {}
         }
-        let _ = membership;
-        let _ = now;
         outcome
     }
 
@@ -1178,14 +1319,20 @@ impl AcquisitionCore {
 #[cfg(test)]
 mod tests {
     use super::{
-        AcquisitionCore, BatchRouting, PiezoDrainOutcome, RerunActor, RerunCommand, RerunLifecycle,
+        AcquisitionCore, BatchRouting, PiezoAdmissionError, PiezoBatchRoute, PiezoBatchSink,
+        PiezoDrainOutcome, RawRecordingCompletion, RawRecordingCompletionOutcome,
+        RecordingAdmissionError, RecordingBatchRoute, RecordingBatchSink, RecordingMembership,
+        RerunActor, RerunCommand, RerunLifecycle, route_piezo_batch, route_recording_batch,
     };
     use crate::hot_pixel::HotPixelRuntime;
     use crate::ports::CapturedBatch;
     use crate::preview::PreviewSettings;
+    use crate::queue::QueueError;
     use crate::recording::channel::ChannelId;
     use crate::recording::mcap::DerivedOutputFailure;
     use crate::recording::mcap::DerivedOutputFailureKind;
+    use crate::recording::raw::RawFinalizeFailureKind;
+    use crate::recording::RecordingRuntimeCore;
     use crate::time::MonoTime;
     use native_stream_types::{
         EVK4_HOT_PIXEL_PROFILE, NativeEvent, NativeTrigger, PiezoBatch, PiezoSample,
@@ -1230,7 +1377,7 @@ mod tests {
                 storage: crate::ports::RecordingStorageHandle::new(1),
             })
             .unwrap();
-        let _ = core.queue.pop();
+        assert!(core.queue.pop().is_some());
         core.queue.complete_start_operation(true);
         let routed = core.route_batch(batch(100, 4), Some(epoch), MonoTime::ZERO);
         assert!(matches!(
@@ -1272,20 +1419,23 @@ mod tests {
             PiezoDrainOutcome::RawQueued { samples: 1, .. }
         ));
         assert!(core.queue().raw_piezo_queued_bytes() > 0);
-        core.complete_raw_recording(super::RawRecordingCompletion {
+        core.complete_raw_recording(RawRecordingCompletion::complete(
             epoch,
-            complete: true,
-            blocks_admitted: 1,
-            blocks_written: 1,
-            bytes_written: 32,
-            failure: None,
-            now: MonoTime::ZERO,
-        });
+            1,
+            1,
+            32,
+            MonoTime::ZERO,
+        ));
+        assert!(matches!(
+            core.stats().raw.failure(),
+            None
+        ));
         core.complete_derived_recording(epoch, 4, 1, 1, 128, None);
         assert_eq!(
             core.stats().raw.phase(),
             crate::recording::raw::RawTrialPhase::Complete
         );
+        assert_eq!(core.stats().raw.path(), Some("trial.evt3"));
         assert_eq!(
             core.stats().derived.phase,
             crate::recording::mcap::DerivedMcapPhase::Complete
@@ -1293,6 +1443,264 @@ mod tests {
         let summary = core.ledger().verify_trial(epoch).unwrap();
         assert_eq!(summary.events_admitted, 4);
         assert_eq!(summary.triggers_admitted, 1);
+    }
+
+    struct RecordingFailureSink {
+        admission: Option<RecordingAdmissionError>,
+        unreported: Option<QueueError>,
+    }
+
+    impl RecordingBatchSink<CapturedBatch> for RecordingFailureSink {
+        fn admit_recording_batch(
+            &mut self,
+            _batch: &Arc<CapturedBatch>,
+        ) -> Result<(), RecordingAdmissionError> {
+            match self.admission.take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+
+        fn take_unreported_admission_failure(&mut self) -> Option<QueueError> {
+            self.unreported.take()
+        }
+    }
+
+    struct PiezoFailureSink {
+        raw_admission: Option<PiezoAdmissionError>,
+        derived_admission: Option<PiezoAdmissionError>,
+        unreported: Option<QueueError>,
+        raw_fatal: Vec<PiezoAdmissionError>,
+    }
+
+    impl PiezoBatchSink for PiezoFailureSink {
+        fn admit_raw_piezo(
+            &mut self,
+            _epoch: crate::recording::RecordEpoch,
+            _batch: &Arc<PiezoBatch>,
+        ) -> Result<(), PiezoAdmissionError> {
+            match self.raw_admission.take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+
+        fn admit_derived_piezo(
+            &mut self,
+            _batch: &Arc<PiezoBatch>,
+        ) -> Result<(), PiezoAdmissionError> {
+            match self.derived_admission.take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+
+        fn report_raw_piezo_fatal(&mut self, error: &PiezoAdmissionError) {
+            self.raw_fatal.push(error.clone());
+        }
+
+        fn take_unreported_admission_failure(&mut self) -> Option<QueueError> {
+            self.unreported.take()
+        }
+    }
+
+    #[test]
+    fn recording_admission_failures_preserve_source_and_dedupe_publication() {
+        fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+        assert_send_sync_static::<RecordingAdmissionError>();
+        assert_send_sync_static::<PiezoAdmissionError>();
+        let mut runtime = RecordingRuntimeCore::new();
+        runtime.activate_request();
+        let batch = batch(100, 4);
+        let queue_error = QueueError::PendingBytesExceeded { limit: 64 };
+        let admission = RecordingAdmissionError::queue(queue_error.clone());
+        let source = std::error::Error::source(&admission)
+            .and_then(|source| source.downcast_ref::<QueueError>());
+        assert_eq!(source, Some(&queue_error));
+        let mut sink = RecordingFailureSink {
+            admission: Some(admission),
+            unreported: Some(queue_error.clone()),
+        };
+        let outcome =
+            route_recording_batch(&mut runtime, RecordingMembership::Live, &batch, &mut sink);
+        assert!(!runtime.is_requested());
+        let failure = outcome
+            .failure_publication()
+            .expect("first admission failure publishes");
+        assert_eq!(failure.channel, ChannelId::DerivedMcap);
+        assert_eq!(failure.message, queue_error.to_string());
+        assert!(failure.publish);
+        assert!(matches!(outcome.route, RecordingBatchRoute::Overflow { .. }));
+
+        runtime.activate_request();
+        let mut repeated = RecordingFailureSink {
+            admission: Some(RecordingAdmissionError::queue(queue_error.clone())),
+            unreported: None,
+        };
+        let outcome = route_recording_batch(
+            &mut runtime,
+            RecordingMembership::Live,
+            &batch,
+            &mut repeated,
+        );
+        let transition = outcome
+            .channel_failure()
+            .expect("deduplicated failure still latches the channel");
+        assert!(!transition.publish);
+        assert_eq!(transition.message, queue_error.to_string());
+        assert!(outcome.failure_publication().is_none());
+        assert!(!runtime.is_requested());
+    }
+
+    #[test]
+    fn piezo_admission_failures_always_publish_typed_transitions() {
+        let sample = Arc::new(PiezoBatch {
+            samples: vec![PiezoSample {
+                device_us: 100,
+                raw: 400,
+                host_mono_ns: 1_000,
+            }],
+        });
+        let queue_error = QueueError::PendingBytesExceeded { limit: 32 };
+        let admission = PiezoAdmissionError::queue(queue_error.clone());
+        let source = std::error::Error::source(&admission)
+            .and_then(|source| source.downcast_ref::<QueueError>());
+        assert_eq!(source, Some(&queue_error));
+
+        let mut runtime = RecordingRuntimeCore::new();
+        runtime.activate_request();
+        let mut sink = PiezoFailureSink {
+            raw_admission: None,
+            derived_admission: Some(admission.clone()),
+            unreported: Some(queue_error.clone()),
+            raw_fatal: Vec::new(),
+        };
+        let outcome = route_piezo_batch(&mut runtime, &sample, &mut sink);
+        let failure = outcome
+            .failure_publication()
+            .expect("derived piezo overflow publishes");
+        assert_eq!(failure.channel, ChannelId::DerivedMcap);
+        assert_eq!(failure.message, queue_error.to_string());
+        assert!(matches!(
+            outcome.route,
+            PiezoBatchRoute::DerivedQueueOverflow { .. }
+        ));
+        assert!(!runtime.is_requested());
+
+        runtime.activate_request();
+        let mut repeated = PiezoFailureSink {
+            raw_admission: None,
+            derived_admission: Some(admission),
+            unreported: None,
+            raw_fatal: Vec::new(),
+        };
+        let outcome = route_piezo_batch(&mut runtime, &sample, &mut repeated);
+        let transition = outcome
+            .channel_failure()
+            .expect("derived piezo failure is never dropped");
+        assert!(!transition.publish);
+        assert_eq!(transition.message, queue_error.to_string());
+        assert!(matches!(
+            outcome.route,
+            PiezoBatchRoute::DerivedQueueOverflow { .. }
+        ));
+
+        let epoch = runtime.raw_mut().begin();
+        let mut raw = PiezoFailureSink {
+            raw_admission: Some(PiezoAdmissionError::queue(QueueError::RawPiezoBytesExceeded {
+                limit: 32,
+            })),
+            derived_admission: None,
+            unreported: None,
+            raw_fatal: Vec::new(),
+        };
+        let outcome = route_piezo_batch(&mut runtime, &sample, &mut raw);
+        let failure = outcome
+            .failure_publication()
+            .expect("raw piezo overflow publishes");
+        assert_eq!(failure.channel, ChannelId::PiezoSpool);
+        assert_eq!(failure.message, "raw piezo spool pending data exceeded its 32-byte budget");
+        assert_eq!(raw.raw_fatal.len(), 1);
+        assert_eq!(
+            raw.raw_fatal[0].queue_error(),
+            &QueueError::RawPiezoBytesExceeded { limit: 32 }
+        );
+        assert!(matches!(
+            outcome.route,
+            PiezoBatchRoute::RawQueueOverflow { epoch: queued_epoch, .. } if queued_epoch == epoch
+        ));
+    }
+
+    #[test]
+    fn raw_recording_completion_preserves_typed_path_and_failure_outcomes() {
+        let runtime = HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Active(
+            EVK4_HOT_PIXEL_PROFILE,
+        ))
+        .expect("hot pixel runtime");
+        let mut core = AcquisitionCore::new(runtime, PreviewSettings::default());
+        let epoch = RecordEpoch::from_sequence(1);
+        core.complete_raw_recording(RawRecordingCompletion::complete(
+            epoch,
+            1,
+            1,
+            32,
+            MonoTime::ZERO,
+        ));
+        assert!(core.any_channel_failed(ChannelId::RawEvidence));
+        assert_eq!(
+            core.health(ChannelId::RawEvidence)
+                .failure
+                .as_ref()
+                .map(|failure| failure.message.as_str()),
+            Some("raw EVT3 evidence path is missing")
+        );
+        assert_ne!(
+            core.raw_phase(),
+            crate::recording::raw::RawTrialPhase::Complete
+        );
+
+        let runtime = HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Active(
+            EVK4_HOT_PIXEL_PROFILE,
+        ))
+        .expect("hot pixel runtime");
+        let mut core = AcquisitionCore::new(runtime, PreviewSettings::default());
+        let epoch = core
+            .begin_raw_recording("trial.mcap", "trial.evt3")
+            .expect("recording start");
+        core.complete_raw_recording(RawRecordingCompletion::failed(
+            epoch,
+            1,
+            0,
+            0,
+            "raw storage sync failed",
+            MonoTime::ZERO,
+        ));
+        let raw_failure = core.stats().raw.failure().expect("raw failure recorded");
+        assert_eq!(raw_failure.kind, RawFinalizeFailureKind::IncompleteEvidence);
+        assert_eq!(raw_failure.message(), "raw storage sync failed");
+        assert_eq!(
+            core.health(ChannelId::RawEvidence)
+                .failure
+                .as_ref()
+                .map(|failure| failure.message.as_str()),
+            Some("raw storage sync failed")
+        );
+
+        let runtime = HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Active(
+            EVK4_HOT_PIXEL_PROFILE,
+        ))
+        .expect("hot pixel runtime");
+        let mut core = AcquisitionCore::new(runtime, PreviewSettings::default());
+        let epoch = core
+            .begin_raw_recording("trial.mcap", "trial.evt3")
+            .expect("recording start");
+        let completion = RawRecordingCompletion::incomplete(epoch, 1, 1, 16, MonoTime::ZERO);
+        assert!(!completion.outcome.is_complete());
+        assert!(RawRecordingCompletionOutcome::Complete.is_complete());
+        core.complete_raw_recording(completion);
+        let raw_failure = core.stats().raw.failure().expect("raw failure recorded");
+        assert_eq!(raw_failure.kind, RawFinalizeFailureKind::IncompleteEvidence);
+        assert_eq!(raw_failure.message(), "raw EVT3 evidence is incomplete");
     }
 
     #[test]

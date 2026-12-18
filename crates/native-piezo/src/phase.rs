@@ -53,9 +53,17 @@ impl PiezoControl {
     }
 
     fn lock(&self) -> MutexGuard<'_, PiezoLifecycle> {
-        self.lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        match self.lifecycle.lock() {
+            Ok(lifecycle) => lifecycle,
+            Err(poisoned) => {
+                let mut lifecycle = poisoned.into_inner();
+                *lifecycle = PiezoLifecycle::Active(PiezoPhase::Failed {
+                    port: "auto".to_owned(),
+                    message: "piezo lifecycle lock was poisoned".to_owned(),
+                });
+                lifecycle
+            }
+        }
     }
 
     pub(crate) fn notify_wake(&self) {
@@ -84,10 +92,10 @@ impl PiezoControl {
     }
 
     pub(crate) fn record_error(&self, message: String) {
-        let mut last_error = self
-            .last_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut last_error = match self.last_error.lock() {
+            Ok(last_error) => last_error,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if last_error.is_none() {
             *last_error = Some(message);
         }
@@ -105,10 +113,16 @@ impl PiezoControl {
     }
 
     pub(crate) fn last_error(&self) -> Option<String> {
-        self.last_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        match self.last_error.lock() {
+            Ok(last_error) => last_error.clone(),
+            Err(poisoned) => {
+                let mut last_error = poisoned.into_inner();
+                if last_error.is_none() {
+                    *last_error = Some("piezo error lock was poisoned".to_owned());
+                }
+                last_error.clone()
+            }
+        }
     }
 
     pub(crate) fn request_stop(&self) {

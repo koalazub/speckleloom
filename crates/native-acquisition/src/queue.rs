@@ -202,40 +202,49 @@ impl RecordingQueueItem for RecordingQueueEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdmissionFailure {
     None,
-    Pending(String),
-    Reported(String),
+    Pending(QueueError),
+    Reported(QueueError),
 }
 
 impl AdmissionFailure {
-    pub fn message(&self) -> Option<&str> {
+    pub fn message(&self) -> Option<String> {
         match self {
             Self::None => None,
-            Self::Pending(message) | Self::Reported(message) => Some(message),
+            Self::Pending(error) | Self::Reported(error) => {
+                Some(bounded_recording_error(error.to_string()))
+            }
         }
     }
 
-    fn report(&mut self, error: String) -> (String, bool) {
+    pub fn error(&self) -> Option<&QueueError> {
+        match self {
+            Self::None => None,
+            Self::Pending(error) | Self::Reported(error) => Some(error),
+        }
+    }
+
+    fn report(&mut self, error: QueueError) -> (QueueError, bool) {
         match self {
             Self::None => {
-                let message = bounded_recording_error(error);
-                *self = Self::Reported(message.clone());
-                (message, true)
+                let error = bounded_queue_error(error);
+                *self = Self::Reported(error.clone());
+                (error, true)
             }
-            Self::Pending(message) => {
-                let message = message.clone();
-                *self = Self::Reported(message.clone());
-                (message, true)
+            Self::Pending(error) => {
+                let error = error.clone();
+                *self = Self::Reported(error.clone());
+                (error, true)
             }
-            Self::Reported(message) => (message.clone(), false),
+            Self::Reported(error) => (error.clone(), false),
         }
     }
 
-    fn take_unreported(&mut self) -> Option<String> {
+    fn take_unreported(&mut self) -> Option<QueueError> {
         match self {
-            Self::Pending(message) => {
-                let message = message.clone();
-                *self = Self::Reported(message.clone());
-                Some(message)
+            Self::Pending(error) => {
+                let error = error.clone();
+                *self = Self::Reported(error.clone());
+                Some(error)
             }
             Self::None | Self::Reported(_) => None,
         }
@@ -244,11 +253,14 @@ impl AdmissionFailure {
     fn ensure(&mut self, error: String) -> String {
         match self {
             Self::None => {
-                let message = bounded_recording_error(error);
-                *self = Self::Pending(message.clone());
+                let error = QueueError::ReportedFailure {
+                    message: bounded_recording_error(error),
+                };
+                let message = error.to_string();
+                *self = Self::Pending(error);
                 message
             }
-            Self::Pending(message) | Self::Reported(message) => message.clone(),
+            Self::Pending(error) | Self::Reported(error) => error.to_string(),
         }
     }
 }
@@ -282,26 +294,54 @@ impl Default for RecordingQueueLimits {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueueError {
-    pub message: String,
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum QueueError {
+    #[error("recording batches require byte-accounted admission")]
+    ControlEntryRequired,
+    #[error("recording queue is closed")]
+    Closed,
+    #[error("recording start rejected after queue failure: {cause}")]
+    StartRejectedAfterFailure { cause: String },
+    #[error("a recording start is already pending or active")]
+    StartAlreadyReserved,
+    #[error("recording start snapshots exceed the bounded queue budget")]
+    StartConfigurationExceeded,
+    #[error("recording queue item capacity is full")]
+    ItemCapacityFull,
+    #[error("recording control queue is full")]
+    ControlCapacityFull,
+    #[error("lossless recording pending data exceeded its {limit}-byte budget")]
+    PendingBytesExceeded { limit: usize },
+    #[error("lossless recording pending data exceeded its {limit}-item count bound")]
+    PendingItemsExceeded { limit: usize },
+    #[error("raw piezo spool pending data exceeded its {limit}-byte budget")]
+    RawPiezoBytesExceeded { limit: usize },
+    #[error("raw piezo spool pending data exceeded its {limit}-item count bound")]
+    RawPiezoItemsExceeded { limit: usize },
+    #[error("queued bytes {actual} exceed limit {limit}")]
+    QueuedBytesExceeded { actual: usize, limit: usize },
+    #[error("raw piezo bytes {actual} exceed limit {limit}")]
+    RawPiezoBytesInvariant { actual: usize, limit: usize },
+    #[error("queued configuration bytes exceed limit")]
+    QueuedConfigurationExceeded,
+    #[error("queue item count exceeds limit")]
+    ItemCountExceeded,
+    #[error("queued payload accounting mismatch: expected {expected}, recorded {recorded}")]
+    PayloadAccountingMismatch { expected: usize, recorded: usize },
+    #[error("raw piezo accounting mismatch: expected {expected}, recorded {recorded}")]
+    RawPiezoAccountingMismatch { expected: usize, recorded: usize },
+    #[error("{message}")]
+    ReportedFailure { message: String },
 }
 
-impl QueueError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
+fn bounded_queue_error(error: QueueError) -> QueueError {
+    match error {
+        QueueError::ReportedFailure { message } => QueueError::ReportedFailure {
+            message: bounded_recording_error(message),
+        },
+        other => other,
     }
 }
-
-impl std::fmt::Display for QueueError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for QueueError {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecordingQueueSnapshot {
@@ -375,25 +415,19 @@ impl<Entry: RecordingQueueItem> RecordingQueueCore<Entry> {
 
     pub fn push_control(&mut self, entry: Entry) -> Result<(), QueueError> {
         if !entry.is_control() {
-            return Err(QueueError::new(
-                "recording batches require byte-accounted admission",
-            ));
+            return Err(QueueError::ControlEntryRequired);
         }
         let entry = entry.normalize();
         if self.lifecycle == QueueLifecycle::Closed {
-            return Err(QueueError::new("recording queue is closed"));
+            return Err(QueueError::Closed);
         }
         if entry.is_start()
-            && let Some(error) = self.admission_failure.message()
+            && let Some(cause) = self.admission_failure.message()
         {
-            return Err(QueueError::new(format!(
-                "recording start rejected after queue failure: {error}"
-            )));
+            return Err(QueueError::StartRejectedAfterFailure { cause });
         }
         if entry.is_start() && self.recording_start_reserved {
-            return Err(QueueError::new(
-                "a recording start is already pending or active",
-            ));
+            return Err(QueueError::StartAlreadyReserved);
         }
         let configuration_bytes = entry.configuration_bytes();
         if configuration_bytes
@@ -402,19 +436,17 @@ impl<Entry: RecordingQueueItem> RecordingQueueCore<Entry> {
                 .start_configuration_bytes
                 .saturating_sub(self.queued_configuration_bytes)
         {
-            return Err(QueueError::new(
-                "recording start snapshots exceed the bounded queue budget",
-            ));
+            return Err(QueueError::StartConfigurationExceeded);
         }
         if self.items.len() >= self.limits.max_items {
-            return Err(QueueError::new("recording queue item capacity is full"));
+            return Err(QueueError::ItemCapacityFull);
         }
-        let terminal_after_failure = self.admission_failure.message().is_some()
+        let terminal_after_failure = self.admission_failure.error().is_some()
             && entry.is_terminal_control()
             && self.pending_control_operations
                 < self.limits.control_limit + self.limits.failure_reserve;
         if self.pending_control_operations >= self.limits.control_limit && !terminal_after_failure {
-            return Err(QueueError::new("recording control queue is full"));
+            return Err(QueueError::ControlCapacityFull);
         }
         if entry.is_control() {
             self.pending_control_operations = self.pending_control_operations.saturating_add(1);
@@ -429,37 +461,34 @@ impl<Entry: RecordingQueueItem> RecordingQueueCore<Entry> {
         Ok(())
     }
 
-    fn abort_admission(&mut self, error: String) -> Result<(), QueueError> {
+    fn abort_admission(&mut self, error: QueueError) -> Result<(), QueueError> {
+        let message = bounded_recording_error(error.to_string());
         self.admission_failure = AdmissionFailure::Pending(error.clone());
-        self.items.push_back(Entry::abort(error.clone()));
+        self.items.push_back(Entry::abort(message));
         self.pending_control_operations = self.pending_control_operations.saturating_add(1);
         self.overflow_aborts = self.overflow_aborts.saturating_add(1);
-        Err(QueueError::new(error))
+        Err(error)
     }
 
     pub fn push_accounted(&mut self, entry: Entry) -> Result<(), QueueError> {
         let bytes = entry.payload_bytes();
         if self.lifecycle == QueueLifecycle::Closed {
-            return Err(QueueError::new("recording queue is closed"));
+            return Err(QueueError::Closed);
         }
-        if let Some(error) = self.admission_failure.message() {
-            return Err(QueueError::new(error));
+        if let Some(error) = self.admission_failure.error() {
+            return Err(error.clone());
         }
         if bytes > self.limits.pending_bytes
             || self.queued_bytes.saturating_add(bytes) > self.limits.pending_bytes
         {
-            let error = format!(
-                "lossless recording pending data exceeded its {}-byte budget",
-                self.limits.pending_bytes
-            );
-            return self.abort_admission(error);
+            return self.abort_admission(QueueError::PendingBytesExceeded {
+                limit: self.limits.pending_bytes,
+            });
         }
         if self.items.len() >= self.limits.max_items {
-            let error = format!(
-                "lossless recording pending data exceeded its {}-item count bound",
-                self.limits.max_items
-            );
-            return self.abort_admission(error);
+            return self.abort_admission(QueueError::PendingItemsExceeded {
+                limit: self.limits.max_items,
+            });
         }
         self.queued_bytes = self.queued_bytes.saturating_add(bytes);
         self.high_water_queued_bytes = self.high_water_queued_bytes.max(self.queued_bytes);
@@ -470,21 +499,19 @@ impl<Entry: RecordingQueueItem> RecordingQueueCore<Entry> {
     pub fn push_raw(&mut self, entry: Entry) -> Result<(), QueueError> {
         let bytes = entry.payload_bytes();
         if self.lifecycle == QueueLifecycle::Closed {
-            return Err(QueueError::new("recording queue is closed"));
+            return Err(QueueError::Closed);
         }
         if bytes > self.limits.raw_piezo_bytes
             || self.raw_piezo_queued_bytes.saturating_add(bytes) > self.limits.raw_piezo_bytes
         {
-            return Err(QueueError::new(format!(
-                "raw piezo spool pending data exceeded its {}-byte budget",
-                self.limits.raw_piezo_bytes
-            )));
+            return Err(QueueError::RawPiezoBytesExceeded {
+                limit: self.limits.raw_piezo_bytes,
+            });
         }
         if self.items.len() >= self.limits.max_items {
-            return Err(QueueError::new(format!(
-                "raw piezo spool pending data exceeded its {}-item count bound",
-                self.limits.max_items
-            )));
+            return Err(QueueError::RawPiezoItemsExceeded {
+                limit: self.limits.max_items,
+            });
         }
         self.raw_piezo_queued_bytes = self.raw_piezo_queued_bytes.saturating_add(bytes);
         self.high_water_raw_piezo_bytes = self
@@ -590,15 +617,19 @@ impl<Entry: RecordingQueueItem> RecordingQueueCore<Entry> {
     }
 
     pub fn latch_failure(&mut self, error: String) -> (String, bool) {
-        self.admission_failure.report(error)
+        let error = QueueError::ReportedFailure {
+            message: bounded_recording_error(error),
+        };
+        let (latched, report) = self.admission_failure.report(error);
+        (latched.to_string(), report)
     }
 
-    pub fn take_unreported_failure(&mut self) -> Option<String> {
+    pub fn take_unreported_failure(&mut self) -> Option<QueueError> {
         self.admission_failure.take_unreported()
     }
 
     pub fn admission_failure(&self) -> Option<String> {
-        self.admission_failure.message().map(str::to_owned)
+        self.admission_failure.message()
     }
 
     pub fn close_for_shutdown(&mut self, error: Option<String>) {
@@ -636,22 +667,22 @@ impl<Entry: RecordingQueueItem> RecordingQueueCore<Entry> {
 
     pub fn verify_invariants(&self) -> Result<(), QueueError> {
         if self.queued_bytes > self.limits.pending_bytes {
-            return Err(QueueError::new(format!(
-                "queued bytes {} exceed limit {}",
-                self.queued_bytes, self.limits.pending_bytes
-            )));
+            return Err(QueueError::QueuedBytesExceeded {
+                actual: self.queued_bytes,
+                limit: self.limits.pending_bytes,
+            });
         }
         if self.raw_piezo_queued_bytes > self.limits.raw_piezo_bytes {
-            return Err(QueueError::new(format!(
-                "raw piezo bytes {} exceed limit {}",
-                self.raw_piezo_queued_bytes, self.limits.raw_piezo_bytes
-            )));
+            return Err(QueueError::RawPiezoBytesInvariant {
+                actual: self.raw_piezo_queued_bytes,
+                limit: self.limits.raw_piezo_bytes,
+            });
         }
         if self.queued_configuration_bytes > self.limits.start_configuration_bytes {
-            return Err(QueueError::new("queued configuration bytes exceed limit"));
+            return Err(QueueError::QueuedConfigurationExceeded);
         }
         if self.items.len() > self.limits.max_items {
-            return Err(QueueError::new("queue item count exceeds limit"));
+            return Err(QueueError::ItemCountExceeded);
         }
         let batch_total = self
             .items
@@ -660,10 +691,10 @@ impl<Entry: RecordingQueueItem> RecordingQueueCore<Entry> {
             .map(|entry| entry.payload_bytes())
             .sum::<usize>();
         if batch_total != self.queued_bytes {
-            return Err(QueueError::new(format!(
-                "queued payload accounting mismatch: expected {batch_total}, recorded {}",
-                self.queued_bytes
-            )));
+            return Err(QueueError::PayloadAccountingMismatch {
+                expected: batch_total,
+                recorded: self.queued_bytes,
+            });
         }
         let raw_total = self
             .items
@@ -672,10 +703,10 @@ impl<Entry: RecordingQueueItem> RecordingQueueCore<Entry> {
             .map(|entry| entry.payload_bytes())
             .sum::<usize>();
         if raw_total != self.raw_piezo_queued_bytes {
-            return Err(QueueError::new(format!(
-                "raw piezo accounting mismatch: expected {raw_total}, recorded {}",
-                self.raw_piezo_queued_bytes
-            )));
+            return Err(QueueError::RawPiezoAccountingMismatch {
+                expected: raw_total,
+                recorded: self.raw_piezo_queued_bytes,
+            });
         }
         Ok(())
     }
@@ -708,11 +739,17 @@ impl RecordingQueueCore<RecordingQueueEntry> {
 }
 
 pub fn bounded_recording_error(error: String) -> String {
-    let mut length = error.len().min(RECORDER_ERROR_BYTES_LIMIT);
-    while !error.is_char_boundary(length) {
-        length -= 1;
+    if error.len() <= RECORDER_ERROR_BYTES_LIMIT {
+        return error;
     }
-    error[..length].to_owned()
+    let mut bounded = String::new();
+    for character in error.chars() {
+        if bounded.len().saturating_add(character.len_utf8()) > RECORDER_ERROR_BYTES_LIMIT {
+            break;
+        }
+        bounded.push(character);
+    }
+    bounded
 }
 
 pub fn recorder_start_retained_bytes(
@@ -754,8 +791,9 @@ pub fn recorder_start_retained_bytes(
 #[cfg(test)]
 mod tests {
     use super::{
-        QueueLifecycle, RECORDER_QUEUE_FIXED_RESERVE_BYTES, RECORDING_BATCH_HANDOFF_OVERHEAD,
-        RecordingQueueCore, RecordingQueueEntry, RecordingQueueItem, RecordingQueueLimits,
+        QueueError, QueueLifecycle, RECORDER_QUEUE_FIXED_RESERVE_BYTES,
+        RECORDING_BATCH_HANDOFF_OVERHEAD, RecordingQueueCore, RecordingQueueEntry,
+        RecordingQueueItem, RecordingQueueLimits,
     };
     use native_stream_types::{
         NativeBatch, NativeDeviceInfo, NativeEvent, NativeRecordingConfiguration, PiezoBatch,
@@ -907,36 +945,50 @@ mod tests {
     }
 
     #[test]
-    fn default_queue_charges_payload_bytes_and_accounting_holds() {
+    fn queue_errors_are_send_sync_static() {
+        fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+        assert_send_sync_static::<QueueError>();
+        assert_send_sync_static::<super::AdmissionFailure>();
+    }
+
+    #[test]
+    fn default_queue_charges_payload_bytes_and_accounting_holds() -> Result<(), QueueError> {
         let mut queue = RecordingQueueCore::new();
         assert_eq!(queue.lifecycle(), QueueLifecycle::Open);
         let item = batch(4);
         let expected = item.retained_bytes() + super::RECORDING_BATCH_HANDOFF_OVERHEAD;
-        queue.push_batch(item).unwrap();
+        queue.push_batch(item)?;
         assert_eq!(queue.queued_bytes(), expected);
         assert_eq!(
             retained_bytes_for_batch(&batch(4)),
             batch(4).retained_bytes()
         );
-        queue.verify_invariants().unwrap();
-        let entry = queue.pop().unwrap();
+        queue.verify_invariants()?;
+        let entry = queue.pop().ok_or(QueueError::Closed)?;
         assert_eq!(entry.payload_bytes(), expected);
         queue.complete_batch_operation(entry.payload_bytes());
         assert_eq!(queue.pending_bytes(), 0);
-        queue.verify_invariants().unwrap();
+        queue.verify_invariants()?;
+        Ok(())
     }
 
     #[test]
-    fn overflow_latches_pending_failure_and_enqueues_abort() {
+    fn overflow_latches_pending_failure_and_enqueues_abort() -> Result<(), QueueError> {
         let queued_bytes = batch(1)
             .retained_bytes()
             .saturating_add(super::RECORDING_BATCH_HANDOFF_OVERHEAD);
         let mut queue = RecordingQueueCore::with_limits(small_limits(queued_bytes, 64));
-        let first = queue.push_batch(batch(1));
-        assert!(first.is_ok());
-        let overflow = queue.push_batch(batch(8));
-        assert!(overflow.is_err());
-        assert!(queue.admission_failure().is_some());
+        queue.push_batch(batch(1))?;
+        let expected = QueueError::PendingBytesExceeded {
+            limit: queued_bytes,
+        };
+        assert_eq!(queue.push_batch(batch(8)), Err(expected.clone()));
+        assert_eq!(queue.push_batch(batch(8)), Err(expected.clone()));
+        let expected_message = expected.to_string();
+        assert_eq!(
+            queue.admission_failure().as_deref(),
+            Some(expected_message.as_str())
+        );
         assert_eq!(queue.overflow_aborts(), 1);
         assert!(queue.has_pending_control_operations());
         let mut saw_abort = false;
@@ -946,31 +998,35 @@ mod tests {
             }
         }
         assert!(saw_abort);
+        Ok(())
     }
 
     #[test]
-    fn raw_piezo_has_independent_budget_and_epoch_fencing_metadata() {
+    fn raw_piezo_has_independent_budget_and_epoch_fencing_metadata() -> Result<(), QueueError> {
         let piezo_budget = piezo(4)
             .retained_bytes()
             .saturating_add(super::RECORDING_BATCH_HANDOFF_OVERHEAD);
         let mut queue = RecordingQueueCore::with_limits(small_limits(4096, piezo_budget));
-        queue
-            .push_raw_piezo(RecordEpoch::from_sequence(1), piezo(4))
-            .unwrap();
-        queue.verify_invariants().unwrap();
+        queue.push_raw_piezo(RecordEpoch::from_sequence(1), piezo(4))?;
+        queue.verify_invariants()?;
         assert!(queue.raw_piezo_queued_bytes() > 0);
-        let overflow = queue.push_raw_piezo(RecordEpoch::from_sequence(1), piezo(128));
-        assert!(overflow.is_err());
+        assert_eq!(
+            queue.push_raw_piezo(RecordEpoch::from_sequence(1), piezo(128)),
+            Err(QueueError::RawPiezoBytesExceeded {
+                limit: piezo_budget,
+            })
+        );
         assert!(queue.raw_piezo_queued_bytes() > 0);
-        let entry = queue.pop().unwrap();
+        let entry = queue.pop().ok_or(QueueError::Closed)?;
         assert_eq!(entry.epoch(), Some(RecordEpoch::from_sequence(1)));
         queue.complete_raw_piezo_operation(entry.payload_bytes());
-        queue.verify_invariants().unwrap();
+        queue.verify_invariants()?;
         assert_eq!(queue.raw_piezo_queued_bytes(), 0);
+        Ok(())
     }
 
     #[test]
-    fn start_reservation_and_control_limits_follow_production_policy() {
+    fn start_reservation_and_control_limits_follow_production_policy() -> Result<(), QueueError> {
         let mut queue = RecordingQueueCore::with_limits(small_limits(4096, 1024));
         let configuration = native_stream_types::NativeRecordingConfiguration {
             attachments: Vec::new(),
@@ -981,7 +1037,7 @@ mod tests {
             &configuration,
             crate::ports::RecordingStorageHandle::new(1),
         );
-        queue.push_control(start).unwrap();
+        queue.push_control(start)?;
         assert!(queue.recording_start_reserved());
         assert_eq!(queue.pending_control_operations(), 1);
         let duplicate = RecordingQueueEntry::start(
@@ -989,35 +1045,52 @@ mod tests {
             &configuration,
             crate::ports::RecordingStorageHandle::new(2),
         );
-        assert!(queue.push_control(duplicate).is_err());
-        let _ = queue.pop().unwrap();
+        assert_eq!(
+            queue.push_control(duplicate),
+            Err(QueueError::StartAlreadyReserved)
+        );
+        let popped = queue.pop().ok_or(QueueError::Closed)?;
+        assert!(matches!(popped, RecordingQueueEntry::Start { .. }));
         queue.complete_start_operation(true);
         assert!(queue.recording_start_reserved());
         queue.release_recording_start();
         assert!(!queue.recording_start_reserved());
         for _ in 0..4 {
             let entry = RecordingQueueEntry::Abort("failure".into());
-            if queue.push_control(entry).is_err() {
-                break;
-            }
-            let _ = queue.pop();
+            queue.push_control(entry)?;
+            let popped = queue.pop().ok_or(QueueError::Closed)?;
+            assert!(matches!(popped, RecordingQueueEntry::Abort(_)));
             queue.complete_control_operation();
         }
+        let mut limited = RecordingQueueCore::with_limits(small_limits(4096, 1024));
+        for _ in 0..4 {
+            limited.push_control(RecordingQueueEntry::Stop)?;
+        }
+        assert_eq!(
+            limited.push_control(RecordingQueueEntry::Stop),
+            Err(QueueError::ControlCapacityFull)
+        );
+        Ok(())
     }
 
     #[test]
-    fn shutdown_pushes_terminal_controlled_item_once() {
+    fn shutdown_pushes_terminal_controlled_item_once() -> Result<(), QueueError> {
         let mut queue = RecordingQueueCore::new();
         queue.close_for_shutdown(Some("boom".into()));
         queue.close_for_shutdown(None);
         assert_eq!(queue.lifecycle(), QueueLifecycle::Closed);
-        let entry = queue.pop().unwrap();
+        let entry = queue.pop().ok_or(QueueError::Closed)?;
         assert!(matches!(entry, RecordingQueueEntry::Abort(_)));
         assert!(queue.pop().is_none());
+        assert_eq!(
+            queue.push_control(RecordingQueueEntry::Stop),
+            Err(QueueError::Closed)
+        );
+        Ok(())
     }
 
     #[test]
-    fn generic_core_accounts_production_shaped_entries_and_operations() {
+    fn generic_core_accounts_production_shaped_entries_and_operations() -> Result<(), QueueError> {
         let configuration = NativeRecordingConfiguration {
             attachments: Vec::new(),
             metadata: vec![("key".into(), "value".into())],
@@ -1027,16 +1100,14 @@ mod tests {
         let start_path = "trial.mcap".to_owned();
         let start_bytes = super::recorder_start_retained_bytes(&start_path, &configuration);
         assert!(start_bytes > 0);
-        queue
-            .push_control(TestEntry::Start {
-                path: start_path,
-                configuration,
-            })
-            .unwrap();
+        queue.push_control(TestEntry::Start {
+            path: start_path,
+            configuration,
+        })?;
         assert!(queue.recording_start_reserved());
         assert_eq!(queue.queued_configuration_bytes(), start_bytes);
         assert_eq!(queue.pending_control_operations(), 1);
-        assert!(queue.verify_invariants().is_ok());
+        queue.verify_invariants()?;
         assert!(matches!(queue.pop(), Some(TestEntry::Start { .. })));
         queue.complete_start_operation(true);
         assert!(queue.recording_start_reserved());
@@ -1049,26 +1120,20 @@ mod tests {
         let batch_bytes = batch
             .retained_bytes()
             .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
-        queue
-            .push_accounted(TestEntry::Batch(Arc::clone(&batch)))
-            .unwrap();
+        queue.push_accounted(TestEntry::Batch(Arc::clone(&batch)))?;
         let piezo_batch = piezo(4);
         let piezo_bytes = piezo_batch
             .retained_bytes()
             .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
-        queue
-            .push_accounted(TestEntry::Piezo(Arc::clone(&piezo_batch)))
-            .unwrap();
+        queue.push_accounted(TestEntry::Piezo(Arc::clone(&piezo_batch)))?;
         let raw_batch = piezo(2);
         let raw_bytes = raw_batch
             .retained_bytes()
             .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
-        queue
-            .push_raw(TestEntry::RawPiezo {
-                epoch: RecordEpoch::from_sequence(7),
-                batch: Arc::clone(&raw_batch),
-            })
-            .unwrap();
+        queue.push_raw(TestEntry::RawPiezo {
+            epoch: RecordEpoch::from_sequence(7),
+            batch: Arc::clone(&raw_batch),
+        })?;
         assert_eq!(queue.queued_bytes(), batch_bytes + piezo_bytes);
         assert_eq!(queue.raw_piezo_queued_bytes(), raw_bytes);
         assert_eq!(queue.pending_bytes(), batch_bytes + piezo_bytes + raw_bytes);
@@ -1077,7 +1142,7 @@ mod tests {
         assert_eq!(snapshot.high_water_queued_bytes, batch_bytes + piezo_bytes);
         assert_eq!(snapshot.high_water_raw_piezo_bytes, raw_bytes);
         assert_eq!(snapshot.lifecycle, Some(QueueLifecycle::Open));
-        assert!(queue.verify_invariants().is_ok());
+        queue.verify_invariants()?;
 
         let info = NativeDeviceInfo {
             name: "synthetic".into(),
@@ -1113,29 +1178,33 @@ mod tests {
         ));
         queue.complete_raw_piezo_operation(raw_bytes);
         assert_eq!(queue.pending_bytes(), 0);
-        assert!(queue.verify_invariants().is_ok());
+        queue.verify_invariants()?;
         assert!(queue.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn generic_core_latches_failure_and_terminal_controls_for_custom_entries() {
+    fn generic_core_latches_failure_and_terminal_controls_for_custom_entries()
+    -> Result<(), QueueError> {
         let first_batch = native_batch(1);
         let first_bytes = first_batch
             .retained_bytes()
             .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
         let limits = small_limits(first_bytes, 64);
         let mut overflow = RecordingQueueCore::<TestEntry>::with_limits_for_entry(limits);
-        overflow
-            .push_accounted(TestEntry::Batch(first_batch))
-            .unwrap();
-        assert!(
-            overflow
-                .push_accounted(TestEntry::Batch(native_batch(8)))
-                .is_err()
+        overflow.push_accounted(TestEntry::Batch(first_batch))?;
+        let expected_overflow = QueueError::PendingBytesExceeded { limit: first_bytes };
+        assert_eq!(
+            overflow.push_accounted(TestEntry::Batch(native_batch(8))),
+            Err(expected_overflow.clone())
         );
         assert_eq!(overflow.overflow_aborts(), 1);
-        assert!(overflow.admission_failure().is_some());
-        assert!(overflow.verify_invariants().is_ok());
+        let expected_overflow_message = expected_overflow.to_string();
+        assert_eq!(
+            overflow.admission_failure().as_deref(),
+            Some(expected_overflow_message.as_str())
+        );
+        overflow.verify_invariants()?;
         let mut saw_abort = false;
         while let Some(entry) = overflow.pop() {
             if matches!(entry, TestEntry::Abort(_)) {
@@ -1146,36 +1215,44 @@ mod tests {
 
         let mut latched = RecordingQueueCore::<TestEntry>::with_limits_for_entry(limits);
         let long = format!("{}é", "x".repeat(super::RECORDER_ERROR_BYTES_LIMIT));
-        let (bounded, reported) = latched.latch_failure(long.clone());
-        assert_eq!(bounded, super::bounded_recording_error(long));
+        let bounded = super::bounded_recording_error(long.clone());
+        let (latched_message, reported) = latched.latch_failure(long);
+        assert_eq!(latched_message, bounded);
         assert!(reported);
         assert_eq!(latched.take_unreported_failure(), None);
         let (repeated, reported_again) = latched.latch_failure("later failure".into());
         assert_eq!(repeated, bounded);
         assert!(!reported_again);
         for _ in 0..limits.control_limit {
-            latched.push_control(TestEntry::Stop).unwrap();
+            latched.push_control(TestEntry::Stop)?;
         }
         for _ in 0..limits.failure_reserve {
-            latched.push_control(TestEntry::Stop).unwrap();
+            latched.push_control(TestEntry::Stop)?;
         }
-        assert!(latched.push_control(TestEntry::Stop).is_err());
-        assert!(latched.push_control(TestEntry::Shutdown).is_err());
+        assert_eq!(
+            latched.push_control(TestEntry::Stop),
+            Err(QueueError::ControlCapacityFull)
+        );
+        assert_eq!(
+            latched.push_control(TestEntry::Shutdown),
+            Err(QueueError::ControlCapacityFull)
+        );
 
         let mut pending = RecordingQueueCore::<TestEntry>::with_limits_for_entry(limits);
-        assert!(
-            pending
-                .push_accounted(TestEntry::Batch(native_batch(8)))
-                .is_err()
+        let expected_pending = QueueError::PendingBytesExceeded { limit: first_bytes };
+        assert_eq!(
+            pending.push_accounted(TestEntry::Batch(native_batch(8))),
+            Err(expected_pending.clone())
         );
-        assert!(pending.take_unreported_failure().is_some());
+        assert_eq!(
+            pending.take_unreported_failure(),
+            Some(expected_pending.clone())
+        );
         assert_eq!(pending.take_unreported_failure(), None);
 
         let mut abort = RecordingQueueCore::<TestEntry>::with_limits_for_entry(limits);
         let overlong = format!("{}é", "x".repeat(super::RECORDER_ERROR_BYTES_LIMIT));
-        abort
-            .push_control(TestEntry::Abort(overlong.clone()))
-            .unwrap();
+        abort.push_control(TestEntry::Abort(overlong.clone()))?;
         assert!(matches!(
             abort.pop(),
             Some(TestEntry::Abort(message)) if message == super::bounded_recording_error(overlong)
@@ -1191,11 +1268,16 @@ mod tests {
             Some(TestEntry::Abort(message)) if message == "shutdown boom"
         ));
         assert!(closed.pop().is_none());
+        assert_eq!(
+            closed.push_control(TestEntry::Stop),
+            Err(QueueError::Closed)
+        );
 
         let mut shutdown = RecordingQueueCore::<TestEntry>::with_limits_for_entry(limits);
         shutdown.close_for_shutdown(None);
         assert_eq!(shutdown.lifecycle(), QueueLifecycle::Closed);
         assert!(shutdown.admission_failure().is_none());
         assert!(matches!(shutdown.pop(), Some(TestEntry::Shutdown)));
+        Ok(())
     }
 }

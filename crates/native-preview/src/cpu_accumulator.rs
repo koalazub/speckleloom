@@ -86,8 +86,12 @@ impl CpuHistograms {
             let slot = (advance.clear_start_slot + step) % self.bucket_count;
             let start = slot * self.cells;
             let end = start + self.cells;
-            self.positive[start..end].fill(0);
-            self.negative[start..end].fill(0);
+            if let Some(positive) = self.positive.get_mut(start..end) {
+                positive.fill(0);
+            }
+            if let Some(negative) = self.negative.get_mut(start..end) {
+                negative.fill(0);
+            }
         }
     }
 
@@ -109,7 +113,9 @@ impl CpuHistograms {
             } else {
                 &mut self.negative
             };
-            counts[index] = counts[index].saturating_add(1);
+            if let Some(count) = counts.get_mut(index) {
+                *count = count.saturating_add(1);
+            }
         }
     }
 
@@ -121,10 +127,16 @@ impl CpuHistograms {
             for bucket in 0..self.bucket_count {
                 let start = bucket * cells + offset;
                 let end = start + output.len();
+                let (Some(positive), Some(negative)) = (
+                    self.positive.get(start..end),
+                    self.negative.get(start..end),
+                ) else {
+                    continue;
+                };
                 for ((balance, positive), negative) in balances
                     .iter_mut()
-                    .zip(&self.positive[start..end])
-                    .zip(&self.negative[start..end])
+                    .zip(positive)
+                    .zip(negative)
                 {
                     *balance += i64::from(*positive) - i64::from(*negative);
                 }

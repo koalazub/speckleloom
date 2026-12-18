@@ -875,6 +875,38 @@ fn native_display_regressed_host_clock_does_not_replenish_the_update_budget() {
 }
 
 #[test]
+fn native_display_monotonic_conversion_rejects_regression_and_overflow() {
+    assert_eq!(
+        monotonic_nanoseconds(Duration::from_nanos(42)),
+        Some(42)
+    );
+    assert_eq!(monotonic_nanoseconds(Duration::from_secs(u64::MAX)), None);
+    let now = Instant::now();
+    let mut controller =
+        AutomaticDisplayController::new(settings(wire::DisplayPreset::Balanced, 50)).unwrap();
+    assert_eq!(
+        controller
+            .observe(&batch(1_001, 0, 1_000), now)
+            .unwrap()
+            .accumulation_ms,
+        5
+    );
+    assert!(
+        controller
+            .observe(&batch(1_001, 2_000, 1_000), now - Duration::from_secs(1))
+            .is_none()
+    );
+    assert_eq!(controller.applied().accumulation_ms, 5);
+    assert_eq!(
+        controller
+            .observe(&batch(2, 2_000, 1_000), now + UPDATE_SPAN)
+            .unwrap()
+            .accumulation_ms,
+        10
+    );
+}
+
+#[test]
 fn native_display_pure_rate_math_and_typed_policy_errors_are_total() {
     let now = Instant::now();
     let policy = DisplayPolicy::for_preset(wire::DisplayPreset::Balanced).unwrap();

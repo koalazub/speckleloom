@@ -20,7 +20,10 @@ impl MonoTime {
     }
 
     pub fn saturating_add_duration(self, duration: Duration) -> Self {
-        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let nanos = match u64::try_from(duration.as_nanos()) {
+            Ok(nanos) => nanos,
+            Err(_overflow) => u64::MAX,
+        };
         Self(self.0.saturating_add(nanos))
     }
 

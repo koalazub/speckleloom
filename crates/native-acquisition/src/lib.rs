@@ -60,11 +60,13 @@ pub use piezo::{
 };
 pub use pipeline::{
     AcceptedBatch, AcquisitionCore, AcquisitionCounters, BatchRejection, BatchRouting,
-    BatchRoutingState, ChannelFailureTransition, DIAGNOSTIC_INTERVAL_US, PiezoBatchOutcome,
-    PiezoBatchRoute, PiezoBatchSink, PiezoDrainOutcome, PiezoStatus, PiezoStatusUpdate,
-    RERUN_QUEUE_BYTES_LIMIT, RawRecordingCompletion, RecordingBatchOutcome, RecordingBatchRoute,
-    RecordingBatchSink, RecordingMembership, RerunActor, RerunCommand, RerunLifecycle,
-    RerunSubmission, RoutingBatch, VisualizationState, route_piezo_batch, route_recording_batch,
+    BatchRoutingState, ChannelFailureTransition, DIAGNOSTIC_INTERVAL_US, PiezoAdmissionError,
+    PiezoBatchOutcome, PiezoBatchRoute, PiezoBatchSink, PiezoDrainOutcome, PiezoStatus,
+    PiezoStatusUpdate, RERUN_QUEUE_BYTES_LIMIT, RawRecordingCompletion,
+    RawRecordingCompletionOutcome, RecordingAdmissionError, RecordingBatchOutcome,
+    RecordingBatchRoute, RecordingBatchSink, RecordingMembership, RerunActor, RerunCommand,
+    RerunLifecycle, RerunSubmission, RoutingBatch, VisualizationState, route_piezo_batch,
+    route_recording_batch,
 };
 pub use ports::{
     AcquisitionFailure, AcquisitionFailureKind, CameraBlock, CameraConfigurationResult,
@@ -76,11 +78,11 @@ pub use ports::{
 };
 pub use preview::{
     DisplayCadenceCore, FrameImage, FramePacketInfo, MAX_ACCUMULATION_MS, PREVIEW_SLOT_BYTES_LIMIT,
-    PreviewBackend, PreviewCore, PreviewFailure, PreviewFailureKind, PreviewFrameView,
-    PreviewInput, PreviewLifecycleState, PreviewPipeline, PreviewRenderer, PreviewSettings,
-    PreviewSlotItem, PreviewState, PreviewStats, PreviewSubmitOutcome, PreviewWorkerOutput,
-    RenderedPreviewFrame, ReplaceLatestSlot, RetainedBytes, SlotCounters, SlotError,
-    validate_frame_contract,
+    PreviewBackend, PreviewBackendError, PreviewCore, PreviewFailure, PreviewFailureKind,
+    PreviewFrameView, PreviewInput, PreviewLifecycleState, PreviewPipeline, PreviewRenderer,
+    PreviewSettings, PreviewSlotItem, PreviewState, PreviewStats, PreviewSubmitOutcome,
+    PreviewWorkerOutput, RenderedPreviewFrame, ReplaceLatestSlot, RetainedBytes, SlotCounters,
+    SlotError, validate_frame_contract,
 };
 pub use queue::{
     AdmissionFailure, MAX_NATIVE_RECORDING_BYTES, QueueError, QueueLifecycle,

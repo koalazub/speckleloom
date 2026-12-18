@@ -45,7 +45,10 @@ impl std::error::Error for PiezoStartError {}
 fn host_monotonic_ns() -> u64 {
     static ANCHOR: OnceLock<Instant> = OnceLock::new();
     let started = ANCHOR.get_or_init(Instant::now);
-    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    match u64::try_from(started.elapsed().as_nanos()) {
+        Ok(nanoseconds) => nanoseconds,
+        Err(_overflow) => u64::MAX,
+    }
 }
 
 fn fail(control: &PiezoControl, port: &str, message: String) -> Result<(), String> {
@@ -187,7 +190,9 @@ impl PiezoRecycler {
 
     pub fn recycle_samples(&self, mut samples: Vec<PiezoSample>) {
         samples.clear();
-        let _ = self.sender.try_send(samples);
+        match self.sender.try_send(samples) {
+            Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+        }
     }
 }
 
@@ -224,12 +229,13 @@ struct MachineClock<'a, C: ReaderClock> {
 
 impl<C: ReaderClock> CoreReaderClock for MachineClock<'_, C> {
     fn now(&self) -> MonoTime {
-        let elapsed = self
-            .clock
-            .now()
-            .checked_duration_since(self.origin)
-            .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
+        let elapsed = match self.clock.now().checked_duration_since(self.origin) {
+            Some(duration) => match u64::try_from(duration.as_nanos()) {
+                Ok(nanoseconds) => nanoseconds,
+                Err(_overflow) => u64::MAX,
+            },
+            None => 0,
+        };
         MonoTime::from_nanoseconds(elapsed)
     }
 }
@@ -522,7 +528,10 @@ impl PiezoReader {
             PiezoPhase::Absent => Ok(()),
             PiezoPhase::Failed { message, .. } => {
                 self.control.notify_wake();
-                Err(self.control.last_error().unwrap_or(message))
+                Err(match self.control.last_error() {
+                    Some(error) => error,
+                    None => message,
+                })
             }
             PiezoPhase::Connecting { .. } | PiezoPhase::Streaming { .. } => {
                 let port = crate::phase::port_label(&self.control.phase());
