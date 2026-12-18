@@ -87,11 +87,9 @@ impl TimelineState {
             Some(out_point_us_exclusive) => out_point_us_exclusive,
             None => u128::from(self.playback_end_us) + 1,
         };
-        let end_inclusive = match u64::try_from(end_exclusive.saturating_sub(1)) {
-            Ok(end_inclusive) => end_inclusive,
-            Err(_) => u64::MAX,
-        }
-        .clamp(start_us, end_us);
+        let end_inclusive = u64::try_from(end_exclusive.saturating_sub(1))
+            .unwrap_or(u64::MAX)
+            .clamp(start_us, end_us);
         (start_us, end_inclusive)
     }
 

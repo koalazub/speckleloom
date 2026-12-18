@@ -280,28 +280,19 @@ pub(super) fn projected_entry_bytes(
         .and_then(|summary| summary.stats.as_ref())
     {
         Some(stats) => {
-            let events = match signatures
+            let events = signatures
                 .event_channel_id
                 .and_then(|id| stats.channel_message_counts.get(&id).copied())
-            {
-                Some(count) => count,
-                None => 0,
-            };
-            let triggers = match signatures
+                .unwrap_or_default();
+            let triggers = signatures
                 .trigger_channel_id
                 .and_then(|id| stats.channel_message_counts.get(&id).copied())
-            {
-                Some(count) => count,
-                None => 0,
-            };
+                .unwrap_or_default();
             events.saturating_add(triggers)
         }
         None => 0,
     };
-    let entries = match usize::try_from(entries) {
-        Ok(entries) => entries,
-        Err(_) => usize::MAX,
-    };
+    let entries = usize::try_from(entries).unwrap_or(usize::MAX);
     entries
         .saturating_mul(entry_bytes)
         .saturating_add(chunks.len().saturating_mul(size_of::<ReplayChunk>()))

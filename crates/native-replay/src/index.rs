@@ -163,18 +163,9 @@ impl IndexShared {
         let completed = ReplayIndexMetrics {
             chunks_total: metrics.chunks_total,
             chunks_indexed: metrics.chunks_total,
-            messages_indexed: match catalog.message_count {
-                Some(count) => count,
-                None => 0,
-            },
-            events_indexed: match catalog.event_count {
-                Some(count) => count,
-                None => 0,
-            },
-            triggers_indexed: match catalog.trigger_count {
-                Some(count) => count,
-                None => 0,
-            },
+            messages_indexed: catalog.message_count.unwrap_or_default(),
+            events_indexed: catalog.event_count.unwrap_or_default(),
+            triggers_indexed: catalog.trigger_count.unwrap_or_default(),
             sensor_index: metrics.sensor_index,
         };
         progress.state = ReplayIndexState::Complete(completed);

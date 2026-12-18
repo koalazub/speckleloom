@@ -19,10 +19,10 @@ pub(crate) struct TriggerPayloadSummary {
 fn bytes_at<const N: usize>(data: &[u8], offset: usize) -> Option<[u8; N]> {
     let end = offset.checked_add(N)?;
     let slice = data.get(offset..end)?;
-    match <[u8; N]>::try_from(slice) {
-        Ok(array) => Some(array),
-        Err(_) => None,
-    }
+    let Ok(array) = <[u8; N]>::try_from(slice) else {
+        return None;
+    };
+    Some(array)
 }
 
 fn u16_at(data: &[u8], offset: usize) -> Option<u16> {

@@ -339,10 +339,7 @@ impl Builder<'_> {
         }
         if let Some(indexes) = &message_indexes {
             for (channel_id, entries) in indexes {
-                let consumed = match positions.get(channel_id).copied() {
-                    Some(consumed) => consumed,
-                    None => 0,
-                };
+                let consumed = positions.get(channel_id).copied().unwrap_or_default();
                 if consumed != entries.len() {
                     return Err(NativeReplayError::InvalidSource(format!(
                         "chunk {ordinal} message index for channel {channel_id} has {} entries but {consumed} were consumed",
@@ -653,10 +650,11 @@ impl Builder<'_> {
                 ));
             }
             for (channel_id, expected) in &stats.channel_message_counts {
-                let decoded = match self.channel_message_counts.get(channel_id).copied() {
-                    Some(decoded) => decoded,
-                    None => 0,
-                };
+                let decoded = self
+                    .channel_message_counts
+                    .get(channel_id)
+                    .copied()
+                    .unwrap_or_default();
                 if decoded != *expected {
                     return Err(NativeReplayError::InvalidSource(format!(
                         "channel {channel_id} decoded {decoded} messages but summary declares {expected}"

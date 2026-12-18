@@ -182,18 +182,9 @@ impl NativeReplayReader {
                     return true;
                 }
             } else {
-                self.info.indexed_event_count = match catalog.event_count {
-                    Some(count) => count,
-                    None => 0,
-                };
-                self.info.indexed_trigger_count = match catalog.trigger_count {
-                    Some(count) => count,
-                    None => 0,
-                };
-                self.info.indexed_message_count = match catalog.message_count {
-                    Some(count) => count,
-                    None => 0,
-                };
+                self.info.indexed_event_count = catalog.event_count.unwrap_or_default();
+                self.info.indexed_trigger_count = catalog.trigger_count.unwrap_or_default();
+                self.info.indexed_message_count = catalog.message_count.unwrap_or_default();
                 self.info.seek_strategy = catalog.seek_strategy;
                 self.info.index_bytes = catalog.index_bytes;
                 self.info.sensor_bounds_complete = catalog.sensor_bounds_complete;

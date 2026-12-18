@@ -31,10 +31,7 @@ impl ReplayTime {
     }
 
     pub fn saturating_add(self, duration: Duration) -> Self {
-        let nanos = match u64::try_from(duration.as_nanos()) {
-            Ok(nanos) => nanos,
-            Err(_) => u64::MAX,
-        };
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         Self(self.0.saturating_add(nanos))
     }
 

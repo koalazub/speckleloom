@@ -68,7 +68,7 @@ impl FixtureConfig {
     }
 
     pub fn validate(&self) -> NativeReplayResult<()> {
-        drop(self.geometry()?);
+        let _ = self.geometry()?;
         self.validate_fields()
     }
 

@@ -205,7 +205,7 @@ pub struct DecodeError {
     pub category: DiagnosticCategory,
     pub message: String,
     pub fatal: bool,
-    pub(crate) cause: Option<DecodeErrorCause>,
+    pub(crate) cause: Option<Box<DecodeErrorCause>>,
 }
 
 impl std::fmt::Display for DecodeError {
@@ -216,7 +216,7 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.cause {
+        match self.cause.as_deref() {
             Some(DecodeErrorCause::Protocol(source)) => Some(source),
             Some(DecodeErrorCause::RecordingContext(source)) => Some(source),
             Some(DecodeErrorCause::ReplayFilter(_))
@@ -257,7 +257,7 @@ impl DecodeError {
             category: DiagnosticCategory::ReplayAnalysis,
             message: replay_filter_decode_message(error),
             fatal: false,
-            cause: Some(DecodeErrorCause::ReplayFilter(error)),
+            cause: Some(Box::new(DecodeErrorCause::ReplayFilter(error))),
         }
     }
 
@@ -274,7 +274,7 @@ impl DecodeError {
             category,
             message: source.to_string(),
             fatal,
-            cause: Some(DecodeErrorCause::Protocol(source)),
+            cause: Some(Box::new(DecodeErrorCause::Protocol(source))),
         }
     }
 
@@ -285,7 +285,7 @@ impl DecodeError {
             category: DiagnosticCategory::Command,
             message: source.to_string(),
             fatal: false,
-            cause: Some(DecodeErrorCause::RecordingContext(source)),
+            cause: Some(Box::new(DecodeErrorCause::RecordingContext(source))),
         }
     }
 
@@ -294,7 +294,7 @@ impl DecodeError {
             category: DiagnosticCategory::Protocol,
             message: replay_filter_decode_message(error),
             fatal: true,
-            cause: Some(DecodeErrorCause::ReplayFilter(error)),
+            cause: Some(Box::new(DecodeErrorCause::ReplayFilter(error))),
         }
     }
 
@@ -303,13 +303,13 @@ impl DecodeError {
             category: DiagnosticCategory::Protocol,
             message: replay_receipt_decode_message(error),
             fatal: true,
-            cause: Some(DecodeErrorCause::ReplayReceipt(error)),
+            cause: Some(Box::new(DecodeErrorCause::ReplayReceipt(error))),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn cause(&self) -> Option<&DecodeErrorCause> {
-        self.cause.as_ref()
+        self.cause.as_deref()
     }
 
     pub fn control_input_failure(message: impl Into<String>) -> Self {
@@ -332,10 +332,7 @@ pub fn decode_control(bytes: &[u8]) -> Result<ControlMessage, DecodeError> {
         wire::Payload::ReplayExportCancelRequest => decode_export_cancel_envelope(&envelope),
         other => Err(DecodeError::control(format!(
             "unsupported control payload {}",
-            match other.variant_name() {
-                Some(name) => name,
-                None => "unknown",
-            }
+            other.variant_name().unwrap_or("unknown")
         ))),
     }
 }
@@ -415,7 +412,7 @@ fn decode_replay_envelope(envelope: &wire::Envelope<'_>) -> Result<ReplayCommand
         request.range_end_us_exclusive_lo(),
     )
     .map_err(DecodeError::replay)?;
-    let filters = match request
+    let filters = request
         .filters()
         .map(|values| {
             values
@@ -424,10 +421,7 @@ fn decode_replay_envelope(envelope: &wire::Envelope<'_>) -> Result<ReplayCommand
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?
-    {
-        Some(filters) => filters,
-        None => Vec::new(),
-    };
+        .unwrap_or_default();
     let operation = decode_replay_operation(
         request.operation(),
         &request,
@@ -1550,10 +1544,7 @@ fn default_transport<'a>(
         builder,
         &wire::TransportOptionsArgs {
             iterator_timeout_seconds_present: defaults.iterator_timeout_seconds.is_some(),
-            iterator_timeout_seconds: match defaults.iterator_timeout_seconds {
-                Some(seconds) => seconds,
-                None => 0.0,
-            },
+            iterator_timeout_seconds: defaults.iterator_timeout_seconds.unwrap_or(0.0),
             raw: defaults.raw,
             serial_selector: None,
             address_selector: None,
@@ -1770,23 +1761,14 @@ fn encode_snapshot<'a>(
             cursor_us: snapshot.cursor_us,
             playing: snapshot.playing,
             has_in_point: snapshot.playback.in_point_us().is_some(),
-            in_point_us: match snapshot.playback.in_point_us() {
-                Some(in_point_us) => in_point_us,
-                None => 0,
-            },
+            in_point_us: snapshot.playback.in_point_us().unwrap_or_default(),
             has_out_point: snapshot.playback.out_point_us_exclusive().is_some(),
             out_point_us_exclusive_hi: out_point_hi,
             out_point_us_exclusive_lo: out_point_lo,
             has_previous_step_target: snapshot.previous_step_target_us.is_some(),
-            previous_step_target_us: match snapshot.previous_step_target_us {
-                Some(target) => target,
-                None => 0,
-            },
+            previous_step_target_us: snapshot.previous_step_target_us.unwrap_or_default(),
             has_next_step_target: snapshot.next_step_target_us.is_some(),
-            next_step_target_us: match snapshot.next_step_target_us {
-                Some(target) => target,
-                None => 0,
-            },
+            next_step_target_us: snapshot.next_step_target_us.unwrap_or_default(),
             width: snapshot.width,
             height: snapshot.height,
             rate: snapshot.rate,
@@ -1880,10 +1862,7 @@ pub fn encode_export_cancel(
 
 pub fn encode_replay_command(command: &ReplayCommand) -> Result<Vec<u8>, ReplayProtocolError> {
     let mut builder = FlatBufferBuilder::new();
-    let input_path = builder.create_string(match command.input_path.as_deref() {
-        Some(path) => path,
-        None => "",
-    });
+    let input_path = builder.create_string(command.input_path.as_deref().unwrap_or_default());
     let mut args = wire::ReplayAnalysisRequestArgs {
         generation: command.generation,
         request_id: command.request_id,
