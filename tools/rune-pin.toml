@@ -1,9 +1,9 @@
 url = "https://github.com/anomalyco/rune"
-rev = "72327b520c07087e1e3afd9c9795216b7e708eb5"
-tree = "f4c355d726caea08da6ab005f751638e0b8e439c"
+rev = "4b70a3aeead2188a0d60ab72a8cb6c334626f3f7"
+tree = "bd343b7bcd8c556e155d8d52c3f51144286c6c14"
 version = "0.0.1"
-commit_date = "2026-12-18T03:38:58Z"
-resolved_at = "2026-12-18T03:40:00Z"
+commit_date = "2026-12-18T05:22:14Z"
+resolved_at = "2026-12-18T05:26:00Z"
 license = "MIT"
 patches = []
 snapshot_package = "rune"

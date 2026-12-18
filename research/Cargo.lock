@@ -575,6 +575,7 @@ version = "0.1.0"
 dependencies = [
  "flatbuffers",
  "native-stream-types",
+ "thiserror",
 ]
 
 [[package]]
@@ -2132,6 +2133,7 @@ dependencies = [
  "mcap",
  "memmap2",
  "native-stream-types",
+ "thiserror",
 ]
 
 [[package]]
