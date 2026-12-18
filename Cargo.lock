@@ -5590,6 +5590,8 @@ dependencies = [
  "re_log_types",
  "rerun",
  "rmcp",
+ "rune",
+ "rune-gpu",
  "serde",
  "serde_json",
  "sha2 0.11.3",
