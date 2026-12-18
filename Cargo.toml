@@ -56,8 +56,8 @@ native-recording = { path = "crates/native-recording" }
 native-replay = { path = "crates/native-replay" }
 native-stream-types = { path = "crates/native-stream-types" }
 prophesee-events = { path = "crates/prophesee-events" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "4b70a3aeead2188a0d60ab72a8cb6c334626f3f7", features = ["tooling"] }
-rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "4b70a3aeead2188a0d60ab72a8cb6c334626f3f7" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "8d5f85715696d29f424ffc80a0d0c5f89957e0d0", features = ["tooling"] }
+rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "8d5f85715696d29f424ffc80a0d0c5f89957e0d0" }
 supervisor-core = { path = "crates/supervisor-core" }
 thiserror = "=2.0.21"
 
