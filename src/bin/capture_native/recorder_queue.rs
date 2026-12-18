@@ -11,7 +11,10 @@ use native_stream_types::{
     NativeBatch, NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch,
 };
 
-use super::output::QueueLifecycle;
+use super::{
+    mutex_poison::{MutexPoison, MutexScope, lock_recovering, wait_recovering},
+    output::QueueLifecycle,
+};
 pub(super) use native_acquisition::RECORDING_BATCH_HANDOFF_OVERHEAD;
 #[cfg(test)]
 pub(super) use native_acquisition::{
@@ -104,6 +107,8 @@ impl RecordingQueueItem for RecorderInput {
 pub(super) struct RecorderQueueState {
     pub(super) core: RecordingQueueCore<RecorderInput>,
     writer_status_pending: bool,
+    poison: Option<MutexPoison>,
+    pub(super) worker_cleanup_failure: Option<super::acquisition::CaptureWorkersError>,
 }
 
 pub(super) struct RecorderQueue {
@@ -119,16 +124,53 @@ impl RecorderQueue {
                     RecordingQueueLimits::default_limits(),
                 ),
                 writer_status_pending: false,
+                poison: None,
+                worker_cleanup_failure: None,
             }),
             changed: Condvar::new(),
         }
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, RecorderQueueState> {
-        match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
+    pub(super) fn record_worker_cleanup_failure(
+        &self,
+        error: super::acquisition::CaptureWorkersError,
+    ) {
+        let mut state = self.lock_state();
+        if state.worker_cleanup_failure.is_none() {
+            state.worker_cleanup_failure = Some(error.clone());
         }
+        let (_, reported) = state.core.latch_failure(error.to_string());
+        if reported {
+            self.changed.notify_all();
+        }
+    }
+
+    pub(super) fn worker_cleanup_failure(
+        &self,
+    ) -> Option<super::acquisition::CaptureWorkersError> {
+        self.lock_state().worker_cleanup_failure.clone()
+    }
+
+    pub(super) fn lock_poison(&self) -> Option<MutexPoison> {
+        self.lock_state().poison.clone()
+    }
+
+    fn note_poison(&self, state: &mut RecorderQueueState, poison: MutexPoison) {
+        if state.poison.is_none() {
+            state.poison = Some(poison.clone());
+        }
+        let (_, reported) = state.core.latch_failure(poison.to_string());
+        if reported {
+            self.changed.notify_all();
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, RecorderQueueState> {
+        let (mut state, poison) = lock_recovering(&self.state, MutexScope::RecorderQueue);
+        if let Some(poison) = poison {
+            self.note_poison(&mut state, poison);
+        }
+        state
     }
 
     fn finish_push(
@@ -136,14 +178,17 @@ impl RecorderQueue {
         state: &RecorderQueueState,
         before: usize,
         result: Result<(), QueueError>,
-    ) -> Result<(), String> {
+    ) -> Result<(), QueueError> {
         if state.core.len() > before {
             self.changed.notify_one();
         }
-        match result {
-            Ok(()) => Ok(()),
-            Err(error) => Err(error.message),
-        }
+        result
+    }
+
+    fn poisoned_error(&self, state: &RecorderQueueState) -> Option<QueueError> {
+        state.poison.as_ref().map(|poison| QueueError::ReportedFailure {
+            message: poison.to_string(),
+        })
     }
 
     pub(super) fn request_raw_fatal_failure(&self, message: String) {
@@ -156,30 +201,39 @@ impl RecorderQueue {
         state.core.take_raw_fatal_failure()
     }
 
-    pub(super) fn push_control(&self, input: RecorderInput) -> Result<(), String> {
+    pub(super) fn push_control(&self, input: RecorderInput) -> Result<(), QueueError> {
         let mut state = self.lock_state();
+        if let Some(error) = self.poisoned_error(&state) {
+            return Err(error);
+        }
         let before = state.core.len();
         let result = state.core.push_control(input);
         self.finish_push(&state, before, result)
     }
 
-    fn push_accounted(&self, input: RecorderInput) -> Result<(), String> {
+    fn push_accounted(&self, input: RecorderInput) -> Result<(), QueueError> {
         let mut state = self.lock_state();
+        if let Some(error) = self.poisoned_error(&state) {
+            return Err(error);
+        }
         let before = state.core.len();
         let result = state.core.push_accounted(input);
         self.finish_push(&state, before, result)
     }
 
-    pub(super) fn push_batch(&self, batch: Arc<NativeBatch>) -> Result<(), String> {
+    pub(super) fn push_batch(&self, batch: Arc<NativeBatch>) -> Result<(), QueueError> {
         self.push_accounted(RecorderInput::Batch(batch))
     }
 
-    pub(super) fn push_piezo(&self, batch: Arc<PiezoBatch>) -> Result<(), String> {
+    pub(super) fn push_piezo(&self, batch: Arc<PiezoBatch>) -> Result<(), QueueError> {
         self.push_accounted(RecorderInput::Piezo(batch))
     }
 
-    fn push_raw(&self, input: RecorderInput) -> Result<(), String> {
+    fn push_raw(&self, input: RecorderInput) -> Result<(), QueueError> {
         let mut state = self.lock_state();
+        if let Some(error) = self.poisoned_error(&state) {
+            return Err(error);
+        }
         let before = state.core.len();
         let result = state.core.push_raw(input);
         self.finish_push(&state, before, result)
@@ -189,7 +243,7 @@ impl RecorderQueue {
         &self,
         epoch: NativeRawRecordingEpoch,
         batch: Arc<PiezoBatch>,
-    ) -> Result<(), String> {
+    ) -> Result<(), QueueError> {
         self.push_raw(RecorderInput::RawPiezo { epoch, batch })
     }
 
@@ -248,7 +302,7 @@ impl RecorderQueue {
         result
     }
 
-    pub(super) fn take_unreported_failure(&self) -> Option<String> {
+    pub(super) fn take_unreported_failure(&self) -> Option<QueueError> {
         let mut state = self.lock_state();
         state.core.take_unreported_failure()
     }
@@ -287,10 +341,12 @@ impl RecorderQueue {
             if state.core.lifecycle() == QueueLifecycle::Closed {
                 return None;
             }
-            state = match self.changed.wait(state) {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let (next_state, poison) =
+                wait_recovering(&self.state, &self.changed, state, MutexScope::RecorderQueue);
+            state = next_state;
+            if let Some(poison) = poison {
+                self.note_poison(&mut state, poison);
+            }
         }
     }
 }

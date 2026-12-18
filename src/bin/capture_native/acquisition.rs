@@ -1,12 +1,15 @@
 use std::{
+    error::Error,
+    fmt,
     sync::{Arc, Mutex},
     thread,
 };
 
 use native_acquisition::{
     AcceptedBatch, AcquisitionCounters, AcquisitionFailure, AcquisitionFailureKind, BatchRejection,
-    BatchRoutingState, ChannelFailureTransition, PiezoBatchSink, PiezoStatus, RecordEpoch,
-    RecordingBatchSink, RerunSubmission, route_piezo_batch, route_recording_batch,
+    BatchRoutingState, ChannelFailureTransition, PiezoAdmissionError, PiezoBatchSink, PiezoStatus,
+    QueueError, RecordEpoch, RecordingAdmissionError, RecordingBatchSink, RerunSubmission,
+    route_piezo_batch, route_recording_batch,
 };
 use native_camera::{
     NativeAcquisitionError, NativeCameraRead, NativeRawMembership, NativeRawRecordingEpoch,
@@ -18,12 +21,16 @@ use crate::diagnostic_category::DiagnosticCategory;
 
 use super::{
     hot_pixel::HotPixelRuntime,
+    mutex_poison::MutexScope,
     native_rerun,
     output::OutputBus,
     preview::{LatestSlot, PreviewInput, PreviewSettings, update_preview_slot},
     recorder_queue::RecorderQueue,
     runtime::{RecordingRuntime, recording_membership},
-    state::{AcquisitionStats, StreamStats, publish_recording_failure},
+    state::{
+        AcquisitionStats, StreamStats, lock_stream_stats_observable, publish_lock_poison,
+        publish_recording_failure,
+    },
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -156,11 +163,16 @@ struct RecorderQueueSink<'a> {
 }
 
 impl RecordingBatchSink<NativeBatch> for RecorderQueueSink<'_> {
-    fn admit_recording_batch(&mut self, batch: &Arc<NativeBatch>) -> Result<(), String> {
-        self.queue.push_batch(Arc::clone(batch))
+    fn admit_recording_batch(
+        &mut self,
+        batch: &Arc<NativeBatch>,
+    ) -> Result<(), RecordingAdmissionError> {
+        self.queue
+            .push_batch(Arc::clone(batch))
+            .map_err(RecordingAdmissionError::from)
     }
 
-    fn take_unreported_admission_failure(&mut self) -> Option<String> {
+    fn take_unreported_admission_failure(&mut self) -> Option<QueueError> {
         self.queue.take_unreported_failure()
     }
 }
@@ -170,22 +182,29 @@ impl PiezoBatchSink for RecorderQueueSink<'_> {
         &mut self,
         epoch: RecordEpoch,
         batch: &Arc<PiezoBatch>,
-    ) -> Result<(), String> {
-        self.queue.push_raw_piezo(
-            NativeRawRecordingEpoch::from_sequence(epoch.sequence()),
-            Arc::clone(batch),
-        )
+    ) -> Result<(), PiezoAdmissionError> {
+        self.queue
+            .push_raw_piezo(
+                NativeRawRecordingEpoch::from_sequence(epoch.sequence()),
+                Arc::clone(batch),
+            )
+            .map_err(PiezoAdmissionError::from)
     }
 
-    fn admit_derived_piezo(&mut self, batch: &Arc<PiezoBatch>) -> Result<(), String> {
-        self.queue.push_piezo(Arc::clone(batch))
+    fn admit_derived_piezo(
+        &mut self,
+        batch: &Arc<PiezoBatch>,
+    ) -> Result<(), PiezoAdmissionError> {
+        self.queue
+            .push_piezo(Arc::clone(batch))
+            .map_err(PiezoAdmissionError::from)
     }
 
-    fn report_raw_piezo_fatal(&mut self, message: String) {
-        self.queue.request_raw_fatal_failure(message);
+    fn report_raw_piezo_fatal(&mut self, error: &PiezoAdmissionError) {
+        self.queue.request_raw_fatal_failure(error.to_string());
     }
 
-    fn take_unreported_admission_failure(&mut self) -> Option<String> {
+    fn take_unreported_admission_failure(&mut self) -> Option<QueueError> {
         self.queue.take_unreported_failure()
     }
 }
@@ -223,22 +242,32 @@ impl CameraReadPipeline<'_> {
         };
         let preview_paused = self.preview_settings.paused;
         let last_diagnostic_clock_us = *self.last_diagnostic_clock_us;
-        let (accepted, routed_diagnostic_clock_us) = {
-            let mut status = self
-                .stats
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut routing = BatchRoutingState::new(
-                acquisition_counters(&status.acquisition),
-                last_diagnostic_clock_us,
-            );
-            let accepted = match routing.route(batch.as_ref(), preview_paused) {
-                Ok(accepted) => accepted,
-                Err(rejection) => return Err(batch_rejection_failure(rejection)),
-            };
-            apply_accepted_batch_stats(&mut status, &batch, accepted, routing.counters());
-            (accepted, routing.last_diagnostic_clock_us())
+        let (routing_result, poison) = {
+            let (mut status, poison) =
+                lock_stream_stats_observable(self.stats, MutexScope::AcquisitionStats);
+            let result = (|| -> Result<(AcceptedBatch, u64), CameraReadFailure> {
+                let mut routing = BatchRoutingState::new(
+                    acquisition_counters(&status.acquisition),
+                    last_diagnostic_clock_us,
+                );
+                let accepted = match routing.route(batch.as_ref(), preview_paused) {
+                    Ok(accepted) => accepted,
+                    Err(rejection) => return Err(batch_rejection_failure(rejection)),
+                };
+                apply_accepted_batch_stats(&mut status, &batch, accepted, routing.counters());
+                Ok((accepted, routing.last_diagnostic_clock_us()))
+            })();
+            (result, poison)
         };
+        if let Some(poison) = poison {
+            super::preview::fail_preview_poison(
+                self.preview_slot,
+                self.stats,
+                self.bus,
+                poison,
+            );
+        }
+        let (accepted, routed_diagnostic_clock_us) = routing_result?;
         *self.last_diagnostic_clock_us = routed_diagnostic_clock_us;
         self.hot_pixel.observe(&batch);
         if accepted.preview_routed {
@@ -288,8 +317,17 @@ impl CameraReadRouter<'_> {
         if *self.recording_requested {
             recording.activate_request();
         }
-        let mut hot_pixel =
-            HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Legacy).unwrap();
+        let mut hot_pixel = match HotPixelRuntime::new(
+            capture_protocol_core::HotPixelProfileState::Legacy,
+        ) {
+            Ok(hot_pixel) => hot_pixel,
+            Err(error) => {
+                return Err(CameraReadFailure {
+                    category: DiagnosticCategory::HotPixelProfile,
+                    message: format!("legacy hot-pixel runtime could not initialize: {error}"),
+                });
+            }
+        };
         let result = CameraReadPipeline {
             stats: self.stats,
             bus: self.bus,
@@ -303,7 +341,7 @@ impl CameraReadRouter<'_> {
         }
         .route(read);
         *self.recording_requested = recording.is_requested();
-        let _ = &self.hot_pixel;
+        let _hot_pixel = &self.hot_pixel;
         result
     }
 }
@@ -393,23 +431,112 @@ pub(super) fn drain_piezo(
         }
     }
     let phase = reader.phase();
-    let mut state = stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.piezo.samples_received = state.piezo.samples_received.saturating_add(received);
-    let update = PiezoStatus::transition(
-        state.piezo.phase,
-        state.piezo.port.as_deref(),
-        state.piezo.message.as_deref(),
-        &phase,
-    );
-    let status_changed = update.changed;
-    state.piezo.phase = update.status.phase;
-    state.piezo.port = update.status.port;
-    state.piezo.message = update.status.message;
-    drop(state);
+    let (status_changed, poison) = {
+        let (mut state, poison) =
+            lock_stream_stats_observable(stats, MutexScope::AcquisitionStats);
+        state.piezo.samples_received = state.piezo.samples_received.saturating_add(received);
+        let update = PiezoStatus::transition(
+            state.piezo.phase,
+            state.piezo.port.as_deref(),
+            state.piezo.message.as_deref(),
+            &phase,
+        );
+        let status_changed = update.changed;
+        state.piezo.phase = update.status.phase;
+        state.piezo.port = update.status.port;
+        state.piezo.message = update.status.message;
+        (status_changed, poison)
+    };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+        bus.force_diagnostics();
+        return;
+    }
     if status_changed {
         bus.force_diagnostics();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureWorkersPhase {
+    BeginCleanup,
+    JoinPreview,
+    JoinRecording,
+}
+
+impl CaptureWorkersPhase {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::BeginCleanup => "begin cleanup",
+            Self::JoinPreview => "join preview worker",
+            Self::JoinRecording => "join recording worker",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CaptureWorkersCause {
+    CleanupOwner(String),
+    WorkerPanicked,
+}
+
+impl fmt::Display for CaptureWorkersCause {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CleanupOwner(detail) => formatter.write_str(detail),
+            Self::WorkerPanicked => formatter.write_str("worker thread panicked"),
+        }
+    }
+}
+
+impl Error for CaptureWorkersCause {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CaptureWorkersError {
+    phase: CaptureWorkersPhase,
+    cause: CaptureWorkersCause,
+}
+
+impl CaptureWorkersError {
+    fn new(phase: CaptureWorkersPhase, cause: CaptureWorkersCause) -> Self {
+        Self { phase, cause }
+    }
+
+    pub(super) fn phase(&self) -> CaptureWorkersPhase {
+        self.phase
+    }
+
+    pub(super) fn cause(&self) -> &CaptureWorkersCause {
+        &self.cause
+    }
+}
+
+impl fmt::Display for CaptureWorkersError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.cause, self.phase) {
+            (CaptureWorkersCause::CleanupOwner(detail), _) => {
+                write!(formatter, "native cleanup owner failed: {detail}")
+            }
+            (CaptureWorkersCause::WorkerPanicked, CaptureWorkersPhase::JoinPreview) => {
+                formatter.write_str("native preview worker panicked during cleanup")
+            }
+            (CaptureWorkersCause::WorkerPanicked, CaptureWorkersPhase::JoinRecording) => {
+                formatter.write_str("native recording bridge panicked during cleanup")
+            }
+            (CaptureWorkersCause::WorkerPanicked, CaptureWorkersPhase::BeginCleanup) => {
+                write!(
+                    formatter,
+                    "capture workers failed during {}",
+                    self.phase.label()
+                )
+            }
+        }
+    }
+}
+
+impl Error for CaptureWorkersError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
     }
 }
 
@@ -421,32 +548,80 @@ pub(super) struct CaptureWorkers {
 }
 
 impl CaptureWorkers {
-    pub(super) fn finish(&mut self, error: Option<String>) -> Result<(), String> {
+    fn record_failure(&mut self, error: CaptureWorkersError) {
+        if self
+            .recording_input
+            .worker_cleanup_failure()
+            .as_ref()
+            .is_some_and(|recorded| recorded == &error)
+        {
+            return;
+        }
+        self.recording_input
+            .record_worker_cleanup_failure(error.clone());
+        eprintln!("{error}");
+    }
+
+    pub(super) fn finish(&mut self, error: Option<String>) -> Result<(), CaptureWorkersError> {
         self.preview_input.close();
         self.recording_input.close_for_shutdown(error);
-        let preview_failed = self
-            .preview
-            .take()
-            .is_some_and(|worker| worker.join().is_err());
-        let recording_failed = self
-            .recording
-            .take()
-            .is_some_and(|worker| worker.join().is_err());
-        match (preview_failed, recording_failed) {
-            (_, true) => Err("native recording bridge panicked during cleanup".into()),
-            (true, false) => Err("native preview worker panicked during cleanup".into()),
-            (false, false) => Ok(()),
+        let mut failures = Vec::new();
+        if let Some(worker) = self.preview.take() {
+            if worker.join().is_err() {
+                failures.push(CaptureWorkersError::new(
+                    CaptureWorkersPhase::JoinPreview,
+                    CaptureWorkersCause::WorkerPanicked,
+                ));
+            }
+        }
+        if let Some(worker) = self.recording.take() {
+            if worker.join().is_err() {
+                failures.push(CaptureWorkersError::new(
+                    CaptureWorkersPhase::JoinRecording,
+                    CaptureWorkersCause::WorkerPanicked,
+                ));
+            }
+        }
+        let selected = failures
+            .iter()
+            .find(|failure| failure.phase() == CaptureWorkersPhase::JoinRecording)
+            .or_else(|| failures.first())
+            .cloned();
+        for failure in failures {
+            self.record_failure(failure);
+        }
+        match selected {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn drop_with_cleanup(&mut self, cleanup: Result<(), String>) {
+        if let Err(detail) = cleanup {
+            let error = CaptureWorkersError::new(
+                CaptureWorkersPhase::BeginCleanup,
+                CaptureWorkersCause::CleanupOwner(detail),
+            );
+            self.record_failure(error);
+        }
+        if self.preview.is_none() && self.recording.is_none() {
+            return;
+        }
+        match self.finish(Some(
+            "capture workers dropped before explicit cleanup".into(),
+        )) {
+            Ok(()) => {}
+            Err(error) => self.record_failure(error),
         }
     }
 }
 
 impl Drop for CaptureWorkers {
     fn drop(&mut self) {
-        if self.preview.is_some() || self.recording.is_some() {
-            let _ = super::native_cleanup_owner::begin_cleanup();
-            let _ = self.finish(Some(
-                "capture workers dropped before explicit cleanup".into(),
-            ));
+        if self.preview.is_none() && self.recording.is_none() {
+            return;
         }
+        let cleanup = super::native_cleanup_owner::begin_cleanup();
+        self.drop_with_cleanup(cleanup);
     }
 }

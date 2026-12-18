@@ -1,4 +1,7 @@
 use std::{
+    cell::Cell,
+    error::Error,
+    fmt,
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -14,16 +17,100 @@ use native_preview::{LatestSlotCounters, NativePreview, NativePreviewFrame, Prev
 use native_stream_types::{NativeBatch, SensorGeometry};
 
 use super::{
+    mutex_poison::{
+        MutexPoison, MutexScope, wait_recovering, wait_timeout_while_recovering,
+    },
     output::{OutputBus, publish_error},
-    state::StreamStats,
+    state::{
+        StreamStats, lock_stream_stats, lock_stream_stats_observable, publish_lock_poison,
+    },
 };
 
 pub(super) use native_acquisition::PreviewSettings;
 
-fn monotonic_nanoseconds(origin: Instant, now: Instant) -> u64 {
-    now.checked_duration_since(origin)
-        .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreviewClockError {
+    BeforeOrigin,
+    NanosecondsOverflow,
+    InstantOverflow,
+}
+
+impl fmt::Display for PreviewClockError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforeOrigin => formatter.write_str("monotonic clock moved before its origin"),
+            Self::NanosecondsOverflow => {
+                formatter.write_str("monotonic duration exceeds u64 nanosecond range")
+            }
+            Self::InstantOverflow => {
+                formatter.write_str("monotonic deadline exceeds Instant range")
+            }
+        }
+    }
+}
+
+impl Error for PreviewClockError {}
+
+impl PreviewClockError {
+    pub(super) const fn boundary_nanoseconds(self) -> u64 {
+        match self {
+            Self::BeforeOrigin | Self::InstantOverflow => 0,
+            Self::NanosecondsOverflow => u64::MAX,
+        }
+    }
+
+    fn boundary_mono_time(self) -> MonoTime {
+        MonoTime::from_nanoseconds(self.boundary_nanoseconds())
+    }
+
+    pub(super) fn boundary_instant(origin: Instant) -> Instant {
+        origin
+    }
+}
+
+pub(super) fn duration_nanoseconds(duration: Duration) -> Result<u64, PreviewClockError> {
+    match u64::try_from(duration.as_nanos()) {
+        Ok(nanoseconds) => Ok(nanoseconds),
+        Err(_) => Err(PreviewClockError::NanosecondsOverflow),
+    }
+}
+
+pub(super) fn monotonic_nanoseconds(
+    origin: Instant,
+    now: Instant,
+) -> Result<u64, PreviewClockError> {
+    let duration = now
+        .checked_duration_since(origin)
+        .ok_or(PreviewClockError::BeforeOrigin)?;
+    duration_nanoseconds(duration)
+}
+
+pub(super) fn instant_after_duration(
+    origin: Instant,
+    duration: Duration,
+) -> Result<Instant, PreviewClockError> {
+    origin
+        .checked_add(duration)
+        .ok_or(PreviewClockError::InstantOverflow)
+}
+
+fn mono_instant(origin: Instant, time: MonoTime) -> Result<Instant, PreviewClockError> {
+    instant_after_duration(
+        origin,
+        time.saturating_duration_since(MonoTime::ZERO),
+    )
+}
+
+fn preview_clock_failure(error: PreviewClockError) -> PreviewFailure {
+    PreviewFailure::backend(PreviewFailureKind::Update, error)
+}
+
+fn preview_poison_failure(poison: MutexPoison) -> PreviewFailure {
+    PreviewFailure::backend(PreviewFailureKind::Update, poison)
+}
+
+fn preview_slot_failure(error: SlotError) -> PreviewFailure {
+    PreviewFailure::Slot { source: error }
 }
 
 #[derive(Debug)]
@@ -34,7 +121,10 @@ pub(crate) struct DisplayCadence {
 
 impl DisplayCadence {
     fn monotonic_at(&self, now: Instant) -> MonoTime {
-        MonoTime::from_nanoseconds(monotonic_nanoseconds(self.origin, now))
+        match monotonic_nanoseconds(self.origin, now) {
+            Ok(nanoseconds) => MonoTime::from_nanoseconds(nanoseconds),
+            Err(error) => error.boundary_mono_time(),
+        }
     }
 
     pub(super) fn new(target_fps: u16, now: Instant) -> Self {
@@ -60,7 +150,10 @@ impl DisplayCadence {
             .core
             .deadline()
             .saturating_duration_since(MonoTime::ZERO);
-        self.origin.checked_add(duration).unwrap_or(self.origin)
+        match instant_after_duration(self.origin, duration) {
+            Ok(deadline) => deadline,
+            Err(_) => PreviewClockError::boundary_instant(self.origin),
+        }
     }
 
     #[cfg(test)]
@@ -75,24 +168,49 @@ impl DisplayCadence {
 
 struct MonotonicClock {
     origin: Instant,
+    failure: Cell<Option<PreviewClockError>>,
 }
 
 impl MonotonicClock {
     fn new(origin: Instant) -> Self {
-        Self { origin }
+        Self {
+            origin,
+            failure: Cell::new(None),
+        }
+    }
+
+    fn record_failure(&self, error: PreviewClockError) {
+        if self.failure.get().is_none() {
+            self.failure.set(Some(error));
+        }
     }
 
     fn mono_at(&self, now: Instant) -> MonoTime {
-        MonoTime::from_nanoseconds(monotonic_nanoseconds(self.origin, now))
+        match monotonic_nanoseconds(self.origin, now) {
+            Ok(nanoseconds) => MonoTime::from_nanoseconds(nanoseconds),
+            Err(error) => {
+                self.record_failure(error);
+                error.boundary_mono_time()
+            }
+        }
     }
 
     fn now(&self) -> MonoTime {
         self.mono_at(Instant::now())
     }
 
-    fn instant_at(&self, time: MonoTime) -> Instant {
-        let duration = time.saturating_duration_since(MonoTime::ZERO);
-        self.origin.checked_add(duration).unwrap_or(self.origin)
+    fn instant_at(&self, time: MonoTime) -> Result<Instant, PreviewClockError> {
+        match mono_instant(self.origin, time) {
+            Ok(instant) => Ok(instant),
+            Err(error) => {
+                self.record_failure(error);
+                Err(error)
+            }
+        }
+    }
+
+    fn take_failure(&self) -> Option<PreviewClockError> {
+        self.failure.take()
     }
 }
 
@@ -130,6 +248,7 @@ impl PreviewInput {
 struct SlotState<T: RetainedBytes> {
     slot: ReplaceLatestSlot<T>,
     waiting_consumers: usize,
+    poison: Option<MutexPoison>,
 }
 
 pub(super) struct LatestSlot<T: RetainedBytes> {
@@ -145,19 +264,56 @@ impl<T: RetainedBytes> Default for LatestSlot<T> {
 
 impl<T: RetainedBytes> LatestSlot<T> {
     pub(super) fn new() -> Self {
+        Self::with_max_bytes(PREVIEW_SLOT_BYTES_LIMIT)
+    }
+
+    fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
             state: Mutex::new(SlotState {
-                slot: ReplaceLatestSlot::new(PREVIEW_SLOT_BYTES_LIMIT),
+                slot: ReplaceLatestSlot::new(max_bytes),
                 waiting_consumers: 0,
+                poison: None,
             }),
             changed: Condvar::new(),
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_test_limit(max_bytes: usize) -> Self {
+        Self::with_max_bytes(max_bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn poison_for_test(&self) -> bool {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::hint::black_box(&guard);
+            std::panic::panic_any("intentional preview slot poison");
+        }));
+        outcome.is_err()
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, SlotState<T>> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                self.state.clear_poison();
+                guard.slot.close();
+                if guard.poison.is_none() {
+                    guard.poison = Some(MutexPoison::new(MutexScope::PreviewSlot));
+                }
+                self.changed.notify_all();
+                guard
+            }
+        }
+    }
+
+    fn take_poison(&self) -> Option<MutexPoison> {
+        self.lock_state().poison.take()
     }
 
     pub(super) fn publish(&self, item: T) -> Result<Option<T>, SlotError> {
@@ -193,10 +349,19 @@ impl<T: RetainedBytes> LatestSlot<T> {
                 self.changed.notify_all();
                 return None;
             }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (next_state, poison) = wait_recovering(
+                &self.state,
+                &self.changed,
+                state,
+                MutexScope::PreviewSlot,
+            );
+            state = next_state;
+            if let Some(poison) = poison {
+                state.slot.close();
+                if state.poison.is_none() {
+                    state.poison = Some(poison);
+                }
+            }
         }
     }
 
@@ -204,12 +369,20 @@ impl<T: RetainedBytes> LatestSlot<T> {
         let mut state = self.lock_state();
         state.waiting_consumers = state.waiting_consumers.saturating_add(1);
         self.changed.notify_all();
-        let (mut state, _) = self
-            .changed
-            .wait_timeout_while(state, timeout, |state| {
-                !state.slot.has_pending() && !state.slot.is_closed()
-            })
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut state, _, poison) = wait_timeout_while_recovering(
+            &self.state,
+            &self.changed,
+            state,
+            timeout,
+            |state| !state.slot.has_pending() && !state.slot.is_closed(),
+            MutexScope::PreviewSlot,
+        );
+        if let Some(poison) = poison {
+            state.slot.close();
+            if state.poison.is_none() {
+                state.poison = Some(poison);
+            }
+        }
         state.waiting_consumers = state.waiting_consumers.saturating_sub(1);
         let item = state.slot.take();
         self.changed.notify_all();
@@ -251,12 +424,7 @@ impl NativePreviewBackend {
             geometry.height(),
             accumulation_ms,
         )
-        .map_err(|error| {
-            PreviewFailure::new(
-                PreviewFailureKind::Init,
-                format!("native preview could not initialize: {error}"),
-            )
-        })?;
+        .map_err(|source| PreviewFailure::backend(PreviewFailureKind::Init, source))?;
         Ok(Self {
             preview,
             frame_buffer: PreviewFrameBuffer::new(),
@@ -278,21 +446,13 @@ impl PreviewBackend for NativePreviewBackend {
     ) -> Result<(), PreviewFailure> {
         self.preview
             .set_accumulation_ms(accumulation_ms)
-            .map_err(|error| {
-                PreviewFailure::new(
-                    PreviewFailureKind::Settings,
-                    format!("native preview settings failed: {error}"),
-                )
-            })
+            .map_err(|source| PreviewFailure::backend(PreviewFailureKind::Settings, source))
     }
 
     fn reset(&mut self) -> Result<(), PreviewFailure> {
-        self.preview.reset().map_err(|error| {
-            PreviewFailure::new(
-                PreviewFailureKind::Settings,
-                format!("native preview reset failed: {error}"),
-            )
-        })
+        self.preview
+            .reset()
+            .map_err(|source| PreviewFailure::backend(PreviewFailureKind::Settings, source))
     }
 
     fn configure_display(
@@ -302,16 +462,13 @@ impl PreviewBackend for NativePreviewBackend {
     ) -> Result<(), PreviewFailure> {
         self.preview
             .set_accumulation_ms(accumulation_ms)
-            .map_err(|error| PreviewFailure::new(PreviewFailureKind::Settings, error.to_string()))
+            .map_err(|source| PreviewFailure::backend(PreviewFailureKind::Settings, source))
     }
 
     fn update(&mut self, batch: &NativeBatch, _now: MonoTime) -> Result<(), PreviewFailure> {
-        self.preview.update(batch).map_err(|error| {
-            PreviewFailure::new(
-                PreviewFailureKind::Update,
-                format!("native preview update failed: {error}"),
-            )
-        })
+        self.preview
+            .update(batch)
+            .map_err(|source| PreviewFailure::backend(PreviewFailureKind::Update, source))
     }
 
     fn render<'a>(
@@ -323,19 +480,9 @@ impl PreviewBackend for NativePreviewBackend {
             preview,
             frame_buffer,
         } = &mut *self;
-        preview.render_into(frame_buffer).map_err(|error| {
-            PreviewFailure::new(
-                PreviewFailureKind::Frame,
-                format!("native preview frame failed: {error}"),
-            )
-        })
-    }
-
-    fn frame_packet_failure(error: &str) -> PreviewFailure {
-        PreviewFailure::new(
-            PreviewFailureKind::Protocol,
-            format!("preview produced a frame outside the capture protocol bounds: {error}"),
-        )
+        preview
+            .render_into(frame_buffer)
+            .map_err(|source| PreviewFailure::backend(PreviewFailureKind::Frame, source))
     }
 }
 
@@ -343,21 +490,27 @@ fn preview_failure_category(failure: &PreviewFailure) -> DiagnosticCategory {
     DiagnosticCategory::from_wire(failure.category().as_str())
 }
 
-pub(super) fn fail_preview(
+fn latch_preview_failure(
     input: &LatestSlot<PreviewInput>,
     stats: &Mutex<StreamStats>,
     bus: &OutputBus,
-    category: DiagnosticCategory,
-    message: String,
+    failure: PreviewFailure,
 ) {
-    stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .preview
-        .error = Some(message.clone());
+    let category = preview_failure_category(&failure);
+    let message = failure.message();
+    let poison = {
+        let (mut status, poison) =
+            lock_stream_stats_observable(stats, MutexScope::PreviewStats);
+        status.preview.error = Some(message.clone());
+        status.preview.failure = Some(failure);
+        poison
+    };
     input.close();
     publish_error(bus, category, &message);
     bus.wake_session();
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+    }
 }
 
 fn fail_preview_from_failure(
@@ -366,26 +519,42 @@ fn fail_preview_from_failure(
     bus: &OutputBus,
     failure: PreviewFailure,
 ) {
-    let category = preview_failure_category(&failure);
-    fail_preview(input, stats, bus, category, failure.message);
+    latch_preview_failure(input, stats, bus, failure);
 }
 
-fn sync_preview_application_stats(core: &PreviewStats, stats: &Mutex<StreamStats>) {
-    let mut status = stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+pub(super) fn fail_preview_poison(
+    input: &LatestSlot<PreviewInput>,
+    stats: &Mutex<StreamStats>,
+    bus: &OutputBus,
+    poison: MutexPoison,
+) {
+    {
+        let mut status = lock_stream_stats(stats, MutexScope::PreviewStats);
+        status.preview.lock_failure = Some(poison.clone());
+    }
+    fail_preview_from_failure(input, stats, bus, preview_poison_failure(poison));
+}
+
+fn sync_preview_application_stats(
+    core: &PreviewStats,
+    stats: &Mutex<StreamStats>,
+) -> Option<MutexPoison> {
+    let (mut status, poison) =
+        lock_stream_stats_observable(stats, MutexScope::PreviewStats);
     status.preview.paused = core.paused;
     status.preview.applied_generation = core.applied_generation;
     status.preview.applied_settings = core.applied_settings.clone();
     status.preview.accumulation_ms = core.accumulation_ms;
     status.preview.display_policy = core.display_policy;
     status.preview.error = core.error.clone();
+    if core.error.is_none() {
+        status.preview.failure = None;
+    }
+    poison
 }
 
 fn sync_preview_failure_stats(core: &PreviewStats, stats: &Mutex<StreamStats>) {
-    let mut status = stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut status = lock_stream_stats(stats, MutexScope::PreviewStats);
     status.preview.applied_generation = core.applied_generation;
     status.preview.applied_settings = core.applied_settings.clone();
     status.preview.accumulation_ms = core.accumulation_ms;
@@ -396,13 +565,13 @@ fn sync_preview_failure_stats(core: &PreviewStats, stats: &Mutex<StreamStats>) {
 fn sync_preview_skipped_batches(
     pipeline: &mut PreviewPipeline<NativePreviewBackend>,
     stats: &Mutex<StreamStats>,
-) {
-    let skipped = stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .preview
-        .skipped_batches;
+) -> Option<MutexPoison> {
+    let (status, poison) =
+        lock_stream_stats_observable(stats, MutexScope::PreviewStats);
+    let skipped = status.preview.skipped_batches;
+    drop(status);
     pipeline.sync_skipped_batches(skipped);
+    poison
 }
 
 fn handle_preview_output(
@@ -420,7 +589,10 @@ fn handle_preview_output(
             wake_session,
             ..
         } => {
-            sync_preview_application_stats(pipeline.stats(), stats);
+            if let Some(poison) = sync_preview_application_stats(pipeline.stats(), stats) {
+                fail_preview_poison(input, stats, bus, poison);
+                return false;
+            }
             if clear_frame {
                 bus.clear_frame();
             }
@@ -437,7 +609,10 @@ fn handle_preview_output(
             wake_session,
             ..
         } => {
-            sync_preview_application_stats(pipeline.stats(), stats);
+            if let Some(poison) = sync_preview_application_stats(pipeline.stats(), stats) {
+                fail_preview_poison(input, stats, bus, poison);
+                return false;
+            }
             if force_diagnostics {
                 bus.force_diagnostics();
             }
@@ -453,10 +628,9 @@ fn handle_preview_output(
                 pipeline.on_frame_replaced();
             }
             let core = pipeline.stats();
-            {
-                let mut status = stats
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let poison = {
+                let (mut status, poison) =
+                    lock_stream_stats_observable(stats, MutexScope::PreviewStats);
                 status.preview.sequence = core.sequence;
                 status.preview.fps = core.fps;
                 status.preview.processing_ms = core.processing_ms;
@@ -464,6 +638,11 @@ fn handle_preview_output(
                     status.preview.skipped_batches =
                         status.preview.skipped_batches.saturating_add(1);
                 }
+                poison
+            };
+            if let Some(poison) = poison {
+                fail_preview_poison(input, stats, bus, poison);
+                return false;
             }
             bus.request_diagnostics();
             true
@@ -473,6 +652,20 @@ fn handle_preview_output(
             fail_preview_from_failure(input, stats, bus, failure);
             false
         }
+    }
+}
+
+fn check_clock_failure(
+    clock: &MonotonicClock,
+    input: &LatestSlot<PreviewInput>,
+    stats: &Mutex<StreamStats>,
+    bus: &OutputBus,
+) -> bool {
+    if let Some(error) = clock.take_failure() {
+        fail_preview_from_failure(input, stats, bus, preview_clock_failure(error));
+        true
+    } else {
+        false
     }
 }
 
@@ -511,33 +704,69 @@ pub(super) fn preview_worker(
         };
     loop {
         let work = match pipeline.worker_deadline() {
-            Some(deadline) => {
-                let timeout = clock
-                    .instant_at(deadline)
-                    .saturating_duration_since(Instant::now());
-                input.wait_take_timeout(timeout)
-            }
+            Some(deadline) => match clock.instant_at(deadline) {
+                Ok(deadline) => {
+                    let timeout = deadline.saturating_duration_since(Instant::now());
+                    input.wait_take_timeout(timeout)
+                }
+                Err(error) => {
+                    fail_preview_from_failure(&input, &stats, &bus, preview_clock_failure(error));
+                    return;
+                }
+            },
             None => input.wait_take(),
         };
-        if work.is_none() && input.counters().closed {
-            break;
+        if let Some(poison) = input.take_poison() {
+            fail_preview_poison(&input, &stats, &bus, poison);
+            return;
+        }
+        if check_clock_failure(&clock, &input, &stats, &bus) {
+            return;
+        }
+        if work.is_none() {
+            let closed = input.counters().closed;
+            if let Some(poison) = input.take_poison() {
+                fail_preview_poison(&input, &stats, &bus, poison);
+                return;
+            }
+            if closed {
+                break;
+            }
         }
         match work {
             Some(work) => {
-                sync_preview_skipped_batches(&mut pipeline, &stats);
+                if let Some(poison) = sync_preview_skipped_batches(&mut pipeline, &stats) {
+                    fail_preview_poison(&input, &stats, &bus, poison);
+                    return;
+                }
                 let output = pipeline.worker_step_with(Some(work.into_core()), || clock.now());
+                if check_clock_failure(&clock, &input, &stats, &bus) {
+                    return;
+                }
                 if !handle_preview_output(&mut pipeline, &input, &stats, &bus, output) {
                     return;
                 }
-                sync_preview_skipped_batches(&mut pipeline, &stats);
+                if let Some(poison) = sync_preview_skipped_batches(&mut pipeline, &stats) {
+                    fail_preview_poison(&input, &stats, &bus, poison);
+                    return;
+                }
                 let output = pipeline.worker_step_with(None, || clock.now());
+                if check_clock_failure(&clock, &input, &stats, &bus) {
+                    return;
+                }
                 if !handle_preview_output(&mut pipeline, &input, &stats, &bus, output) {
                     return;
                 }
             }
             None => {
-                sync_preview_skipped_batches(&mut pipeline, &stats);
+                if let Some(poison) = sync_preview_skipped_batches(&mut pipeline, &stats) {
+                    fail_preview_poison(&input, &stats, &bus, poison);
+                    return;
+                }
                 let output = pipeline.worker_step_with(None, || clock.now());
+                if check_clock_failure(&clock, &input, &stats, &bus) {
+                    return;
+                }
                 if !handle_preview_output(&mut pipeline, &input, &stats, &bus, output) {
                     return;
                 }
@@ -558,15 +787,46 @@ pub(super) fn update_preview_slot(
         settings: settings.clone(),
     };
     let result = slot.publish(input);
-    if matches!(
-        PreviewCore::submit_outcome(&result),
-        PreviewSubmitOutcome::Replaced
-    ) {
-        stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .preview
-            .skipped_batches += 1;
-        bus.request_diagnostics();
+    let outcome = PreviewCore::submit_outcome(&result);
+    match result {
+        Ok(_) => {
+            if matches!(outcome, PreviewSubmitOutcome::Replaced) {
+                let poison = {
+                    let (mut status, poison) =
+                        lock_stream_stats_observable(stats, MutexScope::PreviewStats);
+                    status.preview.skipped_batches =
+                        status.preview.skipped_batches.saturating_add(1);
+                    poison
+                };
+                if let Some(poison) = poison {
+                    fail_preview_poison(slot, stats, bus, poison);
+                    return;
+                }
+                bus.request_diagnostics();
+            }
+        }
+        Err(error) => {
+            if let Some(poison) = slot.take_poison() {
+                fail_preview_poison(slot, stats, bus, poison);
+                return;
+            }
+            let closed = matches!(error, SlotError::Closed);
+            let failure = preview_slot_failure(error);
+            if closed {
+                let (already_latched, poison) = {
+                    let (status, poison) =
+                        lock_stream_stats_observable(stats, MutexScope::PreviewStats);
+                    (status.preview.failure.is_some(), poison)
+                };
+                if let Some(poison) = poison {
+                    fail_preview_poison(slot, stats, bus, poison);
+                    return;
+                }
+                if already_latched {
+                    return;
+                }
+            }
+            fail_preview_from_failure(slot, stats, bus, failure);
+        }
     }
 }

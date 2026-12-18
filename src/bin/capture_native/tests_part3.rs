@@ -979,10 +979,14 @@ fn real_writer_failure_latches_admission_and_reports_one_cause() {
     let (retained, report) = queue.latch_failure("later submission failed".into());
     assert_eq!(retained, failure);
     assert!(!report);
-    assert_eq!(
-        queue.push_batch(oversized_for_queue_batch(1)).unwrap_err(),
-        failure
-    );
+    let admission_error = queue
+        .push_batch(oversized_for_queue_batch(1))
+        .unwrap_err();
+    assert!(matches!(
+        &admission_error,
+        native_acquisition::QueueError::ReportedFailure { message } if message == &failure
+    ));
+    assert_eq!(admission_error.to_string(), failure);
     assert!(
         queue
             .push_control(unavailable_recording_start(path.clone()))

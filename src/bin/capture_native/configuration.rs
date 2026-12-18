@@ -11,12 +11,13 @@ use native_stream_types::recording_provenance::{
 
 use super::{
     hot_pixel::{HotPixelRecordingEvidence, hot_pixel_baseline_metadata},
+    mutex_poison::MutexScope,
     native_configuration,
     output::{
         OutputBus, configuration_state_packet, publish_configuration_state,
         publish_configuration_state_or_report, publish_error, sha256_hex,
     },
-    state::StreamStats,
+    state::{StreamStats, lock_stream_stats_observable, publish_lock_poison},
 };
 
 pub(super) use native_acquisition::{
@@ -36,16 +37,22 @@ pub(super) fn reconcile_display_configuration_runtime(
     if !runtime.pending_display.is_pending() {
         return Ok(());
     }
-    let (applied_generation, applied_settings, error) = {
-        let status = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let ((applied_generation, applied_settings, error), poison) = {
+        let (status, poison) =
+            lock_stream_stats_observable(stats, MutexScope::ConfigurationStats);
         (
-            status.preview.applied_generation,
-            status.preview.applied_settings.clone(),
-            status.preview.error.clone(),
+            (
+                status.preview.applied_generation,
+                status.preview.applied_settings.clone(),
+                status.preview.error.clone(),
+            ),
+            poison,
         )
     };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+        return Err(poison.to_string());
+    }
     if let Some(response) = runtime.reconcile_display_response(
         applied_generation,
         applied_settings.as_ref(),

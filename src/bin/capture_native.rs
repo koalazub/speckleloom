@@ -39,6 +39,8 @@ mod entry;
 mod hot_pixel;
 #[path = "capture_native/interrupts.rs"]
 mod interrupts;
+#[path = "capture_native/mutex_poison.rs"]
+mod mutex_poison;
 #[path = "capture_native/output.rs"]
 mod output;
 #[path = "capture_native/preview.rs"]

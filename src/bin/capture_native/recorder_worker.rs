@@ -12,7 +12,8 @@ use native_stream_types::NativeDeviceInfo;
 use super::{
     camera_configuration::{CameraConfigurationState, SensorCall, recording_start_configuration},
     hot_pixel::HotPixelRecordingEvidence,
-    output::OutputBus,
+    mutex_poison::MutexScope,
+    output::{OutputBus, publish_error},
     preview::{LatestSlot, PreviewInput, PreviewSettings, update_preview_slot},
     raw_recording::{
         PiezoSpoolWriter, RawAbort, RawRecordingPreparation, RawRecordingRequest, apply_raw_stop,
@@ -27,8 +28,9 @@ use super::{
     runtime::RecordingRuntime,
     state::{
         DerivedMcapPhase, DerivedMcapStats, RawTrialPhase, RawTrialState, RecordingStats,
-        StreamStats, copy_recording_progress, publish_recording_failure, raw_trial_snapshot,
-        recording_finish, recording_raw_phase, update_recording_stats,
+        StreamStats, copy_recording_progress, lock_stream_stats, lock_stream_stats_observable,
+        publish_lock_poison, publish_recording_failure, raw_trial_snapshot, recording_finish,
+        recording_raw_phase, update_recording_stats,
     },
 };
 
@@ -112,35 +114,52 @@ pub(super) fn finish_recording(
             bus.force_diagnostics();
         }
     }
-    let completed_path = {
-        let stats = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (completed_path, poison) = {
+        let (stats, poison) =
+            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let raw_phase = stats.recording.raw.phase();
         let remove =
             stats.recording.derived.is_complete() || raw_phase == RawTrialPhase::Incomplete;
-        stats.recording.path.clone().filter(|_| remove)
+        (stats.recording.path.clone().filter(|_| remove), poison)
     };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+        bus.force_diagnostics();
+        return;
+    }
     if let Some(path) = completed_path {
-        remove_piezo_spool(Path::new(&path));
+        if let Err(error) = remove_piezo_spool(Path::new(&path)) {
+            publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
+        }
     }
 }
 
-fn cleanup_irrecoverable_piezo_spool(stats: &Arc<Mutex<StreamStats>>) {
-    let path = {
-        let stats = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+fn cleanup_irrecoverable_piezo_spool(
+    stats: &Arc<Mutex<StreamStats>>,
+    bus: &OutputBus,
+) {
+    let (path, poison) = {
+        let (stats, poison) =
+            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let raw_phase = stats.recording.raw.phase();
         let remove =
             stats.recording.derived.is_complete() || raw_phase == RawTrialPhase::Incomplete;
-        if !remove {
-            return;
-        }
-        stats.recording.path.clone()
+        let path = if remove {
+            stats.recording.path.clone()
+        } else {
+            None
+        };
+        (path, poison)
     };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+        bus.force_diagnostics();
+        return;
+    }
     if let Some(path) = path {
-        remove_piezo_spool(Path::new(&path));
+        if let Err(error) = remove_piezo_spool(Path::new(&path)) {
+            publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
+        }
     }
 }
 
@@ -207,9 +226,8 @@ fn record_piezo_spool_failure(
         RawTrialPhase::Complete => {
             *derived_suspended = true;
             {
-                let mut stats = stats
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mut stats, poison) =
+                    lock_stream_stats_observable(stats, MutexScope::RecordingStats);
                 stats
                     .recording
                     .raw
@@ -218,6 +236,10 @@ fn record_piezo_spool_failure(
                         wire::RecordingOutcome::FailedIncomplete,
                         message.clone(),
                     ));
+                drop(stats);
+                if let Some(poison) = poison {
+                    publish_lock_poison(bus, &poison);
+                }
             }
             update_recording_stats(stats, bus, |recording| {
                 recording.note_derived_failure(failure.clone());
@@ -322,9 +344,7 @@ pub(super) fn recorder_worker(
                 raw_piezo_epoch = None;
                 spool_failure = None;
                 if queue.admission_failure().is_some()
-                    && stats
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    && lock_stream_stats(&stats, MutexScope::RecordingStats)
                         .recording
                         .phase()
                         == wire::RecordingPhase::Failed
@@ -349,7 +369,13 @@ pub(super) fn recorder_worker(
                             derived_suspended = true;
                             spool_failure = Some(failure);
                             queue.request_raw_fatal_failure(error);
-                            remove_piezo_spool(&path);
+                            if let Err(cleanup_error) = remove_piezo_spool(&path) {
+                                publish_error(
+                                    &bus,
+                                    DiagnosticCategory::PiezoSpool,
+                                    &cleanup_error,
+                                );
+                            }
                             drop(configuration);
                             drop(path);
                             queue.complete_start_operation(false);
@@ -417,7 +443,13 @@ pub(super) fn recorder_worker(
                             derived_suspended = true;
                         } else {
                             if let Some(spool) = piezo_spool.take() {
-                                let _ = spool.discard();
+                                if let Err(cleanup_error) = spool.discard() {
+                                    publish_recording_failure(
+                                        &bus,
+                                        DiagnosticCategory::PiezoSpool,
+                                        &cleanup_error,
+                                    );
+                                }
                             }
                             if report {
                                 publish_recording_failure(&bus, failure.category(), &message);
@@ -628,9 +660,7 @@ pub(super) fn recorder_worker(
                 }
                 if recorder.is_none() {
                     let raw_state = recording_raw_phase(&stats);
-                    let derived_unavailable = stats
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    let derived_unavailable = lock_stream_stats(&stats, MutexScope::RecordingStats)
                         .recording
                         .derived
                         .is_unavailable();
@@ -640,7 +670,7 @@ pub(super) fn recorder_worker(
                         continue;
                     }
                     if queue.admission_failure().is_some() || raw_state != RawTrialPhase::Absent {
-                        cleanup_irrecoverable_piezo_spool(&stats);
+                        cleanup_irrecoverable_piezo_spool(&stats, &bus);
                         queue.complete_control_operation();
                         continue;
                     }
@@ -665,9 +695,7 @@ pub(super) fn recorder_worker(
                 }
                 if recorder.is_none() {
                     if recording_raw_phase(&stats) == RawTrialPhase::Incomplete {
-                        let category = stats
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        let category = lock_stream_stats(&stats, MutexScope::RecordingStats)
                             .recording
                             .raw
                             .failure()
@@ -679,7 +707,7 @@ pub(super) fn recorder_worker(
                             &message,
                         );
                     }
-                    cleanup_irrecoverable_piezo_spool(&stats);
+                    cleanup_irrecoverable_piezo_spool(&stats, &bus);
                 } else {
                     let failure = DerivedOutputFailure::finish(error);
                     let prior_failure = Some(match spool_failure.take() {
@@ -702,16 +730,14 @@ pub(super) fn recorder_worker(
                 }
                 if recorder.is_none() {
                     let raw_state = recording_raw_phase(&stats);
-                    let derived_unavailable = stats
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    let derived_unavailable = lock_stream_stats(&stats, MutexScope::RecordingStats)
                         .recording
                         .derived
                         .is_unavailable();
                     if raw_state == RawTrialPhase::Complete && derived_unavailable {
                         complete_derived_recovery(&stats, &bus);
                     } else {
-                        cleanup_irrecoverable_piezo_spool(&stats);
+                        cleanup_irrecoverable_piezo_spool(&stats, &bus);
                     }
                 } else {
                     let prior_failure = queue_stop_failure(&queue, &spool_failure);
@@ -749,9 +775,7 @@ pub(super) fn reject_recording_start(
 ) -> Result<(), String> {
     let pending_control = queue.has_pending_control_operations();
     {
-        let mut stats = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stats = lock_stream_stats(stats, MutexScope::RecordingStats);
         if !recording_requested
             && !pending_control
             && matches!(
@@ -822,12 +846,20 @@ impl RecordingStart<'_> {
         context: &recording_context::RecordingContext,
     ) -> Result<(), RecordingStartFailure> {
         let admission = (|| {
-            let phase = self
-                .stats
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recording
-                .phase();
+            let (phase, poison) = {
+                let (stats, poison) = lock_stream_stats_observable(
+                    self.stats,
+                    MutexScope::RecordingStats,
+                );
+                (stats.recording.phase(), poison)
+            };
+            if let Some(poison) = poison {
+                publish_lock_poison(self.bus, &poison);
+                return Err(RecordingStartFailure::new(
+                    RecordingStartFailureKind::CaptureAdmission,
+                    poison.to_string(),
+                ));
+            }
             if let Some(reason) = super::camera_configuration::camera_reopen_block_reason(
                 self.pending_sensor.is_pending(),
                 self.recording.is_requested(),
@@ -927,7 +959,13 @@ impl RecordingStart<'_> {
                 Ok(session) => session,
                 Err(error) => {
                     drop(reservation);
-                    remove_piezo_spool(path);
+                    if let Err(cleanup_error) = remove_piezo_spool(path) {
+                        publish_error(
+                            self.bus,
+                            DiagnosticCategory::PiezoSpool,
+                            &cleanup_error,
+                        );
+                    }
                     return Err(RecordingStartFailure::new(
                         RecordingStartFailureKind::RawEvidence,
                         format!("could not create raw EVT3 evidence: {error}"),
@@ -947,7 +985,13 @@ impl RecordingStart<'_> {
                     );
                     let report = stop.finish();
                     apply_raw_stop(&report, self.stats, self.bus);
-                    remove_piezo_spool(path);
+                    if let Err(cleanup_error) = remove_piezo_spool(path) {
+                        publish_error(
+                            self.bus,
+                            DiagnosticCategory::PiezoSpool,
+                            &cleanup_error,
+                        );
+                    }
                     return Err(RecordingStartFailure::new(
                         RecordingStartFailureKind::RawEvidence,
                         format!("could not install the raw EVT3 block sink: {error}"),
@@ -964,7 +1008,13 @@ impl RecordingStart<'_> {
                 );
                 let report = stop.finish();
                 apply_raw_stop(&report, self.stats, self.bus);
-                remove_piezo_spool(path);
+                if let Err(cleanup_error) = remove_piezo_spool(path) {
+                    publish_error(
+                        self.bus,
+                        DiagnosticCategory::PiezoSpool,
+                        &cleanup_error,
+                    );
+                }
                 return Err(RecordingStartFailure::new(
                     RecordingStartFailureKind::RawEvidence,
                     format!("could not create raw EVT3 evidence: {error}"),
@@ -993,7 +1043,13 @@ impl RecordingStart<'_> {
                 );
                 let report = stop.finish();
                 apply_raw_stop(&report, self.stats, self.bus);
-                remove_piezo_spool(path);
+                if let Err(cleanup_error) = remove_piezo_spool(path) {
+                    publish_error(
+                        self.bus,
+                        DiagnosticCategory::PiezoSpool,
+                        &cleanup_error,
+                    );
+                }
                 return Err(RecordingStartFailure::new(
                     RecordingStartFailureKind::DerivedStart,
                     format!(
@@ -1130,5 +1186,8 @@ pub(super) fn queue_recording_start_with_context_and_evidence(
         context,
         hot_pixel,
     )?;
-    queue.push_control(RecorderInput::Start(path.to_path_buf(), snapshot))
+    match queue.push_control(RecorderInput::Start(path.to_path_buf(), snapshot)) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
 }

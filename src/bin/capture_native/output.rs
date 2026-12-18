@@ -20,6 +20,7 @@ use native_stream_types::NativeDeviceInfo;
 use sha2::{Digest, Sha256};
 
 use super::{
+    mutex_poison::{MutexPoison, MutexScope, lock_recovering, wait_recovering, wait_timeout_recovering},
     rate_window::representative_window_report,
     recorder_queue::RecorderQueue,
     state::{StreamStats, recording_report},
@@ -221,10 +222,19 @@ impl Default for OutputBus {
 }
 
 impl OutputBus {
+    fn latch_state_poison(&self, state: &mut OutputBusState, poison: MutexPoison) {
+        state.core.fail_output(CoreOutputFailure::Write {
+            detail: poison.to_string(),
+        });
+        self.changed.notify_all();
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, OutputBusState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let (mut state, poison) = lock_recovering(&self.state, MutexScope::OutputBus);
+        if let Some(poison) = poison {
+            self.latch_state_poison(&mut state, poison);
+        }
+        state
     }
 
     fn monotonic_at(&self, now: Instant) -> MonoTime {
@@ -246,10 +256,14 @@ impl OutputBus {
     }
 
     pub(super) fn set_wake(&self, wake: super::SessionWake) {
-        *self
-            .wake
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(wake);
+        let (mut slot, poison) = lock_recovering(&self.wake, MutexScope::OutputWake);
+        *slot = Some(wake);
+        drop(slot);
+        if let Some(poison) = poison {
+            self.fail_output(OutputFailure::Write {
+                detail: poison.to_string(),
+            });
+        }
     }
 
     pub(super) fn set_session_generation(&self, generation: u64) {
@@ -264,11 +278,14 @@ impl OutputBus {
     }
 
     pub(super) fn wake_session(&self) {
-        let wake = self
-            .wake
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let (wake_guard, poison) = lock_recovering(&self.wake, MutexScope::OutputWake);
+        let wake = wake_guard.clone();
+        drop(wake_guard);
+        if let Some(poison) = poison {
+            self.fail_output(OutputFailure::Write {
+                detail: poison.to_string(),
+            });
+        }
         if let Some(wake) = wake {
             wake();
         }
@@ -432,21 +449,36 @@ impl OutputBus {
                 return None;
             }
             let deadline = state.core.next_deadline(now);
-            state = match deadline {
+            match deadline {
                 Some(deadline) => {
                     let timeout = self
                         .instant_at(deadline)
                         .saturating_duration_since(Instant::now());
-                    self.changed
-                        .wait_timeout(state, timeout)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .0
+                    let (next_state, _, poison) = wait_timeout_recovering(
+                        &self.state,
+                        &self.changed,
+                        state,
+                        timeout,
+                        MutexScope::OutputBus,
+                    );
+                    state = next_state;
+                    if let Some(poison) = poison {
+                        self.latch_state_poison(&mut state, poison);
+                    }
                 }
-                None => self
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            };
+                None => {
+                    let (next_state, poison) = wait_recovering(
+                        &self.state,
+                        &self.changed,
+                        state,
+                        MutexScope::OutputBus,
+                    );
+                    state = next_state;
+                    if let Some(poison) = poison {
+                        self.latch_state_poison(&mut state, poison);
+                    }
+                }
+            }
         }
     }
 
@@ -474,11 +506,17 @@ impl OutputBus {
                 }
             }
             let remaining = wake_at.saturating_duration_since(now_instant);
-            let (next_state, _) = self
-                .changed
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (next_state, _, poison) = wait_timeout_recovering(
+                &self.state,
+                &self.changed,
+                state,
+                remaining,
+                MutexScope::OutputBus,
+            );
             state = next_state;
+            if let Some(poison) = poison {
+                self.latch_state_poison(&mut state, poison);
+            }
         }
     }
 
@@ -653,7 +691,13 @@ pub(super) fn write_output_packet(
                 "native protocol output stalled",
             ));
         }
-        let written = match unix_lifecycle::write_descriptor(fd, &packet[offset..]) {
+        let remaining_packet = packet.get(offset..).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "native protocol output offset exceeded packet length",
+            )
+        })?;
+        let written = match unix_lifecycle::write_descriptor(fd, remaining_packet) {
             Ok(written) => written,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -702,19 +746,24 @@ pub(super) fn output_writer(
                 let packet = match item {
                     OutputItem::Packet(packet) => packet,
                     OutputItem::Diagnostics(ticket) => {
-                        let packet = {
-                            let snapshot = stats
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let (packet, poison) = {
+                            let (snapshot, poison) = super::state::lock_stream_stats_observable(
+                                &stats,
+                                MutexScope::EntryStats,
+                            );
                             let (generation, sequence) = bus.next_diagnostic_tag();
-                            diagnostics_packet(
+                            let packet = diagnostics_packet(
                                 &snapshot,
                                 recorder_queue.pending_bytes(),
                                 generation,
                                 sequence,
                             )
-                            .map_err(io::Error::other)?
+                            .map_err(io::Error::other)?;
+                            (packet, poison)
                         };
+                        if let Some(poison) = poison {
+                            super::state::publish_lock_poison(&bus, &poison);
+                        }
                         bus.complete_diagnostics(ticket);
                         packet
                     }
@@ -827,7 +876,10 @@ mod tests {
         assert!(error.contains("recording_stop"), "{error}");
         assert!(error.contains("stop failed"), "{error}");
         assert_eq!(bus.lifecycle(), QueueLifecycle::Closed);
-        assert!(bus.publish_critical(vec![1, 2, 3, 4, 5, 6, 7, 8]).is_err());
+        let error = bus
+            .publish_critical(vec![1, 2, 3, 4, 5, 6, 7, 8])
+            .expect_err("closed output rejected packet");
+        assert!(error.contains("closed"), "{error}");
     }
 
     #[test]

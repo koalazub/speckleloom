@@ -19,6 +19,7 @@ use super::{
     camera_session::{CameraSession, NativeWorkerFailure},
     control::{WorkerCommand, start_control_reader},
     hot_pixel::HotPixelRuntime,
+    mutex_poison::{MutexScope, lock_recovering},
     native_cleanup_owner, native_configuration, native_rerun,
     output::{
         OutputBus, device_capabilities_packet, publish_configuration_state, publish_error,
@@ -32,7 +33,8 @@ use super::{
     rerun::{NativeRerunLifecycle, ViewerDeployment, handle_rerun_command, reap_native_rerun},
     runtime::RecordingRuntime,
     state::{
-        StreamStats, recording_summary_text, reset_acquisition_stats_for_reopen,
+        StreamStats, lock_stream_stats, lock_stream_stats_observable, publish_lock_poison,
+        recording_summary_text, reset_acquisition_stats_for_reopen,
         update_visualization_snapshot,
     },
 };
@@ -205,7 +207,11 @@ impl CommandContext<'_> {
                 } else {
                     self.recording.deactivate_request();
                     if let Err(error) = self.recorder_queue.push_control(RecorderInput::Stop) {
-                        publish_error(self.bus, DiagnosticCategory::RecordingStop, &error);
+                        publish_error(
+                            self.bus,
+                            DiagnosticCategory::RecordingStop,
+                            &error.to_string(),
+                        );
                     }
                 }
             }
@@ -335,12 +341,15 @@ impl CommandContext<'_> {
             );
             return Ok(CommandAction::Continue);
         };
-        let recording_phase = self
-            .stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .recording
-            .phase();
+        let (recording_phase, poison) = {
+            let (stats, poison) =
+                lock_stream_stats_observable(self.stats, MutexScope::SessionStats);
+            (stats.recording.phase(), poison)
+        };
+        if let Some(poison) = poison {
+            publish_lock_poison(self.bus, &poison);
+            return Err(NativeWorkerFailure::state(poison.to_string()));
+        }
         let pending_recording_control = self.recorder_queue.has_pending_control_operations();
         let display_generation = self.preview_settings.generation.saturating_add(1);
         let decision = self.configuration.apply_request_with_display_generation(
@@ -439,7 +448,13 @@ impl CommandContext<'_> {
                     match native_configuration::native_sensor_configuration(&request.requested) {
                         Ok(sensor) => sensor,
                         Err(error) => {
-                            let _ = self.configuration.pending_sensor.take_pending();
+                            if self.configuration.pending_sensor.take_pending().is_none() {
+                                publish_error(
+                                    self.bus,
+                                    DiagnosticCategory::ConfigurationSubmission,
+                                    "registered configuration request was missing",
+                                );
+                            }
                             let rejected =
                                 native_configuration::rejected_state(request, &previous, error);
                             publish_configuration_state(self.bus, &rejected)?;
@@ -547,7 +562,10 @@ impl CommandContext<'_> {
                 .replace_failure(NativeWorkerFailure::categorized(category, message));
             return Ok(CommandAction::ExitCameraLoop);
         }
-        self.camera_session.wake_cancel();
+        if let Err(poison) = self.camera_session.wake_cancel() {
+            publish_lock_poison(self.bus, &poison);
+            return Err(NativeWorkerFailure::state(poison.to_string()));
+        }
         let reopened_state = match native_configuration::reopened_configuration_state(
             self.camera_session.camera()?,
             &previous,
@@ -606,17 +624,24 @@ pub(super) fn run_camera(
     let geometry = match info.sensor_geometry() {
         Ok(geometry) => geometry,
         Err(error) => {
-            let _ = native_cleanup_owner::begin_cleanup();
-            return Err(format!("camera reported invalid sensor dimensions: {error}").into());
+            let mut message = format!("camera reported invalid sensor dimensions: {error}");
+            if let Err(cleanup_error) = native_cleanup_owner::begin_cleanup() {
+                message = format!("{message}; {cleanup_error}");
+            }
+            return Err(message.into());
         }
     };
     let transport_telemetry = camera_session.camera()?.transport_telemetry_handle();
     let preview_slot = Arc::new(LatestSlot::new());
     {
-        let mut status = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut status, poison) =
+            lock_stream_stats_observable(&stats, MutexScope::SessionStats);
         status.preview.accumulation_ms = accumulation_ms;
+        drop(status);
+        if let Some(poison) = poison {
+            publish_lock_poison(&bus, &poison);
+            return Err(NativeWorkerFailure::state(poison.to_string()));
+        }
     }
     let preview_thread = {
         let input = Arc::clone(&preview_slot);
@@ -642,11 +667,16 @@ pub(super) fn run_camera(
     let mut configuration = ConfigurationRuntime::default();
     let mut recording_capabilities_packet = None;
     let camera_cancel = camera_session.cancel_handle();
+    let wake_bus = Arc::clone(&bus);
     let wake: super::SessionWake = Arc::new(move || {
-        camera_cancel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .wake();
+        let (cancel, poison) =
+            lock_recovering(&camera_cancel, MutexScope::CameraCancel);
+        cancel.wake();
+        drop(cancel);
+        if let Some(poison) = poison {
+            publish_lock_poison(&wake_bus, &poison);
+            wake_bus.force_diagnostics();
+        }
     });
     bus.set_wake(Arc::clone(&wake));
     interrupts.set_wake(Arc::clone(&wake));
@@ -710,9 +740,7 @@ pub(super) fn run_camera(
                 status.replace_failure(NativeWorkerFailure::state(error));
             }
             if recorder_queue.admission_failure().is_some()
-                || stats
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                || lock_stream_stats(&stats, MutexScope::SessionStats)
                     .recording
                     .derived
                     .is_unavailable()
@@ -819,6 +847,11 @@ pub(super) fn run_camera(
             if status.is_stopping() {
                 break;
             }
+            if let Some(poison) = interrupts.take_poison() {
+                publish_lock_poison(&bus, &poison);
+                status.replace_failure(NativeWorkerFailure::state(poison.to_string()));
+                break;
+            }
             if interrupts.take_interrupted() {
                 status = SessionStatus::Shutdown;
                 break;
@@ -901,7 +934,7 @@ pub(super) fn run_camera(
     })();
 
     if let Err(error) = hot_pixel.cancel(&bus) {
-        status.record_failure(NativeWorkerFailure::state(error));
+        status.record_failure(NativeWorkerFailure::state(error.to_string()));
     }
     if let Err(error) = native_cleanup_owner::begin_cleanup() {
         status.record_failure(error.into());
@@ -910,7 +943,10 @@ pub(super) fn run_camera(
         status.replace_failure(error);
     }
     publish_pending_failures(&mut configuration, &bus);
-    camera_session.interrupt_cancel();
+    if let Err(poison) = camera_session.interrupt_cancel() {
+        publish_lock_poison(&bus, &poison);
+        status.record_failure(NativeWorkerFailure::state(poison.to_string()));
+    }
     let rerun_cleanup = rerun_lifecycle.session.take().map(|session| {
         session.request_shutdown();
         let stopping = session.snapshot();
@@ -948,25 +984,32 @@ pub(super) fn run_camera(
                 "capture stopped before the raw EVT3 evidence completion marker was written".into(),
             ),
         };
-        recording.abort_active_raw_for_shutdown(camera_session.camera().ok(), abort, &stats, &bus)
+        let camera = match camera_session.camera() {
+            Ok(camera) => Some(camera),
+            Err(error) => {
+                status.record_failure(error);
+                None
+            }
+        };
+        recording.abort_active_raw_for_shutdown(camera, abort, &stats, &bus)
     };
     let recorder_error = raw_shutdown_failure
         .or(raw_join_failure)
         .map(|failure| failure.message().to_owned())
         .or_else(|| status.failure_message());
     if let Err(error) = workers.finish(recorder_error) {
-        status.record_failure(error.into());
+        status.record_failure(NativeWorkerFailure::state(error.to_string()));
     }
     drop(camera_session);
-    eprintln!(
-        "NATIVE_RECORDING {}",
-        recording_summary_text(
-            &stats
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recording
-        )
-    );
+    let (recording_summary, recording_poison) = {
+        let (stats, poison) =
+            lock_stream_stats_observable(&stats, MutexScope::SessionStats);
+        (recording_summary_text(&stats.recording), poison)
+    };
+    if let Some(poison) = recording_poison {
+        publish_lock_poison(&bus, &poison);
+    }
+    eprintln!("NATIVE_RECORDING {recording_summary}");
     eprintln!(
         "NATIVE_TRANSPORT {}",
         transport_summary_text(
@@ -989,11 +1032,8 @@ pub(super) fn run_camera(
         }
         update_visualization_snapshot(&stats, &bus, &finished);
     }
-    let total_events = stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .acquisition
-        .total_events;
+    let total_events =
+        lock_stream_stats(&stats, MutexScope::SessionStats).acquisition.total_events;
     match status {
         SessionStatus::Failed(failure) => Err(failure),
         SessionStatus::Running | SessionStatus::Shutdown => Ok(total_events),

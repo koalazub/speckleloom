@@ -98,6 +98,7 @@ impl RawFinalizeFailure {
             | RawFinalizeFailureKind::SinkDetached
             | RawFinalizeFailureKind::WriterUnavailable
             | RawFinalizeFailureKind::IncompleteEvidence
+            | RawFinalizeFailureKind::MissingEvidencePath
             | RawFinalizeFailureKind::FinalizationPanic
             | RawFinalizeFailureKind::PiezoSpool => DiagnosticCategory::RecordingRawFinalize,
         }

@@ -564,62 +564,124 @@ fn preview_parity_batch(start_us: u64) -> NativeBatch {
     }
 }
 
-fn wait_preview_frame_packet(bus: &OutputBus) -> Vec<u8> {
+#[derive(Debug)]
+enum PreviewParityError {
+    Timeout(&'static str),
+    Protocol(String),
+    PreviewFailed(String),
+    WorkerPanicked,
+    MutexPoisoned,
+    Unexpected(String),
+}
+
+impl std::fmt::Display for PreviewParityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout(label) => write!(formatter, "timed out waiting for {label}"),
+            Self::Protocol(message) => write!(formatter, "invalid preview protocol: {message}"),
+            Self::PreviewFailed(message) => write!(formatter, "preview failed: {message}"),
+            Self::WorkerPanicked => formatter.write_str("preview worker panicked"),
+            Self::MutexPoisoned => formatter.write_str("preview test mutex was poisoned"),
+            Self::Unexpected(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PreviewParityError {}
+
+fn preview_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+fn decode_preview_packet(packet: &[u8]) -> Result<wire::Envelope<'_>, PreviewParityError> {
+    wire::size_prefixed_root_as_envelope_with_opts(
+        &flatbuffers::VerifierOptions::default(),
+        packet,
+    )
+    .map_err(|error| PreviewParityError::Protocol(error.to_string()))
+}
+
+fn lock_preview_stats(
+    stats: &Mutex<StreamStats>,
+) -> Result<std::sync::MutexGuard<'_, StreamStats>, PreviewParityError> {
+    match stats.lock() {
+        Ok(guard) => Ok(guard),
+        Err(_) => Err(PreviewParityError::MutexPoisoned),
+    }
+}
+
+fn join_preview_worker(worker: thread::JoinHandle<()>) -> Result<(), PreviewParityError> {
+    match worker.join() {
+        Ok(()) => Ok(()),
+        Err(_) => Err(PreviewParityError::WorkerPanicked),
+    }
+}
+
+fn wait_preview_packet(
+    bus: &OutputBus,
+    expect_frame: bool,
+) -> Result<Vec<u8>, PreviewParityError> {
+    let label = if expect_frame {
+        "preview frame packet"
+    } else {
+        "preview error packet"
+    };
+    let deadline = preview_deadline();
     loop {
-        match bus
-            .wait_next_timeout(Duration::from_secs(5))
-            .expect("preview frame packet")
-        {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PreviewParityError::Timeout(label));
+        }
+        let item = bus
+            .wait_next_timeout(remaining)
+            .ok_or(PreviewParityError::Timeout(label))?;
+        match item {
             OutputItem::Diagnostics(_) => {}
             OutputItem::Packet(packet) => {
-                let is_frame = {
-                    let envelope = packet_envelope(&packet);
-                    if envelope.payload_type() == wire::Payload::SessionError {
+                let envelope = decode_preview_packet(&packet)?;
+                match (envelope.payload_type(), expect_frame) {
+                    (wire::Payload::Frame, true) => return Ok(packet),
+                    (wire::Payload::SessionError, false) => return Ok(packet),
+                    (wire::Payload::SessionError, true) => {
                         let error = envelope
                             .payload_as_session_error()
-                            .expect("preview error payload");
-                        panic!("preview failed: {:?}", error.message());
+                            .ok_or_else(|| {
+                                PreviewParityError::Protocol(
+                                    "session error payload is missing".into(),
+                                )
+                            })?;
+                        return Err(PreviewParityError::PreviewFailed(
+                            error.message().unwrap_or("missing session error message").into(),
+                        ));
                     }
-                    envelope.payload_type() == wire::Payload::Frame
-                };
-                if is_frame {
-                    return packet;
+                    _ => {}
                 }
             }
         }
     }
 }
 
-fn wait_preview_error_packet(bus: &OutputBus) -> Vec<u8> {
-    loop {
-        match bus
-            .wait_next_timeout(Duration::from_secs(5))
-            .expect("preview error packet")
-        {
-            OutputItem::Diagnostics(_) => {}
-            OutputItem::Packet(packet) => {
-                let is_error =
-                    packet_envelope(&packet).payload_type() == wire::Payload::SessionError;
-                if is_error {
-                    return packet;
-                }
-            }
-        }
-    }
+fn wait_preview_frame_packet(bus: &OutputBus) -> Result<Vec<u8>, PreviewParityError> {
+    wait_preview_packet(bus, true)
+}
+
+fn wait_preview_error_packet(bus: &OutputBus) -> Result<Vec<u8>, PreviewParityError> {
+    wait_preview_packet(bus, false)
 }
 
 #[test]
-fn preview_worker_matches_core_pipeline_for_frames_and_settings() {
+fn preview_worker_matches_core_pipeline_for_frames_and_settings(
+) -> Result<(), Box<dyn std::error::Error>> {
     use native_acquisition::{MonoTime, PreviewPipeline, PreviewWorkerOutput};
 
-    let geometry = SensorGeometry::new(8, 8).unwrap();
+    let geometry = SensorGeometry::new(8, 8)?;
     let initial = preview_parity_settings(50, 120, 0);
     let applied = preview_parity_settings(25, 60, 1);
     let batch = Arc::new(preview_parity_batch(0));
 
-    let core_backend = NativePreviewBackend::new(geometry, initial.accumulation_ms).unwrap();
+    let core_backend = NativePreviewBackend::new(geometry, initial.accumulation_ms)?;
     let mut core =
-        PreviewPipeline::new(geometry, initial.clone(), core_backend, MonoTime::ZERO).unwrap();
+        PreviewPipeline::new(geometry, initial.clone(), core_backend, MonoTime::ZERO)?;
     let core_applied = core.worker_step_with(
         Some(native_acquisition::PreviewInput {
             batch: Some(Arc::clone(&batch)),
@@ -638,7 +700,12 @@ fn preview_worker_matches_core_pipeline_for_frames_and_settings() {
     ));
     let core_frame = match core.worker_step_with(None, || MonoTime::ZERO) {
         PreviewWorkerOutput::Frame(frame) => frame,
-        other => panic!("expected core preview frame, got {other:?}"),
+        other => {
+            return Err(PreviewParityError::Unexpected(format!(
+                "expected core preview frame, got {other:?}"
+            ))
+            .into());
+        }
     };
     let core_stats = core.stats().clone();
 
@@ -662,10 +729,10 @@ fn preview_worker_matches_core_pipeline_for_frames_and_settings() {
         })
     };
     update_preview_slot(&input, &stats, &bus, &applied, Some(Arc::clone(&batch)));
-    let production_packet = wait_preview_frame_packet(&bus);
+    let production_packet = wait_preview_frame_packet(&bus)?;
     input.close();
-    worker.join().expect("preview worker exits after close");
-    let production_stats = stats.lock().unwrap();
+    join_preview_worker(worker)?;
+    let production_stats = lock_preview_stats(&stats)?;
 
     assert_eq!(production_packet, core_frame.packet);
     assert_eq!(core_frame.info.sequence, 1);
@@ -701,15 +768,17 @@ fn preview_worker_matches_core_pipeline_for_frames_and_settings() {
     assert_eq!(production_stats.preview.error, core_stats.error);
     assert_eq!(production_stats.preview.fps, core_stats.fps);
     assert!(production_stats.preview.processing_ms >= 0.0);
+    Ok(())
 }
 
 #[test]
-fn preview_worker_matches_core_pipeline_for_pause_and_settings_application() {
+fn preview_worker_matches_core_pipeline_for_pause_and_settings_application(
+) -> Result<(), Box<dyn std::error::Error>> {
     use native_acquisition::{
         MonoTime, PreviewPipeline, PreviewSubmitOutcome, PreviewWorkerOutput,
     };
 
-    let geometry = SensorGeometry::new(8, 8).unwrap();
+    let geometry = SensorGeometry::new(8, 8)?;
     let initial = preview_parity_settings(50, 120, 0);
     let paused = PreviewSettings {
         paused: true,
@@ -717,9 +786,9 @@ fn preview_worker_matches_core_pipeline_for_pause_and_settings_application() {
         ..preview_parity_settings(25, 60, 2)
     };
 
-    let core_backend = NativePreviewBackend::new(geometry, initial.accumulation_ms).unwrap();
+    let core_backend = NativePreviewBackend::new(geometry, initial.accumulation_ms)?;
     let mut core =
-        PreviewPipeline::new(geometry, initial.clone(), core_backend, MonoTime::ZERO).unwrap();
+        PreviewPipeline::new(geometry, initial.clone(), core_backend, MonoTime::ZERO)?;
     assert_eq!(
         core.submit_settings(paused.clone(), MonoTime::ZERO),
         Ok(PreviewSubmitOutcome::Published)
@@ -742,7 +811,7 @@ fn preview_worker_matches_core_pipeline_for_pause_and_settings_application() {
     let bus = Arc::new(OutputBus::default());
     let (sender, receiver) = mpsc::sync_channel(8);
     bus.set_wake(Arc::new(move || {
-        let _ = sender.try_send(());
+        sender.try_send(()).unwrap_or(());
     }));
     let worker = {
         let input = Arc::clone(&input);
@@ -761,17 +830,27 @@ fn preview_worker_matches_core_pipeline_for_pause_and_settings_application() {
         })
     };
     update_preview_slot(&input, &stats, &bus, &paused, None);
+    let deadline = preview_deadline();
     loop {
-        if stats.lock().unwrap().preview.applied_generation == 2 {
+        if lock_preview_stats(&stats)?.preview.applied_generation == 2 {
             break;
         }
-        receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("preview settings application wake");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PreviewParityError::Timeout("preview settings application wake").into());
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(()) => {}
+            Err(_) => {
+                return Err(
+                    PreviewParityError::Timeout("preview settings application wake").into(),
+                );
+            }
+        }
     }
     input.close();
-    worker.join().expect("preview worker exits after close");
-    let production_stats = stats.lock().unwrap();
+    join_preview_worker(worker)?;
+    let production_stats = lock_preview_stats(&stats)?;
 
     assert_eq!(
         production_stats.preview.applied_generation,
@@ -798,13 +877,14 @@ fn preview_worker_matches_core_pipeline_for_pause_and_settings_application() {
         core_stats.display_policy
     );
     assert_eq!(production_stats.preview.error, core_stats.error);
+    Ok(())
 }
 
 #[test]
-fn preview_worker_matches_core_pipeline_failure() {
+fn preview_worker_matches_core_pipeline_failure() -> Result<(), Box<dyn std::error::Error>> {
     use native_acquisition::{MonoTime, PreviewFailureKind, PreviewPipeline, PreviewWorkerOutput};
 
-    let geometry = SensorGeometry::new(8, 8).unwrap();
+    let geometry = SensorGeometry::new(8, 8)?;
     let initial = preview_parity_settings(50, 120, 0);
     let invalid = PreviewSettings {
         accumulation_ms: 0,
@@ -813,9 +893,9 @@ fn preview_worker_matches_core_pipeline_failure() {
         ..preview_parity_settings(0, 120, 1)
     };
 
-    let core_backend = NativePreviewBackend::new(geometry, initial.accumulation_ms).unwrap();
+    let core_backend = NativePreviewBackend::new(geometry, initial.accumulation_ms)?;
     let mut core =
-        PreviewPipeline::new(geometry, initial.clone(), core_backend, MonoTime::ZERO).unwrap();
+        PreviewPipeline::new(geometry, initial.clone(), core_backend, MonoTime::ZERO)?;
     let core_failure = match core.worker_step_with(
         Some(native_acquisition::PreviewInput {
             batch: None,
@@ -824,10 +904,16 @@ fn preview_worker_matches_core_pipeline_failure() {
         || MonoTime::ZERO,
     ) {
         PreviewWorkerOutput::Failed(failure) => failure,
-        other => panic!("expected core preview failure, got {other:?}"),
+        other => {
+            return Err(PreviewParityError::Unexpected(format!(
+                "expected core preview failure, got {other:?}"
+            ))
+            .into());
+        }
     };
-    assert_eq!(core_failure.kind, PreviewFailureKind::Settings);
+    assert_eq!(core_failure.kind(), PreviewFailureKind::Settings);
     assert_eq!(core_failure.category().as_str(), "preview_settings");
+    let core_failure_message = core_failure.message();
 
     let input = Arc::new(LatestSlot::<PreviewInput>::new());
     let stats = Arc::new(Mutex::new(StreamStats::default()));
@@ -849,38 +935,40 @@ fn preview_worker_matches_core_pipeline_failure() {
         })
     };
     update_preview_slot(&input, &stats, &bus, &invalid, None);
-    let packet = wait_preview_error_packet(&bus);
+    let packet = wait_preview_error_packet(&bus)?;
     let closed = input.counters().closed;
-    worker.join().expect("preview worker exits after failure");
+    join_preview_worker(worker)?;
     assert!(closed);
-    let envelope = packet_envelope(&packet);
+    let envelope = decode_preview_packet(&packet)?;
     let error = envelope
         .payload_as_session_error()
-        .expect("preview session error payload");
+        .ok_or_else(|| PreviewParityError::Protocol("preview session error payload missing".into()))?;
     assert_eq!(error.category(), Some(core_failure.category().as_str()));
     assert_eq!(error.category(), Some("preview_settings"));
-    assert_eq!(error.message(), Some(core_failure.message.as_str()));
-    let production_stats = stats.lock().unwrap();
+    assert_eq!(error.message(), Some(core_failure_message.as_str()));
+    let production_stats = lock_preview_stats(&stats)?;
     assert_eq!(
         production_stats.preview.error.as_deref(),
-        Some(core_failure.message.as_str())
+        Some(core_failure_message.as_str())
     );
     assert_eq!(
         core.stats().error.as_deref(),
-        Some(core_failure.message.as_str())
+        Some(core_failure_message.as_str())
     );
     assert_eq!(
         production_stats.preview.accumulation_ms,
         core.stats().accumulation_ms
     );
     assert_eq!(production_stats.preview.paused, core.stats().paused);
+    Ok(())
 }
 
 #[test]
-fn preview_slot_replacement_policy_matches_core_pipeline() {
-    use native_acquisition::{MonoTime, PreviewPipeline, PreviewSubmitOutcome};
+fn preview_slot_replacement_policy_matches_core_pipeline() -> Result<(), Box<dyn std::error::Error>>
+{
+    use native_acquisition::{MonoTime, PreviewPipeline, PreviewSubmitOutcome, SlotError};
 
-    let geometry = SensorGeometry::new(8, 8).unwrap();
+    let geometry = SensorGeometry::new(8, 8)?;
     let initial = preview_parity_settings(50, 120, 0);
     let batch = Arc::new(preview_parity_batch(0));
     let second = Arc::new(preview_parity_batch(2_000));
@@ -892,12 +980,12 @@ fn preview_slot_replacement_policy_matches_core_pipeline() {
     update_preview_slot(&slot, &stats, &bus, &initial, Some(Arc::clone(&second)));
     assert_eq!(slot.counters().publications, 2);
     assert_eq!(slot.counters().replacements, 1);
-    assert_eq!(stats.lock().unwrap().preview.skipped_batches, 1);
+    assert_eq!(lock_preview_stats(&stats)?.preview.skipped_batches, 1);
     assert!(bus.diagnostics_counters().requested >= 1);
 
-    let core_backend = NativePreviewBackend::new(geometry, initial.accumulation_ms).unwrap();
+    let core_backend = NativePreviewBackend::new(geometry, initial.accumulation_ms)?;
     let mut core =
-        PreviewPipeline::new(geometry, initial.clone(), core_backend, MonoTime::ZERO).unwrap();
+        PreviewPipeline::new(geometry, initial.clone(), core_backend, MonoTime::ZERO)?;
     assert_eq!(
         core.submit_batch(Arc::clone(&batch), MonoTime::ZERO),
         PreviewSubmitOutcome::Published
@@ -909,16 +997,517 @@ fn preview_slot_replacement_policy_matches_core_pipeline() {
     assert_eq!(core.stats().skipped_batches, 1);
     assert_eq!(core.slot().counters().replacements, 1);
     assert_eq!(
-        stats.lock().unwrap().preview.skipped_batches,
+        lock_preview_stats(&stats)?.preview.skipped_batches,
         core.stats().skipped_batches
     );
     slot.close();
-    assert!(
-        slot.publish(PreviewInput {
+    let closed = slot
+        .publish(PreviewInput {
             batch: None,
             settings: initial,
         })
-        .is_err()
+        .err()
+        .ok_or_else(|| {
+            PreviewParityError::Unexpected("closed preview slot accepted input".into())
+        })?;
+    assert_eq!(closed, SlotError::Closed);
+    assert!(slot.counters().closed);
+    Ok(())
+}
+
+fn preview_pipeline_batch(event_count: usize, sensor_clock_us: u64) -> NativeBatch {
+    use native_stream_types::NativeEvent;
+
+    NativeBatch {
+        events: (0..event_count)
+            .map(|index| NativeEvent {
+                t_us: sensor_clock_us.saturating_sub(event_count as u64) + index as u64,
+                x: (index % 8) as u16,
+                y: ((index / 8) % 8) as u16,
+                on: index % 2 == 0,
+            })
+            .collect(),
+        triggers: Vec::new(),
+        sensor_clock_us,
+        received_at: Instant::now(),
+        health: None,
+    }
+}
+
+fn poison_preview_test_mutex<T>(mutex: &Mutex<T>) -> Result<(), PreviewParityError> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = match mutex.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::hint::black_box(&guard);
+        std::panic::panic_any("intentional preview test mutex poison");
+    }));
+    match outcome {
+        Ok(()) => Err(PreviewParityError::Unexpected(
+            "preview test mutex was not poisoned".into(),
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+#[test]
+fn preview_slot_rejection_through_camera_pipeline_latches_typed_failure(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use native_acquisition::{PreviewFailureKind, SlotError};
+
+    let stats = Arc::new(Mutex::new(StreamStats::default()));
+    let bus = Arc::new(OutputBus::default());
+    let preview_slot = LatestSlot::<PreviewInput>::with_test_limit(1024);
+    let settings = PreviewSettings::default();
+    let queue = RecorderQueue::new();
+    let mut recording = RecordingRuntime::default();
+    recording.activate_request();
+    let mut last_diagnostic_clock_us = 0;
+    let mut hot_pixel = HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Legacy)?;
+    let batch = Arc::new(preview_pipeline_batch(128, 1_000));
+    assert!(
+        batch
+            .retained_bytes()
+            .saturating_add(std::mem::size_of::<PreviewInput>())
+            > 1024
+    );
+    let progress = crate::acquisition::CameraReadPipeline {
+        stats: &stats,
+        bus: &bus,
+        preview_slot: &preview_slot,
+        preview_settings: &settings,
+        rerun: None,
+        recorder_queue: &queue,
+        recording: &mut recording,
+        last_diagnostic_clock_us: &mut last_diagnostic_clock_us,
+        hot_pixel: &mut hot_pixel,
+    }
+    .route(Ok(NativeCameraRead::Batch(Arc::clone(&batch))))
+    .map_err(|failure| {
+        PreviewParityError::Unexpected(format!(
+            "camera pipeline rejected batch: {}",
+            failure.message
+        ))
+    })?;
+    assert_eq!(progress, CameraReadProgress::Continue);
+    let counters = preview_slot.counters();
+    assert_eq!(counters.rejected, 1);
+    assert!(counters.closed);
+    let (failure_kind, failure_message, recorded_error) = {
+        let status = lock_preview_stats(&stats)?;
+        let failure = status
+            .preview
+            .failure
+            .as_ref()
+            .ok_or_else(|| PreviewParityError::Unexpected("preview failure was not latched".into()))?;
+        (
+            failure.kind(),
+            failure.message(),
+            status.preview.error.clone(),
+        )
+    };
+    assert_eq!(failure_kind, PreviewFailureKind::Slot);
+    let message = recorded_error.ok_or_else(|| {
+        PreviewParityError::Unexpected("preview error text was not latched".into())
+    })?;
+    assert_eq!(message, failure_message);
+    assert!(message.contains("replace-latest slot bound"), "{message}");
+    let failure_source = {
+        let status = lock_preview_stats(&stats)?;
+        status
+            .preview
+            .failure
+            .as_ref()
+            .and_then(|failure| std::error::Error::source(failure))
+            .and_then(|source| source.downcast_ref::<SlotError>())
+            .cloned()
+    };
+    assert!(matches!(failure_source, Some(SlotError::ItemTooLarge { .. })));
+    let packet = wait_preview_error_packet(&bus)?;
+    let envelope = decode_preview_packet(&packet)?;
+    let error = envelope
+        .payload_as_session_error()
+        .ok_or_else(|| PreviewParityError::Protocol("session error payload missing".into()))?;
+    assert_eq!(error.category(), Some("preview_settings"));
+    assert_eq!(error.message(), Some(message.as_str()));
+    let Some(RecorderItem::Input(RecorderInput::Batch(queued))) = queue.wait_pop() else {
+        return Err(PreviewParityError::Unexpected(
+            "camera pipeline did not keep recording the batch".into(),
+        )
+        .into());
+    };
+    assert_eq!(queued.sensor_clock_us, batch.sensor_clock_us);
+    let bytes = queued
+        .retained_bytes()
+        .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
+    queue.complete_batch_operation(bytes);
+    let closed_error = preview_slot
+        .publish(PreviewInput {
+            batch: None,
+            settings,
+        })
+        .err()
+        .ok_or_else(|| {
+            PreviewParityError::Unexpected("closed preview slot accepted input".into())
+        })?;
+    assert_eq!(closed_error, SlotError::Closed);
+    Ok(())
+}
+
+#[test]
+fn closed_preview_slot_through_camera_pipeline_latches_slot_failure_once(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use native_acquisition::PreviewFailureKind;
+
+    let stats = Arc::new(Mutex::new(StreamStats::default()));
+    let bus = Arc::new(OutputBus::default());
+    let preview_slot = LatestSlot::<PreviewInput>::new();
+    preview_slot.close();
+    let settings = PreviewSettings::default();
+    let queue = RecorderQueue::new();
+    let mut recording = RecordingRuntime::default();
+    recording.activate_request();
+    let mut last_diagnostic_clock_us = 0;
+    let mut hot_pixel = HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Legacy)?;
+    let first = Arc::new(preview_pipeline_batch(4, 1_000));
+    let progress = crate::acquisition::CameraReadPipeline {
+        stats: &stats,
+        bus: &bus,
+        preview_slot: &preview_slot,
+        preview_settings: &settings,
+        rerun: None,
+        recorder_queue: &queue,
+        recording: &mut recording,
+        last_diagnostic_clock_us: &mut last_diagnostic_clock_us,
+        hot_pixel: &mut hot_pixel,
+    }
+    .route(Ok(NativeCameraRead::Batch(first)))
+    .map_err(|failure| {
+        PreviewParityError::Unexpected(format!(
+            "camera pipeline rejected batch: {}",
+            failure.message
+        ))
+    })?;
+    assert_eq!(progress, CameraReadProgress::Continue);
+    let first_snapshot = {
+        let status = lock_preview_stats(&stats)?;
+        let failure = status
+            .preview
+            .failure
+            .as_ref()
+            .ok_or_else(|| PreviewParityError::Unexpected("closed slot did not latch".into()))?;
+        let kind = failure.kind();
+        let message = failure.message();
+        let error = status.preview.error.clone();
+        (kind, message, error)
+    };
+    assert_eq!(first_snapshot.0, PreviewFailureKind::Slot);
+    assert!(
+        first_snapshot.1.contains("slot is closed"),
+        "{}",
+        first_snapshot.1
+    );
+    assert_eq!(first_snapshot.2.as_deref(), Some(first_snapshot.1.as_str()));
+    let packet = wait_preview_error_packet(&bus)?;
+    let envelope = decode_preview_packet(&packet)?;
+    let error = envelope
+        .payload_as_session_error()
+        .ok_or_else(|| PreviewParityError::Protocol("session error payload missing".into()))?;
+    assert_eq!(error.category(), Some("preview_settings"));
+    assert_eq!(error.message(), Some(first_snapshot.1.as_str()));
+    let second = Arc::new(preview_pipeline_batch(4, 2_000));
+    let progress = crate::acquisition::CameraReadPipeline {
+        stats: &stats,
+        bus: &bus,
+        preview_slot: &preview_slot,
+        preview_settings: &settings,
+        rerun: None,
+        recorder_queue: &queue,
+        recording: &mut recording,
+        last_diagnostic_clock_us: &mut last_diagnostic_clock_us,
+        hot_pixel: &mut hot_pixel,
+    }
+    .route(Ok(NativeCameraRead::Batch(second)))
+    .map_err(|failure| {
+        PreviewParityError::Unexpected(format!(
+            "camera pipeline rejected second batch: {}",
+            failure.message
+        ))
+    })?;
+    assert_eq!(progress, CameraReadProgress::Continue);
+    let second_snapshot = {
+        let status = lock_preview_stats(&stats)?;
+        (
+            status.preview.failure.as_ref().map(|failure| failure.kind()),
+            status.preview.error.clone(),
+        )
+    };
+    assert_eq!(second_snapshot.0, Some(PreviewFailureKind::Slot));
+    assert_eq!(second_snapshot.1, first_snapshot.2);
+    Ok(())
+}
+
+#[test]
+fn native_preview_backend_failure_preserves_typed_source(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use native_acquisition::PreviewFailureKind;
+    use native_preview::PreviewError;
+
+    let geometry = SensorGeometry::new(8, 8)?;
+    let failure = match NativePreviewBackend::new(geometry, 0) {
+        Ok(_) => {
+            return Err(PreviewParityError::Unexpected(
+                "zero accumulation preview backend unexpectedly initialized".into(),
+            )
+            .into());
+        }
+        Err(failure) => failure,
+    };
+    assert_eq!(failure.kind(), PreviewFailureKind::Init);
+    let backend_source = std::error::Error::source(&failure).ok_or_else(|| {
+        PreviewParityError::Unexpected("preview backend failure had no source".into())
+    })?;
+    let backend = backend_source
+        .downcast_ref::<native_acquisition::PreviewBackendError>()
+        .ok_or_else(|| {
+            PreviewParityError::Unexpected(
+                "preview backend failure source was not PreviewBackendError".into(),
+            )
+        })?;
+    assert!(matches!(
+        backend.downcast_ref::<PreviewError>(),
+        Some(PreviewError::AccumulationOutOfRange {
+            accumulation_ms: 0
+        })
+    ));
+    let leaf = std::error::Error::source(backend).ok_or_else(|| {
+        PreviewParityError::Unexpected("preview backend wrapper had no leaf source".into())
+    })?;
+    assert!(matches!(
+        leaf.downcast_ref::<PreviewError>(),
+        Some(PreviewError::AccumulationOutOfRange {
+            accumulation_ms: 0
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn preview_clock_conversions_report_typed_regression_and_overflow(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::preview::{
+        PreviewClockError, duration_nanoseconds, instant_after_duration,
+        monotonic_nanoseconds,
+    };
+
+    assert_eq!(
+        duration_nanoseconds(Duration::from_secs(u64::MAX)),
+        Err(PreviewClockError::NanosecondsOverflow)
+    );
+    let origin = Instant::now();
+    let earlier = origin
+        .checked_sub(Duration::from_millis(1))
+        .ok_or_else(|| PreviewParityError::Unexpected("monotonic instant earlier than origin".into()))?;
+    assert_eq!(
+        monotonic_nanoseconds(origin, earlier),
+        Err(PreviewClockError::BeforeOrigin)
+    );
+    assert_eq!(monotonic_nanoseconds(origin, origin), Ok(0));
+    assert_eq!(
+        instant_after_duration(origin, Duration::from_secs(u64::MAX)),
+        Err(PreviewClockError::InstantOverflow)
+    );
+    assert_eq!(PreviewClockError::BeforeOrigin.boundary_nanoseconds(), 0);
+    assert_eq!(
+        PreviewClockError::NanosecondsOverflow.boundary_nanoseconds(),
+        u64::MAX
+    );
+    assert_eq!(PreviewClockError::boundary_instant(origin), origin);
+    Ok(())
+}
+
+#[test]
+fn preview_slot_and_stats_poison_latch_visible_typed_failures(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::mutex_poison::MutexScope;
+    use native_acquisition::PreviewFailureKind;
+
+    let settings = PreviewSettings::default();
+    let slot = LatestSlot::<PreviewInput>::new();
+    let stats = Arc::new(Mutex::new(StreamStats::default()));
+    let bus = Arc::new(OutputBus::default());
+    assert!(slot.poison_for_test());
+    update_preview_slot(&slot, &stats, &bus, &settings, None);
+    let slot_snapshot = {
+        let status = lock_preview_stats(&stats)?;
+        (
+            status
+                .preview
+                .failure
+                .as_ref()
+                .map(|failure| failure.kind()),
+            status.preview.lock_failure.clone(),
+            status.preview.error.clone(),
+        )
+    };
+    assert_eq!(slot_snapshot.0, Some(PreviewFailureKind::Update));
+    assert_eq!(
+        slot_snapshot.1.as_ref().map(|poison| poison.scope()),
+        Some(MutexScope::PreviewSlot)
+    );
+    let poison_failure_source = {
+        let status = lock_preview_stats(&stats)?;
+        status
+            .preview
+            .failure
+            .as_ref()
+            .and_then(|failure| std::error::Error::source(failure))
+            .and_then(|source| source.downcast_ref::<native_acquisition::PreviewBackendError>())
+            .and_then(|source| source.downcast_ref::<crate::mutex_poison::MutexPoison>())
+            .cloned()
+    };
+    assert_eq!(
+        poison_failure_source.as_ref().map(|poison| poison.scope()),
+        Some(MutexScope::PreviewSlot)
+    );
+    assert!(
+        slot_snapshot
+            .2
+            .as_deref()
+            .is_some_and(|message| message.contains("preview input slot"))
     );
     assert!(slot.counters().closed);
+    let packet = wait_preview_error_packet(&bus)?;
+    let envelope = decode_preview_packet(&packet)?;
+    let error = envelope
+        .payload_as_session_error()
+        .ok_or_else(|| PreviewParityError::Protocol("session error payload missing".into()))?;
+    assert_eq!(error.category(), Some("preview_update"));
+
+    let stats_slot = LatestSlot::<PreviewInput>::new();
+    let initial_batch = Arc::new(preview_pipeline_batch(2, 20));
+    stats_slot
+        .publish(PreviewInput {
+            batch: Some(initial_batch),
+            settings: settings.clone(),
+        })
+        .map_err(|error| {
+            PreviewParityError::Unexpected(format!("preview slot rejected test input: {error:?}"))
+        })?;
+    let stats_bus = Arc::new(OutputBus::default());
+    let poisoned_stats = Arc::new(Mutex::new(StreamStats::default()));
+    poison_preview_test_mutex(&poisoned_stats)?;
+    update_preview_slot(
+        &stats_slot,
+        &poisoned_stats,
+        &stats_bus,
+        &settings,
+        None,
+    );
+    let stats_snapshot = {
+        let status = lock_preview_stats(&poisoned_stats)?;
+        (
+            status
+                .preview
+                .failure
+                .as_ref()
+                .map(|failure| failure.kind()),
+            status.preview.lock_failure.clone(),
+            status.preview.error.clone(),
+        )
+    };
+    assert_eq!(stats_snapshot.0, Some(PreviewFailureKind::Update));
+    assert_eq!(
+        stats_snapshot.1.as_ref().map(|poison| poison.scope()),
+        Some(MutexScope::PreviewStats)
+    );
+    assert!(
+        stats_snapshot
+            .2
+            .as_deref()
+            .is_some_and(|message| message.contains("preview stats"))
+    );
+    assert!(stats_slot.counters().closed);
+    let packet = wait_preview_error_packet(&stats_bus)?;
+    let envelope = decode_preview_packet(&packet)?;
+    assert_eq!(
+        envelope
+            .payload_as_session_error()
+            .and_then(|error| error.category()),
+        Some("preview_update")
+    );
+    Ok(())
+}
+
+#[test]
+fn capture_workers_finish_reports_typed_worker_panic_and_records_cleanup_failure(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::acquisition::{CaptureWorkersCause, CaptureWorkersPhase};
+
+    let preview_input = Arc::new(LatestSlot::<PreviewInput>::new());
+    let recording_input = Arc::new(RecorderQueue::new());
+    let recording_probe = Arc::clone(&recording_input);
+    let preview = thread::spawn(|| {
+        std::panic::panic_any("preview worker cleanup panic");
+    });
+    let recording = thread::spawn(|| {});
+    let mut workers = CaptureWorkers {
+        preview_input,
+        recording_input,
+        preview: Some(preview),
+        recording: Some(recording),
+    };
+    let error = match workers.finish(None) {
+        Ok(()) => {
+            return Err(PreviewParityError::Unexpected(
+                "preview worker panic was not reported".into(),
+            )
+            .into());
+        }
+        Err(error) => error,
+    };
+    assert_eq!(error.phase(), CaptureWorkersPhase::JoinPreview);
+    assert_eq!(error.cause(), &CaptureWorkersCause::WorkerPanicked);
+    assert!(std::error::Error::source(&error).is_some());
+    let recorded = recording_probe
+        .worker_cleanup_failure()
+        .ok_or_else(|| {
+            PreviewParityError::Unexpected("worker cleanup failure was not recorded".into())
+        })?;
+    assert_eq!(recorded.phase(), CaptureWorkersPhase::JoinPreview);
+    assert_eq!(recorded.cause(), &CaptureWorkersCause::WorkerPanicked);
+    assert!(
+        recording_probe
+            .admission_failure()
+            .is_some_and(|failure| failure.contains("panicked"))
+    );
+
+    let cleanup_queue = Arc::new(RecorderQueue::new());
+    let cleanup_probe = Arc::clone(&cleanup_queue);
+    let mut cleanup_workers = CaptureWorkers {
+        preview_input: Arc::new(LatestSlot::new()),
+        recording_input: cleanup_queue,
+        preview: None,
+        recording: None,
+    };
+    cleanup_workers.drop_with_cleanup(Err("cleanup owner rejected begin cleanup".into()));
+    let cleanup_failure = cleanup_probe
+        .worker_cleanup_failure()
+        .ok_or_else(|| {
+            PreviewParityError::Unexpected("cleanup failure was not recorded".into())
+        })?;
+    assert_eq!(cleanup_failure.phase(), CaptureWorkersPhase::BeginCleanup);
+    assert_eq!(
+        cleanup_failure.cause(),
+        &CaptureWorkersCause::CleanupOwner(
+            "cleanup owner rejected begin cleanup".into()
+        )
+    );
+    assert!(
+        cleanup_probe
+            .admission_failure()
+            .is_some_and(|failure| failure.contains("cleanup owner rejected"))
+    );
+    Ok(())
 }

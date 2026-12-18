@@ -550,7 +550,11 @@ fn raw_piezo_spool_survives_recorder_queue_abort_and_stop_recovers() {
     let overflow = queue
         .push_batch(over_budget_batch)
         .expect_err("over-budget derived batch must abort admission");
-    assert!(overflow.contains("budget"));
+    assert!(matches!(
+        &overflow,
+        native_acquisition::QueueError::PendingBytesExceeded { .. }
+    ));
+    assert!(overflow.to_string().contains("budget"));
     assert!(queue.admission_failure().is_some());
     queue
         .push_raw_piezo(epoch, Arc::new(later_piezo_batch(1)))

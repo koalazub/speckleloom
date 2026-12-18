@@ -11,7 +11,10 @@ use native_camera::{
 };
 use native_stream_types::NativeDeviceInfo;
 
-use super::recording_error::CameraTerminalFailure;
+use super::{
+    mutex_poison::{MutexPoison, MutexScope, lock_recovering},
+    recording_error::CameraTerminalFailure,
+};
 
 #[derive(Debug)]
 pub(super) enum NativeWorkerFailure {
@@ -184,25 +187,36 @@ impl CameraSession {
             return Err("reopened camera identity does not match the prior device".into());
         }
         self.info = reopened.info().clone();
-        *self
-            .cancel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = reopened.cancel_handle();
+        let cancel_handle = reopened.cancel_handle();
+        let (mut cancel, poison) =
+            lock_recovering(&self.cancel, MutexScope::CameraCancel);
+        if let Some(poison) = poison {
+            self.handle = Some(reopened);
+            return Err(NativeWorkerFailure::state(poison.to_string()));
+        }
+        *cancel = cancel_handle;
+        drop(cancel);
         self.handle = Some(reopened);
         Ok(())
     }
 
-    pub(super) fn interrupt_cancel(&self) {
-        self.cancel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .interrupt();
+    pub(super) fn interrupt_cancel(&self) -> Result<(), MutexPoison> {
+        let (cancel, poison) =
+            lock_recovering(&self.cancel, MutexScope::CameraCancel);
+        if let Some(poison) = poison {
+            return Err(poison);
+        }
+        cancel.interrupt();
+        Ok(())
     }
 
-    pub(super) fn wake_cancel(&self) {
-        self.cancel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .wake();
+    pub(super) fn wake_cancel(&self) -> Result<(), MutexPoison> {
+        let (cancel, poison) =
+            lock_recovering(&self.cancel, MutexScope::CameraCancel);
+        if let Some(poison) = poison {
+            return Err(poison);
+        }
+        cancel.wake();
+        Ok(())
     }
 }

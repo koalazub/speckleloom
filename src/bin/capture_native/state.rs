@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use capture_protocol_core::wire;
 use native_recording::{NativeRecordingPhase, NativeRecordingStats};
@@ -12,7 +12,8 @@ use crate::diagnostic_category::DiagnosticCategory;
 use super::recording_error::RecordingFailureScope;
 
 use super::{
-    output::{OutputBus, OutputFailure},
+    mutex_poison::{MutexPoison, MutexScope, lock_recovering},
+    output::{OutputBus, OutputFailure, publish_error},
     rate_window::EventRateWindow,
     recording_error::{
         DerivedOutputFailure, RawFinalizeFailure, RawFinalizeFailureKind, RecordingLifecycleError,
@@ -391,6 +392,8 @@ pub(super) struct PreviewStats {
         Option<capture_protocol_core::configuration::VisualizationSettings>,
     pub(super) display_policy: Option<native_acquisition::AppliedDisplay>,
     pub(super) error: Option<String>,
+    pub(super) failure: Option<native_acquisition::PreviewFailure>,
+    pub(super) lock_failure: Option<MutexPoison>,
 }
 
 #[derive(Default)]
@@ -400,6 +403,57 @@ pub(super) struct StreamStats {
     pub(super) recording: RecordingStats,
     pub(super) visualization: VisualizationStats,
     pub(super) piezo: PiezoStats,
+}
+
+impl StreamStats {
+    pub(super) fn latch_lock_poison(&mut self, poison: &MutexPoison) {
+        self.preview.lock_failure = Some(poison.clone());
+        self.preview.error = Some(poison.to_string());
+        if self.preview.failure.is_none() {
+            self.preview.failure = Some(native_acquisition::PreviewFailure::backend(
+                native_acquisition::PreviewFailureKind::Update,
+                poison.clone(),
+            ));
+        }
+    }
+}
+
+pub(super) fn lock_poison_category(poison: &MutexPoison) -> DiagnosticCategory {
+    match poison.scope() {
+        MutexScope::PreviewSlot => DiagnosticCategory::PreviewSettings,
+        MutexScope::PreviewStats => DiagnosticCategory::PreviewUpdate,
+        MutexScope::AcquisitionStats => DiagnosticCategory::Acquisition,
+        MutexScope::RecordingStats => DiagnosticCategory::RecordingFinish,
+        MutexScope::VisualizationStats => DiagnosticCategory::Visualization,
+        _ => DiagnosticCategory::NativeWorker,
+    }
+}
+
+pub(super) fn publish_lock_poison(bus: &OutputBus, poison: &MutexPoison) {
+    publish_error(bus, lock_poison_category(poison), &poison.to_string());
+    bus.wake_session();
+}
+
+pub(super) fn lock_stream_stats<'a>(
+    stats: &'a Mutex<StreamStats>,
+    scope: MutexScope,
+) -> MutexGuard<'a, StreamStats> {
+    let (mut guard, poison) = lock_recovering(stats, scope);
+    if let Some(poison) = poison {
+        guard.latch_lock_poison(&poison);
+    }
+    guard
+}
+
+pub(super) fn lock_stream_stats_observable<'a>(
+    stats: &'a Mutex<StreamStats>,
+    scope: MutexScope,
+) -> (MutexGuard<'a, StreamStats>, Option<MutexPoison>) {
+    let (mut guard, poison) = lock_recovering(stats, scope);
+    if let Some(poison) = poison.as_ref() {
+        guard.latch_lock_poison(poison);
+    }
+    (guard, poison)
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -611,14 +665,21 @@ pub(super) fn update_recording_stats(
     bus: &OutputBus,
     update: impl FnOnce(&mut RecordingStats),
 ) {
-    let critical = {
-        let mut stats = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (critical, poison) = {
+        let (mut stats, poison) =
+            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let prior = RecordingDiagnosticsKey::capture(&stats.recording);
         update(&mut stats.recording);
-        prior != RecordingDiagnosticsKey::capture(&stats.recording)
+        (
+            prior != RecordingDiagnosticsKey::capture(&stats.recording),
+            poison,
+        )
     };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+        bus.force_diagnostics();
+        return;
+    }
     if critical {
         bus.force_diagnostics();
     } else {
@@ -710,9 +771,7 @@ pub(super) fn record_batch_stats(stats: &mut StreamStats, batch: &NativeBatch) {
 }
 
 pub(super) fn reset_acquisition_stats_for_reopen(stats: &Arc<Mutex<StreamStats>>) {
-    let mut stats = stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut stats = lock_stream_stats(stats, MutexScope::AcquisitionStats);
     stats.acquisition.sensor_clock_us = 0;
     stats.acquisition.first_sensor_clock_us = None;
     stats.acquisition.session_events = 0;
@@ -748,18 +807,22 @@ pub(super) fn update_visualization_snapshot(
         queue_bytes: snapshot.queue_bytes,
         error: snapshot.error.clone(),
     };
-    let (changed, critical) = {
-        let mut stats = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (changed, critical, poison) = {
+        let (mut stats, poison) =
+            lock_stream_stats_observable(stats, MutexScope::VisualizationStats);
         let previous = &stats.visualization;
         let changed = *previous != current;
         let critical = previous.generation != current.generation
             || previous.phase != current.phase
             || previous.error != current.error;
         stats.visualization = current;
-        (changed, critical)
+        (changed, critical, poison)
     };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+        bus.force_diagnostics();
+        return;
+    }
     if changed {
         if critical {
             bus.force_diagnostics();
@@ -770,23 +833,25 @@ pub(super) fn update_visualization_snapshot(
 }
 
 pub(super) fn reset_visualization_snapshot(stats: &Arc<Mutex<StreamStats>>, bus: &OutputBus) {
-    let changed = {
-        let mut stats = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (changed, poison) = {
+        let (mut stats, poison) =
+            lock_stream_stats_observable(stats, MutexScope::VisualizationStats);
         let changed = stats.visualization != VisualizationStats::default();
         stats.visualization = VisualizationStats::default();
-        changed
+        (changed, poison)
     };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+        bus.force_diagnostics();
+        return;
+    }
     if changed {
         bus.force_diagnostics();
     }
 }
 
 pub(super) fn recording_raw_phase(stats: &Arc<Mutex<StreamStats>>) -> RawTrialPhase {
-    stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock_stream_stats(stats, MutexScope::RecordingStats)
         .recording
         .raw
         .phase()
@@ -799,9 +864,7 @@ pub(super) fn raw_trial_snapshot(
     wire::RecordingOutcome,
     Option<RawFinalizeFailure>,
 ) {
-    let stats = stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stats = lock_stream_stats(stats, MutexScope::RecordingStats);
     (
         stats.recording.raw.phase(),
         stats.recording.raw.outcome(),

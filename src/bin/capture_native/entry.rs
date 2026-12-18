@@ -1,5 +1,6 @@
 use std::{
-    env, io,
+    env, fmt, io,
+    num::ParseIntError,
     process::ExitCode,
     sync::{Arc, Mutex},
     time::Instant,
@@ -12,33 +13,82 @@ use super::{
     camera_session::NativeWorkerFailure,
     control::{WorkerCommand, decode_control},
     interrupts::InterruptNotifications,
+    mutex_poison::MutexScope,
     native_cleanup_owner, native_rerun,
     output::{
         OutputBus, OutputFailure, diagnostics_packet, finished_packet, output_writer, publish_error,
     },
     recorder_queue::RecorderQueue,
     session::run_camera,
-    state::StreamStats,
+    state::{StreamStats, lock_stream_stats_observable, publish_lock_poison},
 };
+
+#[derive(Debug)]
+pub(super) enum CameraArgumentsError {
+    Usage,
+    UnsupportedMode(String),
+    UnsupportedArgument(String),
+    MissingValue(&'static str),
+    InvalidAccumulation(ParseIntError),
+    InvalidPreviewFps(ParseIntError),
+    PreviewFpsOutOfRange,
+}
+
+impl fmt::Display for CameraArgumentsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage => formatter.write_str(
+                "usage: capture_native camera [--accumulation-ms N] [--preview-fps N]",
+            ),
+            Self::UnsupportedMode(mode) => {
+                write!(formatter, "unsupported native worker mode: {mode}")
+            }
+            Self::UnsupportedArgument(argument) => {
+                write!(formatter, "unsupported native worker argument: {argument}")
+            }
+            Self::MissingValue(flag) => write!(formatter, "{flag} requires a value"),
+            Self::InvalidAccumulation(error) => {
+                write!(formatter, "--accumulation-ms must be an unsigned integer: {error}")
+            }
+            Self::InvalidPreviewFps(error) => {
+                write!(formatter, "--preview-fps must be an unsigned integer: {error}")
+            }
+            Self::PreviewFpsOutOfRange => {
+                formatter.write_str("--preview-fps must be between 1 and 240")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CameraArgumentsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidAccumulation(error) | Self::InvalidPreviewFps(error) => Some(error),
+            Self::Usage
+            | Self::UnsupportedMode(_)
+            | Self::UnsupportedArgument(_)
+            | Self::MissingValue(_)
+            | Self::PreviewFpsOutOfRange => None,
+        }
+    }
+}
 
 pub(super) struct CameraArguments {
     pub(super) accumulation_ms: u32,
     pub(super) preview_fps: u16,
 }
 
-fn parse_arguments() -> Result<CameraArguments, String> {
+fn parse_arguments() -> Result<CameraArguments, CameraArgumentsError> {
     parse_argument_list(env::args().skip(1))
 }
 
 pub(super) fn parse_argument_list(
     arguments: impl Iterator<Item = String>,
-) -> Result<CameraArguments, String> {
+) -> Result<CameraArguments, CameraArgumentsError> {
     let mut arguments = arguments;
-    let mode = arguments.next().ok_or_else(|| {
-        "usage: capture_native camera [--accumulation-ms N] [--preview-fps N]".to_owned()
-    })?;
+    let mode = arguments.next().ok_or(CameraArgumentsError::Usage)?;
     if mode != "camera-isolated" {
-        return Err(format!("unsupported native worker mode: {mode}"));
+        return Err(CameraArgumentsError::UnsupportedMode(mode));
     }
     let mut accumulation_ms = 50;
     let mut preview_fps = 120;
@@ -47,26 +97,28 @@ pub(super) fn parse_argument_list(
             "--accumulation-ms" => {
                 let value = arguments
                     .next()
-                    .ok_or_else(|| "--accumulation-ms requires a value".to_owned())?;
+                    .ok_or(CameraArgumentsError::MissingValue("--accumulation-ms"))?;
                 accumulation_ms = value
                     .parse()
-                    .map_err(|_| "--accumulation-ms must be an unsigned integer".to_owned())?;
+                    .map_err(CameraArgumentsError::InvalidAccumulation)?;
             }
             "--preview-fps" => {
                 let value = arguments
                     .next()
-                    .ok_or_else(|| "--preview-fps requires a value".to_owned())?;
+                    .ok_or(CameraArgumentsError::MissingValue("--preview-fps"))?;
                 preview_fps = value
                     .parse()
-                    .map_err(|_| "--preview-fps must be an unsigned integer".to_owned())?;
+                    .map_err(CameraArgumentsError::InvalidPreviewFps)?;
             }
             other => {
-                return Err(format!("unsupported native worker argument: {other}"));
+                return Err(CameraArgumentsError::UnsupportedArgument(
+                    other.to_owned(),
+                ));
             }
         }
     }
     if !(1..=240).contains(&preview_fps) {
-        return Err("--preview-fps must be between 1 and 240".to_owned());
+        return Err(CameraArgumentsError::PreviewFpsOutOfRange);
     }
     Ok(CameraArguments {
         accumulation_ms,
@@ -148,16 +200,22 @@ pub(super) fn main() -> ExitCode {
             Arc::clone(&recorder_queue),
             &interrupts,
         ),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error.to_string().into()),
     };
     if let Err(error) = native_cleanup_owner::begin_cleanup() {
         result = Err(error.into());
     }
-    let total_events = stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .acquisition
-        .total_events;
+    let (total_events, poison) = {
+        let (stats, poison) =
+            lock_stream_stats_observable(&stats, MutexScope::EntryStats);
+        (stats.acquisition.total_events, poison)
+    };
+    if let Some(poison) = poison {
+        publish_lock_poison(&bus, &poison);
+        if result.is_ok() {
+            result = Err(NativeWorkerFailure::state(poison.to_string()));
+        }
+    }
     let terminal_failure = result
         .as_ref()
         .err()
@@ -175,14 +233,20 @@ pub(super) fn main() -> ExitCode {
         eprintln!("{error}");
     }
     let (final_generation, final_sequence) = bus.next_diagnostic_tag();
-    let final_diagnostics = diagnostics_packet(
-        &stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        recorder_queue.pending_bytes(),
-        final_generation,
-        final_sequence,
-    );
+    let (final_diagnostics, poison) = {
+        let (stats, poison) =
+            lock_stream_stats_observable(&stats, MutexScope::EntryStats);
+        let diagnostics = diagnostics_packet(
+            &stats,
+            recorder_queue.pending_bytes(),
+            final_generation,
+            final_sequence,
+        );
+        (diagnostics, poison)
+    };
+    if let Some(poison) = poison {
+        publish_lock_poison(&bus, &poison);
+    }
     let mut terminal_output_failure: Option<String> = None;
     match final_diagnostics {
         Ok(packet) => {
@@ -231,9 +295,19 @@ pub(super) fn main() -> ExitCode {
         }
     }
     bus.close();
-    let writer_result = writer
-        .join()
-        .unwrap_or_else(|_| Err(io::Error::other("native worker output thread panicked")));
+    let writer_result = match writer.join() {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic payload");
+            Err(io::Error::other(format!(
+                "native worker output thread panicked: {detail}"
+            )))
+        }
+    };
     if env::var_os("CAPTURE_NATIVE_METRICS").is_some() {
         eprintln!(
             "CAPTURE_NATIVE_METRICS {}",

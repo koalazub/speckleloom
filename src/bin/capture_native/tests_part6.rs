@@ -57,19 +57,35 @@ fn route_production_read(
     .route(read)
 }
 
-fn pop_production_batch(queue: &RecorderQueue) -> Arc<NativeBatch> {
+fn pop_production_batch(
+    queue: &RecorderQueue,
+) -> Result<Arc<NativeBatch>, Box<dyn std::error::Error>> {
     let Some(RecorderItem::Input(RecorderInput::Batch(batch))) = queue.wait_pop() else {
-        panic!("expected a queued production batch");
+        return Err(io::Error::other("expected a queued production batch").into());
     };
     let bytes = batch
         .retained_bytes()
         .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
     queue.complete_batch_operation(bytes);
-    batch
+    Ok(batch)
+}
+
+fn lock_queue_state(
+    queue: &RecorderQueue,
+) -> Result<std::sync::MutexGuard<'_, RecorderQueueState>, io::Error> {
+    let (guard, poison) = crate::mutex_poison::lock_recovering(
+        &queue.state,
+        crate::mutex_poison::MutexScope::RecorderQueue,
+    );
+    if let Some(poison) = poison {
+        return Err(io::Error::other(poison.to_string()));
+    }
+    Ok(guard)
 }
 
 #[test]
-fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
+fn acquisition_adapter_matches_core_routing_counters_and_clock_fence(
+) -> Result<(), Box<dyn std::error::Error>> {
     let stats = Arc::new(Mutex::new(StreamStats::default()));
     let bus = Arc::new(OutputBus::default());
     let preview_slot = Arc::new(LatestSlot::new());
@@ -79,13 +95,11 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
     recording.activate_request();
     let mut last_diagnostic_clock_us = 0;
     let mut hot_pixel =
-        HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Legacy).unwrap();
+        HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Legacy)?;
     let mut core = native_acquisition::AcquisitionCore::new(
         native_acquisition::HotPixelRuntime::new(
             capture_protocol_core::HotPixelProfileState::Legacy,
-        )
-        .map_err(|error| error.to_string())
-        .unwrap(),
+        )?,
         PreviewSettings::default(),
     );
     core.runtime_mut().activate_request();
@@ -103,7 +117,10 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
             &mut hot_pixel,
             Ok(NativeCameraRead::Batch(Arc::clone(&first))),
         )
-        .unwrap(),
+        .map_err(|failure| PreviewParityError::Unexpected(format!(
+            "production routing rejected first batch: {}",
+            failure.message
+        )))?,
         CameraReadProgress::Continue
     );
     assert!(matches!(
@@ -121,7 +138,7 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
     ));
     let counters = core.counters();
     {
-        let snapshot = stats.lock().unwrap();
+        let snapshot = lock_preview_stats(&stats)?;
         assert_eq!(
             snapshot.acquisition.sensor_clock_us,
             counters.sensor_clock_us
@@ -143,7 +160,7 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
         bus.diagnostics_counters().requested,
         core.diagnostics_requested()
     );
-    assert!(Arc::ptr_eq(&pop_production_batch(&queue), &first));
+    assert!(Arc::ptr_eq(&pop_production_batch(&queue)?, &first));
     assert!(preview_slot.take().is_some());
 
     let second = Arc::new(native_routing_batch(100_100, 2));
@@ -159,7 +176,10 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
             &mut hot_pixel,
             Ok(NativeCameraRead::Batch(Arc::clone(&second))),
         )
-        .unwrap(),
+        .map_err(|failure| PreviewParityError::Unexpected(format!(
+            "production routing rejected second batch: {}",
+            failure.message
+        )))?,
         CameraReadProgress::Continue
     );
     assert!(matches!(
@@ -176,7 +196,10 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
         }
     ));
     assert_eq!(core.counters().total_events, 6);
-    assert_eq!(stats.lock().unwrap().acquisition.total_events, 6);
+    assert_eq!(
+        lock_preview_stats(&stats)?.acquisition.total_events,
+        6
+    );
     assert_eq!(preview_slot.counters().publications, 2);
     assert_eq!(core.preview_routed_batches(), 2);
     assert_eq!(
@@ -184,10 +207,10 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
         core.diagnostics_requested()
     );
     assert_eq!(core.diagnostics_requested(), 1);
-    assert!(Arc::ptr_eq(&pop_production_batch(&queue), &second));
+    assert!(Arc::ptr_eq(&pop_production_batch(&queue)?, &second));
 
     let regression = Arc::new(native_routing_batch(50, 1));
-    let production_error = route_production_read(
+    let production_error = match route_production_read(
         &stats,
         &bus,
         &preview_slot,
@@ -197,8 +220,15 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
         &mut last_diagnostic_clock_us,
         &mut hot_pixel,
         Ok(NativeCameraRead::Batch(Arc::clone(&regression))),
-    )
-    .unwrap_err();
+    ) {
+        Ok(progress) => {
+            return Err(PreviewParityError::Unexpected(format!(
+                "clock regression was accepted as {progress:?}"
+            ))
+            .into());
+        }
+        Err(error) => error,
+    };
     assert_eq!(
         production_error.category,
         crate::diagnostic_category::DiagnosticCategory::CameraDecode
@@ -234,7 +264,10 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
             &mut hot_pixel,
             Ok(NativeCameraRead::Batch(Arc::clone(&paused))),
         )
-        .unwrap(),
+        .map_err(|failure| PreviewParityError::Unexpected(format!(
+            "production routing rejected paused batch: {}",
+            failure.message
+        )))?,
         CameraReadProgress::Continue
     );
     assert!(matches!(
@@ -250,11 +283,13 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
     ));
     assert_eq!(preview_slot.counters().publications, 2);
     assert_eq!(core.preview_routed_batches(), 2);
-    assert!(Arc::ptr_eq(&pop_production_batch(&queue), &paused));
+    assert!(Arc::ptr_eq(&pop_production_batch(&queue)?, &paused));
+    Ok(())
 }
 
 #[test]
-fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
+fn recorder_queue_adapter_matches_core_control_and_accounting_contracts(
+) -> Result<(), Box<dyn std::error::Error>> {
     let path = "adapter-parity.mcap";
     let configuration = NativeRecordingConfiguration::default();
     let queue = RecorderQueue::new();
@@ -270,20 +305,17 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
     assert_eq!(queue.take_raw_fatal_failure(), None);
     assert_eq!(core.take_raw_fatal_failure(), None);
 
-    queue
-        .push_control(RecorderInput::Start(
-            PathBuf::from(path),
-            configuration.clone(),
-        ))
-        .unwrap();
+    queue.push_control(RecorderInput::Start(
+        PathBuf::from(path),
+        configuration.clone(),
+    ))?;
     core.push_control(native_acquisition::RecordingQueueEntry::start(
         path,
         &configuration,
         native_acquisition::RecordingStorageHandle::new(1),
-    ))
-    .unwrap();
+    ))?;
     {
-        let state = queue.state.lock().unwrap();
+        let state = lock_queue_state(&queue)?;
         assert_eq!(
             state.core.recording_start_reserved(),
             core.recording_start_reserved()
@@ -297,21 +329,28 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
             core.queued_configuration_bytes()
         );
     }
-    let duplicate_queue = queue
-        .push_control(RecorderInput::Start(
-            PathBuf::from(path),
-            configuration.clone(),
-        ))
-        .unwrap_err();
-    let duplicate_core = core
-        .push_control(native_acquisition::RecordingQueueEntry::start(
+    let duplicate_queue = match queue.push_control(RecorderInput::Start(
+        PathBuf::from(path),
+        configuration.clone(),
+    )) {
+        Ok(()) => return Err(io::Error::other("duplicate queue start accepted").into()),
+        Err(error) => error,
+    };
+    let duplicate_core = match core.push_control(
+        native_acquisition::RecordingQueueEntry::start(
             path,
             &configuration,
             native_acquisition::RecordingStorageHandle::new(2),
-        ))
-        .unwrap_err()
-        .to_string();
+        ),
+    ) {
+        Ok(()) => return Err(io::Error::other("duplicate core start accepted").into()),
+        Err(error) => error,
+    };
     assert_eq!(duplicate_queue, duplicate_core);
+    assert_eq!(
+        duplicate_queue.to_string(),
+        duplicate_core.to_string()
+    );
     assert!(matches!(
         queue.wait_pop(),
         Some(RecorderItem::Input(RecorderInput::Start(_, _)))
@@ -323,7 +362,7 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
     queue.complete_start_operation(true);
     core.complete_start_operation(true);
     {
-        let state = queue.state.lock().unwrap();
+        let state = lock_queue_state(&queue)?;
         assert!(state.core.recording_start_reserved());
         assert_eq!(state.core.pending_control_operations(), 0);
         assert_eq!(state.core.queued_configuration_bytes(), 0);
@@ -347,17 +386,24 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
     let limited = RecorderQueue::new();
     let mut core_limited = native_acquisition::RecordingQueueCore::new();
     for _ in 0..RECORDER_QUEUE_CONTROL_LIMIT {
-        limited.push_control(RecorderInput::Stop).unwrap();
+        limited.push_control(RecorderInput::Stop)?;
         core_limited
-            .push_control(native_acquisition::RecordingQueueEntry::Stop)
-            .unwrap();
+            .push_control(native_acquisition::RecordingQueueEntry::Stop)?;
     }
+    let limited_error = match limited.push_control(RecorderInput::Stop) {
+        Ok(()) => return Err(io::Error::other("full control queue accepted stop").into()),
+        Err(error) => error,
+    };
+    let core_limited_error = match core_limited
+        .push_control(native_acquisition::RecordingQueueEntry::Stop)
+    {
+        Ok(()) => return Err(io::Error::other("full core control queue accepted stop").into()),
+        Err(error) => error,
+    };
+    assert_eq!(limited_error, core_limited_error);
     assert_eq!(
-        limited.push_control(RecorderInput::Stop).unwrap_err(),
-        core_limited
-            .push_control(native_acquisition::RecordingQueueEntry::Stop)
-            .unwrap_err()
-            .to_string()
+        limited_error.to_string(),
+        core_limited_error.to_string()
     );
     for _ in 0..RECORDER_QUEUE_CONTROL_LIMIT {
         assert!(matches!(
@@ -382,13 +428,11 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
             host_mono_ns: 1_000_000,
         }],
     });
-    limited.push_raw_piezo(epoch, Arc::clone(&batch)).unwrap();
-    core_limited
-        .push_raw_piezo(
-            native_acquisition::RecordEpoch::from_sequence(3),
-            Arc::clone(&batch),
-        )
-        .unwrap();
+    limited.push_raw_piezo(epoch, Arc::clone(&batch))?;
+    core_limited.push_raw_piezo(
+        native_acquisition::RecordEpoch::from_sequence(3),
+        Arc::clone(&batch),
+    )?;
     assert_eq!(limited.pending_bytes(), core_limited.pending_bytes());
     assert_eq!(
         limited.admission_failure(),
@@ -399,15 +443,26 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
             RAW_PIEZO_PENDING_BYTES_LIMIT / std::mem::size_of::<PiezoSample>() + 1,
         ),
     });
+    let oversized_error =
+        match limited.push_raw_piezo(epoch, oversized.clone()) {
+            Ok(()) => {
+                return Err(io::Error::other("oversized raw piezo batch accepted").into());
+            }
+            Err(error) => error,
+        };
+    let core_oversized_error = match core_limited.push_raw_piezo(
+        native_acquisition::RecordEpoch::from_sequence(3),
+        oversized,
+    ) {
+        Ok(()) => {
+            return Err(io::Error::other("oversized core raw piezo batch accepted").into());
+        }
+        Err(error) => error,
+    };
+    assert_eq!(oversized_error, core_oversized_error);
     assert_eq!(
-        limited.push_raw_piezo(epoch, oversized.clone()).unwrap_err(),
-        core_limited
-            .push_raw_piezo(
-                native_acquisition::RecordEpoch::from_sequence(3),
-                oversized,
-            )
-            .unwrap_err()
-            .to_string()
+        oversized_error.to_string(),
+        core_oversized_error.to_string()
     );
     assert_eq!(limited.pending_bytes(), core_limited.pending_bytes());
     let Some(RecorderItem::Input(RecorderInput::RawPiezo {
@@ -415,7 +470,7 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
         batch: queued_batch,
     })) = limited.wait_pop()
     else {
-        panic!("expected raw piezo entry");
+        return Err(io::Error::other("expected raw piezo entry").into());
     };
     assert_eq!(queued_epoch, epoch);
     assert!(Arc::ptr_eq(&queued_batch, &batch));
@@ -424,7 +479,7 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
         batch: core_batch,
     }) = core_limited.pop()
     else {
-        panic!("expected core raw piezo entry");
+        return Err(io::Error::other("expected core raw piezo entry").into());
     };
     assert_eq!(core_epoch.sequence(), 3);
     assert!(Arc::ptr_eq(&core_batch, &batch));
@@ -467,9 +522,7 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
     let batch_bytes = accounted_batch
         .retained_bytes()
         .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
-    accounted
-        .push_batch(Arc::clone(&accounted_batch))
-        .unwrap();
+    accounted.push_batch(Arc::clone(&accounted_batch))?;
     let accounted_piezo = Arc::new(PiezoBatch {
         samples: vec![PiezoSample {
             device_us: 9,
@@ -480,16 +533,14 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
     let piezo_bytes = accounted_piezo
         .retained_bytes()
         .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
-    accounted
-        .push_piezo(Arc::clone(&accounted_piezo))
-        .unwrap();
+    accounted.push_piezo(Arc::clone(&accounted_piezo))?;
     assert_eq!(
         accounted.pending_bytes(),
         batch_bytes.saturating_add(piezo_bytes)
     );
     {
-        let state = accounted.state.lock().unwrap();
-        assert!(state.core.verify_invariants().is_ok());
+        let state = lock_queue_state(&accounted)?;
+        assert_eq!(state.core.verify_invariants(), Ok(()));
         let snapshot = state.core.snapshot();
         assert_eq!(snapshot.items, 2);
         assert_eq!(snapshot.queued_bytes, batch_bytes + piezo_bytes);
@@ -517,12 +568,15 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
         received_at: Instant::now(),
         health: None,
     });
-    let overflow_error = overflow_queue
-        .push_batch(overflow_native)
-        .expect_err("oversized production batch must fail admission");
+    let overflow_error = match overflow_queue.push_batch(overflow_native) {
+        Ok(()) => {
+            return Err(io::Error::other("oversized production batch was admitted").into());
+        }
+        Err(error) => error,
+    };
     let mut overflow_core = native_acquisition::RecordingQueueCore::new();
-    let core_overflow_error = overflow_core
-        .push_batch(Arc::new(native_acquisition::CapturedBatch {
+    let core_overflow_error = match overflow_core.push_batch(Arc::new(
+        native_acquisition::CapturedBatch {
             events: Vec::with_capacity(
                 RECORDING_PENDING_BYTES_LIMIT / std::mem::size_of::<NativeEvent>() + 1,
             ),
@@ -530,16 +584,28 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
             sensor_clock_us: 1,
             received_monotonic_ns: 1,
             health: None,
-        }))
-        .expect_err("oversized core batch must fail admission")
-        .to_string();
+        },
+    )) {
+        Ok(()) => {
+            return Err(io::Error::other("oversized core batch was admitted").into());
+        }
+        Err(error) => error,
+    };
     assert_eq!(overflow_error, core_overflow_error);
+    assert_eq!(
+        overflow_error.to_string(),
+        core_overflow_error.to_string()
+    );
+    assert!(matches!(
+        &overflow_error,
+        native_acquisition::QueueError::PendingBytesExceeded { .. }
+    ));
     assert_eq!(overflow_queue.pending_bytes(), 0);
     assert_eq!(
         overflow_queue.admission_failure(),
         overflow_core.admission_failure()
     );
-    let production_overflow_snapshot = overflow_queue.state.lock().unwrap().core.snapshot();
+    let production_overflow_snapshot = lock_queue_state(&overflow_queue)?.core.snapshot();
     let core_overflow_snapshot = overflow_core.snapshot();
     assert_eq!(
         production_overflow_snapshot.items,
@@ -578,12 +644,24 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
         shutdown_queue.has_pending_control_operations(),
         shutdown_core.has_pending_control_operations()
     );
+    let shutdown_error = match shutdown_queue.push_control(RecorderInput::Stop) {
+        Ok(()) => {
+            return Err(io::Error::other("closed shutdown queue accepted stop").into());
+        }
+        Err(error) => error,
+    };
+    let core_shutdown_error = match shutdown_core
+        .push_control(native_acquisition::RecordingQueueEntry::Stop)
+    {
+        Ok(()) => {
+            return Err(io::Error::other("closed core shutdown queue accepted stop").into());
+        }
+        Err(error) => error,
+    };
+    assert_eq!(shutdown_error, core_shutdown_error);
     assert_eq!(
-        shutdown_queue.push_control(RecorderInput::Stop).unwrap_err(),
-        shutdown_core
-            .push_control(native_acquisition::RecordingQueueEntry::Stop)
-            .unwrap_err()
-            .to_string()
+        shutdown_error.to_string(),
+        core_shutdown_error.to_string()
     );
     assert!(matches!(
         shutdown_queue.wait_pop(),
@@ -604,7 +682,7 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
     };
     let reserve_queue = RecorderQueue::new();
     let expected_reserve = {
-        let state = reserve_queue.state.lock().unwrap();
+        let state = lock_queue_state(&reserve_queue)?;
         RECORDING_PENDING_BYTES_LIMIT
             .saturating_add(RAW_PIEZO_PENDING_BYTES_LIMIT)
             .saturating_add(
@@ -622,16 +700,60 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
         reserve_queue.external_reserve_bytes(&reserve_info),
         expected_reserve
     );
+    Ok(())
 }
 
 #[test]
-fn output_bus_adapter_matches_core_ordering_and_failure_publication() {
+fn recorder_queue_poison_returns_typed_error_and_latches_admission_failure(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::mutex_poison::{MutexPoison, MutexScope};
+
+    let queue = RecorderQueue::new();
+    poison_preview_test_mutex(&queue.state)?;
+    let expected_poison = MutexPoison::new(MutexScope::RecorderQueue);
+    let error = match queue.push_control(RecorderInput::Stop) {
+        Ok(()) => return Err(io::Error::other("poisoned queue accepted stop").into()),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error,
+        native_acquisition::QueueError::ReportedFailure {
+            message: expected_poison.to_string(),
+        }
+    );
+    assert_eq!(queue.lock_poison(), Some(expected_poison.clone()));
+    let admission = queue
+        .admission_failure()
+        .ok_or_else(|| io::Error::other("poisoned queue did not latch admission failure"))?;
+    assert!(admission.contains("recorder queue"), "{admission}");
+    let next_error = match queue.push_batch(Arc::new(NativeBatch {
+        events: Vec::new(),
+        triggers: Vec::new(),
+        sensor_clock_us: 1,
+        received_at: Instant::now(),
+        health: None,
+    })) {
+        Ok(()) => return Err(io::Error::other("poisoned queue accepted a batch").into()),
+        Err(error) => error,
+    };
+    assert_eq!(
+        next_error,
+        native_acquisition::QueueError::ReportedFailure {
+            message: expected_poison.to_string(),
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn output_bus_adapter_matches_core_ordering_and_failure_publication(
+) -> Result<(), Box<dyn std::error::Error>> {
     use native_acquisition::{FailureCategory, MonoTime, OutputBusCore, OutputLimits};
 
     let bus = OutputBus::default();
     let mut core = OutputBusCore::new(OutputLimits::default());
-    bus.publish_critical(vec![1]).unwrap();
-    core.publish_critical(vec![1]).unwrap();
+    bus.publish_critical(vec![1]).map_err(io::Error::other)?;
+    core.publish_critical(vec![1])?;
     assert!(!bus.publish_frame(vec![2]));
     assert!(!core.publish_frame(vec![2]));
     assert!(!bus.publish_piezo(vec![3]));
@@ -640,21 +762,20 @@ fn output_bus_adapter_matches_core_ordering_and_failure_publication() {
         crate::diagnostic_category::DiagnosticCategory::RecordingOverflow,
         "overflow",
     )
-    .unwrap();
+    .map_err(io::Error::other)?;
     core.publish_recording_failure(
         FailureCategory::RecordingOverflow,
         "overflow",
         MonoTime::ZERO,
-    )
-    .unwrap();
+    )?;
     let production_counters = bus.diagnostics_counters();
     let core_counters = core.diagnostics_counters();
     assert_eq!(production_counters.requested, core_counters.requested);
     assert_eq!(production_counters.published, core_counters.published);
     assert_eq!(production_counters.coalesced, core_counters.coalesced);
     assert_eq!(production_counters.forced, core_counters.forced);
-    bus.publish_terminal(vec![9]).unwrap();
-    core.publish_terminal(vec![9], MonoTime::ZERO).unwrap();
+    bus.publish_terminal(vec![9]).map_err(io::Error::other)?;
+    core.publish_terminal(vec![9], MonoTime::ZERO)?;
     assert_eq!(bus.lifecycle(), QueueLifecycle::Closed);
     assert_eq!(core.lifecycle(), QueueLifecycle::Closed);
 
@@ -676,15 +797,17 @@ fn output_bus_adapter_matches_core_ordering_and_failure_publication() {
     assert_eq!(production_packets, core_packets);
     assert_eq!(production_packets.len(), 3);
     assert_eq!(
-        production_packets[0],
-        error_packet(
-            crate::diagnostic_category::DiagnosticCategory::RecordingOverflow,
-            "overflow",
+        production_packets.first(),
+        Some(
+            &error_packet(
+                crate::diagnostic_category::DiagnosticCategory::RecordingOverflow,
+                "overflow",
+            )
+            .map_err(io::Error::other)?
         )
-        .unwrap()
     );
-    assert_eq!(production_packets[1], vec![1]);
-    assert_eq!(production_packets[2], vec![9]);
+    assert_eq!(production_packets.get(1), Some(&vec![1]));
+    assert_eq!(production_packets.get(2), Some(&vec![9]));
     assert_eq!(bus.output_failure(), None);
     assert_eq!(core.output_failure(), None);
     assert_eq!(
@@ -695,10 +818,14 @@ fn output_bus_adapter_matches_core_ordering_and_failure_publication() {
         bus.diagnostics_counters().forced,
         core.diagnostics_counters().forced
     );
+    Ok(())
 }
 
 #[test]
-fn preview_slot_adapter_matches_core_replace_latest_slot() {
+fn preview_slot_adapter_matches_core_replace_latest_slot(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use native_acquisition::SlotError;
+
     let slot = LatestSlot::<PreviewInput>::new();
     let mut core = native_acquisition::ReplaceLatestSlot::<PreviewInput>::new(
         native_acquisition::PREVIEW_SLOT_BYTES_LIMIT,
@@ -707,10 +834,22 @@ fn preview_slot_adapter_matches_core_replace_latest_slot() {
         batch: None,
         settings: PreviewSettings::default(),
     };
-    assert!(slot.publish(input()).unwrap().is_none());
-    assert!(core.publish(input()).unwrap().is_none());
-    assert!(slot.publish(input()).unwrap().is_some());
-    assert!(core.publish(input()).unwrap().is_some());
+    let first_adapter = slot.publish(input()).map_err(|error| {
+        PreviewParityError::Unexpected(format!("preview slot rejected input: {error:?}"))
+    })?;
+    assert!(first_adapter.is_none());
+    let first_core = core.publish(input()).map_err(|error| {
+        PreviewParityError::Unexpected(format!("core preview slot rejected input: {error:?}"))
+    })?;
+    assert!(first_core.is_none());
+    let replaced_adapter = slot.publish(input()).map_err(|error| {
+        PreviewParityError::Unexpected(format!("preview slot rejected replacement: {error:?}"))
+    })?;
+    assert!(replaced_adapter.is_some());
+    let replaced_core = core.publish(input()).map_err(|error| {
+        PreviewParityError::Unexpected(format!("core preview slot rejected replacement: {error:?}"))
+    })?;
+    assert!(replaced_core.is_some());
     let adapter = slot.counters();
     let reference = core.counters();
     assert_eq!(adapter.publications, reference.publications);
@@ -721,22 +860,34 @@ fn preview_slot_adapter_matches_core_replace_latest_slot() {
     assert!(core.take().is_some());
     assert_eq!(slot.counters().takes, core.counters().takes);
     assert!(slot.wait_take_timeout(Duration::ZERO).is_none());
-    slot.publish(input()).unwrap();
-    core.publish(input()).unwrap();
+    slot.publish(input()).map_err(|error| {
+        PreviewParityError::Unexpected(format!("preview slot rejected input: {error:?}"))
+    })?;
+    core.publish(input()).map_err(|error| {
+        PreviewParityError::Unexpected(format!("core preview slot rejected input: {error:?}"))
+    })?;
     assert!(slot.wait_take_timeout(Duration::ZERO).is_some());
     assert!(core.take().is_some());
     assert_eq!(slot.counters().takes, core.counters().takes);
     slot.close();
     core.close();
-    assert!(slot.publish(input()).is_err());
-    assert!(core.publish(input()).is_err());
+    let adapter_closed = slot.publish(input()).err().ok_or_else(|| {
+        PreviewParityError::Unexpected("closed preview slot accepted input".into())
+    })?;
+    assert_eq!(adapter_closed, SlotError::Closed);
+    let core_closed = core.publish(input()).err().ok_or_else(|| {
+        PreviewParityError::Unexpected("closed core preview slot accepted input".into())
+    })?;
+    assert_eq!(core_closed, SlotError::Closed);
     assert!(slot.counters().closed);
     assert!(core.counters().closed);
     assert!(slot.wait_take_timeout(Duration::ZERO).is_none());
+    Ok(())
 }
 
 #[test]
-fn piezo_spool_adapter_matches_native_piezo_seam_and_cleanup() {
+fn piezo_spool_adapter_matches_native_piezo_seam_and_cleanup(
+) -> Result<(), Box<dyn std::error::Error>> {
     let scratch = ScratchDirectory::new();
     let adapter_destination = scratch.path().join("adapter-spool.mcap");
     let native_destination = scratch.path().join("native-spool.mcap");
@@ -745,37 +896,48 @@ fn piezo_spool_adapter_matches_native_piezo_seam_and_cleanup() {
         native_piezo::spool_path(&adapter_destination)
     );
     let batches = [piezo_batch_fixture(), later_piezo_batch(1)];
-    let mut adapter = PiezoSpoolWriter::open(&adapter_destination).unwrap();
-    let mut native = native_piezo::PiezoSpoolWriter::open(&native_destination).unwrap();
+    let mut adapter = PiezoSpoolWriter::open(&adapter_destination)
+        .map_err(io::Error::other)?;
+    let mut native = native_piezo::PiezoSpoolWriter::open(&native_destination)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     for batch in &batches {
-        adapter.append(batch).unwrap();
-        native.append(batch).unwrap();
+        adapter.append(batch).map_err(io::Error::other)?;
+        native
+            .append(batch)
+            .map_err(|error| io::Error::other(error.to_string()))?;
     }
-    adapter.finish().unwrap();
-    native.finish().unwrap();
+    adapter.finish().map_err(io::Error::other)?;
+    native
+        .finish()
+        .map_err(|error| io::Error::other(error.to_string()))?;
     let adapter_path = piezo_spool_path(&adapter_destination);
     let native_path = native_piezo::spool_path(&native_destination);
-    let adapter_bytes = std::fs::read(&adapter_path).unwrap();
-    let native_bytes = std::fs::read(&native_path).unwrap();
+    let adapter_bytes = std::fs::read(&adapter_path)?;
+    let native_bytes = std::fs::read(&native_path)?;
     assert_eq!(adapter_bytes, native_bytes);
-    let adapter_summary = native_piezo::read_spool(&adapter_path).unwrap();
-    let native_summary = native_piezo::read_spool(&native_path).unwrap();
+    let adapter_summary = native_piezo::read_spool(&adapter_path)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let native_summary = native_piezo::read_spool(&native_path)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     assert_eq!(adapter_summary.records, native_summary.records);
     assert_eq!(adapter_summary.payload_bytes, native_summary.payload_bytes);
     assert_eq!(adapter_summary.file_bytes, native_summary.file_bytes);
-    remove_piezo_spool(&adapter_destination);
+    remove_piezo_spool(&adapter_destination).map_err(io::Error::other)?;
     assert!(!adapter_path.exists());
-    remove_piezo_spool(&adapter_destination);
+    remove_piezo_spool(&adapter_destination).map_err(io::Error::other)?;
     assert!(!adapter_path.exists());
 
     let preserved_destination = scratch.path().join("preserved-spool.mcap");
-    let mut preserved = PiezoSpoolWriter::open(&preserved_destination).unwrap();
-    preserved.append(&batches[0]).unwrap();
-    preserved.preserve().unwrap();
+    let mut preserved = PiezoSpoolWriter::open(&preserved_destination)
+        .map_err(io::Error::other)?;
+    preserved.append(&batches[0]).map_err(io::Error::other)?;
+    preserved.preserve().map_err(io::Error::other)?;
     let preserved_path = piezo_spool_path(&preserved_destination);
     assert!(preserved_path.exists());
-    let preserved_summary = native_piezo::read_spool(&preserved_path).unwrap();
+    let preserved_summary = native_piezo::read_spool(&preserved_path)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     assert_eq!(preserved_summary.records, 1);
-    remove_piezo_spool(&preserved_destination);
+    remove_piezo_spool(&preserved_destination).map_err(io::Error::other)?;
     assert!(!preserved_path.exists());
+    Ok(())
 }

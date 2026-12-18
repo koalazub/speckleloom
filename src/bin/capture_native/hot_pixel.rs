@@ -1,9 +1,13 @@
+use std::{error::Error, fmt};
+
 use capture_protocol_core::HotPixelProfileState;
 use native_stream_types::{NativeBatch, SensorGeometry};
 
 use crate::diagnostic_category::DiagnosticCategory;
 
-use native_acquisition::HotPixelRuntime as CoreHotPixelRuntime;
+use native_acquisition::{
+    HotPixelGeometryError, HotPixelRuntime as CoreHotPixelRuntime,
+};
 pub(super) use native_acquisition::{
     HotPixelBaselineReport as NativeHotPixelReport, HotPixelBaselineStatus as NativeHotPixelStatus,
     HotPixelRecordingEvidence, hot_pixel_baseline_metadata, rejected_hot_pixel_report,
@@ -16,9 +20,49 @@ use super::output::{OutputBus, publish_error};
 #[cfg(test)]
 pub(super) type HotPixelBaselineEvidence = NativeHotPixelReport;
 
-pub(super) fn hot_pixel_report_packet(report: &NativeHotPixelReport) -> Result<Vec<u8>, String> {
-    native_acquisition::hot_pixel_report_packet(report)
-        .map_err(|error| format!("could not encode the hot-pixel baseline report: {error}"))
+#[derive(Debug)]
+pub(super) enum HotPixelError {
+    Geometry(HotPixelGeometryError),
+    Protocol(capture_protocol_core::ProtocolError),
+    Output(String),
+}
+
+impl fmt::Display for HotPixelError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Geometry(error) => write!(
+                formatter,
+                "could not initialize the hot-pixel runtime: {error}"
+            ),
+            Self::Protocol(error) => write!(
+                formatter,
+                "could not encode the hot-pixel baseline report: {error}"
+            ),
+            Self::Output(error) => formatter.write_str(error),
+        }
+    }
+}
+
+impl Error for HotPixelError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Geometry(error) => Some(error),
+            Self::Protocol(error) => Some(error),
+            Self::Output(_) => None,
+        }
+    }
+}
+
+impl From<HotPixelError> for super::camera_session::NativeWorkerFailure {
+    fn from(error: HotPixelError) -> Self {
+        Self::state(error.to_string())
+    }
+}
+
+pub(super) fn hot_pixel_report_packet(
+    report: &NativeHotPixelReport,
+) -> Result<Vec<u8>, HotPixelError> {
+    native_acquisition::hot_pixel_report_packet(report).map_err(HotPixelError::Protocol)
 }
 
 pub(super) struct HotPixelRuntime {
@@ -27,8 +71,8 @@ pub(super) struct HotPixelRuntime {
 }
 
 impl HotPixelRuntime {
-    pub(super) fn new(profile: HotPixelProfileState) -> Result<Self, String> {
-        let core = CoreHotPixelRuntime::new(profile).map_err(|error| error.to_string())?;
+    pub(super) fn new(profile: HotPixelProfileState) -> Result<Self, HotPixelError> {
+        let core = CoreHotPixelRuntime::new(profile).map_err(HotPixelError::Geometry)?;
         Ok(Self { core, profile })
     }
 
@@ -54,7 +98,7 @@ impl HotPixelRuntime {
         generation: u64,
         geometry: SensorGeometry,
         bus: &OutputBus,
-    ) -> Result<(), String> {
+    ) -> Result<(), HotPixelError> {
         if self.profile.is_legacy() {
             publish_error(
                 bus,
@@ -81,7 +125,9 @@ impl HotPixelRuntime {
             Some(self.core.start_baseline(false, generation))
         };
         match report {
-            Some(report) => bus.publish_critical(hot_pixel_report_packet(&report)?),
+            Some(report) => bus
+                .publish_critical(hot_pixel_report_packet(&report)?)
+                .map_err(HotPixelError::Output),
             None => {
                 publish_error(
                     bus,
@@ -98,7 +144,7 @@ impl HotPixelRuntime {
         generation: u64,
         geometry: SensorGeometry,
         bus: &OutputBus,
-    ) -> Result<(), String> {
+    ) -> Result<(), HotPixelError> {
         if self.profile.is_legacy() {
             publish_error(
                 bus,
@@ -118,7 +164,9 @@ impl HotPixelRuntime {
             Some(self.core.stop_baseline(generation))
         };
         match report {
-            Some(report) => bus.publish_critical(hot_pixel_report_packet(&report)?),
+            Some(report) => bus
+                .publish_critical(hot_pixel_report_packet(&report)?)
+                .map_err(HotPixelError::Output),
             None => {
                 publish_error(
                     bus,
@@ -130,12 +178,13 @@ impl HotPixelRuntime {
         }
     }
 
-    pub(super) fn cancel(&mut self, bus: &OutputBus) -> Result<Option<u64>, String> {
+    pub(super) fn cancel(&mut self, bus: &OutputBus) -> Result<Option<u64>, HotPixelError> {
         let Some(report) = self.core.cancel() else {
             return Ok(None);
         };
         let generation = report.generation;
-        bus.publish_critical(hot_pixel_report_packet(&report)?)?;
+        bus.publish_critical(hot_pixel_report_packet(&report)?)
+            .map_err(HotPixelError::Output)?;
         Ok(Some(generation))
     }
 }

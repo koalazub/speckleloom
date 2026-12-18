@@ -26,12 +26,15 @@ use prophesee_events::raw_evt3::{checkpoint_sidecar_path, derive_raw_evt3_contai
 use sha2::{Digest, Sha256};
 
 use super::{
+    mutex_poison::{MutexScope, lock_recovering},
     output::{OutputBus, publish_error},
     recorder_queue::{RecorderInput, RecorderQueue},
     recording_error::{
         DerivedOutputFailure, RawFinalizeFailure, RawFinalizeFailureKind, RecordingLifecycleError,
     },
-    state::{RawTrialState, StreamStats},
+    state::{
+        RawTrialState, StreamStats, lock_stream_stats_observable, publish_lock_poison,
+    },
 };
 
 pub(super) fn raw_evidence_path(recording_path: &Path) -> Result<PathBuf, String> {
@@ -69,8 +72,8 @@ fn try_remove_piezo_spool(recording_path: &Path) -> Result<(), String> {
     }
 }
 
-pub(super) fn remove_piezo_spool(recording_path: &Path) {
-    let _ = try_remove_piezo_spool(recording_path);
+pub(super) fn remove_piezo_spool(recording_path: &Path) -> Result<(), String> {
+    try_remove_piezo_spool(recording_path)
 }
 
 pub(super) struct PiezoSpoolWriter {
@@ -182,15 +185,30 @@ pub(super) fn recording_destination_available(recording_path: &Path) -> Result<(
 }
 
 fn unix_time_ns() -> Result<u64, String> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
-        .filter(|timestamp| *timestamp != 0)
-        .ok_or_else(|| {
-            "system clock is before the UNIX epoch; raw evidence timestamps are unavailable"
-                .to_owned()
-        })
+    let duration = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration,
+        Err(error) => {
+            return Err(format!(
+                "system clock is before the UNIX epoch; raw evidence timestamps are unavailable: {error}"
+            ));
+        }
+    };
+    let timestamp = match u64::try_from(duration.as_nanos()) {
+        Ok(timestamp) => timestamp,
+        Err(_) => {
+            return Err(
+                "system clock exceeds the raw evidence timestamp range; raw evidence timestamps are unavailable"
+                    .to_owned(),
+            );
+        }
+    };
+    if timestamp == 0 {
+        return Err(
+            "system clock returned the UNIX epoch; raw evidence timestamps are unavailable"
+                .to_owned(),
+        );
+    }
+    Ok(timestamp)
 }
 
 fn raw_session_id(raw_path: &Path, created_unix_ns: u64, info: &NativeDeviceInfo) -> [u8; 16] {
@@ -208,9 +226,13 @@ fn raw_session_id(raw_path: &Path, created_unix_ns: u64, info: &NativeDeviceInfo
     digest.update(sequence.to_le_bytes());
     let digest = digest.finalize();
     let mut session = [0_u8; 16];
-    session.copy_from_slice(&digest[..16]);
-    if session == [0_u8; 16] {
-        session[0] = 1;
+    for (slot, byte) in session.iter_mut().zip(digest.as_slice().iter().take(16)) {
+        *slot = *byte;
+    }
+    if session.iter().all(|byte| *byte == 0) {
+        if let Some(first) = session.first_mut() {
+            *first = 1;
+        }
     }
     session
 }
@@ -389,10 +411,11 @@ impl NativeRawBlockSink for RawEvt3BlockSink {
         receipt: NativeRawBlockReceipt,
         bytes: &[u8],
     ) -> Result<(), NativeRawAdmissionFailure> {
-        let writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (writer, poison) =
+            lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
+        if let Some(poison) = poison {
+            return Err(NativeRawAdmissionFailure::failure(poison.to_string()));
+        }
         let Some(writer) = writer.as_ref() else {
             return Err(NativeRawAdmissionFailure::failure(
                 "raw EVT3 writer is closed",
@@ -477,7 +500,9 @@ impl RawRecordingPreparation {
 impl Drop for RawRecordingPreparation {
     fn drop(&mut self) {
         if let Some(spool) = self.spool.take() {
-            let _ = spool.discard();
+            if let Err(error) = spool.discard() {
+                eprintln!("raw EVT3 preparation spool cleanup failed: {error}");
+            }
         }
     }
 }
@@ -513,10 +538,11 @@ impl RawRecordingSession {
 
     pub(super) fn wait_ready(&self) -> Result<(), String> {
         let waiter = {
-            let writer = self
-                .writer
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (writer, poison) =
+                lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
+            if let Some(poison) = poison {
+                return Err(poison.to_string());
+            }
             let writer = writer
                 .as_ref()
                 .ok_or_else(|| "raw EVT3 writer handle is unavailable".to_owned())?;
@@ -543,11 +569,16 @@ impl RawRecordingSession {
     ) -> RawRecordingStop {
         let sink_detached = detach_sink();
         let (telemetry, admission_failure) = evidence();
-        let writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let (writer, poison) =
+            lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
+        let writer = writer.take();
+        let admission_failure = if let Some(poison) = poison {
+            admission_failure.or_else(|| {
+                Some(NativeRawAdmissionFailure::failure(poison.to_string()))
+            })
+        } else {
+            admission_failure
+        };
         RawRecordingStop {
             path: self.path,
             sink_detached,
@@ -636,11 +667,10 @@ pub(super) fn apply_raw_stop(
     stats: &Arc<Mutex<StreamStats>>,
     bus: &OutputBus,
 ) -> Option<RawFinalizeFailure> {
-    let mut failure = None;
-    {
-        let mut stats = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (failure, poison) = {
+        let (mut stats, poison) =
+            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+        let mut failure = None;
         let recording = &mut stats.recording;
         let path = report.path.to_string_lossy().into_owned();
         let previous_bytes = recording.raw.bytes_written();
@@ -726,6 +756,10 @@ pub(super) fn apply_raw_stop(
             };
             failure = Some(typed_failure);
         }
+        (failure, poison)
+    };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
     }
     bus.force_diagnostics();
     failure
@@ -788,23 +822,34 @@ pub(super) fn fail_raw_finalization_panic(
     queue: &RecorderQueue,
     bus: &OutputBus,
 ) -> Option<RawFinalizeFailure> {
-    let failure = {
-        let mut stats = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (failure, poison) = {
+        let (mut stats, poison) =
+            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let failure = RawFinalizeFailure::new(
             RawFinalizeFailureKind::FinalizationPanic,
             wire::RecordingOutcome::FailedIncomplete,
             "raw EVT3 evidence finalization worker panicked; the completion marker is unconfirmed",
         );
-        if !stats.recording.raw.fail_finalization(failure.clone()) {
-            return None;
-        }
-        failure
+        let result = if stats.recording.raw.fail_finalization(failure.clone()) {
+            Some(failure)
+        } else {
+            None
+        };
+        (result, poison)
     };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+    }
     bus.force_diagnostics();
+    let Some(failure) = failure else {
+        return None;
+    };
     if let Err(error) = queue.push_control(RecorderInput::Abort(failure.message().to_owned())) {
-        publish_error(bus, DiagnosticCategory::RecordingRawFinalize, &error);
+        publish_error(
+            bus,
+            DiagnosticCategory::RecordingRawFinalize,
+            &error.to_string(),
+        );
     }
     Some(failure)
 }
@@ -813,24 +858,31 @@ pub(super) fn recover_derived_mcap(
     stats: &Arc<Mutex<StreamStats>>,
     bus: &Arc<OutputBus>,
 ) -> Result<prophesee_events::raw_evt3::RawDerivationReport, DerivedOutputFailure> {
-    let (mcap_path, raw_path) = {
-        let stats = stats
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (paths, poison) = {
+        let (stats, poison) =
+            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let recording = &stats.recording;
-        if recording.raw.phase() != super::state::RawTrialPhase::Complete {
-            return Err(DerivedOutputFailure::recovery(
-                "derived event MCAP recovery requires complete raw EVT3 evidence",
-            ));
-        }
-        let mcap_path = recording.path.clone().ok_or_else(|| {
-            DerivedOutputFailure::recovery("the recording destination is unavailable")
-        })?;
-        let raw_path = recording.raw.path().map(str::to_owned).ok_or_else(|| {
-            DerivedOutputFailure::recovery("the raw EVT3 evidence path is unavailable")
-        })?;
-        (PathBuf::from(mcap_path), PathBuf::from(raw_path))
+        let paths = (|| -> Result<(PathBuf, PathBuf), DerivedOutputFailure> {
+            if recording.raw.phase() != super::state::RawTrialPhase::Complete {
+                return Err(DerivedOutputFailure::recovery(
+                    "derived event MCAP recovery requires complete raw EVT3 evidence",
+                ));
+            }
+            let mcap_path = recording.path.clone().ok_or_else(|| {
+                DerivedOutputFailure::recovery("the recording destination is unavailable")
+            })?;
+            let raw_path = recording.raw.path().map(str::to_owned).ok_or_else(|| {
+                DerivedOutputFailure::recovery("the raw EVT3 evidence path is unavailable")
+            })?;
+            Ok((PathBuf::from(mcap_path), PathBuf::from(raw_path)))
+        })();
+        (paths, poison)
     };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+        return Err(DerivedOutputFailure::recovery(poison.to_string()));
+    }
+    let (mcap_path, raw_path) = paths?;
     super::state::update_recording_stats(stats, bus, |recording| {
         recording.clear_failure();
         recording.derived.begin_derivation();
@@ -844,10 +896,18 @@ pub(super) fn recover_derived_mcap(
             "derived event MCAP recovery requires an .mcap destination",
         ));
     }
-    if raw_evidence_path(&mcap_path).ok().as_deref() != Some(raw_path.as_path()) {
-        return Err(DerivedOutputFailure::recovery(
-            "the raw EVT3 evidence path does not match the recording destination",
-        ));
+    match raw_evidence_path(&mcap_path) {
+        Ok(expected) if expected == raw_path => {}
+        Ok(_) => {
+            return Err(DerivedOutputFailure::recovery(
+                "the raw EVT3 evidence path does not match the recording destination",
+            ));
+        }
+        Err(error) => {
+            return Err(DerivedOutputFailure::recovery(format!(
+                "the raw EVT3 evidence path is invalid: {error}"
+            )));
+        }
     }
     native_recording::discard_incomplete_output(&mcap_path).map_err(|error| {
         DerivedOutputFailure::recovery(format!(
@@ -878,7 +938,10 @@ pub(super) fn recover_derived_mcap(
             "cannot derive the event MCAP from raw EVT3 evidence: {error}"
         ))
     })?;
-    let elapsed_ms = u64::try_from(derivation_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let elapsed_ms = match u64::try_from(derivation_started.elapsed().as_millis()) {
+        Ok(elapsed_ms) => elapsed_ms,
+        Err(_) => u64::MAX,
+    };
     super::state::update_recording_stats(stats, bus, |recording| {
         recording.derived.derivation_elapsed_ms = elapsed_ms;
     });
@@ -886,40 +949,58 @@ pub(super) fn recover_derived_mcap(
 }
 
 pub(super) fn complete_derived_recovery(stats: &Arc<Mutex<StreamStats>>, bus: &Arc<OutputBus>) {
-    if stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .recording
-        .derived
-        .is_complete()
-    {
+    let (already_complete, poison) = {
+        let (stats, poison) =
+            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+        (stats.recording.derived.is_complete(), poison)
+    };
+    if let Some(poison) = poison {
+        publish_lock_poison(bus, &poison);
+        bus.force_diagnostics();
+        return;
+    }
+    if already_complete {
         return;
     }
     match recover_derived_mcap(stats, bus) {
         Ok(report) => {
-            let mcap_path = stats
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recording
-                .path
-                .clone();
+            let (mcap_path, poison) = {
+                let (stats, poison) =
+                    lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+                (stats.recording.path.clone(), poison)
+            };
+            if let Some(poison) = poison {
+                publish_lock_poison(bus, &poison);
+                bus.force_diagnostics();
+                return;
+            }
             super::state::update_recording_stats(stats, bus, |recording| {
                 recording.derived.derivation_complete(&report);
                 recording.clear_failure();
             });
             if let Some(mcap_path) = mcap_path {
-                remove_piezo_spool(Path::new(&mcap_path));
+                if let Err(error) = remove_piezo_spool(Path::new(&mcap_path)) {
+                    publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
+                }
             }
         }
         Err(failure) => {
-            let raw_path = stats
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recording
-                .raw
-                .path()
-                .map(str::to_owned)
-                .unwrap_or_else(|| "the raw EVT3 evidence path".into());
+            let (raw_path, poison) = {
+                let (stats, poison) =
+                    lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+                let raw_path = stats
+                    .recording
+                    .raw
+                    .path()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "the raw EVT3 evidence path".into());
+                (raw_path, poison)
+            };
+            if let Some(poison) = poison {
+                publish_lock_poison(bus, &poison);
+                bus.force_diagnostics();
+                return;
+            }
             let warning = format!(
                 "Raw EVT3 evidence is complete at {raw_path}. Derived event MCAP unavailable: {}",
                 failure.message()

@@ -924,9 +924,13 @@ fn recorder_queue_rejects_batches_after_close_and_bounds_control_count() {
     for _ in 0..64 {
         queue.push_control(RecorderInput::Stop).unwrap();
     }
-    assert!(queue.push_control(RecorderInput::Stop).is_err());
+    let full_error = queue.push_control(RecorderInput::Stop).unwrap_err();
+    assert_eq!(full_error, native_acquisition::QueueError::ControlCapacityFull);
+    assert!(full_error.to_string().contains("control queue is full"));
     queue.close();
-    assert!(queue.push_control(RecorderInput::Shutdown).is_err());
+    let closed_error = queue.push_control(RecorderInput::Shutdown).unwrap_err();
+    assert_eq!(closed_error, native_acquisition::QueueError::Closed);
+    assert!(closed_error.to_string().contains("closed"));
 }
 
 #[test]
@@ -953,7 +957,11 @@ fn recorder_queue_raw_piezo_lane_is_bounded_and_survives_derived_failure() {
     let error = queue
         .push_raw_piezo(epoch, over_budget)
         .expect_err("raw piezo pending bytes are bounded");
-    assert!(error.contains("raw piezo spool"));
+    assert!(matches!(
+        &error,
+        native_acquisition::QueueError::RawPiezoBytesExceeded { .. }
+    ));
+    assert!(error.to_string().contains("raw piezo spool"));
     assert_eq!(queue.pending_bytes(), 0);
     let (failure, report) = queue.latch_failure("derived admission failed".into());
     assert!(report);
@@ -1141,12 +1149,14 @@ fn bridge_start_capacity_limit_rejects_before_file_creation() {
         "application/octet-stream".into(),
         Vec::with_capacity(RECORDER_START_CONFIGURATION_BYTES_LIMIT),
     ));
-    assert!(
-        queue
-            .push_control(RecorderInput::Start(path.clone(), configuration))
-            .unwrap_err()
-            .contains("budget")
+    let budget_error = queue
+        .push_control(RecorderInput::Start(path.clone(), configuration))
+        .unwrap_err();
+    assert_eq!(
+        budget_error,
+        native_acquisition::QueueError::StartConfigurationExceeded
     );
+    assert!(budget_error.to_string().contains("budget"));
     assert!(!path.exists());
     assert!(!queue.state.lock().unwrap().core.recording_start_reserved());
     assert_eq!(
@@ -1196,14 +1206,19 @@ fn pending_start_and_queue_overflow_abort_without_successful_finalization() {
     let overflow = queue
         .push_batch(oversized_for_queue_batch(300))
         .expect_err("bounded queue rejects a batch beyond its byte budget");
-    assert!(overflow.contains("budget"));
+    assert!(matches!(
+        &overflow,
+        native_acquisition::QueueError::PendingBytesExceeded { .. }
+    ));
+    assert!(overflow.to_string().contains("budget"));
     let first_failure = queue
         .take_unreported_failure()
         .expect("first overflow diagnostic is available");
     assert_eq!(first_failure, overflow);
+    let first_failure_message = first_failure.to_string();
     bus.publish_recording_failure(
         crate::diagnostic_category::DiagnosticCategory::RecordingOverflow,
-        &first_failure,
+        &first_failure_message,
     )
     .unwrap();
     assert!(queue.take_unreported_failure().is_none());
@@ -1316,10 +1331,16 @@ fn failed_start_rejects_batches_and_retry_with_a_saturated_output_queue() {
     queue
         .push_control(unavailable_recording_start(path.clone()))
         .unwrap();
+    let pending_error = queue
+        .push_control(unavailable_recording_start(queued_retry.clone()))
+        .unwrap_err();
+    assert_eq!(
+        pending_error,
+        native_acquisition::QueueError::StartAlreadyReserved
+    );
     assert!(
-        queue
-            .push_control(unavailable_recording_start(queued_retry.clone()))
-            .unwrap_err()
+        pending_error
+            .to_string()
             .contains("already pending or active")
     );
     queue.push_control(RecorderInput::Stop).unwrap();
@@ -1335,10 +1356,14 @@ fn failed_start_rejects_batches_and_retry_with_a_saturated_output_queue() {
         .admission_failure()
         .expect("failed start blocks admission");
     assert!(failure.contains("could not start native recording"));
-    assert_eq!(
-        queue.push_batch(oversized_for_queue_batch(1)).unwrap_err(),
-        failure
-    );
+    let admission_error = queue
+        .push_batch(oversized_for_queue_batch(1))
+        .unwrap_err();
+    assert!(matches!(
+        &admission_error,
+        native_acquisition::QueueError::ReportedFailure { message } if message == &failure
+    ));
+    assert_eq!(admission_error.to_string(), failure);
     assert!(
         queue
             .push_control(unavailable_recording_start(path.clone()))
