@@ -64,6 +64,22 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes(value))
 }
 
+pub(crate) fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let field = bytes.get(offset..end)?;
+    let mut value = [0_u8; 2];
+    value.copy_from_slice(field);
+    Some(u16::from_le_bytes(value))
+}
+
+pub(crate) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let field = bytes.get(offset..end)?;
+    let mut value = [0_u8; 4];
+    value.copy_from_slice(field);
+    Some(u32::from_le_bytes(value))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Crc32 {
     state: u32,
@@ -202,29 +218,37 @@ pub fn validate_raw_evidence(bytes: &[u8]) -> Result<RawEvidenceSummary, Artifac
             minimum: RAW_FILE_HEADER_BYTES as u64,
         });
     }
-    if bytes[..8] != RAW_FILE_MAGIC {
+    if bytes.get(..RAW_FILE_MAGIC.len()) != Some(RAW_FILE_MAGIC.as_slice()) {
         return Err(ArtifactViolation::RawHeaderMagicMismatch);
     }
     if bytes.len() < RAW_FILE_HEADER_BYTES + RAW_COMPLETION_RECORD_BYTES {
         return Err(ArtifactViolation::RawCompletionMissing);
     }
-    let tail = &bytes[bytes.len() - RAW_COMPLETION_RECORD_BYTES..];
-    if tail[0..4] != RAW_COMPLETION_MAGIC {
+    let tail_start = bytes
+        .len()
+        .checked_sub(RAW_COMPLETION_RECORD_BYTES)
+        .ok_or(ArtifactViolation::RawCompletionMissing)?;
+    let tail = bytes
+        .get(tail_start..)
+        .ok_or(ArtifactViolation::RawCompletionMissing)?;
+    if tail.get(..RAW_COMPLETION_MAGIC.len()) != Some(RAW_COMPLETION_MAGIC.as_slice()) {
         return Err(ArtifactViolation::RawCompletionMissing);
     }
-    let kind = u16::from_le_bytes([tail[4], tail[5]]);
-    let body_length = u32::from_le_bytes([tail[8], tail[9], tail[10], tail[11]]);
+    let kind = read_u16_le(tail, 4).ok_or(ArtifactViolation::RawCompletionMissing)?;
+    let body_length = read_u32_le(tail, 8).ok_or(ArtifactViolation::RawCompletionMissing)?;
     if kind != RAW_RECORD_KIND_COMPLETION || body_length != RAW_COMPLETION_BODY_BYTES as u32 {
         return Err(ArtifactViolation::RawCompletionMissing);
     }
-    if tail[RAW_RECORD_HEADER_BYTES + RAW_COMPLETION_BODY_BYTES
-        ..RAW_RECORD_HEADER_BYTES + RAW_COMPLETION_BODY_BYTES + RAW_RECORD_TRAILER_BYTES]
-        != RAW_RECORD_TRAILER_MAGIC
-    {
+    let trailer_start = RAW_RECORD_HEADER_BYTES + RAW_COMPLETION_BODY_BYTES;
+    let trailer_end = trailer_start + RAW_RECORD_TRAILER_BYTES;
+    if tail.get(trailer_start..trailer_end) != Some(RAW_RECORD_TRAILER_MAGIC.as_slice()) {
         return Err(ArtifactViolation::RawCompletionTrailerMismatch);
     }
-    let body = &tail[RAW_RECORD_HEADER_BYTES..RAW_RECORD_HEADER_BYTES + RAW_COMPLETION_BODY_BYTES];
-    let declared_crc = u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]);
+    let body_end = RAW_RECORD_HEADER_BYTES + RAW_COMPLETION_BODY_BYTES;
+    let body = tail
+        .get(RAW_RECORD_HEADER_BYTES..body_end)
+        .ok_or(ArtifactViolation::RawCompletionMissing)?;
+    let declared_crc = read_u32_le(tail, 12).ok_or(ArtifactViolation::RawCompletionMissing)?;
     let calculated_crc = crc32(body);
     if declared_crc != calculated_crc {
         return Err(ArtifactViolation::RawCompletionCrcMismatch {
@@ -232,8 +256,11 @@ pub fn validate_raw_evidence(bytes: &[u8]) -> Result<RawEvidenceSummary, Artifac
             calculated: calculated_crc,
         });
     }
-    let marker = &body[32..40];
-    if marker != RAW_COMPLETION_MARKER {
+    let marker_start = RAW_COMPLETION_BODY_BYTES - RAW_COMPLETION_MARKER.len();
+    let marker = body
+        .get(marker_start..)
+        .ok_or(ArtifactViolation::RawCompletionMissing)?;
+    if marker != RAW_COMPLETION_MARKER.as_slice() {
         return Err(ArtifactViolation::RawCompletionMarkerMismatch);
     }
     let missing = || ArtifactViolation::RawCompletionMissing;
@@ -241,7 +268,7 @@ pub fn validate_raw_evidence(bytes: &[u8]) -> Result<RawEvidenceSummary, Artifac
         blocks: read_u64_le(body, 0).ok_or_else(missing)?,
         payload_bytes: read_u64_le(body, 8).ok_or_else(missing)?,
         completed_unix_ns: read_u64_le(body, 16).ok_or_else(missing)?,
-        payload_crc32: u32::from_le_bytes([body[24], body[25], body[26], body[27]]),
+        payload_crc32: read_u32_le(body, 24).ok_or_else(missing)?,
         file_bytes: bytes.len() as u64,
     })
 }
@@ -350,11 +377,11 @@ pub struct McapArtifactSummary {
 }
 
 pub fn validate_mcap_artifact(bytes: &[u8]) -> Result<McapArtifactSummary, ArtifactViolation> {
-    if bytes.len() < MCAP_MAGIC.len() || bytes[..8] != MCAP_MAGIC {
+    if bytes.get(..MCAP_MAGIC.len()) != Some(MCAP_MAGIC.as_slice()) {
         return Err(ArtifactViolation::McapHeaderMagicMismatch);
     }
     let header_len = MCAP_MAGIC.len() + MCAP_HEADER_TAG.len();
-    if bytes.len() < header_len || &bytes[8..header_len] != MCAP_HEADER_TAG {
+    if bytes.get(MCAP_MAGIC.len()..header_len) != Some(MCAP_HEADER_TAG) {
         return Err(ArtifactViolation::McapHeaderTagMismatch);
     }
     let footer = encode_mcap_footer();
@@ -365,8 +392,10 @@ pub fn validate_mcap_artifact(bytes: &[u8]) -> Result<McapArtifactSummary, Artif
         if offset >= bytes.len() {
             return Err(ArtifactViolation::McapFooterMissing);
         }
-        let remaining = &bytes[offset..];
-        if remaining.len() >= footer.len() && remaining[..footer.len()] == footer[..] {
+        let remaining = bytes
+            .get(offset..)
+            .ok_or(ArtifactViolation::McapFooterMissing)?;
+        if remaining.get(..footer.len()) == Some(footer.as_slice()) {
             if remaining.len() != footer.len() {
                 return Err(ArtifactViolation::McapTrailingBytes {
                     remaining: remaining.len() - footer.len(),
@@ -384,18 +413,19 @@ pub fn validate_mcap_artifact(bytes: &[u8]) -> Result<McapArtifactSummary, Artif
         if remaining.len() < MCAP_RECORD_HEADER_BYTES {
             return Err(ArtifactViolation::McapRecordTruncated { offset });
         }
-        let channel_code = remaining[0];
+        let channel_code = remaining
+            .first()
+            .copied()
+            .ok_or(ArtifactViolation::McapRecordTruncated { offset })?;
         if McapChannel::from_code(channel_code).is_none() {
             return Err(ArtifactViolation::McapRecordChannelInvalid {
                 channel: channel_code,
             });
         }
-        let length = u64::from(u32::from_le_bytes([
-            remaining[1],
-            remaining[2],
-            remaining[3],
-            remaining[4],
-        ]));
+        let length = u64::from(
+            read_u32_le(remaining, 1)
+                .ok_or(ArtifactViolation::McapRecordTruncated { offset })?,
+        );
         if length > MCAP_MAX_RECORD_PAYLOAD_BYTES {
             return Err(ArtifactViolation::McapRecordTooLarge {
                 length_bytes: length,
@@ -453,22 +483,26 @@ pub fn validate_rrd_artifact(
             minimum: RRD_ENVELOPE_MIN_BYTES,
         });
     }
-    if bytes[..8] != RRD_HEADER_TAG {
+    if bytes.get(..RRD_HEADER_TAG.len()) != Some(RRD_HEADER_TAG.as_slice()) {
         return Err(ArtifactViolation::RrdHeaderMismatch);
     }
     let footer_bytes = RRD_FOOTER_TAG.len() + 4;
     let footer_start = bytes.len() - footer_bytes;
-    if bytes[footer_start..footer_start + RRD_FOOTER_TAG.len()] != RRD_FOOTER_TAG {
+    let footer_end = footer_start + RRD_FOOTER_TAG.len();
+    if bytes.get(footer_start..footer_end) != Some(RRD_FOOTER_TAG.as_slice()) {
         return Err(ArtifactViolation::RrdFooterMissing);
     }
-    let payload = &bytes[8..footer_start];
+    let payload = bytes
+        .get(RRD_HEADER_TAG.len()..footer_start)
+        .ok_or(ArtifactViolation::RrdTooShort {
+            bytes: bytes.len() as u64,
+            minimum: RRD_ENVELOPE_MIN_BYTES,
+        })?;
     let crc_offset = footer_start + RRD_FOOTER_TAG.len();
-    let declared = u32::from_le_bytes([
-        bytes[crc_offset],
-        bytes[crc_offset + 1],
-        bytes[crc_offset + 2],
-        bytes[crc_offset + 3],
-    ]);
+    let declared = read_u32_le(bytes, crc_offset).ok_or(ArtifactViolation::RrdTooShort {
+        bytes: bytes.len() as u64,
+        minimum: RRD_ENVELOPE_MIN_BYTES,
+    })?;
     let calculated = crc32(payload);
     if declared != calculated {
         return Err(ArtifactViolation::RrdFooterCrcMismatch {

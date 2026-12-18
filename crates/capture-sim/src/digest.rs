@@ -45,12 +45,20 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     output
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+fn hex_digit(value: u8) -> char {
+    let nibble = value & 0x0f;
+    if nibble < 10 {
+        char::from(b'0' + nibble)
+    } else {
+        char::from(b'a' + nibble - 10)
+    }
+}
+
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
+        output.push(hex_digit(byte >> 4));
+        output.push(hex_digit(byte & 0x0f));
     }
     output
 }
@@ -73,16 +81,18 @@ fn decode_hex(input: &str) -> Result<[u8; 32], HashError> {
         });
     }
     let mut output = [0u8; 32];
-    for (index, slot) in output.iter_mut().enumerate() {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (index, (slot, pair)) in output.iter_mut().zip(pairs).enumerate() {
+        let [high_byte, low_byte] = *pair;
         let high_index = index * 2;
         let low_index = high_index + 1;
-        let high = hex_value(bytes[high_index]).ok_or(HashError::InvalidDigit {
+        let high = hex_value(high_byte).ok_or(HashError::InvalidDigit {
             index: high_index,
-            byte: bytes[high_index],
+            byte: high_byte,
         })?;
-        let low = hex_value(bytes[low_index]).ok_or(HashError::InvalidDigit {
+        let low = hex_value(low_byte).ok_or(HashError::InvalidDigit {
             index: low_index,
-            byte: bytes[low_index],
+            byte: low_byte,
         })?;
         *slot = (high << 4) | low;
     }

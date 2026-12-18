@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use app_service_core::{
     AppService, AppServiceConfig, CommandRejection, CommandRequest, CommandSequence, CommandSource,
     HardwareObservation, HardwarePresence, Notice, NoticeCode, NoticeSeverity, NoticeSurface,
@@ -13,6 +11,7 @@ use crate::kernel::{ActorId, WakeId, WakeReason};
 use crate::rng::{DetRng, RngDomain, RngStream, SimSeed};
 use crate::runner::{
     MAX_RUN_OUTPUT_BYTES, ScenarioContext, SimulationCause, SimulationError, SimulationEvent,
+    push_output_line,
 };
 use crate::scenarios::Simulation;
 use crate::trace::{ServiceTraceEvent, ServiceTraceInput, ServiceTraceOutcome, TraceEventKind};
@@ -179,159 +178,244 @@ impl Simulation for ServiceSimulation {
     fn canonical_output(&self) -> Result<Vec<u8>, SimulationError> {
         let view = self.service.state_view();
         let mut output = String::new();
-        let _ = writeln!(output, "capture-sim-output 1");
-        let _ = writeln!(output, "scenario=app_service");
-        let _ = writeln!(output, "steps={}", self.steps.len());
-        let _ = writeln!(output, "wakes_scheduled={}", self.wakes_scheduled);
-        let _ = writeln!(output, "wakes_fired={}", self.wakes_fired);
-        let _ = writeln!(output, "variant_generation_a={}", self.variant.generation_a);
-        let _ = writeln!(
-            output,
-            "variant_hardware_fault={}-{}",
-            self.variant.hardware_fault_domain, self.variant.hardware_fault_presence
+        push_output_line(&mut output, format_args!("capture-sim-output 1"));
+        push_output_line(&mut output, format_args!("scenario=app_service"));
+        push_output_line(&mut output, format_args!("steps={}", self.steps.len()));
+        push_output_line(
+            &mut output,
+            format_args!("wakes_scheduled={}", self.wakes_scheduled),
         );
-        let _ = writeln!(
-            output,
-            "variant_bridge_capacity={}",
-            self.variant.bridge_capacity
+        push_output_line(
+            &mut output,
+            format_args!("wakes_fired={}", self.wakes_fired),
         );
-        let _ = writeln!(
-            output,
-            "variant_notice_capacity={}",
-            self.variant.notice_capacity
+        push_output_line(
+            &mut output,
+            format_args!("variant_generation_a={}", self.variant.generation_a),
         );
-        let _ = writeln!(
-            output,
-            "variant_preparation_failure={}",
-            self.variant.preparation_failure
+        push_output_line(
+            &mut output,
+            format_args!(
+                "variant_hardware_fault={}-{}",
+                self.variant.hardware_fault_domain, self.variant.hardware_fault_presence
+            ),
         );
-        let _ = writeln!(
-            output,
-            "variant_malformed_bridge_tool={}",
-            self.variant.malformed_bridge_tool
+        push_output_line(
+            &mut output,
+            format_args!("variant_bridge_capacity={}", self.variant.bridge_capacity),
         );
-        let _ = writeln!(output, "rejected={}", self.oracle.rejected);
-        let _ = writeln!(output, "dispatches={}", self.oracle.dispatches);
-        let _ = writeln!(output, "settlements={}", self.oracle.settlements);
-        let _ = writeln!(output, "confirmations={}", self.oracle.confirmations);
-        let _ = writeln!(output, "invalidations={}", self.oracle.invalidations);
-        let _ = writeln!(
-            output,
-            "invalidation_causes={}",
-            self.oracle.invalidation_causes
+        push_output_line(
+            &mut output,
+            format_args!("variant_notice_capacity={}", self.variant.notice_capacity),
         );
-        let _ = writeln!(output, "hardware_faults={}", self.oracle.hardware_faults);
-        let _ = writeln!(
-            output,
-            "settings_rejections={}",
-            self.oracle.settings_rejections
+        push_output_line(
+            &mut output,
+            format_args!(
+                "variant_preparation_failure={}",
+                self.variant.preparation_failure
+            ),
         );
-        let _ = writeln!(output, "stale_rejections={}", self.oracle.stale_rejections);
-        let _ = writeln!(
-            output,
-            "preparation_rejections={}",
-            self.oracle.preparation_rejections
+        push_output_line(
+            &mut output,
+            format_args!(
+                "variant_malformed_bridge_tool={}",
+                self.variant.malformed_bridge_tool
+            ),
         );
-        let _ = writeln!(
-            output,
-            "preparation_failures={}",
-            self.oracle.preparation_failures
+        push_output_line(
+            &mut output,
+            format_args!("rejected={}", self.oracle.rejected),
         );
-        let _ = writeln!(
-            output,
-            "preparation_retries={}",
-            self.oracle.preparation_retries
+        push_output_line(
+            &mut output,
+            format_args!("dispatches={}", self.oracle.dispatches),
         );
-        let _ = writeln!(
-            output,
-            "bridge_intent_rejections={}",
-            self.oracle.bridge_intent_rejections
+        push_output_line(
+            &mut output,
+            format_args!("settlements={}", self.oracle.settlements),
         );
-        let _ = writeln!(
-            output,
-            "bridge_full_rejections={}",
-            self.oracle.bridge_full_rejections
+        push_output_line(
+            &mut output,
+            format_args!("confirmations={}", self.oracle.confirmations),
         );
-        let _ = writeln!(
-            output,
-            "bridge_closed_rejections={}",
-            self.oracle.bridge_closed_rejections
+        push_output_line(
+            &mut output,
+            format_args!("invalidations={}", self.oracle.invalidations),
         );
-        let _ = writeln!(output, "voice_ignored={}", self.oracle.voice_ignored);
-        let _ = writeln!(
-            output,
-            "voice_disabled_rejections={}",
-            self.oracle.voice_disabled_rejections
+        push_output_line(
+            &mut output,
+            format_args!(
+                "invalidation_causes={}",
+                self.oracle.invalidation_causes
+            ),
         );
-        let _ = writeln!(
-            output,
-            "notice_publications={}",
-            self.oracle.notice_publications
+        push_output_line(
+            &mut output,
+            format_args!("hardware_faults={}", self.oracle.hardware_faults),
         );
-        let _ = writeln!(output, "notice_dedups={}", self.oracle.notice_dedups);
-        let _ = writeln!(
-            output,
-            "notice_dismissals={}",
-            self.oracle.notice_dismissals
+        push_output_line(
+            &mut output,
+            format_args!("settings_rejections={}", self.oracle.settings_rejections),
         );
-        let _ = writeln!(
-            output,
-            "notice_rejections={}",
-            self.oracle.notice_rejections
+        push_output_line(
+            &mut output,
+            format_args!("stale_rejections={}", self.oracle.stale_rejections),
         );
-        let _ = writeln!(output, "checks={}", self.oracle.checks);
-        let _ = writeln!(
-            output,
-            "final_session_generation={}",
-            view.session_generation.raw()
+        push_output_line(
+            &mut output,
+            format_args!(
+                "preparation_rejections={}",
+                self.oracle.preparation_rejections
+            ),
         );
-        let _ = writeln!(output, "final_lifecycle={}", view.lifecycle.name());
-        let _ = writeln!(output, "final_source={}", view.source.name());
-        let _ = writeln!(
-            output,
-            "final_calibration_revision={}",
-            view.calibration_revision
+        push_output_line(
+            &mut output,
+            format_args!(
+                "preparation_failures={}",
+                self.oracle.preparation_failures
+            ),
         );
-        let _ = writeln!(output, "final_settings_revision={}", view.settings_revision);
-        let _ = writeln!(
-            output,
-            "final_destination_revision={}",
-            view.destination_revision
+        push_output_line(
+            &mut output,
+            format_args!(
+                "preparation_retries={}",
+                self.oracle.preparation_retries
+            ),
         );
-        let _ = writeln!(
-            output,
-            "final_hardware_generation={}",
-            view.hardware_generation
+        push_output_line(
+            &mut output,
+            format_args!(
+                "bridge_intent_rejections={}",
+                self.oracle.bridge_intent_rejections
+            ),
         );
-        let _ = writeln!(
-            output,
-            "final_recording_phase={}",
-            view.recording_phase.name()
+        push_output_line(
+            &mut output,
+            format_args!(
+                "bridge_full_rejections={}",
+                self.oracle.bridge_full_rejections
+            ),
         );
-        let _ = writeln!(
-            output,
-            "final_frozen_some={}",
-            view.frozen_context.is_some()
+        push_output_line(
+            &mut output,
+            format_args!(
+                "bridge_closed_rejections={}",
+                self.oracle.bridge_closed_rejections
+            ),
         );
-        let _ = writeln!(output, "final_bridge_closed={}", view.bridge_closed);
-        let _ = writeln!(output, "final_bridge_queue_len={}", view.bridge_queue_len);
-        let _ = writeln!(output, "final_active_notices={}", view.active_notices);
-        let _ = writeln!(
-            output,
-            "active_notice_max={}",
-            self.service.notices().max_active_seen()
+        push_output_line(
+            &mut output,
+            format_args!("voice_ignored={}", self.oracle.voice_ignored),
         );
-        let _ = writeln!(
-            output,
-            "layout_neutral={}",
-            self.service.notices().all_layout_neutral()
+        push_output_line(
+            &mut output,
+            format_args!(
+                "voice_disabled_rejections={}",
+                self.oracle.voice_disabled_rejections
+            ),
         );
-        let _ = writeln!(
-            output,
-            "voice_unmatched={}",
-            self.service.voice_unmatched_count()
+        push_output_line(
+            &mut output,
+            format_args!(
+                "notice_publications={}",
+                self.oracle.notice_publications
+            ),
         );
-        let _ = writeln!(output, "oracle_violations=0");
+        push_output_line(
+            &mut output,
+            format_args!("notice_dedups={}", self.oracle.notice_dedups),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("notice_dismissals={}", self.oracle.notice_dismissals),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("notice_rejections={}", self.oracle.notice_rejections),
+        );
+        push_output_line(&mut output, format_args!("checks={}", self.oracle.checks));
+        push_output_line(
+            &mut output,
+            format_args!(
+                "final_session_generation={}",
+                view.session_generation.raw()
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("final_lifecycle={}", view.lifecycle.name()),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("final_source={}", view.source.name()),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "final_calibration_revision={}",
+                view.calibration_revision
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("final_settings_revision={}", view.settings_revision),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "final_destination_revision={}",
+                view.destination_revision
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("final_hardware_generation={}", view.hardware_generation),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "final_recording_phase={}",
+                view.recording_phase.name()
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("final_frozen_some={}", view.frozen_context.is_some()),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("final_bridge_closed={}", view.bridge_closed),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("final_bridge_queue_len={}", view.bridge_queue_len),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("final_active_notices={}", view.active_notices),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "active_notice_max={}",
+                self.service.notices().max_active_seen()
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "layout_neutral={}",
+                self.service.notices().all_layout_neutral()
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "voice_unmatched={}",
+                self.service.voice_unmatched_count()
+            ),
+        );
+        push_output_line(&mut output, format_args!("oracle_violations=0"));
         let bytes = output.into_bytes();
         if bytes.len() > MAX_RUN_OUTPUT_BYTES {
             return Err(SimulationError::OutputTooLarge {

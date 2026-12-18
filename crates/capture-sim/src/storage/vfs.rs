@@ -88,8 +88,8 @@ impl VfsPath {
     pub fn file_name(&self) -> Option<&str> {
         if self.0.is_empty() {
             None
-        } else if let Some(index) = self.0.rfind('/') {
-            Some(&self.0[index + 1..])
+        } else if let Some((_, name)) = self.0.rsplit_once('/') {
+            Some(name)
         } else {
             Some(&self.0)
         }
@@ -98,8 +98,8 @@ impl VfsPath {
     pub fn parent(&self) -> Option<Self> {
         if self.0.is_empty() {
             None
-        } else if let Some(index) = self.0.rfind('/') {
-            Some(Self(self.0[..index].to_owned()))
+        } else if let Some((parent, _)) = self.0.rsplit_once('/') {
+            Some(Self(parent.to_owned()))
         } else {
             Some(Self::root())
         }
@@ -107,11 +107,11 @@ impl VfsPath {
 
     pub fn extension(&self) -> Option<&str> {
         let name = self.file_name()?;
-        let index = name.rfind('.')?;
-        if index == 0 {
+        let (stem, extension) = name.rsplit_once('.')?;
+        if stem.is_empty() {
             None
         } else {
-            Some(&name[index + 1..])
+            Some(extension)
         }
     }
 
@@ -134,8 +134,8 @@ impl VfsPath {
             return Err(PathError::InvalidExtension);
         }
         let name = self.file_name().ok_or(PathError::EmptyComponent)?;
-        let (stem, has_extension) = match name.rfind('.') {
-            Some(index) if index > 0 => (&name[..index], true),
+        let (stem, has_extension) = match name.rsplit_once('.') {
+            Some((stem, _)) if !stem.is_empty() => (stem, true),
             _ => (name, false),
         };
         let new_name = if extension.is_empty() {
@@ -152,10 +152,10 @@ impl VfsPath {
     fn split_parent_name(&self) -> Option<(&str, &str)> {
         if self.0.is_empty() {
             None
-        } else if let Some(index) = self.0.rfind('/') {
-            Some((&self.0[..index], &self.0[index + 1..]))
+        } else if let Some((parent, name)) = self.0.rsplit_once('/') {
+            Some((parent, name))
         } else {
-            Some(("", &self.0))
+            Some(("", self.0.as_str()))
         }
     }
 }
@@ -1578,7 +1578,7 @@ impl Vfs {
                 ..
             }) = self.inodes.get_mut(&inode_id)
             {
-                file.contents.extend_from_slice(&bytes[..accepted]);
+                file.contents.extend(bytes.iter().take(accepted).copied());
                 file.revision = file.revision.saturating_add(1);
             }
             self.owned_bytes = new_total;

@@ -13,6 +13,7 @@ use supervisor_core::{
 };
 
 use crate::clock::{SimClock, SimTime, WakeAt};
+use crate::digest::encode_hex;
 use crate::kernel::{ActorId, KernelError, SimKernel, WakeId};
 use crate::rng::{DetRng, RngDomain, RngStream, SimSeed};
 
@@ -267,12 +268,7 @@ pub struct SupervisorReport {
 
 pub fn hash_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
-    let mut output = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
+    encode_hex(&digest)
 }
 
 struct BoundedByteQueue {
@@ -612,6 +608,29 @@ impl SupervisorMachine {
         }
     }
 
+    fn take_outbound_chunk(&mut self, written: usize) -> Option<Vec<u8>> {
+        let end = self.outbound_offset.checked_add(written)?;
+        let chunk = self.outbound.get(self.outbound_offset..end)?.to_vec();
+        self.outbound_offset = end;
+        Some(chunk)
+    }
+
+    fn take_worker_output_chunk(&mut self, take: usize) -> Option<Vec<u8>> {
+        let end = self.worker_output_offset.checked_add(take)?;
+        let chunk = self
+            .worker_pending_output
+            .get(self.worker_output_offset..end)?
+            .to_vec();
+        self.worker_output_offset = end;
+        Some(chunk)
+    }
+
+    fn latch_protocol_failure(&mut self, message: &'static str) {
+        self.protocol_failures = self.protocol_failures.saturating_add(1);
+        self.protocol_error = Some(message.to_owned());
+        self.complete = true;
+    }
+
     fn poll_control_write(&mut self) {
         if !self.active_command {
             self.submit_next_command();
@@ -625,9 +644,10 @@ impl SupervisorMachine {
         let now = self.now_ns();
         match self.control.poll_write(capacity, now) {
             Ok(WriteProgress::Complete { written }) => {
-                let chunk =
-                    self.outbound[self.outbound_offset..self.outbound_offset + written].to_vec();
-                self.outbound_offset += written;
+                let Some(chunk) = self.take_outbound_chunk(written) else {
+                    self.latch_protocol_failure("control write range exceeded outbound buffer");
+                    return;
+                };
                 self.feed_worker_control(&chunk);
                 let kind = self
                     .commands
@@ -646,9 +666,10 @@ impl SupervisorMachine {
                 self.submit_next_command();
             }
             Ok(WriteProgress::Partial { written, remaining }) => {
-                let chunk =
-                    self.outbound[self.outbound_offset..self.outbound_offset + written].to_vec();
-                self.outbound_offset += written;
+                let Some(chunk) = self.take_outbound_chunk(written) else {
+                    self.latch_protocol_failure("control write range exceeded outbound buffer");
+                    return;
+                };
                 self.feed_worker_control(&chunk);
                 self.trace("control_partial", format!("{written}/{remaining}"));
                 self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::ControlWrite);
@@ -772,10 +793,10 @@ impl SupervisorMachine {
         let remaining = self.worker_pending_output.len() - self.worker_output_offset;
         let max_chunk = 3 + usize::try_from(self.rng.below(3)).unwrap_or(0);
         let take = remaining.min(max_chunk);
-        let chunk = self.worker_pending_output
-            [self.worker_output_offset..self.worker_output_offset + take]
-            .to_vec();
-        self.worker_output_offset += take;
+        let Some(chunk) = self.take_worker_output_chunk(take) else {
+            self.latch_protocol_failure("worker output range exceeded pending buffer");
+            return;
+        };
         match self.stdout_queue.push(&chunk) {
             Ok(()) => {
                 self.trace("worker_chunk", format!("{take}bytes"));
@@ -1074,15 +1095,22 @@ impl SupervisorMachine {
             .record(pid)
             .is_some_and(|record| record.phase.is_live())
         {
-            let _ = self.table.transition(pid, ProcessEvent::Exit(status));
-            match status {
-                ExitStatus::Signal(_) => self.worker_signaled = true,
-                ExitStatus::Code(code) if code != 0 => self.worker_crashed = true,
-                ExitStatus::Code(_) => {}
-            }
-            self.trace("worker_exit", exit_label(status));
-            if !self.exit_notified {
-                self.schedule(SUPERVISOR, 1, SupervisorEvent::ChildExitNotification);
+            match self.table.transition(pid, ProcessEvent::Exit(status)) {
+                Ok(_) => {
+                    match status {
+                        ExitStatus::Signal(_) => self.worker_signaled = true,
+                        ExitStatus::Code(code) if code != 0 => self.worker_crashed = true,
+                        ExitStatus::Code(_) => {}
+                    }
+                    self.trace("worker_exit", exit_label(status));
+                    if !self.exit_notified {
+                        self.schedule(SUPERVISOR, 1, SupervisorEvent::ChildExitNotification);
+                    }
+                }
+                Err(error) => {
+                    self.protocol_error = Some(format!("worker exit transition failed: {error}"));
+                    self.complete = true;
+                }
             }
         }
     }
@@ -1149,7 +1177,11 @@ impl SupervisorMachine {
             match self.table.spawn_descendant(pid, self.generation) {
                 Ok(descendant) => {
                     self.trace("grandchild_spawn", format!("pid={descendant}"));
-                    let _ = self.table.transition(descendant, ProcessEvent::Exec);
+                    if let Err(error) = self.table.transition(descendant, ProcessEvent::Exec) {
+                        self.protocol_error =
+                            Some(format!("grandchild exec transition failed: {error}"));
+                        self.complete = true;
+                    }
                 }
                 Err(error) => self.trace("grandchild_error", error.to_string()),
             }
@@ -1660,7 +1692,10 @@ fn broker_scenario(fault: SupervisorFault) -> Result<BrokerScenarioPlan, Supervi
     match fault {
         SupervisorFault::CleanupBrokerGraceful => {
             let mut unknown = BrokerRequest::BeginCleanup.encode();
-            unknown[..8].copy_from_slice(&17_u64.to_le_bytes());
+            let marker = 17_u64.to_le_bytes();
+            for (slot, byte) in unknown.iter_mut().zip(marker.iter()) {
+                *slot = *byte;
+            }
             let first = start_frame
                 .get(..7)
                 .map_or_else(Vec::new, |bytes| bytes.to_vec());
@@ -1877,15 +1912,6 @@ fn broker_scenario(fault: SupervisorFault) -> Result<BrokerScenarioPlan, Supervi
     }
     plan.script.sort_by_key(|step| step.at_ns);
     Ok(plan)
-}
-
-fn broker_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
 }
 
 fn broker_error(error: BrokerOwnerError) -> SupervisorOracleError {
@@ -2343,10 +2369,10 @@ impl BrokerCleanupMachine {
         let bytes: Vec<u8> = self.broker_inbox.drain(..take).collect();
         self.trace(
             "broker_read",
-            format!("{}bytes:{}", bytes.len(), broker_hex(&bytes)),
+            format!("{}bytes:{}", bytes.len(), encode_hex(&bytes)),
         );
         if let Some(frame) = self.frame_reader.push(&bytes) {
-            self.trace("broker_frame", broker_hex(&frame));
+            self.trace("broker_frame", encode_hex(&frame));
             self.handle_broker_frame(frame)?;
         }
         if !self.broker_inbox.is_empty() {

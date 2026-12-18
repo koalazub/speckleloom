@@ -1163,17 +1163,18 @@ pub struct TraceArtifact {
 
 fn push_u64(output: &mut Vec<u8>, value: u64) {
     let mut buffer = [0u8; 20];
-    let mut index = buffer.len();
     let mut remaining = value;
-    loop {
-        index -= 1;
-        buffer[index] = b'0' + (remaining % 10) as u8;
+    let mut digits = 0_usize;
+    for slot in buffer.iter_mut().rev() {
+        *slot = b'0' + (remaining % 10) as u8;
         remaining /= 10;
+        digits += 1;
         if remaining == 0 {
             break;
         }
     }
-    output.extend_from_slice(&buffer[index..]);
+    let start = buffer.len().saturating_sub(digits);
+    output.extend(buffer.iter().skip(start).copied());
 }
 
 fn push_key_u64(output: &mut Vec<u8>, key: &str, value: u64) {

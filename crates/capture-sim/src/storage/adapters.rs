@@ -7,8 +7,9 @@ use super::codecs::{
     RAW_MAX_BLOCK_PAYLOAD_BYTES, RRD_FOOTER_TAG, RRD_HEADER_TAG, RawEvidenceSummary,
     ReplayIndexSummary, RrdArtifactSummary, content_digest, encode_mcap_footer, encode_mcap_header,
     encode_mcap_record, encode_piezo_batch, encode_raw_block_record, encode_raw_completion_record,
-    encode_raw_header, encode_replay_index, validate_mcap_artifact, validate_piezo_payload,
-    validate_raw_evidence, validate_replay_index, validate_rrd_artifact, validate_settings_bytes,
+    encode_raw_header, encode_replay_index, read_u32_le, validate_mcap_artifact,
+    validate_piezo_payload, validate_raw_evidence, validate_replay_index, validate_rrd_artifact,
+    validate_settings_bytes,
 };
 use super::finalization::{
     ArtifactViolation, FinalizationError, FinalizationErrorKind, FinalizationStage,
@@ -360,9 +361,13 @@ fn raw_session_id(raw_path: &VfsPath, created_unix_ns: u64) -> [u8; 16] {
     material.extend_from_slice(&created_unix_ns.to_le_bytes());
     let digest = content_digest(&material);
     let mut session = [0_u8; 16];
-    session.copy_from_slice(&digest.as_bytes()[..16]);
-    if session == [0_u8; 16] {
-        session[0] = 1;
+    for (slot, byte) in session.iter_mut().zip(digest.as_bytes().iter()) {
+        *slot = *byte;
+    }
+    if session == [0_u8; 16]
+        && let Some(first) = session.first_mut()
+    {
+        *first = 1;
     }
     session
 }
@@ -1740,19 +1745,13 @@ pub fn read_piezo_spool(vfs: &Vfs, path: &VfsPath) -> Result<PiezoSpoolSummary, 
     let mut records = 0_u64;
     let mut payload_bytes = 0_u64;
     while offset < bytes.len() {
-        if bytes.len() - offset < 4 {
-            return Err(violation_error(
+        let length = read_u32_le(&bytes, offset).ok_or_else(|| {
+            violation_error(
                 FinalizationStage::ValidateArtifact,
                 ArtifactViolation::PiezoSpoolTruncatedHeader { offset },
                 path,
-            ));
-        }
-        let length = u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]);
+            )
+        })?;
         let length_usize = length as usize;
         if length_usize > PIEZO_MAX_RECORD_BYTES {
             return Err(violation_error(
@@ -1766,18 +1765,19 @@ pub fn read_piezo_spool(vfs: &Vfs, path: &VfsPath) -> Result<PiezoSpoolSummary, 
         }
         let payload_start = offset + 4;
         let remaining = bytes.len() - payload_start;
-        if remaining < length_usize {
-            return Err(violation_error(
-                FinalizationStage::ValidateArtifact,
-                ArtifactViolation::PiezoSpoolTruncatedPayload {
-                    offset: payload_start,
-                    declared: length,
-                    remaining,
-                },
-                path,
-            ));
-        }
-        let payload = &bytes[payload_start..payload_start + length_usize];
+        let payload = bytes
+            .get(payload_start..payload_start.saturating_add(length_usize))
+            .ok_or_else(|| {
+                violation_error(
+                    FinalizationStage::ValidateArtifact,
+                    ArtifactViolation::PiezoSpoolTruncatedPayload {
+                        offset: payload_start,
+                        declared: length,
+                        remaining,
+                    },
+                    path,
+                )
+            })?;
         validate_piezo_payload(payload).map_err(|violation| {
             violation_error(FinalizationStage::ValidateArtifact, violation, path)
         })?;

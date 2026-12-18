@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use app_service_core::RecordingError;
 use capture_protocol_core::ProtocolError;
@@ -471,6 +471,11 @@ pub struct RunReport {
     pub replay_command: String,
 }
 
+pub(crate) fn push_output_line(output: &mut String, args: fmt::Arguments<'_>) {
+    output.push_str(&args.to_string());
+    output.push('\n');
+}
+
 impl RunReport {
     pub fn passed(&self) -> bool {
         matches!(self.outcome, RunOutcome::Passed)
@@ -479,59 +484,72 @@ impl RunReport {
     pub fn render_report(&self) -> String {
         let mut output = String::new();
         let status = if self.passed() { "passed" } else { "failed" };
-        let _ = writeln!(output, "status={status}");
-        let _ = writeln!(output, "seed={}", self.metadata.seed.value());
-        let _ = writeln!(output, "scenario={}", self.metadata.scenario.name());
-        let _ = writeln!(
-            output,
-            "config_sha256={}",
-            self.metadata.config_hash.to_hex()
+        push_output_line(&mut output, format_args!("status={status}"));
+        push_output_line(
+            &mut output,
+            format_args!("seed={}", self.metadata.seed.value()),
         );
-        let _ = writeln!(output, "build={}", self.metadata.build_revision.as_str());
-        let _ = writeln!(
-            output,
-            "trace_schema={}",
-            self.metadata.trace_schema_version
+        push_output_line(
+            &mut output,
+            format_args!("scenario={}", self.metadata.scenario.name()),
         );
-        let _ = writeln!(
-            output,
-            "protocol_schema={}",
-            self.metadata.protocol_schema_version
+        push_output_line(
+            &mut output,
+            format_args!("config_sha256={}", self.metadata.config_hash.to_hex()),
         );
-        let _ = writeln!(output, "trace_sha256={}", self.trace.hash.to_hex());
-        let _ = writeln!(output, "output_sha256={}", self.output_hash.to_hex());
-        let _ = writeln!(output, "steps={}", self.steps);
-        let _ = writeln!(output, "virtual_time_ns={}", self.final_time.nanoseconds());
-        let _ = writeln!(
-            output,
-            "trace_records_total={}",
-            self.trace.stats.total_records
+        push_output_line(
+            &mut output,
+            format_args!("build={}", self.metadata.build_revision.as_str()),
         );
-        let _ = writeln!(
-            output,
-            "trace_records_stored={}",
-            self.trace.stats.stored_records
+        push_output_line(
+            &mut output,
+            format_args!("trace_schema={}", self.metadata.trace_schema_version),
         );
-        let _ = writeln!(
-            output,
-            "trace_records_dropped={}",
-            self.trace.stats.dropped_records
+        push_output_line(
+            &mut output,
+            format_args!("protocol_schema={}", self.metadata.protocol_schema_version),
         );
-        let _ = writeln!(
-            output,
-            "trace_bytes_stored={}",
-            self.trace.stats.stored_bytes
+        push_output_line(
+            &mut output,
+            format_args!("trace_sha256={}", self.trace.hash.to_hex()),
         );
-        let _ = writeln!(
-            output,
-            "trace_bytes_dropped={}",
-            self.trace.stats.dropped_bytes
+        push_output_line(
+            &mut output,
+            format_args!("output_sha256={}", self.output_hash.to_hex()),
+        );
+        push_output_line(&mut output, format_args!("steps={}", self.steps));
+        push_output_line(
+            &mut output,
+            format_args!("virtual_time_ns={}", self.final_time.nanoseconds()),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("trace_records_total={}", self.trace.stats.total_records),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("trace_records_stored={}", self.trace.stats.stored_records),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("trace_records_dropped={}", self.trace.stats.dropped_records),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("trace_bytes_stored={}", self.trace.stats.stored_bytes),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("trace_bytes_dropped={}", self.trace.stats.dropped_bytes),
         );
         if let RunOutcome::Failed(failure) = &self.outcome {
-            let _ = writeln!(output, "failure={}", failure.code());
-            let _ = writeln!(output, "detail={failure}");
+            push_output_line(&mut output, format_args!("failure={}", failure.code()));
+            push_output_line(&mut output, format_args!("detail={failure}"));
         }
-        let _ = writeln!(output, "replay_command={}", self.replay_command);
+        push_output_line(
+            &mut output,
+            format_args!("replay_command={}", self.replay_command),
+        );
         output
     }
 }

@@ -121,7 +121,9 @@ impl RngStream {
         hasher.update(self.slot.to_le_bytes());
         let digest = hasher.finalize();
         let mut state_bytes = [0u8; 8];
-        state_bytes.copy_from_slice(&digest[..8]);
+        for (slot, byte) in state_bytes.iter_mut().zip(digest.iter()) {
+            *slot = *byte;
+        }
         DetRng {
             state: u64::from_le_bytes(state_bytes),
         }
@@ -180,8 +182,9 @@ impl DetRng {
         }
         if !remainder.is_empty() {
             let value = self.next_u64().to_le_bytes();
-            let length = remainder.len();
-            remainder.copy_from_slice(&value[..length]);
+            for (slot, byte) in remainder.iter_mut().zip(value.iter()) {
+                *slot = *byte;
+            }
         }
     }
 }
