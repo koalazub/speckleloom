@@ -50,7 +50,7 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
             .grow(1.0)
             .min_h(0.0)
             .padding(ui.px(VIEWPORT_INSET_REM))
-            .child(centre_pane(ui, app, cx, true))
+            .child(centre_pane(ui, app, cx, true, false))
     } else if wide {
         capture_body_wide(ui, app, cx, width, height)
     } else {
@@ -87,7 +87,7 @@ fn capture_body_wide(ui: Ui, app: &AppState, cx: &mut Cx<AppState>, width: f32, 
             .child(left_rail(ui, app, width, height, true))
             .child(splitter(ui, RailSide::Left, app, width));
     }
-    body = body.child(centre_pane(ui, app, cx, false));
+    body = body.child(centre_pane(ui, app, cx, false, true));
     if shell.layout.is_collapsed(RailSide::Right) {
         body = body.child(collapsed_rail(ui, RailSide::Right));
     } else {
@@ -111,7 +111,7 @@ fn capture_body_narrow(
         .grow(1.0)
         .padding(ui.px(VIEWPORT_INSET_REM))
         .gap(ui.px(RAIL_SECTION_GAP_REM))
-        .child(centre_pane(ui, app, cx, false))
+        .child(centre_pane(ui, app, cx, false, false))
         .child(left_rail(ui, app, width, height, false))
         .child(right_rail(ui, app, cx, width, height, false))
 }
@@ -1200,7 +1200,7 @@ fn preview_footer(ui: Ui, app: &AppState) -> El {
     )
 }
 
-fn centre_pane(ui: Ui, app: &AppState, cx: &mut Cx<AppState>, compact: bool) -> El {
+fn centre_pane(ui: Ui, app: &AppState, cx: &mut Cx<AppState>, compact: bool, in_row: bool) -> El {
     let shell = &app.shell;
     let panes = shell.active_centre_panes();
     let mut preview_card = col()
@@ -1234,11 +1234,15 @@ fn centre_pane(ui: Ui, app: &AppState, cx: &mut Cx<AppState>, compact: bool) -> 
         .key("shell-center")
         .role("group")
         .label("Event preview and replay timeline")
-        .w_full()
         .min_w(0.0)
         .min_h(0.0)
         .gap(ui.px(SPACE_SM_REM))
         .child(preview_card);
+    if in_row {
+        center = center.grow(1.0);
+    } else {
+        center = center.w_full();
+    }
     if shell.is_replay_related() {
         let mut timeline_pane = col()
             .key("replay-timeline-pane")

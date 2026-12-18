@@ -6,6 +6,7 @@ use rune::{
 };
 
 use crate::rune_app::state::AppState;
+use crate::rune_ui::tokens::{SPACE_SM_REM, SPACE_XS_REM};
 use crate::rune_ui::{Palette, rem_size_for_width};
 
 use super::math::{
@@ -16,7 +17,8 @@ use super::math::{
 use super::style::{
     HAIRLINE_REM, PIEZO_CANVAS_HEIGHT_REM, PIEZO_CLICK_SLOP_REM, PIEZO_ONSET_TICK_HEIGHT_REM,
     PIEZO_ONSET_TICK_WIDTH_REM, PIEZO_PLOT_PAD_REM, PIEZO_SELECTION_HANDLE_WIDTH_REM,
-    PIEZO_STROKE_WIDTH_REM, push_rect, push_rounded_rect, surface_shape,
+    PIEZO_SELECTION_RADIUS_REM, PIEZO_STROKE_WIDTH_REM, push_rect, push_rounded_rect,
+    surface_shape,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -691,7 +693,7 @@ pub fn piezo_shape(
             plot.top,
             width_px,
             plot.height,
-            rem * 0.05,
+            rem * PIEZO_SELECTION_RADIUS_REM,
             accent.alpha(0.12),
         );
         for edge_x in [x0, x1] {
@@ -805,12 +807,12 @@ pub fn piezo_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         .role("group")
         .label("Piezo contact")
         .w_full()
-        .gap(rem * 0.25)
+        .gap(rem * SPACE_XS_REM)
         .child(
             row()
                 .key("piezo-contact-header")
                 .items_center()
-                .gap(rem * 0.5)
+                .gap(rem * SPACE_SM_REM)
                 .child(text("Piezo contact").color(Palette::color(palette.text)))
                 .child(text(status_text).color(Palette::color(palette.secondary))),
         )

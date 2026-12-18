@@ -26,7 +26,10 @@ pub use crate::rune_app::preview::state::{
 };
 use crate::rune_app::state::AppState;
 use crate::rune_ui::primitives::action_button;
-use crate::rune_ui::tokens::rem_size_for_width;
+use crate::rune_ui::tokens::{
+    HAIRLINE_REM, PREVIEW_PLAYHEAD_HEIGHT_REM, PREVIEW_PLAYHEAD_RADIUS_REM,
+    PREVIEW_PLAYHEAD_WIDTH_REM, RADIUS_LG_REM, SPACE_SM_REM, SPACE_XS_REM, rem_size_for_width,
+};
 
 pub fn attach(app: App<AppState>) -> App<AppState> {
     let handle = app.handle();
@@ -77,8 +80,8 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_h(0.0)
         .items_center()
         .justify_center()
-        .gap(rem * 0.5)
-        .clip_rounded(rem * 0.5)
+        .gap(rem * SPACE_SM_REM)
+        .clip_rounded(rem * RADIUS_LG_REM)
         .fill(fallback)
         .child(
             el().key("preview-fallback")
@@ -95,7 +98,7 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
                 .label("Preview hidden")
                 .items_center()
                 .justify_center()
-                .gap(rem * 0.25)
+                .gap(rem * SPACE_XS_REM)
                 .fill(surface)
                 .child(text("Preview hidden").color(text_color)),
         );
@@ -106,7 +109,7 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
             .label("Event preview")
             .description("Live event camera preview")
             .effect_fallback(fallback)
-            .effect_fallback_border(rem * 0.0625, border)
+            .effect_fallback_border(rem * HAIRLINE_REM, border)
             .live_scale(&preview.zoom)
             .live_offset(&preview.pan);
         viewport = viewport.child(if preview.fit {
@@ -152,9 +155,9 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("preview-playhead")
         .role("progressbar")
         .label("Playhead")
-        .h(rem * 0.25)
-        .w(rem * 8.0)
-        .radius(rem * 0.125)
+        .h(rem * PREVIEW_PLAYHEAD_HEIGHT_REM)
+        .w(rem * PREVIEW_PLAYHEAD_WIDTH_REM)
+        .radius(rem * PREVIEW_PLAYHEAD_RADIUS_REM)
         .origin(0.0, 0.5)
         .fill(accent)
         .live_w_frac(&preview.playhead);
@@ -164,7 +167,7 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         .label("Preview controls")
         .w_full()
         .items_center()
-        .gap(rem * 0.5)
+        .gap(rem * SPACE_SM_REM)
         .fill(surface)
         .child(toggle)
         .child(fit)
@@ -177,7 +180,7 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         .label("Preview")
         .w_full()
         .h_full()
-        .gap(rem * 0.5)
+        .gap(rem * SPACE_SM_REM)
         .fill(surface)
         .child(viewport)
         .child(controls)

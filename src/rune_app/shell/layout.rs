@@ -229,8 +229,8 @@ mod tests {
         if (layout.width_pts(RailSide::Left, rem()) - 140.0).abs() > 0.01 {
             return Err("left rail should clamp to the minimum width".into());
         }
-        layout.begin_drag(RailSide::Right, 100.0);
         layout.right.width_rem = 280.0 / 16.0;
+        layout.begin_drag(RailSide::Right, 100.0);
         layout.resize(viewport(), rem(), 60.0);
         if (layout.width_pts(RailSide::Right, rem()) - 320.0).abs() > 0.01 {
             return Err("right rail drag should invert the pointer delta".into());

@@ -12,6 +12,7 @@ use rune::Tx;
 
 use crate::rune_app::bridge::{
     ReplayPlaybackOptions, ShutdownAction, ShutdownIntent, SourceLaunchRequest, SupervisorPhase,
+    VoiceListenerPhase,
 };
 use crate::rune_app::preview::PreviewFrame;
 use crate::rune_app::settings::{
@@ -279,6 +280,8 @@ impl AppState {
         }
         changed |= self.drain_settings_effects();
         changed |= self.sync_settings();
+        changed |= self.sync_agent_bridge();
+        changed |= self.sync_voice_runtime();
         changed |= self.sync_replay_host_context();
         changed |= self.sync_preview_from_supervisor();
         changed |= self.sync_snapshot_into_shell();
@@ -291,6 +294,11 @@ impl AppState {
         changed |= self.drain_recording_context_outbox(tx);
         changed |= self.apply_pending_launch();
         changed |= self.sync_preview_evidence();
+        let revision = self.base.bridge.visible_revision();
+        if self.base.revision != revision {
+            self.base.revision = revision;
+            changed = true;
+        }
         changed
     }
 
@@ -317,6 +325,92 @@ impl AppState {
         if let Err(error) = self.settings.apply_command_in_memory(command) {
             self.shell.set_status(error.to_string());
         }
+    }
+
+    fn sync_agent_bridge(&mut self) -> bool {
+        let developer = self.settings.preferences().developer_mode();
+        let desired = crate::agent_bridge::socket_path_from_env().or_else(|| {
+            developer.then(|| {
+                std::env::temp_dir()
+                    .join("prophesee-capture-agent")
+                    .join("bridge.sock")
+            })
+        });
+        match desired {
+            Some(path) if !self.base.bridge.agent_bridge_active() => {
+                if self.agent_bridge_attempt.as_ref() == Some(&path) {
+                    return false;
+                }
+                self.agent_bridge_attempt = Some(path.clone());
+                match self.base.bridge.start_agent_bridge(path.clone()) {
+                    Ok(()) => {
+                        self.shell
+                            .set_status(format!("Agent bridge listening on {}", path.display()));
+                        true
+                    }
+                    Err(error) => {
+                        self.shell
+                            .set_status(format!("Agent bridge unavailable: {error}"));
+                        true
+                    }
+                }
+            }
+            None if self.base.bridge.agent_bridge_active() => {
+                self.base.bridge.stop_agent_bridge();
+                self.agent_bridge_attempt = None;
+                true
+            }
+            None => {
+                self.agent_bridge_attempt = None;
+                false
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn sync_voice_runtime(&mut self) -> bool {
+        if cfg!(test) || rune::is_headless() {
+            return false;
+        }
+        let enabled = self.settings.preferences().voice_commands();
+        let triggered = self.voice_listener_enabled != Some(enabled);
+        self.voice_listener_enabled = Some(enabled);
+        let snapshot = self.base.bridge.voice_listener_snapshot();
+        let mut changed = false;
+        if enabled
+            && triggered
+            && matches!(
+                snapshot.phase,
+                VoiceListenerPhase::Stopped | VoiceListenerPhase::Failed
+            )
+        {
+            match self.base.bridge.start_voice_listener() {
+                Ok(_) => changed = true,
+                Err(error) => {
+                    self.shell
+                        .set_status(format!("Voice listener unavailable: {error}"));
+                    changed = true;
+                }
+            }
+        } else if !enabled
+            && triggered
+            && matches!(
+                snapshot.phase,
+                VoiceListenerPhase::Starting
+                    | VoiceListenerPhase::Listening
+                    | VoiceListenerPhase::Paused
+            )
+        {
+            match self.base.bridge.stop_voice_listener() {
+                Ok(stopped) => changed |= stopped,
+                Err(error) => {
+                    self.shell
+                        .set_status(format!("Voice listener unavailable: {error}"));
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn display_preview_fps(&self) -> u16 {
@@ -352,19 +446,12 @@ impl AppState {
     }
 
     fn sync_settings(&mut self) -> bool {
-        let mut changed = false;
-        let target = self.settings.preferences().core_settings().clone();
-        let current = self.base.bridge.settings().clone();
-        let commands = core_settings_diff(&current, &target);
-        if !commands.is_empty() && self.base.bridge.apply_settings(commands).is_ok() {
-            changed = true;
-        }
         let shell_preferences = shell_preferences_from_settings(self.settings.preferences());
         if self.shell.preferences != shell_preferences {
             self.shell.preferences = shell_preferences;
-            changed = true;
+            return true;
         }
-        changed
+        false
     }
 
     fn sync_replay_host_context(&mut self) -> bool {
@@ -830,6 +917,27 @@ impl AppState {
 
     fn sync_windows_state(&mut self) -> bool {
         let mut changed = false;
+        let recording_gate = match self.shell.recording.phase {
+            Some(crate::rune_app::shell::RecordingPhase::Starting) => {
+                crate::rune_app::windows::RecordingGatePhase::Starting
+            }
+            Some(crate::rune_app::shell::RecordingPhase::Recording) => {
+                crate::rune_app::windows::RecordingGatePhase::Recording
+            }
+            Some(crate::rune_app::shell::RecordingPhase::Flushing) => {
+                crate::rune_app::windows::RecordingGatePhase::Stopping
+            }
+            Some(
+                crate::rune_app::shell::RecordingPhase::Idle
+                | crate::rune_app::shell::RecordingPhase::Completed
+                | crate::rune_app::shell::RecordingPhase::Failed,
+            )
+            | None => crate::rune_app::windows::RecordingGatePhase::Idle,
+        };
+        if self.windows.gate.recording_phase() != recording_gate {
+            self.windows.set_recording_phase(recording_gate);
+            changed = true;
+        }
         let open_recording_enabled =
             !self.shell.recording_active() && !self.shell.close.blocks_actions();
         let rerun = if self.shell.rerun_available() {
@@ -971,20 +1079,27 @@ impl AppState {
                             &submission.state,
                         ),
                     };
-                    let result = match encoded {
-                        Ok(packet) => self
-                            .base
-                            .bridge
-                            .submit_raw_worker_command(packet)
-                            .map_err(|error| error.to_string()),
-                        Err(error) => Err(error.to_string()),
+                    let outcome = match encoded {
+                        Ok(packet) => self.base.bridge.submit_raw_worker_command(packet),
+                        Err(error) => {
+                            let message = error.to_string();
+                            if let Err(rejection) = self
+                                .device_controls
+                                .reject_configuration_request(expected, message.clone())
+                            {
+                                self.device_controls.message = rejection.to_string();
+                            }
+                            self.device_controls.message = message;
+                            continue;
+                        }
                     };
-                    if let Err(message) = result {
-                        if let Err(error) = self
+                    if let Err(error) = outcome {
+                        let message = error.to_string();
+                        if let Err(rejection) = self
                             .device_controls
                             .reject_configuration_request(expected, message.clone())
                         {
-                            self.device_controls.message = error.to_string();
+                            self.device_controls.message = rejection.to_string();
                         }
                         self.device_controls.message = message;
                     }
@@ -992,46 +1107,41 @@ impl AppState {
                 crate::rune_app::device_controls::DeviceControlsCommand::StartHotPixelBaseline {
                     generation,
                 } => {
-                    let result = capture_protocol_core::encode_hot_pixel_baseline_command(
+                    match capture_protocol_core::encode_hot_pixel_baseline_command(
                         capture_protocol_core::CommandKind::StartHotPixelBaseline,
                         generation,
-                    );
-                    if let Err(error) = result.and_then(|packet| {
-                        self.base
-                            .bridge
-                            .submit_raw_worker_command(packet)
-                            .map_err(|error| {
-                                capture_protocol_core::ProtocolError::Extension {
-                                    payload_type: wire::Payload::Command,
-                                    message: error.to_string(),
-                                }
-                            })
-                    }) {
-                        self.device_controls.message = error.to_string();
-                    } else {
-                        self.hot_pixel_requested_generation =
-                            self.hot_pixel_requested_generation.max(generation);
+                    ) {
+                        Ok(packet) => match self.base.bridge.submit_raw_worker_command(packet) {
+                            Ok(()) => {
+                                self.hot_pixel_requested_generation =
+                                    self.hot_pixel_requested_generation.max(generation);
+                            }
+                            Err(error) => {
+                                self.device_controls.message = error.to_string();
+                            }
+                        },
+                        Err(error) => {
+                            self.device_controls.message = error.to_string();
+                        }
                     }
                 }
                 crate::rune_app::device_controls::DeviceControlsCommand::StopHotPixelBaseline {
                     generation,
                 } => {
-                    let result = capture_protocol_core::encode_hot_pixel_baseline_command(
+                    match capture_protocol_core::encode_hot_pixel_baseline_command(
                         capture_protocol_core::CommandKind::StopHotPixelBaseline,
                         generation,
-                    );
-                    if let Err(error) = result.and_then(|packet| {
-                        self.base
-                            .bridge
-                            .submit_raw_worker_command(packet)
-                            .map_err(|error| {
-                                capture_protocol_core::ProtocolError::Extension {
-                                    payload_type: wire::Payload::Command,
-                                    message: error.to_string(),
-                                }
-                            })
-                    }) {
-                        self.device_controls.message = error.to_string();
+                    ) {
+                        Ok(packet) => {
+                            if let Err(error) =
+                                self.base.bridge.submit_raw_worker_command(packet)
+                            {
+                                self.device_controls.message = error.to_string();
+                            }
+                        }
+                        Err(error) => {
+                            self.device_controls.message = error.to_string();
+                        }
                     }
                 }
                 crate::rune_app::device_controls::DeviceControlsCommand::StartCalibratedRecording {

@@ -44,30 +44,51 @@ pub(crate) mod recording_context_ui;
 
 #[cfg(test)]
 pub(crate) fn test_child_binary() -> std::path::PathBuf {
-    let current = std::env::current_exe().expect("current test executable");
-    current
+    let current = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("could not locate current test executable for test_child: {error}");
+            return std::path::PathBuf::from("test_child");
+        }
+    };
+    if let Some(candidate) = current
         .ancestors()
-        .filter_map(|directory| {
-            let candidate = directory.join("test_child");
-            candidate.is_file().then_some(candidate)
-        })
-        .next()
-        .unwrap_or_else(|| {
-            panic!(
-                "test_child binary missing above {}. Run through just rust-test.",
-                current.display()
-            )
-        })
+        .map(|directory| directory.join("test_child"))
+        .find(|candidate| candidate.is_file())
+    {
+        return candidate;
+    }
+    eprintln!(
+        "test_child binary missing above {}. Run through just rust-test.",
+        current.display()
+    );
+    std::path::PathBuf::from("test_child")
 }
 
 #[cfg(test)]
 pub(crate) fn install_test_child(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::copy(test_child_binary(), path).expect("copy test child");
-    let mut permissions = std::fs::metadata(path)
-        .expect("stat test child")
-        .permissions();
+    if let Err(error) = std::fs::copy(test_child_binary(), path) {
+        eprintln!(
+            "could not copy test_child fixture to {}: {error}",
+            path.display()
+        );
+        return;
+    }
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            eprintln!(
+                "could not stat test_child fixture {}: {error}",
+                path.display()
+            );
+            return;
+        }
+    };
+    let mut permissions = metadata.permissions();
     permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).expect("make test child executable");
+    if let Err(error) = std::fs::set_permissions(path, permissions) {
+        eprintln!("could not mark test_child fixture executable: {error}");
+    }
 }

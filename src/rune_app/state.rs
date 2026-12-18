@@ -60,6 +60,8 @@ pub struct AppState {
     pub last_submitted_frame_sequence: Option<u64>,
     pub last_replay_ready_generation: Option<u64>,
     pub hot_pixel_requested_generation: u64,
+    pub agent_bridge_attempt: Option<std::path::PathBuf>,
+    pub voice_listener_enabled: Option<bool>,
 }
 
 impl AppState {
@@ -67,8 +69,10 @@ impl AppState {
         self.base.setup(waker);
         self.windows.primary_ready = true;
         let mut tx = Tx::default();
-        self.sync_feature_state();
+        self.base.bridge.poll(0.0, &mut tx);
         self.sync_bridge_state(&mut tx);
+        self.base.bridge.poll(0.0, &mut tx);
+        self.sync_feature_state();
     }
 
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {

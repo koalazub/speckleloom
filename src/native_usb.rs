@@ -137,9 +137,13 @@ struct WatcherState {
 static WATCHER: Mutex<WatcherState> = Mutex::new(WatcherState { installed: None });
 
 fn lock_watcher() -> Result<MutexGuard<'static, WatcherState>, UsbWatcherError> {
-    WATCHER
-        .lock()
-        .map_err(|_| UsbWatcherError::StateUnavailable)
+    match WATCHER.lock() {
+        Ok(guard) => Ok(guard),
+        Err(poisoned) => {
+            eprintln!("native USB watcher lock was poisoned; recovering watcher state");
+            Ok(poisoned.into_inner())
+        }
+    }
 }
 
 pub fn install(callback: impl Fn(UsbEvent) + Send + Sync + 'static) -> Result<(), UsbWatcherError> {

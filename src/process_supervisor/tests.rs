@@ -900,8 +900,10 @@ fn native_worker_replays_production_mcap_to_eof() {
         .duration_since(UNIX_EPOCH)
         .expect("process supervisor test operation")
         .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("prophesee replay ü {} {unique}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!(
+        "prophesee replay ü {} {unique}",
+        std::process::id()
+    ));
     fs::create_dir(&directory).expect("process supervisor test operation");
     let input = directory.join("recording with spaces ü.mcap");
     let (expected_events, expected_triggers) = replay_recording(&input);
@@ -1427,8 +1429,10 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
         .duration_since(UNIX_EPOCH)
         .expect("process supervisor test operation")
         .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("prophesee loop replay {} {unique}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!(
+        "prophesee loop replay {} {unique}",
+        std::process::id()
+    ));
     fs::create_dir(&directory).expect("process supervisor test operation");
     let directory = directory
         .canonicalize()
@@ -1828,7 +1832,8 @@ fn stalled_control_reader_cannot_defeat_stop_deadline_or_reaping() {
 }
 #[test]
 fn duplicate_start_is_rejected() {
-    let output = std::env::temp_dir().join(format!("prophesee-duplicate-{}.mcap", std::process::id()));
+    let output =
+        std::env::temp_dir().join(format!("prophesee-duplicate-{}.mcap", std::process::id()));
     let s = Supervisor::new();
     s.start(launch(
         &[
@@ -1989,7 +1994,10 @@ fn stop_timeout_with_active_recording_fails_unconfirmed_recording() {
 }
 #[test]
 fn recording_start_and_stop_are_independent_of_preview_and_session() {
-    let dir = std::env::temp_dir().join(format!("prophesee-independent-record-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "prophesee-independent-record-{}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).expect("process supervisor test operation");
     let out = dir.join("independent.mcap");
     let s = Supervisor::new();

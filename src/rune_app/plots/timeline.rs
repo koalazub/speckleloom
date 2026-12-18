@@ -5,6 +5,7 @@ use rune::{
 };
 
 use crate::rune_app::state::AppState;
+use crate::rune_ui::tokens::{SPACE_SM_REM, SPACE_XS_REM};
 use crate::rune_ui::{Palette, rem_size_for_width};
 
 use super::error::PlotError;
@@ -972,12 +973,12 @@ pub fn timeline_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         .role("group")
         .label("Timeline")
         .w_full()
-        .gap(rem * 0.25)
+        .gap(rem * SPACE_XS_REM)
         .child(
             row()
                 .key("timeline-header")
                 .items_center()
-                .gap(rem * 0.5)
+                .gap(rem * SPACE_SM_REM)
                 .child(text("Timeline").color(Palette::color(palette.text))),
         )
         .child(canvas)

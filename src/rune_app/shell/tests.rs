@@ -19,13 +19,13 @@ fn mount(app: AppState, width: f32, height: f32) -> Runtime<AppState> {
 fn has_key(rt: &Runtime<AppState>, key: &str) -> bool {
     rt.elements()
         .iter()
-        .any(|element| element.key.as_deref() == Some(key))
+        .any(|element| !element.exiting && element.key.as_deref() == Some(key))
 }
 
 fn element_label(rt: &Runtime<AppState>, key: &str) -> Option<String> {
     rt.elements()
         .into_iter()
-        .find(|element| element.key.as_deref() == Some(key))
+        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
         .and_then(|element| element.label)
 }
 
@@ -33,11 +33,13 @@ fn palette_entry_count(rt: &Runtime<AppState>) -> usize {
     rt.elements()
         .iter()
         .filter(|element| {
-            element.key.as_deref().is_some_and(|key| {
-                key.strip_prefix("palette-entry-").is_some_and(|suffix| {
-                    !suffix.is_empty() && suffix.chars().all(|character| character.is_ascii_digit())
+            !element.exiting
+                && element.key.as_deref().is_some_and(|key| {
+                    key.strip_prefix("palette-entry-").is_some_and(|suffix| {
+                        !suffix.is_empty()
+                            && suffix.chars().all(|character| character.is_ascii_digit())
+                    })
                 })
-            })
         })
         .count()
 }
@@ -302,8 +304,8 @@ fn inline_recording_rename_renders_validation_and_cancels() -> Result<(), String
     if !has_key(&rt, "recording-name-action") {
         return Err("recording name action missing".into());
     }
-    if !rt.try_click("recording-name-action").is_ok() {
-        return Err("recording name action was not clickable".into());
+    if let Err(error) = rt.try_click("recording-name-action") {
+        return Err(format!("recording name action was not clickable: {error}"));
     }
     rt.frame(1.0 / 60.0);
     if !has_key(&rt, "recording-name-input") {

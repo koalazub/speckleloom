@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::fmt::{Display, Formatter};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 #[cfg(test)]
@@ -7,7 +8,11 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use super::wake::wait_timeout_unpoisoned;
-use super::wake::{WakeNotify, lock_unpoisoned, wait_unpoisoned};
+use super::wake::{WakeNotify, lock_unpoisoned};
+use crate::voice_commands::{
+    self, VoiceIntent, VoiceListenerContext as DictationContext,
+    VoiceListenerStatus as DictationStatus, VoiceWindowGate,
+};
 
 pub const MAX_VOICE_TRANSCRIPTS: usize = 32;
 
@@ -330,43 +335,33 @@ struct VoiceState {
     closed: bool,
 }
 
-struct VoiceStopSignal {
-    state: Mutex<bool>,
-    condvar: Condvar,
-}
-
-impl VoiceStopSignal {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(false),
-            condvar: Condvar::new(),
-        }
-    }
-
-    fn request(&self) {
-        let mut state = lock_unpoisoned(&self.state);
-        *state = true;
-        self.condvar.notify_all();
-    }
-
-    fn wait(&self) {
-        let mut state = lock_unpoisoned(&self.state);
-        while !*state {
-            state = wait_unpoisoned(&self.condvar, state);
-        }
-    }
-}
-
 struct VoiceShared {
     state: Mutex<VoiceState>,
     condvar: Condvar,
     wake: Arc<WakeNotify>,
 }
 
+#[derive(Clone)]
+struct VoiceWorkerHandle {
+    stop: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+}
+
+struct VoiceWorkerContext {
+    shared: Arc<VoiceShared>,
+    generation: u64,
+    handle: VoiceWorkerHandle,
+    gate: VoiceWindowGate,
+}
+
+type VoiceWorkerRunner = Arc<dyn Fn(VoiceWorkerContext) + Send + Sync>;
+
 pub struct VoiceListener {
     shared: Arc<VoiceShared>,
-    stop_signal: Option<Arc<VoiceStopSignal>>,
+    worker: Option<VoiceWorkerHandle>,
+    gate: VoiceWindowGate,
     wake: Arc<WakeNotify>,
+    runner: Option<VoiceWorkerRunner>,
 }
 
 impl VoiceListener {
@@ -381,9 +376,18 @@ impl VoiceListener {
                 condvar: Condvar::new(),
                 wake: Arc::clone(&wake),
             }),
-            stop_signal: None,
+            worker: None,
+            gate: voice_commands::new_voice_window_gate(true),
             wake,
+            runner: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_runner(wake: Arc<WakeNotify>, runner: VoiceWorkerRunner) -> Self {
+        let mut listener = Self::new(wake);
+        listener.runner = Some(runner);
+        listener
     }
 
     pub fn snapshot(&self) -> VoiceListenerSnapshot {
@@ -418,25 +422,46 @@ impl VoiceListener {
             }
             state.core.start().ok_or(VoiceError::AlreadyRunning)?
         };
-        let stop_signal = Arc::new(VoiceStopSignal::new());
-        let worker_shared = Arc::clone(&self.shared);
-        let worker_stop = Arc::clone(&stop_signal);
-        let error_shared = Arc::clone(&self.shared);
-        let _handle = thread::Builder::new()
+        let handle = VoiceWorkerHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            child_pid: Arc::new(Mutex::new(None)),
+        };
+        let context = VoiceWorkerContext {
+            shared: Arc::clone(&self.shared),
+            generation,
+            handle: handle.clone(),
+            gate: self.gate.clone(),
+        };
+        let runner = self.runner.clone();
+        if let Err(source) = thread::Builder::new()
             .name("rune-voice-listener".to_owned())
-            .spawn(move || run_voice_worker(worker_shared, generation, worker_stop))
-            .map_err(|source| {
-                let mut state = lock_unpoisoned(&error_shared.state);
-                state.core.note_failed(
-                    generation,
-                    format!("Could not start voice listener: {source}."),
-                );
-                VoiceError::Thread { source }
-            })?;
-        self.stop_signal = Some(stop_signal);
+            .spawn(move || match runner {
+                Some(runner) => runner(context),
+                None => run_voice_worker(context),
+            })
+        {
+            let mut state = lock_unpoisoned(&self.shared.state);
+            state.core.note_failed(
+                generation,
+                format!("Could not start voice listener: {source}."),
+            );
+            drop(state);
+            self.shared.condvar.notify_all();
+            self.wake.wake();
+            return Err(VoiceError::Thread { source });
+        }
+        self.worker = Some(handle);
         self.shared.condvar.notify_all();
         self.wake.wake();
         Ok(generation)
+    }
+
+    fn request_worker_stop(&self) {
+        if let Some(worker) = self.worker.as_ref() {
+            worker.stop.store(true, Ordering::SeqCst);
+            voice_commands::kill_child_in_slot(&worker.child_pid);
+        }
+        voice_commands::wake_voice_listener(&self.gate);
     }
 
     pub fn stop(&mut self) -> Result<bool, VoiceError> {
@@ -448,11 +473,12 @@ impl VoiceListener {
             state.core.stop()
         };
         if let Some(generation) = generation {
-            if let Some(stop_signal) = &self.stop_signal {
-                stop_signal.request();
+            if self.worker.is_some() {
+                self.request_worker_stop();
             } else {
                 let mut state = lock_unpoisoned(&self.shared.state);
                 state.core.note_worker_stopped(generation);
+                drop(state);
             }
             self.shared.condvar.notify_all();
             self.wake.wake();
@@ -467,6 +493,7 @@ impl VoiceListener {
             let mut state = lock_unpoisoned(&self.shared.state);
             state.core.set_window_active(active)
         };
+        voice_commands::set_voice_window_active(&self.gate, active);
         if changed {
             self.shared.condvar.notify_all();
             self.wake.wake();
@@ -475,25 +502,7 @@ impl VoiceListener {
     }
 
     pub fn push_transcript(&mut self, transcript: String) -> Result<(), VoiceError> {
-        let changed = {
-            let mut state = lock_unpoisoned(&self.shared.state);
-            if state.closed {
-                return Err(VoiceError::Closed);
-            }
-            if !state.core.is_active() {
-                return Err(VoiceError::NotRunning);
-            }
-            if state.inbox.len() >= MAX_VOICE_TRANSCRIPTS {
-                return Err(VoiceError::QueueFull);
-            }
-            state.inbox.push_back(transcript);
-            true
-        };
-        if changed {
-            self.shared.condvar.notify_all();
-            self.wake.wake();
-        }
-        Ok(())
+        enqueue_transcript(&self.shared, transcript)
     }
 
     pub fn drain_transcripts(&mut self) -> Vec<String> {
@@ -508,14 +517,13 @@ impl VoiceListener {
             state.inbox.clear();
             state.core.stop()
         };
-        if let Some(generation) = generation {
-            if let Some(stop_signal) = &self.stop_signal {
-                stop_signal.request();
-            } else {
-                let mut state = lock_unpoisoned(&self.shared.state);
-                state.core.note_worker_stopped(generation);
-            }
+        if let Some(generation) = generation
+            && self.worker.is_none()
+        {
+            let mut state = lock_unpoisoned(&self.shared.state);
+            state.core.note_worker_stopped(generation);
         }
+        self.request_worker_stop();
         self.shared.condvar.notify_all();
         self.wake.wake();
     }
@@ -563,24 +571,115 @@ impl Drop for VoiceListener {
     }
 }
 
-fn run_voice_worker(shared: Arc<VoiceShared>, generation: u64, stop: Arc<VoiceStopSignal>) {
+fn enqueue_transcript(shared: &VoiceShared, transcript: String) -> Result<(), VoiceError> {
+    {
+        let mut state = lock_unpoisoned(&shared.state);
+        if state.closed {
+            return Err(VoiceError::Closed);
+        }
+        if !state.core.is_active() {
+            return Err(VoiceError::NotRunning);
+        }
+        if state.inbox.len() >= MAX_VOICE_TRANSCRIPTS {
+            return Err(VoiceError::QueueFull);
+        }
+        state.inbox.push_back(transcript);
+    }
+    shared.condvar.notify_all();
+    shared.wake.wake();
+    Ok(())
+}
+
+fn apply_worker_status(shared: &VoiceShared, generation: u64, status: &DictationStatus) -> bool {
     let changed = {
         let mut state = lock_unpoisoned(&shared.state);
-        state.core.notice_started(generation)
+        if state.core.generation() != Some(generation) {
+            return false;
+        }
+        match status {
+            DictationStatus::Listening => {
+                let mut changed = state.core.set_window_active(true);
+                if matches!(state.core.lifecycle(), VoiceLifecycle::Starting { .. }) {
+                    changed |= state.core.notice_started(generation);
+                }
+                changed
+            }
+            DictationStatus::Paused => {
+                let mut changed = state.core.set_window_active(false);
+                if matches!(state.core.lifecycle(), VoiceLifecycle::Starting { .. }) {
+                    changed |= state.core.notice_started(generation);
+                }
+                changed
+            }
+            DictationStatus::Stopped => state.core.note_worker_stopped(generation),
+            DictationStatus::HexUnavailable => state.core.note_failed(
+                generation,
+                "Hex is not running. Start Hex (hex start), then re-enable voice commands."
+                    .to_owned(),
+            ),
+            DictationStatus::Failed(message) => state.core.note_failed(generation, message.clone()),
+        }
     };
     if changed {
         shared.condvar.notify_all();
-        shared.wake.wake();
     }
-    stop.wait();
-    let changed = {
-        let mut state = lock_unpoisoned(&shared.state);
-        state.core.note_worker_stopped(generation)
+    changed
+}
+
+fn run_voice_worker(context: VoiceWorkerContext) {
+    let hex_bin = voice_commands::hex_binary();
+    let dictation_status = Arc::new(Mutex::new(DictationStatus::Stopped));
+    let status_for_wake = Arc::clone(&dictation_status);
+    let shared_for_wake = Arc::clone(&context.shared);
+    let generation = context.generation;
+    let wake = Arc::new(move || {
+        let status = match status_for_wake.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if apply_worker_status(&shared_for_wake, generation, &status) {
+            shared_for_wake.wake.wake();
+        }
+    });
+    let shared_for_execute = Arc::clone(&context.shared);
+    let execute = move |intent: VoiceIntent| {
+        let phrase = intent.name().replace('_', " ");
+        match enqueue_transcript(&shared_for_execute, phrase) {
+            Ok(()) => Ok("queued".to_owned()),
+            Err(VoiceError::Closed | VoiceError::NotRunning) => Ok("stopped".to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
     };
-    if changed {
-        shared.condvar.notify_all();
-        shared.wake.wake();
+    let exit_code = voice_commands::listen_loop(
+        DictationContext {
+            hex_bin: &hex_bin,
+            stop: context.handle.stop.as_ref(),
+            status: dictation_status.as_ref(),
+            window_gate: &context.gate,
+            child_pid: context.handle.child_pid.as_ref(),
+            wake: Some(wake),
+        },
+        execute,
+        |_transcript| {},
+    );
+    let final_status = match dictation_status.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    let final_state = if exit_code == 0 {
+        DictationStatus::Stopped
+    } else if matches!(
+        final_status,
+        DictationStatus::Failed(_) | DictationStatus::HexUnavailable
+    ) {
+        final_status
+    } else {
+        DictationStatus::Failed(format!("voice listener exited with status {exit_code}"))
+    };
+    if apply_worker_status(&context.shared, generation, &final_state) {
+        context.shared.wake.wake();
     }
+    context.shared.condvar.notify_all();
 }
 
 #[cfg(test)]
@@ -624,7 +723,29 @@ mod tests {
     #[test]
     fn worker_lifecycle_pauses_with_window_and_drains_bounded_transcripts() -> Result<(), String> {
         let wake = Arc::new(WakeNotify::new());
-        let mut listener = VoiceListener::new(wake);
+        let runner: super::VoiceWorkerRunner = Arc::new(|context| {
+            let _ = super::apply_worker_status(
+                &context.shared,
+                context.generation,
+                &crate::voice_commands::VoiceListenerStatus::Listening,
+            );
+            context.shared.wake.wake();
+            let mut state = super::lock_unpoisoned(&context.shared.state);
+            while !context.handle.stop.load(super::Ordering::SeqCst) {
+                state = match context.shared.condvar.wait(state) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            drop(state);
+            let _ = super::apply_worker_status(
+                &context.shared,
+                context.generation,
+                &crate::voice_commands::VoiceListenerStatus::Stopped,
+            );
+            context.shared.wake.wake();
+        });
+        let mut listener = VoiceListener::with_runner(wake, runner);
         let generation = listener.start().map_err(|error| error.to_string())?;
         assert!(listener.wait_for_phase(VoiceListenerPhase::Listening, Duration::from_secs(2)));
         assert!(matches!(

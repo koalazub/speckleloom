@@ -2349,7 +2349,7 @@ impl ShellState {
         }
     }
 
-    fn try_select_source(&mut self, source: CaptureSource) -> Result<(), ShellError> {
+    pub fn try_select_source(&mut self, source: CaptureSource) -> Result<(), ShellError> {
         if self.close.blocks_actions() {
             return Err(ShellError::Closing);
         }

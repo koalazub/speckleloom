@@ -5,6 +5,7 @@ use rune::{
 };
 
 use crate::rune_app::state::AppState;
+use crate::rune_ui::tokens::{SPACE_SM_REM, SPACE_XS_REM};
 use crate::rune_ui::{Palette, rem_size_for_width};
 
 use super::error::PlotError;
@@ -1514,12 +1515,12 @@ pub fn needle_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         .role("group")
         .label("Needle")
         .w_full()
-        .gap(rem * 0.25)
+        .gap(rem * SPACE_XS_REM)
         .child(
             row()
                 .key("needle-header")
                 .items_center()
-                .gap(rem * 0.5)
+                .gap(rem * SPACE_SM_REM)
                 .child(text("Needle").color(Palette::color(palette.text)))
                 .child(text(channel_label).color(Palette::color(palette.secondary)))
                 .child(text(mode_label).color(Palette::color(palette.secondary))),
