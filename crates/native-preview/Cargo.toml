@@ -8,3 +8,6 @@ publish = false
 metal = "=0.33.0"
 native-acquisition = { workspace = true }
 native-stream-types = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,5 +1,4 @@
 #![allow(dead_code, unused_variables)]
-#![allow(clippy::all)]
 #![cfg_attr(
     not(test),
     deny(

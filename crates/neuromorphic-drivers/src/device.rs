@@ -140,7 +140,9 @@ pub trait Usb: Sized {
                                 Ok(None) => return None,
                                 Err(_) => return None,
                             };
-                            let _ = handle.set_auto_detach_kernel_driver(true);
+                            if let Err(error) = handle.set_auto_detach_kernel_driver(true) {
+                                return Some(Err(error));
+                            }
                             Some(Ok((handle, device_vendor_and_product_id, device_serial)))
                         } else {
                             None
@@ -181,7 +183,9 @@ pub trait Usb: Sized {
                                 Err(_) => return None,
                             };
                             if *serial == device_serial {
-                                let _ = handle.set_auto_detach_kernel_driver(true);
+                                if let Err(error) = handle.set_auto_detach_kernel_driver(true) {
+                                    return Some(Err(error));
+                                }
                                 Some(Ok((handle, device_vendor_and_product_id, device_serial)))
                             } else {
                                 None
@@ -223,7 +227,7 @@ pub trait Usb: Sized {
                                 };
                                 match Self::read_serial(&mut handle) {
                                     Ok(Some(serial)) => {
-                                        let _ = handle.set_auto_detach_kernel_driver(true);
+                                        handle.set_auto_detach_kernel_driver(true)?;
                                         Ok((handle, device_vendor_and_product_id, serial))
                                     }
                                     Ok(None) => {

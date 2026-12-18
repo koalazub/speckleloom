@@ -1,7 +1,7 @@
 id: library-result-string
 language: Rust
 severity: error
-message: Public library APIs must return a typed error, not Result with String.
+message: Public library APIs must return a typed error, not Result with String or a stringly error.
 files:
   - crates/*/src/**/*.rs
   - research/crates/*/src/**/*.rs
@@ -13,7 +13,7 @@ rule:
         regex: '^pub$'
     - has:
         field: return_type
-        regex: '(?s)^(std::result::Result|core::result::Result|Result)<.*,\s*(std::string::String|alloc::string::String|String)\s*>$'
+        regex: '(?s)^(std::result::Result|core::result::Result|Result)<.*,\s*(std::string::String|alloc::string::String|String|&[^,>]*\bstr\b)\s*>$'
 ---
 id: library-anyhow-error
 language: Rust
@@ -52,7 +52,7 @@ rule:
 id: library-trait-error
 language: Rust
 severity: error
-message: Public trait methods must return typed errors, not Result with String or anyhow errors.
+message: Public trait methods must return typed errors, not Result with String or anyhow/erased errors.
 files:
   - crates/*/src/**/*.rs
   - research/crates/*/src/**/*.rs
@@ -69,16 +69,314 @@ rule:
           regex: '^pub$'
     - has:
         field: return_type
-        regex: '(?s)^((std::result::Result|core::result::Result|Result)<.*,\s*(std::string::String|alloc::string::String|String)\s*>|(::)?anyhow::Error|(::)?anyhow::Result|(::)?anyhow::Result<.*>|(std::result::Result|core::result::Result|Result)<.*,\s*(::)?anyhow::Error\s*>|Result<([^<>,]|<[^<>]*>)+>)$'
+        regex: '(?s)^((std::result::Result|core::result::Result|Result)<.*,\s*(std::string::String|alloc::string::String|String|&[^,>]*\bstr\b|Box\s*<\s*dyn\s+[^>]*Error[^>]*>)\s*>|(::)?anyhow::Error|(::)?anyhow::Result|(::)?anyhow::Result<.*>|(std::result::Result|core::result::Result|Result)<.*,\s*(::)?anyhow::Error\s*>|Box\s*<\s*dyn\s+[^>]*Error[^>]*>|Result<([^<>,]|<[^<>]*>)+>)$'
+---
+id: library-erased-error
+language: Rust
+severity: error
+message: Public library APIs must return a typed thiserror error, not a string slice or boxed dyn error.
+files:
+  - crates/*/src/**/*.rs
+  - research/crates/*/src/**/*.rs
+rule:
+  kind: function_item
+  all:
+    - has:
+        kind: visibility_modifier
+        regex: '^pub$'
+    - has:
+        field: return_type
+        regex: '(?s)^(std::result::Result|core::result::Result|Result)<.*,\s*(&[^,>]*\bstr\b|Box\s*<\s*dyn\s+[^>]*Error[^>]*>)\s*>$'
+---
+id: ok-or-erasure
+language: Rust
+severity: error
+message: "Do not erase a Result failure into Option with .ok().ok_or*; preserve and propagate the typed error."
+ignores:
+  - "tests/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/tests_part*.rs"
+rule:
+  any:
+    - pattern: $EXPR.ok().ok_or($ARG)
+    - pattern: $EXPR.ok().ok_or_else($ARG)
+  not:
+    any:
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[cfg\\(.*\\btest\\b.*\\)\\]$"
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[test\\]$"
+---
+id: meaningful-ok
+language: Rust
+severity: error
+message: "Do not erase a meaningful Result failure with .ok(); preserve or propagate the typed error."
+ignores:
+  - "tests/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/tests_part*.rs"
+rule:
+  pattern: $RECEIVER.ok()
+  not:
+    any:
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[cfg\\(.*\\btest\\b.*\\)\\]$"
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[test\\]$"
+      - inside:
+          stopBy: neighbor
+          kind: field_expression
+          regex: '\.ok_or(_else)?$'
+---
+id: map-err-stringification
+language: Rust
+severity: error
+message: "map_err must preserve the typed source; do not stringify or format-interpolate the original error."
+ignores:
+  - "tests/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/tests_part*.rs"
+rule:
+  pattern: $EXPR.map_err($CLOSURE)
+  not:
+    any:
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[cfg\\(.*\\btest\\b.*\\)\\]$"
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[test\\]$"
+constraints:
+  CLOSURE:
+    regex: '(?s)(to_string\s*\(|to_string_lossy\s*\(|to_owned\s*\(|format!\s*\(|String::from\s*\()'
 ---
 id: lossy-map-err
 language: Rust
 severity: error
 message: map_err must preserve the source cause instead of discarding it with an ignored closure parameter.
-files:
-  - '**/*.rs'
+ignores:
+  - "tests/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/tests_part*.rs"
 rule:
   pattern: $EXPR.map_err($CLOSURE)
+  not:
+    any:
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[cfg\\(.*\\btest\\b.*\\)\\]$"
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[test\\]$"
 constraints:
   CLOSURE:
     regex: '^\s*[|]\s*_[A-Za-z0-9_]*(\s*:\s*[^|]+)?\s*[|]'
+---
+id: ignored-result-let
+language: Rust
+severity: error
+message: "Do not discard a Result-returning value with let _ =; handle or propagate the error."
+ignores:
+  - "tests/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/tests_part*.rs"
+rule:
+  any:
+    - pattern: let _ = $RECEIVER.$METHOD($$$ARGS);
+    - pattern: let _ = $PATH($$$ARGS);
+  not:
+    any:
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[cfg\\(.*\\btest\\b.*\\)\\]$"
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[test\\]$"
+constraints:
+  METHOD:
+    regex: '^(join|kill|wait|flush|write_all|write|read|read_exact|sync_all|sync_data|shutdown|send|try_send|recv|try_recv|remove_file|remove_dir_all|rename|set_read_timeout|set_write_timeout|update|complete|cancel|deallocate|transition_to|finish|close|set|map_err|into_inner|stop)$'
+  PATH:
+    regex: '^(?:.*::)?(join|kill|wait|flush|write_all|write|read|sync_all|sync_data|shutdown|send|try_send|recv|try_recv|remove_file|remove_dir_all|rename|set_read_timeout|set_write_timeout|update|complete|cancel|deallocate|transition_to|finish|close|spawn|catch_unwind|into_inner|stop)$'
+---
+id: panic-primitive
+language: Rust
+severity: error
+message: "Non-test production code must not use panic primitives; return or latch a typed error."
+ignores:
+  - "tests/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/tests_part*.rs"
+rule:
+  any:
+    - pattern: $RECEIVER.unwrap()
+    - pattern: $RECEIVER.expect($$$ARGS)
+    - pattern: $RECEIVER.unwrap_err($$$ARGS)
+    - pattern: $RECEIVER.unwrap_unchecked()
+    - pattern: $RECEIVER.expect_err($$$ARGS)
+    - pattern: panic!($$$ARGS)
+    - pattern: todo!($$$ARGS)
+    - pattern: unimplemented!($$$ARGS)
+    - pattern: unreachable!($$$ARGS)
+    - pattern: assert!($$$ARGS)
+    - pattern: assert_eq!($$$ARGS)
+    - pattern: assert_ne!($$$ARGS)
+    - pattern: debug_assert!($$$ARGS)
+    - pattern: debug_assert_eq!($$$ARGS)
+    - pattern: debug_assert_ne!($$$ARGS)
+  not:
+    any:
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[cfg\\(.*\\btest\\b.*\\)\\]$"
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: "^#\\[test\\]$"
+      - inside:
+          stopBy: end
+          kind: const_item
+      - inside:
+          stopBy: end
+          pattern: const fn $NAME($$$PARAMS) -> $RET { $$$BODY }
+---
+id: stringly-error-variant
+language: Rust
+severity: error
+message: "Do not expose catch-all Other/Unknown string variants in error types; use concrete typed variants."
+ignores:
+  - "tests/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/tests_part*.rs"
+rule:
+  all:
+    - kind: enum_variant
+    - regex: '^(?:Other|Unknown)\s*(?:\([^)]*(?:String|&[^)]*str)[^)]*\)|\{[^}]*String[^}]*\})'
+    - not:
+        any:
+          - inside:
+              stopBy: end
+              follows:
+                kind: attribute_item
+                regex: "^#\\[cfg\\(.*\\btest\\b.*\\)\\]$"
+          - inside:
+              stopBy: end
+              follows:
+                kind: attribute_item
+                regex: "^#\\[test\\]$"
+---
+id: stringly-error-conversion
+language: Rust
+severity: error
+message: "Do not convert arbitrary strings into typed errors; construct a concrete error variant preserving cause."
+ignores:
+  - "tests/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/tests_part*.rs"
+rule:
+  all:
+    - any:
+        - pattern: impl From<String> for $ERROR { $$$BODY }
+        - pattern: impl From<&str> for $ERROR { $$$BODY }
+        - pattern: impl From<&'static str> for $ERROR { $$$BODY }
+    - not:
+        any:
+          - follows:
+              kind: attribute_item
+              regex: "^#\\[cfg\\(.*\\btest\\b.*\\)\\]$"
+          - follows:
+              kind: attribute_item
+              regex: "^#\\[test\\]$"
+          - inside:
+              stopBy: end
+              follows:
+                kind: attribute_item
+                regex: "^#\\[cfg\\(.*\\btest\\b.*\\)\\]$"
+          - inside:
+              stopBy: end
+              follows:
+                kind: attribute_item
+                regex: "^#\\[test\\]$"
+---
+id: missing-error-source
+language: Rust
+severity: error
+message: "Error variants wrapping another error must preserve it as #[source] (or #[from]) instead of dropping the chain."
+ignores:
+  - "tests/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+  - "**/tests_part*.rs"
+rule:
+  all:
+    - kind: enum_variant
+    - inside:
+        stopBy: end
+        kind: enum_item
+        follows:
+          kind: attribute_item
+          regex: "thiserror::Error"
+    - regex: "[A-Za-z0-9_]+\\s*(?:\\([^)]*(?:Error|Failure|Fault)\\b[^)]*\\)|\\{[^}]*(?:Error|Failure|Fault)\\b[^}]*\\})"
+    - not:
+        regex: "#\\[(source|from)\\]"
+    - not:
+        regex: "\\bsource\\s*:"
+    - not:
+        follows:
+          kind: attribute_item
+          regex: "transparent"
+    - not:
+        any:
+          - inside:
+              stopBy: end
+              follows:
+                kind: attribute_item
+                regex: "^#\\[cfg\\(.*\\btest\\b.*\\)\\]$"
+          - inside:
+              stopBy: end
+              follows:
+                kind: attribute_item
+                regex: "^#\\[test\\]$"

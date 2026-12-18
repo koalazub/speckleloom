@@ -62,6 +62,7 @@ pub struct Device {
     serial: String,
     dvs_orientation: DvsOrientation,
     imu_orientation: ImuOrientation,
+    error_reporter: Box<dyn Fn(Error) + Send + Sync>,
 }
 
 #[derive(thiserror::Error, Debug, Clone)]
@@ -412,6 +413,10 @@ impl device::Usb for Device {
         let handle = std::sync::Arc::new(handle);
         let error_flag = flag.clone();
         let warning_flag = flag.clone();
+        let drop_error_flag = flag.clone();
+        let error_reporter: Box<dyn Fn(Error) + Send + Sync> = Box::new(move |error: Error| {
+            drop_error_flag.store_error_if_not_set(error);
+        });
         Ok(Device {
             handle: handle.clone(),
             ring: usb::Ring::new(
@@ -450,6 +455,7 @@ impl device::Usb for Device {
             serial,
             dvs_orientation,
             imu_orientation,
+            error_reporter,
         })
     }
 
@@ -507,17 +513,22 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         self.configuration_updater.stop();
-        let _ = DVS_RUN.set(&self.handle, 0);
-        let _ = DEVICE_CONTROL_MODE.set(&self.handle, 0);
-        let _ = IMU_ACCELEROMETER_RUN.set(&self.handle, 0);
-        let _ = IMU_GYROSCOPE_RUN.set(&self.handle, 0);
-        let _ = IMU_TEMPERATURE_RUN.set(&self.handle, 0);
-        let _ = EXTERNAL_INPUT_RUN.set(&self.handle, 0);
-        let _ = EXTERNAL_INPUT_GENERATOR_RUN.set(&self.handle, 0);
-        let _ = MULTIPLEXER_RUN.set(&self.handle, 0);
-        let _ = MULTIPLEXER_TIMESTAMP_RUN.set(&self.handle, 0);
-        let _ = USB_RUN.set(&self.handle, 0);
-        let _ = MULTIPLEXER_CHIP_RUN.set(&self.handle, 0);
+        let record = |result: Result<(), Error>| {
+            if let Err(error) = result {
+                (self.error_reporter)(error);
+            }
+        };
+        record(DVS_RUN.set(&self.handle, 0));
+        record(DEVICE_CONTROL_MODE.set(&self.handle, 0));
+        record(IMU_ACCELEROMETER_RUN.set(&self.handle, 0));
+        record(IMU_GYROSCOPE_RUN.set(&self.handle, 0));
+        record(IMU_TEMPERATURE_RUN.set(&self.handle, 0));
+        record(EXTERNAL_INPUT_RUN.set(&self.handle, 0));
+        record(EXTERNAL_INPUT_GENERATOR_RUN.set(&self.handle, 0));
+        record(MULTIPLEXER_RUN.set(&self.handle, 0));
+        record(MULTIPLEXER_TIMESTAMP_RUN.set(&self.handle, 0));
+        record(USB_RUN.set(&self.handle, 0));
+        record(MULTIPLEXER_CHIP_RUN.set(&self.handle, 0));
     }
 }
 
@@ -576,7 +587,8 @@ impl SpiRegister {
                 count,
             });
         }
-        Ok(buffer[3])
+        let [_, _, _, value] = buffer;
+        Ok(value)
     }
 
     fn set(&self, handle: &rusb::DeviceHandle<rusb::Context>, value: u8) -> Result<(), Error> {
@@ -615,9 +627,9 @@ struct SpiRegister16 {
 
 impl SpiRegister16 {
     fn set(&self, handle: &rusb::DeviceHandle<rusb::Context>, value: u16) -> Result<(), Error> {
-        let bytes = value.to_be_bytes();
-        SpiRegister::new(self.module_address, self.parameter_address).set(handle, bytes[0])?;
-        SpiRegister::new(self.module_address, self.parameter_address + 1).set(handle, bytes[1])?;
+        let [byte0, byte1] = value.to_be_bytes();
+        SpiRegister::new(self.module_address, self.parameter_address).set(handle, byte0)?;
+        SpiRegister::new(self.module_address, self.parameter_address + 1).set(handle, byte1)?;
         Ok(())
     }
 
@@ -636,10 +648,10 @@ struct SpiRegister24 {
 
 impl SpiRegister24 {
     fn set(&self, handle: &rusb::DeviceHandle<rusb::Context>, value: u32) -> Result<(), Error> {
-        let bytes = value.to_be_bytes();
-        SpiRegister::new(self.module_address, self.parameter_address).set(handle, bytes[1])?;
-        SpiRegister::new(self.module_address, self.parameter_address + 1).set(handle, bytes[2])?;
-        SpiRegister::new(self.module_address, self.parameter_address + 2).set(handle, bytes[3])?;
+        let [_, byte1, byte2, byte3] = value.to_be_bytes();
+        SpiRegister::new(self.module_address, self.parameter_address).set(handle, byte1)?;
+        SpiRegister::new(self.module_address, self.parameter_address + 1).set(handle, byte2)?;
+        SpiRegister::new(self.module_address, self.parameter_address + 2).set(handle, byte3)?;
         Ok(())
     }
 

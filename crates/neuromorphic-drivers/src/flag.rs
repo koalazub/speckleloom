@@ -99,13 +99,14 @@ mod tests {
     fn poisoned_flag_state_recovers_without_panicking() {
         let flag = Flag::<TestError, TestWarning>::new();
         let poisoned_inner = flag.0.clone();
-        let _ = std::thread::spawn(move || {
+        let poisoned = std::thread::spawn(move || {
             let _guard = poisoned_inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             panic!("poison flag state");
         })
         .join();
+        assert!(poisoned.is_err());
         flag.store_error_if_not_set(TestError("driver"));
         flag.store_warning_if_not_set(TestWarning);
         assert_eq!(flag.load_error(), Err(TestError("driver")));

@@ -31,3 +31,6 @@ memmap2 = "=0.9.12"
 native-recording = { workspace = true }
 native-piezo = { workspace = true }
 prophesee-events = { workspace = true }
+
+[lints]
+workspace = true

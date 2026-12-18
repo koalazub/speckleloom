@@ -31,3 +31,11 @@ invalid:
     pub trait Service {
         fn run(&self) -> Result<()>;
     }
+  - |
+    pub trait Service {
+        fn run(&self) -> Result<(), &'static str>;
+    }
+  - |
+    pub trait Service {
+        fn run(&self) -> Result<(), Box<dyn std::error::Error>>;
+    }

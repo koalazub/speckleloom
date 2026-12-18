@@ -69,8 +69,11 @@ impl Adapter {
         let mut x = self.state.x;
         let mut y = self.state.y;
         let mut polarity = self.state.polarity;
-        for index in 0..slice.len() / 2 {
-            let word = u16::from_le_bytes([slice[index * 2], slice[index * 2 + 1]]);
+        for chunk in slice.chunks_exact(2) {
+            let Ok(bytes) = <[u8; 2]>::try_from(chunk) else {
+                continue;
+            };
+            let word = u16::from_le_bytes(bytes);
             match word >> 12 {
                 0b0000 => {
                     y = word & 0b11111111111;
@@ -155,10 +158,13 @@ impl Adapter {
         threshold_t: u64,
     ) -> (EventsLengths, usize) {
         let mut lengths = EventsLengths::default();
-        let mut index = 0;
-        while index < slice.len() / 2 {
-            let word = u16::from_le_bytes([slice[index * 2], slice[index * 2 + 1]]);
-            index += 1;
+        let mut consumed = 0usize;
+        for chunk in slice.chunks_exact(2) {
+            let Ok(bytes) = <[u8; 2]>::try_from(chunk) else {
+                continue;
+            };
+            let word = u16::from_le_bytes(bytes);
+            consumed += 1;
             match word >> 12 {
                 0b0000 => {
                     self.state.y = word & 0b11111111111;
@@ -283,7 +289,7 @@ impl Adapter {
                 _ => (),
             }
         }
-        (lengths, index * 2)
+        (lengths, consumed * 2)
     }
 
     pub fn convert<HandlePolarityEvent, HandleTriggerEvent>(
@@ -295,8 +301,11 @@ impl Adapter {
         HandlePolarityEvent: FnMut(neuromorphic_types::PolarityEvent<u64, u16, u16>),
         HandleTriggerEvent: FnMut(neuromorphic_types::TriggerEvent<u64, u8>),
     {
-        for index in 0..slice.len() / 2 {
-            let word = u16::from_le_bytes([slice[index * 2], slice[index * 2 + 1]]);
+        for chunk in slice.chunks_exact(2) {
+            let Ok(bytes) = <[u8; 2]>::try_from(chunk) else {
+                continue;
+            };
+            let word = u16::from_le_bytes(bytes);
             match word >> 12 {
                 0b0000 => {
                     self.state.y = word & 0b11111111111;

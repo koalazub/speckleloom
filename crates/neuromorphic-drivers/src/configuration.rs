@@ -36,6 +36,7 @@ pub struct Updater<Configuration> {
         std::sync::Arc<(std::sync::Mutex<State<Configuration>>, std::sync::Condvar)>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread_panicked: std::sync::atomic::AtomicBool,
 }
 
 impl<Configuration: Clone + Send + 'static> Updater<Configuration> {
@@ -180,10 +181,17 @@ impl<Configuration: Clone + Send + 'static> Updater<Configuration> {
                 condvar.notify_all();
             }))),
             running,
+            thread_panicked: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     pub fn update(&self, configuration: Configuration) -> Result<(), UpdateError> {
+        if self
+            .thread_panicked
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(UpdateError::Failed);
+        }
         let (lock, condvar) = &*self.flagged_configuration_and_condition;
         let mut state = lock
             .lock()
@@ -204,6 +212,12 @@ impl<Configuration: Clone + Send + 'static> Updater<Configuration> {
         };
         condvar.notify_all();
         loop {
+            if self
+                .thread_panicked
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(UpdateError::Failed);
+            }
             match &*state {
                 State::Running { applied_epoch, .. } if *applied_epoch >= target_epoch => {
                     return Ok(());
@@ -229,6 +243,12 @@ impl<Configuration: Clone + Send + 'static> Updater<Configuration> {
     }
 
     pub fn updater_failed(&self) -> bool {
+        if self
+            .thread_panicked
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return true;
+        }
         let state = self
             .flagged_configuration_and_condition
             .0
@@ -258,7 +278,12 @@ impl<Configuration> Updater<Configuration> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(thread) = thread {
-            let _ = thread.join();
+            if thread.join().is_err() {
+                self.thread_panicked
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let (_, condvar) = &*self.flagged_configuration_and_condition;
+                condvar.notify_all();
+            }
         }
     }
 }
@@ -386,7 +411,9 @@ mod tests {
         std::thread::scope(|scope| {
             let updater_ref = &updater;
             scope.spawn(move || {
-                let _ = updater_ref.update(7);
+                updater_ref
+                    .update(7)
+                    .expect("update remains pending until the in-flight application completes");
             });
             started_receiver
                 .recv_timeout(Duration::from_secs(2))

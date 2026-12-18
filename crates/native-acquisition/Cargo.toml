@@ -12,3 +12,6 @@ path = "src/lib.rs"
 capture-protocol = { workspace = true }
 native-stream-types = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

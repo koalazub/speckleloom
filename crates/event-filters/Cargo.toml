@@ -9,3 +9,6 @@ path = "src/lib.rs"
 
 [dependencies]
 native-stream-types = { workspace = true }
+
+[lints]
+workspace = true

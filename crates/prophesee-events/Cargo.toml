@@ -29,3 +29,6 @@ tonic = { version = "=0.14.9", default-features = false, features = ["transport"
 native-recording = { workspace = true }
 re_log_encoding = { version = "=0.43.2", default-features = false, features = ["decoder"] }
 tempfile = "=3.27.0"
+
+[lints]
+workspace = true

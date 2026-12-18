@@ -146,7 +146,8 @@ impl device::Usb for Device {
         {
             return Ok(None);
         }
-        if type_buffer[0] != 0x00 {
+        let [type_byte, _] = type_buffer;
+        if type_byte != 0x00 {
             return Ok(None);
         }
         handle.write_bulk(
@@ -156,9 +157,15 @@ impl device::Usb for Device {
         )?;
         let mut buffer = vec![0u8; 16];
         handle.read_bulk(0x82, &mut buffer, std::time::Duration::from_secs(1))?;
+        let Some(serial_bytes) = buffer.get(8..12) else {
+            return Ok(None);
+        };
+        let Ok([serial0, serial1, serial2, serial3]) = <[u8; 4]>::try_from(serial_bytes) else {
+            return Ok(None);
+        };
         Ok(Some(format!(
             "{:02X}{:02X}{:02X}{:02X}",
-            buffer[11], buffer[10], buffer[9], buffer[8]
+            serial3, serial2, serial1, serial0
         )))
     }
     fn default_configuration(&self) -> Self::Configuration {
@@ -313,7 +320,7 @@ impl device::Usb for Device {
         
         
         for _ in 0..3 {
-            let _ = Unknown0800 { value: 0 }.read(&handle);
+            Unknown0800 { value: 0 }.read(&handle)?;
         }
 
         
@@ -544,7 +551,7 @@ impl device::Usb for Device {
         Unknown0200 { value: 0x00000018 }.write(&handle)?;
         Unknown0200 { value: 0x0000001A }.write(&handle)?;
 
-        let _ = Unknown0218 { value: 0 }.read(&handle);
+        Unknown0218 { value: 0 }.read(&handle)?;
 
         Unknown0240 { value: 0x00140501 }.write(&handle)?;
 
@@ -896,15 +903,17 @@ trait Register {
         if result.len() != buffer.len() {
             return Err(Error::RegisterReadShortResponse(address));
         }
-        if result.get(0..16) != Some(&buffer[0..16]) {
+        if result.get(0..16) != buffer.get(0..16) {
             return Err(Error::RegisterReadMismatch(address));
         }
         
-        result
-            .get(16..20)
-            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-            .map(u32::from_le_bytes)
-            .ok_or(Error::RegisterReadShortResponse(address))
+        let Some(bytes) = result.get(16..20) else {
+            return Err(Error::RegisterReadShortResponse(address));
+        };
+        let Ok(bytes) = <[u8; 4]>::try_from(bytes) else {
+            return Err(Error::RegisterReadShortResponse(address));
+        };
+        Ok(u32::from_le_bytes(bytes))
     }
 
     fn write(&self, handle: &rusb::DeviceHandle<rusb::Context>) -> Result<(), Error> {

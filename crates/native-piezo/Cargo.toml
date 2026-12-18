@@ -8,3 +8,6 @@ publish = false
 native-acquisition = { workspace = true }
 native-stream-types = { workspace = true }
 serialport = "=4.6.0"
+
+[lints]
+workspace = true

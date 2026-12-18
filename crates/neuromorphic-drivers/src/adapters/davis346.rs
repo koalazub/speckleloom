@@ -294,8 +294,11 @@ impl Adapter {
         HandleTriggerEvent: FnMut(neuromorphic_types::TriggerEvent<u64, u8>),
         HandleFrameEvent: FnMut(FrameEvent<'_>),
     {
-        for index in 0..slice.len() / 2 {
-            let word = u16::from_le_bytes([slice[index * 2], slice[index * 2 + 1]]);
+        for chunk in slice.chunks_exact(2) {
+            let Ok(bytes) = <[u8; 2]>::try_from(chunk) else {
+                continue;
+            };
+            let word = u16::from_le_bytes(bytes);
             if (word >> 15) & 1 == 1 {
                 self.state.t = self
                     .state
@@ -336,47 +339,63 @@ impl Adapter {
                                 } = self.state.imu
                                 {
                                     if index == bytes.len() {
+                                        let [
+                                            byte0,
+                                            byte1,
+                                            byte2,
+                                            byte3,
+                                            byte4,
+                                            byte5,
+                                            byte6,
+                                            byte7,
+                                            byte8,
+                                            byte9,
+                                            byte10,
+                                            byte11,
+                                            byte12,
+                                            byte13,
+                                        ] = bytes;
                                         handle_imu_event(ImuEvent {
                                             t: self.state.t,
                                             accelerometer_x: acceleration(
                                                 accelerometer_scale,
-                                                bytes[0],
-                                                bytes[1],
+                                                byte0,
+                                                byte1,
                                                 self.imu_orientation.flip_x,
                                             ),
                                             accelerometer_y: acceleration(
                                                 accelerometer_scale,
-                                                bytes[2],
-                                                bytes[3],
+                                                byte2,
+                                                byte3,
                                                 self.imu_orientation.flip_y,
                                             ),
                                             accelerometer_z: acceleration(
                                                 accelerometer_scale,
-                                                bytes[4],
-                                                bytes[5],
+                                                byte4,
+                                                byte5,
                                                 self.imu_orientation.flip_z,
                                             ),
                                             gyroscope_x: rotation(
                                                 gyroscope_scale,
-                                                bytes[8],
-                                                bytes[9],
+                                                byte8,
+                                                byte9,
                                                 self.imu_orientation.flip_x,
                                             ),
                                             gyroscope_y: rotation(
                                                 gyroscope_scale,
-                                                bytes[10],
-                                                bytes[11],
+                                                byte10,
+                                                byte11,
                                                 self.imu_orientation.flip_y,
                                             ),
                                             gyroscope_z: rotation(
                                                 gyroscope_scale,
-                                                bytes[12],
-                                                bytes[13],
+                                                byte12,
+                                                byte13,
                                                 self.imu_orientation.flip_z,
                                             ),
                                             temperature: if has_temperature {
                                                 self.imu_type.temperature_celsius(
-                                                    i16::from_be_bytes([bytes[6], bytes[7]]),
+                                                    i16::from_be_bytes([byte6, byte7]),
                                                 )
                                             } else {
                                                 f32::NAN
@@ -489,13 +508,15 @@ impl Adapter {
                             FrameDataRow::Reset(row) => {
                                 if let Some(column) = self.state.frame_reset_column {
                                     if column > 0 {
-                                        self.pixels[pixel_index(
+                                        if let Some(pixel) = self.pixels.get_mut(pixel_index(
                                             row,
                                             self.aps_rows,
                                             column - 1,
                                             self.aps_columns,
                                             self.aps_orientation,
-                                        )] = word & 0x0FFF;
+                                        )) {
+                                            *pixel = word & 0x0FFF;
+                                        }
                                         if row < self.aps_rows - 1 {
                                             FrameDataRow::Reset(row + 1)
                                         } else {
@@ -518,17 +539,21 @@ impl Adapter {
                                             self.aps_columns,
                                             self.aps_orientation,
                                         );
-                                        let reset_value = self.pixels[index];
-                                        let signal_value = word & 0x0FFF;
-                                        self.pixels[index] = if reset_value == u16::MAX {
-                                            u16::MAX
-                                        } else if reset_value < 384 || signal_value == 0 {
-                                            1023 << 6
-                                        } else if reset_value < signal_value {
-                                            0
-                                        } else {
-                                            (reset_value - signal_value).min(1023) << 6
-                                        };
+                                        if let Some(reset_value) = self.pixels.get(index).copied() {
+                                            let signal_value = word & 0x0FFF;
+                                            let value = if reset_value == u16::MAX {
+                                                u16::MAX
+                                            } else if reset_value < 384 || signal_value == 0 {
+                                                1023 << 6
+                                            } else if reset_value < signal_value {
+                                                0
+                                            } else {
+                                                (reset_value - signal_value).min(1023) << 6
+                                            };
+                                            if let Some(pixel) = self.pixels.get_mut(index) {
+                                                *pixel = value;
+                                            }
+                                        }
                                         if row < self.aps_rows - 1 {
                                             FrameDataRow::Signal(row + 1)
                                         } else {
@@ -555,8 +580,8 @@ impl Adapter {
                                     mut bytes,
                                     index,
                                 } => {
-                                    if index < bytes.len() {
-                                        bytes[index] = (word & 0xFF) as u8;
+                                    if let Some(byte) = bytes.get_mut(index) {
+                                        *byte = (word & 0xFF) as u8;
                                     }
                                     ImuState::Typed {
                                         accelerometer_scale,

@@ -17,3 +17,5 @@ invalid:
     pub fn qualified() -> std::result::Result<(), std::string::String> { Ok(()) }
   - |
     pub fn method(&self) -> Result<Self, String> { Ok(Self) }
+  - |
+    pub fn borrowed() -> Result<(), &'static str> { Ok(()) }

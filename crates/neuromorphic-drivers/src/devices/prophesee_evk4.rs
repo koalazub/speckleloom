@@ -58,6 +58,7 @@ pub struct Device {
     serial: String,
     chip_firmware_configuration: Configuration,
     register_mutex: std::sync::Arc<std::sync::Mutex<()>>,
+    error_reporter: Box<dyn Fn(Error) + Send + Sync>,
 }
 
 #[derive(thiserror::Error, Debug, Clone)]
@@ -188,7 +189,8 @@ impl device::Usb for Device {
         {
             return Ok(None);
         }
-        if type_buffer[0] != EVK3_IMX636_TYPE && type_buffer[0] != EVK3_IMX646_TYPE {
+        let [type_byte, _] = type_buffer;
+        if type_byte != EVK3_IMX636_TYPE && type_byte != EVK3_IMX646_TYPE {
             return Ok(None);
         }
         handle.write_bulk(
@@ -198,9 +200,15 @@ impl device::Usb for Device {
         )?;
         let mut buffer = vec![0u8; 16];
         handle.read_bulk(0x82, &mut buffer, std::time::Duration::from_secs(1))?;
+        let Some(serial_bytes) = buffer.get(8..12) else {
+            return Ok(None);
+        };
+        let Ok([serial0, serial1, serial2, serial3]) = <[u8; 4]>::try_from(serial_bytes) else {
+            return Ok(None);
+        };
         Ok(Some(format!(
             "{:02X}{:02X}{:02X}{:02X}",
-            buffer[11], buffer[10], buffer[9], buffer[8]
+            serial3, serial2, serial1, serial0
         )))
     }
 
@@ -889,6 +897,10 @@ impl device::Usb for Device {
         let handle = std::sync::Arc::new(handle);
         let error_flag = flag.clone();
         let warning_flag = flag.clone();
+        let drop_error_flag = flag.clone();
+        let error_reporter: Box<dyn Fn(Error) + Send + Sync> = Box::new(move |error: Error| {
+            drop_error_flag.store_error_if_not_set(error);
+        });
         let register_mutex = std::sync::Arc::new(std::sync::Mutex::new(()));
         Ok(Device {
             handle: handle.clone(),
@@ -934,6 +946,7 @@ impl device::Usb for Device {
             serial,
             chip_firmware_configuration,
             register_mutex,
+            error_reporter,
         })
     }
 
@@ -982,9 +995,10 @@ fn with_register_mutex<Value>(
     register_mutex: &std::sync::Mutex<()>,
     operation: impl FnOnce() -> Result<Value, Error>,
 ) -> Result<Value, Error> {
-    let _guard = register_mutex
-        .lock()
-        .map_err(|_| Error::RegisterMutexPoisoned)?;
+    let _guard = match register_mutex.lock() {
+        Ok(guard) => guard,
+        Err(_) => return Err(Error::RegisterMutexPoisoned),
+    };
     operation()
 }
 
@@ -1028,93 +1042,107 @@ impl Drop for Device {
             .register_mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = LifoCtrl {
-            lifo_en: 0,
-            lifo_out_en: 0,
-            lifo_cnt_en: 0,
-            reserved_3_32: 0,
-        }
-        .write(&self.handle);
-        let _ = IphMirrCtrl {
-            iph_mirr_en: 0,
-            iph_mirr_amp_en: 0,
-            reserved_2_32: 0,
-        }
-        .write(&self.handle);
-        let _ = TempCtrl {
-            temp_buf_cal_en: 1,
-            temp_buf_en: 1,
-            reserved_2_32: 0x80020,
-        }
-        .write(&self.handle);
-        let _ = AdcControl {
-            adc_en: 0,
-            adc_clk_en: 0,
-            adc_start: 0,
-            reserved_3_32: 0xEC8,
-        }
-        .write(&self.handle);
-
-        
-        let _ = RoiCtrl {
-            reserved_0_1: 0,
-            td_enable: 1,
-            reserved_2_5: 0,
-            td_shadow_trigger: 0,
-            td_roni_n_en: 1,
-            reserved_7_10: 0,
-            td_rstn: 0,
-            reserved_11_32: 0x1e000a,
-        }
-        .write(&self.handle);
-        let _ = Unknown002C { value: 0x0022c324 }.write(&self.handle);
-        let _ = RoCtrl {
-            area_count_enable: 0,
-            output_disable: 1,
-            keep_timer_high: 0,
-        }
-        .write(&self.handle);
+        let record = |result: Result<(), Error>| {
+            if let Err(error) = result {
+                (self.error_reporter)(error);
+            }
+        };
+        record(
+            LifoCtrl {
+                lifo_en: 0,
+                lifo_out_en: 0,
+                lifo_cnt_en: 0,
+                reserved_3_32: 0,
+            }
+            .write(&self.handle),
+        );
+        record(
+            IphMirrCtrl {
+                iph_mirr_en: 0,
+                iph_mirr_amp_en: 0,
+                reserved_2_32: 0,
+            }
+            .write(&self.handle),
+        );
+        record(
+            TempCtrl {
+                temp_buf_cal_en: 1,
+                temp_buf_en: 1,
+                reserved_2_32: 0x80020,
+            }
+            .write(&self.handle),
+        );
+        record(
+            AdcControl {
+                adc_en: 0,
+                adc_clk_en: 0,
+                adc_start: 0,
+                reserved_3_32: 0xEC8,
+            }
+            .write(&self.handle),
+        );
+        record(
+            RoiCtrl {
+                reserved_0_1: 0,
+                td_enable: 1,
+                reserved_2_5: 0,
+                td_shadow_trigger: 0,
+                td_roni_n_en: 1,
+                reserved_7_10: 0,
+                td_rstn: 0,
+                reserved_11_32: 0x1e000a,
+            }
+            .write(&self.handle),
+        );
+        record(Unknown002C { value: 0x0022c324 }.write(&self.handle));
+        record(
+            RoCtrl {
+                area_count_enable: 0,
+                output_disable: 1,
+                keep_timer_high: 0,
+            }
+            .write(&self.handle),
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
-        let _ = TimeBaseCtrl {
-            enable: 0,
-            external: 0,
-            primary: 1,
-            external_enable: 0,
-            reserved_4_32: 0x64,
-        }
-        .write(&self.handle);
-        let _ = MipiControl { value: 0x000002f8 }.write(&self.handle);
+        record(
+            TimeBaseCtrl {
+                enable: 0,
+                external: 0,
+                primary: 1,
+                external_enable: 0,
+                reserved_4_32: 0x64,
+            }
+            .write(&self.handle),
+        );
+        record(MipiControl { value: 0x000002f8 }.write(&self.handle));
         std::thread::sleep(std::time::Duration::from_micros(300));
-        
-
-        
-        let _ = Unknown0070 { value: 0x00400008 }.write(&self.handle);
-        let _ = Unknown006C { value: 0x0ee47114 }.write(&self.handle);
+        record(Unknown0070 { value: 0x00400008 }.write(&self.handle));
+        record(Unknown006C { value: 0x0ee47114 }.write(&self.handle));
         std::thread::sleep(std::time::Duration::from_micros(500));
-        let _ = UnknownA00C { value: 0x00020400 }.write(&self.handle);
+        record(UnknownA00C { value: 0x00020400 }.write(&self.handle));
         std::thread::sleep(std::time::Duration::from_micros(500));
-        let _ = UnknownA010 { value: 0x00008068 }.write(&self.handle);
+        record(UnknownA010 { value: 0x00008068 }.write(&self.handle));
         std::thread::sleep(std::time::Duration::from_micros(200));
-        let _ = Unknown1104 { value: 0x00000000 }.write(&self.handle);
+        record(Unknown1104 { value: 0x00000000 }.write(&self.handle));
         std::thread::sleep(std::time::Duration::from_micros(200));
-        let _ = UnknownA020 { value: 0x00000050 }.write(&self.handle);
+        record(UnknownA020 { value: 0x00000050 }.write(&self.handle));
         std::thread::sleep(std::time::Duration::from_micros(200));
-        let _ = UnknownA004 { value: 0x000b0500 }.write(&self.handle);
+        record(UnknownA004 { value: 0x000b0500 }.write(&self.handle));
         std::thread::sleep(std::time::Duration::from_micros(200));
-        let _ = UnknownA008 { value: 0x00002404 }.write(&self.handle);
+        record(UnknownA008 { value: 0x00002404 }.write(&self.handle));
         std::thread::sleep(std::time::Duration::from_micros(200));
-        let _ = UnknownA000 { value: 0x000b0500 }.write(&self.handle);
-        let _ = UnknownB044 { value: 0x00000000 }.write(&self.handle);
-        let _ = UnknownB004 { value: 0x0000000a }.write(&self.handle);
-        let _ = UnknownB040 { value: 0x0000000e }.write(&self.handle);
-        let _ = UnknownB0C8 { value: 0x00000000 }.write(&self.handle);
-        let _ = UnknownB040 { value: 0x00000006 }.write(&self.handle);
-        let _ = UnknownB040 { value: 0x00000004 }.write(&self.handle);
-        let _ = Unknown0000 { value: 0x4f006442 }.write(&self.handle);
-        let _ = Unknown0000 { value: 0x0f006442 }.write(&self.handle);
-        let _ = Unknown00B8 { value: 0x00000401 }.write(&self.handle);
-        let _ = Unknown00B8 { value: 0x00000400 }.write(&self.handle);
-        let _ = UnknownB07C { value: 0x00000000 }.write(&self.handle);
+        record(UnknownA000 { value: 0x000b0500 }.write(&self.handle));
+        record(UnknownB044 { value: 0x00000000 }.write(&self.handle));
+        record(UnknownB004 { value: 0x0000000a }.write(&self.handle));
+        record(UnknownB040 { value: 0x0000000e }.write(&self.handle));
+        record(UnknownB0C8 { value: 0x00000000 }.write(&self.handle));
+        record(UnknownB040 { value: 0x00000006 }.write(&self.handle));
+        record(UnknownB040 { value: 0x00000004 }.write(&self.handle));
+        record(Unknown0000 { value: 0x4f006442 }.write(&self.handle));
+        record(Unknown0000 { value: 0x0f006442 }.write(&self.handle));
+        record(Unknown00B8 { value: 0x00000401 }.write(&self.handle));
+        record(Unknown00B8 { value: 0x00000400 }.write(&self.handle));
+        record(UnknownB07C { value: 0x00000000 }.write(&self.handle));
         
     }
 }
@@ -1260,51 +1288,73 @@ fn update_configuration(
         }
         None => true,
     } {
-        for offset in 0..((configuration.x_mask.len() as u32) * 2) {
-            let register = TdRoiX {
-                value: if (offset % 2) == 0 {
-                    (configuration.x_mask[(offset / 2) as usize] & 0xffffffffu64) as u32
-                } else {
-                    ((configuration.x_mask[(offset / 2) as usize] & 0xffffffff00000000u64) >> 32)
-                        as u32
-                },
+        for (index, mask) in configuration.x_mask.iter().enumerate() {
+            let offset = (index as u32) * 2;
+            TdRoiX {
+                value: (*mask & 0xffffffffu64) as u32,
             }
-            .offset(offset);
-            register.write(handle)?;
+            .offset(offset)
+            .write(handle)?;
+            TdRoiX {
+                value: ((*mask & 0xffffffff00000000u64) >> 32) as u32,
+            }
+            .offset(offset + 1)
+            .write(handle)?;
         }
         for offset in 0..((configuration.y_mask.len() as u32) * 2 - 1) {
-            let register = TdRoiY {
-                value: if (offset % 2) == 0 {
-                    let [byte2, byte3, _, _, _, _, _, _] = configuration.y_mask
-                        [configuration.y_mask.len() - 1 - (offset / 2) as usize]
-                        .to_le_bytes();
-                    if offset < (configuration.y_mask.len() as u32) * 2 - 2 {
-                        let [_, _, _, _, _, _, byte0, byte1] = configuration.y_mask
-                            [configuration.y_mask.len() - 2 - (offset / 2) as usize]
-                            .to_le_bytes();
-                        u32::from_le_bytes([
-                            byte3.reverse_bits(),
-                            byte2.reverse_bits(),
-                            byte1.reverse_bits(),
-                            byte0.reverse_bits(),
-                        ])
-                    } else {
-                        u32::from_le_bytes([byte3.reverse_bits(), byte2.reverse_bits(), 0xff, 0x00])
-                    }
-                } else {
-                    let [_, _, byte0, byte1, byte2, byte3, _, _] = configuration.y_mask
-                        [configuration.y_mask.len() - 2 - (offset / 2) as usize]
-                        .to_le_bytes();
+            let value = if (offset % 2) == 0 {
+                let current_index = configuration
+                    .y_mask
+                    .len()
+                    .checked_sub(1 + (offset / 2) as usize);
+                let Some(current) = current_index
+                    .and_then(|index| configuration.y_mask.get(index))
+                    .copied()
+                else {
+                    continue;
+                };
+                let [byte2, byte3, _, _, _, _, _, _] = current.to_le_bytes();
+                if offset < (configuration.y_mask.len() as u32) * 2 - 2 {
+                    let previous_index = configuration
+                        .y_mask
+                        .len()
+                        .checked_sub(2 + (offset / 2) as usize);
+                    let Some(previous) = previous_index
+                        .and_then(|index| configuration.y_mask.get(index))
+                        .copied()
+                    else {
+                        continue;
+                    };
+                    let [_, _, _, _, _, _, byte0, byte1] = previous.to_le_bytes();
                     u32::from_le_bytes([
                         byte3.reverse_bits(),
                         byte2.reverse_bits(),
                         byte1.reverse_bits(),
                         byte0.reverse_bits(),
                     ])
-                },
-            }
-            .offset(offset);
-            register.write(handle)?;
+                } else {
+                    u32::from_le_bytes([byte3.reverse_bits(), byte2.reverse_bits(), 0xff, 0x00])
+                }
+            } else {
+                let previous_index = configuration
+                    .y_mask
+                    .len()
+                    .checked_sub(2 + (offset / 2) as usize);
+                let Some(previous) = previous_index
+                    .and_then(|index| configuration.y_mask.get(index))
+                    .copied()
+                else {
+                    continue;
+                };
+                let [_, _, byte0, byte1, byte2, byte3, _, _] = previous.to_le_bytes();
+                u32::from_le_bytes([
+                    byte3.reverse_bits(),
+                    byte2.reverse_bits(),
+                    byte1.reverse_bits(),
+                    byte0.reverse_bits(),
+                ])
+            };
+            TdRoiY { value }.offset(offset).write(handle)?;
         }
         RoiCtrl {
             reserved_0_1: 0,
@@ -1326,12 +1376,21 @@ fn update_configuration(
     } {
         for offset in 0u32..64u32 {
             let code = if offset < 63 {
-                (((configuration.pixel_mask[(offset / 3) as usize]) >> ((offset % 3) * 21))
-                    & 0x1fffff) as u32
+                let Some(mask) = configuration
+                    .pixel_mask
+                    .get((offset / 3) as usize)
+                    .copied()
+                else {
+                    continue;
+                };
+                ((mask >> ((offset % 3) * 21)) & 0x1fffff) as u32
             } else {
                 let mut code: u32 = 0;
                 for bit in 0..21 {
-                    code |= ((configuration.pixel_mask[bit] >> 63) << bit) as u32;
+                    let Some(mask) = configuration.pixel_mask.get(bit).copied() else {
+                        continue;
+                    };
+                    code |= ((mask >> 63) << bit) as u32;
                 }
                 code
             };
@@ -1496,15 +1555,17 @@ macro_rules! register {
                 if result.len() != buffer.len() {
                     return Err(Error::RegisterReadShortResponse($address));
                 }
-                if result.get(0..16) != Some(&buffer[0..16]) {
+                if result.get(0..16) != buffer.get(0..16) {
                     return Err(Error::RegisterReadMismatch($address));
                 }
                 
-                let value = result
-                    .get(16..20)
-                    .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-                    .map(u32::from_le_bytes)
-                    .ok_or(Error::RegisterReadShortResponse($address))?;
+                let Some(bytes) = result.get(16..20) else {
+                    return Err(Error::RegisterReadShortResponse($address));
+                };
+                let Ok(bytes) = <[u8; 4]>::try_from(bytes) else {
+                    return Err(Error::RegisterReadShortResponse($address));
+                };
+                let value = u32::from_le_bytes(bytes);
                 Ok(Self {
                     $(
                         $subname: (value >> $substart) & (((1u64 << ($subend - $substart)) - 1) as u32),
@@ -1955,13 +2016,14 @@ mod tests {
     fn poisoned_register_mutex() -> Arc<Mutex<()>> {
         let register_mutex = Arc::new(Mutex::new(()));
         let poison = Arc::clone(&register_mutex);
-        let _ = std::thread::spawn(move || {
+        let poisoned = std::thread::spawn(move || {
             let _guard = poison
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             panic!("poison register mutex");
         })
         .join();
+        assert!(poisoned.is_err());
         register_mutex
     }
 

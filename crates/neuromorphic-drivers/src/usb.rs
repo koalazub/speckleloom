@@ -93,6 +93,7 @@ pub enum Error {
     BusNumberAndAddressAccessError {
         bus_number: u8,
         address: u8,
+        #[source]
         error: rusb::Error,
     },
 
@@ -215,7 +216,7 @@ pub fn assert_control_transfer(
     let mut buffer = vec![0; expected_buffer.len()];
     let read = handle.read_control(request_type, request, value, index, &mut buffer, timeout)?;
     buffer.truncate(read);
-    if expected_buffer == &buffer[..] {
+    if expected_buffer == buffer.as_slice() {
         Ok(())
     } else {
         Err(Error::Mismatch {
@@ -308,6 +309,7 @@ pub struct EventLoop {
     context: rusb::Context,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    thread_error_reporter: Box<dyn Fn(Error) + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -325,7 +327,8 @@ impl EventLoop {
         let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let thread_running = running.clone();
         let thread_context = context.clone();
-        let thread = std::thread::Builder::new()
+        let thread_error_flag = flag.clone();
+        let thread = match std::thread::Builder::new()
             .name("usb-event-loop".into())
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -341,12 +344,18 @@ impl EventLoop {
                 if outcome.is_err() {
                     flag.store_error_if_not_set(Error::EventLoopPanicked);
                 }
-            })
-            .map_err(|_| Error::EventLoopSpawn)?;
+            }) {
+            Ok(thread) => thread,
+            Err(_) => return Err(Error::EventLoopSpawn),
+        };
+        let thread_error_reporter: Box<dyn Fn(Error) + Send + Sync> = Box::new(move |error: Error| {
+            thread_error_flag.store_error_if_not_set(error);
+        });
         Ok(Self {
             context,
             running,
             thread: Some(thread),
+            thread_error_reporter,
         })
     }
 
@@ -361,7 +370,9 @@ impl Drop for EventLoop {
             .store(false, std::sync::atomic::Ordering::Release);
         self.context.interrupt_handle_events();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if thread.join().is_err() {
+                (self.thread_error_reporter)(Error::EventLoopPanicked);
+            }
         }
     }
 }
@@ -630,9 +641,16 @@ fn validate_transfer_length(actual_length: i32, capacity: usize) -> Result<usize
     Ok(length)
 }
 
+fn settle_transition(result: Result<(), TransferTransitionError>) {
+    match result {
+        Ok(()) => (),
+        Err(TransferTransitionError::Invalid) => (),
+    }
+}
+
 fn mark_transfer_complete(shared: &mut RingContext, index: usize) {
     if let Some(status) = shared.transfer_statuses.get_mut(index) {
-        let _ = status.complete();
+        settle_transition(status.complete());
     }
 }
 
@@ -881,6 +899,12 @@ fn rusb_error_from_libusb_status(status: i32) -> rusb::Error {
     }
 }
 
+fn contain_panic<T>(outcome: std::thread::Result<T>) {
+    if let Err(panic) = outcome {
+        std::mem::drop(panic);
+    }
+}
+
 fn handle_usb_transfer_callback(transfer_pointer: *mut libusb1_sys::libusb_transfer) {
     if transfer_pointer.is_null() {
         return;
@@ -902,14 +926,14 @@ fn handle_usb_transfer_callback(transfer_pointer: *mut libusb1_sys::libusb_trans
         overflow,
     } = outcome;
     if overflow {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (context.ring.on_overflow)(Overflow(()));
-        }));
+        })));
     }
     if let Some(error) = error {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (context.ring.on_error)(error);
-        }));
+        })));
     }
     if resubmit {
         let submit_status = unsafe { libusb1_sys::libusb_submit_transfer(transfer_pointer) };
@@ -919,9 +943,9 @@ fn handle_usb_transfer_callback(transfer_pointer: *mut libusb1_sys::libusb_trans
             }
             mark_transfer_complete_after_submit_failure(context);
             let error = Error::from(rusb_error_from_libusb_status(submit_status));
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (context.ring.on_error)(error);
-            }));
+            })));
         }
     }
 }
@@ -937,9 +961,9 @@ fn handle_usb_transfer_callback_panic(transfer_pointer: *mut libusb1_sys::libusb
     }
     let context = unsafe { &*context_pointer };
     mark_transfer_complete_after_submit_failure(context);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         (context.ring.on_error)(Error::TransferCallbackPanicked);
-    }));
+    })));
 }
 
 #[no_mangle]
@@ -1021,8 +1045,10 @@ impl Ring {
             return Err(Error::ConfigurationBounds);
         }
         let total_buffers = configuration.ring_length + configuration.transfer_queue_length;
-        let layout = std::alloc::Layout::from_size_align(configuration.buffer_length, 1)
-            .map_err(|_| Error::ConfigurationBounds)?;
+        let layout = match std::alloc::Layout::from_size_align(configuration.buffer_length, 1) {
+            Ok(layout) => layout,
+            Err(_) => return Err(Error::ConfigurationBounds),
+        };
         let mut buffers = Vec::new();
         buffers.reserve_exact(configuration.ring_length);
         let mut freewheel_buffers = Vec::new();
@@ -1215,7 +1241,7 @@ impl Ring {
                         let (mut shared, _) = lock_ring_context_recovering(&result.context.shared);
                         for rest_index in index..result.transfers.len() {
                             if let Some(status) = shared.transfer_statuses.get_mut(rest_index) {
-                                let _ = status.complete();
+                                settle_transition(status.complete());
                             }
                         }
                     }
@@ -1349,9 +1375,9 @@ fn next_buffer(
 
 impl Ring {
     fn report_error(&self, error: Error) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (self.context.on_error)(error);
-        }));
+        })));
     }
 
     pub fn backlog(&self) -> usize {
@@ -1424,11 +1450,11 @@ impl Drop for Ring {
         {
             let (mut shared, _) = lock_ring_context_recovering(&self.context.shared);
             if let Some(transfer) = self.transfers.first() {
-                let _ = unsafe { libusb1_sys::libusb_cancel_transfer(transfer.as_ptr()) };
+                let _cancel_status = unsafe { libusb1_sys::libusb_cancel_transfer(transfer.as_ptr()) };
             }
             for status in shared.transfer_statuses.iter_mut() {
                 if matches!(status, TransferStatus::Active) {
-                    let _ = status.cancel();
+                    settle_transition(status.cancel());
                 }
             }
         }
@@ -1452,7 +1478,7 @@ impl Drop for Ring {
                                 } else {
                                     TransferStatus::Complete
                                 };
-                                let _ = slot.transition_to(next);
+                                settle_transition(slot.transition_to(next));
                             }
                         }
                         Some(TransferStatus::Complete) => {
@@ -1701,11 +1727,12 @@ mod tests {
     fn callback_recovers_poisoned_ring_mutex_and_latches_error() {
         let ring = test_ring(4, 1, 8);
         let poison_context = ring.context.clone();
-        let _ = std::thread::spawn(move || {
+        let poisoned = std::thread::spawn(move || {
             let _guard = lock_ring_context_recovering(&poison_context.shared).0;
             panic!("poison ring context");
         })
         .join();
+        assert!(poisoned.is_err());
         let mut context = TransferContext {
             ring: ring.context.clone(),
             transfer_index: 0,
@@ -1729,11 +1756,12 @@ mod tests {
     fn next_buffer_aborts_on_poisoned_ring_mutex() {
         let ring = test_ring(4, 1, 8);
         let poison_context = ring.context.clone();
-        let _ = std::thread::spawn(move || {
+        let poisoned = std::thread::spawn(move || {
             let _guard = lock_ring_context_recovering(&poison_context.shared).0;
             panic!("poison ring context");
         })
         .join();
+        assert!(poisoned.is_err());
         let result = next_buffer(&ring.context, Instant::now(), &Duration::from_millis(1));
         assert!(matches!(result, Err(Error::RingContextPoisoned)));
     }

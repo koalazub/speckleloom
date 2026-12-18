@@ -110,6 +110,7 @@ pub struct Device {
     aps_orientation: ApsOrientation,
     imu_orientation: ImuOrientation,
     imu_type: ImuType,
+    error_reporter: Box<dyn Fn(Error) + Send + Sync>,
 }
 
 #[derive(thiserror::Error, Debug, Clone)]
@@ -426,6 +427,10 @@ impl device::Usb for Device {
         let handle = std::sync::Arc::new(handle);
         let error_flag = flag.clone();
         let warning_flag = flag.clone();
+        let drop_error_flag = flag.clone();
+        let error_reporter: Box<dyn Fn(Error) + Send + Sync> = Box::new(move |error: Error| {
+            drop_error_flag.store_error_if_not_set(error);
+        });
         Ok(Device {
             handle: handle.clone(),
             ring: usb::Ring::new(
@@ -481,6 +486,7 @@ impl device::Usb for Device {
             aps_orientation,
             imu_orientation,
             imu_type,
+            error_reporter,
         })
     }
 
@@ -551,16 +557,21 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         self.configuration_updater.stop();
-        let _ = DVS_RUN.set(&self.handle, 0);
-        let _ = APS_RUN.set(&self.handle, 0);
-        let _ = IMU_ACCELEROMETER_RUN.set(&self.handle, 0);
-        let _ = IMU_GYROSCOPE_RUN.set(&self.handle, 0);
-        let _ = IMU_TEMPERATURE_RUN.set(&self.handle, 0);
-        let _ = EXTERNAL_INPUT_DETECTOR_RUN.set(&self.handle, 0);
-        let _ = MULTIPLEXER_RUN.set(&self.handle, 0);
-        let _ = MULTIPLEXER_TIMESTAMP_RUN.set(&self.handle, 0);
-        let _ = USB_RUN.set(&self.handle, 0);
-        let _ = MULTIPLEXER_CHIP_RUN.set(&self.handle, 0);
+        let record = |result: Result<(), Error>| {
+            if let Err(error) = result {
+                (self.error_reporter)(error);
+            }
+        };
+        record(DVS_RUN.set(&self.handle, 0));
+        record(APS_RUN.set(&self.handle, 0));
+        record(IMU_ACCELEROMETER_RUN.set(&self.handle, 0));
+        record(IMU_GYROSCOPE_RUN.set(&self.handle, 0));
+        record(IMU_TEMPERATURE_RUN.set(&self.handle, 0));
+        record(EXTERNAL_INPUT_DETECTOR_RUN.set(&self.handle, 0));
+        record(MULTIPLEXER_RUN.set(&self.handle, 0));
+        record(MULTIPLEXER_TIMESTAMP_RUN.set(&self.handle, 0));
+        record(USB_RUN.set(&self.handle, 0));
+        record(MULTIPLEXER_CHIP_RUN.set(&self.handle, 0));
     }
 }
 
@@ -580,8 +591,12 @@ macro_rules! update_bias {
             Some(previous_biases) => previous_biases.$name != $biases.$name,
             None => true,
         } {
-            let (coarse, fine) =
-                COARSE_FINE_MAP[($biases.$name as usize).min(COARSE_FINE_MAP.len() - 1)];
+            let bias_index =
+                ($biases.$name as usize).min(COARSE_FINE_MAP.len().saturating_sub(1));
+            let (coarse, fine) = match COARSE_FINE_MAP.get(bias_index) {
+                Some(&entry) => entry,
+                None => (0, 0),
+            };
             $register.set(
                 $handle,
                 $bias_type | ((fine as u32) << 4) | ((coarse as u32) << 12),
@@ -1255,11 +1270,11 @@ fn set_many(
     handle: &rusb::DeviceHandle<rusb::Context>,
     registers_and_values: &[(&SpiRegister, u32)],
 ) -> Result<(), Error> {
-    let mut buffer = vec![0; 6 * registers_and_values.len()];
-    for (index, (register, value)) in registers_and_values.iter().enumerate() {
-        buffer[index * 6] = register.module_address as u8;
-        buffer[index * 6 + 1] = register.parameter_address as u8;
-        buffer[index * 6 + 2..index * 6 + 6].copy_from_slice(&value.to_be_bytes());
+    let mut buffer = Vec::with_capacity(6 * registers_and_values.len());
+    for (register, value) in registers_and_values {
+        buffer.push(register.module_address as u8);
+        buffer.push(register.parameter_address as u8);
+        buffer.extend_from_slice(&value.to_be_bytes());
     }
     let count = handle.write_control(0x40, 0xC2, 0x0006, 0x0000, &buffer, TIMEOUT)?;
     if count != buffer.len() {

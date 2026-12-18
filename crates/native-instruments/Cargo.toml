@@ -11,3 +11,6 @@ bench-probe = []
 [dependencies]
 rusb = "=0.9.4"
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

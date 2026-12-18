@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[lints]
+workspace = true
+
 [workspace]
 members = [
     ".",
@@ -26,6 +29,16 @@ members = [
     "crates/migration-smoke",
 ]
 resolver = "3"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+map_err_ignore = "deny"
+let_underscore_must_use = "deny"
 
 [workspace.dependencies]
 anyhow = "=1.0.104"

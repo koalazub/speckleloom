@@ -10,3 +10,6 @@ thiserror = { workspace = true }
 native-acquisition = { workspace = true }
 native-stream-types = { workspace = true }
 neuromorphic-drivers = "=0.17.0"
+
+[lints]
+workspace = true

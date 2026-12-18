@@ -201,8 +201,11 @@ impl Adapter {
         HandleImuEvent: FnMut(ImuEvent),
         HandleTriggerEvent: FnMut(neuromorphic_types::TriggerEvent<u64, u8>),
     {
-        for index in 0..slice.len() / 2 {
-            let word = u16::from_le_bytes([slice[index * 2], slice[index * 2 + 1]]);
+        for chunk in slice.chunks_exact(2) {
+            let Ok(bytes) = <[u8; 2]>::try_from(chunk) else {
+                continue;
+            };
+            let word = u16::from_le_bytes(bytes);
             if (word >> 15) & 1 == 1 {
                 self.state.t = self
                     .state
@@ -242,47 +245,62 @@ impl Adapter {
                             } = self.state.imu
                             {
                                 if index == bytes.len() {
+                                    let [
+                                        byte0,
+                                        byte1,
+                                        byte2,
+                                        byte3,
+                                        byte4,
+                                        byte5,
+                                        byte6,
+                                        byte7,
+                                        byte8,
+                                        byte9,
+                                        byte10,
+                                        byte11,
+                                        byte12,
+                                        byte13,
+                                    ] = bytes;
                                     handle_imu_event(ImuEvent {
                                         t: self.state.t,
                                         accelerometer_x: acceleration(
                                             accelerometer_scale,
-                                            bytes[2],
-                                            bytes[3],
+                                            byte2,
+                                            byte3,
                                             self.imu_orientation.flip_x,
                                         ),
                                         accelerometer_y: acceleration(
                                             accelerometer_scale,
-                                            bytes[0],
-                                            bytes[1],
+                                            byte0,
+                                            byte1,
                                             self.imu_orientation.flip_y,
                                         ),
                                         accelerometer_z: acceleration(
                                             accelerometer_scale,
-                                            bytes[4],
-                                            bytes[5],
+                                            byte4,
+                                            byte5,
                                             self.imu_orientation.flip_z,
                                         ),
                                         gyroscope_x: rotation(
                                             gyroscope_scale,
-                                            bytes[8],
-                                            bytes[9],
+                                            byte8,
+                                            byte9,
                                             self.imu_orientation.flip_x,
                                         ),
                                         gyroscope_y: rotation(
                                             gyroscope_scale,
-                                            bytes[10],
-                                            bytes[11],
+                                            byte10,
+                                            byte11,
                                             self.imu_orientation.flip_y,
                                         ),
                                         gyroscope_z: rotation(
                                             gyroscope_scale,
-                                            bytes[12],
-                                            bytes[13],
+                                            byte12,
+                                            byte13,
                                             self.imu_orientation.flip_z,
                                         ),
                                         temperature: if has_temperature {
-                                            (i16::from_be_bytes([bytes[6], bytes[7]]) as f32
-                                                / 512.0)
+                                            (i16::from_be_bytes([byte6, byte7]) as f32 / 512.0)
                                                 + 23.0
                                         } else {
                                             f32::NAN
@@ -365,8 +383,8 @@ impl Adapter {
                                     mut bytes,
                                     index,
                                 } => {
-                                    if index < bytes.len() {
-                                        bytes[index] = (word & 0xFF) as u8;
+                                    if let Some(byte) = bytes.get_mut(index) {
+                                        *byte = (word & 0xFF) as u8;
                                     }
                                     ImuState::Typed {
                                         accelerometer_scale,

@@ -30,7 +30,12 @@ thiserror = "=2.0.21"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
-panic = "warn"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+map_err_ignore = "deny"
+let_underscore_must_use = "deny"
 
 [profile.release]
 lto = false

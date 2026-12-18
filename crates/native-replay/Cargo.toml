@@ -21,3 +21,6 @@ tempfile = "=3.27.0"
 [[example]]
 name = "replay_bench"
 path = "examples/replay_bench.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+id: stringly-error-conversion
+valid:
+  - |
+    impl From<std::io::Error> for Error {
+        fn from(error: std::io::Error) -> Self { Self::Io { source: error } }
+    }
+  - |
+    impl From<ParseError> for Error {
+        fn from(error: ParseError) -> Self { Self::Parse { source: error } }
+    }
+  - |
+    #[cfg(test)]
+    impl From<String> for TestError {
+        fn from(message: String) -> Self { Self::Message(message) }
+    }
+invalid:
+  - |
+    impl From<String> for Error {
+        fn from(message: String) -> Self { Self::Other(message) }
+    }
+  - |
+    impl From<&str> for Error {
+        fn from(message: &str) -> Self { Self::Other(message.to_owned()) }
+    }
+  - |
+    impl From<&'static str> for Error {
+        fn from(message: &'static str) -> Self { Self::Other(message.into()) }
+    }

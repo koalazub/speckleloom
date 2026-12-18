@@ -1,0 +1,55 @@
+id: ignored-result-let
+valid:
+  - |
+    fn f(value: Option<u8>, mut items: Vec<u8>) {
+        let _ = value;
+        let _ = items.push(1);
+    }
+  - |
+    fn f(value: &mut Counter) {
+        value.increment();
+    }
+  - |
+    #[cfg(test)]
+    fn helper(worker: Worker) {
+        let _ = worker.join();
+        let _ = std::fs::remove_file(path);
+    }
+  - |
+    #[test]
+    fn test_case(worker: Worker) {
+        let _ = worker.join();
+    }
+invalid:
+  - |
+    fn f(worker: Worker) {
+        let _ = worker.join();
+    }
+  - |
+    fn f(child: &mut Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+  - |
+    fn f(stream: &mut UnixStream, bytes: &[u8]) {
+        let _ = stream.write_all(bytes);
+        let _ = stream.flush();
+    }
+  - |
+    fn f(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::rename(path, other);
+    }
+  - |
+    fn f() {
+        let _ = std::panic::catch_unwind(|| {});
+    }
+  - |
+    fn f(entity: &Entity) {
+        let _ = entity.update(cx, |_, _| ());
+    }
+  - |
+    fn f(sender: &Sender<u8>) {
+        let _ = sender
+            .try_send(1);
+    }
