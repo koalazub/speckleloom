@@ -4,17 +4,27 @@ use std::{
 };
 
 use crate::diagnostic_category::DiagnosticCategory;
+use capture_protocol_core::wire;
 use native_acquisition::{
-    DisplayCadenceCore, MonoTime, PREVIEW_SLOT_BYTES_LIMIT, ReplaceLatestSlot, SlotError,
+    DisplayCadenceCore, MonoTime, PREVIEW_SLOT_BYTES_LIMIT, PreviewBackend, PreviewCore,
+    PreviewFailure, PreviewFailureKind, PreviewPipeline, PreviewStats, PreviewSubmitOutcome,
+    PreviewWorkerOutput, RenderedPreviewFrame, ReplaceLatestSlot, RetainedBytes, SlotError,
 };
-use native_preview::{LatestSlotCounters, NativePreview, PreviewFrameBuffer};
+use native_preview::{LatestSlotCounters, NativePreview, NativePreviewFrame, PreviewFrameBuffer};
 use native_stream_types::{NativeBatch, SensorGeometry};
 
 use super::{
-    native_display_policy,
-    output::{OutputBus, frame_packet, publish_error},
+    output::{OutputBus, publish_error},
     state::StreamStats,
 };
+
+pub(super) use native_acquisition::PreviewSettings;
+
+fn monotonic_nanoseconds(origin: Instant, now: Instant) -> u64 {
+    now.checked_duration_since(origin)
+        .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
 
 #[derive(Debug)]
 pub(crate) struct DisplayCadence {
@@ -24,11 +34,7 @@ pub(crate) struct DisplayCadence {
 
 impl DisplayCadence {
     fn monotonic_at(&self, now: Instant) -> MonoTime {
-        let nanos = now
-            .checked_duration_since(self.origin)
-            .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        MonoTime::from_nanoseconds(nanos)
+        MonoTime::from_nanoseconds(monotonic_nanoseconds(self.origin, now))
     }
 
     pub(super) fn new(target_fps: u16, now: Instant) -> Self {
@@ -43,6 +49,7 @@ impl DisplayCadence {
         self.core.set_target_fps(target_fps, now);
     }
 
+    #[cfg(test)]
     pub(super) fn clear_publication(&mut self, now: Instant) {
         let now = self.monotonic_at(now);
         self.core.clear_publication(now);
@@ -56,6 +63,7 @@ impl DisplayCadence {
         self.origin.checked_add(duration).unwrap_or(self.origin)
     }
 
+    #[cfg(test)]
     pub(super) fn is_due(&self, now: Instant) -> bool {
         self.core.is_due(self.monotonic_at(now))
     }
@@ -65,7 +73,28 @@ impl DisplayCadence {
     }
 }
 
-pub(super) use native_acquisition::PreviewSettings;
+struct MonotonicClock {
+    origin: Instant,
+}
+
+impl MonotonicClock {
+    fn new(origin: Instant) -> Self {
+        Self { origin }
+    }
+
+    fn mono_at(&self, now: Instant) -> MonoTime {
+        MonoTime::from_nanoseconds(monotonic_nanoseconds(self.origin, now))
+    }
+
+    fn now(&self) -> MonoTime {
+        self.mono_at(Instant::now())
+    }
+
+    fn instant_at(&self, time: MonoTime) -> Instant {
+        let duration = time.saturating_duration_since(MonoTime::ZERO);
+        self.origin.checked_add(duration).unwrap_or(self.origin)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct PreviewInput {
@@ -73,7 +102,7 @@ pub(super) struct PreviewInput {
     pub(super) settings: PreviewSettings,
 }
 
-impl native_acquisition::RetainedBytes for PreviewInput {
+impl RetainedBytes for PreviewInput {
     fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(
             self.batch
@@ -83,23 +112,38 @@ impl native_acquisition::RetainedBytes for PreviewInput {
     }
 }
 
-struct SlotState<T: native_acquisition::RetainedBytes> {
+impl native_acquisition::PreviewSlotItem for PreviewInput {
+    fn carries_batch(&self) -> bool {
+        self.batch.is_some()
+    }
+}
+
+impl PreviewInput {
+    fn into_core(self) -> native_acquisition::PreviewInput<NativeBatch> {
+        native_acquisition::PreviewInput {
+            batch: self.batch,
+            settings: self.settings,
+        }
+    }
+}
+
+struct SlotState<T: RetainedBytes> {
     slot: ReplaceLatestSlot<T>,
     waiting_consumers: usize,
 }
 
-pub(super) struct LatestSlot<T: native_acquisition::RetainedBytes> {
+pub(super) struct LatestSlot<T: RetainedBytes> {
     state: Mutex<SlotState<T>>,
     changed: Condvar,
 }
 
-impl<T: native_acquisition::RetainedBytes> Default for LatestSlot<T> {
+impl<T: RetainedBytes> Default for LatestSlot<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: native_acquisition::RetainedBytes> LatestSlot<T> {
+impl<T: RetainedBytes> LatestSlot<T> {
     pub(super) fn new() -> Self {
         Self {
             state: Mutex::new(SlotState {
@@ -192,6 +236,109 @@ impl<T: native_acquisition::RetainedBytes> LatestSlot<T> {
     }
 }
 
+pub(super) struct NativePreviewBackend {
+    preview: NativePreview,
+    frame_buffer: PreviewFrameBuffer,
+}
+
+impl NativePreviewBackend {
+    pub(super) fn new(
+        geometry: SensorGeometry,
+        accumulation_ms: u32,
+    ) -> Result<Self, PreviewFailure> {
+        let preview =
+            NativePreview::new_full_resolution(geometry.width(), geometry.height(), accumulation_ms)
+                .map_err(|error| {
+                    PreviewFailure::new(
+                        PreviewFailureKind::Init,
+                        format!("native preview could not initialize: {error}"),
+                    )
+                })?;
+        Ok(Self {
+            preview,
+            frame_buffer: PreviewFrameBuffer::new(),
+        })
+    }
+}
+
+impl PreviewBackend for NativePreviewBackend {
+    type Batch = NativeBatch;
+    type Frame<'a> = &'a NativePreviewFrame
+    where
+        Self: 'a;
+
+    fn configure_settings(
+        &mut self,
+        _geometry: SensorGeometry,
+        accumulation_ms: u32,
+    ) -> Result<(), PreviewFailure> {
+        self.preview
+            .set_accumulation_ms(accumulation_ms)
+            .map_err(|error| {
+                PreviewFailure::new(
+                    PreviewFailureKind::Settings,
+                    format!("native preview settings failed: {error}"),
+                )
+            })
+    }
+
+    fn reset(&mut self) -> Result<(), PreviewFailure> {
+        self.preview.reset().map_err(|error| {
+            PreviewFailure::new(
+                PreviewFailureKind::Settings,
+                format!("native preview reset failed: {error}"),
+            )
+        })
+    }
+
+    fn configure_display(
+        &mut self,
+        _geometry: SensorGeometry,
+        accumulation_ms: u32,
+    ) -> Result<(), PreviewFailure> {
+        self.preview
+            .set_accumulation_ms(accumulation_ms)
+            .map_err(|error| PreviewFailure::new(PreviewFailureKind::Settings, error.to_string()))
+    }
+
+    fn update(&mut self, batch: &NativeBatch, _now: MonoTime) -> Result<(), PreviewFailure> {
+        self.preview.update(batch).map_err(|error| {
+            PreviewFailure::new(
+                PreviewFailureKind::Update,
+                format!("native preview update failed: {error}"),
+            )
+        })
+    }
+
+    fn render<'a>(
+        &'a mut self,
+        _sequence: u64,
+        _sensor_clock_us: u64,
+    ) -> Result<Self::Frame<'a>, PreviewFailure> {
+        let Self {
+            preview,
+            frame_buffer,
+        } = &mut *self;
+        preview.render_into(frame_buffer).map_err(|error| {
+            PreviewFailure::new(
+                PreviewFailureKind::Frame,
+                format!("native preview frame failed: {error}"),
+            )
+        })
+    }
+
+    fn frame_packet_failure(error: &str) -> PreviewFailure {
+        PreviewFailure::new(
+            PreviewFailureKind::Protocol,
+            format!("preview produced a frame outside the capture protocol bounds: {error}"),
+        )
+    }
+}
+
+fn preview_failure_category(failure: &PreviewFailure) -> DiagnosticCategory {
+    DiagnosticCategory::from_wire(failure.category().as_str())
+}
+
 pub(super) fn fail_preview(
     input: &LatestSlot<PreviewInput>,
     stats: &Mutex<StreamStats>,
@@ -209,6 +356,122 @@ pub(super) fn fail_preview(
     bus.wake_session();
 }
 
+fn fail_preview_from_failure(
+    input: &LatestSlot<PreviewInput>,
+    stats: &Mutex<StreamStats>,
+    bus: &OutputBus,
+    failure: PreviewFailure,
+) {
+    let category = preview_failure_category(&failure);
+    fail_preview(input, stats, bus, category, failure.message);
+}
+
+fn sync_preview_application_stats(core: &PreviewStats, stats: &Mutex<StreamStats>) {
+    let mut status = stats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    status.preview.paused = core.paused;
+    status.preview.applied_generation = core.applied_generation;
+    status.preview.applied_settings = core.applied_settings.clone();
+    status.preview.accumulation_ms = core.accumulation_ms;
+    status.preview.display_policy = core.display_policy;
+    status.preview.error = core.error.clone();
+}
+
+fn sync_preview_failure_stats(core: &PreviewStats, stats: &Mutex<StreamStats>) {
+    let mut status = stats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    status.preview.applied_generation = core.applied_generation;
+    status.preview.applied_settings = core.applied_settings.clone();
+    status.preview.accumulation_ms = core.accumulation_ms;
+    status.preview.display_policy = core.display_policy;
+    status.preview.error = core.error.clone();
+}
+
+fn sync_preview_skipped_batches(
+    pipeline: &mut PreviewPipeline<NativePreviewBackend>,
+    stats: &Mutex<StreamStats>,
+) {
+    let skipped = stats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .preview
+        .skipped_batches;
+    pipeline.sync_skipped_batches(skipped);
+}
+
+fn handle_preview_output(
+    pipeline: &mut PreviewPipeline<NativePreviewBackend>,
+    input: &LatestSlot<PreviewInput>,
+    stats: &Mutex<StreamStats>,
+    bus: &OutputBus,
+    output: PreviewWorkerOutput,
+) -> bool {
+    match output {
+        PreviewWorkerOutput::Idle => true,
+        PreviewWorkerOutput::SettingsApplied {
+            clear_frame,
+            force_diagnostics,
+            wake_session,
+            ..
+        } => {
+            sync_preview_application_stats(pipeline.stats(), stats);
+            if clear_frame {
+                bus.clear_frame();
+            }
+            if force_diagnostics {
+                bus.force_diagnostics();
+            }
+            if wake_session {
+                bus.wake_session();
+            }
+            true
+        }
+        PreviewWorkerOutput::BatchApplied {
+            force_diagnostics,
+            wake_session,
+            ..
+        } => {
+            sync_preview_application_stats(pipeline.stats(), stats);
+            if force_diagnostics {
+                bus.force_diagnostics();
+            }
+            if wake_session {
+                bus.wake_session();
+            }
+            true
+        }
+        PreviewWorkerOutput::Frame(frame) => {
+            let RenderedPreviewFrame { packet, .. } = *frame;
+            let replaced = bus.publish_frame(packet);
+            if replaced {
+                pipeline.on_frame_replaced();
+            }
+            let core = pipeline.stats();
+            {
+                let mut status = stats
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                status.preview.sequence = core.sequence;
+                status.preview.fps = core.fps;
+                status.preview.processing_ms = core.processing_ms;
+                if replaced {
+                    status.preview.skipped_batches =
+                        status.preview.skipped_batches.saturating_add(1);
+                }
+            }
+            bus.request_diagnostics();
+            true
+        }
+        PreviewWorkerOutput::Failed(failure) => {
+            sync_preview_failure_stats(pipeline.stats(), stats);
+            fail_preview_from_failure(input, stats, bus, failure);
+            false
+        }
+    }
+}
+
 pub(super) fn preview_worker(
     input: Arc<LatestSlot<PreviewInput>>,
     geometry: SensorGeometry,
@@ -217,208 +480,64 @@ pub(super) fn preview_worker(
     stats: Arc<Mutex<StreamStats>>,
     bus: Arc<OutputBus>,
 ) {
-    let initial = match NativePreview::new_full_resolution(
-        geometry.width(),
-        geometry.height(),
-        initial_accumulation_ms,
-    ) {
-        Ok(preview) => preview,
-        Err(error) => {
-            fail_preview(
-                &input,
-                &stats,
-                &bus,
-                DiagnosticCategory::PreviewInit,
-                format!("native preview could not initialize: {error}"),
-            );
+    let backend = match NativePreviewBackend::new(geometry, initial_accumulation_ms) {
+        Ok(backend) => backend,
+        Err(failure) => {
+            fail_preview_from_failure(&input, &stats, &bus, failure);
             return;
         }
     };
-    let mut preview = initial;
-    let mut frame_buffer = PreviewFrameBuffer::new();
-    let mut generation = None;
-    let mut display_policy = None::<native_display_policy::AutomaticDisplayController>;
-    let mut sequence = 0u64;
-    let mut cadence = DisplayCadence::new(initial_target_fps, Instant::now());
-    let mut dirty = false;
-    let mut paused = false;
-    let mut processing = Duration::ZERO;
-    let mut work = input.wait_take();
-    loop {
-        if let Some(next) = work.take() {
-            let work = next;
-            let changed = Some(work.settings.generation) != generation;
-            if changed {
-                let controller = match native_display_policy::AutomaticDisplayController::new(
-                    work.settings.visualization(),
-                ) {
-                    Ok(controller) => controller,
-                    Err(error) => {
-                        fail_preview(
-                            &input,
-                            &stats,
-                            &bus,
-                            DiagnosticCategory::PreviewSettings,
-                            error,
-                        );
-                        return;
-                    }
-                };
-                if let Err(error) = preview.set_accumulation_ms(work.settings.accumulation_ms) {
-                    fail_preview(
-                        &input,
-                        &stats,
-                        &bus,
-                        DiagnosticCategory::PreviewSettings,
-                        format!("native preview settings failed: {error}"),
-                    );
-                    return;
-                }
-                if let Err(error) = preview.reset() {
-                    fail_preview(
-                        &input,
-                        &stats,
-                        &bus,
-                        DiagnosticCategory::PreviewSettings,
-                        format!("native preview reset failed: {error}"),
-                    );
-                    return;
-                }
-                dirty = false;
-                generation = Some(work.settings.generation);
-                display_policy = Some(controller);
-                cadence.set_target_fps(work.settings.target_fps, Instant::now());
-            }
-            let Some(policy) = display_policy.as_ref() else {
-                fail_preview(
-                    &input,
-                    &stats,
-                    &bus,
-                    DiagnosticCategory::PreviewSettings,
-                    "native display policy was not initialized".into(),
-                );
+    let initial_settings = PreviewSettings {
+        accumulation_ms: initial_accumulation_ms,
+        target_fps: initial_target_fps,
+        paused: false,
+        generation: 0,
+        display_mode: wire::DisplayMode::Manual,
+        display_preset: wire::DisplayPreset::Balanced,
+    };
+    let origin = Instant::now();
+    let clock = MonotonicClock::new(origin);
+    let mut pipeline: PreviewPipeline<NativePreviewBackend> =
+        match PreviewPipeline::new(geometry, initial_settings, backend, MonoTime::ZERO) {
+            Ok(pipeline) => pipeline,
+            Err(failure) => {
+                fail_preview_from_failure(&input, &stats, &bus, failure);
                 return;
-            };
-            let applied = policy.applied();
-            {
-                let mut status = stats
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                status.preview.paused = work.settings.paused;
-                status.preview.applied_generation = work.settings.generation;
-                status.preview.applied_settings = Some(work.settings.visualization());
-                status.preview.accumulation_ms = applied.accumulation_ms;
-                status.preview.display_policy = Some(applied);
-                status.preview.error = None;
             }
-            paused = work.settings.paused;
-            if paused {
-                dirty = false;
-                bus.clear_frame();
-                cadence.clear_publication(Instant::now());
+        };
+    loop {
+        let work = match pipeline.worker_deadline() {
+            Some(deadline) => {
+                let timeout = clock
+                    .instant_at(deadline)
+                    .saturating_duration_since(Instant::now());
+                input.wait_take_timeout(timeout)
             }
-            if changed || work.batch.is_none() {
-                bus.force_diagnostics();
-                bus.wake_session();
-            }
-            if !paused && let Some(batch) = work.batch {
-                let started = Instant::now();
-                let Some(policy) = display_policy.as_mut() else {
-                    fail_preview(
-                        &input,
-                        &stats,
-                        &bus,
-                        DiagnosticCategory::PreviewSettings,
-                        "native display policy was not initialized".into(),
-                    );
-                    return;
-                };
-                if let Some(applied) = policy.observe(&batch, started) {
-                    if let Err(error) = preview.set_accumulation_ms(applied.accumulation_ms) {
-                        fail_preview(
-                            &input,
-                            &stats,
-                            &bus,
-                            DiagnosticCategory::PreviewSettings,
-                            error.to_string(),
-                        );
-                        return;
-                    }
-                    let mut status = stats
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    status.preview.accumulation_ms = applied.accumulation_ms;
-                    status.preview.display_policy = Some(applied);
-                }
-                if let Err(error) = preview.update(&batch) {
-                    fail_preview(
-                        &input,
-                        &stats,
-                        &bus,
-                        DiagnosticCategory::PreviewUpdate,
-                        format!("native preview update failed: {error}"),
-                    );
-                    return;
-                }
-                processing += started.elapsed();
-                dirty = true;
-            }
-        }
-        if dirty && !paused && cadence.is_due(Instant::now()) {
-            let started = Instant::now();
-            let frame = match preview.render_into(&mut frame_buffer) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    fail_preview(
-                        &input,
-                        &stats,
-                        &bus,
-                        DiagnosticCategory::PreviewFrame,
-                        format!("native preview frame failed: {error}"),
-                    );
-                    return;
-                }
-            };
-            sequence = sequence.saturating_add(1);
-            let packet = match frame_packet(frame, sequence) {
-                Ok(packet) => packet,
-                Err(error) => {
-                    fail_preview(
-                        &input,
-                        &stats,
-                        &bus,
-                        DiagnosticCategory::PreviewFrame,
-                        error,
-                    );
-                    return;
-                }
-            };
-            let replaced = bus.publish_frame(packet);
-            let fps = cadence.published(Instant::now());
-            {
-                let mut status = stats
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                status.preview.sequence = sequence;
-                status.preview.fps = fps;
-                status.preview.processing_ms =
-                    (processing + started.elapsed()).as_secs_f64() * 1000.0;
-                if replaced {
-                    status.preview.skipped_batches =
-                        status.preview.skipped_batches.saturating_add(1);
-                }
-            }
-            processing = Duration::ZERO;
-            dirty = false;
-            bus.request_diagnostics();
-        }
-        work = if dirty && !paused {
-            input.wait_take_timeout(cadence.deadline().saturating_duration_since(Instant::now()))
-        } else {
-            input.wait_take()
+            None => input.wait_take(),
         };
         if work.is_none() && input.counters().closed {
             break;
+        }
+        match work {
+            Some(work) => {
+                sync_preview_skipped_batches(&mut pipeline, &stats);
+                let output = pipeline.worker_step_with(Some(work.into_core()), || clock.now());
+                if !handle_preview_output(&mut pipeline, &input, &stats, &bus, output) {
+                    return;
+                }
+                sync_preview_skipped_batches(&mut pipeline, &stats);
+                let output = pipeline.worker_step_with(None, || clock.now());
+                if !handle_preview_output(&mut pipeline, &input, &stats, &bus, output) {
+                    return;
+                }
+            }
+            None => {
+                sync_preview_skipped_batches(&mut pipeline, &stats);
+                let output = pipeline.worker_step_with(None, || clock.now());
+                if !handle_preview_output(&mut pipeline, &input, &stats, &bus, output) {
+                    return;
+                }
+            }
         }
     }
 }
@@ -434,16 +553,16 @@ pub(super) fn update_preview_slot(
         batch,
         settings: settings.clone(),
     };
-    match slot.publish(input) {
-        Ok(Some(replaced)) if replaced.batch.is_some() => {
-            stats
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .preview
-                .skipped_batches += 1;
-            bus.request_diagnostics();
-        }
-        Ok(_) => {}
-        Err(_) => {}
+    let result = slot.publish(input);
+    if matches!(
+        PreviewCore::submit_outcome(&result),
+        PreviewSubmitOutcome::Replaced
+    ) {
+        stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .preview
+            .skipped_batches += 1;
+        bus.request_diagnostics();
     }
 }

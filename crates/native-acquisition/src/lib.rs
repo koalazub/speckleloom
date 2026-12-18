@@ -76,10 +76,11 @@ pub use ports::{
 };
 pub use preview::{
     DisplayCadenceCore, FrameImage, FramePacketInfo, MAX_ACCUMULATION_MS, PREVIEW_SLOT_BYTES_LIMIT,
-    PreviewCore, PreviewFailure, PreviewFailureKind, PreviewInput, PreviewLifecycleState,
-    PreviewPipeline, PreviewRenderer, PreviewSettings, PreviewState, PreviewStats,
-    PreviewSubmitOutcome, PreviewWorkerOutput, RenderedPreviewFrame, ReplaceLatestSlot,
-    RetainedBytes, SlotCounters, SlotError, validate_frame_contract,
+    PreviewBackend, PreviewCore, PreviewFailure, PreviewFailureKind, PreviewFrameView,
+    PreviewInput, PreviewLifecycleState, PreviewPipeline, PreviewRenderer, PreviewSettings,
+    PreviewSlotItem, PreviewState, PreviewStats, PreviewSubmitOutcome, PreviewWorkerOutput,
+    RenderedPreviewFrame, ReplaceLatestSlot, RetainedBytes, SlotCounters, SlotError,
+    validate_frame_contract,
 };
 pub use queue::{
     AdmissionFailure, MAX_NATIVE_RECORDING_BYTES, QueueError, QueueLifecycle,

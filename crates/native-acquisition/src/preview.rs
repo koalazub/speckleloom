@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use capture_protocol_core::configuration::VisualizationSettings;
 use capture_protocol_core::wire;
-use native_stream_types::SensorGeometry;
+use native_stream_types::{NativeBatch, NativePreviewFrame, SensorGeometry};
 
 use crate::category::FailureCategory;
 use crate::config::validate_visualization_settings;
-use crate::display_policy::{AppliedDisplay, AutomaticDisplayController};
+use crate::display_policy::{AppliedDisplay, AutomaticDisplayController, SensorBatch};
 use crate::ports::CapturedBatch;
 use crate::time::MonoTime;
 
@@ -199,25 +199,56 @@ impl RetainedBytes for CapturedBatch {
     }
 }
 
+impl RetainedBytes for NativeBatch {
+    fn retained_bytes(&self) -> usize {
+        NativeBatch::retained_bytes(self)
+    }
+}
+
 impl<T: RetainedBytes + ?Sized> RetainedBytes for Arc<T> {
     fn retained_bytes(&self) -> usize {
         self.as_ref().retained_bytes()
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct PreviewInput {
-    pub batch: Option<Arc<CapturedBatch>>,
+#[derive(Debug)]
+pub struct PreviewInput<B = CapturedBatch> {
+    pub batch: Option<Arc<B>>,
     pub settings: PreviewSettings,
 }
 
-impl RetainedBytes for PreviewInput {
+impl<B> Clone for PreviewInput<B> {
+    fn clone(&self) -> Self {
+        Self {
+            batch: self.batch.clone(),
+            settings: self.settings.clone(),
+        }
+    }
+}
+
+impl<B: PartialEq> PartialEq for PreviewInput<B> {
+    fn eq(&self, other: &Self) -> bool {
+        self.batch == other.batch && self.settings == other.settings
+    }
+}
+
+impl<B: RetainedBytes> RetainedBytes for PreviewInput<B> {
     fn retained_bytes(&self) -> usize {
         size_of::<Self>().saturating_add(
             self.batch
                 .as_ref()
                 .map_or(0, |batch| batch.retained_bytes()),
         )
+    }
+}
+
+pub trait PreviewSlotItem {
+    fn carries_batch(&self) -> bool;
+}
+
+impl<B> PreviewSlotItem for PreviewInput<B> {
+    fn carries_batch(&self) -> bool {
+        self.batch.is_some()
     }
 }
 
@@ -404,6 +435,93 @@ pub struct FrameImage {
     pub pixels: Vec<u8>,
 }
 
+pub trait PreviewFrameView {
+    fn width(&self) -> u32;
+    fn height(&self) -> u32;
+    fn sensor_width(&self) -> u32;
+    fn sensor_height(&self) -> u32;
+    fn sensor_clock_us(&self) -> u64;
+    fn pixels(&self) -> &[u8];
+}
+
+impl PreviewFrameView for FrameImage {
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn sensor_width(&self) -> u32 {
+        self.sensor_width
+    }
+
+    fn sensor_height(&self) -> u32 {
+        self.sensor_height
+    }
+
+    fn sensor_clock_us(&self) -> u64 {
+        self.sensor_clock_us
+    }
+
+    fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
+impl PreviewFrameView for NativePreviewFrame {
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn sensor_width(&self) -> u32 {
+        self.sensor_width
+    }
+
+    fn sensor_height(&self) -> u32 {
+        self.sensor_height
+    }
+
+    fn sensor_clock_us(&self) -> u64 {
+        self.sensor_clock_us
+    }
+
+    fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
+impl<T: PreviewFrameView + ?Sized> PreviewFrameView for &T {
+    fn width(&self) -> u32 {
+        <T as PreviewFrameView>::width(*self)
+    }
+
+    fn height(&self) -> u32 {
+        <T as PreviewFrameView>::height(*self)
+    }
+
+    fn sensor_width(&self) -> u32 {
+        <T as PreviewFrameView>::sensor_width(*self)
+    }
+
+    fn sensor_height(&self) -> u32 {
+        <T as PreviewFrameView>::sensor_height(*self)
+    }
+
+    fn sensor_clock_us(&self) -> u64 {
+        <T as PreviewFrameView>::sensor_clock_us(*self)
+    }
+
+    fn pixels(&self) -> &[u8] {
+        <T as PreviewFrameView>::pixels(*self)
+    }
+}
+
 pub trait PreviewRenderer {
     fn configure(
         &mut self,
@@ -417,6 +535,81 @@ pub trait PreviewRenderer {
 
     fn render(&mut self, sequence: u64, sensor_clock_us: u64)
     -> Result<FrameImage, PreviewFailure>;
+}
+
+pub trait PreviewBackend {
+    type Batch: RetainedBytes + SensorBatch;
+    type Frame<'a>: PreviewFrameView
+    where
+        Self: 'a;
+
+    fn configure_settings(
+        &mut self,
+        geometry: SensorGeometry,
+        accumulation_ms: u32,
+    ) -> Result<(), PreviewFailure>;
+
+    fn reset(&mut self) -> Result<(), PreviewFailure>;
+
+    fn configure_display(
+        &mut self,
+        geometry: SensorGeometry,
+        accumulation_ms: u32,
+    ) -> Result<(), PreviewFailure>;
+
+    fn update(&mut self, batch: &Self::Batch, now: MonoTime) -> Result<(), PreviewFailure>;
+
+    fn render<'a>(
+        &'a mut self,
+        sequence: u64,
+        sensor_clock_us: u64,
+    ) -> Result<Self::Frame<'a>, PreviewFailure>;
+
+    fn frame_packet_failure(error: &str) -> PreviewFailure {
+        PreviewFailure::new(
+            PreviewFailureKind::Protocol,
+            format!("preview frame packet failed: {error}"),
+        )
+    }
+}
+
+impl<R: PreviewRenderer> PreviewBackend for R {
+    type Batch = CapturedBatch;
+    type Frame<'a> = FrameImage
+    where
+        Self: 'a;
+
+    fn configure_settings(
+        &mut self,
+        geometry: SensorGeometry,
+        accumulation_ms: u32,
+    ) -> Result<(), PreviewFailure> {
+        PreviewRenderer::configure(self, geometry, accumulation_ms)
+    }
+
+    fn reset(&mut self) -> Result<(), PreviewFailure> {
+        PreviewRenderer::reset(self)
+    }
+
+    fn configure_display(
+        &mut self,
+        geometry: SensorGeometry,
+        accumulation_ms: u32,
+    ) -> Result<(), PreviewFailure> {
+        PreviewRenderer::configure(self, geometry, accumulation_ms)
+    }
+
+    fn update(&mut self, batch: &CapturedBatch, now: MonoTime) -> Result<(), PreviewFailure> {
+        PreviewRenderer::update(self, batch, now)
+    }
+
+    fn render<'a>(
+        &'a mut self,
+        sequence: u64,
+        sensor_clock_us: u64,
+    ) -> Result<Self::Frame<'a>, PreviewFailure> {
+        PreviewRenderer::render(self, sequence, sensor_clock_us)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -441,6 +634,16 @@ pub struct RenderedPreviewFrame {
     pub info: FramePacketInfo,
 }
 
+struct RenderedFrameParts {
+    packet: Vec<u8>,
+    width: u32,
+    height: u32,
+    sensor_width: u32,
+    sensor_height: u32,
+    sensor_clock_us: u64,
+    pixel_bytes: usize,
+}
+
 #[derive(Debug)]
 pub enum PreviewWorkerOutput {
     Idle,
@@ -455,12 +658,14 @@ pub enum PreviewWorkerOutput {
         applied_generation: u64,
         processing_ms: f64,
         skipped_batches: u64,
+        force_diagnostics: bool,
+        wake_session: bool,
     },
     Frame(Box<RenderedPreviewFrame>),
     Failed(PreviewFailure),
 }
 
-pub struct PreviewPipeline<R: PreviewRenderer> {
+pub struct PreviewPipeline<R: PreviewBackend> {
     geometry: SensorGeometry,
     state: PreviewState,
     next_generation: u64,
@@ -472,11 +677,11 @@ pub struct PreviewPipeline<R: PreviewRenderer> {
     dirty: bool,
     processing: Duration,
     last_sensor_clock_us: u64,
-    slot: ReplaceLatestSlot<PreviewInput>,
+    slot: ReplaceLatestSlot<PreviewInput<R::Batch>>,
     pending_failure: Option<PreviewFailure>,
 }
 
-impl<R: PreviewRenderer> PreviewPipeline<R> {
+impl<R: PreviewBackend> PreviewPipeline<R> {
     pub fn new(
         geometry: SensorGeometry,
         settings: PreviewSettings,
@@ -533,11 +738,11 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
         &self.stats
     }
 
-    pub fn slot(&self) -> &ReplaceLatestSlot<PreviewInput> {
+    pub fn slot(&self) -> &ReplaceLatestSlot<PreviewInput<R::Batch>> {
         &self.slot
     }
 
-    pub fn slot_mut(&mut self) -> &mut ReplaceLatestSlot<PreviewInput> {
+    pub fn slot_mut(&mut self) -> &mut ReplaceLatestSlot<PreviewInput<R::Batch>> {
         &mut self.slot
     }
 
@@ -622,7 +827,7 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
 
     pub fn submit_batch(
         &mut self,
-        batch: Arc<CapturedBatch>,
+        batch: Arc<R::Batch>,
         _now: MonoTime,
     ) -> PreviewSubmitOutcome {
         let Some(settings) = self.state.settings().cloned() else {
@@ -635,14 +840,16 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
             batch: Some(batch),
             settings,
         };
-        match self.slot.publish(input) {
-            Ok(Some(replaced)) if replaced.batch.is_some() => {
+        let result = self.slot.publish(input);
+        match PreviewCore::submit_outcome(&result) {
+            PreviewSubmitOutcome::Replaced => {
                 self.stats.skipped_batches = self.stats.skipped_batches.saturating_add(1);
                 PreviewSubmitOutcome::Replaced
             }
-            Ok(_) => PreviewSubmitOutcome::Published,
-            Err(SlotError::Closed) => PreviewSubmitOutcome::SkippedFailed,
-            Err(SlotError::ItemTooLarge { .. }) => {
+            PreviewSubmitOutcome::Published => PreviewSubmitOutcome::Published,
+            PreviewSubmitOutcome::SkippedFailed => PreviewSubmitOutcome::SkippedFailed,
+            PreviewSubmitOutcome::SkippedPaused => PreviewSubmitOutcome::SkippedPaused,
+            PreviewSubmitOutcome::Rejected => {
                 let failure = PreviewFailure::new(
                     PreviewFailureKind::Slot,
                     "preview input exceeded the replace-latest byte bound",
@@ -687,7 +894,37 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
         if let Some(failure) = self.pending_failure.take() {
             return PreviewWorkerOutput::Failed(failure);
         }
-        if let Some(work) = self.slot.take() {
+        let work = self.slot.take();
+        self.worker_step_inner(work, || now)
+    }
+
+    pub fn worker_step_with<F>(
+        &mut self,
+        work: Option<PreviewInput<R::Batch>>,
+        clock: F,
+    ) -> PreviewWorkerOutput
+    where
+        F: Fn() -> MonoTime,
+    {
+        if let Some(failure) = self.pending_failure.take() {
+            return PreviewWorkerOutput::Failed(failure);
+        }
+        self.worker_step_inner(work, clock)
+    }
+
+    pub fn sync_skipped_batches(&mut self, skipped_batches: u64) {
+        self.stats.skipped_batches = self.stats.skipped_batches.max(skipped_batches);
+    }
+
+    fn worker_step_inner<F>(
+        &mut self,
+        work: Option<PreviewInput<R::Batch>>,
+        clock: F,
+    ) -> PreviewWorkerOutput
+    where
+        F: Fn() -> MonoTime,
+    {
+        if let Some(work) = work {
             let changed = Some(work.settings.generation) != self.worker_generation;
             if changed {
                 let controller =
@@ -700,7 +937,7 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
                     };
                 if let Err(failure) = self
                     .renderer
-                    .configure(self.geometry, work.settings.accumulation_ms)
+                    .configure_settings(self.geometry, work.settings.accumulation_ms)
                 {
                     return self.fail_and_return(failure);
                 }
@@ -710,102 +947,90 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
                 let applied = controller.applied();
                 if let Err(failure) = self
                     .renderer
-                    .configure(self.geometry, applied.accumulation_ms)
+                    .configure_display(self.geometry, applied.accumulation_ms)
                 {
                     return self.fail_and_return(failure);
                 }
                 self.dirty = false;
                 self.worker_generation = Some(work.settings.generation);
                 self.display_controller = Some(controller);
-                self.cadence.set_target_fps(work.settings.target_fps, now);
+                self.cadence.set_target_fps(work.settings.target_fps, clock());
                 self.stats.accumulation_ms = applied.accumulation_ms;
                 self.stats.display_policy = Some(applied);
-                if work.settings.paused {
-                    self.cadence.clear_publication(now);
+            }
+            match self.update_settings(work.settings.clone(), clock()) {
+                Ok(PreviewWorkerOutput::Failed(failure)) => {
+                    return PreviewWorkerOutput::Failed(failure);
                 }
-                let _ = self.update_settings(work.settings.clone(), now);
+                Ok(_) => {}
+                Err(failure) => return self.fail_and_return(failure),
             }
             let paused = work.settings.paused;
+            let notify = changed || work.batch.is_none();
             if paused {
                 return PreviewWorkerOutput::SettingsApplied {
                     generation: work.settings.generation,
                     paused,
                     clear_frame: true,
-                    force_diagnostics: changed || work.batch.is_none(),
-                    wake_session: changed || work.batch.is_none(),
+                    force_diagnostics: notify,
+                    wake_session: notify,
                 };
             }
             if let Some(batch) = work.batch {
-                let started = now;
+                let started = clock();
                 if let Some(applied) = self
                     .display_controller
                     .as_mut()
-                    .and_then(|controller| controller.observe(batch.as_ref(), now))
+                    .and_then(|controller| controller.observe(batch.as_ref(), started))
                 {
                     if let Err(failure) = self
                         .renderer
-                        .configure(self.geometry, applied.accumulation_ms)
+                        .configure_display(self.geometry, applied.accumulation_ms)
                     {
                         return self.fail_and_return(failure);
                     }
                     self.stats.accumulation_ms = applied.accumulation_ms;
                     self.stats.display_policy = Some(applied);
                 }
-                if let Err(failure) = self.renderer.update(batch.as_ref(), now) {
+                if let Err(failure) = self.renderer.update(batch.as_ref(), started) {
                     return self.fail_and_return(failure);
                 }
                 self.processing = self
                     .processing
-                    .saturating_add(now.saturating_duration_since(started));
-                self.last_sensor_clock_us = batch.sensor_clock_us;
+                    .saturating_add(clock().saturating_duration_since(started));
+                self.last_sensor_clock_us = batch.sensor_clock_us();
                 self.dirty = true;
             }
             return PreviewWorkerOutput::BatchApplied {
                 applied_generation: work.settings.generation,
                 processing_ms: self.processing.as_secs_f64() * 1000.0,
                 skipped_batches: self.stats.skipped_batches,
+                force_diagnostics: notify,
+                wake_session: notify,
             };
         }
         if self.dirty
             && !self.state.is_paused()
-            && self.cadence.is_due(now)
+            && self.cadence.is_due(clock())
             && self.display_controller.is_some()
         {
-            let started = now;
+            let started = clock();
             let sequence = self.stats.sequence.saturating_add(1);
-            let frame = match self.renderer.render(sequence, self.last_sensor_clock_us) {
-                Ok(frame) => frame,
+            let rendered = match self.render_frame_parts(sequence) {
+                Ok(rendered) => rendered,
                 Err(failure) => return self.fail_and_return(failure),
             };
-            if let Err(failure) = validate_frame(&frame, self.geometry) {
-                return self.fail_and_return(failure);
-            }
-            let packet = match capture_protocol_core::encode_frame_packet(
-                &capture_protocol_core::FramePacket {
-                    sequence,
-                    width: frame.width,
-                    height: frame.height,
-                    sensor_width: frame.sensor_width,
-                    sensor_height: frame.sensor_height,
-                    sensor_clock_us: frame.sensor_clock_us,
-                    pixels: &frame.pixels,
-                },
-            ) {
-                Ok(packet) => packet,
-                Err(error) => {
-                    let failure = PreviewFailure::new(
-                        PreviewFailureKind::Protocol,
-                        format!("preview frame packet failed: {error}"),
-                    );
-                    return self.fail_and_return(failure);
-                }
-            };
             let immediate = self.stats.sequence == 0;
-            let interval_ns = self.cadence.interval().as_nanos().min(u128::from(u64::MAX)) as u64;
-            let fps = self.cadence.published(now);
+            let interval_ns = self
+                .cadence
+                .interval()
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64;
+            let published_at = clock();
+            let fps = self.cadence.published(published_at);
             self.processing = self
                 .processing
-                .saturating_add(now.saturating_duration_since(started));
+                .saturating_add(clock().saturating_duration_since(started));
             self.stats.sequence = sequence;
             self.stats.fps = fps;
             self.stats.processing_ms = self.processing.as_secs_f64() * 1000.0;
@@ -817,15 +1042,15 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
                 .zip(self.stats.applied_settings.as_ref())
                 .map(|(applied, settings)| applied.diagnostic_report(settings));
             return PreviewWorkerOutput::Frame(Box::new(RenderedPreviewFrame {
-                packet,
+                packet: rendered.packet,
                 info: FramePacketInfo {
                     sequence,
-                    width: frame.width,
-                    height: frame.height,
-                    sensor_width: frame.sensor_width,
-                    sensor_height: frame.sensor_height,
-                    sensor_clock_us: frame.sensor_clock_us,
-                    pixel_bytes: frame.pixels.len(),
+                    width: rendered.width,
+                    height: rendered.height,
+                    sensor_width: rendered.sensor_width,
+                    sensor_height: rendered.sensor_height,
+                    sensor_clock_us: rendered.sensor_clock_us,
+                    pixel_bytes: rendered.pixel_bytes,
                     interval_ns,
                     immediate,
                     skipped_batches: self.stats.skipped_batches,
@@ -835,6 +1060,38 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
             }));
         }
         PreviewWorkerOutput::Idle
+    }
+
+    fn render_frame_parts(&mut self, sequence: u64) -> Result<RenderedFrameParts, PreviewFailure> {
+        let frame = self.renderer.render(sequence, self.last_sensor_clock_us)?;
+        validate_frame(&frame, self.geometry)?;
+        let width = frame.width();
+        let height = frame.height();
+        let sensor_width = frame.sensor_width();
+        let sensor_height = frame.sensor_height();
+        let sensor_clock_us = frame.sensor_clock_us();
+        let pixel_bytes = frame.pixels().len();
+        let packet = capture_protocol_core::encode_frame_packet(
+            &capture_protocol_core::FramePacket {
+                sequence,
+                width,
+                height,
+                sensor_width,
+                sensor_height,
+                sensor_clock_us,
+                pixels: frame.pixels(),
+            },
+        )
+        .map_err(|error| R::frame_packet_failure(&error.to_string()))?;
+        Ok(RenderedFrameParts {
+            packet,
+            width,
+            height,
+            sensor_width,
+            sensor_height,
+            sensor_clock_us,
+            pixel_bytes,
+        })
     }
 
     pub fn on_frame_replaced(&mut self) {
@@ -954,13 +1211,16 @@ pub fn validate_frame_contract(
     Ok(())
 }
 
-fn validate_frame(frame: &FrameImage, sensor: SensorGeometry) -> Result<(), PreviewFailure> {
+fn validate_frame<F: PreviewFrameView + ?Sized>(
+    frame: &F,
+    sensor: SensorGeometry,
+) -> Result<(), PreviewFailure> {
     validate_frame_contract(
-        frame.width,
-        frame.height,
-        frame.sensor_width,
-        frame.sensor_height,
-        &frame.pixels,
+        frame.width(),
+        frame.height(),
+        frame.sensor_width(),
+        frame.sensor_height(),
+        frame.pixels(),
         sensor,
     )
 }
@@ -970,5 +1230,16 @@ pub struct PreviewCore;
 impl PreviewCore {
     pub fn transition_legal(from: PreviewLifecycleState, to: PreviewLifecycleState) -> bool {
         preview_transition_legal(from, to)
+    }
+
+    pub fn submit_outcome<T: PreviewSlotItem>(
+        result: &Result<Option<T>, SlotError>,
+    ) -> PreviewSubmitOutcome {
+        match result {
+            Ok(Some(replaced)) if replaced.carries_batch() => PreviewSubmitOutcome::Replaced,
+            Ok(_) => PreviewSubmitOutcome::Published,
+            Err(SlotError::Closed) => PreviewSubmitOutcome::SkippedFailed,
+            Err(SlotError::ItemTooLarge { .. }) => PreviewSubmitOutcome::Rejected,
+        }
     }
 }
