@@ -5,15 +5,18 @@ mod mcap;
 mod recording_completion;
 use crate::unix_lifecycle::signals::{self, Signal};
 use std::{
+    collections::VecDeque,
     fs::{self, File},
     io::{BufRead, BufReader},
+    os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::ExitStatus,
     sync::mpsc,
     thread,
 };
 use supervisor_core::{
-    BrokerCodecError, BrokerReplyError, BrokerWire, CleanupPhase, PendingControl, ViewerToken,
+    BrokerCodecError, BrokerCompletion, BrokerOwnerEffect, BrokerOwnerError, BrokerOwnerEvent,
+    BrokerReplyError, BrokerWire, CleanupPhase, ControlReadPlan, PendingControl, ViewerToken,
 };
 
 const SHUTDOWN: [u8; 12] = [8, 0, 0, 0, 80, 67, 65, 80, 1, 0, 0, 0];
@@ -531,4 +534,464 @@ fn pending_control_owns_its_bytes_offset_and_deadline_together() {
     assert_eq!(pending.remaining(), b"ket");
     assert!(pending.advance(3));
     assert!(pending.remaining().is_empty());
+}
+
+enum WriteStep {
+    Accept,
+    Partial(usize),
+    WouldBlock,
+    Error(io::ErrorKind),
+    Zero,
+}
+
+struct ScriptedWriter {
+    steps: VecDeque<WriteStep>,
+    written: Vec<u8>,
+}
+
+impl ScriptedWriter {
+    fn new(steps: impl IntoIterator<Item = WriteStep>) -> Self {
+        Self {
+            steps: steps.into_iter().collect(),
+            written: Vec::new(),
+        }
+    }
+}
+
+impl Write for ScriptedWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        match self.steps.pop_front() {
+            Some(WriteStep::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "scripted would block",
+            )),
+            Some(WriteStep::Error(kind)) => Err(io::Error::new(
+                kind,
+                "scripted diagnostic failure",
+            )),
+            Some(WriteStep::Zero) => Ok(0),
+            Some(WriteStep::Partial(count)) => {
+                let count = count.min(buffer.len());
+                self.written.extend(buffer.iter().copied().take(count));
+                Ok(count)
+            }
+            Some(WriteStep::Accept) | None => {
+                self.written.extend_from_slice(buffer);
+                Ok(buffer.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct AlwaysWouldBlock;
+
+impl Write for AlwaysWouldBlock {
+    fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "scripted would block",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn diagnostic_sink_retries_partial_and_would_block_writes_without_loss(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut sink = DiagnosticSink::new(ScriptedWriter::new([
+        WriteStep::WouldBlock,
+        WriteStep::Partial(5),
+        WriteStep::WouldBlock,
+        WriteStep::Accept,
+    ]));
+    assert_eq!(sink.emit("retry diagnostic")?, DiagnosticFlush::Pending);
+    assert!(!sink.pending.is_empty());
+    assert_eq!(sink.flush()?, DiagnosticFlush::Pending);
+    assert_eq!(sink.flush()?, DiagnosticFlush::Complete);
+    assert!(sink.pending.is_empty());
+    assert_eq!(
+        std::str::from_utf8(&sink.writer.written)?,
+        "native_cleanup: retry diagnostic\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn diagnostic_sink_latches_bounded_overflow_and_permanent_write_errors(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut overflowing = DiagnosticSink::new(AlwaysWouldBlock);
+    let message = "z".repeat(128);
+    let mut overflow = None;
+    for _ in 0..(DIAGNOSTIC_PENDING_BYTES / 100 + 4) {
+        match overflowing.emit(&message) {
+            Ok(DiagnosticFlush::Pending) => {}
+            Ok(DiagnosticFlush::Complete) => {
+                return Err(io::Error::other("unexpected complete diagnostic").into());
+            }
+            Err(error) => {
+                overflow = Some(error);
+                break;
+            }
+        }
+    }
+    let overflow = overflow.ok_or_else(|| io::Error::other("expected overflow"))?;
+    assert!(matches!(
+        overflow,
+        DiagnosticError::Overflow { capacity, .. } if capacity == DIAGNOSTIC_PENDING_BYTES
+    ));
+    let latched = overflowing
+        .emit("after overflow")
+        .err()
+        .ok_or_else(|| io::Error::other("expected latched overflow"))?;
+    assert!(matches!(latched, DiagnosticError::Overflow { .. }));
+
+    let mut failing = DiagnosticSink::new(ScriptedWriter::new([
+        WriteStep::Error(io::ErrorKind::BrokenPipe),
+    ]));
+    let failure = failing
+        .emit("broken pipe")
+        .err()
+        .ok_or_else(|| io::Error::other("expected write error"))?;
+    assert!(matches!(
+        &failure,
+        DiagnosticError::Write { source } if source.kind() == io::ErrorKind::BrokenPipe
+    ));
+    assert!(std::error::Error::source(&failure).is_some());
+    let repeated = failing
+        .emit("after write error")
+        .err()
+        .ok_or_else(|| io::Error::other("expected latched write error"))?;
+    assert!(matches!(repeated, DiagnosticError::Write { .. }));
+
+    let mut zero = DiagnosticSink::new(ScriptedWriter::new([WriteStep::Zero]));
+    let zero_failure = zero
+        .emit("zero write")
+        .err()
+        .ok_or_else(|| io::Error::other("expected zero write error"))?;
+    assert!(matches!(zero_failure, DiagnosticError::WriteZero));
+
+    let mut stalled = DiagnosticSink::new(AlwaysWouldBlock);
+    assert_eq!(stalled.emit("stalled diagnostic")?, DiagnosticFlush::Pending);
+    let stalled_failure = stalled
+        .flush_until(Instant::now(), |_remaining| Ok(()))
+        .err()
+        .ok_or_else(|| io::Error::other("expected stalled flush"))?;
+    assert!(matches!(stalled_failure, DiagnosticError::Stalled { pending } if pending > 0));
+    Ok(())
+}
+
+#[test]
+fn unknown_exit_status_is_explicit_instead_of_fabricated_signal_zero(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = 0x7f;
+    let status = ExitStatus::from_raw(raw);
+    assert_eq!(status.code(), None);
+    assert_eq!(status.signal(), None);
+    assert_eq!(process_exit(status), ProcessExitObservation::Unknown { raw });
+    let failure = process_exit(status)
+        .into_core()
+        .err()
+        .ok_or_else(|| io::Error::other("expected unknown exit error"))?;
+    assert!(matches!(
+        failure,
+        OwnerError::UnknownProcessExit { raw: observed } if observed == raw
+    ));
+    assert_eq!(
+        process_exit(ExitStatus::from_raw(0)),
+        ProcessExitObservation::Code(0)
+    );
+    Ok(())
+}
+
+struct FakeTermination {
+    kill: Option<Result<SignalDelivery, OwnerError>>,
+    wait: Option<io::Result<ExitStatus>>,
+}
+
+impl TerminationOps for FakeTermination {
+    fn kill(&mut self) -> Result<SignalDelivery, OwnerError> {
+        match self.kill.take() {
+            Some(result) => result,
+            None => Err(OwnerError::ViewerSpawnRequiresContext),
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.wait
+            .take()
+            .ok_or_else(|| io::Error::other("missing scripted wait"))?
+    }
+}
+
+#[test]
+fn cleanup_wait_failure_preserves_unreaped_state_latches_error_and_retries(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = ReapState::new();
+    let mut first = FakeTermination {
+        kill: Some(Ok(SignalDelivery::Sent)),
+        wait: Some(Err(io::Error::other("scripted wait failure"))),
+    };
+    let failure = state
+        .terminate(ProcessRole::Worker, 42, &mut first)
+        .err()
+        .ok_or_else(|| io::Error::other("expected wait failure"))?;
+    assert!(matches!(
+        &failure,
+        OwnerError::Process {
+            operation: ProcessOperation::Wait {
+                role: ProcessRole::Worker,
+                pid: 42,
+            },
+            source,
+        } if source.kind() == io::ErrorKind::Other
+    ));
+    assert!(std::error::Error::source(&failure).is_some());
+    assert!(!state.reaped());
+    assert!(matches!(
+        state.latched_error(),
+        Some(OwnerError::Process {
+            operation: ProcessOperation::Wait { .. },
+            ..
+        })
+    ));
+    let mut retry = FakeTermination {
+        kill: Some(Ok(SignalDelivery::Sent)),
+        wait: Some(Ok(ExitStatus::from_raw(0))),
+    };
+    state.terminate(ProcessRole::Worker, 42, &mut retry)?;
+    assert!(state.reaped());
+    assert!(state.latched_error().is_some());
+    Ok(())
+}
+
+#[test]
+fn cleanup_kill_failure_latches_error_while_wait_preserves_actual_reap_state(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = ReapState::new();
+    let kill_failure = OwnerError::process(
+        ProcessOperation::Kill {
+            role: ProcessRole::Worker,
+            pid: 77,
+            signal: Signal::Kill,
+        },
+        io::Error::from_raw_os_error(libc::EPERM),
+    );
+    let mut operations = FakeTermination {
+        kill: Some(Err(kill_failure)),
+        wait: Some(Ok(ExitStatus::from_raw(0))),
+    };
+    let failure = state
+        .terminate(ProcessRole::Worker, 77, &mut operations)
+        .err()
+        .ok_or_else(|| io::Error::other("expected kill failure"))?;
+    assert!(matches!(
+        &failure,
+        OwnerError::Process {
+            operation: ProcessOperation::Kill {
+                role: ProcessRole::Worker,
+                pid: 77,
+                signal: Signal::Kill,
+            },
+            source,
+        } if source.raw_os_error() == Some(libc::EPERM)
+    ));
+    assert!(state.reaped());
+    assert!(state.latched_error().is_some());
+    Ok(())
+}
+
+struct FailingCore {
+    error: BrokerOwnerError,
+}
+
+impl CleanupCore for FailingCore {
+    fn stdin_closed(&self) -> bool {
+        false
+    }
+
+    fn worker_is_exited(&self) -> bool {
+        false
+    }
+
+    fn viewer_is_exited(&self) -> bool {
+        true
+    }
+
+    fn apply<F: Fn(&[u8]) -> bool>(
+        &mut self,
+        _event: BrokerOwnerEvent<'_>,
+        _now_ns: u64,
+        _is_shutdown: F,
+    ) -> Result<Vec<BrokerOwnerEffect>, BrokerOwnerError> {
+        Err(self.error.clone())
+    }
+
+    fn viewer_request_requires_probe(&self, _request: BrokerRequest) -> bool {
+        false
+    }
+
+    fn control_read_plan(&self) -> Result<Option<ControlReadPlan>, BrokerOwnerError> {
+        Ok(None)
+    }
+
+    fn pending_control_remaining(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn has_pending_control(&self) -> bool {
+        false
+    }
+
+    fn next_deadline_ns(&self) -> Option<u64> {
+        None
+    }
+
+    fn completion(&self) -> Option<BrokerCompletion> {
+        None
+    }
+}
+
+fn never_shutdown(_packet: &[u8]) -> bool {
+    false
+}
+
+fn test_owner<C: CleanupCore>(core: C) -> Result<Owner<C>, Box<dyn std::error::Error>> {
+    let queue = Queue::new()?;
+    let (broker, _peer) = UnixStream::pair()?;
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg("exit 0");
+    let (worker, _observed_exit) = OwnedProcess::spawn(&mut command, &queue, ProcessRole::Worker)?;
+    Ok(Owner {
+        queue,
+        broker,
+        broker_frame: BrokerFrameReader::new(),
+        core,
+        worker,
+        viewer: None,
+        worker_input: None,
+        origin: Instant::now(),
+        is_shutdown: never_shutdown,
+    })
+}
+
+#[test]
+fn abandon_on_error_propagates_core_apply_failure() -> Result<(), Box<dyn std::error::Error>> {
+    let mut owner = test_owner(FailingCore {
+        error: BrokerOwnerError::InvalidViewerToken,
+    })?;
+    let failure = owner
+        .abandon_on_error()
+        .err()
+        .ok_or_else(|| io::Error::other("expected core apply failure"))?;
+    assert!(matches!(
+        &failure,
+        OwnerError::Broker { operation: BrokerOperation::Apply, source }
+            if matches!(source.as_ref(), BrokerOwnerError::InvalidViewerToken)
+    ));
+    assert!(std::error::Error::source(&failure).is_some());
+    Ok(())
+}
+
+#[test]
+fn initial_worker_exit_propagates_core_apply_failure() -> Result<(), Box<dyn std::error::Error>> {
+    let mut owner = test_owner(FailingCore {
+        error: BrokerOwnerError::InvalidViewerToken,
+    })?;
+    let failure = owner
+        .observe_initial_worker_exit(Some(ExitStatus::from_raw(0)))
+        .err()
+        .ok_or_else(|| io::Error::other("expected core apply failure"))?;
+    assert!(matches!(
+        &failure,
+        OwnerError::Broker { operation: BrokerOperation::Apply, source }
+            if matches!(source.as_ref(), BrokerOwnerError::InvalidViewerToken)
+    ));
+    assert!(std::error::Error::source(&failure).is_some());
+    owner.observe_initial_worker_exit(None)?;
+    Ok(())
+}
+
+fn started_lease(
+    token: u64,
+    port: u16,
+) -> Result<ViewerLeaseCore, Box<dyn std::error::Error>> {
+    let token = ViewerToken::new(token)
+        .ok_or_else(|| io::Error::other("viewer token must be nonzero"))?;
+    let core = ViewerLeaseCore::from_reply(StartViewerReply::Started { token, port })?;
+    Ok(core)
+}
+
+#[test]
+fn stale_viewer_token_rejection_preserves_typed_lease_source(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let core = started_lease(7, 4242)?;
+    let error = match viewer_presence_reply(&core, ViewerStatusReply::Rejected) {
+        ViewerPresence::Unknown(error) => error,
+        ViewerPresence::Running | ViewerPresence::Exited => {
+            return Err(io::Error::other("stale token must report unknown presence").into());
+        }
+    };
+    assert!(matches!(
+        &error,
+        CleanupClientError::ViewerLease { source }
+            if matches!(source.as_ref(), ViewerLeaseError::Rejected)
+    ));
+    let source = std::error::Error::source(&error)
+        .ok_or_else(|| io::Error::other("missing lease source"))?;
+    assert!(source.to_string().contains("rejected"));
+    assert!(error.to_string().contains("viewer lease"));
+    assert_eq!(
+        viewer_presence_reply(&core, ViewerStatusReply::Running),
+        ViewerPresence::Running
+    );
+    assert_eq!(
+        viewer_presence_reply(&core, ViewerStatusReply::Exited),
+        ViewerPresence::Exited
+    );
+    Ok(())
+}
+
+#[test]
+fn rejected_stop_reply_remains_typed_and_retryable() -> Result<(), Box<dyn std::error::Error>> {
+    let mut core = started_lease(9, 4300)?;
+    let failure = apply_stop_reply(&mut core, StopViewerReply::Rejected)
+        .err()
+        .ok_or_else(|| io::Error::other("expected stop rejection"))?;
+    assert!(matches!(
+        &failure,
+        CleanupClientError::ViewerLease { source }
+            if matches!(source.as_ref(), ViewerLeaseError::Rejected)
+    ));
+    assert!(std::error::Error::source(&failure).is_some());
+    let token = ViewerToken::new(9).ok_or_else(|| io::Error::other("invalid token"))?;
+    assert_eq!(
+        core.stop_request(),
+        Some(BrokerRequest::StopViewer { token })
+    );
+    apply_stop_reply(&mut core, StopViewerReply::Stopped)?;
+    assert_eq!(core.stop_request(), None);
+    assert_eq!(core.presence_request(), Err(ViewerLeaseError::AlreadyStopped));
+    let stopped = CleanupClientError::from(ViewerLeaseError::AlreadyStopped);
+    assert!(matches!(
+        &stopped,
+        CleanupClientError::ViewerLease { source }
+            if matches!(source.as_ref(), ViewerLeaseError::AlreadyStopped)
+    ));
+    Ok(())
+}
+
+#[test]
+fn cleanup_error_and_presence_types_are_send_sync_static() {
+    fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+    assert_send_sync_static::<CleanupClientError>();
+    assert_send_sync_static::<ViewerPresence>();
+    assert_send_sync_static::<DiagnosticError>();
+    assert_send_sync_static::<OwnerError>();
 }
