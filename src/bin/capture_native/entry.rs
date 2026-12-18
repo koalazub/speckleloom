@@ -218,10 +218,7 @@ pub(super) fn main() -> ExitCode {
             result = Err(NativeWorkerFailure::state(poison.to_string()));
         }
     }
-    let terminal_error = result
-        .as_ref()
-        .err()
-        .map(|failure| failure.to_string());
+    let terminal_error = result.as_ref().err().map(|failure| failure.to_string());
     let terminal_category = result
         .as_ref()
         .err()

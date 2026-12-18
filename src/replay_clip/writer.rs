@@ -39,10 +39,9 @@ struct SourceStamp {
 }
 
 fn unix_ns(seconds: i64, nanos: i64) -> Result<u64, ClipError> {
-    let seconds = u64::try_from(seconds)
-        .map_err(|source| ClipError::TimestampOutOfRange { source })?;
-    let nanos =
-        u64::try_from(nanos).map_err(|source| ClipError::TimestampOutOfRange { source })?;
+    let seconds =
+        u64::try_from(seconds).map_err(|source| ClipError::TimestampOutOfRange { source })?;
+    let nanos = u64::try_from(nanos).map_err(|source| ClipError::TimestampOutOfRange { source })?;
     seconds
         .checked_mul(1_000_000_000)
         .and_then(|base| base.checked_add(nanos))
@@ -69,7 +68,11 @@ fn parent_directory(path: &Path) -> &Path {
     }
 }
 
-fn cleanup_temporary<S: ClipStorage>(storage: &S, temporary: &Path, primary: ClipError) -> ClipError {
+fn cleanup_temporary<S: ClipStorage>(
+    storage: &S,
+    temporary: &Path,
+    primary: ClipError,
+) -> ClipError {
     let cleanup = match storage.remove_file(temporary) {
         Ok(()) => None,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -134,8 +137,8 @@ pub fn export_clip_with_storage<S: ClipStorage>(
     if cancel.load(Ordering::Acquire) {
         return Err(ClipError::Cancelled);
     }
-    let input = fs::canonicalize(input)
-        .map_err(|source| ClipError::CanonicalizeInput { source })?;
+    let input =
+        fs::canonicalize(input).map_err(|source| ClipError::CanonicalizeInput { source })?;
     let file = File::open(&input).map_err(|source| ClipError::OpenInput { source })?;
     let metadata = file
         .metadata()
@@ -457,8 +460,7 @@ fn write_clip<S: ClipStorage>(
             });
         }
     };
-    ClipStorageFile::sync_file(&mut file)
-        .map_err(|source| ClipError::SyncOutput { source })?;
+    ClipStorageFile::sync_file(&mut file).map_err(|source| ClipError::SyncOutput { source })?;
     if cancel.load(Ordering::Acquire) {
         return Err(ClipError::Cancelled);
     }

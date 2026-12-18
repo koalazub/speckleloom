@@ -1,7 +1,7 @@
 use super::*;
 use crate::completion_marker::CompletionMarkerOperation;
 use crate::storage::{
-    RecordingDirectory, RecordingFile, RecordingFileHandle, RecordingStorage, RealRecordingStorage,
+    RealRecordingStorage, RecordingDirectory, RecordingFile, RecordingFileHandle, RecordingStorage,
 };
 use native_stream_types::{
     NativeBatch, NativeDeviceInfo, NativeEvent, NativeRecordingConfiguration, NativeTrigger,
@@ -62,12 +62,7 @@ impl FaultController {
         }
     }
 
-    fn arm(
-        &self,
-        operation: FaultOperation,
-        skip: usize,
-        message: &'static str,
-    ) -> io::Result<()> {
+    fn arm(&self, operation: FaultOperation, skip: usize, message: &'static str) -> io::Result<()> {
         let mut state = self.lock_state()?;
         state.plans.push(FaultPlan {
             operation,
@@ -116,10 +111,7 @@ impl FaultRecordingStorage {
 impl RecordingStorage for FaultRecordingStorage {
     fn create_output(&self, path: &Path) -> io::Result<RecordingFile> {
         self.controller.check(FaultOperation::CreateOutput)?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
         Ok(RecordingFile::new(Box::new(FaultRecordingFile {
             file,
             controller: Arc::clone(&self.controller),
@@ -310,12 +302,7 @@ fn start_with_storage(
     path: &Path,
     storage: &Arc<dyn RecordingStorage>,
 ) -> Result<NativeRecorder, NativeRecordingError> {
-    NativeRecorder::start_with_storage(
-        path,
-        &device(),
-        Some(&configuration()),
-        Arc::clone(storage),
-    )
+    NativeRecorder::start_with_storage(path, &device(), Some(&configuration()), Arc::clone(storage))
 }
 
 #[test]
@@ -357,18 +344,23 @@ fn startup_marker_begin_fault_preserves_marker_source_and_cleans_output()
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("marker-begin-fault.mcap");
     let (storage, controller) = fault_storage();
-    controller.arm(FaultOperation::BeginMarkers, 0, "injected marker begin failure")?;
+    controller.arm(
+        FaultOperation::BeginMarkers,
+        0,
+        "injected marker begin failure",
+    )?;
     let error = match start_with_storage(&path, &storage) {
         Ok(_) => return Err(test_error("marker fault unexpectedly started recording")),
         Err(error) => error,
     };
     let NativeRecordingError::Marker(marker_error) = &error else {
-        return Err(test_error(format!(
-            "expected Marker error, got {error:?}"
-        )));
+        return Err(test_error(format!("expected Marker error, got {error:?}")));
     };
     assert!(matches!(marker_error, CompletionMarkerError::Io(_)));
-    assert!(chain_has_io_message(&error, "injected marker begin failure"));
+    assert!(chain_has_io_message(
+        &error,
+        "injected marker begin failure"
+    ));
     assert_eq!(error.kind(), NativeRecordingFailureKind::Marker);
     assert!(!path.exists());
     assert!(!recording_marker_path(&path).exists());
@@ -416,7 +408,11 @@ fn startup_write_fault_preserves_startup_source_chain_and_cleans_output()
     let (storage, controller) = fault_storage();
     controller.arm(FaultOperation::Write, 0, "injected startup write failure")?;
     let error = match start_with_storage(&path, &storage) {
-        Ok(_) => return Err(test_error("startup write fault unexpectedly started recording")),
+        Ok(_) => {
+            return Err(test_error(
+                "startup write fault unexpectedly started recording",
+            ));
+        }
         Err(error) => error,
     };
     match &error {
@@ -439,7 +435,10 @@ fn startup_write_fault_preserves_startup_source_chain_and_cleans_output()
         }
     }
     assert_eq!(error.kind(), NativeRecordingFailureKind::Startup);
-    assert!(chain_has_io_message(&error, "injected startup write failure"));
+    assert!(chain_has_io_message(
+        &error,
+        "injected startup write failure"
+    ));
     assert!(!path.exists());
     assert!(!recording_marker_path(&path).exists());
     assert!(!recovery_marker_path(&path).exists());
@@ -447,16 +446,23 @@ fn startup_write_fault_preserves_startup_source_chain_and_cleans_output()
 }
 
 #[test]
-fn failed_start_cleanup_faults_are_aggregated_typed_errors()
--> Result<(), Box<dyn StdError>> {
+fn failed_start_cleanup_faults_are_aggregated_typed_errors() -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("cleanup-fault.mcap");
     let (storage, controller) = fault_storage();
     fs::write(&path, b"partial output bytes")?;
     storage.begin_completion_markers(&path)?;
-    controller.arm(FaultOperation::AbortMarkers, 0, "injected marker abort failure")?;
+    controller.arm(
+        FaultOperation::AbortMarkers,
+        0,
+        "injected marker abort failure",
+    )?;
     controller.arm(FaultOperation::RemoveOutput, 0, "injected remove failure")?;
-    controller.arm(FaultOperation::OpenDirectory, 0, "injected cleanup directory failure")?;
+    controller.arm(
+        FaultOperation::OpenDirectory,
+        0,
+        "injected cleanup directory failure",
+    )?;
     let cleanup = match remove_failed_start_with(&path, storage.as_ref()) {
         Ok(()) => return Err(test_error("cleanup faults unexpectedly succeeded")),
         Err(error) => error,
@@ -473,7 +479,10 @@ fn failed_start_cleanup_faults_are_aggregated_typed_errors()
     assert_eq!(additional.len(), 2);
     let remove = required(additional.first(), "remove output cleanup error")?;
     match remove {
-        IncompleteOutputCleanupError::RemoveOutput { path: failed_path, source } => {
+        IncompleteOutputCleanupError::RemoveOutput {
+            path: failed_path,
+            source,
+        } => {
             assert_eq!(failed_path, &path);
             assert!(source.to_string().contains("injected remove failure"));
         }
@@ -487,7 +496,11 @@ fn failed_start_cleanup_faults_are_aggregated_typed_errors()
     match sync {
         IncompleteOutputCleanupError::SyncDirectory { parent, source } => {
             assert_eq!(parent.as_path(), directory.path());
-            assert!(source.to_string().contains("injected cleanup directory failure"));
+            assert!(
+                source
+                    .to_string()
+                    .contains("injected cleanup directory failure")
+            );
         }
         other => {
             return Err(test_error(format!(
@@ -495,7 +508,10 @@ fn failed_start_cleanup_faults_are_aggregated_typed_errors()
             )));
         }
     }
-    assert!(chain_has_io_message(&cleanup, "injected marker abort failure"));
+    assert!(chain_has_io_message(
+        &cleanup,
+        "injected marker abort failure"
+    ));
     assert!(path.exists());
     assert!(recording_marker_path(&path).exists());
     discard_incomplete_output(&path)?;
@@ -537,7 +553,10 @@ fn runtime_write_fault_preserves_writer_source_chain_and_incomplete_markers()
             )));
         }
     }
-    assert!(chain_has_io_message(&error, "injected runtime write failure"));
+    assert!(chain_has_io_message(
+        &error,
+        "injected runtime write failure"
+    ));
     assert!(path.is_file());
     assert!(recording_marker_path(&path).is_file());
     assert!(!recovery_marker_path(&path).exists());
@@ -547,8 +566,8 @@ fn runtime_write_fault_preserves_writer_source_chain_and_incomplete_markers()
 }
 
 #[test]
-fn cleanup_flush_fault_preserves_typed_cleanup_error_and_markers()
--> Result<(), Box<dyn StdError>> {
+fn cleanup_flush_fault_preserves_typed_cleanup_error_and_markers() -> Result<(), Box<dyn StdError>>
+{
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("flush-fault.mcap");
     let (storage, controller) = fault_storage();
@@ -574,7 +593,12 @@ fn cleanup_flush_fault_preserves_typed_cleanup_error_and_markers()
                 flush_error.operation(),
                 NativeRecordingCleanupOperation::Flush
             );
-            assert!(flush_error.io_error().to_string().contains("injected flush failure"));
+            assert!(
+                flush_error
+                    .io_error()
+                    .to_string()
+                    .contains("injected flush failure")
+            );
         }
         other => {
             return Err(test_error(format!(
@@ -590,8 +614,7 @@ fn cleanup_flush_fault_preserves_typed_cleanup_error_and_markers()
 }
 
 #[test]
-fn cleanup_sync_fault_preserves_typed_cleanup_error_and_markers()
--> Result<(), Box<dyn StdError>> {
+fn cleanup_sync_fault_preserves_typed_cleanup_error_and_markers() -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("sync-fault.mcap");
     let (storage, controller) = fault_storage();
@@ -616,7 +639,12 @@ fn cleanup_sync_fault_preserves_typed_cleanup_error_and_markers()
                 sync_error.operation(),
                 NativeRecordingCleanupOperation::Sync
             );
-            assert!(sync_error.io_error().to_string().contains("injected file sync failure"));
+            assert!(
+                sync_error
+                    .io_error()
+                    .to_string()
+                    .contains("injected file sync failure")
+            );
         }
         other => {
             return Err(test_error(format!(
@@ -631,13 +659,16 @@ fn cleanup_sync_fault_preserves_typed_cleanup_error_and_markers()
 }
 
 #[test]
-fn final_inspect_fault_preserves_finalized_size_source_chain()
--> Result<(), Box<dyn StdError>> {
+fn final_inspect_fault_preserves_finalized_size_source_chain() -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("inspect-fault.mcap");
     let (storage, controller) = fault_storage();
     let recorder = start_with_storage(&path, &storage)?;
-    controller.arm(FaultOperation::InspectOutput, 1, "injected final inspect failure")?;
+    controller.arm(
+        FaultOperation::InspectOutput,
+        1,
+        "injected final inspect failure",
+    )?;
     let error = match recorder.finish() {
         Ok(receipt) => {
             return Err(test_error(format!(
@@ -659,7 +690,10 @@ fn final_inspect_fault_preserves_finalized_size_source_chain()
             )));
         }
     }
-    assert!(chain_has_io_message(&error, "injected final inspect failure"));
+    assert!(chain_has_io_message(
+        &error,
+        "injected final inspect failure"
+    ));
     assert!(path.is_file());
     assert!(recording_marker_path(&path).is_file());
     Ok(())
@@ -673,7 +707,11 @@ fn marker_finalization_fault_preserves_completion_marker_source_chain()
     let (storage, controller) = fault_storage();
     let mut recorder = start_with_storage(&path, &storage)?;
     recorder.submit(batch())?;
-    controller.arm(FaultOperation::FinishMarkers, 0, "injected marker finalize failure")?;
+    controller.arm(
+        FaultOperation::FinishMarkers,
+        0,
+        "injected marker finalize failure",
+    )?;
     let finalization = recorder.finalize();
     let error = match finalization.result {
         Ok(receipt) => {
@@ -689,9 +727,7 @@ fn marker_finalization_fault_preserves_completion_marker_source_chain()
                 assert!(matches!(source, CompletionMarkerError::Io(_)));
             }
             other => {
-                return Err(test_error(format!(
-                    "unexpected writer source {other:?}"
-                )));
+                return Err(test_error(format!("unexpected writer source {other:?}")));
             }
         },
         other => {
@@ -700,7 +736,10 @@ fn marker_finalization_fault_preserves_completion_marker_source_chain()
             )));
         }
     }
-    assert!(chain_has_io_message(&error, "injected marker finalize failure"));
+    assert!(chain_has_io_message(
+        &error,
+        "injected marker finalize failure"
+    ));
     assert!(path.is_file());
     assert!(recording_marker_path(&path).is_file());
     assert_eq!(finalization.stats.phase, NativeRecordingPhase::Failed);
@@ -708,11 +747,16 @@ fn marker_finalization_fault_preserves_completion_marker_source_chain()
 }
 
 #[test]
-fn directory_finalization_faults_preserve_typed_io_sources()
--> Result<(), Box<dyn StdError>> {
+fn directory_finalization_faults_preserve_typed_io_sources() -> Result<(), Box<dyn StdError>> {
     for (operation, expected_message) in [
-        (FaultOperation::OpenDirectory, "injected directory open failure"),
-        (FaultOperation::SyncDirectory, "injected directory sync failure"),
+        (
+            FaultOperation::OpenDirectory,
+            "injected directory open failure",
+        ),
+        (
+            FaultOperation::SyncDirectory,
+            "injected directory sync failure",
+        ),
     ] {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("directory-fault.mcap");

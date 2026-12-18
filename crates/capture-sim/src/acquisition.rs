@@ -18,15 +18,14 @@ use native_acquisition::{
     LedgerSummary, McapStorageReceipt, MonoTime, PREVIEW_SLOT_BYTES_LIMIT, PiezoDrainOutcome,
     PiezoLink, PiezoMachine, PiezoPhase, PiezoStepOutput, PreviewPipeline, PreviewRenderer,
     PreviewSettings, PreviewWorkerOutput, RECORDING_BATCH_HANDOFF_OVERHEAD,
-    RERUN_QUEUE_BYTES_LIMIT, RawBlockReceipt, RawEvidenceDerivationError,
-    RawRecordingCompletion, RawStorageAbort, RawStorageReceipt, RawTrialPhase, ReaderClock,
-    ReaderWaiter, ReconcileGeneration, RecordEpoch, RecordingQueueCore, RecordingQueueEntry,
+    RERUN_QUEUE_BYTES_LIMIT, RawBlockReceipt, RawEvidenceDerivationError, RawRecordingCompletion,
+    RawStorageAbort, RawStorageReceipt, RawTrialPhase, ReaderClock, ReaderWaiter,
+    ReconcileGeneration, RecordEpoch, RecordingQueueCore, RecordingQueueEntry,
     RecordingQueueLimits, RecordingStartFailureKind, RecordingStorage, RecordingStorageError,
     RecordingStorageFailure, RecordingStorageHandle, RecordingStorageOperation,
     RecordingStorageRequest, RecordingStorageSourceError, ReplaceLatestSlot, RerunCommand,
-    RerunLifecycle, default_evk4_capabilities,
-    hot_pixel_report_packet, initial_state_from_sensor, recording_start_configuration,
-    reopened_state_from_sensor,
+    RerunLifecycle, default_evk4_capabilities, hot_pixel_report_packet, initial_state_from_sensor,
+    recording_start_configuration, reopened_state_from_sensor,
 };
 use native_stream_types::{
     EVK4_HOT_PIXEL_PROFILE, MAX_NATIVE_BATCH_EVENTS, NativeDeviceInfo, NativeDriverHealth,
@@ -1289,11 +1288,9 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
     let mut last_monotonic_ns: Option<u64> = None;
     let mut last_sensor_clock_us: Option<u64> = None;
     while offset < end {
-        let header_end = offset
-            .checked_add(RAW_RECORD_HEADER_BYTES)
-            .ok_or_else(|| {
-                raw_derivation_error(RawEvidenceDerivationError::RawEvidenceRecordOffsetOverflow)
-            })?;
+        let header_end = offset.checked_add(RAW_RECORD_HEADER_BYTES).ok_or_else(|| {
+            raw_derivation_error(RawEvidenceDerivationError::RawEvidenceRecordOffsetOverflow)
+        })?;
         if header_end > end {
             return Err(raw_derivation_error(
                 RawEvidenceDerivationError::RawEvidenceRecordHeaderTruncated,
@@ -1927,8 +1924,7 @@ impl RecordingStorage for VfsRecordingStorage {
         let mcap = match McapRecording::create(&mut self.vfs, &recording_path) {
             Ok(mcap) => mcap,
             Err(error) => {
-                let primary =
-                    storage_failure(RecordingStorageOperation::CreateRecording, error);
+                let primary = storage_failure(RecordingStorageOperation::CreateRecording, error);
                 return match raw.finish(&mut self.vfs, 0) {
                     Ok(_) => Err(primary),
                     Err(cleanup_error)
@@ -1974,11 +1970,8 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = stored_recording_mut(
-            recordings,
-            handle,
-            RecordingStorageOperation::AdmitRawBlock,
-        )?;
+        let record =
+            stored_recording_mut(recordings, handle, RecordingStorageOperation::AdmitRawBlock)?;
         let Some(raw) = record.raw.as_mut() else {
             return Err(RecordingStorageError::new(
                 RecordingStorageOperation::AdmitRawBlock,
@@ -2010,22 +2003,19 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = match stored_recording_mut(
-            recordings,
-            handle,
-            RecordingStorageOperation::FinishRaw,
-        ) {
-            Ok(record) => record,
-            Err(error) => {
-                return RawStorageReceipt {
-                    complete: false,
-                    blocks_admitted: 0,
-                    blocks_written: 0,
-                    bytes_written: 0,
-                    failure: Some(error),
-                };
-            }
-        };
+        let record =
+            match stored_recording_mut(recordings, handle, RecordingStorageOperation::FinishRaw) {
+                Ok(record) => record,
+                Err(error) => {
+                    return RawStorageReceipt {
+                        complete: false,
+                        blocks_admitted: 0,
+                        blocks_written: 0,
+                        bytes_written: 0,
+                        failure: Some(error),
+                    };
+                }
+            };
         let Some(raw) = record.raw.take() else {
             return RawStorageReceipt {
                 complete: false,
@@ -2074,10 +2064,7 @@ impl RecordingStorage for VfsRecordingStorage {
                 blocks_admitted: record.raw_blocks_admitted,
                 blocks_written: record.raw_blocks_written,
                 bytes_written: record.raw_bytes_written,
-                failure: Some(storage_failure(
-                    RecordingStorageOperation::FinishRaw,
-                    error,
-                )),
+                failure: Some(storage_failure(RecordingStorageOperation::FinishRaw, error)),
             },
         }
     }
@@ -2221,11 +2208,8 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = stored_recording_mut(
-            recordings,
-            handle,
-            RecordingStorageOperation::AbandonMcap,
-        )?;
+        let record =
+            stored_recording_mut(recordings, handle, RecordingStorageOperation::AbandonMcap)?;
         let Some(mcap) = record.mcap.take() else {
             return Ok(());
         };
@@ -2246,11 +2230,8 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = stored_recording_mut(
-            recordings,
-            handle,
-            RecordingStorageOperation::FinishMcap,
-        )?;
+        let record =
+            stored_recording_mut(recordings, handle, RecordingStorageOperation::FinishMcap)?;
         if let Some(reason) = record.marked_incomplete.clone() {
             return Err(RecordingStorageError::new(
                 RecordingStorageOperation::FinishMcap,
@@ -2430,13 +2411,9 @@ impl RecordingStorage for VfsRecordingStorage {
     }
 
     fn remove_piezo_spool(&mut self, recording_path: &str) -> Result<(), RecordingStorageError> {
-        let path = parse_vfs_path(
-            recording_path,
-            RecordingStorageOperation::RemovePiezoSpool,
-        )?;
-        crate::storage::remove_piezo_spool(&mut self.vfs, &path).map_err(|error| {
-            storage_failure(RecordingStorageOperation::RemovePiezoSpool, error)
-        })
+        let path = parse_vfs_path(recording_path, RecordingStorageOperation::RemovePiezoSpool)?;
+        crate::storage::remove_piezo_spool(&mut self.vfs, &path)
+            .map_err(|error| storage_failure(RecordingStorageOperation::RemovePiezoSpool, error))
     }
 
     fn discard_incomplete_output(
@@ -5824,7 +5801,9 @@ mod tests {
     ) -> Result<&FinalizationError, Box<dyn std::error::Error>> {
         let source = error
             .downcast_source::<FinalizationError>()
-            .ok_or_else(|| std::io::Error::other(format!("missing finalization source: {error}")))?;
+            .ok_or_else(|| {
+                std::io::Error::other(format!("missing finalization source: {error}"))
+            })?;
         Ok(source)
     }
 
@@ -5845,7 +5824,10 @@ mod tests {
             return Err(std::io::Error::other("expected typed invalid path failure").into());
         };
         assert_eq!(path, "a/../trial.mcap");
-        assert_eq!(source.downcast_ref::<PathError>(), Some(&PathError::ParentComponent));
+        assert_eq!(
+            source.downcast_ref::<PathError>(),
+            Some(&PathError::ParentComponent)
+        );
 
         let unknown_handle_error = storage
             .mark_mcap_incomplete(RecordingStorageHandle::new(999), "missing")
@@ -5895,7 +5877,10 @@ mod tests {
         let finish_error = storage
             .finish_mcap(handle, EPOCH_UNIX_BASE_NS)
             .expect_err("marked incomplete MCAP must fail");
-        assert_eq!(finish_error.operation(), RecordingStorageOperation::FinishMcap);
+        assert_eq!(
+            finish_error.operation(),
+            RecordingStorageOperation::FinishMcap
+        );
         assert!(matches!(
             finish_error.failure(),
             RecordingStorageFailure::McapMarkedIncomplete { reason }
@@ -5942,10 +5927,7 @@ mod tests {
             RecordingStorageOperation::PreservePiezoSpool
         );
         let preserve_finalization = finalization_source(&preserve_error)?;
-        assert_eq!(
-            preserve_finalization.stage,
-            FinalizationStage::SyncArtifact
-        );
+        assert_eq!(preserve_finalization.stage, FinalizationStage::SyncArtifact);
         assert!(matches!(
             &preserve_finalization.cause,
             Some(StorageError::Io {
@@ -6083,17 +6065,17 @@ mod tests {
     fn raw_storage_receipts_return_typed_failures_and_preserve_sources()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut storage = VfsRecordingStorage::new()?;
-        let missing = storage.finish_raw(
-            RecordingStorageHandle::new(555),
-            None,
-            EPOCH_UNIX_BASE_NS,
-        );
+        let missing =
+            storage.finish_raw(RecordingStorageHandle::new(555), None, EPOCH_UNIX_BASE_NS);
         assert!(!missing.complete);
         let missing_failure = missing
             .failure
             .as_ref()
             .ok_or_else(|| std::io::Error::other("missing unknown-handle failure"))?;
-        assert_eq!(missing_failure.operation(), RecordingStorageOperation::FinishRaw);
+        assert_eq!(
+            missing_failure.operation(),
+            RecordingStorageOperation::FinishRaw
+        );
         assert!(matches!(
             missing_failure.failure(),
             RecordingStorageFailure::UnknownHandle { handle: missing }
@@ -6128,10 +6110,7 @@ mod tests {
         ));
         let repeated = storage.finish_raw(handle, None, EPOCH_UNIX_BASE_NS);
         assert!(matches!(
-            repeated
-                .failure
-                .as_ref()
-                .map(|error| error.failure()),
+            repeated.failure.as_ref().map(|error| error.failure()),
             Some(RecordingStorageFailure::RawRecordingFinalized)
         ));
 

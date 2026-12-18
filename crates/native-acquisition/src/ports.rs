@@ -741,7 +741,10 @@ pub struct RecordingStorageError {
 }
 
 impl RecordingStorageError {
-    pub const fn new(operation: RecordingStorageOperation, failure: RecordingStorageFailure) -> Self {
+    pub const fn new(
+        operation: RecordingStorageOperation,
+        failure: RecordingStorageFailure,
+    ) -> Self {
         Self { operation, failure }
     }
 
@@ -1002,7 +1005,10 @@ mod tests {
             RecordingStorageOperation::RemovePiezoSpool
         );
         assert_eq!(error.operation().name(), "remove_piezo_spool");
-        assert_eq!(error.to_string(), "remove_piezo_spool failed: storage leaf 41");
+        assert_eq!(
+            error.to_string(),
+            "remove_piezo_spool failed: storage leaf 41"
+        );
         let failure = std::error::Error::source(&error)
             .and_then(|source| source.downcast_ref::<RecordingStorageFailure>())
             .ok_or_else(|| std::io::Error::other("missing failure source"))?;
@@ -1036,7 +1042,10 @@ mod tests {
             .failure
             .as_ref()
             .ok_or_else(|| std::io::Error::other("missing receipt failure"))?;
-        assert_eq!(receipt_failure.operation(), RecordingStorageOperation::FinishRaw);
+        assert_eq!(
+            receipt_failure.operation(),
+            RecordingStorageOperation::FinishRaw
+        );
         assert!(matches!(
             receipt_failure.failure(),
             RecordingStorageFailure::RawRecordingAborted {
@@ -1094,7 +1103,10 @@ mod tests {
             RecordingStorageFailure::Finalization { source }
                 if source.downcast_ref::<CleanupLeaf>() == Some(&cleanup_leaf)
         ));
-        assert_eq!(combined.downcast_source::<StorageLeaf>(), Some(&primary_leaf));
+        assert_eq!(
+            combined.downcast_source::<StorageLeaf>(),
+            Some(&primary_leaf)
+        );
         Ok(())
     }
 }

@@ -1,9 +1,9 @@
+#[cfg(test)]
+use std::{error::Error, fmt};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-#[cfg(test)]
-use std::{error::Error, fmt};
 
 use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::{recording_context, wire};
@@ -41,8 +41,12 @@ use super::{
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RecordingStartQueueError {
-    Configuration { source: RecordingConfigurationError },
-    Queue { source: native_acquisition::QueueError },
+    Configuration {
+        source: RecordingConfigurationError,
+    },
+    Queue {
+        source: native_acquisition::QueueError,
+    },
 }
 
 #[cfg(test)]

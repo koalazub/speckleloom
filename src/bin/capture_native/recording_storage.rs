@@ -23,7 +23,9 @@ use native_raw_evt3::{
     SensorGeometry, SourceIdentity, SourceKind, SourceModel,
 };
 use native_recording::NativeRecorder;
-use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch};
+use native_stream_types::{
+    NativeBatch, NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch,
+};
 use prophesee_events::raw_evt3::{
     DerivationOptions, checkpoint_sidecar_path, derive_raw_evt3_container_with_piezo,
 };
@@ -411,7 +413,11 @@ fn parse_storage_path(
     operation: RecordingStorageOperation,
 ) -> Result<PathBuf, RecordingStorageError> {
     if value.is_empty() {
-        return Err(invalid_path_error(operation, value, StoragePathError::Empty));
+        return Err(invalid_path_error(
+            operation,
+            value,
+            StoragePathError::Empty,
+        ));
     }
     let path = PathBuf::from(value);
     if path
@@ -505,10 +511,7 @@ impl fmt::Display for ProductionStorageStateError {
 
 impl std::error::Error for ProductionStorageStateError {}
 
-fn finalization_error<E>(
-    operation: RecordingStorageOperation,
-    source: E,
-) -> RecordingStorageError
+fn finalization_error<E>(operation: RecordingStorageOperation, source: E) -> RecordingStorageError
 where
     E: std::error::Error + Send + Sync + 'static,
 {
@@ -576,10 +579,7 @@ impl ProductionRecordingStorage {
         operation: RecordingStorageOperation,
     ) -> Result<&mut StoredRecording, RecordingStorageError> {
         self.recordings.get_mut(&handle.raw()).ok_or_else(|| {
-            RecordingStorageError::new(
-                operation,
-                RecordingStorageFailure::UnknownHandle { handle },
-            )
+            RecordingStorageError::new(operation, RecordingStorageFailure::UnknownHandle { handle })
         })
     }
 
@@ -689,7 +689,9 @@ impl ProductionRecordingStorage {
             &DerivationOptions::default(),
             spool_for_derivation,
         )
-        .map_err(|source| finalization_error(RecordingStorageOperation::DeriveMcapFromRaw, source))?;
+        .map_err(|source| {
+            finalization_error(RecordingStorageOperation::DeriveMcapFromRaw, source)
+        })?;
         let receipt = McapStorageReceipt {
             events_written: report.event_count,
             triggers_written: report.trigger_count,
@@ -723,9 +725,8 @@ fn discard_incomplete_output_for_path(path: &Path) -> Result<(), RecordingStorag
 }
 
 fn remove_piezo_spool_for_path(path: &Path) -> Result<(), RecordingStorageError> {
-    remove_piezo_spool_file(path).map_err(|source| {
-        finalization_error(RecordingStorageOperation::RemovePiezoSpool, source)
-    })
+    remove_piezo_spool_file(path)
+        .map_err(|source| finalization_error(RecordingStorageOperation::RemovePiezoSpool, source))
 }
 
 pub(super) fn recover_derived_mcap_paths(
@@ -811,8 +812,9 @@ impl RecordingStorage for ProductionRecordingStorage {
             evt3_state: None,
         })
         .map_err(|source| finalization_error(RecordingStorageOperation::CreateRecording, source))?;
-        let raw = RawEvt3Writer::create(&spec_path, spec, RawEvt3PoolConfig::default())
-            .map_err(|source| finalization_error(RecordingStorageOperation::CreateRecording, source))?;
+        let raw = RawEvt3Writer::create(&spec_path, spec, RawEvt3PoolConfig::default()).map_err(
+            |source| finalization_error(RecordingStorageOperation::CreateRecording, source),
+        )?;
         let status_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let mcap = match NativeRecorder::start_with_notifications_classified(
             &recording_path,
@@ -879,9 +881,7 @@ impl RecordingStorage for ProductionRecordingStorage {
             })?;
         record.raw_blocks_admitted = record.raw_blocks_admitted.saturating_add(1);
         record.raw_blocks_written = record.raw_blocks_written.saturating_add(1);
-        record.raw_bytes_written = record
-            .raw_bytes_written
-            .saturating_add(bytes.len() as u64);
+        record.raw_bytes_written = record.raw_bytes_written.saturating_add(bytes.len() as u64);
         Ok(())
     }
 
@@ -926,9 +926,7 @@ impl RecordingStorage for ProductionRecordingStorage {
                 reason.clone(),
             )),
         };
-        record.raw_blocks_admitted = record
-            .raw_blocks_admitted
-            .max(receipt.blocks_accepted);
+        record.raw_blocks_admitted = record.raw_blocks_admitted.max(receipt.blocks_accepted);
         record.raw_blocks_written = receipt.blocks_written;
         record.raw_bytes_written = receipt.payload_bytes_written;
         let failure = match abort {
@@ -1001,10 +999,7 @@ impl RecordingStorage for ProductionRecordingStorage {
         handle: RecordingStorageHandle,
         reason: &str,
     ) -> Result<(), RecordingStorageError> {
-        let record = self.recording_mut(
-            handle,
-            RecordingStorageOperation::MarkMcapIncomplete,
-        )?;
+        let record = self.recording_mut(handle, RecordingStorageOperation::MarkMcapIncomplete)?;
         if let Some(recorder) = record.mcap.as_mut() {
             recorder.mark_incomplete(reason.to_owned());
         }
@@ -1047,9 +1042,7 @@ impl RecordingStorage for ProductionRecordingStorage {
         let finalization = recorder.finalize();
         let receipt = finalization
             .result
-            .map_err(|source| {
-                finalization_error(RecordingStorageOperation::FinishMcap, source)
-            })?;
+            .map_err(|source| finalization_error(RecordingStorageOperation::FinishMcap, source))?;
         Ok(McapStorageReceipt {
             events_written: receipt.events_written,
             triggers_written: receipt.triggers_written,
@@ -1112,12 +1105,9 @@ impl RecordingStorage for ProductionRecordingStorage {
                 RecordingStorageFailure::PiezoSpoolNotOpen,
             ));
         };
-        writer
-            .finish()
-            .map(|_| ())
-            .map_err(|source| {
-                finalization_error(RecordingStorageOperation::FinishPiezoSpool, source)
-            })
+        writer.finish().map(|_| ()).map_err(|source| {
+            finalization_error(RecordingStorageOperation::FinishPiezoSpool, source)
+        })
     }
 
     fn preserve_piezo_spool(
@@ -1156,10 +1146,7 @@ impl RecordingStorage for ProductionRecordingStorage {
     }
 
     fn remove_piezo_spool(&mut self, recording_path: &str) -> Result<(), RecordingStorageError> {
-        let path = parse_storage_path(
-            recording_path,
-            RecordingStorageOperation::RemovePiezoSpool,
-        )?;
+        let path = parse_storage_path(recording_path, RecordingStorageOperation::RemovePiezoSpool)?;
         remove_piezo_spool_for_path(&path)
     }
 

@@ -1081,8 +1081,8 @@ pub(super) fn write_output_packet(
     let initial_deadline = Instant::now() + timeout;
     let mut offset = 0;
     while offset < packet.len() {
-        let remaining = write_deadline_or_io(bus, initial_deadline)?
-            .saturating_duration_since(Instant::now());
+        let remaining =
+            write_deadline_or_io(bus, initial_deadline)?.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -1201,10 +1201,8 @@ pub(super) fn diagnostics_packet(
         .zip(stats.preview.applied_settings.as_ref())
         .map(|(applied, settings)| applied.diagnostic_report(settings));
     let representative_window = representative_window_report(&stats.acquisition.rate_window);
-    let queue_bytes =
-        u64::try_from(stats.visualization.queue_bytes).map_err(|source| {
-            OutputError::DiagnosticsQueueBytesOverflow { source }
-        })?;
+    let queue_bytes = u64::try_from(stats.visualization.queue_bytes)
+        .map_err(|source| OutputError::DiagnosticsQueueBytesOverflow { source })?;
     capture_protocol_core::encode_diagnostics(&capture_protocol_core::DiagnosticsReport {
         session_generation,
         diagnostic_sequence,
@@ -1434,14 +1432,12 @@ mod tests {
     }
 
     #[test]
-    fn protocol_packet_encode_errors_preserve_packet_context_and_protocol_source(
-    ) -> Result<(), Box<dyn Error>> {
+    fn protocol_packet_encode_errors_preserve_packet_context_and_protocol_source()
+    -> Result<(), Box<dyn Error>> {
         let oversized = "x".repeat(capture_protocol_core::MAX_ENVELOPE_BYTES + 1024);
         let error = match error_packet(DiagnosticCategory::RecordingStop, &oversized) {
             Ok(_) => {
-                return Err(
-                    io::Error::other("oversized error packet unexpectedly encoded").into(),
-                );
+                return Err(io::Error::other("oversized error packet unexpectedly encoded").into());
             }
             Err(error) => error,
         };
@@ -1477,8 +1473,8 @@ mod tests {
     }
 
     #[test]
-    fn configuration_encode_errors_preserve_configuration_source_and_context(
-    ) -> Result<(), Box<dyn Error>> {
+    fn configuration_encode_errors_preserve_configuration_source_and_context()
+    -> Result<(), Box<dyn Error>> {
         let state = invalid_configuration_state();
         let error = match configuration_state_packet(&state) {
             Ok(_) => {
@@ -1499,7 +1495,9 @@ mod tests {
         }
         assert_eq!(
             configuration_encoding_source(&error),
-            Some(&configuration::ConfigurationError::InvalidMaskLength("x_mask"))
+            Some(&configuration::ConfigurationError::InvalidMaskLength(
+                "x_mask"
+            ))
         );
 
         let mut capabilities = match crate::native_configuration::evk4_capabilities() {
@@ -1534,15 +1532,13 @@ mod tests {
     }
 
     #[test]
-    fn publish_configuration_state_encode_failure_latches_typed_report(
-    ) -> Result<(), Box<dyn Error>> {
+    fn publish_configuration_state_encode_failure_latches_typed_report()
+    -> Result<(), Box<dyn Error>> {
         let bus = OutputBus::default();
         let state = invalid_configuration_state();
         let error = match publish_configuration_state(&bus, &state) {
             Ok(()) => {
-                return Err(
-                    io::Error::other("invalid configuration state was published").into(),
-                );
+                return Err(io::Error::other("invalid configuration state was published").into());
             }
             Err(error) => error,
         };
@@ -1564,7 +1560,9 @@ mod tests {
                 assert_eq!(reason, error);
                 assert_eq!(
                     configuration_encoding_source(&reason),
-                    Some(&configuration::ConfigurationError::InvalidMaskLength("x_mask"))
+                    Some(&configuration::ConfigurationError::InvalidMaskLength(
+                        "x_mask"
+                    ))
                 );
             }
             other => {
@@ -1579,8 +1577,8 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_failure_category_returns_typed_error_and_latches_original_category(
-    ) -> Result<(), Box<dyn Error>> {
+    fn unsupported_failure_category_returns_typed_error_and_latches_original_category()
+    -> Result<(), Box<dyn Error>> {
         let bus = OutputBus::default();
         let category = DiagnosticCategory::Other("future_failure".into());
         let error = match bus.publish_recording_failure(category.clone(), "future failure") {
@@ -1609,9 +1607,7 @@ mod tests {
                 }
             },
             None => {
-                return Err(
-                    io::Error::other("unsupported category error lost its source").into(),
-                );
+                return Err(io::Error::other("unsupported category error lost its source").into());
             }
         }
         match bus.output_failure() {
@@ -1634,16 +1630,12 @@ mod tests {
         match bus.lock_state().core.output_failure().cloned() {
             Some(native_acquisition::OutputFailure::Write { detail }) => {
                 assert!(detail.contains("future_failure"), "{detail}");
-                assert!(
-                    detail.contains("has no core failure category"),
-                    "{detail}"
-                );
+                assert!(detail.contains("has no core failure category"), "{detail}");
             }
             other => {
-                return Err(io::Error::other(format!(
-                    "unexpected core output failure {other:?}"
-                ))
-                .into());
+                return Err(
+                    io::Error::other(format!("unexpected core output failure {other:?}")).into(),
+                );
             }
         }
         let known_other = DiagnosticCategory::Other("recording_stop".into());
@@ -1659,17 +1651,13 @@ mod tests {
         );
 
         let routed_bus = OutputBus::default();
-        routed_bus.publish_error(
-            DiagnosticCategory::Other("future_failure".into()),
-            "routed",
-        );
+        routed_bus.publish_error(DiagnosticCategory::Other("future_failure".into()), "routed");
         let packet = match routed_bus.wait_next_timeout(Duration::ZERO) {
             Some(OutputItem::Packet(packet)) => packet,
             _ => {
-                return Err(io::Error::other(
-                    "unknown category error packet was not published",
-                )
-                .into());
+                return Err(
+                    io::Error::other("unknown category error packet was not published").into(),
+                );
             }
         };
         let envelope = crate::wire::size_prefixed_root_as_envelope(&packet)?;
@@ -1686,12 +1674,10 @@ mod tests {
     }
 
     #[test]
-    fn recording_failure_publish_closed_latches_typed_report(
-    ) -> Result<(), Box<dyn Error>> {
+    fn recording_failure_publish_closed_latches_typed_report() -> Result<(), Box<dyn Error>> {
         let bus = OutputBus::default();
         bus.close();
-        let error = match bus.publish_recording_failure(DiagnosticCategory::RecordingStop, "stop")
-        {
+        let error = match bus.publish_recording_failure(DiagnosticCategory::RecordingStop, "stop") {
             Ok(()) => {
                 return Err(io::Error::other("closed output accepted recording failure").into());
             }
@@ -1727,8 +1713,8 @@ mod tests {
     }
 
     #[test]
-    fn clock_boundary_failures_are_typed_and_latch_without_silent_fallback(
-    ) -> Result<(), Box<dyn Error>> {
+    fn clock_boundary_failures_are_typed_and_latch_without_silent_fallback()
+    -> Result<(), Box<dyn Error>> {
         let earlier = Instant::now();
         let later = earlier + Duration::from_secs(60);
         assert!(matches!(
@@ -1737,9 +1723,7 @@ mod tests {
         ));
         let overflow = match duration_nanoseconds(Duration::from_secs(u64::MAX)) {
             Ok(_) => {
-                return Err(
-                    io::Error::other("oversized duration fit in u64 nanoseconds").into(),
-                );
+                return Err(io::Error::other("oversized duration fit in u64 nanoseconds").into());
             }
             Err(error) => error,
         };
@@ -1812,17 +1796,15 @@ mod tests {
     }
 
     #[test]
-    fn publish_critical_failure_latches_typed_operation_and_preserves_first_cause(
-    ) -> Result<(), Box<dyn Error>> {
+    fn publish_critical_failure_latches_typed_operation_and_preserves_first_cause()
+    -> Result<(), Box<dyn Error>> {
         let bus = OutputBus::default();
         for _ in 0..crate::OUTPUT_CONTROL_LIMIT {
             bus.publish_critical(vec![1])?;
         }
         let error = match bus.publish_critical(vec![2]) {
             Ok(()) => {
-                return Err(
-                    io::Error::other("saturated output accepted critical packet").into(),
-                );
+                return Err(io::Error::other("saturated output accepted critical packet").into());
             }
             Err(error) => error,
         };

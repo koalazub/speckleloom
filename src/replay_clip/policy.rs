@@ -203,8 +203,9 @@ impl fmt::Display for ClipError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => formatter.write_str("clip export was cancelled"),
-            Self::InvalidWindow => formatter
-                .write_str("end_sensor_time_us_exclusive must be greater than start"),
+            Self::InvalidWindow => {
+                formatter.write_str("end_sensor_time_us_exclusive must be greater than start")
+            }
             Self::MissingFilter => {
                 formatter.write_str("filtered exports require at least one explicit filter")
             }
@@ -216,18 +217,15 @@ impl fmt::Display for ClipError {
                 formatter.write_str("no bounded metadata space remains for clip provenance")
             }
             Self::MissingSummary => formatter.write_str("MCAP summary is missing"),
-            Self::MissingBenchMetadata => {
-                formatter.write_str("MCAP input has no bench metadata")
-            }
+            Self::MissingBenchMetadata => formatter.write_str("MCAP input has no bench metadata"),
             Self::MissingRunStatsMetadata => {
                 formatter.write_str("MCAP input has no run_stats metadata")
             }
             Self::MissingDeviceAttachment => {
                 formatter.write_str("MCAP is missing its device attachment")
             }
-            Self::SourceChanged => formatter.write_str(
-                "MCAP input changed during clip export; refusing to publish the clip",
-            ),
+            Self::SourceChanged => formatter
+                .write_str("MCAP input changed during clip export; refusing to publish the clip"),
             Self::SystemClock { source } => write!(formatter, "system clock is invalid: {source}"),
             Self::TimestampOutOfRange { source } => write!(
                 formatter,
@@ -317,7 +315,9 @@ impl std::error::Error for ClipError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::SystemClock { source } => Some(source),
-            Self::TimestampOutOfRange { source } | Self::EvbTimestampDelta { source } => Some(source),
+            Self::TimestampOutOfRange { source } | Self::EvbTimestampDelta { source } => {
+                Some(source)
+            }
             Self::FilterPipeline { source } | Self::FilterApply { source } => Some(source),
             Self::OpenReplaySource { source } | Self::ReplayRead { source } => Some(source),
             Self::InvalidDeviceAttachment { source } => Some(source),

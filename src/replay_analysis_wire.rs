@@ -1107,8 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_decode_errors_preserve_typed_sources()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn filter_decode_errors_preserve_typed_sources() -> Result<(), Box<dyn std::error::Error>> {
         let unknown = capture_protocol_core::UnknownWireEnum {
             enum_name: "ReplayFilterKind",
             raw: 250,
@@ -1188,8 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn receipt_decode_errors_preserve_typed_sources()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn receipt_decode_errors_preserve_typed_sources() -> Result<(), Box<dyn std::error::Error>> {
         let unknown = capture_protocol_core::UnknownWireEnum {
             enum_name: "ClipExportMode",
             raw: 250,

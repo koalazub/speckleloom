@@ -6,7 +6,7 @@ mod storage;
 mod storage_fault_tests;
 
 use configuration::{ValidatedRecordingConfiguration, configuration_retained_bytes};
-use storage::{RecordingFile, RecordingStorage, RealRecordingStorage};
+use storage::{RealRecordingStorage, RecordingFile, RecordingStorage};
 
 use std::{
     borrow::Cow,
@@ -164,7 +164,9 @@ impl Display for AdmittedPayloadKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NativeRecordingAdmissionError {
-    #[error("native MCAP recording overflow: {payload} owns {batch_bytes} bytes and needs {index_increase} additional index/finalization bytes with {queue_bytes} of {queue_capacity_bytes} queue bytes retained; admission rejected before the 32 MiB reservation budget")]
+    #[error(
+        "native MCAP recording overflow: {payload} owns {batch_bytes} bytes and needs {index_increase} additional index/finalization bytes with {queue_bytes} of {queue_capacity_bytes} queue bytes retained; admission rejected before the 32 MiB reservation budget"
+    )]
     QueueOverflow {
         payload: AdmittedPayloadKind,
         batch_bytes: usize,
@@ -235,7 +237,9 @@ pub enum NativeRecordingStartupError {
 pub enum NativeRecordingFailureCause {
     Admission(NativeRecordingAdmissionError),
     State(NativeRecordingStateError),
-    Incomplete { reason: IncompleteRecordingReason },
+    Incomplete {
+        reason: IncompleteRecordingReason,
+    },
     Writer {
         message: String,
         source: Option<Arc<NativeRecordingWriterError>>,
@@ -254,19 +258,13 @@ impl NativeRecordingFailureCause {
 
     fn error_source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Admission(source) => {
-                Some(source as &(dyn std::error::Error + 'static))
-            }
+            Self::Admission(source) => Some(source as &(dyn std::error::Error + 'static)),
             Self::State(source) => Some(source as &(dyn std::error::Error + 'static)),
-            Self::Incomplete { reason } => {
-                Some(reason as &(dyn std::error::Error + 'static))
-            }
+            Self::Incomplete { reason } => Some(reason as &(dyn std::error::Error + 'static)),
             Self::Writer {
                 source, cleanup, ..
             } => match source {
-                Some(source) => {
-                    Some(source.as_ref() as &(dyn std::error::Error + 'static))
-                }
+                Some(source) => Some(source.as_ref() as &(dyn std::error::Error + 'static)),
                 None => cleanup
                     .as_ref()
                     .map(|cleanup| cleanup as &(dyn std::error::Error + 'static)),
@@ -597,23 +595,15 @@ impl Display for NativeRecordingError {
 impl std::error::Error for NativeRecordingError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Admission { source, .. } => {
-                Some(source as &(dyn std::error::Error + 'static))
-            }
+            Self::Admission { source, .. } => Some(source as &(dyn std::error::Error + 'static)),
             Self::State { source, .. } => Some(source as &(dyn std::error::Error + 'static)),
             Self::Writer { source, .. } => source.error_source(),
-            Self::Startup { source, .. } => {
-                Some(source as &(dyn std::error::Error + 'static))
-            }
+            Self::Startup { source, .. } => Some(source as &(dyn std::error::Error + 'static)),
             Self::StartupWorker { source, .. } => {
                 Some(source.as_ref() as &(dyn std::error::Error + 'static))
             }
-            Self::Configuration(source) => {
-                Some(source as &(dyn std::error::Error + 'static))
-            }
-            Self::DeviceGeometry(source) => {
-                Some(source as &(dyn std::error::Error + 'static))
-            }
+            Self::Configuration(source) => Some(source as &(dyn std::error::Error + 'static)),
+            Self::DeviceGeometry(source) => Some(source as &(dyn std::error::Error + 'static)),
             Self::CreateFile { source, .. } | Self::InspectFile { source, .. } => {
                 Some(source as &(dyn std::error::Error + 'static))
             }
@@ -825,7 +815,9 @@ impl Display for NativeRecordingFinalizeError {
             | Self::WriterFailed { message, .. }
             | Self::FinalizationFailed { message, .. } => formatter.write_str(message),
             Self::WriterPanicked => formatter.write_str("native MCAP writer thread panicked"),
-            Self::WriterHandleMissing => formatter.write_str("native MCAP writer handle is missing"),
+            Self::WriterHandleMissing => {
+                formatter.write_str("native MCAP writer handle is missing")
+            }
         }
     }
 }
@@ -833,21 +825,15 @@ impl Display for NativeRecordingFinalizeError {
 impl std::error::Error for NativeRecordingFinalizeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Incomplete { reason } => {
-                Some(reason as &(dyn std::error::Error + 'static))
-            }
-            Self::Failed { source, .. } => source
-                .as_deref()
-                .and_then(|cause| cause.error_source()),
+            Self::Incomplete { reason } => Some(reason as &(dyn std::error::Error + 'static)),
+            Self::Failed { source, .. } => source.as_deref().and_then(|cause| cause.error_source()),
             Self::WriterFailed { source, .. } => {
                 Some(source.as_ref() as &(dyn std::error::Error + 'static))
             }
             Self::FinalizationFailed {
                 cleanup, source, ..
             } => match source {
-                Some(source) => {
-                    Some(source.as_ref() as &(dyn std::error::Error + 'static))
-                }
+                Some(source) => Some(source.as_ref() as &(dyn std::error::Error + 'static)),
                 None => Some(cleanup as &(dyn std::error::Error + 'static)),
             },
             Self::WriterPanicked | Self::WriterHandleMissing => None,
@@ -1064,9 +1050,7 @@ impl SharedState {
 
     fn failure(&self) -> Option<(&NativeRecordingFailureCause, &str)> {
         match &self.lifecycle {
-            RecordingLifecycle::Failed {
-                cause, message, ..
-            } => Some((cause, message.as_str())),
+            RecordingLifecycle::Failed { cause, message, .. } => Some((cause, message.as_str())),
             RecordingLifecycle::Starting
             | RecordingLifecycle::Recording
             | RecordingLifecycle::Flushing
@@ -1548,12 +1532,13 @@ impl NativeRecorder {
             .checked_sub(queue_storage_bytes)
             .filter(|capacity| *capacity >= MIN_ADMITTED_BATCH_BYTES)
             .ok_or(NativeRecordingError::NoQueueRoom)?;
-        let file = storage
-            .create_output(path)
-            .map_err(|source| NativeRecordingError::CreateFile {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        let file =
+            storage
+                .create_output(path)
+                .map_err(|source| NativeRecordingError::CreateFile {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
         if let Err(error) = storage.begin_completion_markers(path) {
             drop(file);
             return Err(failed_start_error(
@@ -1723,7 +1708,12 @@ impl NativeRecorder {
         let reason = IncompleteRecordingReason::new(reason);
         let message = reason.to_string();
         let cause = NativeRecordingFailureCause::Incomplete { reason };
-        let _latched = latch_failure(&self.shared, FailureOrigin::MarkedIncomplete, cause, message);
+        let _latched = latch_failure(
+            &self.shared,
+            FailureOrigin::MarkedIncomplete,
+            cause,
+            message,
+        );
     }
 
     pub fn finish(self) -> Result<NativeRecordingReceipt, NativeRecordingFinalizeError> {
@@ -2230,9 +2220,7 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
     }
     drop(directory);
     let completion_failed = lock_shared(&shared).error().is_some();
-    if !completion_failed
-        && let Err(source) = storage.finish_completion_markers(&path)
-    {
+    if !completion_failed && let Err(source) = storage.finish_completion_markers(&path) {
         let error = Arc::new(NativeRecordingWriterError::CompletionMarker { source });
         let message = latch_writer_error(&shared, Arc::clone(&error));
         return Err(WriterFailure {
@@ -2983,7 +2971,10 @@ fn latch_failure(
     error
 }
 
-fn latch_writer_error(shared: &Arc<SharedRecording>, error: Arc<NativeRecordingWriterError>) -> String {
+fn latch_writer_error(
+    shared: &Arc<SharedRecording>,
+    error: Arc<NativeRecordingWriterError>,
+) -> String {
     let message = error.to_string();
     let cause = NativeRecordingFailureCause::Writer {
         message: message.clone(),
@@ -3029,13 +3020,11 @@ fn finalize_error_cause(error: &NativeRecordingFinalizeError) -> NativeRecording
             source: Some(Arc::new(NativeRecordingWriterError::WriterThreadPanicked)),
             cleanup: None,
         },
-        NativeRecordingFinalizeError::WriterHandleMissing => {
-            NativeRecordingFailureCause::Writer {
-                message: error.to_string(),
-                source: Some(Arc::new(NativeRecordingWriterError::WriterHandleMissing)),
-                cleanup: None,
-            }
-        }
+        NativeRecordingFinalizeError::WriterHandleMissing => NativeRecordingFailureCause::Writer {
+            message: error.to_string(),
+            source: Some(Arc::new(NativeRecordingWriterError::WriterHandleMissing)),
+            cleanup: None,
+        },
     }
 }
 
@@ -3635,9 +3624,7 @@ mod tests {
                 ));
             }
             other => {
-                return Err(test_error(format!(
-                    "unexpected finalize error {other:?}"
-                )));
+                return Err(test_error(format!("unexpected finalize error {other:?}")));
             }
         }
         assert_eq!(finish_error.to_string(), failure_message);
@@ -3894,9 +3881,7 @@ mod tests {
             }
         };
         let NativeRecordingFinalizeError::WriterFailed { source, .. } = error else {
-            return Err(test_error(format!(
-                "unexpected finalize result {error:?}"
-            )));
+            return Err(test_error(format!("unexpected finalize result {error:?}")));
         };
         assert!(
             matches!(
@@ -4248,15 +4233,24 @@ mod tests {
             Some("stats failure".to_owned())
         );
         assert_eq!(
-            cleanup.flush_error.as_ref().map(NativeRecordingCleanupError::operation),
+            cleanup
+                .flush_error
+                .as_ref()
+                .map(NativeRecordingCleanupError::operation),
             Some(NativeRecordingCleanupOperation::Flush)
         );
         assert_eq!(
-            cleanup.sync_error.as_ref().map(NativeRecordingCleanupError::operation),
+            cleanup
+                .sync_error
+                .as_ref()
+                .map(NativeRecordingCleanupError::operation),
             Some(NativeRecordingCleanupOperation::Sync)
         );
         assert_eq!(
-            cleanup.stats_error.as_ref().map(NativeRecordingCleanupError::operation),
+            cleanup
+                .stats_error
+                .as_ref()
+                .map(NativeRecordingCleanupError::operation),
             Some(NativeRecordingCleanupOperation::InspectStats)
         );
         assert_eq!(

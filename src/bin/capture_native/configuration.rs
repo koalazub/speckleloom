@@ -1,8 +1,4 @@
-use std::{
-    error::Error,
-    fmt,
-    sync::Mutex,
-};
+use std::{error::Error, fmt, sync::Mutex};
 
 use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::{configuration, recording_context, wire};
@@ -470,12 +466,12 @@ pub(super) fn recording_start_configuration(
     context: &recording_context::RecordingContext,
     hot_pixel: HotPixelRecordingEvidence<'_>,
 ) -> Result<NativeRecordingConfiguration, RecordingConfigurationError> {
-    context.validate().map_err(|source| {
-        RecordingConfigurationError::Context {
+    context
+        .validate()
+        .map_err(|source| RecordingConfigurationError::Context {
             stage: RecordingContextStage::Validate,
             source,
-        }
-    })?;
+        })?;
     if recording_requires_reopen {
         return Err(RecordingConfigurationError::ReopenRequired);
     }
@@ -501,12 +497,12 @@ pub(super) fn recording_start_configuration(
     }
     let mut snapshot =
         recording_configuration_snapshot(start_state.as_ref(), capabilities_packet, hot_pixel)?;
-    snapshot
-        .set_recording_context(context)
-        .map_err(|source| RecordingConfigurationError::Context {
+    snapshot.set_recording_context(context).map_err(|source| {
+        RecordingConfigurationError::Context {
             stage: RecordingContextStage::Embed,
             source,
-        })?;
+        }
+    })?;
     Ok(snapshot)
 }
 

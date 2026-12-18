@@ -81,7 +81,8 @@ impl RecordingStorage for RealRecordingStorage {
     }
 
     fn open_directory(&self, path: &Path) -> io::Result<Box<dyn RecordingDirectory>> {
-        File::open(path).map(|file| Box::new(RealRecordingDirectory { file }) as Box<dyn RecordingDirectory>)
+        File::open(path)
+            .map(|file| Box::new(RealRecordingDirectory { file }) as Box<dyn RecordingDirectory>)
     }
 
     fn begin_completion_markers(&self, path: &Path) -> Result<(), CompletionMarkerError> {

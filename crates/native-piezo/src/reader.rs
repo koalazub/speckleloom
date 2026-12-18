@@ -62,7 +62,11 @@ impl Display for PiezoStartError {
                 formatter,
                 "cannot start piezo reader on {port}: cannot start piezo reader thread: {source}"
             ),
-            Self::SpawnLatch { port, source, latch } => write!(
+            Self::SpawnLatch {
+                port,
+                source,
+                latch,
+            } => write!(
                 formatter,
                 "cannot start piezo reader on {port}: cannot start piezo reader thread: {source}; {latch}"
             ),
@@ -108,7 +112,10 @@ impl Display for PiezoShutdownError {
         match self {
             Self::Failed { message, .. } => formatter.write_str(message),
             Self::Phase { source, .. } => {
-                write!(formatter, "cannot clear piezo phase after shutdown: {source}")
+                write!(
+                    formatter,
+                    "cannot clear piezo phase after shutdown: {source}"
+                )
             }
             Self::PhaseLatch { source, latch, .. } => write!(
                 formatter,
@@ -136,8 +143,9 @@ pub(crate) enum PiezoBatchDeliveryError {
 impl Display for PiezoBatchDeliveryError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ConsumerStalled => formatter
-                .write_str("piezo batch consumer stalled; bounded sample channel is full"),
+            Self::ConsumerStalled => {
+                formatter.write_str("piezo batch consumer stalled; bounded sample channel is full")
+            }
             Self::ConsumerDropped => formatter.write_str("piezo batch consumer dropped"),
         }
     }
@@ -204,10 +212,16 @@ impl Display for PiezoReaderError {
             }
             Self::Transition { source, .. } => write!(formatter, "{source}"),
             Self::TransitionLatch { source, latch, .. } => {
-                write!(formatter, "{source}; failed to latch piezo failure: {latch}")
+                write!(
+                    formatter,
+                    "{source}; failed to latch piezo failure: {latch}"
+                )
             }
             Self::LatchFailure { primary, latch, .. } => {
-                write!(formatter, "{primary}; failed to latch piezo failure: {latch}")
+                write!(
+                    formatter,
+                    "{primary}; failed to latch piezo failure: {latch}"
+                )
             }
             Self::BatchDelivery { source, .. } => write!(formatter, "{source}"),
         }

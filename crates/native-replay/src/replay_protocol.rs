@@ -1153,12 +1153,7 @@ fn finish_packet(
     payload_type: wire::Payload,
     payload: WIPOffset<flatbuffers::UnionWIPOffset>,
 ) -> Result<Vec<u8>, ReplayProtocolError> {
-    match replay_wire::encode_replay_packet(
-        builder,
-        payload_type,
-        payload,
-        "protocol packet",
-    ) {
+    match replay_wire::encode_replay_packet(builder, payload_type, payload, "protocol packet") {
         Ok(packet) => Ok(packet),
         Err(error) => Err(ReplayProtocolError::WireRejected {
             context: "replay protocol packet",
@@ -2766,8 +2761,8 @@ mod tests {
     }
 
     #[test]
-    fn replay_packet_rejection_preserves_protocol_source()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn replay_packet_rejection_preserves_protocol_source() -> Result<(), Box<dyn std::error::Error>>
+    {
         let source_path = "a".repeat(capture_protocol_core::MAX_ENVELOPE_BYTES + 1);
         let snapshot = ReplaySnapshot {
             source_path: &source_path,

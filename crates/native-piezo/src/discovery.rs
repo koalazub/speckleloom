@@ -7,15 +7,9 @@ use crate::{PIEZO_USB_PID, PIEZO_USB_VID, RP2040_CDC_PID};
 
 #[derive(Clone, Debug)]
 pub enum PiezoDiscoveryError {
-    Enumerate {
-        source: serialport::Error,
-    },
-    MultipleCandidates {
-        candidates: Vec<String>,
-    },
-    UnconfirmedCandidates {
-        candidates: Vec<String>,
-    },
+    Enumerate { source: serialport::Error },
+    MultipleCandidates { candidates: Vec<String> },
+    UnconfirmedCandidates { candidates: Vec<String> },
 }
 
 impl Display for PiezoDiscoveryError {

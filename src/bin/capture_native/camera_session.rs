@@ -105,7 +105,10 @@ impl std::fmt::Display for NativeWorkerFailure {
             Self::Terminal(failure) => formatter.write_str(failure.message()),
             Self::Output(error) => write!(formatter, "{error}"),
             Self::Configuration(error) => {
-                write!(formatter, "could not reconcile camera configuration: {error}")
+                write!(
+                    formatter,
+                    "could not reconcile camera configuration: {error}"
+                )
             }
             Self::CameraWithReconcile {
                 message, source, ..

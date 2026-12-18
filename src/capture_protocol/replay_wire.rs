@@ -553,7 +553,9 @@ pub(crate) enum ReplayReceiptDecodeError {
 impl std::fmt::Display for ReplayReceiptDecodeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InputIdentity => formatter.write_str("clip receipt is missing its input identity"),
+            Self::InputIdentity => {
+                formatter.write_str("clip receipt is missing its input identity")
+            }
             Self::InputPath => formatter.write_str("clip receipt is missing its input path"),
             Self::OutputPath => formatter.write_str("clip receipt is missing its output path"),
             Self::UnknownClipMode(error) => write!(
@@ -725,7 +727,8 @@ mod tests {
     }
 
     #[test]
-    fn replay_filter_decode_errors_expose_typed_sources() -> Result<(), Box<dyn std::error::Error>> {
+    fn replay_filter_decode_errors_expose_typed_sources() -> Result<(), Box<dyn std::error::Error>>
+    {
         let unknown = UnknownWireEnum {
             enum_name: "ReplayFilterKind",
             raw: 250,
@@ -752,8 +755,8 @@ mod tests {
     }
 
     #[test]
-    fn replay_receipt_decode_errors_expose_typed_sources()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn replay_receipt_decode_errors_expose_typed_sources() -> Result<(), Box<dyn std::error::Error>>
+    {
         let unknown = UnknownWireEnum {
             enum_name: "ClipExportMode",
             raw: 250,
@@ -765,7 +768,10 @@ mod tests {
         );
         let source = std::error::Error::source(&error)
             .ok_or("unknown clip export mode must expose its wire enum source")?;
-        assert_eq!(source.to_string(), "unknown ClipExportMode discriminant 250");
+        assert_eq!(
+            source.to_string(),
+            "unknown ClipExportMode discriminant 250"
+        );
         assert_eq!(source.downcast_ref::<UnknownWireEnum>(), Some(&unknown));
         for source_error in [
             ReplayReceiptDecodeError::InputIdentity,

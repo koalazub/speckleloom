@@ -14,8 +14,8 @@ use crate::format::{
 };
 
 use super::{
-    RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Writer, RawEvt3WriterPhase,
-    create_with_sink_factory, worker::EvidenceSink,
+    RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Writer, RawEvt3WriterPhase, create_with_sink_factory,
+    worker::EvidenceSink,
 };
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);

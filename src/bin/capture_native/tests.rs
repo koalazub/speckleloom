@@ -1,5 +1,4 @@
 use super::*;
-use native_acquisition::RecordingStorage as _;
 use crate::{
     acquisition::{CameraReadProgress, CaptureWorkers},
     camera_configuration::{
@@ -38,6 +37,7 @@ use crate::{
     state::*,
 };
 use capture_protocol_core::{configuration, recording_context, wire};
+use native_acquisition::RecordingStorage as _;
 use native_camera::{
     CameraModelId, NATIVE_TRANSPORT_BUDGET, NativeAcquisitionError, NativeConfigurationCallStatus,
     NativeConfigurationError, NativeConfigurationSubmission, NativeConfigurationTicket,

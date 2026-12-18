@@ -174,10 +174,8 @@ impl ExportHandle {
                                 )
                             }
                             Err(error) => {
-                                let outcome = if matches!(
-                                    &error,
-                                    replay_clip::ClipError::Cancelled
-                                ) {
+                                let outcome = if matches!(&error, replay_clip::ClipError::Cancelled)
+                                {
                                     wire::ReplayAnalysisOutcomeKind::ExportCancelled
                                 } else {
                                     wire::ReplayAnalysisOutcomeKind::ExportFailed

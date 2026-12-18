@@ -1753,9 +1753,7 @@ mod tests {
         let epoch = core
             .begin_raw_recording("trial.mcap", "trial.evt3")
             .expect("recording start");
-        core.note_derived_failure(DerivedOutputFailure::finish(
-            "primary mcap finish failed",
-        ));
+        core.note_derived_failure(DerivedOutputFailure::finish("primary mcap finish failed"));
         assert!(core.runtime().is_requested());
         assert!(core.runtime().raw_is_active());
 

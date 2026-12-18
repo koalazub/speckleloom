@@ -170,9 +170,7 @@ impl std::error::Error for SimulationCause {
             Self::Finalization(error) => Some(error),
             Self::FinalizationViolation(error) => Some(error),
             Self::Acquisition(error) => Some(error),
-            Self::CameraReopen(_)
-            | Self::RecordingStart(_)
-            | Self::LedgerViolation(_) => None,
+            Self::CameraReopen(_) | Self::RecordingStart(_) | Self::LedgerViolation(_) => None,
         }
     }
 }

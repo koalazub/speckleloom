@@ -561,8 +561,8 @@ mod tests {
     }
 
     #[test]
-    fn coalescer_coalesces_in_flight_requests_into_one_successor(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn coalescer_coalesces_in_flight_requests_into_one_successor()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut coalescer = DiagnosticsCoalescerCore::new();
         let start = MonoTime::ZERO;
         coalescer.request(start, DiagnosticsPriority::Coalesced);

@@ -8,10 +8,7 @@ use native_recording::{
 
 use crate::diagnostic_category::DiagnosticCategory;
 
-use super::{
-    camera_configuration::RecordingConfigurationError,
-    output::OutputError,
-};
+use super::{camera_configuration::RecordingConfigurationError, output::OutputError};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,10 +76,7 @@ impl RecordingStartFailure {
         }
     }
 
-    pub(super) fn from_output(
-        kind: RecordingStartFailureKind,
-        source: OutputError,
-    ) -> Self {
+    pub(super) fn from_output(kind: RecordingStartFailureKind, source: OutputError) -> Self {
         Self {
             kind,
             message: source.to_string(),

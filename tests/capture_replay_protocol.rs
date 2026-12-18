@@ -1904,10 +1904,9 @@ fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_componen
             ));
         }
         other => {
-            return Err(format!(
-                "expected ClipError::InvalidDeviceAttachment, got {other:?}"
-            )
-            .into());
+            return Err(
+                format!("expected ClipError::InvalidDeviceAttachment, got {other:?}").into(),
+            );
         }
     }
     let protocol_source = clip_source(&error)?;
@@ -2234,10 +2233,7 @@ impl FaultState {
 fn injected_error(operation: StorageOperation, kind: io::ErrorKind) -> io::Error {
     io::Error::new(
         kind,
-        format!(
-            "injected clip storage failure at {}",
-            operation.label()
-        ),
+        format!("injected clip storage failure at {}", operation.label()),
     )
 }
 
@@ -2291,9 +2287,7 @@ impl Write for FaultFile {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let fault = self.state.borrow_mut().take(StorageOperation::Write);
         match fault {
-            Some(FaultAction::IoError(kind)) => {
-                Err(injected_error(StorageOperation::Write, kind))
-            }
+            Some(FaultAction::IoError(kind)) => Err(injected_error(StorageOperation::Write, kind)),
             Some(FaultAction::CancelAfter) => {
                 let written = self.inner.write(buffer)?;
                 self.state.borrow().trigger_cancel()?;
@@ -2307,9 +2301,7 @@ impl Write for FaultFile {
     fn flush(&mut self) -> io::Result<()> {
         let fault = self.state.borrow_mut().take(StorageOperation::Flush);
         match fault {
-            Some(FaultAction::IoError(kind)) => {
-                Err(injected_error(StorageOperation::Flush, kind))
-            }
+            Some(FaultAction::IoError(kind)) => Err(injected_error(StorageOperation::Flush, kind)),
             Some(FaultAction::CancelAfter) => {
                 self.inner.flush()?;
                 self.state.borrow().trigger_cancel()?;
@@ -2836,7 +2828,10 @@ fn clip_storage_faults_cover_publication_and_cleanup() -> TestResult<()> {
     )?;
     match &error {
         replay_clip::ClipError::CleanupFailed { primary, cleanup } => {
-            assert!(matches!(primary.as_ref(), replay_clip::ClipError::FlushOutput { .. }));
+            assert!(matches!(
+                primary.as_ref(),
+                replay_clip::ClipError::FlushOutput { .. }
+            ));
             match cleanup.as_ref() {
                 replay_clip::ClipError::RemoveCleanupTemporary { source } => {
                     assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
@@ -2865,7 +2860,9 @@ fn clip_storage_faults_cover_publication_and_cleanup() -> TestResult<()> {
     }
     let primary_leaf = clip_source(primary_source)?;
     assert_eq!(
-        primary_leaf.downcast_ref::<io::Error>().map(io::Error::kind),
+        primary_leaf
+            .downcast_ref::<io::Error>()
+            .map(io::Error::kind),
         Some(io::ErrorKind::BrokenPipe)
     );
     assert!(!cleanup_remove_output.exists());
@@ -2904,16 +2901,18 @@ fn clip_storage_faults_cover_publication_and_cleanup() -> TestResult<()> {
     )?;
     match &error {
         replay_clip::ClipError::CleanupFailed { primary, cleanup } => {
-            assert!(matches!(primary.as_ref(), replay_clip::ClipError::FlushOutput { .. }));
+            assert!(matches!(
+                primary.as_ref(),
+                replay_clip::ClipError::FlushOutput { .. }
+            ));
             match cleanup.as_ref() {
                 replay_clip::ClipError::SyncCleanupDirectory { source } => {
                     assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
                 }
                 other => {
-                    return Err(format!(
-                        "expected ClipError::SyncCleanupDirectory, got {other:?}"
-                    )
-                    .into());
+                    return Err(
+                        format!("expected ClipError::SyncCleanupDirectory, got {other:?}").into(),
+                    );
                 }
             }
             assert_eq!(error.to_string(), format!("{primary}; {cleanup}"));

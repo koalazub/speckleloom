@@ -1,9 +1,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     thread,
 };
 
@@ -15,8 +13,8 @@ use native_camera::{
     NativeRawBlockReceipt, NativeRawBlockSink, NativeRawSinkTelemetry,
 };
 use native_raw_evt3::{
-    AdmissionError, HostReceipt, IncompleteReason, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Receipt,
-    RawEvt3Spec, RawEvt3Writer, SinkError,
+    AdmissionError, HostReceipt, IncompleteReason, RawEvt3Outcome, RawEvt3PoolConfig,
+    RawEvt3Receipt, RawEvt3Spec, RawEvt3Writer, SinkError,
 };
 use native_recording::NativeRecordingConfiguration;
 use native_stream_types::{NativeDeviceInfo, PiezoBatch};
