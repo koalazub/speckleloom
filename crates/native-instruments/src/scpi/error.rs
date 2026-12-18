@@ -138,6 +138,12 @@ pub enum InstrumentError {
         message: String,
     },
     Discovery(DiscoveryFailure),
+    InvalidBufferRange {
+        context: &'static str,
+        range_start: usize,
+        range_end: usize,
+        len: usize,
+    },
 }
 
 impl From<DiscoveryFailure> for InstrumentError {
@@ -202,6 +208,15 @@ impl std::fmt::Display for InstrumentError {
                 write!(formatter, "{message}")
             }
             Self::Discovery(failure) => write!(formatter, "{failure}"),
+            Self::InvalidBufferRange {
+                context,
+                range_start,
+                range_end,
+                len,
+            } => write!(
+                formatter,
+                "invalid {context} buffer range {range_start}..{range_end} for {len} bytes"
+            ),
         }
     }
 }

@@ -54,13 +54,20 @@ fn parse_dev_dep_msg_in_header(chunk: &[u8]) -> Result<DevDepMsgInHeader, Instru
     if chunk.len() < USBTMC_HEADER_BYTES {
         return Err(InstrumentError::HeaderTooShort { got: chunk.len() });
     }
-    if chunk[0] != USBTMC_MSG_IN {
+    let message_id = *chunk
+        .first()
+        .ok_or(InstrumentError::HeaderTooShort { got: chunk.len() })?;
+    if message_id != USBTMC_MSG_IN {
         return Err(InstrumentError::MessageIdMismatch {
-            got: chunk[0],
+            got: message_id,
             expected: USBTMC_MSG_IN,
         });
     }
-    let transfer_size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+    let transfer_bytes = chunk
+        .get(4..8)
+        .and_then(|range| range.try_into().ok())
+        .ok_or(InstrumentError::HeaderTooShort { got: chunk.len() })?;
+    let transfer_size = u32::from_le_bytes(transfer_bytes) as usize;
     if transfer_size > MAX_RESPONSE_BYTES {
         return Err(InstrumentError::ResponseTooLarge {
             declared: transfer_size,
@@ -69,7 +76,9 @@ fn parse_dev_dep_msg_in_header(chunk: &[u8]) -> Result<DevDepMsgInHeader, Instru
     }
     Ok(DevDepMsgInHeader {
         transfer_size,
-        eom: chunk[8] & USBTMC_EOM != 0,
+        eom: chunk
+            .get(8)
+            .is_some_and(|attribute| attribute & USBTMC_EOM != 0),
     })
 }
 
@@ -114,9 +123,15 @@ impl UsbtmcLink {
         );
         let mut offset = 0;
         while offset < packet.len() {
+            let remaining = packet.get(offset..).ok_or(InstrumentError::InvalidBufferRange {
+                context: "USBTMC bulk-out packet",
+                range_start: offset,
+                range_end: packet.len(),
+                len: packet.len(),
+            })?;
             let written = self
                 .transport
-                .write_bulk(self.bulk_out, &packet[offset..])
+                .write_bulk(self.bulk_out, remaining)
                 .map_err(|error| match error {
                     InstrumentError::BulkOut { source, .. } => InstrumentError::BulkOut {
                         context: format!(
@@ -158,7 +173,15 @@ impl UsbtmcLink {
             if count == 0 {
                 return Err(InstrumentError::ZeroProgressIn);
             }
-            let header = parse_dev_dep_msg_in_header(&buffer[..count])?;
+            let header_bytes = buffer
+                .get(..count)
+                .ok_or(InstrumentError::InvalidBufferRange {
+                    context: "USBTMC response header",
+                    range_start: 0,
+                    range_end: count,
+                    len: buffer.len(),
+                })?;
+            let header = parse_dev_dep_msg_in_header(header_bytes)?;
             if header.transfer_size > request_bytes {
                 return Err(InstrumentError::SegmentExceedsRequest {
                     declared: header.transfer_size,
@@ -166,9 +189,20 @@ impl UsbtmcLink {
                 });
             }
             let mut segment_len = 0usize;
-            let available = count - USBTMC_HEADER_BYTES;
+            let available = count
+                .checked_sub(USBTMC_HEADER_BYTES)
+                .ok_or(InstrumentError::HeaderTooShort { got: count })?;
             let take = available.min(header.transfer_size);
-            response.extend_from_slice(&buffer[USBTMC_HEADER_BYTES..USBTMC_HEADER_BYTES + take]);
+            let header_end = USBTMC_HEADER_BYTES.saturating_add(take);
+            let body = buffer
+                .get(USBTMC_HEADER_BYTES..header_end)
+                .ok_or(InstrumentError::InvalidBufferRange {
+                    context: "USBTMC response body",
+                    range_start: USBTMC_HEADER_BYTES,
+                    range_end: header_end,
+                    len: buffer.len(),
+                })?;
+            response.extend_from_slice(body);
             segment_len += take;
             while segment_len < header.transfer_size {
                 let count = self.transport.read_bulk(self.bulk_in, &mut buffer)?;
@@ -177,7 +211,13 @@ impl UsbtmcLink {
                 }
                 let remaining = header.transfer_size - segment_len;
                 let take = count.min(remaining);
-                response.extend_from_slice(&buffer[..take]);
+                let segment = buffer.get(..take).ok_or(InstrumentError::InvalidBufferRange {
+                    context: "USBTMC response segment",
+                    range_start: 0,
+                    range_end: take,
+                    len: buffer.len(),
+                })?;
+                response.extend_from_slice(segment);
                 segment_len += take;
             }
             if header.eom {

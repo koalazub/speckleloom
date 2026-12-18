@@ -151,12 +151,12 @@ impl<T: RetainedBytes> LatestSlot<T> {
             }) {
             Ok(result) => result,
             Err(poisoned) => {
-                let (mut state, _timeout) = poisoned.into_inner();
+                let (mut state, timeout) = poisoned.into_inner();
                 state.closed = true;
                 state.pending = None;
                 state.pending_bytes = 0;
                 self.shared.changed.notify_all();
-                (state, ())
+                (state, timeout)
             }
         };
         state.waiting_consumers = state.waiting_consumers.saturating_sub(1);
@@ -188,10 +188,10 @@ impl<T: RetainedBytes> LatestSlot<T> {
         }
     }
 
-    fn recover_poisoned_wait(
+    fn recover_poisoned_wait<'a>(
         &self,
-        poisoned: std::sync::PoisonError<MutexGuard<'_, LatestSlotState<T>>>,
-    ) -> MutexGuard<'_, LatestSlotState<T>> {
+        poisoned: std::sync::PoisonError<MutexGuard<'a, LatestSlotState<T>>>,
+    ) -> MutexGuard<'a, LatestSlotState<T>> {
         let mut state = poisoned.into_inner();
         state.closed = true;
         state.pending = None;

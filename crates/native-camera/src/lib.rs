@@ -3909,7 +3909,7 @@ mod tests {
                 }
                 admitted += 1;
             }
-            let _ = admitted_sender.send(admitted);
+            assert!(admitted_sender.send(admitted).is_ok());
         });
         let admitted = admitted_receiver
             .recv_timeout(Duration::from_secs(5))
@@ -4333,7 +4333,9 @@ mod tests {
         let (returned_sender, returned_receiver) = mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(|| {
-                let _ = updater.update(7);
+                updater
+                    .update(7)
+                    .expect("configuration update must apply");
                 returned_sender.send(()).unwrap();
             });
             assert_eq!(

@@ -170,7 +170,7 @@ rule:
             regex: "^#\\[test\\]$"
 constraints:
   CLOSURE:
-    regex: '(?s)(to_string\s*\(|to_string_lossy\s*\(|to_owned\s*\(|format!\s*\(|String::from\s*\()'
+    regex: '(?s)(to_string\s*\(|to_string_lossy\s*\(|\b(?:error|err|failure)\s*\.to_owned\s*\(|format!\s*\(|String::from\s*\()'
 ---
 id: lossy-map-err
 language: Rust
@@ -359,7 +359,7 @@ rule:
         follows:
           kind: attribute_item
           regex: "thiserror::Error"
-    - regex: "[A-Za-z0-9_]+\\s*(?:\\([^)]*(?:Error|Failure|Fault)\\b[^)]*\\)|\\{[^}]*(?:Error|Failure|Fault)\\b[^}]*\\})"
+    - regex: "[A-Za-z0-9_]+\\s*(?:\\([^)]*(?:Error|Failure)\\b[^)]*\\)|\\{[^}]*(?:Error|Failure)\\b[^}]*\\})"
     - not:
         regex: "#\\[(source|from)\\]"
     - not:

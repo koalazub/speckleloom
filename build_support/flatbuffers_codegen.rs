@@ -69,6 +69,30 @@ fn relative_path(value: &str, field: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn key_slot_mut(
+    values: &mut [Option<String>; 4],
+    key: ContractKey,
+) -> Result<&mut Option<String>, String> {
+    values
+        .get_mut(key.index())
+        .ok_or_else(|| format!("FlatBuffers contract key {} is out of range", key.name()))
+}
+
+fn key_slot(values: &[Option<String>; 4], key: ContractKey) -> Result<&Option<String>, String> {
+    values
+        .get(key.index())
+        .ok_or_else(|| format!("FlatBuffers contract key {} is out of range", key.name()))
+}
+
+fn take_key(values: &mut [Option<String>; 4], key: ContractKey) -> Result<String, String> {
+    let missing = || format!("missing FlatBuffers contract key {}", key.name());
+    values
+        .get_mut(key.index())
+        .ok_or_else(missing)?
+        .take()
+        .ok_or_else(missing)
+}
+
 pub fn parse_contract(contents: &str) -> Result<CodegenContract, String> {
     let mut values: [Option<String>; 4] = std::array::from_fn(|_| None);
     for line in contents.lines().filter(|line| !line.trim().is_empty()) {
@@ -76,35 +100,24 @@ pub fn parse_contract(contents: &str) -> Result<CodegenContract, String> {
             .split_once('=')
             .ok_or("FlatBuffers contract lines must be key=value")?;
         let key = ContractKey::parse(key.trim())?;
-        let slot = &mut values[key.index()];
+        let slot = key_slot_mut(&mut values, key)?;
         if slot.is_some() {
             return Err(format!("duplicate FlatBuffers contract key {}", key.name()));
         }
         *slot = Some(value.trim().to_owned());
     }
     for key in ContractKey::ALL {
-        if values[key.index()].is_none() {
+        if key_slot(&values, key)?.is_none() {
             return Err(format!("missing FlatBuffers contract key {}", key.name()));
         }
     }
-    let version = values[ContractKey::Version.index()]
-        .take()
-        .ok_or("missing FlatBuffers contract version")?;
-    let schema = relative_path(
-        &values[ContractKey::Schema.index()]
-            .take()
-            .ok_or("missing FlatBuffers contract schema")?,
-        "schema",
-    )?;
-    let include_dirs = values[ContractKey::IncludeDirs.index()]
-        .take()
-        .ok_or("missing FlatBuffers contract include_dirs")?
+    let version = take_key(&mut values, ContractKey::Version)?;
+    let schema = relative_path(&take_key(&mut values, ContractKey::Schema)?, "schema")?;
+    let include_dirs = take_key(&mut values, ContractKey::IncludeDirs)?
         .split_whitespace()
         .map(|value| relative_path(value, "include_dirs"))
         .collect::<Result<Vec<_>, _>>()?;
-    let rust_flags = values[ContractKey::RustFlags.index()]
-        .take()
-        .ok_or("missing FlatBuffers contract rust_flags")?
+    let rust_flags = take_key(&mut values, ContractKey::RustFlags)?
         .split_whitespace()
         .map(str::to_owned)
         .collect::<Vec<_>>();

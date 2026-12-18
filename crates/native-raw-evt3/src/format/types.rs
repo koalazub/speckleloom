@@ -257,7 +257,7 @@ impl Evt3InitialState {
             self.previous_msb_t,
             self.previous_lsb_t,
         )
-        .map_err(|source| RawEvt3Error::InvalidTimestampState { source })?;
+        .map_err(RawEvt3Error::InvalidTimestampState)?;
         if self.x >= 1 << 11 || self.y >= 1 << 11 {
             return Err(InitialStateError::CoordinatesOutOfRange.into());
         }

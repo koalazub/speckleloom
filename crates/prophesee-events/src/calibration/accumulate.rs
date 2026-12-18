@@ -105,8 +105,12 @@ pub(crate) fn pixel_count(width: u16, height: u16) -> usize {
 }
 
 pub(crate) fn workspace_bytes(pixels: usize, phases: usize) -> Option<u64> {
-    let pixels = u64::try_from(pixels).ok()?;
-    let phases = u64::try_from(phases).ok()?;
+    let Ok(pixels) = u64::try_from(pixels) else {
+        return None;
+    };
+    let Ok(phases) = u64::try_from(phases) else {
+        return None;
+    };
     pixels.checked_mul(phases)?.checked_mul(PHASE_PIXEL_BYTES)
 }
 

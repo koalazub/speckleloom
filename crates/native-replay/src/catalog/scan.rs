@@ -460,7 +460,7 @@ fn scan_raw_chunks(bytes: &[u8], data_end: usize) -> NativeReplayResult<Vec<RawC
                         "MCAP has more than one DataEnd record".to_owned(),
                     ));
                 }
-                if length != DATA_END_RECORD_BYTES - RECORD_HEADER_BYTES {
+                if usize::try_from(DATA_END_RECORD_BYTES - RECORD_HEADER_BYTES) != Ok(length) {
                     return Err(NativeReplayError::InvalidSource(
                         "MCAP DataEnd record has an invalid length".to_owned(),
                     ));

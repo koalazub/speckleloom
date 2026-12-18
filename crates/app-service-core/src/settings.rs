@@ -12,8 +12,8 @@ const DEFAULT_OUTPUT_DIR: &str = "recordings";
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ShortcutError {
-    #[error("Invalid keystroke \"{source}\". {KEYSTROKE_PARSE_EXPECTED_MESSAGE}")]
-    InvalidKeystroke { source: String },
+    #[error("Invalid keystroke \"{keystroke}\". {KEYSTROKE_PARSE_EXPECTED_MESSAGE}")]
+    InvalidKeystroke { keystroke: String },
     #[error("Enter a shortcut.")]
     EmptyBinding,
     #[error("Add a non-modifier key to the shortcut.")]
@@ -28,6 +28,8 @@ pub enum ShortcutError {
     InvalidEscape { character: char },
     #[error("trailing escape")]
     TrailingEscape,
+    #[error("shortcut slot is unavailable for {action:?}")]
+    ActionSlotUnavailable { action: PlaybackAction },
 }
 
 impl ShortcutError {
@@ -75,7 +77,7 @@ impl ShortcutKey {
 
     pub fn parse(source: &str) -> Result<Self, ShortcutError> {
         let invalid = || ShortcutError::InvalidKeystroke {
-            source: source.to_owned(),
+            keystroke: source.to_owned(),
         };
         let mut modifiers = KeyModifiers::NONE;
         let mut key = None;
@@ -121,7 +123,12 @@ impl ShortcutKey {
                 }
                 continue;
             }
-            if component.len() == 1 && component.as_bytes()[0].is_ascii_uppercase() {
+            if component.len() == 1
+                && component
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|byte| byte.is_ascii_uppercase())
+            {
                 modifiers.shift = true;
                 key_str.make_ascii_lowercase();
             } else {
@@ -398,31 +405,44 @@ pub struct PlaybackShortcuts {
     bindings: [Vec<String>; PLAYBACK_ACTIONS.len()],
 }
 
+const fn default_bindings(action: PlaybackAction) -> &'static [&'static str] {
+    match action {
+        PlaybackAction::TogglePlayback => &["space", "k"],
+        PlaybackAction::SeekBackward => &["left"],
+        PlaybackAction::SeekForward => &["right"],
+        PlaybackAction::SeekBackwardLong => &["j"],
+        PlaybackAction::SeekForwardLong => &["l"],
+        PlaybackAction::StepBackward => &[","],
+        PlaybackAction::StepForward => &["."],
+        PlaybackAction::JumpStart => &["home"],
+        PlaybackAction::JumpEnd => &["end"],
+        PlaybackAction::SpeedDown => &["<"],
+        PlaybackAction::SpeedUp => &[">"],
+        PlaybackAction::ToggleLoop => &["shift-l"],
+        PlaybackAction::SetInPoint => &["i"],
+        PlaybackAction::SetOutPoint => &["o"],
+        PlaybackAction::ClearRange => &["shift-o"],
+    }
+}
+
 impl Default for PlaybackShortcuts {
     fn default() -> Self {
-        let mut bindings = std::array::from_fn(|_| Vec::new());
-        bindings[PlaybackAction::TogglePlayback.index()] = vec!["space".into(), "k".into()];
-        bindings[PlaybackAction::SeekBackward.index()] = vec!["left".into()];
-        bindings[PlaybackAction::SeekForward.index()] = vec!["right".into()];
-        bindings[PlaybackAction::SeekBackwardLong.index()] = vec!["j".into()];
-        bindings[PlaybackAction::SeekForwardLong.index()] = vec!["l".into()];
-        bindings[PlaybackAction::StepBackward.index()] = vec![",".into()];
-        bindings[PlaybackAction::StepForward.index()] = vec![".".into()];
-        bindings[PlaybackAction::JumpStart.index()] = vec!["home".into()];
-        bindings[PlaybackAction::JumpEnd.index()] = vec!["end".into()];
-        bindings[PlaybackAction::SpeedDown.index()] = vec!["<".into()];
-        bindings[PlaybackAction::SpeedUp.index()] = vec![">".into()];
-        bindings[PlaybackAction::ToggleLoop.index()] = vec!["shift-l".into()];
-        bindings[PlaybackAction::SetInPoint.index()] = vec!["i".into()];
-        bindings[PlaybackAction::SetOutPoint.index()] = vec!["o".into()];
-        bindings[PlaybackAction::ClearRange.index()] = vec!["shift-o".into()];
+        let bindings = std::array::from_fn(|index| match PLAYBACK_ACTIONS.get(index).copied() {
+            Some(action) => default_bindings(action)
+                .iter()
+                .map(|binding| (*binding).to_owned())
+                .collect(),
+            None => Vec::new(),
+        });
         Self { bindings }
     }
 }
 
 impl PlaybackShortcuts {
     pub fn bindings(&self, action: PlaybackAction) -> &[String] {
-        &self.bindings[action.index()]
+        self.bindings
+            .get(action.index())
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn set_bindings(
@@ -446,7 +466,10 @@ impl PlaybackShortcuts {
             .into_iter()
             .map(|binding| normalize_binding(&binding))
             .collect::<Result<Vec<_>, _>>()?;
-        self.bindings[action.index()] = normalized;
+        let Some(slot) = self.bindings.get_mut(action.index()) else {
+            return Err(ShortcutError::ActionSlotUnavailable { action });
+        };
+        *slot = normalized;
         Ok(())
     }
 

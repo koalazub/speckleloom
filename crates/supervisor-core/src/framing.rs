@@ -127,8 +127,14 @@ impl FrameDecoder {
                 None => capture_protocol_core::ENVELOPE_PREFIX_BYTES - self.buffer.len(),
             };
             let take = needed.min(remaining.len());
-            self.buffer.extend_from_slice(&remaining[..take]);
-            remaining = &remaining[take..];
+            let Some((head, tail)) = remaining.split_at_checked(take) else {
+                return Err(FramingFault::BufferLimit {
+                    bytes: take,
+                    limit: remaining.len(),
+                });
+            };
+            self.buffer.extend_from_slice(head);
+            remaining = tail;
             if let Some(total) = self.total_length()?
                 && self.buffer.len() == total
             {

@@ -277,7 +277,7 @@ fn parse_u64(raw: &str) -> Result<InstrumentValue, String> {
     }
     let value = trimmed
         .parse::<f64>()
-        .map_err(|_| format!("invalid unsigned integer response {raw:?}"))?;
+        .map_err(|error| format!("invalid unsigned integer response {raw:?}: {error}"))?;
     if value < 0.0 || value.fract() != 0.0 || value > u64::MAX as f64 {
         return Err(format!("invalid unsigned integer response {raw:?}"));
     }
@@ -291,7 +291,7 @@ fn parse_i64(raw: &str) -> Result<InstrumentValue, String> {
     }
     let value = trimmed
         .parse::<f64>()
-        .map_err(|_| format!("invalid integer response {raw:?}"))?;
+        .map_err(|error| format!("invalid integer response {raw:?}: {error}"))?;
     if value.fract() != 0.0 || value < i64::MIN as f64 || value > i64::MAX as f64 {
         return Err(format!("invalid integer response {raw:?}"));
     }
@@ -310,7 +310,7 @@ pub fn parse_attribute_value(
             .trim()
             .parse::<f64>()
             .map(InstrumentValue::F64)
-            .map_err(|_| format!("invalid numeric response {raw:?}")),
+            .map_err(|error| format!("invalid numeric response {raw:?}: {error}")),
         AttributeValueKind::Text => Ok(InstrumentValue::Text(raw.trim().to_string())),
     };
     value.map_err(|message| {

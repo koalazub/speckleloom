@@ -38,7 +38,9 @@ impl BenchWorkerLifecycle {
     fn stop(&mut self) {
         match std::mem::replace(self, Self::Stopped) {
             Self::Running(handle) => {
-                let _ = handle.join();
+                if handle.join().is_err() {
+                    eprintln!("bench worker thread panicked during shutdown");
+                }
             }
             Self::NotSpawned | Self::Stopped => {}
         }
@@ -296,7 +298,7 @@ impl BenchInstruments {
         }
     }
 
-    fn worker_stopped_error() -> InstrumentError {
+    fn worker_stopped_error(_closed: MailboxClosed) -> InstrumentError {
         InstrumentError::WorkerUnavailable {
             message: worker_stopped_failure().user_message(),
         }
@@ -316,8 +318,8 @@ impl BenchInstruments {
         }
         match self.mailbox.enqueue_display(kind) {
             Ok(generation) => Ok(generation),
-            Err(MailboxClosed) => {
-                let error = Self::worker_stopped_error();
+            Err(closed) => {
+                let error = Self::worker_stopped_error(closed);
                 self.record_send_failure(&error.to_string());
                 Err(error)
             }
@@ -347,21 +349,21 @@ impl BenchInstruments {
         self.ensure_worker_available()?;
         self.mailbox
             .enqueue_query()
-            .map_err(|_| Self::worker_stopped_error())
+            .map_err(Self::worker_stopped_error)
     }
 
     pub fn measure_lvdt(&self, channel: ScopeChannel) -> Result<(), InstrumentError> {
         self.ensure_worker_available()?;
         self.mailbox
             .enqueue_lvdt(channel)
-            .map_err(|_| Self::worker_stopped_error())
+            .map_err(Self::worker_stopped_error)
     }
 
     pub fn seed_captures(&self, captured: CapturedDisplaySettings) -> Result<(), InstrumentError> {
         self.ensure_worker_available()?;
         self.mailbox
             .enqueue_seed(captured)
-            .map_err(|_| Self::worker_stopped_error())
+            .map_err(Self::worker_stopped_error)
     }
 
     pub fn stage_setup(
@@ -384,7 +386,7 @@ impl BenchInstruments {
         self.ensure_worker_available()?;
         self.mailbox
             .enqueue_setup(SetupRequest::Stage { targets, preset })
-            .map_err(|_| Self::worker_stopped_error())
+            .map_err(Self::worker_stopped_error)
     }
 
     pub fn arm_for_recording(
@@ -407,7 +409,7 @@ impl BenchInstruments {
         self.ensure_worker_available()?;
         self.mailbox
             .enqueue_setup(SetupRequest::ArmForRecording { targets, preset })
-            .map_err(|_| Self::worker_stopped_error())
+            .map_err(Self::worker_stopped_error)
     }
 
     fn stop_worker(&mut self) {

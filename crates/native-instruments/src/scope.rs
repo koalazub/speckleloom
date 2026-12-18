@@ -210,7 +210,7 @@ pub(crate) fn parse_measurement_voltage(label: &str, raw: &str) -> Result<f64, S
     let numeric = trimmed.strip_prefix('+').unwrap_or(trimmed);
     let value = numeric
         .parse::<f64>()
-        .map_err(|_| format!("invalid {label} measurement response {raw:?}"))?;
+        .map_err(|error| format!("invalid {label} measurement response {raw:?}: {error}"))?;
     if !value.is_finite() || value.abs() > 1e30 {
         return Err(format!("{label} measurement is unavailable ({raw:?})"));
     }

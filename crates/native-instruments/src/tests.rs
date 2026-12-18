@@ -690,7 +690,7 @@ fn send_failure_after_worker_exit_publishes_failed_instead_of_unknown() {
 fn duplicate_displays_off_while_in_flight_is_suppressed_until_completion() {
     let (release_sender, release_receiver) = sync_channel(1);
     let release = TestRelease::new(move || {
-        let _ = release_sender.send(());
+        assert!(release_sender.send(()).is_ok());
     });
     let inner = FakeLink::new(vec![
         (
@@ -3067,7 +3067,7 @@ fn wavegen_preset_rejects_unexpected_display_change_and_error_queue() {
 fn arm_cancellation_fence_skips_queued_arm_without_writing_hardware() {
     let (release_sender, release_receiver) = std::sync::mpsc::channel();
     let release = TestRelease::new(move || {
-        let _ = release_sender.send(());
+        assert!(release_sender.send(()).is_ok());
     });
     let written = Arc::new(Mutex::new(Vec::new()));
     let blocked = RecordingFakeLink {
@@ -3901,7 +3901,7 @@ impl InstrumentLink for BlockingStatefulWavegen {
     fn query(&mut self, command: &str) -> Result<String, InstrumentError> {
         if !self.blocked {
             self.blocked = true;
-            let _ = self.entered.try_send(());
+            assert!(self.entered.try_send(()).is_ok());
             let received = self.release.recv();
             assert!(received.is_ok());
         }
@@ -3954,7 +3954,7 @@ fn duplicate_queries_coalesce_to_one_hardware_query_while_active() {
     let (entered_sender, entered_receiver) = sync_channel(1);
     let (release_sender, release_receiver) = sync_channel(1);
     let release = TestRelease::new(move || {
-        let _ = release_sender.send(());
+        assert!(release_sender.send(()).is_ok());
     });
     let link = BlockingStatefulWavegen {
         inner: StatefulTestWavegen::new(Arc::clone(&writes), Arc::clone(&idn_queries)),
@@ -4188,7 +4188,7 @@ fn display_duplicates_and_opposite_intents_coalesce_while_off_is_blocked() {
     let (entered_sender, entered_receiver) = sync_channel(1);
     let (release_sender, release_receiver) = sync_channel(1);
     let release = TestRelease::new(move || {
-        let _ = release_sender.send(());
+        assert!(release_sender.send(()).is_ok());
     });
     let link = BlockingStatefulWavegen {
         inner: StatefulTestWavegen::new(Arc::clone(&writes), Arc::clone(&idn_queries)),

@@ -237,7 +237,7 @@ pub fn abort_failed_start(path: &Path) -> Result<(), CompletionMarkerError> {
     let Some(first) = failures.next() else {
         return Ok(());
     };
-    let additional = failures.collect();
+    let additional: Vec<MarkerIoError> = failures.collect();
     if additional.is_empty() {
         Err(CompletionMarkerError::Io(first))
     } else {

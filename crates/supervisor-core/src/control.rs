@@ -106,7 +106,10 @@ impl ControlPipeCore {
     }
 
     pub fn remaining_bytes(&self) -> &[u8] {
-        &self.pending[self.offset..]
+        match self.pending.get(self.offset..) {
+            Some(bytes) => bytes,
+            None => &[],
+        }
     }
 
     pub fn set_timeout_ns(&mut self, timeout_ns: u64) {

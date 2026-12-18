@@ -74,7 +74,9 @@ impl ReplayPortCause {
     }
 
     pub fn message(message: impl Into<String>) -> Self {
-        Self(Box::new(ReplayPortMessage(message.into())))
+        Self(Box::new(ReplayPortMessage {
+            message: message.into(),
+        }))
     }
 }
 
@@ -1088,7 +1090,9 @@ impl ReplayCore {
                     Ok(next_filters) => {
                         self.refresh_after_filter_change(ports, now, request_id, next_filters)
                     }
-                    Err(error) => self.send_rejected(ports, generation, request_id, &error),
+                    Err(error) => {
+                        self.send_rejected(ports, generation, request_id, &error.to_string())
+                    }
                 }
             }
             ReplayOperation::SetBypass {
@@ -1107,7 +1111,9 @@ impl ReplayCore {
                     Ok(next_filters) => {
                         self.refresh_after_filter_change(ports, now, request_id, next_filters)
                     }
-                    Err(error) => self.send_rejected(ports, generation, request_id, &error),
+                    Err(error) => {
+                        self.send_rejected(ports, generation, request_id, &error.to_string())
+                    }
                 }
             }
             ReplayOperation::ResetFilters {
@@ -1125,7 +1131,9 @@ impl ReplayCore {
                     Ok(next_filters) => {
                         self.refresh_after_filter_change(ports, now, request_id, next_filters)
                     }
-                    Err(error) => self.send_rejected(ports, generation, request_id, &error),
+                    Err(error) => {
+                        self.send_rejected(ports, generation, request_id, &error.to_string())
+                    }
                 }
             }
             ReplayOperation::ExportClip {

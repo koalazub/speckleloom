@@ -227,7 +227,11 @@ pub trait Usb: Sized {
                                 };
                                 match Self::read_serial(&mut handle) {
                                     Ok(Some(serial)) => {
-                                        handle.set_auto_detach_kernel_driver(true)?;
+                                        if let Err(error) =
+                                            handle.set_auto_detach_kernel_driver(true)
+                                        {
+                                            return Some(Err(error.into()));
+                                        }
                                         Ok((handle, device_vendor_and_product_id, serial))
                                     }
                                     Ok(None) => {

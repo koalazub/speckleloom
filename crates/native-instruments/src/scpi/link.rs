@@ -13,12 +13,12 @@ pub fn verify_link_identity(
     kind: InstrumentKind,
 ) -> Result<InstrumentIdentity, InstrumentError> {
     let raw = link.query("*IDN?")?;
-    verify_identity_response(kind, &raw).map_err(|_| {
+    verify_identity_response(kind, &raw).map_err(|message| {
         InstrumentError::Discovery(DiscoveryFailure::IdentityMismatch {
             bus: 0,
             address: 0,
             expected: format!("{} {}", kind.model(), kind.serial()),
-            got: bounded_snippet(&raw),
+            got: format!("{} ({message})", bounded_snippet(&raw)),
         })
     })
 }

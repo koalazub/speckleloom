@@ -111,10 +111,20 @@ pub(crate) fn append_bench_log(line: &str) {
         && metadata.len() > BENCH_LOG_MAX_BYTES
     {
         let rotated = directory.join("bench.log.1");
-        let _ = std::fs::remove_file(&rotated);
-        let _ = std::fs::rename(&path, rotated);
+        if let Err(error) = std::fs::remove_file(&rotated)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("could not remove rotated bench log {}: {error}", rotated.display());
+        }
+        if let Err(error) = std::fs::rename(&path, rotated) {
+            eprintln!("could not rotate bench log {}: {error}", path.display());
+        }
     }
-    if std::fs::create_dir_all(&directory).is_err() {
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        eprintln!(
+            "could not create bench log directory {}: {error}",
+            directory.display()
+        );
         return;
     }
     let Ok(mut file) = std::fs::OpenOptions::new()
@@ -124,7 +134,9 @@ pub(crate) fn append_bench_log(line: &str) {
     else {
         return;
     };
-    let _ = writeln!(file, "{line}");
+    if let Err(error) = writeln!(file, "{line}") {
+        eprintln!("could not append bench log {}: {error}", path.display());
+    }
 }
 
 pub(crate) fn failed_setup_state(failure: BenchFailure) -> InstrumentSetupState {

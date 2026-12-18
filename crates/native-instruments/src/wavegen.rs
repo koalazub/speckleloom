@@ -475,9 +475,15 @@ pub(crate) fn verify_wavegen_snapshot(
 pub(crate) fn rollback_wavegen_activation(
     link: &mut dyn InstrumentLink,
 ) -> Option<InstrumentSnapshot> {
-    let _ = link.write("OUTPut:SYNC OFF");
-    let _ = link.write("OUTPut OFF");
-    let _ = link.write("*CLS");
+    if let Err(error) = link.write("OUTPut:SYNC OFF") {
+        eprintln!("waveform generator rollback write OUTPut:SYNC OFF failed: {error}");
+    }
+    if let Err(error) = link.write("OUTPut OFF") {
+        eprintln!("waveform generator rollback write OUTPut OFF failed: {error}");
+    }
+    if let Err(error) = link.write("*CLS") {
+        eprintln!("waveform generator rollback write *CLS failed: {error}");
+    }
     blanket_snapshot(link, InstrumentKind::WaveformGenerator).ok()
 }
 
