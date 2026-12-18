@@ -2045,11 +2045,21 @@ impl Render for CaptureWindow {
                                                             + point(px(rect.x), px(rect.y)),
                                                         size(px(rect.width), px(rect.height)),
                                                     );
+                                                    let Some(image) =
+                                                        preview_texture::legacy_render_image(&frame)
+                                                    else {
+                                                        preview_errors.borrow_mut().set_paint(
+                                                            "preview frame image conversion failed"
+                                                                .to_owned(),
+                                                        );
+                                                        cx.notify(view_id);
+                                                        return;
+                                                    };
                                                     match window.paint_image(
                                                         bounds,
                                                         image_bounds,
                                                         Default::default(),
-                                                        frame.image.clone(),
+                                                        image,
                                                         0,
                                                         false,
                                                     ) {

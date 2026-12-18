@@ -34,13 +34,25 @@ pub(crate) fn schedule_preview_retirement(
     let callback_textures = std::rc::Rc::clone(&textures);
     let callback_errors = std::rc::Rc::clone(&errors);
     window.on_next_frame(move |window, cx| {
-        let result = drop_preview_image(window, retired.image.clone());
+        let Some(image) = preview_texture::legacy_render_image(&retired) else {
+            callback_textures
+                .borrow_mut()
+                .complete_retirement(&retired, true);
+            callback_errors
+                .borrow_mut()
+                .set_release("preview frame image conversion failed".to_owned());
+            cx.notify(view_id);
+            schedule_preview_retirement(window, view_id, callback_textures, callback_errors);
+            return;
+        };
+        let result = drop_preview_image(window, image);
         let dropped = result.is_ok();
         callback_textures
             .borrow_mut()
             .complete_retirement(&retired, dropped);
         match result {
             Ok(()) => {
+                preview_texture::forget_legacy_render_image(&retired);
                 let had_release = callback_errors.borrow().release_message().is_some();
                 callback_errors.borrow_mut().clear_release();
                 if had_release {

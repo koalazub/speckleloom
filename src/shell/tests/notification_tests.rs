@@ -191,28 +191,14 @@ async fn deferred_image_retirement_notifies_captured_entity_after_next_frame(
     use crate::process_supervisor::PreviewFrame;
     use std::sync::Arc;
 
-    let first = Arc::new(PreviewFrame {
-        sequence: 1,
-        sensor_clock_us: 1,
-        positive_count: 0,
-        negative_count: 0,
-        image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
-            image::RgbaImage::new(1, 1),
-        )])),
-        sensor_width: 1,
-        sensor_height: 1,
-    });
-    let second = Arc::new(PreviewFrame {
-        sequence: 2,
-        sensor_clock_us: 2,
-        positive_count: 0,
-        negative_count: 0,
-        image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
-            image::RgbaImage::new(1, 1),
-        )])),
-        sensor_width: 1,
-        sensor_height: 1,
-    });
+    let first = Arc::new(
+        PreviewFrame::from_compact(1, 1, vec![0], 1, 1, 1, 1)
+            .expect("notification preview frame fixture"),
+    );
+    let second = Arc::new(
+        PreviewFrame::from_compact(2, 2, vec![0], 1, 1, 1, 1)
+            .expect("notification preview frame fixture"),
+    );
     let textures = std::rc::Rc::new(std::cell::RefCell::new(
         crate::preview_texture::PreviewTextureKeeper::default(),
     ));
@@ -239,17 +225,10 @@ fn failed_image_retirement_notifies_and_retries_while_idle(cx: &mut TestAppConte
     use std::sync::Arc;
 
     let make_frame = |sequence: u64| {
-        Arc::new(PreviewFrame {
-            sequence,
-            sensor_clock_us: sequence,
-            positive_count: 0,
-            negative_count: 0,
-            image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
-                image::RgbaImage::new(1, 1),
-            )])),
-            sensor_width: 1,
-            sensor_height: 1,
-        })
+        Arc::new(
+            PreviewFrame::from_compact(sequence, sequence, vec![0], 1, 1, 1, 1)
+                .expect("notification preview frame fixture"),
+        )
     };
     let textures = std::rc::Rc::new(std::cell::RefCell::new(
         crate::preview_texture::PreviewTextureKeeper::default(),

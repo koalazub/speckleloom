@@ -129,12 +129,10 @@ fn completion_reason_separates_natural_end_from_operator_stop_and_failure() {
 
 #[test]
 fn texture_keeps_sparse_positive_and_negative_pixels() {
-    let (image, positive, negative) =
-        PreviewFrame::make_image(&[0, 1, 0, 2, 0, 0], 3, 2).expect("valid test image");
-    assert_eq!((positive, negative), (1, 1));
-    let bytes = image
-        .as_bytes(0)
-        .expect("process supervisor test operation");
+    let frame = PreviewFrame::from_compact(1, 10, vec![0, 1, 0, 2, 0, 0], 3, 2, 3, 2)
+        .expect("valid test frame");
+    assert_eq!((frame.positive_count, frame.negative_count), (1, 1));
+    let bytes = frame.rgba_pixels();
     assert_eq!(bytes.len(), 24);
     assert_eq!(&bytes[4..8], &[255, 205, 0, 255]);
     assert_eq!(&bytes[12..16], &[0, 184, 255, 255]);
@@ -156,15 +154,10 @@ fn texture_keeps_sparse_positive_and_negative_pixels() {
             .count(),
         1
     );
-    let (invalid, _, _) =
-        PreviewFrame::make_image(&[3], 1, 1).expect("invalid pixel maps to black");
-    assert_eq!(
-        invalid
-            .as_bytes(0)
-            .expect("process supervisor test operation"),
-        &[0, 0, 0, 255]
-    );
-    assert!(PreviewFrame::make_image(&[0], 2, 2).is_none());
+    let invalid = PreviewFrame::from_compact(2, 20, vec![3], 1, 1, 1, 1)
+        .expect("invalid pixel maps to black");
+    assert_eq!(invalid.rgba_pixels(), vec![0, 0, 0, 255]);
+    assert!(PreviewFrame::from_compact(3, 30, vec![0], 2, 2, 2, 2).is_err());
 }
 fn wait(s: &Supervisor, phase: Phase) -> Snapshot {
     let subscription = s.subscribe();
@@ -1869,11 +1862,8 @@ fn preview_is_bounded_under_overflow() {
     assert_eq!(frame.sequence, 1024);
     assert_eq!((frame.positive_count, frame.negative_count), (1, 1));
     assert_eq!(
-        frame
-            .image
-            .as_bytes(0)
-            .expect("process supervisor test operation"),
-        &[255, 205, 0, 255, 0, 184, 255, 255]
+        frame.rgba_pixels(),
+        vec![255, 205, 0, 255, 0, 184, 255, 255]
     );
     assert_eq!(done.output_bytes, 0);
 }

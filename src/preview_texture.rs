@@ -1,5 +1,56 @@
 use crate::process_supervisor::PreviewFrame;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+struct CachedPreviewImage {
+    frame: Weak<PreviewFrame>,
+    image: Arc<gpui::RenderImage>,
+}
+
+fn legacy_image_cache() -> &'static Mutex<HashMap<usize, CachedPreviewImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, CachedPreviewImage>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn legacy_render_image(frame: &Arc<PreviewFrame>) -> Option<Arc<gpui::RenderImage>> {
+    let key = Arc::as_ptr(frame) as usize;
+    let manifest = Arc::downgrade(frame);
+    let mut cache = match legacy_image_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    cache.retain(|_, entry| entry.frame.strong_count() > 0);
+    if let Some(entry) = cache.get(&key)
+        && entry.frame.ptr_eq(&manifest)
+    {
+        return Some(Arc::clone(&entry.image));
+    }
+    let pixels = frame.rgba_pixels();
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, pixels)?;
+    let image = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)]));
+    cache.insert(
+        key,
+        CachedPreviewImage {
+            frame: manifest,
+            image: Arc::clone(&image),
+        },
+    );
+    Some(image)
+}
+
+pub(crate) fn forget_legacy_render_image(frame: &Arc<PreviewFrame>) {
+    let key = Arc::as_ptr(frame) as usize;
+    let manifest = Arc::downgrade(frame);
+    let mut cache = match legacy_image_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(entry) = cache.get(&key)
+        && entry.frame.ptr_eq(&manifest)
+    {
+        cache.remove(&key);
+    }
+}
 
 #[cfg(test)]
 pub const MAX_RETAINED_TEXTURES: usize = 2;
@@ -130,23 +181,17 @@ impl PreviewTextureKeeper {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_RETAINED_TEXTURES, PreviewTextureKeeper};
-    use crate::process_supervisor::PreviewFrame;
-    use gpui::RenderImage;
+    use super::{
+        MAX_RETAINED_TEXTURES, PreviewFrame, forget_legacy_render_image, legacy_render_image,
+        PreviewTextureKeeper,
+    };
     use std::sync::Arc;
 
     fn frame(sequence: u64) -> Arc<PreviewFrame> {
-        Arc::new(PreviewFrame {
-            sequence,
-            sensor_clock_us: sequence,
-            positive_count: 0,
-            negative_count: 0,
-            image: Arc::new(RenderImage::new(vec![image::Frame::new(
-                image::RgbaImage::new(1, 1),
-            )])),
-            sensor_width: 1,
-            sensor_height: 1,
-        })
+        Arc::new(
+            PreviewFrame::from_compact(sequence, sequence, vec![0], 1, 1, 1, 1)
+                .expect("preview texture frame fixture"),
+        )
     }
 
     #[test]
@@ -268,5 +313,31 @@ mod tests {
         assert!(keeper.schedule_retirement().is_none());
         keeper.complete_retirement(&first, true);
         assert_eq!(keeper.retained_texture_count(), 1);
+    }
+
+    #[test]
+    fn legacy_adapter_caches_rendered_image_and_releases_it_on_retirement() {
+        let frame = Arc::new(
+            PreviewFrame::from_compact(7, 70, vec![0, 1, 2, 3], 4, 1, 4, 1)
+                .expect("legacy adapter frame fixture"),
+        );
+        let first = legacy_render_image(&frame).expect("legacy render image");
+        let second = legacy_render_image(&frame).expect("cached legacy render image");
+        assert!(Arc::ptr_eq(&first, &second));
+        let bytes = second.as_bytes(0).expect("legacy render image bytes");
+        assert_eq!(
+            bytes,
+            &[
+                0, 0, 0, 255, 255, 205, 0, 255, 0, 184, 255, 255, 0, 0, 0, 255,
+            ]
+        );
+        assert_eq!(second.size(0).width.0, 4);
+        assert_eq!(second.size(0).height.0, 1);
+        forget_legacy_render_image(&frame);
+        assert!(!Arc::ptr_eq(
+            &first,
+            &legacy_render_image(&frame).expect("rebuilt legacy render image"),
+        ));
+        forget_legacy_render_image(&frame);
     }
 }

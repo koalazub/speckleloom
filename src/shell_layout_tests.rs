@@ -12,17 +12,10 @@ use native_camera::{
 use std::sync::{Arc, Mutex};
 
 fn frame(sequence: u64) -> Arc<PreviewFrame> {
-    Arc::new(PreviewFrame {
-        sequence,
-        sensor_clock_us: sequence * 10,
-        positive_count: 0,
-        negative_count: 0,
-        image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
-            image::RgbaImage::new(4, 3),
-        )])),
-        sensor_width: 1280,
-        sensor_height: 720,
-    })
+    Arc::new(
+        PreviewFrame::from_compact(sequence, sequence * 10, vec![0; 12], 4, 3, 1280, 720)
+            .expect("shell layout preview frame fixture"),
+    )
 }
 
 fn active_snapshot(source: Source, sequence: u64) -> Snapshot {

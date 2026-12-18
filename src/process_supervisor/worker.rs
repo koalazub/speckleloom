@@ -414,27 +414,27 @@ fn accept_stdout_message(
 ) {
     match message {
         capture_protocol::Message::Frame(frame) => {
-            match PreviewFrame::make_image(&frame.pixels, frame.width, frame.height) {
-                Some((image, positive_count, negative_count)) => {
+            match PreviewFrame::from_compact(
+                frame.sequence,
+                frame.sensor_clock_us,
+                frame.pixels,
+                frame.width,
+                frame.height,
+                frame.sensor_width,
+                frame.sensor_height,
+            ) {
+                Ok(preview) => {
                     let mut state = stdout_state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state.frame = Some(PreviewFrame {
-                        sequence: frame.sequence,
-                        sensor_clock_us: frame.sensor_clock_us,
-                        positive_count,
-                        negative_count,
-                        image,
-                        sensor_width: frame.sensor_width,
-                        sensor_height: frame.sensor_height,
-                    });
+                    state.frame = Some(preview);
                 }
-                None => {
+                Err(error) => {
                     let mut state = stdout_state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     state.error = Some(format!(
-                        "preview frame {} pixels do not match {}x{}",
+                        "preview frame {} pixels do not match {}x{}: {error}",
                         frame.sequence, frame.width, frame.height
                     ));
                 }

@@ -1,5 +1,5 @@
 use super::*;
-use native_stream_types::FrameGeometry;
+use native_stream_types::{FrameGeometry, FrameGeometryError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -39,25 +39,30 @@ pub enum ReplayAnalysisEvent {
     Result(Box<ReplayAnalysisResult>),
 }
 
-#[derive(Clone, Debug)]
+pub const PREVIEW_RGBA_BYTES_PER_PIXEL: usize = 4;
+pub const PREVIEW_BACKGROUND_RGBA: [u8; 4] = [0, 0, 0, 255];
+pub const PREVIEW_POSITIVE_RGBA: [u8; 4] = [255, 205, 0, 255];
+pub const PREVIEW_NEGATIVE_RGBA: [u8; 4] = [0, 184, 255, 255];
+
+pub const fn preview_palette_rgba(pixel: u8) -> [u8; 4] {
+    match pixel {
+        1 => PREVIEW_POSITIVE_RGBA,
+        2 => PREVIEW_NEGATIVE_RGBA,
+        _ => PREVIEW_BACKGROUND_RGBA,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewFrame {
     pub sequence: u64,
     pub sensor_clock_us: u64,
     pub positive_count: u64,
     pub negative_count: u64,
-    pub image: Arc<gpui::RenderImage>,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<[u8]>,
     pub sensor_width: u32,
     pub sensor_height: u32,
-}
-
-const PREVIEW_IMAGE_BYTES_PER_PIXEL: usize = 4;
-
-const fn preview_image_palette(pixel: u8) -> [u8; 4] {
-    match pixel {
-        1 => [255, 205, 0, 255],
-        2 => [0, 184, 255, 255],
-        _ => [0, 0, 0, 255],
-    }
 }
 
 pub(crate) struct SnapshotStore {
@@ -227,46 +232,50 @@ impl Supervisor {
 }
 
 impl PreviewFrame {
-    pub(super) fn make_image(
-        pixels: &[u8],
+    pub fn from_compact(
+        sequence: u64,
+        sensor_clock_us: u64,
+        pixels: impl Into<Arc<[u8]>>,
         width: u32,
         height: u32,
-    ) -> Option<(Arc<gpui::RenderImage>, u64, u64)> {
-        let geometry = match FrameGeometry::new(width, height, width, height) {
-            Ok(geometry) => geometry,
-            Err(error) => {
-                eprintln!("preview frame geometry is invalid: {error}");
-                return None;
-            }
-        };
-        if let Err(error) = geometry.validate_pixels(pixels.len()) {
-            eprintln!("preview frame pixel count is invalid: {error}");
-            return None;
-        }
-        let byte_len = match geometry.sensor().pixel_bytes(PREVIEW_IMAGE_BYTES_PER_PIXEL) {
-            Ok(byte_len) => byte_len,
-            Err(error) => {
-                eprintln!("preview frame pixel byte length is invalid: {error}");
-                return None;
-            }
-        };
-        let mut bgra = Vec::with_capacity(byte_len);
+        sensor_width: u32,
+        sensor_height: u32,
+    ) -> Result<Self, FrameGeometryError> {
+        let geometry = FrameGeometry::new(width, height, sensor_width, sensor_height)?;
+        let pixels: Arc<[u8]> = pixels.into();
+        geometry.validate_pixels(pixels.len())?;
         let mut positive_count = 0u64;
         let mut negative_count = 0u64;
-        for &pixel in pixels {
+        for &pixel in pixels.iter() {
             match pixel {
-                1 => positive_count += 1,
-                2 => negative_count += 1,
+                1 => positive_count = positive_count.saturating_add(1),
+                2 => negative_count = negative_count.saturating_add(1),
                 _ => {}
             }
-            bgra.extend_from_slice(&preview_image_palette(pixel));
         }
-        let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
-        Some((
-            Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)])),
+        Ok(Self {
+            sequence,
+            sensor_clock_us,
             positive_count,
             negative_count,
-        ))
+            width: geometry.width(),
+            height: geometry.height(),
+            pixels,
+            sensor_width: geometry.sensor().width(),
+            sensor_height: geometry.sensor().height(),
+        })
+    }
+
+    pub fn rgba_pixels(&self) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(
+            self.pixels
+                .len()
+                .saturating_mul(PREVIEW_RGBA_BYTES_PER_PIXEL),
+        );
+        for &pixel in self.pixels.iter() {
+            rgba.extend_from_slice(&preview_palette_rgba(pixel));
+        }
+        rgba
     }
 }
 
@@ -817,36 +826,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_image_conversion_preserves_palette_counts_and_rejects_invalid_bounds() {
+    fn preview_frame_conversion_preserves_palette_counts_and_rejects_invalid_bounds() {
         let pixels = [0, 1, 2, 1, 255, 0, 2, 1];
-        let (image, positive_count, negative_count) =
-            PreviewFrame::make_image(&pixels, 4, 2).expect("valid preview image");
-        assert_eq!((positive_count, negative_count), (3, 2));
-        let bytes = image.as_bytes(0).expect("rendered image frame");
-        assert_eq!(bytes.len(), pixels.len() * 4);
-        assert_eq!(&bytes[0..4], &[0, 0, 0, 255]);
-        assert_eq!(&bytes[4..8], &[255, 205, 0, 255]);
-        assert_eq!(&bytes[8..12], &[0, 184, 255, 255]);
-        assert_eq!(&bytes[16..20], &[0, 0, 0, 255]);
-        assert_eq!(image.size(0).width.0, 4);
-        assert_eq!(image.size(0).height.0, 2);
-        assert!(PreviewFrame::make_image(&[0], 2, 2).is_none());
-        assert!(PreviewFrame::make_image(&[], 0, 1).is_none());
-        assert!(PreviewFrame::make_image(&[], 1, 0).is_none());
+        let frame = PreviewFrame::from_compact(1, 10, pixels.to_vec(), 4, 2, 4, 2)
+            .expect("valid preview frame");
+        assert_eq!((frame.positive_count, frame.negative_count), (3, 2));
+        assert_eq!(frame.width, 4);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.pixels.as_ref(), pixels.as_slice());
+        let bytes = frame.rgba_pixels();
+        assert_eq!(bytes.len(), pixels.len() * PREVIEW_RGBA_BYTES_PER_PIXEL);
+        assert_eq!(&bytes[0..4], &PREVIEW_BACKGROUND_RGBA);
+        assert_eq!(&bytes[4..8], &PREVIEW_POSITIVE_RGBA);
+        assert_eq!(&bytes[8..12], &PREVIEW_NEGATIVE_RGBA);
+        assert_eq!(&bytes[16..20], &PREVIEW_BACKGROUND_RGBA);
+        assert_eq!(preview_palette_rgba(3), PREVIEW_BACKGROUND_RGBA);
+        assert!(PreviewFrame::from_compact(2, 20, vec![0], 2, 2, 2, 2).is_err());
+        assert!(PreviewFrame::from_compact(3, 30, Vec::new(), 0, 1, 1, 1).is_err());
+        assert!(PreviewFrame::from_compact(4, 40, Vec::new(), 1, 0, 1, 1).is_err());
         let edge_limit = native_stream_types::MAX_NATIVE_PREVIEW_EDGE;
         assert!(
-            PreviewFrame::make_image(&vec![0; edge_limit as usize + 1], edge_limit + 1, 1)
-                .is_none()
+            PreviewFrame::from_compact(
+                5,
+                50,
+                vec![0; edge_limit as usize + 1],
+                edge_limit + 1,
+                1,
+                edge_limit + 1,
+                1,
+            )
+            .is_err()
         );
-        assert!(PreviewFrame::make_image(&vec![0; edge_limit as usize], edge_limit, 1).is_some());
         let max_pixels = vec![1; edge_limit as usize];
-        let (max_image, positive_count, negative_count) =
-            PreviewFrame::make_image(&max_pixels, edge_limit, 1).expect("edge-limit preview image");
-        assert_eq!(positive_count, u64::from(edge_limit));
-        assert_eq!(negative_count, 0);
+        let max_frame = PreviewFrame::from_compact(6, 60, max_pixels.clone(), edge_limit, 1, edge_limit, 1)
+            .expect("edge-limit preview frame");
+        assert_eq!(max_frame.positive_count, u64::from(edge_limit));
+        assert_eq!(max_frame.negative_count, 0);
         assert_eq!(
-            max_image.as_bytes(0).expect("edge-limit frame").len(),
-            max_pixels.len() * PREVIEW_IMAGE_BYTES_PER_PIXEL
+            max_frame.rgba_pixels().len(),
+            max_pixels.len() * PREVIEW_RGBA_BYTES_PER_PIXEL
         );
     }
 
