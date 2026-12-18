@@ -57,7 +57,7 @@ impl ReplayFilterChain {
         Self::default()
     }
 
-    pub(super) fn filter_specs(&self) -> Vec<FilterSpec> {
+    pub fn filter_specs(&self) -> Vec<FilterSpec> {
         self.filters
             .iter()
             .map(ReplayFilterSpec::filter_spec)
@@ -75,7 +75,7 @@ impl ReplayFilterChain {
             .map_err(filter_error_to_controller)
     }
 
-    pub(super) fn validate_identity(&self) -> Result<(), ReplayControllerError> {
+    pub fn validate_identity(&self) -> Result<(), ReplayControllerError> {
         let specs = self.filter_specs();
         validate_filter_identity(&specs).map_err(filter_error_to_controller)
     }
@@ -111,7 +111,7 @@ impl From<FilterKind> for ReplayFilterKind {
 }
 
 impl ReplayFilterKind {
-    pub(super) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::TemporalRange => "Temporal range",
             Self::SpatialRoi => "Spatial ROI",
@@ -121,7 +121,7 @@ impl ReplayFilterKind {
         }
     }
 
-    pub(super) fn add_element_id(self) -> &'static str {
+    pub fn add_element_id(self) -> &'static str {
         match self {
             Self::TemporalRange => "replay-filter-add-temporal-range",
             Self::SpatialRoi => "replay-filter-add-roi",
@@ -212,7 +212,7 @@ impl ReplayFilterSpec {
         }
     }
 
-    pub(super) fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         match self {
             Self::TemporalRange(filter) => format!(
                 "[{}, {})",
@@ -242,7 +242,7 @@ impl ReplayFilterSpec {
     }
 }
 
-pub(super) fn filter_parameters(kind: ReplayFilterKind) -> &'static [FilterParameter] {
+pub fn filter_parameters(kind: ReplayFilterKind) -> &'static [FilterParameter] {
     match kind {
         ReplayFilterKind::TemporalRange => {
             &[FilterParameter::TemporalStart, FilterParameter::TemporalEnd]
@@ -280,7 +280,7 @@ pub struct ReplayFilterCounts {
 }
 
 impl ReplayFilterCounts {
-    pub(super) fn validate(&self, chain: &ReplayFilterChain) -> Result<(), ReplayControllerError> {
+    pub fn validate(&self, chain: &ReplayFilterChain) -> Result<(), ReplayControllerError> {
         if self.input_count.checked_sub(self.retained_count) != Some(self.rejected_count)
             || self.stages.len() != chain.filters.len()
         {
@@ -330,9 +330,9 @@ pub enum FilterParameter {
 }
 
 impl FilterParameter {
-    pub(super) const COUNT: usize = 10;
+    pub const COUNT: usize = 10;
 
-    pub(super) fn index(self) -> usize {
+    pub fn index(self) -> usize {
         match self {
             Self::TemporalStart => 0,
             Self::TemporalEnd => 1,
@@ -347,7 +347,7 @@ impl FilterParameter {
         }
     }
 
-    pub(super) fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::TemporalStart => "start-us",
             Self::TemporalEnd => "end-us-exclusive",
@@ -362,7 +362,7 @@ impl FilterParameter {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::TemporalStart => "Start · sensor µs",
             Self::TemporalEnd => "End exclusive · sensor µs",
@@ -385,7 +385,7 @@ pub struct ReplayFilterField {
 }
 
 impl ReplayFilterField {
-    pub(super) fn value(self, chain: &ReplayFilterChain) -> Option<String> {
+    pub fn value(self, chain: &ReplayFilterChain) -> Option<String> {
         let filter = chain.filters.get(self.index)?;
         Some(match (filter, self.parameter) {
             (ReplayFilterSpec::TemporalRange(filter), FilterParameter::TemporalStart) => {
@@ -425,7 +425,7 @@ impl ReplayFilterField {
         })
     }
 
-    pub(super) fn update(
+    pub fn update(
         self,
         chain: &mut ReplayFilterChain,
         value: &str,

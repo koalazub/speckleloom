@@ -6,33 +6,30 @@ use std::{path::PathBuf, time::Duration};
 
 use event_filters::PlaybackSelectionError;
 
-#[cfg(test)]
 pub const SENSOR_TIME_END_EXCLUSIVE_MAX: u128 = event_filters::SENSOR_TIME_END_EXCLUSIVE_MAX;
-#[cfg(test)]
 pub const MAX_STATE_SENSOR_PIXELS: u64 = event_filters::MAX_STATE_SENSOR_PIXELS;
 pub const MAX_FILTER_STATE_BYTES: u64 = event_filters::MAX_FILTER_STATE_BYTES;
 pub const MAX_NEIGHBOR_RADIUS: u8 = event_filters::MAX_NEIGHBOR_RADIUS;
 pub const MAX_FILTER_COUNT: usize = event_filters::MAX_FILTER_COUNT;
 pub const DEFAULT_PLAYBACK_RATE: f64 = event_filters::DEFAULT_PLAYBACK_RATE;
-#[cfg(test)]
 pub const MAX_PLAYBACK_RATE: f64 = event_filters::MAX_PLAYBACK_RATE;
 pub use event_filters::validate_playback_rate;
 pub use native_stream_types::SensorGeometry;
 
 pub const MAX_ACTIVITY_BINS: usize = 256;
 
-pub(crate) const SEEK_STEP_US: i64 = 5_000_000;
-pub(crate) const SEEK_LONG_US: i64 = 10_000_000;
+pub const SEEK_STEP_US: i64 = 5_000_000;
+pub const SEEK_LONG_US: i64 = 10_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PlaybackIntent {
+pub enum PlaybackIntent {
     Play,
     Pause,
     PlayAgain,
 }
 
 impl PlaybackIntent {
-    pub(super) fn for_state(playing: bool, cursor_us: u64, end_us_inclusive: u64) -> Self {
+    pub fn for_state(playing: bool, cursor_us: u64, end_us_inclusive: u64) -> Self {
         if cursor_us >= end_us_inclusive {
             Self::PlayAgain
         } else if playing {
@@ -42,7 +39,7 @@ impl PlaybackIntent {
         }
     }
 
-    pub(super) fn for_playback(
+    pub fn for_playback(
         playing: bool,
         playback_loop: bool,
         cursor_us: u64,
@@ -55,7 +52,7 @@ impl PlaybackIntent {
         }
     }
 
-    pub(super) fn text(self) -> &'static str {
+    pub fn text(self) -> &'static str {
         match self {
             Self::Play => "▶ Play",
             Self::Pause => "⏸ Pause",
@@ -63,7 +60,7 @@ impl PlaybackIntent {
         }
     }
 
-    pub(super) fn requests_playback(self) -> bool {
+    pub fn requests_playback(self) -> bool {
         !matches!(self, Self::Pause)
     }
 }
@@ -116,7 +113,7 @@ impl ReplayRate {
         }
     }
 
-    pub(super) fn element_id(self) -> &'static str {
+    pub fn element_id(self) -> &'static str {
         match self {
             Self::Tenth => "replay-speed-0-1",
             Self::Quarter => "replay-speed-0-25",
@@ -336,7 +333,7 @@ pub enum ReplayOperation {
 }
 
 impl ReplayOperation {
-    pub(super) fn matches(&self, snapshot: &ReplayAnalysisSnapshot) -> bool {
+    pub fn matches(&self, snapshot: &ReplayAnalysisSnapshot) -> bool {
         match self {
             Self::SetPlayback { playing } => snapshot.timeline.playing == *playing,
             Self::SetRate { rate } => snapshot.timeline.rate == *rate,
@@ -368,7 +365,7 @@ impl ReplayOperation {
         }
     }
 
-    pub(super) fn requires_temporal_reset(&self) -> bool {
+    pub fn requires_temporal_reset(&self) -> bool {
         match self {
             Self::Seek {
                 reset_temporal_state,
@@ -399,7 +396,7 @@ impl ReplayOperation {
         }
     }
 
-    pub(super) fn is_export(&self) -> bool {
+    pub fn is_export(&self) -> bool {
         matches!(self, Self::ExportClip { .. })
     }
 }

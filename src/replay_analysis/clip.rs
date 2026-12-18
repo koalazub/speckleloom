@@ -49,7 +49,7 @@ pub struct ClipExportProgress {
 }
 
 impl ClipExportProgress {
-    pub(super) fn is_valid_after(&self, previous: Option<&Self>) -> bool {
+    pub fn is_valid_after(&self, previous: Option<&Self>) -> bool {
         let previous = previous.cloned().unwrap_or_default();
         self.selected_events <= self.input_events
             && self.selected_triggers <= self.input_triggers
@@ -77,7 +77,7 @@ pub struct ClipExportReceipt {
     pub applied_filters_json: String,
 }
 
-pub(super) fn validate_clip_export_request(
+pub fn validate_clip_export_request(
     snapshot: &ReplayAnalysisSnapshot,
     mode: ClipExportMode,
     filters_dirty: bool,
@@ -105,7 +105,7 @@ pub(super) fn validate_clip_export_request(
     Ok(range)
 }
 
-pub(super) fn clip_filter_specs(
+pub fn clip_filter_specs(
     snapshot: &ReplayAnalysisSnapshot,
     mode: ClipExportMode,
 ) -> ReplayFilterChain {
@@ -116,7 +116,7 @@ pub(super) fn clip_filter_specs(
     }
 }
 
-pub(super) fn clip_output_path(
+pub fn clip_output_path(
     input_path: &Path,
     output_directory: &Path,
     range: SensorTimeRange,
@@ -145,7 +145,7 @@ pub(super) fn clip_output_path(
     ))
 }
 
-pub(super) fn receipt_matches_export(
+pub fn receipt_matches_export(
     request: &ReplayAnalysisRequest,
     receipt: &ClipExportReceipt,
     export_directory: &Path,

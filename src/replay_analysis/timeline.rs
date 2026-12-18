@@ -5,13 +5,13 @@ pub use event_filters::replay::{PlaybackSelection, SensorTimeBounds, SensorTimeR
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct TimelineTrackGeometry {
-    pub(super) left: f32,
-    pub(super) width: f32,
+pub struct TimelineTrackGeometry {
+    pub left: f32,
+    pub width: f32,
 }
 
 impl TimelineTrackGeometry {
-    pub(super) fn fraction(self, x: f32) -> Result<f32, ReplayControllerError> {
+    pub fn fraction(self, x: f32) -> Result<f32, ReplayControllerError> {
         if !self.left.is_finite() || !self.width.is_finite() || self.width <= 0.0 || !x.is_finite()
         {
             return Err(ReplayControllerError::InvalidParameters(
@@ -23,7 +23,7 @@ impl TimelineTrackGeometry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RangeDragMode {
+pub enum RangeDragMode {
     New,
     MoveIn,
     MoveOut,
@@ -39,17 +39,13 @@ enum RangeDragGesture {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct RangeDrag {
+pub struct RangeDrag {
     gesture: RangeDragGesture,
-    pub(super) selection: SelectionState<u64, SensorTimeRange>,
+    pub selection: SelectionState<u64, SensorTimeRange>,
 }
 
 impl RangeDrag {
-    pub(super) fn new(
-        mode: RangeDragMode,
-        at_us: u64,
-        original: Option<SensorTimeRange>,
-    ) -> Option<Self> {
+    pub fn new(mode: RangeDragMode, at_us: u64, original: Option<SensorTimeRange>) -> Option<Self> {
         let gesture = match (mode, original) {
             (RangeDragMode::New, _) => RangeDragGesture::Select,
             (RangeDragMode::MoveIn, Some(original)) => RangeDragGesture::ResizeIn { original },
@@ -64,7 +60,7 @@ impl RangeDrag {
         Some(Self { gesture, selection })
     }
 
-    pub(super) fn range(self, bounds: SensorTimeBounds) -> Option<SensorTimeRange> {
+    pub fn range(self, bounds: SensorTimeBounds) -> Option<SensorTimeRange> {
         let (anchor_us, current_us) = self.selection.draft()?;
         let last = u128::from(bounds.end_us_inclusive);
         let (start, end_inclusive) = match self.gesture {
@@ -106,7 +102,7 @@ impl RangeDrag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TimecodeParseError {
+pub enum TimecodeParseError {
     Empty,
     Negative,
     Malformed,
@@ -144,7 +140,7 @@ fn parse_decimal_u128(digits: &str) -> Option<u128> {
     })
 }
 
-pub(super) fn parse_replay_timecode(
+pub fn parse_replay_timecode(
     text: &str,
     bounds: SensorTimeBounds,
 ) -> Result<u64, TimecodeParseError> {
@@ -222,7 +218,7 @@ pub(super) fn parse_replay_timecode(
     Ok(bounds.start_us + total_us as u64)
 }
 
-pub(super) fn format_editable_timecode(elapsed_us: u128) -> String {
+pub fn format_editable_timecode(elapsed_us: u128) -> String {
     let total_seconds = elapsed_us / 1_000_000;
     let microseconds = elapsed_us % 1_000_000;
     let seconds = total_seconds % 60;
@@ -238,12 +234,12 @@ pub(super) fn format_editable_timecode(elapsed_us: u128) -> String {
 const SCROLL_PIXELS_PER_LINE: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum ScrubScrollDelta {
+pub enum ScrubScrollDelta {
     Pixels { x: f32, y: f32 },
     Lines { x: f32, y: f32 },
 }
 
-pub(super) fn scroll_scrub_fraction(delta: ScrubScrollDelta, track_width_px: f32) -> Option<f32> {
+pub fn scroll_scrub_fraction(delta: ScrubScrollDelta, track_width_px: f32) -> Option<f32> {
     if !track_width_px.is_finite() || track_width_px <= 0.0 {
         return None;
     }
@@ -259,7 +255,7 @@ pub(super) fn scroll_scrub_fraction(delta: ScrubScrollDelta, track_width_px: f32
     (fraction != 0.0).then_some(fraction)
 }
 
-pub(super) fn scroll_scrub_target_us(
+pub fn scroll_scrub_target_us(
     delta: ScrubScrollDelta,
     track_width_px: f32,
     bounds: SensorTimeBounds,
@@ -279,27 +275,23 @@ pub(super) fn scroll_scrub_target_us(
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct ScrollSeekCoalescer {
-    pub(super) in_flight_target_us: Option<u64>,
-    pub(super) latest_target_us: Option<u64>,
+pub struct ScrollSeekCoalescer {
+    pub in_flight_target_us: Option<u64>,
+    pub latest_target_us: Option<u64>,
 }
 
 impl ScrollSeekCoalescer {
-    pub(super) fn base_target_us(&self, cursor_us: u64) -> u64 {
+    pub fn base_target_us(&self, cursor_us: u64) -> u64 {
         self.latest_target_us
             .or(self.in_flight_target_us)
             .unwrap_or(cursor_us)
     }
 
-    pub(super) fn retain(&mut self, target_us: u64) {
+    pub fn retain(&mut self, target_us: u64) {
         self.latest_target_us = Some(target_us);
     }
 
-    pub(super) fn dispatch_ready(
-        &mut self,
-        request_in_flight: bool,
-        cursor_us: u64,
-    ) -> Option<u64> {
+    pub fn dispatch_ready(&mut self, request_in_flight: bool, cursor_us: u64) -> Option<u64> {
         if request_in_flight || self.in_flight_target_us.is_some() {
             return None;
         }
@@ -307,33 +299,33 @@ impl ScrollSeekCoalescer {
         (target_us != cursor_us).then_some(target_us)
     }
 
-    pub(super) fn mark_dispatched(&mut self, target_us: u64) {
+    pub fn mark_dispatched(&mut self, target_us: u64) {
         self.in_flight_target_us = Some(target_us);
     }
 
-    pub(super) fn requeue(&mut self, target_us: u64) {
+    pub fn requeue(&mut self, target_us: u64) {
         self.latest_target_us = Some(target_us);
     }
 
-    pub(super) fn settle(&mut self) {
+    pub fn settle(&mut self) {
         self.in_flight_target_us = None;
     }
 
-    pub(super) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.in_flight_target_us = None;
         self.latest_target_us = None;
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PlaybackCursorClock {
-    pub(super) anchor_sensor_time_us: u64,
-    pub(super) anchored_at: Instant,
-    pub(super) rate: f64,
+pub struct PlaybackCursorClock {
+    pub anchor_sensor_time_us: u64,
+    pub anchored_at: Instant,
+    pub rate: f64,
 }
 
 impl PlaybackCursorClock {
-    pub(super) fn cursor_us(
+    pub fn cursor_us(
         self,
         now: Instant,
         bounds: SensorTimeBounds,
@@ -358,11 +350,11 @@ impl PlaybackCursorClock {
     }
 }
 
-pub(super) fn format_duration_us(micros: u128) -> String {
+pub fn format_duration_us(micros: u128) -> String {
     ui_design::format_duration(Some(DurationInput::Microseconds(micros)))
 }
 
-pub(super) fn format_range(range: SensorTimeRange) -> String {
+pub fn format_range(range: SensorTimeRange) -> String {
     format!(
         "[{}, {}) · length {}",
         format_duration_us(u128::from(range.start_us)),
@@ -375,7 +367,7 @@ pub(super) fn format_range(range: SensorTimeRange) -> String {
     )
 }
 
-pub(super) fn format_relative_time(elapsed_us: u128) -> String {
+pub fn format_relative_time(elapsed_us: u128) -> String {
     let total_seconds = elapsed_us / 1_000_000;
     let milliseconds = (elapsed_us % 1_000_000) / 1_000;
     let seconds = total_seconds % 60;
@@ -388,7 +380,7 @@ pub(super) fn format_relative_time(elapsed_us: u128) -> String {
     }
 }
 
-pub(super) fn format_bounds(bounds: SensorTimeBounds) -> String {
+pub fn format_bounds(bounds: SensorTimeBounds) -> String {
     format!(
         "{} – {} inclusive · span {}",
         format_duration_us(u128::from(bounds.start_us)),
