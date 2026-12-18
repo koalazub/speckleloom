@@ -733,9 +733,10 @@ impl KinematicsEngine {
                 .and_then(|row| row.checked_add(px))
                 .ok_or_else(|| "Patch coordinate overflows kinematics patch storage.".to_owned())?;
             let delta = if event.on { 1_i16 } else { -1_i16 };
-            let patch = self.patch_bin_signed.get_mut(pidx).ok_or_else(|| {
-                "Patch coordinate exceeds kinematics patch storage.".to_owned()
-            })?;
+            let patch = self
+                .patch_bin_signed
+                .get_mut(pidx)
+                .ok_or_else(|| "Patch coordinate exceeds kinematics patch storage.".to_owned())?;
             *patch = patch.saturating_add(delta);
             self.frame_30fps.push(px, py, event.on, event.t_us)?;
             self.frame_100fps.push(px, py, event.on, event.t_us)?;
@@ -974,13 +975,13 @@ impl KinematicsEngine {
                 let t_off = *self.last_t_off.get(gidx).ok_or_else(|| {
                     "Patch pixel exceeds kinematics timestamp storage.".to_owned()
                 })?;
-                let on_slot = patch_on.get_mut(pidx).ok_or_else(|| {
-                    "Patch pixel exceeds patch frame storage.".to_owned()
-                })?;
+                let on_slot = patch_on
+                    .get_mut(pidx)
+                    .ok_or_else(|| "Patch pixel exceeds patch frame storage.".to_owned())?;
                 *on_slot = t_on;
-                let off_slot = patch_off.get_mut(pidx).ok_or_else(|| {
-                    "Patch pixel exceeds patch frame storage.".to_owned()
-                })?;
+                let off_slot = patch_off
+                    .get_mut(pidx)
+                    .ok_or_else(|| "Patch pixel exceeds patch frame storage.".to_owned())?;
                 *off_slot = t_off;
             }
         }
@@ -1371,16 +1372,19 @@ impl KinematicsEngine {
                     .ok_or_else(|| {
                         "Spatial cell overflows kinematics surface storage.".to_owned()
                     })?;
-                let same = *self.surface_same.get(idx).ok_or_else(|| {
-                    "Spatial cell exceeds kinematics surface storage.".to_owned()
-                })?;
-                let opp = *self.surface_opp.get(idx).ok_or_else(|| {
-                    "Spatial cell exceeds kinematics surface storage.".to_owned()
-                })?;
+                let same = *self
+                    .surface_same
+                    .get(idx)
+                    .ok_or_else(|| "Spatial cell exceeds kinematics surface storage.".to_owned())?;
+                let opp = *self
+                    .surface_opp
+                    .get(idx)
+                    .ok_or_else(|| "Spatial cell exceeds kinematics surface storage.".to_owned())?;
                 let trans = u64::from(same) + u64::from(opp);
-                let total = *self.surface_total.get(idx).ok_or_else(|| {
-                    "Spatial cell exceeds kinematics surface storage.".to_owned()
-                })?;
+                let total = *self
+                    .surface_total
+                    .get(idx)
+                    .ok_or_else(|| "Spatial cell exceeds kinematics surface storage.".to_owned())?;
                 if total == 0 {
                     rgb.extend_from_slice(&[12, 16, 24]);
                     continue;
@@ -1629,12 +1633,9 @@ impl KinematicsEngine {
         let col_times = col_centers
             .iter()
             .map(|&center| {
-                bin_times
-                    .get(center.min(last_bin))
-                    .copied()
-                    .ok_or_else(|| {
-                        "Spectrogram column center exceeds kinematic bin storage.".to_owned()
-                    })
+                bin_times.get(center.min(last_bin)).copied().ok_or_else(|| {
+                    "Spectrogram column center exceeds kinematic bin storage.".to_owned()
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -2184,12 +2185,9 @@ fn savitzky_golay_derivative(series: &[f64], dt_ms: f64) -> Vec<f64> {
     };
     *second_out = (third - first) / (2.0 * dt_ms);
     for (window, slot) in series.windows(5).zip(out.iter_mut().skip(2).take(n - 4)) {
-        let (Some(&s0), Some(&s1), Some(&s3), Some(&s4)) = (
-            window.first(),
-            window.get(1),
-            window.get(3),
-            window.get(4),
-        ) else {
+        let (Some(&s0), Some(&s1), Some(&s3), Some(&s4)) =
+            (window.first(), window.get(1), window.get(3), window.get(4))
+        else {
             return Vec::new();
         };
         *slot = (-2.0 * s0 - s1 + s3 + 2.0 * s4) * scale;
@@ -2291,12 +2289,7 @@ fn compute_stft(
         let lo = center.saturating_sub(n_fft / 2);
         let hi = (center + n_fft / 2).min(series.len());
         let slice_len = hi.saturating_sub(lo);
-        let mean = series
-            .iter()
-            .skip(lo)
-            .take(slice_len)
-            .sum::<f64>()
-            / slice_len.max(1) as f64;
+        let mean = series.iter().skip(lo).take(slice_len).sum::<f64>() / slice_len.max(1) as f64;
         for (k, slot) in buf.iter_mut().enumerate() {
             let idx = center as isize + k as isize - half;
             let sample = if idx >= 0 {
@@ -2324,9 +2317,9 @@ fn compute_stft(
                 .checked_mul(cols)
                 .and_then(|base| base.checked_add(col))
                 .ok_or_else(|| "Spectrogram power index overflows grid storage.".to_owned())?;
-            let slot = power_grid.get_mut(index).ok_or_else(|| {
-                "Spectrogram power index exceeds grid storage.".to_owned()
-            })?;
+            let slot = power_grid
+                .get_mut(index)
+                .ok_or_else(|| "Spectrogram power index exceeds grid storage.".to_owned())?;
             *slot = pwr;
             if f_bin >= 1 {
                 total_ac_power += pwr;

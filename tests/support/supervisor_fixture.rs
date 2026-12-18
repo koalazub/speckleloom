@@ -141,7 +141,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let value = arguments
                     .get(position)
                     .ok_or("--lifecycle requires a mode")?;
-                position += 1;
                 let mode = value
                     .to_str()
                     .ok_or("--lifecycle mode must be valid UTF-8")?;

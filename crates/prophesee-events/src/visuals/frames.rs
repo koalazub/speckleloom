@@ -377,12 +377,7 @@ impl EventVisualizer {
         for (&on, &off) in self.voxel_on.iter().zip(self.voxel_off.iter()) {
             maximum = maximum.max(on.saturating_add(off));
         }
-        for (slot, (&on, &off)) in self
-            .voxel_on
-            .iter()
-            .zip(self.voxel_off.iter())
-            .enumerate()
-        {
+        for (slot, (&on, &off)) in self.voxel_on.iter().zip(self.voxel_off.iter()).enumerate() {
             let total = on.saturating_add(off);
             combined.push(total);
             if on == 0 && off == 0 {

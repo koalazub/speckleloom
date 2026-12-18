@@ -42,9 +42,7 @@ fn payload_header<'a>(
     Ok((count, body))
 }
 
-fn parse_events_payload(
-    data: &[u8],
-) -> Result<Vec<EventRecord>, Box<dyn std::error::Error>> {
+fn parse_events_payload(data: &[u8]) -> Result<Vec<EventRecord>, Box<dyn std::error::Error>> {
     let (count, body) = payload_header(data, b"EVB1")?;
     let Some((base_bytes, records_data)) = body.split_first_chunk::<8>() else {
         return Err(invalid_data("event payload is missing its eight-byte base timestamp").into());

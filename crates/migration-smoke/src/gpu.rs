@@ -2,7 +2,9 @@
 
 mod gfx;
 
-use migration_smoke::smoke::{self, PresentationFailure, PresentationSubject, PresentationTarget, SmokeProbe};
+use migration_smoke::smoke::{
+    self, PresentationFailure, PresentationSubject, PresentationTarget, SmokeProbe,
+};
 use rune::tok::{self, type_};
 use rune::{App, AppSpec, Cx, El, Runtime, col, text};
 use std::error::Error;

@@ -1622,9 +1622,9 @@ mod tests {
     impl app_service_core::SettingsStorage for MemorySettingsStorage {
         fn read(&self) -> Result<Option<String>, app_service_core::SettingsStorageError> {
             if self.fail_read {
-                return Err(app_service_core::SettingsStorageError::read(io::Error::other(
-                    "unreadable",
-                )));
+                return Err(app_service_core::SettingsStorageError::read(
+                    io::Error::other("unreadable"),
+                ));
             }
             Ok(self.contents.borrow().clone())
         }

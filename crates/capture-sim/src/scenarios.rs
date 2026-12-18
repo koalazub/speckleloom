@@ -451,10 +451,7 @@ impl Simulation for ProtocolPipelineSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "server_rejections={}",
-                self.server.rejected_requests
-            ),
+            format_args!("server_rejections={}", self.server.rejected_requests),
         );
         let bytes = output.into_bytes();
         if bytes.len() > MAX_RUN_OUTPUT_BYTES {
@@ -685,14 +682,8 @@ impl Simulation for SupervisorProcessSimulation {
         let mut output = String::new();
         push_output_line(&mut output, format_args!("capture-sim-output 1"));
         push_output_line(&mut output, format_args!("scenario=supervisor_process"));
-        push_output_line(
-            &mut output,
-            format_args!("seed={}", report.seed.value()),
-        );
-        push_output_line(
-            &mut output,
-            format_args!("fault={}", report.fault.name()),
-        );
+        push_output_line(&mut output, format_args!("seed={}", report.seed.value()));
+        push_output_line(&mut output, format_args!("fault={}", report.fault.name()));
         push_output_line(
             &mut output,
             format_args!("faults_applied={}", self.faults_applied),
@@ -701,10 +692,7 @@ impl Simulation for SupervisorProcessSimulation {
             &mut output,
             format_args!("outcome={}", report.outcome.name()),
         );
-        push_output_line(
-            &mut output,
-            format_args!("report_steps={}", report.steps),
-        );
+        push_output_line(&mut output, format_args!("report_steps={}", report.steps));
         push_output_line(
             &mut output,
             format_args!("virtual_time_ns={}", report.virtual_time_ns),
@@ -719,10 +707,7 @@ impl Simulation for SupervisorProcessSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "duplicate_rejections={}",
-                report.duplicate_rejections
-            ),
+            format_args!("duplicate_rejections={}", report.duplicate_rejections),
         );
         push_output_line(
             &mut output,
@@ -742,10 +727,7 @@ impl Simulation for SupervisorProcessSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "stdout_rejected_bytes={}",
-                report.stdout_rejected_bytes
-            ),
+            format_args!("stdout_rejected_bytes={}", report.stdout_rejected_bytes),
         );
         push_output_line(
             &mut output,
@@ -759,16 +741,10 @@ impl Simulation for SupervisorProcessSimulation {
             &mut output,
             format_args!("process_reaped={}", report.process_reaped),
         );
+        push_output_line(&mut output, format_args!("poisoned={}", report.poisoned));
         push_output_line(
             &mut output,
-            format_args!("poisoned={}", report.poisoned),
-        );
-        push_output_line(
-            &mut output,
-            format_args!(
-                "slow_consumer_latched={}",
-                report.slow_consumer_latched
-            ),
+            format_args!("slow_consumer_latched={}", report.slow_consumer_latched),
         );
         push_output_line(
             &mut output,
@@ -780,16 +756,10 @@ impl Simulation for SupervisorProcessSimulation {
             .map(|stage| stage.label())
             .collect::<Vec<_>>()
             .join(",");
+        push_output_line(&mut output, format_args!("cleanup_stages={stages}"));
         push_output_line(
             &mut output,
-            format_args!("cleanup_stages={stages}"),
-        );
-        push_output_line(
-            &mut output,
-            format_args!(
-                "cleanup_effects={}",
-                report.cleanup_effects.join(",")
-            ),
+            format_args!("cleanup_effects={}", report.cleanup_effects.join(",")),
         );
         push_output_line(
             &mut output,
@@ -815,10 +785,7 @@ impl Simulation for SupervisorProcessSimulation {
             format_args!("session_errors={}", report.session_errors.len()),
         );
         for error in &report.session_errors {
-            push_output_line(
-                &mut output,
-                format_args!("session_error={error}"),
-            );
+            push_output_line(&mut output, format_args!("session_error={error}"));
         }
         push_output_line(
             &mut output,
@@ -833,10 +800,7 @@ impl Simulation for SupervisorProcessSimulation {
             format_args!("report_trace_entries={}", report.trace.len()),
         );
         for entry in &report.trace {
-            push_output_line(
-                &mut output,
-                format_args!("report_trace={entry}"),
-            );
+            push_output_line(&mut output, format_args!("report_trace={entry}"));
         }
         let bytes = output.into_bytes();
         if bytes.len() > MAX_RUN_OUTPUT_BYTES {
@@ -2354,10 +2318,7 @@ impl Simulation for StorageSimulation {
         let mut output = String::new();
         push_output_line(&mut output, format_args!("capture-sim-output 1"));
         push_output_line(&mut output, format_args!("scenario=storage_lifecycle"));
-        push_output_line(
-            &mut output,
-            format_args!("seed={}", self.seed.value()),
-        );
+        push_output_line(&mut output, format_args!("seed={}", self.seed.value()));
         push_output_line(
             &mut output,
             format_args!("faults_applied={}", self.faults_applied),
@@ -2366,10 +2327,7 @@ impl Simulation for StorageSimulation {
             &mut output,
             format_args!("faults_verified={}", self.faults_verified),
         );
-        push_output_line(
-            &mut output,
-            format_args!("phases={}", self.phase_index),
-        );
+        push_output_line(&mut output, format_args!("phases={}", self.phase_index));
         push_output_line(
             &mut output,
             format_args!("artifacts={}", self.expectations.len()),
@@ -2380,15 +2338,9 @@ impl Simulation for StorageSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "finalization_verified={}",
-                self.finalization_verified
-            ),
+            format_args!("finalization_verified={}", self.finalization_verified),
         );
-        push_output_line(
-            &mut output,
-            format_args!("state_sha256={state_hash}"),
-        );
+        push_output_line(&mut output, format_args!("state_sha256={state_hash}"));
         push_output_line(
             &mut output,
             format_args!(
@@ -2447,10 +2399,7 @@ impl Simulation for StorageSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "crashes={}",
-                accounting.map_or(0, |entry| entry.crashes)
-            ),
+            format_args!("crashes={}", accounting.map_or(0, |entry| entry.crashes)),
         );
         push_output_line(
             &mut output,

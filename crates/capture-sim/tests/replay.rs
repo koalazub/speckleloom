@@ -372,8 +372,8 @@ fn every_scenario_seed_replays_exact_trace_and_output_hashes()
 }
 
 #[test]
-fn replay_timeout_and_late_completion_outcomes_are_typed()
--> Result<(), Box<dyn std::error::Error>> {
+fn replay_timeout_and_late_completion_outcomes_are_typed() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut timeout_plan = replay_plan();
     timeout_plan.faults.push(FaultSpec::Replay {
         ordinal: 17,

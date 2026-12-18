@@ -97,7 +97,8 @@ impl RangeDrag {
         {
             return None;
         }
-        let Ok(range) = SensorTimeRange::new(start as u64, (end_inclusive + 1).min(last + 1)) else {
+        let Ok(range) = SensorTimeRange::new(start as u64, (end_inclusive + 1).min(last + 1))
+        else {
             return None;
         };
         Some(range)

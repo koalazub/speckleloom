@@ -423,7 +423,11 @@ impl std::fmt::Display for CalibratedRecordingTransitionError {
         match self {
             Self::NotActive => formatter.write_str("calibrated recording is not active"),
             Self::InvalidTransition(stage) => {
-                write!(formatter, "invalid calibrated recording transition from {}", stage.label())
+                write!(
+                    formatter,
+                    "invalid calibrated recording transition from {}",
+                    stage.label()
+                )
             }
         }
     }

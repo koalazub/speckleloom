@@ -15,6 +15,7 @@ enum State<Configuration> {
     },
     Stopped {
         applied: Configuration,
+        applied_epoch: u64,
     },
     Failed {
         applied: Configuration,
@@ -25,7 +26,7 @@ impl<Configuration> State<Configuration> {
     fn applied(&self) -> &Configuration {
         match self {
             Self::Running { applied, .. }
-            | Self::Stopped { applied }
+            | Self::Stopped { applied, .. }
             | Self::Failed { applied } => applied,
         }
     }
@@ -174,9 +175,18 @@ impl<Configuration: Clone + Send + 'static> Updater<Configuration> {
                 if outcome.is_err() {
                     let applied = state.applied().clone();
                     *state = State::Failed { applied };
-                } else if let State::Running { applied, .. } = &*state {
+                } else if let State::Running {
+                    applied,
+                    applied_epoch,
+                    ..
+                } = &*state
+                {
                     let applied = applied.clone();
-                    *state = State::Stopped { applied };
+                    let applied_epoch = *applied_epoch;
+                    *state = State::Stopped {
+                        applied,
+                        applied_epoch,
+                    };
                 }
                 condvar.notify_all();
             }))),
@@ -228,6 +238,9 @@ impl<Configuration: Clone + Send + 'static> Updater<Configuration> {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 State::Failed { .. } => return Err(UpdateError::Failed),
+                State::Stopped { applied_epoch, .. } if *applied_epoch >= target_epoch => {
+                    return Ok(());
+                }
                 State::Stopped { .. } => return Err(UpdateError::Exited),
             }
         }

@@ -459,10 +459,7 @@ fn encode_batch(encoder: &mut Evt3Encoder, batch: &NativeBatch) -> anyhow::Resul
         .words
         .get(start..)
         .context("encoded EVT3 batch word range")?;
-    Ok(words
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect())
+    Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
 }
 
 type ManifestMetadata = BTreeMap<String, BTreeMap<String, String>>;
@@ -549,8 +546,7 @@ fn write_raw_container(
             device().serial,
         )
         .context("raw EVT3 source identity")?,
-        SensorGeometry::new(device().width, device().height)
-            .context("raw EVT3 sensor geometry")?,
+        SensorGeometry::new(device().width, device().height).context("raw EVT3 sensor geometry")?,
         CREATED_NS,
         session_id,
     )
@@ -721,10 +717,7 @@ fn offline_derivation_matches_native_writer_and_existing_readers() -> anyhow::Re
         "2"
     );
     assert_eq!(
-        derivation
-            .get("session_id")
-            .context("session_id")?
-            .as_str(),
+        derivation.get("session_id").context("session_id")?.as_str(),
         "abababababababababababababababab"
     );
     assert_eq!(
@@ -825,10 +818,7 @@ fn offline_derivation_matches_native_writer_and_existing_readers() -> anyhow::Re
             derived_channel.message_encoding
         );
         let native_schema = native_channel.schema.as_ref().context("native schema")?;
-        let derived_schema = derived_channel
-            .schema
-            .as_ref()
-            .context("derived schema")?;
+        let derived_schema = derived_channel.schema.as_ref().context("derived schema")?;
         assert_eq!(native_schema.name, derived_schema.name);
         assert_eq!(native_schema.encoding, derived_schema.encoding);
         assert_eq!(native_schema.data, derived_schema.data);
@@ -931,8 +921,7 @@ fn derivation_uses_manifest_evt3_state_for_packed_prefix_events() -> anyhow::Res
             device().serial,
         )
         .context("raw EVT3 source identity")?,
-        SensorGeometry::new(device().width, device().height)
-            .context("raw EVT3 sensor geometry")?,
+        SensorGeometry::new(device().width, device().height).context("raw EVT3 sensor geometry")?,
         CREATED_NS,
         [0xce; 16],
     )
@@ -996,8 +985,7 @@ fn manifest_entries_for_empty(directory: &tempfile::TempDir) -> anyhow::Result<V
 }
 
 #[test]
-fn derived_mcap_copies_piezo_spool_samples_and_rejects_truncated_records()
--> anyhow::Result<()> {
+fn derived_mcap_copies_piezo_spool_samples_and_rejects_truncated_records() -> anyhow::Result<()> {
     let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-fixture.mcap");
     write_native_fixture(&native_path)?;
@@ -1084,8 +1072,7 @@ fn seeded_sensor_clock_keeps_late_raw_block_timestamps_absolute() -> anyhow::Res
             device().serial,
         )
         .context("raw EVT3 source identity")?,
-        SensorGeometry::new(device().width, device().height)
-            .context("raw EVT3 sensor geometry")?,
+        SensorGeometry::new(device().width, device().height).context("raw EVT3 sensor geometry")?,
         CREATED_NS,
         [0xcd; 16],
     )
@@ -1393,8 +1380,7 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
             device().serial,
         )
         .context("raw EVT3 source identity")?,
-        SensorGeometry::new(device().width, device().height)
-            .context("raw EVT3 sensor geometry")?,
+        SensorGeometry::new(device().width, device().height).context("raw EVT3 sensor geometry")?,
         CREATED_NS,
         [0xcd; 16],
     )
@@ -1482,8 +1468,7 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
             device().serial,
         )
         .context("raw EVT3 replay source identity")?,
-        SensorGeometry::new(device().width, device().height)
-            .context("raw EVT3 sensor geometry")?,
+        SensorGeometry::new(device().width, device().height).context("raw EVT3 sensor geometry")?,
         CREATED_NS,
         [0xef; 16],
     );
@@ -1897,7 +1882,8 @@ fn derivation_publishes_a_bound_checkpoint_sidecar_without_overwriting() -> anyh
         .get_mut(40)
         .context("sidecar header byte bounds")?;
     *header_byte ^= 0xff;
-    fs::write(&header_corrupted_path, header_corrupted).context("write header-corrupted sidecar")?;
+    fs::write(&header_corrupted_path, header_corrupted)
+        .context("write header-corrupted sidecar")?;
     let error = expect_err(
         read_checkpoint_sidecar(&header_corrupted_path),
         "corrupted sidecar header checksum must be rejected",

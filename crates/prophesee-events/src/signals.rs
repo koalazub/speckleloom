@@ -407,16 +407,10 @@ impl SignalFrame {
                 let left = if column == 0 {
                     None
                 } else {
-                    smooth
-                        .get(index.saturating_sub(1))
-                        .copied()
-                        .flatten()
+                    smooth.get(index.saturating_sub(1)).copied().flatten()
                 };
                 let right = if column + 1 < self.columns {
-                    smooth
-                        .get(index.saturating_add(1))
-                        .copied()
-                        .flatten()
+                    smooth.get(index.saturating_add(1)).copied().flatten()
                 } else {
                     None
                 };

@@ -169,15 +169,10 @@ fn framing_handles_partial_multiple_oversized_and_truncated_unix_streams()
     let mut decoded_messages = decoded.iter();
     let ready_message = decoded_messages.next().ok_or("ready message expected")?;
     let error_message = decoded_messages.next().ok_or("error message expected")?;
-    let finished_message = decoded_messages
-        .next()
-        .ok_or("finished message expected")?;
+    let finished_message = decoded_messages.next().ok_or("finished message expected")?;
     assert!(matches!(ready_message, CommonMessage::Ready { .. }));
     assert!(matches!(error_message, CommonMessage::Error { .. }));
-    assert!(matches!(
-        finished_message,
-        CommonMessage::Finished { .. }
-    ));
+    assert!(matches!(finished_message, CommonMessage::Finished { .. }));
     assert_eq!(decoder.decoded_frames(), 3);
 
     let (mut writer, mut reader) = UnixStream::pair()?;
@@ -419,9 +414,7 @@ fn control_pipe_core_drives_nonblocking_partial_writes_and_deadline()
             Ok(0) => return Err("nonblocking write returned zero while pending".into()),
             Ok(written) => break written,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return Err(
-                    "expected partial progress after draining socket capacity".into(),
-                );
+                return Err("expected partial progress after draining socket capacity".into());
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(format!("partial write failed: {error}").into()),
@@ -502,10 +495,7 @@ fn cleanup_escalation_orders_interrupt_then_kill_and_reaps_real_process_group()
         owner.apply(CleanupEvent::Request { now_ns: 10 }, 10),
         Ok(CleanupEffect::SendShutdown)
     );
-    assert_eq!(
-        owner.stage(),
-        CleanupStage::Graceful { deadline_ns: 1_010 }
-    );
+    assert_eq!(owner.stage(), CleanupStage::Graceful { deadline_ns: 1_010 });
     assert_eq!(
         owner.apply(CleanupEvent::GracefulDeadline { now_ns: 1_010 }, 1_010),
         Ok(CleanupEffect::SignalProcessGroup(Signal::Interrupt))

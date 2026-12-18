@@ -38,8 +38,7 @@ fn add_marker(source: &Path, suffix: &str, dangling: bool) -> anyhow::Result<Pat
 }
 
 #[test]
-fn completion_alias_markers_veto_inspect_provenance_export_and_observe()
--> anyhow::Result<()> {
+fn completion_alias_markers_veto_inspect_provenance_export_and_observe() -> anyhow::Result<()> {
     let scratch = ScratchDirectory::new("completion-aliases")?;
     let real = scratch.path().join("real");
     fs::create_dir(&real).context("create real alias target directory")?;
@@ -106,13 +105,12 @@ fn observation_tuples(path: &Path) -> anyhow::Result<ObservationTuples> {
     let mut events = Vec::new();
     let mut triggers = Vec::new();
     for message in decoder {
-        let LogMsg::ArrowMsg(_, arrow) =
-            message.context("decode alias observation message")?
+        let LogMsg::ArrowMsg(_, arrow) = message.context("decode alias observation message")?
         else {
             continue;
         };
-        let chunk = rerun::log::Chunk::from_arrow_msg(&arrow)
-            .context("decode alias observation chunk")?;
+        let chunk =
+            rerun::log::Chunk::from_arrow_msg(&arrow).context("decode alias observation chunk")?;
         let entity = chunk.entity_path().to_string();
         if ![
             "/events/raw/plane/on",
@@ -239,8 +237,8 @@ fn completion_alias_valid_and_legacy_inputs_preserve_exact_export_and_observatio
 }
 
 #[test]
-fn completion_alias_resolution_errors_and_nonregular_targets_fail_explicitly()
--> anyhow::Result<()> {
+fn completion_alias_resolution_errors_and_nonregular_targets_fail_explicitly() -> anyhow::Result<()>
+{
     let scratch = ScratchDirectory::new("completion-alias-errors")?;
     let missing = scratch.path().join("missing.mcap");
     symlink("missing-target", &missing).context("create missing-target alias")?;
@@ -248,8 +246,8 @@ fn completion_alias_resolution_errors_and_nonregular_targets_fail_explicitly()
     symlink("cycle.mcap", &cycle).context("create cyclic alias")?;
     let fifo = scratch.path().join("pipe");
     use std::os::unix::ffi::OsStrExt;
-    let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_bytes())
-        .context("fifo path bytes")?;
+    let fifo_name =
+        std::ffi::CString::new(fifo.as_os_str().as_bytes()).context("fifo path bytes")?;
     assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
     let fifo_alias = scratch.path().join("pipe.mcap");
     symlink(&fifo, &fifo_alias).context("create fifo alias")?;

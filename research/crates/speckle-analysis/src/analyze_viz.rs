@@ -960,8 +960,7 @@ fn manifold_color(balance: f32) -> Color {
         (40.0, 200.0, 230.0)
     };
     let amount = balance.abs().clamp(0.0, 1.0);
-    let channel =
-        |neutral: f32, target: f32| (neutral + (target - neutral) * amount).round() as u8;
+    let channel = |neutral: f32, target: f32| (neutral + (target - neutral) * amount).round() as u8;
     Color::from_rgb(
         channel(120.0, target_r),
         channel(124.0, target_g),
@@ -1018,8 +1017,7 @@ fn manifold_frame(
     for y in 0..rows {
         for x in 0..cols {
             let index = y * cols + x;
-            let (Some(&height), Some(&cell_balance)) =
-                (heights.get(index), balances.get(index))
+            let (Some(&height), Some(&cell_balance)) = (heights.get(index), balances.get(index))
             else {
                 continue;
             };
@@ -1155,7 +1153,11 @@ pub(crate) fn write_analysis_rrd_into(
         let y = e.y as usize;
         if let Some(slot) = tot_cnt.get_mut(bi) {
             *slot = slot.saturating_add(1);
-            let polarity_bins = if e.polarity { &mut on_cnt } else { &mut off_cnt };
+            let polarity_bins = if e.polarity {
+                &mut on_cnt
+            } else {
+                &mut off_cnt
+            };
             if let Some(slot) = polarity_bins.get_mut(bi) {
                 *slot = slot.saturating_add(1);
             }
@@ -1385,14 +1387,8 @@ pub(crate) fn write_analysis_rrd_into(
         for (suffix, value) in [
             ("manifold/metrics/peak_au", f64::from(manifold.peak_au)),
             ("manifold/metrics/rms_au", f64::from(manifold.rms_au)),
-            (
-                "manifold/metrics/centroid_x_px",
-                f64::from(centroid_x),
-            ),
-            (
-                "manifold/metrics/centroid_y_px",
-                f64::from(centroid_y),
-            ),
+            ("manifold/metrics/centroid_x_px", f64::from(centroid_x)),
+            ("manifold/metrics/centroid_y_px", f64::from(centroid_y)),
             ("manifold/metrics/spread_x_px", f64::from(spread_x)),
             ("manifold/metrics/spread_y_px", f64::from(spread_y)),
             ("manifold/metrics/balance", f64::from(manifold.balance)),

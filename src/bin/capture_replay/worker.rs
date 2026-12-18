@@ -195,14 +195,14 @@ impl ReplayPort for WorkerPorts<'_> {
 
     fn seek_relocation(&mut self, token: u64, cursor_us: u64) -> Result<(), ReplayPortError> {
         let Some(pending) = self.pending_relocation.as_mut() else {
-            return Err(ReplayPortError::SeekRelocation(
-                ReplayPortCause::message("relocation probe is missing"),
-            ));
+            return Err(ReplayPortError::SeekRelocation(ReplayPortCause::message(
+                "relocation probe is missing",
+            )));
         };
         if pending.token != token {
-            return Err(ReplayPortError::SeekRelocation(
-                ReplayPortCause::message("relocation probe token is stale"),
-            ));
+            return Err(ReplayPortError::SeekRelocation(ReplayPortCause::message(
+                "relocation probe token is stale",
+            )));
         }
         pending
             .reader
@@ -213,15 +213,15 @@ impl ReplayPort for WorkerPorts<'_> {
 
     fn commit_relocation(&mut self, token: u64) -> Result<(), ReplayPortError> {
         let Some(pending) = self.pending_relocation.take() else {
-            return Err(ReplayPortError::CommitRelocation(
-                ReplayPortCause::message("relocation probe is missing"),
-            ));
+            return Err(ReplayPortError::CommitRelocation(ReplayPortCause::message(
+                "relocation probe is missing",
+            )));
         };
         if pending.token != token {
             *self.pending_relocation = Some(pending);
-            return Err(ReplayPortError::CommitRelocation(
-                ReplayPortCause::message("relocation probe token is stale"),
-            ));
+            return Err(ReplayPortError::CommitRelocation(ReplayPortCause::message(
+                "relocation probe token is stale",
+            )));
         }
         *self.reader = pending.reader;
         Ok(())
@@ -808,7 +808,7 @@ mod tests {
     }
 
     fn assert_preview_reset_failure(error: &str) {
-        let expected = ReplayError::PreviewReset(ReplayPortError::ResetPreview(
+        let expected = ReplayError::PreviewReset(ReplayPortError::ValidatePreviewReset(
             ReplayPortCause::new(PreviewError::Metal(MetalError::ClearFailed)),
         ))
         .to_string();
@@ -924,11 +924,11 @@ mod tests {
             .expect_err("preview settings failure must terminate");
         assert_eq!(
             error,
-            ReplayError::PreviewSettings(ReplayPortError::PreviewSettings(
-                ReplayPortCause::new(PreviewError::AccumulationOutOfRange {
+            ReplayError::PreviewSettings(ReplayPortError::PreviewSettings(ReplayPortCause::new(
+                PreviewError::AccumulationOutOfRange {
                     accumulation_ms: 80,
-                }),
-            ))
+                }
+            ),))
             .to_string()
         );
         assert_eq!(test.worker.core.visualization, visualization_before);

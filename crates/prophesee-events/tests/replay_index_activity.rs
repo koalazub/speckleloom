@@ -23,7 +23,9 @@ fn expect_err<T, E>(result: std::result::Result<T, E>, context: &str) -> anyhow:
 }
 
 fn u32_at(data: &[u8], offset: usize) -> anyhow::Result<u32> {
-    let end = offset.checked_add(4).context("four-byte field offset overflow")?;
+    let end = offset
+        .checked_add(4)
+        .context("four-byte field offset overflow")?;
     let bytes: [u8; 4] = data
         .get(offset..end)
         .context("four-byte field bounds")?
@@ -33,7 +35,9 @@ fn u32_at(data: &[u8], offset: usize) -> anyhow::Result<u32> {
 }
 
 fn u64_at(data: &[u8], offset: usize) -> anyhow::Result<u64> {
-    let end = offset.checked_add(8).context("eight-byte field offset overflow")?;
+    let end = offset
+        .checked_add(8)
+        .context("eight-byte field offset overflow")?;
     let bytes: [u8; 8] = data
         .get(offset..end)
         .context("eight-byte field bounds")?

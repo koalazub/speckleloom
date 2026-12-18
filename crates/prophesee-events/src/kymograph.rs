@@ -43,9 +43,7 @@ impl KymographPlan {
         let time_bins = match usize::try_from(duration_us.div_ceil(bin_us)) {
             Ok(time_bins) => time_bins.max(1),
             Err(error) => {
-                return Err(format!(
-                    "kymograph time-bin count overflows usize: {error}"
-                ));
+                return Err(format!("kymograph time-bin count overflows usize: {error}"));
             }
         };
         let retained = time_bins
@@ -107,14 +105,13 @@ impl KymographAccumulator {
         if x >= self.plan.width || y >= self.plan.height {
             return Err("decoded event coordinate exceeds kymograph geometry".into());
         }
-        let time_bin = match usize::try_from(
-            event.t_us.saturating_sub(self.origin_us) / self.plan.bin_us,
-        ) {
-            Ok(time_bin) => time_bin.min(self.plan.time_bins.saturating_sub(1)),
-            Err(error) => {
-                return Err(format!("kymograph time bin overflows usize: {error}"));
-            }
-        };
+        let time_bin =
+            match usize::try_from(event.t_us.saturating_sub(self.origin_us) / self.plan.bin_us) {
+                Ok(time_bin) => time_bin.min(self.plan.time_bins.saturating_sub(1)),
+                Err(error) => {
+                    return Err(format!("kymograph time bin overflows usize: {error}"));
+                }
+            };
         let x_index = time_bin
             .checked_mul(self.plan.width)
             .and_then(|base| base.checked_add(x))

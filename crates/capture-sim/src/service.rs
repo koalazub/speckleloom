@@ -244,10 +244,7 @@ impl Simulation for ServiceSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "invalidation_causes={}",
-                self.oracle.invalidation_causes
-            ),
+            format_args!("invalidation_causes={}", self.oracle.invalidation_causes),
         );
         push_output_line(
             &mut output,
@@ -270,17 +267,11 @@ impl Simulation for ServiceSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "preparation_failures={}",
-                self.oracle.preparation_failures
-            ),
+            format_args!("preparation_failures={}", self.oracle.preparation_failures),
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "preparation_retries={}",
-                self.oracle.preparation_retries
-            ),
+            format_args!("preparation_retries={}", self.oracle.preparation_retries),
         );
         push_output_line(
             &mut output,
@@ -316,10 +307,7 @@ impl Simulation for ServiceSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "notice_publications={}",
-                self.oracle.notice_publications
-            ),
+            format_args!("notice_publications={}", self.oracle.notice_publications),
         );
         push_output_line(
             &mut output,
@@ -336,10 +324,7 @@ impl Simulation for ServiceSimulation {
         push_output_line(&mut output, format_args!("checks={}", self.oracle.checks));
         push_output_line(
             &mut output,
-            format_args!(
-                "final_session_generation={}",
-                view.session_generation.raw()
-            ),
+            format_args!("final_session_generation={}", view.session_generation.raw()),
         );
         push_output_line(
             &mut output,
@@ -351,10 +336,7 @@ impl Simulation for ServiceSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "final_calibration_revision={}",
-                view.calibration_revision
-            ),
+            format_args!("final_calibration_revision={}", view.calibration_revision),
         );
         push_output_line(
             &mut output,
@@ -362,10 +344,7 @@ impl Simulation for ServiceSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "final_destination_revision={}",
-                view.destination_revision
-            ),
+            format_args!("final_destination_revision={}", view.destination_revision),
         );
         push_output_line(
             &mut output,
@@ -373,10 +352,7 @@ impl Simulation for ServiceSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "final_recording_phase={}",
-                view.recording_phase.name()
-            ),
+            format_args!("final_recording_phase={}", view.recording_phase.name()),
         );
         push_output_line(
             &mut output,
@@ -410,10 +386,7 @@ impl Simulation for ServiceSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "voice_unmatched={}",
-                self.service.voice_unmatched_count()
-            ),
+            format_args!("voice_unmatched={}", self.service.voice_unmatched_count()),
         );
         push_output_line(&mut output, format_args!("oracle_violations=0"));
         let bytes = output.into_bytes();

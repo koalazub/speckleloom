@@ -1573,7 +1573,9 @@ mod tests {
                         .is_some()
                 );
             }
-            other => std::panic::panic_any(format!("expected display policy failure, got {other:?}")),
+            other => {
+                std::panic::panic_any(format!("expected display policy failure, got {other:?}"))
+            }
         }
     }
 }

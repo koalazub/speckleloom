@@ -2089,7 +2089,9 @@ fn recording_failure_keeps_preview_running_until_source_exit() {
     match fs::remove_dir_all(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!("could not remove stale process supervisor test directory: {error}"),
+        Err(error) => {
+            eprintln!("could not remove stale process supervisor test directory: {error}")
+        }
     }
     let recording_directory = dir.join("active");
     let relocated_directory = dir.join("relocated");

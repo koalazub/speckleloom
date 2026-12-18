@@ -352,8 +352,7 @@ async fn ensure_settings_window(
                     return existing;
                 }
                 if let Some(previous) = view.settings_handle.replace_open(handle)
-                    && let Err(error) =
-                        previous.update(cx, |_, window, _| window.remove_window())
+                    && let Err(error) = previous.update(cx, |_, window, _| window.remove_window())
                 {
                     eprintln!("could not remove replaced Settings window: {error}");
                 }
@@ -480,19 +479,21 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                         })
                         .map_err(|e| e.to_string())
                         .and_then(|inner| inner),
-                    ProbeCommand::CloseSettings => match this.update(cx, |view, cx| -> Result<(), String> {
-                        if let Some(handle) = view.settings_handle.close()
-                            && let Err(error) =
-                                handle.update(cx, |_, window, _| window.remove_window())
-                        {
-                            eprintln!("could not remove Settings window: {error}");
+                    ProbeCommand::CloseSettings => {
+                        match this.update(cx, |view, cx| -> Result<(), String> {
+                            if let Some(handle) = view.settings_handle.close()
+                                && let Err(error) =
+                                    handle.update(cx, |_, window, _| window.remove_window())
+                            {
+                                eprintln!("could not remove Settings window: {error}");
+                            }
+                            cx.notify();
+                            Ok(())
+                        }) {
+                            Ok(inner) => inner,
+                            Err(error) => Err(error.to_string()),
                         }
-                        cx.notify();
-                        Ok(())
-                    }) {
-                        Ok(inner) => inner,
-                        Err(error) => Err(error.to_string()),
-                    },
+                    }
                     ProbeCommand::StartSynthetic => this
                         .update(cx, |view, cx| -> Result<(), String> {
                             view.start_demo(cx);
@@ -501,25 +502,27 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                         })
                         .map_err(|e| e.to_string())
                         .and_then(|inner| inner),
-                    ProbeCommand::ReleaseSynthetic => match this.update(cx, |view, cx| -> Result<(), String> {
-                        let command = synthetic_release_command(
-                            view.source_mode.session_source(),
-                            view.preview_is_paused(),
-                        )?;
-                        let accumulation_ms = match view.preferences.lock() {
-                            Ok(preferences) => preferences.accumulation_ms(),
-                            Err(error) => {
-                                return Err(format!("Preferences are unavailable: {error}"));
-                            }
-                        };
-                        view.supervisor
-                            .command(command, String::new(), accumulation_ms)?;
-                        cx.notify();
-                        Ok(())
-                    }) {
-                        Ok(inner) => inner,
-                        Err(error) => Err(error.to_string()),
-                    },
+                    ProbeCommand::ReleaseSynthetic => {
+                        match this.update(cx, |view, cx| -> Result<(), String> {
+                            let command = synthetic_release_command(
+                                view.source_mode.session_source(),
+                                view.preview_is_paused(),
+                            )?;
+                            let accumulation_ms = match view.preferences.lock() {
+                                Ok(preferences) => preferences.accumulation_ms(),
+                                Err(error) => {
+                                    return Err(format!("Preferences are unavailable: {error}"));
+                                }
+                            };
+                            view.supervisor
+                                .command(command, String::new(), accumulation_ms)?;
+                            cx.notify();
+                            Ok(())
+                        }) {
+                            Ok(inner) => inner,
+                            Err(error) => Err(error.to_string()),
+                        }
+                    }
                     ProbeCommand::StartCamera => this
                         .update(cx, |view, cx| -> Result<(), String> {
                             view.start_camera(cx);
@@ -839,8 +842,8 @@ mod event_tests {
     }
 
     #[test]
-    fn existing_atomic_request_wakes_before_the_receiver_waits(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn existing_atomic_request_wakes_before_the_receiver_waits()
+    -> Result<(), Box<dyn std::error::Error>> {
         let directory = TestDirectory::new()?;
         replace_request(&directory.0, 7)?;
         let (notifier, mut receiver) = event_channel();
@@ -858,8 +861,8 @@ mod event_tests {
     }
 
     #[test]
-    fn atomic_state_publication_wakes_before_the_receiver_waits(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn atomic_state_publication_wakes_before_the_receiver_waits()
+    -> Result<(), Box<dyn std::error::Error>> {
         let _serial = TEST_NOTIFIER_LOCK
             .lock()
             .expect("runtime probe watcher test operation");
@@ -880,8 +883,8 @@ mod event_tests {
     }
 
     #[test]
-    fn atomic_state_publication_wakes_a_registered_receiver(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn atomic_state_publication_wakes_a_registered_receiver()
+    -> Result<(), Box<dyn std::error::Error>> {
         let _serial = TEST_NOTIFIER_LOCK
             .lock()
             .expect("runtime probe watcher test operation");
@@ -908,8 +911,8 @@ mod event_tests {
     }
 
     #[test]
-    fn coalesced_atomic_requests_wake_a_registered_waiter_with_the_latest_id(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn coalesced_atomic_requests_wake_a_registered_waiter_with_the_latest_id()
+    -> Result<(), Box<dyn std::error::Error>> {
         let directory = TestDirectory::new()?;
         let (notifier, mut receiver) = event_channel();
         let watcher = RequestWatcher::start(&directory.0, notifier)

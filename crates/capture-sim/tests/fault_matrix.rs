@@ -643,7 +643,11 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically()
                 "true",
                 "{case}: {output}"
             );
-            assert_eq!(field(&output, "crash_verified")?, "true", "{case}: {output}");
+            assert_eq!(
+                field(&output, "crash_verified")?,
+                "true",
+                "{case}: {output}"
+            );
         }
     }
     assert_eq!(storage_faults.len(), StorageFault::ALL.len());
@@ -662,8 +666,8 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically()
 }
 
 #[test]
-fn replay_fault_matrix_covers_every_replay_fault_variant()
--> Result<(), Box<dyn std::error::Error>> {
+fn replay_fault_matrix_covers_every_replay_fault_variant() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut covered = BTreeSet::new();
     for &(ordinal, fault) in REPLAY_FAULT_CASES {
         assert!(!fault.name().is_empty());
@@ -782,10 +786,7 @@ fn fault_plan_json_round_trips_every_fault_kind() -> Result<(), Box<dyn std::err
         assert_eq!(parsed_fault, &fault);
         assert_eq!(parsed_fault.kind_name(), fault.kind_name());
         assert!(!fault.kind_name().is_empty());
-        assert_eq!(
-            parsed.config_hash()?.to_hex(),
-            plan.config_hash()?.to_hex()
-        );
+        assert_eq!(parsed.config_hash()?.to_hex(), plan.config_hash()?.to_hex());
         kinds.insert(parsed_fault.kind_name());
     }
     assert_eq!(
@@ -796,8 +797,8 @@ fn fault_plan_json_round_trips_every_fault_kind() -> Result<(), Box<dyn std::err
 }
 
 #[test]
-fn standard_oracle_registry_exposes_every_typed_invariant()
--> Result<(), Box<dyn std::error::Error>> {
+fn standard_oracle_registry_exposes_every_typed_invariant() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut registry = OracleRegistry::standard();
     assert_eq!(registry.len(), OracleId::ALL.len());
     assert!(!registry.is_empty());

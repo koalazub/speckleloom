@@ -262,7 +262,8 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if !self.reaped {
-            if let Err(error) = crate::unix_lifecycle::signal_process(self.child.id(), Signal::User1)
+            if let Err(error) =
+                crate::unix_lifecycle::signal_process(self.child.id(), Signal::User1)
             {
                 eprintln!("cleanup fixture interrupt signal failed: {error}");
             }

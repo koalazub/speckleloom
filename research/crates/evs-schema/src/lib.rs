@@ -196,7 +196,9 @@ impl TrialMeta {
 pub enum MetaError {
     #[error("invalid trial metadata: trial_id must be non-empty")]
     EmptyTrialId,
-    #[error("invalid trial metadata: started_at_utc must look like RFC3339 UTC (e.g. 2026-08-23T14:15:30Z)")]
+    #[error(
+        "invalid trial metadata: started_at_utc must look like RFC3339 UTC (e.g. 2026-08-23T14:15:30Z)"
+    )]
     InvalidStartedAtUtc,
     #[error("schema version mismatch: found {found}, this build expects {expected}")]
     VersionMismatch { found: u32, expected: u32 },
@@ -225,7 +227,7 @@ fn is_rfc3339ish(s: &str) -> bool {
         s0,
         s1,
         zone,
-        ..
+        ..,
     ] = b
     else {
         return false;
@@ -292,10 +294,7 @@ mod tests {
     fn rejects_bad_timestamp() -> Result<(), Box<dyn std::error::Error>> {
         let mut m = good_meta();
         m.started_at_utc = "yesterday-ish".into();
-        assert!(matches!(
-            m.validate(),
-            Err(MetaError::InvalidStartedAtUtc)
-        ));
+        assert!(matches!(m.validate(), Err(MetaError::InvalidStartedAtUtc)));
         Ok(())
     }
 

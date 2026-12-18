@@ -278,7 +278,9 @@ fn parse_u64(raw: &str) -> Result<InstrumentValue, String> {
     let value = match trimmed.parse::<f64>() {
         Ok(value) => value,
         Err(error) => {
-            return Err(format!("invalid unsigned integer response {raw:?}: {error}"));
+            return Err(format!(
+                "invalid unsigned integer response {raw:?}: {error}"
+            ));
         }
     };
     if value < 0.0 || value.fract() != 0.0 || value > u64::MAX as f64 {

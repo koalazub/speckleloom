@@ -6,7 +6,7 @@ use crate::raw_evt3::RawEvt3Recording;
 
 use super::CalibrationAnalysisError;
 use super::accumulate::{
-    CountAccumulation, PhaseCounts, accumulate_intervals, pixel_count, pixel_coordinate_error,
+    CountAccumulation, PhaseCounts, accumulate_intervals, pixel_coordinate_error, pixel_count,
 };
 use super::markers::{CalibrationPhase, CalibrationPhaseKind, CalibrationSchedule};
 
@@ -312,22 +312,24 @@ pub(crate) fn classify(
         .zip(counts.totals.iter())
         .zip(counts.phases.iter())
         .enumerate()
-        .map(|(index, ((phase, totals), phase_counts))| CalibrationPhaseSummary {
-            index,
-            kind: phase.kind,
-            start_sensor_us: phase.start_sensor_us,
-            end_sensor_us: phase.end_sensor_us,
-            settle_us: phase.settle_us,
-            count_start_sensor_us: phase.count_start_sensor_us(),
-            duration_us: phase.count_duration_us(),
-            illumination_lux: phase.illumination_lux,
-            led_current_ma: phase.led_current_ma,
-            events: totals.events,
-            on_events: totals.on_events,
-            off_events: totals.off_events,
-            observed_pixels: phase_counts.observed_pixels(),
-            event_rate_hz: event_rate(totals.events, phase.count_duration_us()),
-        })
+        .map(
+            |(index, ((phase, totals), phase_counts))| CalibrationPhaseSummary {
+                index,
+                kind: phase.kind,
+                start_sensor_us: phase.start_sensor_us,
+                end_sensor_us: phase.end_sensor_us,
+                settle_us: phase.settle_us,
+                count_start_sensor_us: phase.count_start_sensor_us(),
+                duration_us: phase.count_duration_us(),
+                illumination_lux: phase.illumination_lux,
+                led_current_ma: phase.led_current_ma,
+                events: totals.events,
+                on_events: totals.on_events,
+                off_events: totals.off_events,
+                observed_pixels: phase_counts.observed_pixels(),
+                event_rate_hz: event_rate(totals.events, phase.count_duration_us()),
+            },
+        )
         .collect();
     Ok(CountClassification {
         summaries,

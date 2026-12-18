@@ -23,6 +23,7 @@ fn attachment_error(name: &str, error: ProtocolError) -> String {
         ProtocolError::UnsupportedVersion(version) => {
             format!("unsupported MCAP {name} protocol version {version}")
         }
+        ProtocolError::InvalidIdentifier => format!("invalid MCAP {name} envelope identifier"),
         ProtocolError::TruncatedPrefix => format!("MCAP {name} size prefix is truncated"),
         other => format!("invalid MCAP {name} envelope: {other}"),
     }

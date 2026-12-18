@@ -85,7 +85,9 @@ fn provenance_inspection_reads_authoritative_context_and_exact_configuration_fro
         .context("inspect authoritative provenance")?;
     assert_eq!(
         actual.path,
-        input.canonicalize().context("canonicalize provenance fixture")?
+        input
+            .canonicalize()
+            .context("canonicalize provenance fixture")?
     );
     assert_eq!(actual.recording_context, Some(expected_context.clone()));
     assert_eq!(actual.configuration_state_packet.as_ref(), Some(&state));
@@ -135,7 +137,10 @@ fn provenance_inspection_reads_authoritative_context_and_exact_configuration_fro
             .iter()
             .any(|notice| notice.contains("legacy_unknown"))
     );
-    assert_eq!(fs::read(&input).context("reread provenance source")?, original);
+    assert_eq!(
+        fs::read(&input).context("reread provenance source")?,
+        original
+    );
     assert_eq!(
         input
             .metadata()
@@ -148,8 +153,8 @@ fn provenance_inspection_reads_authoritative_context_and_exact_configuration_fro
 }
 
 #[test]
-fn provenance_absent_context_stays_none_even_with_legacy_bench_declarations()
--> anyhow::Result<()> {
+fn provenance_absent_context_stays_none_even_with_legacy_bench_declarations() -> anyhow::Result<()>
+{
     let scratch = ScratchDirectory::new("provenance-legacy")?;
     let base = scratch.path().join("legacy.mcap");
     let (events, triggers) = production_records(0);
@@ -353,10 +358,7 @@ fn provenance_bench_limits_and_complete_source_crcs_are_enforced() -> anyhow::Re
         inspect_provenance(&input, &AtomicBool::new(false)),
         "damaged chunk checksum must be rejected",
     )?;
-    assert!(
-        error.to_string().to_lowercase().contains("crc"),
-        "{error}"
-    );
+    assert!(error.to_string().to_lowercase().contains("crc"), "{error}");
     Ok(())
 }
 
@@ -373,8 +375,8 @@ fn provenance_rejects_directory_and_fifo_without_waiting_for_a_writer() -> anyho
     {
         use std::os::unix::ffi::OsStrExt;
         let fifo = scratch.path().join("pipe.mcap");
-        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes())
-            .context("fifo path bytes")?;
+        let name =
+            std::ffi::CString::new(fifo.as_os_str().as_bytes()).context("fifo path bytes")?;
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let error = expect_err(
             inspect_provenance(&fifo, &cancelled),

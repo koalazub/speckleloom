@@ -440,9 +440,7 @@ impl Default for PlaybackShortcuts {
 
 impl PlaybackShortcuts {
     pub fn bindings(&self, action: PlaybackAction) -> &[String] {
-        self.bindings
-            .get(action.index())
-            .map_or(&[], Vec::as_slice)
+        self.bindings.get(action.index()).map_or(&[], Vec::as_slice)
     }
 
     pub fn set_bindings(

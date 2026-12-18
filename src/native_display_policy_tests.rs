@@ -885,11 +885,9 @@ fn native_display_monotonic_conversion_rejects_regression_and_overflow() {
     assert_eq!(monotonic_nanoseconds(Duration::from_nanos(42)), Some(42));
     assert_eq!(monotonic_nanoseconds(Duration::from_secs(u64::MAX)), None);
     let now = Instant::now();
-    let mut controller = AutomaticDisplayController::new(settings(
-        wire::DisplayPreset::Balanced,
-        50,
-    ))
-    .expect("valid balanced display policy");
+    let mut controller =
+        AutomaticDisplayController::new(settings(wire::DisplayPreset::Balanced, 50))
+            .expect("valid balanced display policy");
     assert_eq!(
         controller
             .observe(&batch(1_001, 0, 1_000), now)

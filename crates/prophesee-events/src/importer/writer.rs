@@ -161,9 +161,10 @@ impl ObservationWriter {
                     {
                         let first_buffered =
                             *self.first_buffered_event_us.get_or_insert(event.t_us);
-                        let buffered_slot = self.polarity_buffered.get_mut(polarity).ok_or_else(
-                            || "Recorded event polarity counter is unavailable.".to_owned(),
-                        )?;
+                        let buffered_slot =
+                            self.polarity_buffered.get_mut(polarity).ok_or_else(|| {
+                                "Recorded event polarity counter is unavailable.".to_owned()
+                            })?;
                         *buffered_slot += 1;
                         self.events.push(event);
                         if self.events.len() >= BATCH_ROWS
@@ -194,9 +195,7 @@ impl ObservationWriter {
                             .ok_or_else(|| {
                                 "Recorded event polarity counter is unavailable.".to_owned()
                             })?;
-                        if displayed_count + buffered_count
-                            >= MAX_DISPLAYED_EVENTS_PER_POLARITY
-                        {
+                        if displayed_count + buffered_count >= MAX_DISPLAYED_EVENTS_PER_POLARITY {
                             return Err(format!(
                                 "Displayed coverage exceeds the {MAX_DISPLAYED_EVENTS_PER_POLARITY}-event capacity per polarity at stride {}. Increase the stride or narrow the interval; the original MCAP is unchanged and this observation is incomplete.",
                                 self.coverage.stride
@@ -204,9 +203,10 @@ impl ObservationWriter {
                         }
                         let first_buffered =
                             *self.first_buffered_event_us.get_or_insert(event.t_us);
-                        let buffered_slot = self.polarity_buffered.get_mut(polarity).ok_or_else(
-                            || "Recorded event polarity counter is unavailable.".to_owned(),
-                        )?;
+                        let buffered_slot =
+                            self.polarity_buffered.get_mut(polarity).ok_or_else(|| {
+                                "Recorded event polarity counter is unavailable.".to_owned()
+                            })?;
                         *buffered_slot += 1;
                         self.events.push(event);
                         if self.events.len() >= BATCH_ROWS

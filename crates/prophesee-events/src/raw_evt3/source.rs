@@ -46,9 +46,7 @@ pub enum RawEvt3ReadError {
         #[source]
         source: std::io::Error,
     },
-    #[error(
-        "raw EVT3 container hash read returned {read} bytes for a {capacity}-byte buffer"
-    )]
+    #[error("raw EVT3 container hash read returned {read} bytes for a {capacity}-byte buffer")]
     HashReadOutOfRange { read: usize, capacity: usize },
     #[error("raw EVT3 container changed while it was being hashed")]
     ChangedDuringHash,

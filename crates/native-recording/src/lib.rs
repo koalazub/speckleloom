@@ -3299,8 +3299,7 @@ mod tests {
             recorder.submit(burst_batch(index, 1, (index % 128) as u8))?;
         }
         let finalization = recorder.finalize();
-        let elapsed_ms =
-            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         assert!(finalization.result.is_ok());
         let observed = notifications.load(Ordering::Relaxed) - before;
         let budget = elapsed_ms / WRITER_STATUS_INTERVAL.as_millis() as u64 + 4;

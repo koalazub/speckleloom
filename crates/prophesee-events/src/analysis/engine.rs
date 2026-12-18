@@ -1006,9 +1006,9 @@ impl AnalysisEngine {
                     let count = self.window_on.get_mut(index).ok_or_else(|| {
                         "decoded event coordinate exceeds analysis geometry".to_string()
                     })?;
-                    *count = (*count).checked_sub(1).ok_or_else(|| {
-                        "analysis window ON count underflow".to_string()
-                    })?;
+                    *count = (*count)
+                        .checked_sub(1)
+                        .ok_or_else(|| "analysis window ON count underflow".to_string())?;
                     self.window_on_count -= 1;
                     if *count == 0 {
                         self.window_on_cells.remove(index)?;
@@ -1017,9 +1017,9 @@ impl AnalysisEngine {
                     let count = self.window_off.get_mut(index).ok_or_else(|| {
                         "decoded event coordinate exceeds analysis geometry".to_string()
                     })?;
-                    *count = (*count).checked_sub(1).ok_or_else(|| {
-                        "analysis window OFF count underflow".to_string()
-                    })?;
+                    *count = (*count)
+                        .checked_sub(1)
+                        .ok_or_else(|| "analysis window OFF count underflow".to_string())?;
                     self.window_off_count -= 1;
                     if *count == 0 {
                         self.window_off_cells.remove(index)?;

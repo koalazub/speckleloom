@@ -221,12 +221,10 @@ fn inspect_with_checkpoint(
     ) {
         Ok(scan) => scan,
         Err(message) => {
-            return Err(
-                visitor
-                    .failure
-                    .take()
-                    .unwrap_or(ProvenanceError::Scan { message }),
-            );
+            return Err(visitor
+                .failure
+                .take()
+                .unwrap_or(ProvenanceError::Scan { message }));
         }
     };
     check_cancelled(cancelled)?;

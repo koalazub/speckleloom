@@ -114,7 +114,10 @@ pub(crate) fn append_bench_log(line: &str) {
         if let Err(error) = std::fs::remove_file(&rotated)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!("could not remove rotated bench log {}: {error}", rotated.display());
+            eprintln!(
+                "could not remove rotated bench log {}: {error}",
+                rotated.display()
+            );
         }
         if let Err(error) = std::fs::rename(&path, rotated) {
             eprintln!("could not rotate bench log {}: {error}", path.display());

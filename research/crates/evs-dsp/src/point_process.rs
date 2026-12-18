@@ -580,10 +580,7 @@ pub fn tile_fano_factors(
     let nw_f = n_windows as f64;
     let mut fanos = vec![f64::NAN; n_ch];
     let mut means = vec![0.0f64; n_ch];
-    for (state, (fano, mean_slot)) in channels
-        .iter()
-        .zip(fanos.iter_mut().zip(means.iter_mut()))
-    {
+    for (state, (fano, mean_slot)) in channels.iter().zip(fanos.iter_mut().zip(means.iter_mut())) {
         if state.sum == 0 {
             continue;
         }

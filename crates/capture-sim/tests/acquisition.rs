@@ -99,26 +99,14 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel()
         assert_eq!(field(&output, "decode_errors")?, "0");
         assert_eq!(field(&output, "protocol_overflows")?, "0");
         assert_eq!(field(&output, "queue_overflow_aborts")?, "0");
-        assert!(
-            field(&output, "hot_pixel_candidates")?
-                .parse::<u64>()?
-                >= 1
-        );
-        assert!(
-            field(&output, "hot_pixel_packet_bytes")?
-                .parse::<u64>()?
-                > 0
-        );
+        assert!(field(&output, "hot_pixel_candidates")?.parse::<u64>()? >= 1);
+        assert!(field(&output, "hot_pixel_packet_bytes")?.parse::<u64>()? > 0);
         assert!(field(&output, "preview_frames")?.parse::<u64>()? >= 1);
         assert_eq!(field(&output, "preview_skipped")?, "0");
         assert_eq!(field(&output, "preview_failures_recovered")?, "0");
         assert_eq!(field(&output, "rerun_skipped_batches")?, "0");
         assert_eq!(field(&output, "rerun_failures_recovered")?, "0");
-        assert!(
-            field(&output, "rerun_sampled_events")?
-                .parse::<u64>()?
-                > 0
-        );
+        assert!(field(&output, "rerun_sampled_events")?.parse::<u64>()? > 0);
         let admitted_events: u64 = field(&output, "admitted_events")?.parse()?;
         let admitted_triggers: u64 = field(&output, "admitted_triggers")?.parse()?;
         let admitted_piezo: u64 = field(&output, "admitted_piezo")?.parse()?;
@@ -155,29 +143,13 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel()
         assert_eq!(field(&output, "storage_injected_faults")?, "0");
         assert_eq!(field(&output, "storage_open_handles")?, "0");
         assert!(field(&output, "storage_operations")?.parse::<u64>()? > 0);
-        assert!(
-            field(&output, "camera_decoded_blocks")?
-                .parse::<u64>()?
-                > 0
-        );
-        assert!(
-            field(&output, "camera_polled_events")?
-                .parse::<u64>()?
-                > 0
-        );
-        assert!(
-            field(&output, "camera_configuration_updates")?
-                .parse::<u64>()?
-                >= 1
-        );
+        assert!(field(&output, "camera_decoded_blocks")?.parse::<u64>()? > 0);
+        assert!(field(&output, "camera_polled_events")?.parse::<u64>()? > 0);
+        assert!(field(&output, "camera_configuration_updates")?.parse::<u64>()? >= 1);
         assert!(field(&output, "piezo_waits")?.parse::<u64>()? > 0);
         assert!(field(&output, "piezo_waited_ns")?.parse::<u64>()? > 0);
         assert!(field(&output, "piezo_link_writes")?.parse::<u64>()? >= 3);
-        assert!(
-            field(&output, "piezo_spool_samples")?
-                .parse::<u64>()?
-                > 0
-        );
+        assert!(field(&output, "piezo_spool_samples")?.parse::<u64>()? > 0);
         assert_eq!(field(&output, "queue_pending_bytes")?, "0");
         assert_eq!(field(&output, "queue_items")?, "0");
 
@@ -416,11 +388,7 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation()
                 assert!(!trace.contains("event=channel channel=preview health=failed"));
             }
             AcquisitionFault::FailedPreviewConsumer => {
-                assert!(
-                    field(&output, "preview_failures_recovered")?
-                        .parse::<u64>()?
-                        >= 1
-                );
+                assert!(field(&output, "preview_failures_recovered")?.parse::<u64>()? >= 1);
                 assert_eq!(field(&output, "preview_skipped")?, "0");
                 assert!(trace.contains("event=channel channel=preview health=failed"));
                 assert!(trace.contains("event=channel channel=preview health=healthy"));
@@ -428,20 +396,12 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation()
                 assert_eq!(field(&output, "derived_complete")?, "1");
             }
             AcquisitionFault::SlowRerunConsumer => {
-                assert!(
-                    field(&output, "rerun_skipped_batches")?
-                        .parse::<u64>()?
-                        >= 1
-                );
+                assert!(field(&output, "rerun_skipped_batches")?.parse::<u64>()? >= 1);
                 assert_eq!(field(&output, "rerun_failures_recovered")?, "0");
                 assert!(!trace.contains("event=channel channel=rerun health=failed"));
             }
             AcquisitionFault::FailedRerunConsumer => {
-                assert!(
-                    field(&output, "rerun_failures_recovered")?
-                        .parse::<u64>()?
-                        >= 1
-                );
+                assert!(field(&output, "rerun_failures_recovered")?.parse::<u64>()? >= 1);
                 assert_eq!(field(&output, "rerun_skipped_batches")?, "0");
                 assert!(trace.contains("event=channel channel=rerun health=failed"));
                 assert!(trace.contains("event=channel channel=rerun health=healthy"));
@@ -787,11 +747,7 @@ fn supervisor_process_scenario_covers_every_fault_with_deterministic_reports()
         }
         if fault == SupervisorFault::SlowConsumer {
             assert_eq!(field(&output, "slow_consumer_latched")?, "true");
-            assert!(
-                field(&output, "stdout_rejected_bytes")?
-                    .parse::<u64>()?
-                    > 0
-            );
+            assert!(field(&output, "stdout_rejected_bytes")?.parse::<u64>()? > 0);
         }
         if fault == SupervisorFault::PoisonedLock {
             assert_eq!(field(&output, "poisoned")?, "true");

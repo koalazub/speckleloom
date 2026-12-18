@@ -161,10 +161,8 @@ pub fn pack_events(events: &[EventCd]) -> Result<Vec<u8>, BatchError> {
 
 pub fn unpack_events(data: &[u8]) -> Result<Vec<EventCd>, BatchError> {
     let magic = contract_magic(EVENT_CHANNEL.schema)?;
-    let (body, n) = declared_records::<{ EVENT_HEADER_BYTES }, { EVENT_RECORD_BYTES }>(
-        data,
-        magic.as_slice(),
-    )?;
+    let (body, n) =
+        declared_records::<{ EVENT_HEADER_BYTES }, { EVENT_RECORD_BYTES }>(data, magic.as_slice())?;
     check_record_count(n)?;
     let t_start = data
         .get(8..16)
@@ -227,10 +225,8 @@ pub fn pack_triggers(triggers: &[TriggerEvent]) -> Result<Vec<u8>, BatchError> {
 
 pub fn unpack_triggers(data: &[u8]) -> Result<Vec<TriggerEvent>, BatchError> {
     let magic = contract_magic(TRIGGER_CHANNEL.schema)?;
-    let (data, n) = declared_records::<TRIGGERS_HEADER, { TRIGGER_RECORD_BYTES }>(
-        data,
-        magic.as_slice(),
-    )?;
+    let (data, n) =
+        declared_records::<TRIGGERS_HEADER, { TRIGGER_RECORD_BYTES }>(data, magic.as_slice())?;
     check_record_count(n)?;
     let mut out = Vec::with_capacity(n);
     for r in data
@@ -302,45 +298,43 @@ pub fn pack_rates(samples: &[RateRecord]) -> Result<Vec<u8>, BatchError> {
 
 pub fn unpack_rates(data: &[u8]) -> Result<Vec<RateRecord>, BatchError> {
     let magic = contract_magic(RATE_CHANNEL.schema)?;
-    let (data, n) = declared_records::<RATES_HEADER, { RATE_RECORD_BYTES }>(
-        data,
-        magic.as_slice(),
-    )?;
+    let (data, n) =
+        declared_records::<RATES_HEADER, { RATE_RECORD_BYTES }>(data, magic.as_slice())?;
     check_record_count(n)?;
     let mut out = Vec::with_capacity(n);
     for r in data.as_chunks::<{ RATE_RECORD_BYTES }>().0.iter().take(n) {
         let record_bytes = r.as_slice();
         let record = RateRecord {
-            window_center_sensor_us: u64::from_le_bytes(le_u::<8>(
-                record_bytes.get(0..8).ok_or(BatchError::Truncated {
+            window_center_sensor_us: u64::from_le_bytes(le_u::<8>(record_bytes.get(0..8).ok_or(
+                BatchError::Truncated {
                     need: 8,
                     got: record_bytes.len(),
-                })?,
-            )?),
-            total_hz: f32::from_le_bytes(le_u::<4>(
-                record_bytes.get(8..12).ok_or(BatchError::Truncated {
+                },
+            )?)?),
+            total_hz: f32::from_le_bytes(le_u::<4>(record_bytes.get(8..12).ok_or(
+                BatchError::Truncated {
                     need: 12,
                     got: record_bytes.len(),
-                })?,
-            )?),
-            on_hz: f32::from_le_bytes(le_u::<4>(
-                record_bytes.get(12..16).ok_or(BatchError::Truncated {
+                },
+            )?)?),
+            on_hz: f32::from_le_bytes(le_u::<4>(record_bytes.get(12..16).ok_or(
+                BatchError::Truncated {
                     need: 16,
                     got: record_bytes.len(),
-                })?,
-            )?),
-            off_hz: f32::from_le_bytes(le_u::<4>(
-                record_bytes.get(16..20).ok_or(BatchError::Truncated {
+                },
+            )?)?),
+            off_hz: f32::from_le_bytes(le_u::<4>(record_bytes.get(16..20).ok_or(
+                BatchError::Truncated {
                     need: 20,
                     got: record_bytes.len(),
-                })?,
-            )?),
-            trig_rising_hz: f32::from_le_bytes(le_u::<4>(
-                record_bytes.get(20..24).ok_or(BatchError::Truncated {
+                },
+            )?)?),
+            trig_rising_hz: f32::from_le_bytes(le_u::<4>(record_bytes.get(20..24).ok_or(
+                BatchError::Truncated {
                     need: 24,
                     got: record_bytes.len(),
-                })?,
-            )?),
+                },
+            )?)?),
         };
         if !record.is_valid() {
             return Err(BatchError::InvalidRate);
@@ -487,9 +481,7 @@ pub enum TrialIoError {
         width: u16,
         height: u16,
     },
-    #[error(
-        "frame dimensions {width}x{height} exceed geometry {geometry_width}x{geometry_height}"
-    )]
+    #[error("frame dimensions {width}x{height} exceed geometry {geometry_width}x{geometry_height}")]
     FrameDimensionsOutOfBounds {
         width: u16,
         height: u16,
@@ -980,9 +972,11 @@ pub fn read_trial_bytes(data: &[u8]) -> Result<Trial, TrialIoError> {
     let mut snapshots = vec![];
     for msg in mcap::MessageStream::new(data)? {
         let msg = msg?;
-        let topic = channel_topics.get(&msg.channel.id).ok_or(TrialIoError::UnknownChannel {
-            channel_id: msg.channel.id,
-        })?;
+        let topic = channel_topics
+            .get(&msg.channel.id)
+            .ok_or(TrialIoError::UnknownChannel {
+                channel_id: msg.channel.id,
+            })?;
         match topic {
             TrialTopic::Events => {
                 let batch = unpack_events(&msg.data)?;
@@ -1230,9 +1224,7 @@ fn read_metadata_map(
             .insert(record.name.clone(), record.metadata)
             .is_some()
         {
-            return Err(TrialIoError::DuplicateMetadata {
-                name: record.name,
-            });
+            return Err(TrialIoError::DuplicateMetadata { name: record.name });
         }
     }
     Ok(metadata)
@@ -1298,14 +1290,14 @@ fn validate_metadata_geometry(
             }
             continue;
         };
-        let parsed = raw.parse::<u32>().map_err(|source| {
-            TrialIoError::MetadataInvalidInteger {
+        let parsed = raw
+            .parse::<u32>()
+            .map_err(|source| TrialIoError::MetadataInvalidInteger {
                 name: name.to_owned(),
                 key: key.to_owned(),
                 value: raw.clone(),
                 source,
-            }
-        })?;
+            })?;
         if parsed != expected {
             return Err(TrialIoError::MetadataGeometryMismatch {
                 name: name.to_owned(),
@@ -1345,11 +1337,10 @@ fn validate_channels(
     let mut present_topics = BTreeSet::new();
     let mut by_id = HashMap::new();
     for channel in summary.channels.values() {
-        let (topic, spec) = channel_spec(&channel.topic).ok_or_else(|| {
-            TrialIoError::UnsupportedChannel {
+        let (topic, spec) =
+            channel_spec(&channel.topic).ok_or_else(|| TrialIoError::UnsupportedChannel {
                 topic: channel.topic.clone(),
-            }
-        })?;
+            })?;
         if !seen_topics.insert(channel.topic.clone()) {
             return Err(TrialIoError::DuplicateChannelTopic {
                 topic: channel.topic.clone(),
@@ -1361,11 +1352,12 @@ fn validate_channels(
                 encoding: channel.message_encoding.clone(),
             });
         }
-        let schema = channel.schema.as_ref().ok_or_else(|| {
-            TrialIoError::MissingChannelSchema {
+        let schema = channel
+            .schema
+            .as_ref()
+            .ok_or_else(|| TrialIoError::MissingChannelSchema {
                 topic: channel.topic.clone(),
-            }
-        })?;
+            })?;
         if schema.name != spec.schema_name
             || schema.encoding != MESSAGE_ENCODING
             || schema.data.as_ref() != spec.schema
@@ -1671,10 +1663,7 @@ mod tests {
         }
         let t = read_trial(&path)?;
         assert_eq!(t.rates.len(), 1);
-        assert_eq!(
-            t.rates.first().map(|rate| rate.total_hz),
-            Some(100.0)
-        );
+        assert_eq!(t.rates.first().map(|rate| rate.total_hz), Some(100.0));
         assert_eq!(t.snapshots.len(), 1);
         assert_eq!(t.snapshots.first().map(|frame| frame.width), Some(2));
         drop(dir);
@@ -1829,13 +1818,9 @@ mod tests {
             ("sensor_width".to_owned(), "10".to_owned()),
             ("sensor_height".to_owned(), "720".to_owned()),
         ]);
-        let error = validate_metadata_geometry(
-            &mismatch,
-            BENCH_METADATA_NAME,
-            SensorGeometry::EVK4,
-            false,
-        )
-        .expect_err("mismatched geometry metadata must fail");
+        let error =
+            validate_metadata_geometry(&mismatch, BENCH_METADATA_NAME, SensorGeometry::EVK4, false)
+                .expect_err("mismatched geometry metadata must fail");
         let TrialIoError::MetadataGeometryMismatch {
             name,
             key,
@@ -1861,10 +1846,7 @@ mod tests {
         )
         .expect_err("invalid geometry metadata integer must fail");
         let TrialIoError::MetadataInvalidInteger {
-            name,
-            key,
-            value,
-            ..
+            name, key, value, ..
         } = &error
         else {
             return Err(format!("unexpected geometry metadata error: {error}").into());

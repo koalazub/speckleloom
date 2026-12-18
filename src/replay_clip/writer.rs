@@ -415,11 +415,11 @@ fn write_clip(
     };
     writer.write_metadata(&run_stats).map_err(rejected)?;
     let completed = wallclock_ns()?;
-    let completion =
-        match capture_protocol_core::encode_session_finished(events_written, 0.0, None) {
-            Ok(completion) => completion,
-            Err(error) => return Err(rejected(error)),
-        };
+    let completion = match capture_protocol_core::encode_session_finished(events_written, 0.0, None)
+    {
+        Ok(completion) => completion,
+        Err(error) => return Err(rejected(error)),
+    };
     writer
         .attach(&Attachment {
             log_time: completed,

@@ -16,8 +16,7 @@ use capture_sim::{
     AppendOpen, ArtifactViolation, ClipLimits, ClipMode, ClipRequest, FinalizationError,
     FinalizationErrorKind, FinalizationExpectation, FinalizationOracle, FinalizationProtocol,
     FinalizationStage, MCAP_COMPLETION_ATTACHMENT_NAME, MCAP_MAGIC, McapChannel, McapRecording,
-    PiezoSample,
-    PiezoSpoolWriter, RECORDING_MARKER_CONTENT,
+    PiezoSample, PiezoSpoolWriter, RECORDING_MARKER_CONTENT,
     REPLAY_INDEX_HEADER_BYTES as SIM_REPLAY_INDEX_HEADER_BYTES, REPLAY_INDEX_MAGIC,
     REPLAY_INDEX_VERSION, RawEvt3Recording, RrdArtifactWriter, RrdOpen, STAGED_RRD_OUTPUT_NAME,
     STAGED_RRD_RECOVERY_NAME, ScenarioId, ScenarioPlan, SettingsDocument, SettingsStore, SimSeed,
@@ -402,10 +401,7 @@ fn mcap_simulated_container_semantics_match_production_native_recorder_with_non_
         &production_device(),
         Some(&production_configuration()),
     )?;
-    assert_eq!(
-        fs::read(&production_marker)?,
-        INCOMPLETE_MARKER_CONTENT
-    );
+    assert_eq!(fs::read(&production_marker)?, INCOMPLETE_MARKER_CONTENT);
     assert_eq!(INCOMPLETE_MARKER_CONTENT, RECORDING_MARKER_CONTENT);
     assert!(!production_recovery.exists());
     recorder.submit(production_batch(
@@ -637,16 +633,12 @@ fn raw_evt3_recording_parity_uses_production_codec_and_writer_bytes()
     vfs.create_dir(&p("rec")?)?;
     vfs.sync_dir(&VfsPath::root())?;
     let recording_path = p("rec/trial.mcap")?;
-    let mut recording =
-        RawEvt3Recording::create(&mut vfs, &recording_path, 1_000, 1_280, 720)?;
+    let mut recording = RawEvt3Recording::create(&mut vfs, &recording_path, 1_000, 1_280, 720)?;
     let raw_path = recording.path().clone();
     assert_eq!(raw_path, p("rec/trial.evt3")?);
     let blocks: [&[u8]; 2] = [&[1, 2, 3, 4], &[5, 6]];
     let [first_block, second_block] = blocks;
-    assert_eq!(
-        recording.admit_block(&mut vfs, 2_000, 500, first_block)?,
-        0
-    );
+    assert_eq!(recording.admit_block(&mut vfs, 2_000, 500, first_block)?, 0);
     assert_eq!(
         recording.admit_block(&mut vfs, 2_001, 600, second_block)?,
         1
@@ -962,14 +954,13 @@ fn piezo_codec_matches_production_codec_and_production_spool_writer_bytes()
     let tree = TempTree::new("piezo-production-spool")?;
     let real_recording = tree.resolve(&recording_path);
     fs::create_dir_all(
-        real_recording
-            .parent()
-            .ok_or_else(|| io::Error::other("production piezo recording has no parent directory"))?,
+        real_recording.parent().ok_or_else(|| {
+            io::Error::other("production piezo recording has no parent directory")
+        })?,
     )?;
     let real_spool = tree.resolve(&spool);
     assert_eq!(native_piezo::spool_path(&real_recording), real_spool);
-    let mut production_writer =
-        native_piezo::PiezoSpoolWriter::create_new(&real_recording)?;
+    let mut production_writer = native_piezo::PiezoSpoolWriter::create_new(&real_recording)?;
     production_writer.append(&production_a)?;
     production_writer.append(&production_b)?;
     let production_receipt = production_writer.finish()?;
@@ -1101,8 +1092,7 @@ fn rrd_staged_publication_matches_production_rrd_output_and_simulated_envelope_b
     vfs.sync_dir(&VfsPath::root())?;
     let destination = p("out/final.rrd")?;
     let staging = p("out/.prophesee-rrd-0")?;
-    let mut publication =
-        StagedRrdPublication::create(&mut vfs, &destination, &staging, 1024)?;
+    let mut publication = StagedRrdPublication::create(&mut vfs, &destination, &staging, 1024)?;
     let staged_path = publication.staged_path().clone();
     let recovery = publication.recovery().clone();
     let marker = publication.marker().clone();
@@ -1129,9 +1119,9 @@ fn rrd_staged_publication_matches_production_rrd_output_and_simulated_envelope_b
     let tree = TempTree::new("rrd-production")?;
     let real_destination = tree.resolve(&destination);
     fs::create_dir_all(
-        real_destination
-            .parent()
-            .ok_or_else(|| io::Error::other("production RRD destination has no parent directory"))?,
+        real_destination.parent().ok_or_else(|| {
+            io::Error::other("production RRD destination has no parent directory")
+        })?,
     )?;
     let mut output = RrdOutput::create(&real_destination, 1024)?;
     let production_staging = output
@@ -1342,10 +1332,7 @@ fn clip_export_publication_matches_production_writer_and_real_filesystem()
     .map_err(ClipExportFailure)?;
     assert_eq!(receipt.events_written, 100);
     assert_eq!(receipt.triggers_written, 1);
-    assert_eq!(
-        receipt.output_file_bytes,
-        fs::metadata(&output_path)?.len()
-    );
+    assert_eq!(receipt.output_file_bytes, fs::metadata(&output_path)?.len());
     let clip_bytes = fs::read(&output_path)?;
     assert_eq!(
         check_parity_u64(
@@ -1458,9 +1445,7 @@ fn clip_export_publication_matches_production_writer_and_real_filesystem()
         |_| {
             if !preserved_flag.swap(true, Ordering::AcqRel) {
                 let result = (|| -> io::Result<()> {
-                    let mut file = OpenOptions::new()
-                        .append(true)
-                        .open(&preserved_mutation)?;
+                    let mut file = OpenOptions::new().append(true).open(&preserved_mutation)?;
                     file.write_all(b"x")?;
                     file.sync_all()?;
                     Ok(())
@@ -1586,7 +1571,10 @@ fn replay_index_production_codec_and_simulation_identity_parity_with_real_files(
     let report = build_replay_index(&real_source, &real_index)?;
     let index_bytes = fs::read(&real_index)?;
     let production_summary = inspect_replay_index(&index_bytes)?;
-    assert_eq!(index_bytes.get(..8), Some(PRODUCTION_INDEX_MAGIC.as_slice()));
+    assert_eq!(
+        index_bytes.get(..8),
+        Some(PRODUCTION_INDEX_MAGIC.as_slice())
+    );
     assert_eq!(PRODUCTION_INDEX_MAGIC, REPLAY_INDEX_MAGIC);
     assert_eq!(PRODUCTION_INDEX_VERSION, REPLAY_INDEX_VERSION);
     assert_eq!(REPLAY_INDEX_HEADER_BYTES, 140);
@@ -1746,12 +1734,8 @@ fn replay_index_production_codec_and_simulation_identity_parity_with_real_files(
     vfs_write_durable(&mut vfs, &mutated_source, &source_bytes)?;
     vfs.sync_dir(&p("idx")?)?;
     let mutated_output = p("idx/mutated.idx")?;
-    let mutation_error = write_replay_index(
-        &mut vfs,
-        &mutated_source,
-        &mutated_output,
-        payload,
-        |vfs| {
+    let mutation_error =
+        write_replay_index(&mut vfs, &mutated_source, &mutated_output, payload, |vfs| {
             (|| -> Result<(), StorageError> {
                 let handle = vfs.open_append_file(&mutated_source, AppendOpen::Existing)?;
                 vfs.write_all(handle, b"mutation")?;
@@ -1761,10 +1745,9 @@ fn replay_index_production_codec_and_simulation_identity_parity_with_real_files(
                 Ok(())
             })()
             .map_err(|error| FinalizationError::storage(FinalizationStage::WriteArtifact, error))
-        },
-    )
-    .err()
-    .ok_or_else(|| io::Error::other("mutated replay index must be rejected"))?;
+        })
+        .err()
+        .ok_or_else(|| io::Error::other("mutated replay index must be rejected"))?;
     assert!(matches!(
         mutation_error.kind,
         FinalizationErrorKind::SourceChanged { .. }
@@ -1849,10 +1832,9 @@ fn production_replay_protocol_codecs_align_with_simulated_decode_faults()
                 assert_eq!(command.accumulation_ms, 0);
             }
             other => {
-                return Err(io::Error::other(format!(
-                    "unexpected control message: {other:?}"
-                ))
-                .into());
+                return Err(
+                    io::Error::other(format!("unexpected control message: {other:?}")).into(),
+                );
             }
         }
     }
@@ -1964,13 +1946,7 @@ fn cli_run_is_identical_across_working_directories_paths_and_plan_formatting()
             let output = Command::new(env!("CARGO_BIN_EXE_capture-sim"))
                 .current_dir(cwd)
                 .args([
-                    "run",
-                    "--seed",
-                    "17",
-                    "--plan",
-                    plan_path,
-                    "--trace",
-                    trace_path,
+                    "run", "--seed", "17", "--plan", plan_path, "--trace", trace_path,
                 ])
                 .output()?;
             Ok(output)
@@ -1999,10 +1975,7 @@ fn cli_run_is_identical_across_working_directories_paths_and_plan_formatting()
         let output = String::from_utf8(first.stdout.clone())?;
         assert!(output.contains(&format!("trace_sha256={}", api.trace.hash.to_hex())));
         assert!(output.contains(&format!("output_sha256={}", api.output_hash.to_hex())));
-        assert!(output.contains(&format!(
-            "config_sha256={}",
-            plan.config_hash()?.to_hex()
-        )));
+        assert!(output.contains(&format!("config_sha256={}", plan.config_hash()?.to_hex())));
     }
     Ok(())
 }

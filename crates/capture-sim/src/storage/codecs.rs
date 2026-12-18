@@ -423,8 +423,7 @@ pub fn validate_mcap_artifact(bytes: &[u8]) -> Result<McapArtifactSummary, Artif
             });
         }
         let length = u64::from(
-            read_u32_le(remaining, 1)
-                .ok_or(ArtifactViolation::McapRecordTruncated { offset })?,
+            read_u32_le(remaining, 1).ok_or(ArtifactViolation::McapRecordTruncated { offset })?,
         );
         if length > MCAP_MAX_RECORD_PAYLOAD_BYTES {
             return Err(ArtifactViolation::McapRecordTooLarge {
@@ -492,12 +491,13 @@ pub fn validate_rrd_artifact(
     if bytes.get(footer_start..footer_end) != Some(RRD_FOOTER_TAG.as_slice()) {
         return Err(ArtifactViolation::RrdFooterMissing);
     }
-    let payload = bytes
-        .get(RRD_HEADER_TAG.len()..footer_start)
-        .ok_or(ArtifactViolation::RrdTooShort {
-            bytes: bytes.len() as u64,
-            minimum: RRD_ENVELOPE_MIN_BYTES,
-        })?;
+    let payload =
+        bytes
+            .get(RRD_HEADER_TAG.len()..footer_start)
+            .ok_or(ArtifactViolation::RrdTooShort {
+                bytes: bytes.len() as u64,
+                minimum: RRD_ENVELOPE_MIN_BYTES,
+            })?;
     let crc_offset = footer_start + RRD_FOOTER_TAG.len();
     let declared = read_u32_le(bytes, crc_offset).ok_or(ArtifactViolation::RrdTooShort {
         bytes: bytes.len() as u64,

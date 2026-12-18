@@ -184,9 +184,7 @@ pub(super) fn run() -> Result<u8, String> {
     let playback_end_us = match u64::try_from(playback_end_us_exclusive - 1) {
         Ok(playback_end_us) => playback_end_us,
         Err(error) => {
-            return Err(format!(
-                "playback range exceeds the sensor clock: {error}"
-            ));
+            return Err(format!("playback range exceeds the sensor clock: {error}"));
         }
     };
     let generation = session_generation();

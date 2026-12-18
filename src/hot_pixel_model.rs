@@ -378,8 +378,7 @@ fn hot_pixel_degenerate_baseline_reason(
             report.sensor_height
         ));
     }
-    let candidate_limit_u32 =
-        u32::try_from(profile.detection.candidate_limit).unwrap_or(u32::MAX);
+    let candidate_limit_u32 = u32::try_from(profile.detection.candidate_limit).unwrap_or(u32::MAX);
     if report.overflow_count > candidate_limit_u32 {
         let qualifying = u64::from(report.candidate_count) + u64::from(report.overflow_count);
         return Some(format!(

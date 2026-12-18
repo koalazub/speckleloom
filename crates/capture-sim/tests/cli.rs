@@ -152,10 +152,7 @@ fn cli_run_is_identical_across_plan_paths_working_directories_and_time()
     assert_eq!(field(&first_stdout, "status")?, "passed");
     assert_eq!(field(&first_stdout, "seed")?, "7");
     assert_eq!(field(&first_stdout, "scenario")?, "protocol_pipeline");
-    assert_eq!(
-        fs::read(&first_trace_path)?,
-        fs::read(&second_trace_path)?
-    );
+    assert_eq!(fs::read(&first_trace_path)?, fs::read(&second_trace_path)?);
     assert_eq!(
         field(&first_stdout, "trace_sha256")?,
         field(&second_stdout, "trace_sha256")?
@@ -229,8 +226,8 @@ fn cli_failure_prints_replay_command_that_reproduces_identical_trace()
 }
 
 #[test]
-fn cli_replay_verifies_expected_hashes_for_passing_seed()
--> Result<(), Box<dyn std::error::Error>> {
+fn cli_replay_verifies_expected_hashes_for_passing_seed() -> Result<(), Box<dyn std::error::Error>>
+{
     let plan = ScenarioPlan::default_for(ScenarioId::ProtocolPipeline);
     let plan_json = plan.canonical_json()?;
     let run = run_cli(&["run", "--seed", "5", "--plan-json", &plan_json])?;
@@ -285,13 +282,7 @@ fn cli_rejects_invalid_and_oversized_plans() -> Result<(), Box<dyn std::error::E
     assert_eq!(invalid.status.code(), Some(2));
     assert!(stderr(&invalid)?.contains("must be nonzero"));
 
-    let run_invalid = run_cli(&[
-        "run",
-        "--seed",
-        "1",
-        "--plan",
-        path_text(&invalid_path)?,
-    ])?;
+    let run_invalid = run_cli(&["run", "--seed", "1", "--plan", path_text(&invalid_path)?])?;
     assert_eq!(run_invalid.status.code(), Some(2));
 
     let oversized_path = directory.join("oversized.json");

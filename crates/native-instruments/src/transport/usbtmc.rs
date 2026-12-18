@@ -130,12 +130,14 @@ impl UsbtmcLink {
         );
         let mut offset = 0;
         while offset < packet.len() {
-            let remaining = packet.get(offset..).ok_or(InstrumentError::InvalidBufferRange {
-                context: "USBTMC bulk-out packet",
-                range_start: offset,
-                range_end: packet.len(),
-                len: packet.len(),
-            })?;
+            let remaining = packet
+                .get(offset..)
+                .ok_or(InstrumentError::InvalidBufferRange {
+                    context: "USBTMC bulk-out packet",
+                    range_start: offset,
+                    range_end: packet.len(),
+                    len: packet.len(),
+                })?;
             let written = self
                 .transport
                 .write_bulk(self.bulk_out, remaining)
@@ -195,14 +197,14 @@ impl UsbtmcLink {
                 .ok_or(InstrumentError::HeaderTooShort { got: count })?;
             let take = available.min(header.transfer_size);
             let header_end = USBTMC_HEADER_BYTES.saturating_add(take);
-            let body = buffer
-                .get(USBTMC_HEADER_BYTES..header_end)
-                .ok_or(InstrumentError::InvalidBufferRange {
+            let body = buffer.get(USBTMC_HEADER_BYTES..header_end).ok_or(
+                InstrumentError::InvalidBufferRange {
                     context: "USBTMC response body",
                     range_start: USBTMC_HEADER_BYTES,
                     range_end: header_end,
                     len: buffer.len(),
-                })?;
+                },
+            )?;
             response.extend_from_slice(body);
             segment_len += take;
             while segment_len < header.transfer_size {
@@ -212,12 +214,14 @@ impl UsbtmcLink {
                 }
                 let remaining = header.transfer_size - segment_len;
                 let take = count.min(remaining);
-                let segment = buffer.get(..take).ok_or(InstrumentError::InvalidBufferRange {
-                    context: "USBTMC response segment",
-                    range_start: 0,
-                    range_end: take,
-                    len: buffer.len(),
-                })?;
+                let segment = buffer
+                    .get(..take)
+                    .ok_or(InstrumentError::InvalidBufferRange {
+                        context: "USBTMC response segment",
+                        range_start: 0,
+                        range_end: take,
+                        len: buffer.len(),
+                    })?;
                 response.extend_from_slice(segment);
                 segment_len += take;
             }

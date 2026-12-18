@@ -1447,10 +1447,7 @@ impl CaptureWindow {
                     if !this.camera_controls_handle.finish_opening(ticket, *handle)
                         && let Err(error) = handle.update(cx, |_, window, _| window.remove_window())
                     {
-                        report_detached_ui_update(
-                            "stale camera controls window removal",
-                            error,
-                        );
+                        report_detached_ui_update("stale camera controls window removal", error);
                     }
                 }
                 Err(error) => {

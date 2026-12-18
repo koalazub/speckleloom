@@ -41,13 +41,13 @@ use crate::runner::{
 use crate::scenarios::Simulation;
 use crate::storage::{
     Crc32, DerivedMcapReservation, FaultOutcome, FaultPlan, FaultRule, FaultTrigger,
-    FinalizationError, FinalizationErrorKind, IoErrorClass, McapChannel,
-    McapRecording, PiezoSample as StoragePiezoSample,
-    PiezoSpoolWriter, RAW_BLOCK_BODY_BYTES, RAW_BLOCK_MAGIC, RAW_COMPLETION_RECORD_BYTES,
-    RAW_FILE_HEADER_BYTES, RAW_FILE_MAGIC, RAW_RECORD_HEADER_BYTES, RAW_RECORD_TRAILER_BYTES,
-    RAW_RECORD_TRAILER_MAGIC, RawEvt3Recording, RecordingMarker, StorageLimits, StorageLimitsError,
-    Vfs, VfsOperation, VfsPath, encode_mcap_footer, encode_mcap_header, encode_mcap_record,
-    piezo_spool_path, validate_mcap_path, validate_raw_path,
+    FinalizationError, FinalizationErrorKind, IoErrorClass, McapChannel, McapRecording,
+    PiezoSample as StoragePiezoSample, PiezoSpoolWriter, RAW_BLOCK_BODY_BYTES, RAW_BLOCK_MAGIC,
+    RAW_COMPLETION_RECORD_BYTES, RAW_FILE_HEADER_BYTES, RAW_FILE_MAGIC, RAW_RECORD_HEADER_BYTES,
+    RAW_RECORD_TRAILER_BYTES, RAW_RECORD_TRAILER_MAGIC, RawEvt3Recording, RecordingMarker,
+    StorageLimits, StorageLimitsError, Vfs, VfsOperation, VfsPath, encode_mcap_footer,
+    encode_mcap_header, encode_mcap_record, piezo_spool_path, validate_mcap_path,
+    validate_raw_path,
 };
 use crate::trace::{
     AcquisitionBatchOutcome, AcquisitionCameraAction, AcquisitionChannel, AcquisitionChannelHealth,
@@ -1223,15 +1223,27 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
         };
         let record_magic = match record_header.get(0..4) {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw evidence record header is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    "raw evidence record header is truncated",
+                ));
+            }
         };
         let kind = match read_u16_le(record_header, 4) {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw evidence record header is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    "raw evidence record header is truncated",
+                ));
+            }
         };
         let flags = match read_u16_le(record_header, 6) {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw evidence record header is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    "raw evidence record header is truncated",
+                ));
+            }
         };
         if flags != 0 {
             return Err(raw_derivation_error(
@@ -1240,11 +1252,19 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
         }
         let body_len = match read_u32_le(record_header, 8) {
             Some(value) => value as usize,
-            None => return Err(raw_derivation_error("raw evidence record header is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    "raw evidence record header is truncated",
+                ));
+            }
         };
         let stored_crc = match read_u32_le(record_header, 12) {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw evidence record header is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    "raw evidence record header is truncated",
+                ));
+            }
         };
         let body_start = header_end;
         let body_end = body_start
@@ -5158,7 +5178,10 @@ impl Simulation for AcquisitionSimulation {
         push_output_line(&mut output, format_args!("capture-sim-output 1"));
         push_output_line(&mut output, format_args!("scenario=acquisition_recording"));
         push_output_line(&mut output, format_args!("seed={}", self.seed.value()));
-        push_output_line(&mut output, format_args!("camera_opens={}", self.camera_opens));
+        push_output_line(
+            &mut output,
+            format_args!("camera_opens={}", self.camera_opens),
+        );
         push_output_line(
             &mut output,
             format_args!("camera_reconnects={}", self.camera_reconnects),
@@ -5169,10 +5192,7 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "camera_topology_closes={}",
-                self.camera_topology_closes
-            ),
+            format_args!("camera_topology_closes={}", self.camera_topology_closes),
         );
         push_output_line(
             &mut output,
@@ -5208,10 +5228,7 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "camera_retry_backoff_ns={}",
-                self.camera_retry_backoff_ns
-            ),
+            format_args!("camera_retry_backoff_ns={}", self.camera_retry_backoff_ns),
         );
         push_output_line(
             &mut output,
@@ -5247,10 +5264,7 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "hot_pixel_packet_bytes={}",
-                self.hot_pixel_packet_bytes
-            ),
+            format_args!("hot_pixel_packet_bytes={}", self.hot_pixel_packet_bytes),
         );
         push_output_line(
             &mut output,
@@ -5269,24 +5283,15 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "rerun_sampled_events={}",
-                core.rerun().sampled_events()
-            ),
+            format_args!("rerun_sampled_events={}", core.rerun().sampled_events()),
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "rerun_skipped_batches={}",
-                core.rerun().skipped_batches()
-            ),
+            format_args!("rerun_skipped_batches={}", core.rerun().skipped_batches()),
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "rerun_failures_recovered={}",
-                self.rerun_failures_recovered
-            ),
+            format_args!("rerun_failures_recovered={}", self.rerun_failures_recovered),
         );
         push_output_line(
             &mut output,
@@ -5302,10 +5307,7 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "storage_injected_faults={}",
-                accounting.injected_faults
-            ),
+            format_args!("storage_injected_faults={}", accounting.injected_faults),
         );
         push_output_line(
             &mut output,
@@ -5324,10 +5326,7 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "camera_polled_events={}",
-                self.camera_runtime.polled_events
-            ),
+            format_args!("camera_polled_events={}", self.camera_runtime.polled_events),
         );
         push_output_line(
             &mut output,
@@ -5346,17 +5345,11 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "piezo_link_writes={}",
-                self.piezo_link.write_count()
-            ),
+            format_args!("piezo_link_writes={}", self.piezo_link.write_count()),
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "queue_overflow_aborts={}",
-                self.queue_overflow_aborts
-            ),
+            format_args!("queue_overflow_aborts={}", self.queue_overflow_aborts),
         );
         push_output_line(
             &mut output,
@@ -5384,17 +5377,11 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "raw_blocks_admitted={}",
-                summary.raw_blocks_admitted
-            ),
+            format_args!("raw_blocks_admitted={}", summary.raw_blocks_admitted),
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "raw_blocks_written={}",
-                self.raw_blocks_final_written
-            ),
+            format_args!("raw_blocks_written={}", self.raw_blocks_final_written),
         );
         push_output_line(
             &mut output,
@@ -5410,10 +5397,7 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "derived_complete={}",
-                u64::from(self.derived_complete)
-            ),
+            format_args!("derived_complete={}", u64::from(self.derived_complete)),
         );
         push_output_line(
             &mut output,
@@ -5424,10 +5408,7 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "raw_phase={}",
-                raw_phase_name(core.stats().raw.phase())
-            ),
+            format_args!("raw_phase={}", raw_phase_name(core.stats().raw.phase())),
         );
         push_output_line(
             &mut output,
@@ -5471,10 +5452,7 @@ impl Simulation for AcquisitionSimulation {
         );
         push_output_line(
             &mut output,
-            format_args!(
-                "queue_pending_bytes={}",
-                core.queue().pending_bytes()
-            ),
+            format_args!("queue_pending_bytes={}", core.queue().pending_bytes()),
         );
         push_output_line(
             &mut output,

@@ -539,22 +539,26 @@ impl RoiKymograph {
             .and_then(|row| row.checked_add(col))
             .ok_or_else(|| "ROI kymograph y index overflows time-bin storage.".to_owned())?;
         if event.on {
-            let x = self.x_on.get_mut(x_idx).ok_or_else(|| {
-                "ROI kymograph x index exceeds time-bin storage.".to_owned()
-            })?;
+            let x = self
+                .x_on
+                .get_mut(x_idx)
+                .ok_or_else(|| "ROI kymograph x index exceeds time-bin storage.".to_owned())?;
             *x = x.saturating_add(1);
-            let y = self.y_on.get_mut(y_idx).ok_or_else(|| {
-                "ROI kymograph y index exceeds time-bin storage.".to_owned()
-            })?;
+            let y = self
+                .y_on
+                .get_mut(y_idx)
+                .ok_or_else(|| "ROI kymograph y index exceeds time-bin storage.".to_owned())?;
             *y = y.saturating_add(1);
         } else {
-            let x = self.x_off.get_mut(x_idx).ok_or_else(|| {
-                "ROI kymograph x index exceeds time-bin storage.".to_owned()
-            })?;
+            let x = self
+                .x_off
+                .get_mut(x_idx)
+                .ok_or_else(|| "ROI kymograph x index exceeds time-bin storage.".to_owned())?;
             *x = x.saturating_add(1);
-            let y = self.y_off.get_mut(y_idx).ok_or_else(|| {
-                "ROI kymograph y index exceeds time-bin storage.".to_owned()
-            })?;
+            let y = self
+                .y_off
+                .get_mut(y_idx)
+                .ok_or_else(|| "ROI kymograph y index exceeds time-bin storage.".to_owned())?;
             *y = y.saturating_add(1);
         }
         Ok(())
@@ -728,9 +732,7 @@ impl RoiRateAccumulator {
         let micros = match i64::try_from(time_us) {
             Ok(micros) => micros,
             Err(error) => {
-                return Err(format!(
-                    "ROI rate time exceeds integer timeline: {error}"
-                ));
+                return Err(format!("ROI rate time exceeds integer timeline: {error}"));
             }
         };
         micros
@@ -1414,9 +1416,9 @@ impl ContextMinimap {
         } else {
             &mut self.off
         };
-        let count = counts.get_mut(idx).ok_or_else(|| {
-            "Context minimap coordinate exceeds pixel storage.".to_owned()
-        })?;
+        let count = counts
+            .get_mut(idx)
+            .ok_or_else(|| "Context minimap coordinate exceeds pixel storage.".to_owned())?;
         *count = count.saturating_add(1);
         Ok(())
     }

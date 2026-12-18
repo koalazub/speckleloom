@@ -19,10 +19,7 @@ const HOT_X: u16 = 1167;
 const HOT_Y: u16 = 601;
 const HOT_MASK_CODE: u64 = 770_448;
 
-fn expect_err<T, E>(
-    result: std::result::Result<T, E>,
-    context: &str,
-) -> anyhow::Result<E> {
+fn expect_err<T, E>(result: std::result::Result<T, E>, context: &str) -> anyhow::Result<E> {
     match result {
         Ok(_) => Err(anyhow!("{context}: expected error")),
         Err(error) => Ok(error),
@@ -360,10 +357,7 @@ fn phase_fixture_classifies_exact_hot_pixel_and_packs_its_mask_code() -> anyhow:
     assert_eq!(report.events_outside_phases, 0);
     assert_eq!(report.events_in_settle, 0);
     assert_eq!(report.phases.len(), 9);
-    let first_phase = report
-        .phases
-        .first()
-        .context("first calibration phase")?;
+    let first_phase = report.phases.first().context("first calibration phase")?;
     assert_eq!(first_phase.kind, CalibrationPhaseKind::Dark);
     assert_eq!(first_phase.events, 620);
     assert_eq!(first_phase.observed_pixels, 81);
@@ -373,10 +367,7 @@ fn phase_fixture_classifies_exact_hot_pixel_and_packs_its_mask_code() -> anyhow:
         .context("stuck HPF max calibration phase")?;
     assert_eq!(stuck_phase.kind, CalibrationPhaseKind::StuckHpfMax);
     assert_eq!(stuck_phase.events, 600);
-    let last_phase = report
-        .phases
-        .get(8)
-        .context("final calibration phase")?;
+    let last_phase = report.phases.get(8).context("final calibration phase")?;
     assert_eq!(last_phase.kind, CalibrationPhaseKind::Dark);
     assert_eq!(last_phase.events, 500);
     assert_eq!(report.thresholds.dark_active_pixels, 81);
@@ -400,10 +391,7 @@ fn phase_fixture_classifies_exact_hot_pixel_and_packs_its_mask_code() -> anyhow:
     );
     assert_eq!(report.candidates.len(), 1);
 
-    let candidate = report
-        .candidates
-        .first()
-        .context("hot pixel candidate")?;
+    let candidate = report.candidates.first().context("hot pixel candidate")?;
     assert_eq!(candidate.rank, 0);
     assert_eq!((candidate.x, candidate.y), (HOT_X, HOT_Y));
     assert_eq!(candidate.mask_code, HOT_MASK_CODE);
@@ -429,10 +417,7 @@ fn phase_fixture_classifies_exact_hot_pixel_and_packs_its_mask_code() -> anyhow:
     assert_eq!(candidate_first_phase.mean_interval_us, Some(400.0));
     assert_eq!(candidate_first_phase.minimum_interval_us, Some(400));
     assert_eq!(candidate_first_phase.maximum_interval_us, Some(400));
-    let candidate_stuck_phase = candidate
-        .phases
-        .get(6)
-        .context("candidate stuck phase")?;
+    let candidate_stuck_phase = candidate.phases.get(6).context("candidate stuck phase")?;
     assert_eq!(candidate_stuck_phase.events, 0);
     let candidate_dead_check = candidate
         .phases

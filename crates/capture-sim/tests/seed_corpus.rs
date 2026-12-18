@@ -451,10 +451,7 @@ fn seed_corpus_cli_runs_and_replays_every_scenario_across_seeds()
             let config_hex = plan.config_hash()?.to_hex();
             let api_trace_hash = api.trace.hash.to_hex();
             let api_output_hash = api.output_hash.to_hex();
-            assert_eq!(
-                value.get("status").and_then(Value::as_str),
-                Some("passed")
-            );
+            assert_eq!(value.get("status").and_then(Value::as_str), Some("passed"));
             assert_eq!(value.get("seed").and_then(Value::as_u64), Some(seed));
             assert_eq!(
                 value.get("scenario").and_then(Value::as_str),
@@ -472,10 +469,7 @@ fn seed_corpus_cli_runs_and_replays_every_scenario_across_seeds()
                 value.get("output_sha256").and_then(Value::as_str),
                 Some(api_output_hash.as_str())
             );
-            assert_eq!(
-                value.get("steps").and_then(Value::as_u64),
-                Some(api.steps)
-            );
+            assert_eq!(value.get("steps").and_then(Value::as_u64), Some(api.steps));
             assert_eq!(fs::read(&trace_path)?, api.trace.bytes);
             assert_eq!(sha256_hex(&fs::read(&trace_path)?), api_trace_hash);
 
@@ -771,8 +765,8 @@ fn failure_seed_minimization_labels_and_replays_exact_trace()
         ordinal: 1,
     });
     let original_seed = 42_u64;
-    let (minimized, label) = minimize_seed(&plan, original_seed)?
-        .ok_or_else(|| test_error("failing seed"))?;
+    let (minimized, label) =
+        minimize_seed(&plan, original_seed)?.ok_or_else(|| test_error("failing seed"))?;
     assert_eq!(label, "oracle:liveness:liveness.stalled");
     assert!(minimized < original_seed);
     assert_eq!(
@@ -785,9 +779,7 @@ fn failure_seed_minimization_labels_and_replays_exact_trace()
     let failure = match &first.outcome {
         RunOutcome::Failed(failure) => failure,
         other => {
-            return Err(test_error(format!(
-                "expected typed failure, got {other:?}"
-            )));
+            return Err(test_error(format!("expected typed failure, got {other:?}")));
         }
     };
     assert_eq!(failure_label(failure), label);
@@ -853,10 +845,7 @@ fn failure_seed_minimization_labels_and_replays_exact_trace()
     assert!(replay_stdout.contains("replay_match=true"));
     assert_eq!(field(&replay_stdout, "trace_sha256")?, trace_hash);
     assert_eq!(field(&replay_stdout, "output_sha256")?, output_hash);
-    assert_eq!(
-        fs::read(&trace_path)?,
-        fs::read(&replay_trace_path)?
-    );
+    assert_eq!(fs::read(&trace_path)?, fs::read(&replay_trace_path)?);
     assert_eq!(fs::read(&replay_trace_path)?, first.trace.bytes);
     Ok(())
 }
@@ -985,8 +974,8 @@ fn storage_bound_failure_minimizes_and_replays_exact_cli_trace()
     let mut plan = ScenarioPlan::default_for(ScenarioId::StorageLifecycle);
     plan.limits.max_steps = 2;
     let original_seed = 42_u64;
-    let (minimized, label) = minimize_seed(&plan, original_seed)?
-        .ok_or_else(|| test_error("failing storage seed"))?;
+    let (minimized, label) =
+        minimize_seed(&plan, original_seed)?.ok_or_else(|| test_error("failing storage seed"))?;
     assert_eq!(label, "bound:steps");
     assert!(minimized < original_seed);
     assert_eq!(
@@ -1057,8 +1046,8 @@ fn storage_bound_failure_minimizes_and_replays_exact_cli_trace()
 }
 
 #[test]
-fn supervisor_process_outer_plan_bounds_inner_actor_steps()
--> Result<(), Box<dyn std::error::Error>> {
+fn supervisor_process_outer_plan_bounds_inner_actor_steps() -> Result<(), Box<dyn std::error::Error>>
+{
     let plan = ScenarioPlan::default_for(ScenarioId::SupervisorProcess);
     let first = run_scenario(SimSeed::new(1), &plan)?;
     let second = run_scenario(SimSeed::new(2), &plan)?;
@@ -1112,8 +1101,8 @@ fn supervisor_process_outer_plan_bounds_inner_actor_steps()
 }
 
 #[test]
-fn bounded_seed_sweep_replays_all_scenarios_within_bounds()
--> Result<(), Box<dyn std::error::Error>> {
+fn bounded_seed_sweep_replays_all_scenarios_within_bounds() -> Result<(), Box<dyn std::error::Error>>
+{
     let start = sweep_seed_env("CAPTURE_SIM_SWEEP_START", 0)?;
     let count = sweep_seed_env("CAPTURE_SIM_SWEEP_COUNT", DEFAULT_SWEEP_SEEDS)?;
     assert!(

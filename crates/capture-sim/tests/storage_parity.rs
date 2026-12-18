@@ -19,8 +19,9 @@ use capture_sim::{
 };
 use native_raw_evt3::{
     CompletionMarker, Evt3InitialState, Evt3TimestampStateError, RawEvt3Outcome, RawEvt3PoolConfig,
-    RawEvt3Spec, RawEvt3Writer, RecoveredRecording, RecoveryOutcome, SensorGeometry, SourceIdentity,
-    SourceKind, SourceModel, encode_evidence_block_record, encode_evidence_completion_record,
+    RawEvt3Spec, RawEvt3Writer, RecoveredRecording, RecoveryOutcome, SensorGeometry,
+    SourceIdentity, SourceKind, SourceModel, encode_evidence_block_record,
+    encode_evidence_completion_record,
 };
 use native_recording::{
     INCOMPLETE_MARKER_CONTENT, NativeDeviceInfo, NativeRecorder, NativeRecordingConfiguration,
@@ -244,10 +245,9 @@ fn injected_codec_and_byte_drift_is_detected_against_production_encoders()
         .get_mut(offset)
         .ok_or_else(|| io::Error::other(format!("settings byte offset {offset} is absent")))?;
     *settings_byte = b':';
-    let settings_error =
-        check_parity_bytes("settings", &drifted_settings, &production_settings)
-            .err()
-            .ok_or_else(|| io::Error::other("drifted settings must be rejected"))?;
+    let settings_error = check_parity_bytes("settings", &drifted_settings, &production_settings)
+        .err()
+        .ok_or_else(|| io::Error::other("drifted settings must be rejected"))?;
     assert_eq!(settings_error.field, "settings");
     assert!(settings_error.detail.contains(&format!("offset {offset}")));
     assert!(validate_settings_bytes(&drifted_settings).is_err());
@@ -282,9 +282,9 @@ fn injected_count_and_spool_byte_drift_is_detected_against_production_spool()
     let tree = TempTree::new("spool-drift")?;
     let real_recording = tree.path("rec/session.mcap");
     fs::create_dir_all(
-        real_recording
-            .parent()
-            .ok_or_else(|| io::Error::other("production spool recording has no parent directory"))?,
+        real_recording.parent().ok_or_else(|| {
+            io::Error::other("production spool recording has no parent directory")
+        })?,
     )?;
     let real_spool = tree.path("rec/session.mcap.piezo.partial");
     let production_samples = production_batch(vec![
@@ -299,8 +299,7 @@ fn injected_count_and_spool_byte_drift_is_detected_against_production_spool()
             host_mono_ns: 1_100_000,
         },
     ]);
-    let mut production_writer =
-        native_piezo::PiezoSpoolWriter::create_new(&real_recording)?;
+    let mut production_writer = native_piezo::PiezoSpoolWriter::create_new(&real_recording)?;
     production_writer.append(&production_samples)?;
     let production_receipt = production_writer.finish()?;
     let production_bytes = fs::read(&real_spool)?;
@@ -361,8 +360,7 @@ fn injected_count_and_spool_byte_drift_is_detected_against_production_spool()
             .ok_or_else(|| io::Error::other("truncated simulated spool range is absent"))?,
     );
     let bad_vfs_path = p("truncated.piezo.partial")?;
-    let mut corrupt_vfs =
-        Vfs::new(capture_sim::StorageLimits::new(1_000_000, 500_000, 64, 8))?;
+    let mut corrupt_vfs = Vfs::new(capture_sim::StorageLimits::new(1_000_000, 500_000, 64, 8))?;
     write_durable(&mut corrupt_vfs, &bad_vfs_path, &sim_corrupt)?;
     assert!(capture_sim::read_piezo_spool(&corrupt_vfs, &bad_vfs_path).is_err());
     vfs.crash();
@@ -495,9 +493,11 @@ fn replay_index_simulated_and_production_codecs_consume_each_other_and_reject_re
         |_| Ok(()),
     )?;
     let simulated_index = vfs.file_bytes(&p("source.idx")?)?.to_vec();
-    let simulated_summary =
-        capture_sim::validate_replay_index_path(&vfs, &p("source.idx")?)?;
-    assert_eq!(simulated_index.get(..8), Some(PRODUCTION_INDEX_MAGIC.as_slice()));
+    let simulated_summary = capture_sim::validate_replay_index_path(&vfs, &p("source.idx")?)?;
+    assert_eq!(
+        simulated_index.get(..8),
+        Some(PRODUCTION_INDEX_MAGIC.as_slice())
+    );
     let production_reads_simulation = inspect_replay_index(&simulated_index)?;
     assert_replay_index_header_parity(
         &simulated_summary.header,
@@ -781,10 +781,7 @@ fn real_filesystem_artifact_chains_preserve_ordered_cleanup_and_no_overwrite()
     fs::hard_link(&blocked_marker, &blocked_recovery)?;
     assert!(NativeRecorder::start(&blocked_mcap, &device, Some(&configuration)).is_err());
     assert_eq!(fs::read(&blocked_mcap)?, b"partial-recording");
-    assert_eq!(
-        fs::read(&blocked_marker)?,
-        INCOMPLETE_MARKER_CONTENT
-    );
+    assert_eq!(fs::read(&blocked_marker)?, INCOMPLETE_MARKER_CONTENT);
     assert!(blocked_recovery.exists());
     native_recording::discard_incomplete_output(&blocked_mcap)?;
     assert!(!blocked_marker.exists());

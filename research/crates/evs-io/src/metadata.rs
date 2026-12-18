@@ -284,12 +284,11 @@ pub(crate) fn completion_attachment_payload(
 }
 
 pub(crate) fn parse_device_attachment(data: &[u8]) -> Result<DeviceIdentity, TrialIoError> {
-    let envelope = decode_envelope(data).map_err(|source| {
-        TrialIoError::InvalidAttachmentEnvelope {
+    let envelope =
+        decode_envelope(data).map_err(|source| TrialIoError::InvalidAttachmentEnvelope {
             name: DEVICE_ATTACHMENT_NAME.to_owned(),
             source: Box::new(source),
-        }
-    })?;
+        })?;
     if envelope.payload_type() != wire::Payload::SessionReady {
         return Err(TrialIoError::UnexpectedAttachmentPayload {
             name: DEVICE_ATTACHMENT_NAME.to_owned(),
@@ -302,10 +301,12 @@ pub(crate) fn parse_device_attachment(data: &[u8]) -> Result<DeviceIdentity, Tri
             expected: "SessionReady",
         }
     })?;
-    let device = ready.device().ok_or_else(|| TrialIoError::MissingAttachmentPayload {
-        name: DEVICE_ATTACHMENT_NAME.to_owned(),
-        expected: "SessionReady device geometry",
-    })?;
+    let device = ready
+        .device()
+        .ok_or_else(|| TrialIoError::MissingAttachmentPayload {
+            name: DEVICE_ATTACHMENT_NAME.to_owned(),
+            expected: "SessionReady device geometry",
+        })?;
     let descriptor = decode_device_descriptor(device);
     if descriptor.width == 0
         || descriptor.height == 0
@@ -317,13 +318,12 @@ pub(crate) fn parse_device_attachment(data: &[u8]) -> Result<DeviceIdentity, Tri
             height: descriptor.height,
         });
     }
-    let width = u16::try_from(descriptor.width).map_err(|source| {
-        TrialIoError::InvalidSensorDimension {
+    let width =
+        u16::try_from(descriptor.width).map_err(|source| TrialIoError::InvalidSensorDimension {
             axis: "width",
             value: descriptor.width,
             source,
-        }
-    })?;
+        })?;
     let height = u16::try_from(descriptor.height).map_err(|source| {
         TrialIoError::InvalidSensorDimension {
             axis: "height",
@@ -339,12 +339,11 @@ pub(crate) fn parse_device_attachment(data: &[u8]) -> Result<DeviceIdentity, Tri
 }
 
 pub(crate) fn parse_completion_attachment(data: &[u8]) -> Result<u64, TrialIoError> {
-    let envelope = decode_envelope(data).map_err(|source| {
-        TrialIoError::InvalidAttachmentEnvelope {
+    let envelope =
+        decode_envelope(data).map_err(|source| TrialIoError::InvalidAttachmentEnvelope {
             name: COMPLETION_ATTACHMENT_NAME.to_owned(),
             source: Box::new(source),
-        }
-    })?;
+        })?;
     if envelope.payload_type() != wire::Payload::SessionFinished {
         return Err(TrialIoError::UnexpectedAttachmentPayload {
             name: COMPLETION_ATTACHMENT_NAME.to_owned(),
@@ -475,25 +474,27 @@ pub(crate) fn trial_meta_from_native(
     let started_at_utc = required_field(bench, BENCH_METADATA_NAME, "started_at_utc")?;
     let mut meta = TrialMeta::new(capture_id, started_at_utc);
     if let Some(version) = bench.get("schema_version") {
-        meta.schema_version = version.parse::<u32>().map_err(|source| {
-            TrialIoError::MetadataInvalidInteger {
-                name: BENCH_METADATA_NAME.to_owned(),
-                key: "schema_version".to_owned(),
-                value: version.clone(),
-                source,
-            }
-        })?;
+        meta.schema_version =
+            version
+                .parse::<u32>()
+                .map_err(|source| TrialIoError::MetadataInvalidInteger {
+                    name: BENCH_METADATA_NAME.to_owned(),
+                    key: "schema_version".to_owned(),
+                    value: version.clone(),
+                    source,
+                })?;
     } else {
         meta.schema_version = SCHEMA_VERSION;
     }
     if let Some(value) = bench.get(RESEARCH_DENSE_REFERENCE_KEY) {
-        meta.dense_reference = value.parse::<bool>().map_err(|source| {
-            TrialIoError::MetadataInvalidBoolean {
-                key: RESEARCH_DENSE_REFERENCE_KEY,
-                value: value.clone(),
-                source,
-            }
-        })?;
+        meta.dense_reference =
+            value
+                .parse::<bool>()
+                .map_err(|source| TrialIoError::MetadataInvalidBoolean {
+                    key: RESEARCH_DENSE_REFERENCE_KEY,
+                    value: value.clone(),
+                    source,
+                })?;
     }
     if let Some(value) = legacy_setting(bench, "skin_sample") {
         meta.skin_sample = Some(value);
@@ -554,9 +555,7 @@ pub(crate) fn trial_meta_from_native(
             }
         })?;
     } else {
-        let source_kind = bench
-            .get("source_kind")
-            .map_or("camera", String::as_str);
+        let source_kind = bench.get("source_kind").map_or("camera", String::as_str);
         meta.source = match source_kind {
             "camera" => SourceKind::Camera {
                 device: if device.name.is_empty() {
@@ -621,10 +620,7 @@ mod tests {
             ("drift_rate_setting".into(), "legacy drift".into()),
             ("contact_force_setting".into(), "legacy force".into()),
             ("contact_timing_setting".into(), "legacy timing".into()),
-            (
-                RESEARCH_RIG_KEY.into(),
-                serde_json::to_string(&rig)?,
-            ),
+            (RESEARCH_RIG_KEY.into(), serde_json::to_string(&rig)?),
         ]))
     }
 
@@ -731,7 +727,10 @@ mod tests {
         let error = RecordingContext::from_metadata_checked(&fields)
             .expect_err("truncated context field set must fail");
         let trial_error = TrialIoError::RecordingContext { source: error };
-        assert!(matches!(&trial_error, TrialIoError::RecordingContext { .. }));
+        assert!(matches!(
+            &trial_error,
+            TrialIoError::RecordingContext { .. }
+        ));
         assert!(trial_error.source().is_some());
         Ok(())
     }
@@ -767,12 +766,7 @@ mod tests {
             .map(|index| (format!("key_{index}"), "value".to_owned()))
             .collect();
         let error = validate_bench(&oversized).expect_err("oversized bench must fail");
-        let TrialIoError::MetadataFieldLimit {
-            name,
-            count,
-            limit,
-        } = &error
-        else {
+        let TrialIoError::MetadataFieldLimit { name, count, limit } = &error else {
             return Err(format!("unexpected metadata error: {error}").into());
         };
         assert_eq!(name.as_str(), BENCH_METADATA_NAME);
@@ -786,12 +780,7 @@ mod tests {
         bench.insert(RESEARCH_DENSE_REFERENCE_KEY.into(), "maybe".into());
         let error = trial_meta_from_native(&bench, None, &device())
             .expect_err("invalid boolean metadata must fail");
-        let TrialIoError::MetadataInvalidBoolean {
-            key,
-            value,
-            source,
-        } = &error
-        else {
+        let TrialIoError::MetadataInvalidBoolean { key, value, source } = &error else {
             return Err(format!("unexpected metadata error: {error}").into());
         };
         assert_eq!(*key, RESEARCH_DENSE_REFERENCE_KEY);

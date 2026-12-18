@@ -9,9 +9,9 @@ use native_replay::replay_core::{
     OutputError, OutputLimits, OutputPacketKind, OutputQueue, ReplayBatch, ReplayBatchStep,
     ReplayControlAction, ReplayControlEvent, ReplayCore, ReplayCoreInit, ReplayError,
     ReplayExportChildError, ReplayExportCompletion, ReplayExportLifecycle, ReplayExportRequest,
-    ReplayFrame,
-    ReplayIndexPoll, ReplayPacingDecision, ReplayPort, ReplayPortCause, ReplayPortError,
-    ReplayPreviewStats, ReplayRelocationProbe, ReplayTime, ReplayWaitKind, ReplayWaitPlan,
+    ReplayFrame, ReplayIndexPoll, ReplayPacingDecision, ReplayPort, ReplayPortCause,
+    ReplayPortError, ReplayPreviewStats, ReplayRelocationProbe, ReplayTime, ReplayWaitKind,
+    ReplayWaitPlan,
 };
 use native_replay::replay_protocol::{
     self as protocol, DiagnosticCategory, ReplayCommand, ReplayOperation, VisualizationSettings,
@@ -403,16 +403,16 @@ impl ReplayPort for SimPort {
 
     fn commit_relocation(&mut self, token: u64) -> Result<(), ReplayPortError> {
         let Some(relocation) = self.relocation.as_ref() else {
-            return Err(ReplayPortError::CommitRelocation(
-                ReplayPortCause::message("relocation probe is missing"),
-            ));
+            return Err(ReplayPortError::CommitRelocation(ReplayPortCause::message(
+                "relocation probe is missing",
+            )));
         };
         let relocation_token = relocation.token;
         let matches = relocation.matches;
         if relocation_token != token || !matches {
-            return Err(ReplayPortError::CommitRelocation(
-                ReplayPortCause::message("relocation probe is invalid"),
-            ));
+            return Err(ReplayPortError::CommitRelocation(ReplayPortCause::message(
+                "relocation probe is invalid",
+            )));
         }
         self.relocation = None;
         self.source.next_batch = 0;
@@ -519,9 +519,7 @@ impl ReplayPort for SimPort {
         self.export_cancelled = false;
         self.cancelled_request_id = None;
         if let Some(error) = self.export_close_error.take() {
-            Err(ReplayPortError::ExportJoin(ReplayPortCause::message(
-                error,
-            )))
+            Err(ReplayPortError::ExportJoin(ReplayPortCause::message(error)))
         } else {
             Ok(())
         }

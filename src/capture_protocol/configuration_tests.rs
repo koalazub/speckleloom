@@ -172,10 +172,10 @@ fn reconnect_intent_is_distinct_from_a_configuration_acknowledgement() {
     );
     let mut corrupt = reconnect;
     corrupt[8..12].copy_from_slice(b"FAIL");
-    assert!(matches!(
+    assert_eq!(
         decode_camera_reconnect_request(&corrupt),
-        Err(ConfigurationError::InvalidFlatbuffer(_))
-    ));
+        Err(ConfigurationError::InvalidIdentifier)
+    );
 }
 
 #[test]

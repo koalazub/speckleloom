@@ -173,12 +173,13 @@ pub(crate) fn accumulate(
                     height,
                 });
             };
-            *on_count = (*on_count).checked_add(1).ok_or(
-                CalibrationAnalysisError::PixelCountOverflow {
-                    phase: phase_index,
-                    pixel,
-                },
-            )?;
+            *on_count =
+                (*on_count)
+                    .checked_add(1)
+                    .ok_or(CalibrationAnalysisError::PixelCountOverflow {
+                        phase: phase_index,
+                        pixel,
+                    })?;
             phase_totals.on_events = phase_totals.on_events.saturating_add(1);
         } else {
             let Some(off_count) = counts.off.get_mut(pixel) else {

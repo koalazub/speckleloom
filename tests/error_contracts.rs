@@ -312,9 +312,14 @@ fn replay_index_errors_preserve_sources_and_typed_bounds() -> TestResult<()> {
         )
     );
     let primary_source = source(&cleanup_failed)?;
+    let primary = primary_source
+        .downcast_ref::<Box<ReplayIndexError>>()
+        .ok_or_else(|| {
+            format!("primary cleanup source must be boxed ReplayIndexError: {primary_source}")
+        })?;
     assert!(matches!(
-        primary_source.downcast_ref::<ReplayIndexError>(),
-        Some(ReplayIndexError::WriteOutput { .. })
+        primary.as_ref(),
+        ReplayIndexError::WriteOutput { .. }
     ));
     let primary_leaf = io_source(primary_source)?;
     assert_eq!(primary_leaf.kind(), io::ErrorKind::BrokenPipe);

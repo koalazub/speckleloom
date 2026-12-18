@@ -82,14 +82,13 @@ fn native_writer_mcap_reads_through_research_reader() -> TestResult {
         id: 3,
         rising: true,
     }];
-    recorder
-        .submit(Arc::new(NativeBatch {
-            events: events.clone(),
-            triggers: triggers.clone(),
-            sensor_clock_us: 900,
-            received_at: Instant::now(),
-            health: None,
-        }))?;
+    recorder.submit(Arc::new(NativeBatch {
+        events: events.clone(),
+        triggers: triggers.clone(),
+        sensor_clock_us: 900,
+        received_at: Instant::now(),
+        health: None,
+    }))?;
     recorder.finish()?;
 
     let trial = read_trial(&path)?;

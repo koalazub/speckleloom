@@ -353,9 +353,10 @@ impl EventVisualizer {
             .and_then(|row| row.checked_add(usize::from(event.x)))
             .ok_or_else(|| "event coordinate overflows visualization index".to_string())?;
         if event.on {
-            let (Some(count), Some(last)) =
-                (self.on_counts.get_mut(index), self.last_on_us.get_mut(index))
-            else {
+            let (Some(count), Some(last)) = (
+                self.on_counts.get_mut(index),
+                self.last_on_us.get_mut(index),
+            ) else {
                 return Err("event coordinate exceeds visualization buffers".to_string());
             };
             *count = count
@@ -363,9 +364,10 @@ impl EventVisualizer {
                 .ok_or_else(|| "ON accumulation count exceeds uint32".to_string())?;
             *last = event.t_us;
         } else {
-            let (Some(count), Some(last)) =
-                (self.off_counts.get_mut(index), self.last_off_us.get_mut(index))
-            else {
+            let (Some(count), Some(last)) = (
+                self.off_counts.get_mut(index),
+                self.last_off_us.get_mut(index),
+            ) else {
                 return Err("event coordinate exceeds visualization buffers".to_string());
             };
             *count = count

@@ -52,8 +52,8 @@ impl ScratchDirectory {
     fn new(label: &str) -> anyhow::Result<Self> {
         let scratch = PathBuf::from(std::env::var_os("TMPDIR").context("scratch TMPDIR")?);
         let retained = std::env::var_os("PROPHESEE_EVENTS_TEST_ARTIFACT_ROOT").is_some();
-        let root = std::env::var_os("PROPHESEE_EVENTS_TEST_ARTIFACT_ROOT")
-            .map_or(scratch, PathBuf::from);
+        let root =
+            std::env::var_os("PROPHESEE_EVENTS_TEST_ARTIFACT_ROOT").map_or(scratch, PathBuf::from);
         fs::create_dir_all(&root).context("create CLI test artifact root")?;
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -290,9 +290,7 @@ fn record_native_with_configuration(
             .submit(std::sync::Arc::new(batch(events, triggers)))
             .context("submit actual native recording payload")?;
     }
-    let receipt = recorder
-        .finish()
-        .context("finalize actual native MCAP")?;
+    let receipt = recorder.finish().context("finalize actual native MCAP")?;
     assert!(receipt.bytes_written > 0);
     assert_eq!(
         fs::metadata(path).context("stat native recording")?.len(),
@@ -317,11 +315,7 @@ fn analysis_device(width: u32, height: u32) -> NativeDeviceInfo {
     }
 }
 
-fn analyze_cli(
-    input: &Path,
-    output: &Path,
-    extra: &[&std::ffi::OsStr],
-) -> anyhow::Result<Output> {
+fn analyze_cli(input: &Path, output: &Path, extra: &[&std::ffi::OsStr]) -> anyhow::Result<Output> {
     let mut command = Command::new(cli());
     command
         .env("PROPHESEE_EVENTS_PROGRESS", "1")
@@ -330,9 +324,7 @@ fn analyze_cli(
         .arg("--output")
         .arg(output);
     command.args(extra);
-    command
-        .output()
-        .context("run native event analysis CLI")
+    command.output().context("run native event analysis CLI")
 }
 
 fn rerun_cli() -> anyhow::Result<PathBuf> {
@@ -386,7 +378,8 @@ fn read_rrd_image_lengths(output: &Path, entity: &str) -> anyhow::Result<Vec<usi
         let LogMsg::ArrowMsg(_, arrow) = message.context("decode rerun image message")? else {
             continue;
         };
-        let chunk = rerun::log::Chunk::from_arrow_msg(&arrow).context("decode rerun image chunk")?;
+        let chunk =
+            rerun::log::Chunk::from_arrow_msg(&arrow).context("decode rerun image chunk")?;
         if chunk.entity_path().to_string() != format!("/{entity}") {
             continue;
         }
@@ -541,8 +534,7 @@ fn npy_payload(
     expected_types: &[&str],
     record_bytes: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    let bytes = fs::read(path)
-        .with_context(|| format!("read exported NPY {}", path.display()))?;
+    let bytes = fs::read(path).with_context(|| format!("read exported NPY {}", path.display()))?;
     assert!(
         bytes.starts_with(b"\x93NUMPY"),
         "{} is not NPY",
@@ -649,8 +641,8 @@ fn verify_export_readback(
         );
         assert_eq!(observed, (expected.t_us, expected.id, expected.rising));
     }
-    let metadata = fs::read_to_string(output_dir.join("metadata.json"))
-        .context("read export metadata")?;
+    let metadata =
+        fs::read_to_string(output_dir.join("metadata.json")).context("read export metadata")?;
     assert!(metadata.contains("\"sensor_time_unit\": \"microseconds\""));
     assert!(metadata.contains("\"sensor_time_domain\": \"absolute sensor clock\""));
     assert!(metadata.contains(&format!(
@@ -994,8 +986,8 @@ fn top_level_record_offset(bytes: &[u8], opcode: u8) -> Option<(usize, usize)> {
 
 fn corrupt_record_checksum(source: &Path, destination: &Path, opcode: u8) -> anyhow::Result<()> {
     let mut bytes = fs::read(source).context("read source for controlled checksum damage")?;
-    let (record_offset, body_length) = top_level_record_offset(&bytes, opcode)
-        .context("find checksummed MCAP record")?;
+    let (record_offset, body_length) =
+        top_level_record_offset(&bytes, opcode).context("find checksummed MCAP record")?;
     let checksum_offset = match opcode {
         op::ATTACHMENT => body_length
             .checked_sub(4)
@@ -1063,14 +1055,14 @@ fn rewrite_completion_fixture(
         .context("completion fixture summary")?;
     let mut metadata = Vec::new();
     for index in &summary.metadata_indexes {
-        metadata.push(
-            mcap::read::metadata(&bytes, index).context("read completion fixture metadata")?,
-        );
+        metadata
+            .push(mcap::read::metadata(&bytes, index).context("read completion fixture metadata")?);
     }
     let mut attachments = Vec::new();
     for index in &summary.attachment_indexes {
-        attachments
-            .push(mcap::read::attachment(&bytes, index).context("read completion fixture attachment")?);
+        attachments.push(
+            mcap::read::attachment(&bytes, index).context("read completion fixture attachment")?,
+        );
     }
     let messages = mcap::MessageStream::new(&bytes)
         .context("open completion fixture messages")?
@@ -1467,8 +1459,7 @@ fn producer_completion_success_and_legacy_unknown_preserve_exact_records() -> an
         let result = analyze_cli(&input, &analyzed, &[])?;
         assert_success(&result, name);
         assert!(String::from_utf8_lossy(&result.stdout).contains(&field));
-        let analysis_integrity =
-            read_rrd_entity_text(&analyzed, "analysis/integrity/status")?;
+        let analysis_integrity = read_rrd_entity_text(&analyzed, "analysis/integrity/status")?;
         assert!(
             analysis_integrity.contains(&field),
             "{name}: missing {field} in {analysis_integrity}"
@@ -1485,10 +1476,7 @@ fn completion_markers_veto_native_readers_even_with_valid_completed_mcap() -> an
     let (events, triggers) = completion_records();
     record_native(&input, events.clone(), triggers.clone())?;
     let original = fs::read(&input)?;
-    assert_success(
-        &inspect(&input)?,
-        "completed marker-free positive control",
-    );
+    assert_success(&inspect(&input)?, "completed marker-free positive control");
     for suffix in [".incomplete", ".incomplete.recovery"] {
         for dangling in [false, true] {
             let mut marker = input.as_os_str().to_owned();
@@ -1684,8 +1672,7 @@ fn importer_retains_exact_provisional_records_and_failed_completion_provenance()
     for message in storage.take() {
         if let LogMsg::ArrowMsg(_, arrow) = message {
             chunks.push(
-                rerun::log::Chunk::from_arrow_msg(&arrow)
-                    .context("decode rerun importer chunk")?,
+                rerun::log::Chunk::from_arrow_msg(&arrow).context("decode rerun importer chunk")?,
             );
         }
     }
@@ -1875,10 +1862,7 @@ fn uncompressed_chunked_mcap_exports_all_records() -> anyhow::Result<()> {
         top_level_record_offset(&bytes, op::CHUNK).is_some(),
         "fixture must contain a top-level uncompressed CHUNK"
     );
-    assert_success(
-        &inspect(&input)?,
-        "uncompressed chunked MCAP inspect",
-    );
+    assert_success(&inspect(&input)?, "uncompressed chunked MCAP inspect");
     let output = scratch.path().join("uncompressed-chunked-export");
     assert_success(
         &export(&input, &output)?,
@@ -1889,8 +1873,7 @@ fn uncompressed_chunked_mcap_exports_all_records() -> anyhow::Result<()> {
 }
 
 #[test]
-fn invalid_schema_and_regressing_sensor_time_fail_without_partial_exports()
--> anyhow::Result<()> {
+fn invalid_schema_and_regressing_sensor_time_fail_without_partial_exports() -> anyhow::Result<()> {
     let scratch = ScratchDirectory::new("schema-time")?;
     let base_us = 1u64 << 63;
     let event = NativeEvent {
@@ -1906,10 +1889,7 @@ fn invalid_schema_and_regressing_sensor_time_fail_without_partial_exports()
         b"EVB1:dt_us:u32,x:u16,y:u16,polarity:u8,pad:u8;t_start_us:u64 ",
         std::slice::from_ref(&payload),
     )?;
-    let schema_error = assert_failure(
-        &inspect(&schema_input)?,
-        "schema mismatch inspect",
-    );
+    let schema_error = assert_failure(&inspect(&schema_input)?, "schema mismatch inspect");
     assert!(
         schema_error.contains("schema does not match"),
         "unexpected schema error: {schema_error}"
@@ -1941,10 +1921,7 @@ fn invalid_schema_and_regressing_sensor_time_fail_without_partial_exports()
         }])?,
     ];
     write_unindexed_event_messages(&time_input, EVENT_SCHEMA_DATA, &messages)?;
-    let time_error = assert_failure(
-        &inspect(&time_input)?,
-        "timestamp regression inspect",
-    );
+    let time_error = assert_failure(&inspect(&time_input)?, "timestamp regression inspect");
     assert!(
         time_error.contains("sensor timestamps regress"),
         "unexpected time error: {time_error}"
@@ -1970,10 +1947,7 @@ fn empty_and_sparse_channels_export_valid_zero_length_arrays() -> anyhow::Result
     record_native(&empty_input, Vec::new(), Vec::new())?;
     let empty_before = source_sha256(&empty_input)?;
     let empty_output = scratch.path().join("empty-export");
-    assert_success(
-        &export(&empty_input, &empty_output)?,
-        "empty MCAP export",
-    );
+    assert_success(&export(&empty_input, &empty_output)?, "empty MCAP export");
     verify_export_readback(&empty_input, &empty_output, &[], &[], false)?;
     assert_eq!(source_sha256(&empty_input)?, empty_before);
 
@@ -2009,8 +1983,7 @@ fn empty_and_sparse_channels_export_valid_zero_length_arrays() -> anyhow::Result
 }
 
 #[test]
-fn event_bounds_use_attached_geometry_and_empty_evb1_base_must_be_zero()
--> anyhow::Result<()> {
+fn event_bounds_use_attached_geometry_and_empty_evb1_base_must_be_zero() -> anyhow::Result<()> {
     let scratch = ScratchDirectory::new("geometry-empty-base")?;
     let out_of_bounds = scratch.path().join("out-of-bounds.mcap");
     let out_of_bounds_message = encode_event_batch(&[NativeEvent {
@@ -2553,9 +2526,7 @@ fn native_analysis_handles_dense_events_before_a_sparse_trigger() -> anyhow::Res
             }],
         )))
         .context("submit actual sparse trigger after dense events")?;
-    let receipt = recorder
-        .finish()
-        .context("finalize sparse-trigger MCAP")?;
+    let receipt = recorder.finish().context("finalize sparse-trigger MCAP")?;
     assert_eq!(receipt.events_written, event_count as u64);
     assert_eq!(receipt.triggers_written, 1);
     let source_before = source_sha256(&source)?;
@@ -2649,13 +2620,7 @@ fn native_analysis_writes_verified_rerun_with_coverage_counts_ages_and_trigger_a
     assert_success(&result, "native MCAP analysis to Rerun");
     assert_progress_stages(&result, &["validate", "analyze", "finalize"]);
     assert!(output.is_file(), "analysis did not create an RRD file");
-    assert!(
-        output
-            .metadata()
-            .context("stat RRD output")?
-            .len()
-            > 0
-    );
+    assert!(output.metadata().context("stat RRD output")?.len() > 0);
     assert!(
         !PathBuf::from(format!("{}.INCOMPLETE.txt", output.display())).exists(),
         "finalized RRD retained its incomplete marker"
@@ -2755,10 +2720,7 @@ fn native_analysis_writes_verified_rerun_with_coverage_counts_ages_and_trigger_a
     println!(
         "native_analysis_rrd={} bytes={} source_sha256={} window_status_readback=verified xyt_status_readback=verified",
         output.display(),
-        output
-            .metadata()
-            .context("stat finalized RRD")?
-            .len(),
+        output.metadata().context("stat finalized RRD")?.len(),
         source_before
     );
     Ok(())
@@ -2827,9 +2789,7 @@ fn native_analysis_emits_bounded_full_resolution_neuromorphic_visuals() -> anyho
         &run_rrd(&["rrd".as_ref(), "verify".as_ref(), output.as_os_str()])?,
         "neuromorphic visual RRD verification",
     );
-    assert!(
-        output.metadata().context("stat visual RRD")?.len() <= 256 * 1024 * 1024
-    );
+    assert!(output.metadata().context("stat visual RRD")?.len() <= 256 * 1024 * 1024);
 
     let on_lengths = read_rrd_image_lengths(&output, "events/frames/on")?;
     assert!(!on_lengths.is_empty(), "no full-resolution ON event frame");
@@ -2911,7 +2871,8 @@ fn native_analysis_emits_bounded_full_resolution_neuromorphic_visuals() -> anyho
 }
 
 #[test]
-fn native_analysis_visual_budget_cutoff_is_explicit_and_keeps_temporal_data() -> anyhow::Result<()> {
+fn native_analysis_visual_budget_cutoff_is_explicit_and_keeps_temporal_data() -> anyhow::Result<()>
+{
     let scratch = ScratchDirectory::new("native-visual-cutoff")?;
     let source = scratch.path().join("visual-cutoff.mcap");
     let output = scratch.path().join("visual-cutoff.rrd");
@@ -2970,10 +2931,7 @@ fn native_analysis_bounds_full_resolution_visuals_at_sensor_geometry() -> anyhow
         &run_rrd(&["rrd".as_ref(), "verify".as_ref(), output.as_os_str()])?,
         "full-resolution visual RRD verification",
     );
-    let bytes = output
-        .metadata()
-        .context("stat full-resolution RRD")?
-        .len();
+    let bytes = output.metadata().context("stat full-resolution RRD")?.len();
     assert!(bytes <= 256 * 1024 * 1024, "RRD is {bytes} bytes");
     let on_lengths = read_rrd_image_lengths(&output, "events/frames/on")?;
     assert!(!on_lengths.is_empty());
@@ -3179,8 +3137,7 @@ fn export_rejects_source_mutation_between_validation_and_write_passes() -> anyho
 }
 
 #[test]
-fn corrupt_truncated_and_existing_outputs_fail_without_partial_publication()
--> anyhow::Result<()> {
+fn corrupt_truncated_and_existing_outputs_fail_without_partial_publication() -> anyhow::Result<()> {
     let scratch = ScratchDirectory::new("invalid")?;
     let (events, triggers) = production_records((1u64 << 63) + 9_000);
     let source = scratch.path().join("valid.mcap");
@@ -3195,10 +3152,7 @@ fn corrupt_truncated_and_existing_outputs_fail_without_partial_publication()
         "unexpected CRC error: {crc_error}"
     );
     let corrupt_output = scratch.path().join("corrupt-export");
-    let crc_error = assert_failure(
-        &export(&corrupt, &corrupt_output)?,
-        "corrupt MCAP export",
-    );
+    let crc_error = assert_failure(&export(&corrupt, &corrupt_output)?, "corrupt MCAP export");
     assert!(
         crc_error.contains("CRC"),
         "unexpected CRC export error: {crc_error}"
@@ -3215,8 +3169,7 @@ fn corrupt_truncated_and_existing_outputs_fail_without_partial_publication()
     ] {
         let damaged = scratch.path().join(format!("corrupt-{label}-crc.mcap"));
         corrupt_record_checksum(&source, &damaged, opcode)?;
-        let inspection_error =
-            assert_failure(&inspect(&damaged)?, "independent MCAP CRC inspect");
+        let inspection_error = assert_failure(&inspect(&damaged)?, "independent MCAP CRC inspect");
         assert!(
             inspection_error.contains("CRC"),
             "{label} CRC corruption was not rejected: {inspection_error}"
@@ -3254,10 +3207,7 @@ fn corrupt_truncated_and_existing_outputs_fail_without_partial_publication()
     fs::create_dir(&existing).context("create protected output directory")?;
     fs::write(existing.join("sentinel"), b"keep these bytes")
         .context("write protected sentinel")?;
-    let existing_error = assert_failure(
-        &export(&source, &existing)?,
-        "existing output rejection",
-    );
+    let existing_error = assert_failure(&export(&source, &existing)?, "existing output rejection");
     assert!(existing_error.contains("exclusively create"));
     assert_eq!(
         fs::read(existing.join("sentinel")).context("read protected sentinel")?,
@@ -3357,8 +3307,8 @@ fn larger_native_recording_is_exported_and_compared_in_full_with_mmap() -> anyho
         );
         assert_eq!(observed, expected, "large trigger {index}");
     }
-    let metadata = fs::read_to_string(output.join("metadata.json"))
-        .context("read large export metadata")?;
+    let metadata =
+        fs::read_to_string(output.join("metadata.json")).context("read large export metadata")?;
     assert!(metadata.contains(&format!(
         "\"events\": {{\"file\": \"events.npy\", \"dtype\": [\"t:<u8\", \"x:<u2\", \"y:<u2\", \"on:bool\"], \"count\": \"{event_count}\""
     )));

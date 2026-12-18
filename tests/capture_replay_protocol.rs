@@ -1657,7 +1657,13 @@ fn post_open_invalid_device_attachment_emits_error_and_finished() -> TestResult<
         other => return Err(format!("expected invalid-device Error, got {other:?}").into()),
     };
     assert_eq!(category, DiagnosticCategory::Acquisition);
-    assert_eq!(message, contracts::PROTOCOL_TOO_LARGE);
+    assert_eq!(
+        message,
+        format!(
+            "device attachment decode: {}",
+            contracts::PROTOCOL_TOO_LARGE
+        )
+    );
     let shutdown = process.close_stdin_and_wait()?;
     assert_eq!(shutdown.error.as_deref(), Some(message.as_str()));
     assert!(!shutdown.success);
@@ -2370,9 +2376,9 @@ mod preview_fault_protocol {
     }
 
     fn preview_reset_error() -> ReplayError {
-        ReplayError::PreviewReset(ReplayPortError::ResetPreview(
-            ReplayPortCause::new(PreviewError::Metal(MetalError::ClearFailed)),
-        ))
+        ReplayError::PreviewReset(ReplayPortError::ValidatePreviewReset(ReplayPortCause::new(
+            PreviewError::Metal(MetalError::ClearFailed),
+        )))
     }
 
     fn run_faulted_operation(

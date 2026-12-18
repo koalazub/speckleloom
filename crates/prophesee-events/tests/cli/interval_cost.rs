@@ -97,9 +97,7 @@ fn fixture(path: &Path, count: u64, indexed: bool) -> anyhow::Result<()> {
             &encode_trigger_batch(&edges),
         )
         .context("write interval fixture trigger batch")?;
-    writer
-        .finish()
-        .context("finalize interval fixture MCAP")?;
+    writer.finish().context("finalize interval fixture MCAP")?;
     Ok(())
 }
 
@@ -120,8 +118,7 @@ fn fingerprints(path: &Path) -> anyhow::Result<ObservationFingerprint> {
     let mut triggers = Vec::new();
     let mut complete_source_scan = false;
     for message in decoder {
-        let LogMsg::ArrowMsg(_, arrow) =
-            message.context("decode interval observation message")?
+        let LogMsg::ArrowMsg(_, arrow) = message.context("decode interval observation message")?
         else {
             continue;
         };
@@ -176,12 +173,7 @@ fn fingerprints(path: &Path) -> anyhow::Result<ObservationFingerprint> {
                     .context("decode interval event position batch")?;
                 for point in points {
                     let [x, y] = point.0.0;
-                    events.push((
-                        timestamp as u64,
-                        x as u16,
-                        y as u16,
-                        path.ends_with("/on"),
-                    ));
+                    events.push((timestamp as u64, x as u16, y as u16, path.ends_with("/on")));
                 }
             }
         }
@@ -347,8 +339,8 @@ fn excluded_batches_still_validate_interior_events_and_schemas() -> anyhow::Resu
 }
 
 #[test]
-fn cached_source_rechecks_markers_and_rejects_crc_damage_with_restored_mtime()
--> anyhow::Result<()> {
+fn cached_source_rechecks_markers_and_rejects_crc_damage_with_restored_mtime() -> anyhow::Result<()>
+{
     let scratch = ScratchDirectory::new("interval-cache-veto")?;
     let input = scratch.path().join("source.mcap");
     fixture(&input, 20_005, true)?;
@@ -407,8 +399,7 @@ fn cached_source_rechecks_markers_and_rejects_crc_damage_with_restored_mtime()
     )?;
     assert!(error.to_string().to_lowercase().contains("crc"), "{error}");
     assert!(
-        !read_rrd_entity_text(&output, "recording/integrity")?
-            .contains("Complete source scan")
+        !read_rrd_entity_text(&output, "recording/integrity")?.contains("Complete source scan")
     );
     Ok(())
 }
@@ -429,9 +420,7 @@ fn cursor_positioned_overview_derives_capacity_safe_stride() -> anyhow::Result<(
             metadata: BTreeMap::from([("events_total".into(), events_total.to_string())]),
         })
         .context("write declared-total metadata")?;
-    writer
-        .finish()
-        .context("finalize declared-total fixture")?;
+    writer.finish().context("finalize declared-total fixture")?;
 
     let coverage = DisplayCoverage {
         start_us: 14_239_330,

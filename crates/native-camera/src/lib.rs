@@ -4318,9 +4318,7 @@ mod tests {
         let (returned_sender, returned_receiver) = mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(|| {
-                updater
-                    .update(7)
-                    .expect("configuration update must apply");
+                updater.update(7).expect("configuration update must apply");
                 returned_sender.send(()).unwrap();
             });
             assert_eq!(
