@@ -45,10 +45,12 @@ pub enum ReplayProtocolError {
         #[source]
         source: capture_protocol_core::ProtocolError,
     },
-    #[error("{context} was rejected: {message}")]
+    #[error("{context} was rejected: {rejection_context}: {source}")]
     WireRejected {
         context: &'static str,
-        message: String,
+        rejection_context: &'static str,
+        #[source]
+        source: capture_protocol_core::ProtocolError,
     },
 }
 
@@ -219,9 +221,9 @@ impl std::error::Error for DecodeError {
         match self.cause.as_deref() {
             Some(DecodeErrorCause::Protocol(source)) => Some(source),
             Some(DecodeErrorCause::RecordingContext(source)) => Some(source),
-            Some(DecodeErrorCause::ReplayFilter(_))
-            | Some(DecodeErrorCause::ReplayReceipt(_))
-            | None => None,
+            Some(DecodeErrorCause::ReplayFilter(source)) => Some(source),
+            Some(DecodeErrorCause::ReplayReceipt(source)) => Some(source),
+            None => None,
         }
     }
 }
@@ -1151,11 +1153,17 @@ fn finish_packet(
     payload_type: wire::Payload,
     payload: WIPOffset<flatbuffers::UnionWIPOffset>,
 ) -> Result<Vec<u8>, ReplayProtocolError> {
-    match replay_wire::encode_replay_packet(builder, payload_type, payload, "protocol packet") {
+    match replay_wire::encode_replay_packet::<replay_wire::ReplayPacketEncodeError>(
+        builder,
+        payload_type,
+        payload,
+        "protocol packet",
+    ) {
         Ok(packet) => Ok(packet),
-        Err(message) => Err(ReplayProtocolError::WireRejected {
+        Err(error) => Err(ReplayProtocolError::WireRejected {
             context: "replay protocol packet",
-            message,
+            rejection_context: error.rejection_context,
+            source: error.source,
         }),
     }
 }
@@ -2693,6 +2701,110 @@ mod tests {
             Some(&DecodeErrorCause::ReplayFilter(
                 replay_wire::ReplayFilterDecodeError::ChainTooLong
             ))
+        );
+        let source = std::error::Error::source(&error)
+            .ok_or("filter chain decode failure must expose its typed source")?;
+        assert_eq!(source.to_string(), error.message);
+        let filter_error = source
+            .downcast_ref::<replay_wire::ReplayFilterDecodeError>()
+            .ok_or("filter chain decode source must be a typed ReplayFilterDecodeError")?;
+        assert_eq!(
+            *filter_error,
+            replay_wire::ReplayFilterDecodeError::ChainTooLong
+        );
+        assert!(std::error::Error::source(filter_error).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_receipt_decode_preserves_typed_source_at_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut builder = FlatBufferBuilder::new();
+        let receipt = wire::ClipExportReceipt::create(
+            &mut builder,
+            &wire::ClipExportReceiptArgs {
+                input_identity: None,
+                ..Default::default()
+            },
+        );
+        let result = wire::ReplayAnalysisResult::create(
+            &mut builder,
+            &wire::ReplayAnalysisResultArgs {
+                generation: 7,
+                request_id: 11,
+                outcome: wire::ReplayAnalysisOutcomeKind::Exported,
+                snapshot: None,
+                temporal_state_reset: false,
+                message: None,
+                receipt: Some(receipt),
+            },
+        );
+        let packet = finish_packet(
+            &mut builder,
+            wire::Payload::ReplayAnalysisResult,
+            result.as_union_value(),
+        )?;
+        let error = decode_failure(
+            decode_worker_message(&packet),
+            "receipt without input identity",
+        )?;
+        assert_eq!(error.category, DiagnosticCategory::Protocol);
+        assert!(error.fatal);
+        assert_eq!(error.message, "clip receipt is missing its input identity");
+        let source = std::error::Error::source(&error)
+            .ok_or("receipt decode failure must expose its typed source")?;
+        assert_eq!(source.to_string(), error.message);
+        let receipt_error = source
+            .downcast_ref::<replay_wire::ReplayReceiptDecodeError>()
+            .ok_or("receipt decode source must be a typed ReplayReceiptDecodeError")?;
+        assert_eq!(
+            *receipt_error,
+            replay_wire::ReplayReceiptDecodeError::InputIdentity
+        );
+        assert!(std::error::Error::source(receipt_error).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_packet_rejection_preserves_protocol_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source_path = "a".repeat(capture_protocol_core::MAX_ENVELOPE_BYTES + 1);
+        let snapshot = ReplaySnapshot {
+            source_path: &source_path,
+            start_us: 0,
+            end_us_inclusive: 1,
+            cursor_us: 0,
+            playing: false,
+            playback_loop: false,
+            previous_step_target_us: None,
+            next_step_target_us: None,
+            width: 320,
+            height: 240,
+            rate: 1.0,
+            playback: PlaybackSelection::Committed(SensorTimeRange::new(0, 2)?),
+            filters: &[],
+            filters_bypassed: false,
+            filter_counts: None,
+            activity_on: &[],
+            activity_off: &[],
+        };
+        let error = match replay_ready(9, &snapshot) {
+            Ok(_) => return Err("oversized replay snapshot packet must be rejected".into()),
+            Err(error) => error,
+        };
+        assert!(matches!(&error, ReplayProtocolError::WireRejected { .. }));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "replay protocol packet was rejected: protocol packet: {}",
+                capture_protocol_core::ProtocolError::TooLarge
+            )
+        );
+        let source = std::error::Error::source(&error)
+            .ok_or("packet rejection must expose its typed protocol source")?;
+        assert_eq!(
+            source.downcast_ref::<capture_protocol_core::ProtocolError>(),
+            Some(&capture_protocol_core::ProtocolError::TooLarge)
         );
         Ok(())
     }

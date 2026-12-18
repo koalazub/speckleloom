@@ -35,14 +35,45 @@ pub(crate) fn join_sensor_time_end(high: u64, low: u64) -> Result<u128, SensorTi
     Ok((u128::from(high) << 64) | u128::from(low))
 }
 
-pub(crate) fn encode_replay_packet(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplayPacketEncodeError {
+    pub(crate) rejection_context: &'static str,
+    pub(crate) source: capture_protocol_core::ProtocolError,
+}
+
+impl std::fmt::Display for ReplayPacketEncodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.rejection_context, self.source)
+    }
+}
+
+impl std::error::Error for ReplayPacketEncodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+impl From<ReplayPacketEncodeError> for String {
+    fn from(error: ReplayPacketEncodeError) -> Self {
+        error.to_string()
+    }
+}
+
+pub(crate) fn encode_replay_packet<E>(
     builder: &mut FlatBufferBuilder<'_>,
     payload_type: wire::Payload,
     payload: WIPOffset<flatbuffers::UnionWIPOffset>,
-    rejection_context: &str,
-) -> Result<Vec<u8>, String> {
-    capture_protocol_core::encode_packet_bounded(builder, payload_type, payload)
-        .map_err(|error| format!("{rejection_context}: {error}"))
+    rejection_context: &'static str,
+) -> Result<Vec<u8>, E>
+where
+    E: From<ReplayPacketEncodeError>,
+{
+    capture_protocol_core::encode_packet_bounded(builder, payload_type, payload).map_err(|source| {
+        E::from(ReplayPacketEncodeError {
+            rejection_context,
+            source,
+        })
+    })
 }
 
 pub(crate) fn filter_kind_to_wire(kind: FilterKind) -> wire::ReplayFilterKind {
@@ -237,6 +268,33 @@ pub(crate) enum ReplayFilterDecodeError {
     UnknownKind(UnknownWireEnum),
     EndExceedsSensorBoundary,
     ChainTooLong,
+}
+
+impl std::fmt::Display for ReplayFilterDecodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownKind(error) => write!(
+                formatter,
+                "unknown replay filter kind {} discriminant {}",
+                error.enum_name, error.raw
+            ),
+            Self::EndExceedsSensorBoundary => {
+                formatter.write_str("temporal range end exceeds the 2^64 sensor boundary")
+            }
+            Self::ChainTooLong => {
+                formatter.write_str("replay snapshot filter chain exceeds five stages")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReplayFilterDecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnknownKind(source) => Some(source),
+            Self::EndExceedsSensorBoundary | Self::ChainTooLong => None,
+        }
+    }
 }
 
 fn encode_replay_filter<'a>(
@@ -501,6 +559,30 @@ pub(crate) enum ReplayReceiptDecodeError {
     UnknownClipMode(UnknownWireEnum),
 }
 
+impl std::fmt::Display for ReplayReceiptDecodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InputIdentity => formatter.write_str("clip receipt is missing its input identity"),
+            Self::InputPath => formatter.write_str("clip receipt is missing its input path"),
+            Self::OutputPath => formatter.write_str("clip receipt is missing its output path"),
+            Self::UnknownClipMode(error) => write!(
+                formatter,
+                "clip receipt has unknown clip mode {} discriminant {}",
+                error.enum_name, error.raw
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReplayReceiptDecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::UnknownClipMode(source) => Some(source),
+            Self::InputIdentity | Self::InputPath | Self::OutputPath => None,
+        }
+    }
+}
+
 pub(crate) fn decode_replay_receipt(
     value: wire::ClipExportReceipt<'_>,
 ) -> Result<ReplayReceiptFields, ReplayReceiptDecodeError> {
@@ -649,5 +731,58 @@ mod tests {
                 raw: 250,
             })
         );
+    }
+
+    #[test]
+    fn replay_filter_decode_errors_expose_typed_sources() -> Result<(), Box<dyn std::error::Error>> {
+        let unknown = UnknownWireEnum {
+            enum_name: "ReplayFilterKind",
+            raw: 250,
+        };
+        let error = ReplayFilterDecodeError::UnknownKind(unknown);
+        assert_eq!(
+            error.to_string(),
+            "unknown replay filter kind ReplayFilterKind discriminant 250"
+        );
+        let source = std::error::Error::source(&error)
+            .ok_or("unknown replay filter kind must expose its wire enum source")?;
+        assert_eq!(
+            source.to_string(),
+            "unknown ReplayFilterKind discriminant 250"
+        );
+        assert_eq!(source.downcast_ref::<UnknownWireEnum>(), Some(&unknown));
+        for source_error in [
+            ReplayFilterDecodeError::EndExceedsSensorBoundary,
+            ReplayFilterDecodeError::ChainTooLong,
+        ] {
+            assert!(std::error::Error::source(&source_error).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_receipt_decode_errors_expose_typed_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let unknown = UnknownWireEnum {
+            enum_name: "ClipExportMode",
+            raw: 250,
+        };
+        let error = ReplayReceiptDecodeError::UnknownClipMode(unknown);
+        assert_eq!(
+            error.to_string(),
+            "clip receipt has unknown clip mode ClipExportMode discriminant 250"
+        );
+        let source = std::error::Error::source(&error)
+            .ok_or("unknown clip export mode must expose its wire enum source")?;
+        assert_eq!(source.to_string(), "unknown ClipExportMode discriminant 250");
+        assert_eq!(source.downcast_ref::<UnknownWireEnum>(), Some(&unknown));
+        for source_error in [
+            ReplayReceiptDecodeError::InputIdentity,
+            ReplayReceiptDecodeError::InputPath,
+            ReplayReceiptDecodeError::OutputPath,
+        ] {
+            assert!(std::error::Error::source(&source_error).is_none());
+        }
+        Ok(())
     }
 }
