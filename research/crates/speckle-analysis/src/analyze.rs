@@ -243,9 +243,9 @@ pub(crate) fn analyze_capture_into(
         read_trial(&args.path).with_context(|| format!("reading trial {}", args.path.display()))?;
     let load_wall_s = t_load0.elapsed().as_secs_f64();
 
-    if trial.events.is_empty() {
+    let Some(first_event) = trial.events.first() else {
         bail!("trial {} contains zero events", args.path.display());
-    }
+    };
 
     let geometry = trial
         .meta
@@ -257,7 +257,7 @@ pub(crate) fn analyze_capture_into(
             height: 720,
         });
 
-    let t0 = trial.events[0].t_sensor_us;
+    let t0 = first_event.t_sensor_us;
     let t_end = trial.events.last().map_or(t0, |e| e.t_sensor_us);
     let dur_s = t_end.saturating_sub(t0) as f64 * 1e-6;
 
@@ -284,7 +284,7 @@ pub(crate) fn analyze_capture_into(
     let file_name = args
         .path
         .file_name()
-        .and_then(|s| s.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("unknown")
         .to_owned();
 

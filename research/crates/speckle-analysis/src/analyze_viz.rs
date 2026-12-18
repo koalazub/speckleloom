@@ -926,9 +926,13 @@ fn blur_grid(grid: &[f32], cols: usize, rows: usize, kernel: &[f32]) -> Vec<f32>
             let mut total = 0.0;
             for (index, weight) in kernel.iter().enumerate() {
                 let source = (x as isize + index as isize - radius).clamp(0, cols as isize - 1);
-                total += grid[y * cols + source as usize] * weight;
+                if let Some(value) = grid.get(y * cols + source as usize) {
+                    total += *value * *weight;
+                }
             }
-            horizontal[y * cols + x] = total;
+            if let Some(slot) = horizontal.get_mut(y * cols + x) {
+                *slot = total;
+            }
         }
     }
     let mut out = vec![0.0; grid.len()];
@@ -937,25 +941,32 @@ fn blur_grid(grid: &[f32], cols: usize, rows: usize, kernel: &[f32]) -> Vec<f32>
             let mut total = 0.0;
             for (index, weight) in kernel.iter().enumerate() {
                 let source = (y as isize + index as isize - radius).clamp(0, rows as isize - 1);
-                total += horizontal[source as usize * cols + x] * weight;
+                if let Some(value) = horizontal.get(source as usize * cols + x) {
+                    total += *value * *weight;
+                }
             }
-            out[y * cols + x] = total;
+            if let Some(slot) = out.get_mut(y * cols + x) {
+                *slot = total;
+            }
         }
     }
     out
 }
 
 fn manifold_color(balance: f32) -> Color {
-    let neutral = [120.0, 124.0, 136.0];
-    let target = if balance >= 0.0 {
-        [255.0, 150.0, 40.0]
+    let (target_r, target_g, target_b) = if balance >= 0.0 {
+        (255.0, 150.0, 40.0)
     } else {
-        [40.0, 200.0, 230.0]
+        (40.0, 200.0, 230.0)
     };
     let amount = balance.abs().clamp(0.0, 1.0);
     let channel =
-        |index: usize| (neutral[index] + (target[index] - neutral[index]) * amount).round() as u8;
-    Color::from_rgb(channel(0), channel(1), channel(2))
+        |neutral: f32, target: f32| (neutral + (target - neutral) * amount).round() as u8;
+    Color::from_rgb(
+        channel(120.0, target_r),
+        channel(124.0, target_g),
+        channel(136.0, target_b),
+    )
 }
 
 fn manifold_triangles(cols: usize, rows: usize) -> Vec<[u32; 3]> {
@@ -1001,34 +1012,44 @@ fn manifold_frame(
         .map(|(on, off)| (on - off) / (on + off).max(1.0e-3))
         .collect::<Vec<_>>();
     let mut weight = 0.0;
-    let mut centroid = [0.0f64; 2];
+    let mut centroid_x = 0.0f64;
+    let mut centroid_y = 0.0f64;
     let mut balance = 0.0f64;
     for y in 0..rows {
         for x in 0..cols {
             let index = y * cols + x;
-            let z = f64::from(heights[index]);
+            let (Some(&height), Some(&cell_balance)) =
+                (heights.get(index), balances.get(index))
+            else {
+                continue;
+            };
+            let z = f64::from(height);
             weight += z;
-            centroid[0] += z * x as f64;
-            centroid[1] += z * y as f64;
-            balance += z * f64::from(balances[index]);
+            centroid_x += z * x as f64;
+            centroid_y += z * y as f64;
+            balance += z * f64::from(cell_balance);
         }
     }
     if weight > 0.0 {
-        centroid[0] /= weight;
-        centroid[1] /= weight;
+        centroid_x /= weight;
+        centroid_y /= weight;
         balance /= weight;
     }
-    let mut spread = [0.0f64; 2];
+    let mut spread_x = 0.0f64;
+    let mut spread_y = 0.0f64;
     for y in 0..rows {
         for x in 0..cols {
-            let z = f64::from(heights[y * cols + x]);
-            spread[0] += z * (x as f64 - centroid[0]).powi(2);
-            spread[1] += z * (y as f64 - centroid[1]).powi(2);
+            let Some(&height) = heights.get(y * cols + x) else {
+                continue;
+            };
+            let z = f64::from(height);
+            spread_x += z * (x as f64 - centroid_x).powi(2);
+            spread_y += z * (y as f64 - centroid_y).powi(2);
         }
     }
     if weight > 0.0 {
-        spread[0] = (spread[0] / weight).sqrt();
-        spread[1] = (spread[1] / weight).sqrt();
+        spread_x = (spread_x / weight).sqrt();
+        spread_y = (spread_y / weight).sqrt();
     }
     let peak_au = heights.iter().copied().fold(0.0, f32::max);
     let rms_au = (heights.iter().map(|height| height * height).sum::<f32>()
@@ -1037,11 +1058,13 @@ fn manifold_frame(
     let mut positions = Vec::with_capacity(cols * rows);
     for y in 0..rows {
         for x in 0..cols {
-            positions.push([
-                (x as f32 + 0.5) * cell_width,
-                (y as f32 + 0.5) * cell_height,
-                heights[y * cols + x],
-            ]);
+            if let Some(&height) = heights.get(y * cols + x) {
+                positions.push([
+                    (x as f32 + 0.5) * cell_width,
+                    (y as f32 + 0.5) * cell_height,
+                    height,
+                ]);
+            }
         }
     }
     ManifoldFrame {
@@ -1053,8 +1076,8 @@ fn manifold_frame(
         triangles: manifold_triangles(cols, rows),
         peak_au,
         rms_au,
-        centroid: [centroid[0] as f32, centroid[1] as f32],
-        spread: [spread[0] as f32, spread[1] as f32],
+        centroid: [centroid_x as f32, centroid_y as f32],
+        spread: [spread_x as f32, spread_y as f32],
         balance: balance as f32,
     }
 }
@@ -1130,25 +1153,29 @@ pub(crate) fn write_analysis_rrd_into(
         let bi = ((e.t_sensor_us - t0) / bin_us) as usize;
         let x = e.x as usize;
         let y = e.y as usize;
-        if bi < n_bins {
-            tot_cnt[bi] = tot_cnt[bi].saturating_add(1);
-            if e.polarity {
-                on_cnt[bi] = on_cnt[bi].saturating_add(1);
-            } else {
-                off_cnt[bi] = off_cnt[bi].saturating_add(1);
+        if let Some(slot) = tot_cnt.get_mut(bi) {
+            *slot = slot.saturating_add(1);
+            let polarity_bins = if e.polarity { &mut on_cnt } else { &mut off_cnt };
+            if let Some(slot) = polarity_bins.get_mut(bi) {
+                *slot = slot.saturating_add(1);
             }
             if x < w && y < h {
                 let idx = y * w + x;
                 let p = if e.polarity { 2u8 } else { 1u8 };
-                let prev = last_pol[idx];
-                if prev != 0 {
-                    if prev == p {
-                        same_cnt[bi] = same_cnt[bi].saturating_add(1);
-                    } else {
-                        opp_cnt[bi] = opp_cnt[bi].saturating_add(1);
+                if let Some(prev) = last_pol.get_mut(idx) {
+                    let prev_value = *prev;
+                    if prev_value != 0 {
+                        let counter = if prev_value == p {
+                            &mut same_cnt
+                        } else {
+                            &mut opp_cnt
+                        };
+                        if let Some(slot) = counter.get_mut(bi) {
+                            *slot = slot.saturating_add(1);
+                        }
                     }
+                    *prev = p;
                 }
-                last_pol[idx] = p;
             }
         }
     }
@@ -1160,30 +1187,30 @@ pub(crate) fn write_analysis_rrd_into(
     let mut plain_bins = vec![0u32; n_bins];
     for a in plain_alarms {
         let bi = (a.t_sensor_us.saturating_sub(t0) / bin_us) as usize;
-        if bi < n_bins {
-            plain_bins[bi] = plain_bins[bi].saturating_add(1);
+        if let Some(slot) = plain_bins.get_mut(bi) {
+            *slot = slot.saturating_add(1);
         }
     }
 
     let mut pol_pts: Vec<Vec<Position2D>> = vec![Vec::new(); n_bins];
     for a in pol_ucb_alarms {
         let bi = (a.t_sensor_us.saturating_sub(t0) / bin_us) as usize;
-        if bi < n_bins {
+        if let Some(points) = pol_pts.get_mut(bi) {
             let ch = a.channel as usize;
             let cx = (((ch % cols) * tile) as f32 + tile as f32 * 0.5) * inv_scale;
             let cy = (((ch / cols) * tile) as f32 + tile as f32 * 0.5) * inv_scale;
-            pol_pts[bi].push(Position2D::new(cx, cy));
+            points.push(Position2D::new(cx, cy));
         }
     }
 
     let mut coinc_pts: Vec<Vec<Position2D>> = vec![Vec::new(); n_bins];
     for a in coinc_alarms {
         let bi = (a.t_sensor_us.saturating_sub(t0) / bin_us) as usize;
-        if bi < n_bins {
+        if let Some(points) = coinc_pts.get_mut(bi) {
             let ch = a.channel as usize;
             let cx = (((ch % cols) * tile) as f32 + tile as f32 * 0.5) * inv_scale;
             let cy = (((ch / cols) * tile) as f32 + tile as f32 * 0.5) * inv_scale;
-            coinc_pts[bi].push(Position2D::new(cx, cy));
+            points.push(Position2D::new(cx, cy));
         }
     }
 
@@ -1243,24 +1270,32 @@ pub(crate) fn write_analysis_rrd_into(
         manifold_on.fill(0);
         manifold_off.fill(0);
         let bin_end = t0.saturating_add((bi as u64 + 1) * bin_us);
-        while ev_cursor < events.len() && events[ev_cursor].t_sensor_us < bin_end {
-            let e = &events[ev_cursor];
+        while let Some(e) = events.get(ev_cursor) {
+            if e.t_sensor_us >= bin_end {
+                break;
+            }
             let x = e.x as usize;
             let y = e.y as usize;
             if x < w && y < h {
                 let idx = (y / scale_px) * img_w + (x / scale_px);
-                if e.polarity {
-                    frame_on[idx] = frame_on[idx].saturating_add(1);
+                let frame_bins = if e.polarity {
+                    &mut frame_on
                 } else {
-                    frame_off[idx] = frame_off[idx].saturating_add(1);
+                    &mut frame_off
+                };
+                if let Some(slot) = frame_bins.get_mut(idx) {
+                    *slot = slot.saturating_add(1);
                 }
                 let mx = x * manifold_cols / w;
                 let my = y * manifold_rows / h;
                 let manifold_index = my * manifold_cols + mx;
-                if e.polarity {
-                    manifold_on[manifold_index] = manifold_on[manifold_index].saturating_add(1);
+                let manifold_bins = if e.polarity {
+                    &mut manifold_on
                 } else {
-                    manifold_off[manifold_index] = manifold_off[manifold_index].saturating_add(1);
+                    &mut manifold_off
+                };
+                if let Some(slot) = manifold_bins.get_mut(manifold_index) {
+                    *slot = slot.saturating_add(1);
                 }
             }
             ev_cursor += 1;
@@ -1270,21 +1305,46 @@ pub(crate) fn write_analysis_rrd_into(
             ((bi as u64 * bin_us + bin_us / 2).saturating_mul(1_000)).min(i64::MAX as u64) as i64;
         rec.set_time("sensor_s", TimeCell::from_duration_nanos(rel_ns));
 
+        let Some(&tot) = tot_cnt.get(bi) else {
+            continue;
+        };
+        let Some(&on) = on_cnt.get(bi) else {
+            continue;
+        };
+        let Some(&off) = off_cnt.get(bi) else {
+            continue;
+        };
+        let Some(&same) = same_cnt.get(bi) else {
+            continue;
+        };
+        let Some(&opp) = opp_cnt.get(bi) else {
+            continue;
+        };
+        let Some(&plain) = plain_bins.get(bi) else {
+            continue;
+        };
+        let Some(pol_points) = pol_pts.get(bi) else {
+            continue;
+        };
+        let Some(coinc_points) = coinc_pts.get(bi) else {
+            continue;
+        };
+
         rec.log(
             rrd_entity(prefix, "rates/total_mevs"),
-            &Scalars::new([f64::from(tot_cnt[bi]) * 1e-4]),
+            &Scalars::new([f64::from(tot) * 1e-4]),
         )?;
         rec.log(
             rrd_entity(prefix, "rates/on_mevs"),
-            &Scalars::new([f64::from(on_cnt[bi]) * 1e-4]),
+            &Scalars::new([f64::from(on) * 1e-4]),
         )?;
         rec.log(
             rrd_entity(prefix, "rates/off_mevs"),
-            &Scalars::new([f64::from(off_cnt[bi]) * 1e-4]),
+            &Scalars::new([f64::from(off) * 1e-4]),
         )?;
-        let trans = u64::from(same_cnt[bi]) + u64::from(opp_cnt[bi]);
+        let trans = u64::from(same) + u64::from(opp);
         let p_same = if trans >= 10 {
-            f64::from(same_cnt[bi]) / trans as f64
+            f64::from(same) / trans as f64
         } else {
             0.0
         };
@@ -1294,15 +1354,15 @@ pub(crate) fn write_analysis_rrd_into(
         )?;
         rec.log(
             rrd_entity(prefix, "detectors/plain_cusum_per_10ms"),
-            &Scalars::new([f64::from(plain_bins[bi])]),
+            &Scalars::new([f64::from(plain)]),
         )?;
         rec.log(
             rrd_entity(prefix, "detectors/pol_ucb_per_10ms"),
-            &Scalars::new([pol_pts[bi].len() as f64]),
+            &Scalars::new([pol_points.len() as f64]),
         )?;
         rec.log(
             rrd_entity(prefix, "detectors/coincidence_per_10ms"),
-            &Scalars::new([coinc_pts[bi].len() as f64]),
+            &Scalars::new([coinc_points.len() as f64]),
         )?;
 
         let manifold = manifold_frame(
@@ -1320,47 +1380,48 @@ pub(crate) fn write_analysis_rrd_into(
                 .with_triangle_indices(manifold.triangles)
                 .with_vertex_colors(manifold.colors),
         )?;
+        let [centroid_x, centroid_y] = manifold.centroid;
+        let [spread_x, spread_y] = manifold.spread;
         for (suffix, value) in [
             ("manifold/metrics/peak_au", f64::from(manifold.peak_au)),
             ("manifold/metrics/rms_au", f64::from(manifold.rms_au)),
             (
                 "manifold/metrics/centroid_x_px",
-                f64::from(manifold.centroid[0]),
+                f64::from(centroid_x),
             ),
             (
                 "manifold/metrics/centroid_y_px",
-                f64::from(manifold.centroid[1]),
+                f64::from(centroid_y),
             ),
-            (
-                "manifold/metrics/spread_x_px",
-                f64::from(manifold.spread[0]),
-            ),
-            (
-                "manifold/metrics/spread_y_px",
-                f64::from(manifold.spread[1]),
-            ),
+            ("manifold/metrics/spread_x_px", f64::from(spread_x)),
+            ("manifold/metrics/spread_y_px", f64::from(spread_y)),
             ("manifold/metrics/balance", f64::from(manifold.balance)),
         ] {
             rec.log(rrd_entity(prefix, suffix), &Scalars::new([value]))?;
         }
 
         {
-            for i in 0..img_w * img_h {
-                let on = f64::from(frame_on[i]);
-                let off = f64::from(frame_off[i]);
+            for ((&frame_on_count, &frame_off_count), pixel) in frame_on
+                .iter()
+                .zip(frame_off.iter())
+                .zip(frame_rgb.as_chunks_mut::<3>().0.iter_mut())
+            {
+                let on = f64::from(frame_on_count);
+                let off = f64::from(frame_off_count);
                 let tot = on + off;
-                if tot == 0.0 {
-                    frame_rgb[i * 3] = 14;
-                    frame_rgb[i * 3 + 1] = 20;
-                    frame_rgb[i * 3 + 2] = 30;
+                let (r, g, b) = if tot == 0.0 {
+                    (14u8, 20u8, 30u8)
                 } else {
-                    let g = ((tot + 1.0).ln() / 3.0).clamp(0.35, 1.0);
+                    let gain = ((tot + 1.0).ln() / 3.0).clamp(0.35, 1.0);
                     let ow = on / tot;
                     let fw = off / tot;
-                    frame_rgb[i * 3] = ((34.0 * ow + 251.0 * fw) * g).min(255.0) as u8;
-                    frame_rgb[i * 3 + 1] = ((211.0 * ow + 113.0 * fw) * g).min(255.0) as u8;
-                    frame_rgb[i * 3 + 2] = ((238.0 * ow + 60.0 * fw) * g).min(255.0) as u8;
-                }
+                    (
+                        ((34.0 * ow + 251.0 * fw) * gain).min(255.0) as u8,
+                        ((211.0 * ow + 113.0 * fw) * gain).min(255.0) as u8,
+                        ((238.0 * ow + 60.0 * fw) * gain).min(255.0) as u8,
+                    )
+                };
+                pixel.copy_from_slice(&[r, g, b]);
             }
             rec.log(
                 rrd_entity(prefix, "sensor/activity"),
@@ -1372,13 +1433,13 @@ pub(crate) fn write_analysis_rrd_into(
 
         rec.log(
             rrd_entity(prefix, "sensor/pol_ucb_alarms"),
-            &Points2D::new(pol_pts[bi].iter().copied())
+            &Points2D::new(pol_points.iter().copied())
                 .with_colors([Color::from_rgb(16, 185, 129)])
                 .with_radii([1.5]),
         )?;
         rec.log(
             rrd_entity(prefix, "sensor/coincidence_alarms"),
-            &Points2D::new(coinc_pts[bi].iter().copied())
+            &Points2D::new(coinc_points.iter().copied())
                 .with_colors([Color::from_rgb(250, 204, 21)])
                 .with_radii([1.2]),
         )?;

@@ -213,7 +213,7 @@ pub(crate) fn run(args: &SweepArgs) -> Result<()> {
         bail!("sweep manifest contains zero runs");
     }
 
-    let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = manifest_path.parent().unwrap_or(Path::new("."));
     let report = evaluate_manifest(&manifest, base_dir, args.snr_threshold, args.trim_start_s)?;
     print_report(&report);
 
@@ -873,9 +873,12 @@ fn opt_median<I: Iterator<Item = f64>>(iter: I) -> Option<f64> {
     v.sort_by(f64::total_cmp);
     let mid = v.len() / 2;
     if v.len() % 2 == 1 {
-        Some(v[mid])
+        v.get(mid).copied()
     } else {
-        Some(0.5 * (v[mid - 1] + v[mid]))
+        match (v.get(mid.saturating_sub(1)), v.get(mid)) {
+            (Some(&lower), Some(&upper)) => Some(0.5 * (lower + upper)),
+            _ => None,
+        }
     }
 }
 

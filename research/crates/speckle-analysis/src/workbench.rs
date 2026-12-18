@@ -281,8 +281,9 @@ pub(crate) fn run(args: &WorkbenchArgs) -> Result<()> {
 
     let title = args
         .title
-        .clone()
-        .unwrap_or_else(|| "EVK4 Speckle Pattern Analysis".to_owned());
+        .as_deref()
+        .unwrap_or("EVK4 Speckle Pattern Analysis")
+        .to_owned();
     write_workbench_html(&args.out, &title, "", false, captures, None)?;
     if let Some(rec) = &recording {
         rec.flush_blocking()

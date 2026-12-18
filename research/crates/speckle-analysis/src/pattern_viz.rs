@@ -98,34 +98,45 @@ pub fn build_pattern_bundle(input: &PatternVizInput<'_>) -> Option<PatternBundle
         }
         let bi = (e.t_sensor_us.saturating_sub(t0) / bin_us) as usize;
         let sidx = (y / scale) * sw + (x / scale);
-        density_map[sidx] = density_map[sidx].saturating_add(1);
-        if bi < n_bins {
-            tot_bin[bi] = tot_bin[bi].saturating_add(1);
+        if let Some(slot) = density_map.get_mut(sidx) {
+            *slot = slot.saturating_add(1);
+        }
+        if let Some(slot) = tot_bin.get_mut(bi) {
+            *slot = slot.saturating_add(1);
         }
 
         let pidx = y * w + x;
         let p = if e.polarity { 2u8 } else { 1u8 };
-        let prev_p = last_pol[pidx];
-        let prev_t = last_t[pidx];
-        if prev_p != 0 && prev_t != u64::MAX {
+        if let (Some(&prev_p), Some(&prev_t)) = (last_pol.get(pidx), last_t.get(pidx))
+            && prev_p != 0
+            && prev_t != u64::MAX
+        {
             let dt = e.t_sensor_us.saturating_sub(prev_t);
-            trans_map[sidx] = trans_map[sidx].saturating_add(1);
+            if let Some(slot) = trans_map.get_mut(sidx) {
+                *slot = slot.saturating_add(1);
+            }
             if prev_p == p {
-                same_map[sidx] = same_map[sidx].saturating_add(1);
+                if let Some(slot) = same_map.get_mut(sidx) {
+                    *slot = slot.saturating_add(1);
+                }
                 if dt <= MAX_GAP_US {
-                    if bi < n_bins {
-                        same_bin[bi] = same_bin[bi].saturating_add(1);
+                    if let Some(slot) = same_bin.get_mut(bi) {
+                        *slot = slot.saturating_add(1);
                     }
                     sum_x += x as f64;
                     sum_y += y as f64;
                     sum_same_w += 1.0;
                 }
-            } else if bi < n_bins {
-                opp_bin[bi] = opp_bin[bi].saturating_add(1);
+            } else if let Some(slot) = opp_bin.get_mut(bi) {
+                *slot = slot.saturating_add(1);
             }
         }
-        last_pol[pidx] = p;
-        last_t[pidx] = e.t_sensor_us;
+        if let Some(slot) = last_pol.get_mut(pidx) {
+            *slot = p;
+        }
+        if let Some(slot) = last_t.get_mut(pidx) {
+            *slot = e.t_sensor_us;
+        }
     }
 
     let (cx, cy) = if sum_same_w > 100.0 {
@@ -147,20 +158,20 @@ pub fn build_pattern_bundle(input: &PatternVizInput<'_>) -> Option<PatternBundle
         .first()
         .copied()
         .map(|a| a.saturating_add(15_000).min(t_end.saturating_sub(20_000)))
-        .unwrap_or_else(|| t0.saturating_add(peak_bi as u64 * bin_us));
+        .unwrap_or(t0.saturating_add(peak_bi as u64 * bin_us));
 
     let mut pol_alarms = vec![0u32; n_bins];
     for a in input.pol_ucb_alarms {
         let bi = (a.t_sensor_us.saturating_sub(t0) / bin_us) as usize;
-        if bi < n_bins {
-            pol_alarms[bi] = pol_alarms[bi].saturating_add(1);
+        if let Some(slot) = pol_alarms.get_mut(bi) {
+            *slot = slot.saturating_add(1);
         }
     }
     let mut coinc_alarms = vec![0u32; n_bins];
     for a in input.coinc_alarms {
         let bi = (a.t_sensor_us.saturating_sub(t0) / bin_us) as usize;
-        if bi < n_bins {
-            coinc_alarms[bi] = coinc_alarms[bi].saturating_add(1);
+        if let Some(slot) = coinc_alarms.get_mut(bi) {
+            *slot = slot.saturating_add(1);
         }
     }
 
@@ -375,22 +386,15 @@ fn render_timeline_svg(
     let stride = (n_bins / 720).max(1);
     let build_trace = |bins: &[u32], scale_f: f64, y_fn: &dyn Fn(f64) -> f64| -> String {
         let mut pts = String::new();
-        let mut i = 0usize;
-        while i < bins.len() {
-            let end = (i + stride).min(bins.len());
-            let mut best = 0u32;
-            for &v in &bins[i..end] {
-                if v > best {
-                    best = v;
-                }
-            }
+        for (chunk_index, chunk) in bins.chunks(stride).enumerate() {
+            let best = chunk.iter().copied().fold(0u32, u32::max);
+            let i = chunk_index * stride;
             let _ = write!(
                 pts,
                 "{:.1},{:.1} ",
                 x_bin(i),
                 y_fn(f64::from(best) * scale_f)
             );
-            i = end;
         }
         pts
     };
@@ -453,15 +457,15 @@ fn render_timeline_svg(
     let mut pol_bins = vec![0u32; n_bins];
     for a in pol_ucb_alarms {
         let bi = (a.t_sensor_us.saturating_sub(t0) / bin_us) as usize;
-        if bi < n_bins {
-            pol_bins[bi] = pol_bins[bi].saturating_add(1);
+        if let Some(slot) = pol_bins.get_mut(bi) {
+            *slot = slot.saturating_add(1);
         }
     }
     let mut coinc_bins = vec![0u32; n_bins];
     for a in coinc_alarms {
         let bi = (a.t_sensor_us.saturating_sub(t0) / bin_us) as usize;
-        if bi < n_bins {
-            coinc_bins[bi] = coinc_bins[bi].saturating_add(1);
+        if let Some(slot) = coinc_bins.get_mut(bi) {
+            *slot = slot.saturating_add(1);
         }
     }
     let max_pol = f64::from(pol_bins.iter().copied().max().unwrap_or(1).max(1));
@@ -478,10 +482,18 @@ fn render_timeline_svg(
         let mut pa_max = 0u32;
         let mut ca_max = 0u32;
         for bi in i..end {
-            s_sum += u64::from(same_bin[bi]);
-            o_sum += u64::from(opp_bin[bi]);
-            pa_max = pa_max.max(pol_bins[bi]);
-            ca_max = ca_max.max(coinc_bins[bi]);
+            if let Some(&value) = same_bin.get(bi) {
+                s_sum += u64::from(value);
+            }
+            if let Some(&value) = opp_bin.get(bi) {
+                o_sum += u64::from(value);
+            }
+            if let Some(&value) = pol_bins.get(bi) {
+                pa_max = pa_max.max(value);
+            }
+            if let Some(&value) = coinc_bins.get(bi) {
+                ca_max = ca_max.max(value);
+            }
         }
         let x = x_bin(i);
         let frac = if s_sum + o_sum >= 20 {
@@ -590,26 +602,28 @@ fn render_spatial_svg(
         }
     }
     let mut rgb_a = vec![0u8; sw * sh * 3];
-    for i in 0..sw * sh {
-        let frac = ((f64::from(density_map[i]) + 1.0).ln() / max_log).clamp(0.0, 1.0);
+    for (&density, pixel) in density_map
+        .iter()
+        .zip(rgb_a.as_chunks_mut::<3>().0.iter_mut())
+    {
+        let frac = ((f64::from(density) + 1.0).ln() / max_log).clamp(0.0, 1.0);
         let (r, g, b) = inferno_rgb(frac);
-        rgb_a[i * 3] = r;
-        rgb_a[i * 3 + 1] = g;
-        rgb_a[i * 3 + 2] = b;
+        pixel.copy_from_slice(&[r, g, b]);
     }
 
     let mut rgb_b = vec![0u8; sw * sh * 3];
-    for i in 0..sw * sh {
-        let tr = trans_map[i];
-        let frac = if tr >= 12 {
-            (f64::from(same_map[i]) / f64::from(tr)).clamp(0.0, 1.0)
+    for ((&trans, &same), pixel) in trans_map
+        .iter()
+        .zip(same_map.iter())
+        .zip(rgb_b.as_chunks_mut::<3>().0.iter_mut())
+    {
+        let frac = if trans >= 12 {
+            (f64::from(same) / f64::from(trans)).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let (r, g, b) = viridis_rgb(frac);
-        rgb_b[i * 3] = r;
-        rgb_b[i * 3 + 1] = g;
-        rgb_b[i * 3 + 2] = b;
+        pixel.copy_from_slice(&[r, g, b]);
     }
 
     let z_size = 160usize;
@@ -621,7 +635,7 @@ fn render_spatial_svg(
     let mut off_z = vec![0u16; z_size * z_size];
 
     let start_idx = events.partition_point(|e| e.t_sensor_us < win_lo);
-    for e in &events[start_idx..] {
+    for e in events.iter().skip(start_idx) {
         if e.t_sensor_us >= win_hi {
             break;
         }
@@ -629,33 +643,34 @@ fn render_spatial_svg(
         let ey = e.y as usize;
         if ex >= x0 && ex < x0 + z_size && ey >= y0 && ey < y0 + z_size {
             let zi = (ey - y0) * z_size + (ex - x0);
-            if e.polarity {
-                on_z[zi] = on_z[zi].saturating_add(1);
-            } else {
-                off_z[zi] = off_z[zi].saturating_add(1);
+            let z_bins = if e.polarity { &mut on_z } else { &mut off_z };
+            if let Some(slot) = z_bins.get_mut(zi) {
+                *slot = slot.saturating_add(1);
             }
         }
     }
     let mut rgb_c = vec![0u8; z_size * z_size * 3];
-    for i in 0..z_size * z_size {
-        let on = f64::from(on_z[i]);
-        let off = f64::from(off_z[i]);
+    for ((&on_count, &off_count), pixel) in on_z
+        .iter()
+        .zip(off_z.iter())
+        .zip(rgb_c.as_chunks_mut::<3>().0.iter_mut())
+    {
+        let on = f64::from(on_count);
+        let off = f64::from(off_count);
         let tot = on + off;
-        if tot == 0.0 {
-            rgb_c[i * 3] = 14;
-            rgb_c[i * 3 + 1] = 20;
-            rgb_c[i * 3 + 2] = 30;
+        let (r, g, b) = if tot == 0.0 {
+            (14u8, 20u8, 30u8)
         } else {
             let intensity = (tot / 2.5).clamp(0.45, 1.0);
             let on_w = on / tot;
             let off_w = off / tot;
-            let r = ((34.0 * on_w + 251.0 * off_w) * intensity).min(255.0) as u8;
-            let g = ((211.0 * on_w + 113.0 * off_w) * intensity).min(255.0) as u8;
-            let b = ((238.0 * on_w + 60.0 * off_w) * intensity).min(255.0) as u8;
-            rgb_c[i * 3] = r;
-            rgb_c[i * 3 + 1] = g;
-            rgb_c[i * 3 + 2] = b;
-        }
+            (
+                ((34.0 * on_w + 251.0 * off_w) * intensity).min(255.0) as u8,
+                ((211.0 * on_w + 113.0 * off_w) * intensity).min(255.0) as u8,
+                ((238.0 * on_w + 60.0 * off_w) * intensity).min(255.0) as u8,
+            )
+        };
+        pixel.copy_from_slice(&[r, g, b]);
     }
 
     let uri_a = encode_rgb_png_data_uri(&rgb_a, sw as u32, sh as u32);
@@ -828,7 +843,7 @@ fn render_kymograph_svg(
     let dur = dur_us.max(1_000);
     let t_end = t_start.saturating_add(dur);
     let start_idx = events.partition_point(|e| e.t_sensor_us < t_start);
-    for e in &events[start_idx..] {
+    for e in events.iter().skip(start_idx) {
         if e.t_sensor_us >= t_end {
             break;
         }
@@ -840,40 +855,43 @@ fn render_kymograph_svg(
         let ey = e.y as usize;
         if ey.abs_diff(cy) <= half_band && ex >= x0 && ex < x0 + strip_span {
             let ri = (ex - x0) * t_cols + col;
-            if e.polarity {
-                xt_on[ri] = xt_on[ri].saturating_add(1);
-            } else {
-                xt_off[ri] = xt_off[ri].saturating_add(1);
+            let xt_bins = if e.polarity { &mut xt_on } else { &mut xt_off };
+            if let Some(slot) = xt_bins.get_mut(ri) {
+                *slot = slot.saturating_add(1);
             }
         }
         if ex.abs_diff(cx) <= half_band && ey >= y0 && ey < y0 + strip_span {
             let ri = (ey - y0) * t_cols + col;
-            if e.polarity {
-                yt_on[ri] = yt_on[ri].saturating_add(1);
-            } else {
-                yt_off[ri] = yt_off[ri].saturating_add(1);
+            let yt_bins = if e.polarity { &mut yt_on } else { &mut yt_off };
+            if let Some(slot) = yt_bins.get_mut(ri) {
+                *slot = slot.saturating_add(1);
             }
         }
     }
 
     let make_kymo_rgb = |on: &[u16], off: &[u16]| -> Vec<u8> {
         let mut rgb = vec![0u8; strip_span * t_cols * 3];
-        for i in 0..strip_span * t_cols {
-            let a = f64::from(on[i]);
-            let b = f64::from(off[i]);
+        for ((&on_count, &off_count), pixel) in on
+            .iter()
+            .zip(off.iter())
+            .zip(rgb.as_chunks_mut::<3>().0.iter_mut())
+        {
+            let a = f64::from(on_count);
+            let b = f64::from(off_count);
             let tot = a + b;
-            if tot == 0.0 {
-                rgb[i * 3] = 14;
-                rgb[i * 3 + 1] = 20;
-                rgb[i * 3 + 2] = 30;
+            let (r, g, b) = if tot == 0.0 {
+                (14u8, 20u8, 30u8)
             } else {
                 let gain = ((tot + 1.0).ln() / 3.2).clamp(0.35, 1.0);
                 let on_w = a / tot;
                 let off_w = b / tot;
-                rgb[i * 3] = ((34.0 * on_w + 251.0 * off_w) * gain).min(255.0) as u8;
-                rgb[i * 3 + 1] = ((211.0 * on_w + 113.0 * off_w) * gain).min(255.0) as u8;
-                rgb[i * 3 + 2] = ((238.0 * on_w + 60.0 * off_w) * gain).min(255.0) as u8;
-            }
+                (
+                    ((34.0 * on_w + 251.0 * off_w) * gain).min(255.0) as u8,
+                    ((211.0 * on_w + 113.0 * off_w) * gain).min(255.0) as u8,
+                    ((238.0 * on_w + 60.0 * off_w) * gain).min(255.0) as u8,
+                )
+            };
+            pixel.copy_from_slice(&[r, g, b]);
         }
         rgb
     };
@@ -1006,12 +1024,14 @@ fn render_kymograph_svg(
 
 fn lerp_lut(lut: &[(u8, u8, u8)], t: f64) -> (u8, u8, u8) {
     let clamped = t.clamp(0.0, 1.0);
-    let pos = clamped * (lut.len() - 1) as f64;
-    let i0 = (pos.floor() as usize).min(lut.len() - 1);
-    let i1 = (i0 + 1).min(lut.len() - 1);
+    let last = lut.len().saturating_sub(1);
+    let pos = clamped * last as f64;
+    let i0 = (pos.floor() as usize).min(last);
+    let i1 = (i0 + 1).min(last);
     let f = pos - i0 as f64;
-    let (r0, g0, b0) = lut[i0];
-    let (r1, g1, b1) = lut[i1];
+    let Some((&(r0, g0, b0), &(r1, g1, b1))) = lut.get(i0).zip(lut.get(i1)) else {
+        return (0, 0, 0);
+    };
     (
         (f64::from(r0) + (f64::from(r1) - f64::from(r0)) * f).round() as u8,
         (f64::from(g0) + (f64::from(g1) - f64::from(g0)) * f).round() as u8,
@@ -1060,10 +1080,13 @@ fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
     for y in 0..height as usize {
         raw.push(0u8);
         let start = y * row_bytes;
-        let end = (start + row_bytes).min(rgb.len());
-        raw.extend_from_slice(&rgb[start..end]);
-        if end - start < row_bytes {
-            raw.resize(raw.len() + (row_bytes - (end - start)), 0);
+        let end = start.saturating_add(row_bytes).min(rgb.len());
+        let copied = end.saturating_sub(start);
+        if let Some(row) = rgb.get(start..end) {
+            raw.extend_from_slice(row);
+        }
+        if copied < row_bytes {
+            raw.resize(raw.len() + (row_bytes - copied), 0);
         }
     }
 
@@ -1078,7 +1101,9 @@ fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
         let len_u16 = chunk_len as u16;
         zlib.extend_from_slice(&len_u16.to_le_bytes());
         zlib.extend_from_slice(&(!len_u16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        if let Some(chunk) = raw.get(offset..offset.saturating_add(chunk_len)) {
+            zlib.extend_from_slice(chunk);
+        }
         offset += chunk_len;
     }
     zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
@@ -1087,13 +1112,14 @@ fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
     png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
 
     let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8;
-    ihdr[9] = 2;
-    ihdr[10] = 0;
-    ihdr[11] = 0;
-    ihdr[12] = 0;
+    let header_bytes = width
+        .to_be_bytes()
+        .into_iter()
+        .chain(height.to_be_bytes())
+        .chain([8u8, 2, 0, 0, 0]);
+    for (slot, byte) in ihdr.iter_mut().zip(header_bytes) {
+        *slot = byte;
+    }
     push_png_chunk(&mut png, *b"IHDR", &ihdr);
     push_png_chunk(&mut png, *b"IDAT", &zlib);
     push_png_chunk(&mut png, *b"IEND", &[]);
@@ -1136,31 +1162,32 @@ fn crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
 
 fn base64_push(out: &mut String, bytes: &[u8]) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let table_char = |index: usize| TABLE.get(index).copied().map(char::from);
     for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
+        let Some(&b0) = chunk.first() else {
+            continue;
         };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
+        let b0 = u32::from(b0);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
         let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
+        for index in [((n >> 18) & 63) as usize, ((n >> 12) & 63) as usize] {
+            if let Some(ch) = table_char(index) {
+                out.push(ch);
+            }
+        }
+        let third = if chunk.len() > 1 {
+            table_char(((n >> 6) & 63) as usize)
         } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
+            None
+        };
+        out.push(third.unwrap_or('='));
+        let fourth = if chunk.len() > 2 {
+            table_char((n & 63) as usize)
         } else {
-            '='
-        });
+            None
+        };
+        out.push(fourth.unwrap_or('='));
     }
 }
 
