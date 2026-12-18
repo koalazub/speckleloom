@@ -54,14 +54,6 @@ impl MarkerIoError {
             source,
         }
     }
-
-    pub fn operation(&self) -> CompletionMarkerOperation {
-        self.operation
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
 }
 
 impl Display for MarkerIoError {

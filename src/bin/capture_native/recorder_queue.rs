@@ -149,6 +149,7 @@ impl RecorderQueue {
         self.lock_state().worker_cleanup_failure.clone()
     }
 
+    #[cfg(test)]
     pub(super) fn lock_poison(&self) -> Option<MutexPoison> {
         self.lock_state().poison.clone()
     }

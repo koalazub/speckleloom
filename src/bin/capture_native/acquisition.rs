@@ -496,6 +496,7 @@ impl CaptureWorkersError {
         self.phase
     }
 
+    #[cfg(test)]
     pub(super) fn cause(&self) -> &CaptureWorkersCause {
         &self.cause
     }
