@@ -324,26 +324,27 @@ async fn ensure_settings_window(
     this: &gpui::WeakEntity<CaptureWindow>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<gpui::WindowHandle<crate::SettingsShell>, String> {
-    let existing_or_task = this
-        .update(cx, |view, cx| {
-            if let Some(handle) = view.settings_handle.live_handle(cx) {
-                if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
-                    eprintln!("could not activate the Settings window: {error}");
-                }
-                if enabled() {
-                    notify();
-                }
-                return Ok(handle);
+    let existing_or_task = match this.update(cx, |view, cx| {
+        if let Some(handle) = view.settings_handle.live_handle(cx) {
+            if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+                eprintln!("could not activate the Settings window: {error}");
             }
-            drop(view.settings_handle.close());
-            Err(view.build_settings_window_task(cx))
-        })
-        .map_err(|e| e.to_string())?;
+            if enabled() {
+                notify();
+            }
+            return Ok(handle);
+        }
+        drop(view.settings_handle.close());
+        Err(view.build_settings_window_task(cx))
+    }) {
+        Ok(outcome) => outcome,
+        Err(error) => return Err(error.to_string()),
+    };
     match existing_or_task {
         Ok(handle) => Ok(handle),
         Err(open_task) => {
             let handle = open_task.await.map_err(|e| e.to_string())?;
-            this.update(cx, |view, cx| {
+            match this.update(cx, |view, cx| {
                 if let Some(existing) = view.settings_handle.live_handle(cx) {
                     if let Err(error) = handle.update(cx, |_, window, _| window.remove_window()) {
                         eprintln!("could not remove duplicate Settings window: {error}");
@@ -357,8 +358,10 @@ async fn ensure_settings_window(
                 }
                 view.attach_settings_observer(handle, cx);
                 handle
-            })
-            .map_err(|e| e.to_string())
+            }) {
+                Ok(updated) => Ok(updated),
+                Err(error) => Err(error.to_string()),
+            }
         }
     }
 }
@@ -476,20 +479,20 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                         })
                         .map_err(|e| e.to_string())
                         .and_then(|inner| inner),
-                    ProbeCommand::CloseSettings => this
-                        .update(cx, |view, cx| -> Result<(), String> {
-                            if let Some(handle) = view.settings_handle.close() {
-                                if let Err(error) =
-                                    handle.update(cx, |_, window, _| window.remove_window())
-                                {
-                                    eprintln!("could not remove Settings window: {error}");
-                                }
+                    ProbeCommand::CloseSettings => match this.update(cx, |view, cx| -> Result<(), String> {
+                        if let Some(handle) = view.settings_handle.close() {
+                            if let Err(error) =
+                                handle.update(cx, |_, window, _| window.remove_window())
+                            {
+                                eprintln!("could not remove Settings window: {error}");
                             }
-                            cx.notify();
-                            Ok(())
-                        })
-                        .map_err(|e| e.to_string())
-                        .and_then(|inner| inner),
+                        }
+                        cx.notify();
+                        Ok(())
+                    }) {
+                        Ok(inner) => inner,
+                        Err(error) => Err(error.to_string()),
+                    },
                     ProbeCommand::StartSynthetic => this
                         .update(cx, |view, cx| -> Result<(), String> {
                             view.start_demo(cx);
@@ -498,24 +501,25 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                         })
                         .map_err(|e| e.to_string())
                         .and_then(|inner| inner),
-                    ProbeCommand::ReleaseSynthetic => this
-                        .update(cx, |view, cx| -> Result<(), String> {
-                            let command = synthetic_release_command(
-                                view.source_mode.session_source(),
-                                view.preview_is_paused(),
-                            )?;
-                            let accumulation_ms = view
-                                .preferences
-                                .lock()
-                                .map_err(|error| format!("Preferences are unavailable: {error}"))?
-                                .accumulation_ms();
-                            view.supervisor
-                                .command(command, String::new(), accumulation_ms)?;
-                            cx.notify();
-                            Ok(())
-                        })
-                        .map_err(|e| e.to_string())
-                        .and_then(|inner| inner),
+                    ProbeCommand::ReleaseSynthetic => match this.update(cx, |view, cx| -> Result<(), String> {
+                        let command = synthetic_release_command(
+                            view.source_mode.session_source(),
+                            view.preview_is_paused(),
+                        )?;
+                        let accumulation_ms = match view.preferences.lock() {
+                            Ok(preferences) => preferences.accumulation_ms(),
+                            Err(error) => {
+                                return Err(format!("Preferences are unavailable: {error}"));
+                            }
+                        };
+                        view.supervisor
+                            .command(command, String::new(), accumulation_ms)?;
+                        cx.notify();
+                        Ok(())
+                    }) {
+                        Ok(inner) => inner,
+                        Err(error) => Err(error.to_string()),
+                    },
                     ProbeCommand::StartCamera => this
                         .update(cx, |view, cx| -> Result<(), String> {
                             view.start_camera(cx);

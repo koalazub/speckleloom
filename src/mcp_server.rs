@@ -382,19 +382,22 @@ impl ServerHandler for PropheseeMcpServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let call = BridgeToolCall::parse(&request.name, None).map_err(|error| {
-            let (code, message) = match error {
-                BridgeIntentError::UnknownTool => (
-                    ErrorCode::METHOD_NOT_FOUND,
-                    format!("unknown tool: {}", request.name),
-                ),
-                BridgeIntentError::UnexpectedDestination
-                | BridgeIntentError::InvalidDestination { .. } => {
-                    (ErrorCode::INVALID_PARAMS, error.to_string())
-                }
-            };
-            McpError::new(code, message, None)
-        })?;
+        let call = match BridgeToolCall::parse(&request.name, None) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let (code, message) = match error {
+                    BridgeIntentError::UnknownTool => (
+                        ErrorCode::METHOD_NOT_FOUND,
+                        format!("unknown tool: {}", request.name),
+                    ),
+                    BridgeIntentError::UnexpectedDestination
+                    | BridgeIntentError::InvalidDestination { .. } => {
+                        (ErrorCode::INVALID_PARAMS, error.to_string())
+                    }
+                };
+                return Err(McpError::new(code, message, None));
+            }
+        };
         let result = match call {
             BridgeToolCall::Read(tool) => match self.bridge.request_tool(tool).await {
                 Ok(section) => CallToolResult::structured(section),

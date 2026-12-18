@@ -454,7 +454,7 @@ impl NativeRerun {
         let input = Arc::new(RerunInput::new());
         let worker_input = input.clone();
         let worker_status = status.clone();
-        let worker = thread::Builder::new()
+        let worker = match thread::Builder::new()
             .name(format!("native-rerun-{generation}"))
             .spawn(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
@@ -479,8 +479,12 @@ impl NativeRerun {
                 }
                 worker_status.mark_finished();
                 (worker_status.wake)();
-            })
-            .map_err(|error| format!("cannot start native Rerun worker: {error}"))?;
+            }) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                return Err(format!("cannot start native Rerun worker: {error}"));
+            }
+        };
         Ok(Self {
             input,
             status,
@@ -670,7 +674,7 @@ impl ViewerOwner {
         let worker_failure = Arc::clone(&failure);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_stop = Arc::clone(&stop);
-        let worker = thread::Builder::new().name("native-rerun-viewer-owner".into()).spawn(move || {
+        let worker = match thread::Builder::new().name("native-rerun-viewer-owner".into()).spawn(move || {
             loop {
                 let presence = viewer.presence();
                 let reported = match presence {
@@ -732,7 +736,12 @@ impl ViewerOwner {
             if let Err(error) = viewer.stop() {
                 fail(&status, error.into());
             }
-        }).map_err(|error| format!("cannot start owned viewer cleanup: {error}"))?;
+        }) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                return Err(format!("cannot start owned viewer cleanup: {error}"));
+            }
+        };
         Ok(Self {
             port,
             failure,

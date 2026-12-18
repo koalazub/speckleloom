@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::MutexGuard;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayRequestKind {
@@ -142,11 +143,12 @@ impl Supervisor {
             _ => ReplayRequestKind::Analysis,
         };
         let bytes = crate::replay_analysis_wire::encode_request(&request)?;
-        let mut request_state = self
-            .replay
-            .request
-            .lock()
-            .map_err(|error| format!("replay request state is unavailable: {error}"))?;
+        let mut request_state = match self.replay.request.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Err(format!("replay request state is unavailable: {error}"));
+            }
+        };
         if request_state.generation != request.generation.0 {
             *request_state = ReplayRequestState {
                 generation: request.generation.0,
@@ -159,12 +161,14 @@ impl Supervisor {
         if request.request_id.0 == 0 || request.request_id.0 <= request_state.last_request_id {
             return Err("replay-analysis request ID is stale or non-monotonic".into());
         }
-        let sender = self
-            .control
-            .lock()
-            .map_err(|error| format!("capture control is unavailable: {error}"))?
-            .clone()
-            .ok_or_else(|| "capture is not active".to_owned())?;
+        let sender = match self.control.lock() {
+            Ok(guard) => guard
+                .clone()
+                .ok_or_else(|| "capture is not active".to_owned())?,
+            Err(error) => {
+                return Err(format!("capture control is unavailable: {error}"));
+            }
+        };
         sender
             .try_send(Control::ReplayAnalysis(
                 bytes,
@@ -192,11 +196,12 @@ impl Supervisor {
         {
             return Err("clip export cancellation requires an active replay source".into());
         }
-        let request_state = self
-            .replay
-            .request
-            .lock()
-            .map_err(|error| format!("replay request state is unavailable: {error}"))?;
+        let request_state = match self.replay.request.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Err(format!("replay request state is unavailable: {error}"));
+            }
+        };
         let awaiting_export = ReplayRequestPhase::Awaiting {
             generation: request.generation.0,
             request_id: request.export_request_id.0,
@@ -206,12 +211,14 @@ impl Supervisor {
             return Err("clip export cancellation request is stale".into());
         }
         let bytes = crate::replay_analysis_wire::encode_cancel(&request)?;
-        let sender = self
-            .control
-            .lock()
-            .map_err(|error| format!("capture control is unavailable: {error}"))?
-            .clone()
-            .ok_or_else(|| "capture is not active".to_owned())?;
+        let sender = match self.control.lock() {
+            Ok(guard) => guard
+                .clone()
+                .ok_or_else(|| "capture is not active".to_owned())?,
+            Err(error) => {
+                return Err(format!("capture control is unavailable: {error}"));
+            }
+        };
         sender
             .try_send(Control::ReplayExportCancel(
                 bytes,

@@ -820,16 +820,20 @@ pub fn accept_hot_pixel_baseline_report(
 
 impl Supervisor {
     pub fn start_hot_pixel_baseline(&self) -> Result<u64, String> {
-        let sender = self
-            .control
-            .lock()
-            .map_err(|error| format!("capture control is unavailable: {error}"))?
-            .clone()
-            .ok_or_else(|| "capture is not active".to_owned())?;
-        let mut active = self
-            .inner
-            .lock()
-            .map_err(|error| format!("capture state is unavailable: {error}"))?;
+        let sender = match self.control.lock() {
+            Ok(guard) => guard
+                .clone()
+                .ok_or_else(|| "capture is not active".to_owned())?,
+            Err(error) => {
+                return Err(format!("capture control is unavailable: {error}"));
+            }
+        };
+        let mut active = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Err(format!("capture state is unavailable: {error}"));
+            }
+        };
         if active.source != Some(capture_protocol::Source::Camera)
             || active.phase != Phase::Running
             || !active.camera_ready
@@ -868,16 +872,20 @@ impl Supervisor {
     }
 
     pub fn stop_hot_pixel_baseline(&self) -> Result<u64, String> {
-        let sender = self
-            .control
-            .lock()
-            .map_err(|error| format!("capture control is unavailable: {error}"))?
-            .clone()
-            .ok_or_else(|| "capture is not active".to_owned())?;
-        let mut active = self
-            .inner
-            .lock()
-            .map_err(|error| format!("capture state is unavailable: {error}"))?;
+        let sender = match self.control.lock() {
+            Ok(guard) => guard
+                .clone()
+                .ok_or_else(|| "capture is not active".to_owned())?,
+            Err(error) => {
+                return Err(format!("capture control is unavailable: {error}"));
+            }
+        };
+        let mut active = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Err(format!("capture state is unavailable: {error}"));
+            }
+        };
         let mut next = active.hot_pixel.clone();
         let generation = next
             .request_stop()

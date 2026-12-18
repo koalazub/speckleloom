@@ -611,12 +611,13 @@ impl Supervisor {
         if recording_destination_matches(recorded_path, Some(context.destination.as_str())) {
             return Err("Choose a new recording destination; this path was already used.".into());
         }
-        if self
-            .control
-            .lock()
-            .map_err(|error| format!("capture control is unavailable: {error}"))?
-            .is_none()
-        {
+        let control_is_inactive = match self.control.lock() {
+            Ok(guard) => guard.is_none(),
+            Err(error) => {
+                return Err(format!("capture control is unavailable: {error}"));
+            }
+        };
+        if control_is_inactive {
             return Err("capture is not active".into());
         }
         let needs_calibration =

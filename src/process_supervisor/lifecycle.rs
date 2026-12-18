@@ -434,16 +434,20 @@ impl Supervisor {
         }
         .map_err(|error| error.to_string())?;
         let request = (state.session_generation, state.request_id);
-        let sender = self
-            .control
-            .lock()
-            .map_err(|error| format!("capture control is unavailable: {error}"))?
-            .clone()
-            .ok_or_else(|| "capture is not active".to_owned())?;
-        let mut active = self
-            .inner
-            .lock()
-            .map_err(|error| format!("capture state is unavailable: {error}"))?;
+        let sender = match self.control.lock() {
+            Ok(guard) => guard
+                .clone()
+                .ok_or_else(|| "capture is not active".to_owned())?,
+            Err(error) => {
+                return Err(format!("capture control is unavailable: {error}"));
+            }
+        };
+        let mut active = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Err(format!("capture state is unavailable: {error}"));
+            }
+        };
         if active.pending_configuration_request.is_some()
             || active.configuration_state.as_ref() != Some(current)
             || active.source != snapshot.source
@@ -537,10 +541,12 @@ impl Supervisor {
         if path.len() > 4096 {
             return Err("capture command path exceeds 4096 bytes".into());
         }
-        let guard = self
-            .control
-            .lock()
-            .map_err(|error| format!("capture control is unavailable: {error}"))?;
+        let guard = match self.control.lock() {
+            Ok(locked) => locked,
+            Err(error) => {
+                return Err(format!("capture control is unavailable: {error}"));
+            }
+        };
         let sender = guard
             .as_ref()
             .ok_or_else(|| "capture is not active".to_owned())?;
@@ -566,10 +572,12 @@ impl Supervisor {
 
     pub fn update_recording_context(&self, context: RecordingContext) -> Result<(), String> {
         context.validate()?;
-        let mut snapshot = self
-            .inner
-            .lock()
-            .map_err(|error| format!("snapshot state lock is unavailable: {error}"))?;
+        let mut snapshot = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Err(format!("snapshot state lock is unavailable: {error}"));
+            }
+        };
         if snapshot.recording_context_locked
             || (matches!(snapshot.phase, Phase::Running | Phase::Stopping)
                 && recording_locked(&snapshot))
@@ -614,13 +622,15 @@ impl Supervisor {
         expected_bench_generation: Option<u64>,
     ) -> Result<(), String> {
         self.flush_pending_bench_setup();
-        validate_recording_start_snapshot(
-            &self
-                .inner
-                .lock()
-                .map_err(|error| format!("snapshot state lock is unavailable: {error}"))?
-                .clone(),
-        )?;
+        {
+            let snapshot = match self.inner.lock() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    return Err(format!("snapshot state lock is unavailable: {error}"));
+                }
+            };
+            validate_recording_start_snapshot(&snapshot.clone())?;
+        }
         if self.bench_displays_required() {
             let bench = self.bench_state();
             if self.bench_display_gate(true, &bench).is_err() {
@@ -662,10 +672,12 @@ impl Supervisor {
                 &bench,
             )?;
         }
-        let mut snapshot = self
-            .inner
-            .lock()
-            .map_err(|error| format!("snapshot state lock is unavailable: {error}"))?;
+        let mut snapshot = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Err(format!("snapshot state lock is unavailable: {error}"));
+            }
+        };
         validate_recording_start_snapshot(&snapshot)?;
         if expected_context.is_some_and(|context| snapshot.recording_context != *context) {
             return Err(
@@ -685,12 +697,12 @@ impl Supervisor {
             accumulation_ms,
             &snapshot.recording_context,
         )?;
-        let sender = self
-            .control
-            .lock()
-            .map_err(|error| format!("capture control is unavailable: {error}"))?
-            .clone()
-            .ok_or("capture is not active")?;
+        let sender = match self.control.lock() {
+            Ok(guard) => guard.clone().ok_or("capture is not active")?,
+            Err(error) => {
+                return Err(format!("capture control is unavailable: {error}"));
+            }
+        };
         sender
             .try_send(Control::StartRecording(bytes))
             .map_err(|error| match error {

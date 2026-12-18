@@ -40,12 +40,15 @@ fn parse_uuid(value: &str) -> Result<[u8; 16]> {
                 "UUID hexadecimal pair is out of range",
             )
         })?;
-        *byte = u8::from_str_radix(pair, 16).map_err(|error| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                format!("UUID contains a non-hexadecimal pair: {error}"),
-            )
-        })?;
+        *byte = match u8::from_str_radix(pair, 16) {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("UUID contains a non-hexadecimal pair: {error}"),
+                ));
+            }
+        };
     }
     Ok(bytes)
 }

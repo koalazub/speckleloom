@@ -151,11 +151,12 @@ impl SettingsStorage for SettingsFileStorage<'_> {
 }
 
 fn write_rendered_settings<S: SettingsStorage>(storage: &S, body: &str) -> Result<(), String> {
-    storage.write_atomic(body).map_err(|error| match error {
-        SettingsStorageError::Read { source } | SettingsStorageError::Write { source } => {
-            source.to_string()
+    match storage.write_atomic(body) {
+        Ok(()) => Ok(()),
+        Err(SettingsStorageError::Read { source } | SettingsStorageError::Write { source }) => {
+            Err(source.to_string())
         }
-    })
+    }
 }
 
 #[derive(Clone)]
@@ -1041,19 +1042,21 @@ impl Settings {
     }
 
     fn lock_save() -> Result<std::sync::MutexGuard<'static, ()>, String> {
-        SAVE_LOCK.get_or_init(|| Mutex::new(())).lock().map_err(|error| {
-            format!(
+        match SAVE_LOCK.get_or_init(|| Mutex::new(())).lock() {
+            Ok(guard) => Ok(guard),
+            Err(error) => Err(format!(
                 "Settings save lock is poisoned. Restart Prophesee Capture, then try again: {error}"
-            )
-        })
+            )),
+        }
     }
 
     fn lock_shared(shared: &Arc<Mutex<Self>>) -> Result<std::sync::MutexGuard<'_, Self>, String> {
-        shared.lock().map_err(|error| {
-            format!(
+        match shared.lock() {
+            Ok(guard) => Ok(guard),
+            Err(error) => Err(format!(
                 "Settings state lock is poisoned. Restart Prophesee Capture, then try again: {error}"
-            )
-        })
+            )),
+        }
     }
 
     pub(crate) fn save_shared_to(shared: &Arc<Mutex<Self>>, path: &Path) -> Result<(), String> {

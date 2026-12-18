@@ -137,12 +137,9 @@ pub(super) fn frame_header(payload_len: usize) -> Result<[u8; 4], BridgeError> {
             "bridge frame length {payload_len} exceeds the {MAX_BRIDGE_MESSAGE_BYTES} byte bound"
         )));
     }
-    let len = u32::try_from(payload_len).map_err(|source| {
-        BridgeError::protocol_source(
-            format!("bridge frame length {payload_len} is too large"),
-            source,
-        )
-    })?;
+    let context = format!("bridge frame length {payload_len} is too large");
+    let len = u32::try_from(payload_len)
+        .map_err(|source| BridgeError::protocol_source(context, source))?;
     Ok(len.to_le_bytes())
 }
 
@@ -246,9 +243,8 @@ pub(super) fn section_value(
         BridgeTool::Replay => serde_json::to_value(&snapshot.replay),
         BridgeTool::HotPixel => serde_json::to_value(&snapshot.hot_pixel),
     };
-    value.map_err(|source| {
-        BridgeError::protocol_source(format!("encode bridge section for {tool:?}"), source)
-    })
+    let context = format!("encode bridge section for {tool:?}");
+    value.map_err(|source| BridgeError::protocol_source(context, source))
 }
 
 #[cfg(test)]
