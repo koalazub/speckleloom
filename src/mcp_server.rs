@@ -2,9 +2,7 @@ mod bridge_protocol;
 
 use crate::agent_bridge::{BridgeCommand, BridgeMessage, BridgeTool, socket_path_from_env};
 use app_service_core::ServiceCommand;
-use app_service_core::bridge::{
-    BridgeIntentError, BridgeReadTool, BridgeToolCall, BridgeToolKind,
-};
+use app_service_core::bridge::{BridgeIntentError, BridgeReadTool, BridgeToolCall, BridgeToolKind};
 use bridge_protocol::{
     BridgeCommandReply, BridgeError, command_reply, decode_command_response, decode_response,
     decode_tool_response, encode_request, frame_header, response_payload_len, section_value,
@@ -500,8 +498,6 @@ impl ServerHandler for PropheseeMcpServer {
 mod tests {
     use super::bridge_protocol::{frame_header, section_value};
     use super::*;
-    use app_service_core::ServiceCommand;
-    use app_service_core::bridge::{BridgeReadTool, BridgeToolKind};
     use crate::agent_bridge::{
         BridgeAcquisitionSnapshot, BridgeAppSnapshot, BridgeBenchSnapshot, BridgeCommandOutcome,
         BridgeConfigurationSnapshot, BridgeHotPixelCalibrationStatus,
@@ -511,6 +507,8 @@ mod tests {
         BridgeRecordingSnapshot, BridgeReplaySnapshot, BridgeSnapshot, BridgeSnapshotEnvelope,
         BridgeSource, BridgeValueOrigin, BridgeVisualizationPhase, BridgeVisualizationSnapshot,
     };
+    use app_service_core::ServiceCommand;
+    use app_service_core::bridge::{BridgeReadTool, BridgeToolKind};
     use serde_json::json;
     use std::collections::BTreeSet;
     use std::io::{Read, Write};
@@ -911,12 +909,7 @@ mod tests {
             assert_eq!(result.is_error, Some(false), "{}", read_tool.name());
             let expected = section_value(&envelope, BridgeTool::from_core(read_tool))
                 .expect("expected read tool section");
-            assert_eq!(
-                tool_result_value(&result),
-                expected,
-                "{}",
-                read_tool.name()
-            );
+            assert_eq!(tool_result_value(&result), expected, "{}", read_tool.name());
             if read_tool == BridgeReadTool::Snapshot {
                 assert_eq!(tool_result_value(&result)["stale"], json!(true));
             }

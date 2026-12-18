@@ -625,8 +625,7 @@ impl ReplayIndexHeader {
                 actual: version,
             });
         }
-        let header_bytes =
-            read_u32_le(bytes, 12).ok_or(ArtifactViolation::ReplayIndexTruncated)?;
+        let header_bytes = read_u32_le(bytes, 12).ok_or(ArtifactViolation::ReplayIndexTruncated)?;
         if header_bytes as usize != REPLAY_INDEX_HEADER_BYTES {
             return Err(ArtifactViolation::ReplayIndexHeaderLengthMismatch {
                 expected: REPLAY_INDEX_HEADER_BYTES,
@@ -636,16 +635,13 @@ impl ReplayIndexHeader {
         let header = Self {
             version,
             header_bytes,
-            source_size: read_u64_le(bytes, 16)
-                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            source_size: read_u64_le(bytes, 16).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
             source_mtime_ns: read_u64_le(bytes, 24)
                 .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
             source_ctime_ns: read_u64_le(bytes, 32)
                 .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
-            source_device: read_u64_le(bytes, 40)
-                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
-            source_inode: read_u64_le(bytes, 48)
-                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            source_device: read_u64_le(bytes, 40).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            source_inode: read_u64_le(bytes, 48).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
             data_end_offset: read_u64_le(bytes, 56)
                 .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
             declared_crc: read_u32_le(bytes, 64).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
@@ -655,12 +651,9 @@ impl ReplayIndexHeader {
                 .ok_or(ArtifactViolation::ReplayIndexTruncated)?
                 != 0,
             chunk_count: read_u32_le(bytes, 76).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
-            entry_count: read_u64_le(bytes, 80)
-                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
-            message_count: read_u64_le(bytes, 88)
-                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
-            event_count: read_u64_le(bytes, 96)
-                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            entry_count: read_u64_le(bytes, 80).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            message_count: read_u64_le(bytes, 88).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            event_count: read_u64_le(bytes, 96).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
             trigger_count: read_u64_le(bytes, 104)
                 .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
             sensor_start_us: read_u64_le(bytes, 112)

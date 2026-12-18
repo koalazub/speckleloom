@@ -784,15 +784,9 @@ fn create_marker_copy(vfs: &mut Vfs, path: &VfsPath) -> Result<(), StorageError>
         Ok(())
     };
     let close_result = vfs.close(handle);
-    if let Err(error) = write_result {
-        return Err(error);
-    }
-    if let Err(error) = flush_result {
-        return Err(error);
-    }
-    if let Err(error) = sync_result {
-        return Err(error);
-    }
+    write_result?;
+    flush_result?;
+    sync_result?;
     close_result
 }
 

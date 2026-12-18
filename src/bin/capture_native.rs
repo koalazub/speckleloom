@@ -88,7 +88,7 @@ use native_recording::NativeRecorder;
 #[cfg(test)]
 use native_stream_types::{NativeBatch, NativeDeviceInfo};
 #[cfg(test)]
-use output::{OutputBus, OutputItem, diagnostics_packet};
+use output::{OutputBus, diagnostics_packet};
 #[cfg(test)]
 use preview::preview_worker;
 #[cfg(test)]

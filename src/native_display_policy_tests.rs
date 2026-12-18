@@ -390,7 +390,7 @@ fn configuration_state() -> crate::configuration::ConfigurationState {
 }
 
 struct PreviewHarness {
-    input: Arc<native_preview::LatestSlot<crate::preview::PreviewInput>>,
+    input: Arc<crate::preview::LatestSlot<crate::preview::PreviewInput>>,
     stats: Arc<Mutex<crate::StreamStats>>,
     bus: Arc<crate::OutputBus>,
     wake: mpsc::Receiver<()>,
@@ -399,7 +399,7 @@ struct PreviewHarness {
 
 impl PreviewHarness {
     fn new() -> Self {
-        let input = Arc::new(native_preview::LatestSlot::new());
+        let input = Arc::new(crate::preview::LatestSlot::new());
         let stats = Arc::new(Mutex::new(crate::StreamStats::default()));
         let bus = Arc::new(crate::OutputBus::default());
         let (sender, wake) = mpsc::sync_channel(16);

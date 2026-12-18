@@ -168,9 +168,7 @@ impl BridgeReadTool {
             Self::Recording => {
                 "Recording state and health. A recording is finalized only after flush, MCAP finalization, sync and close complete; an accepted stop request is not yet finalized."
             }
-            Self::Preview => {
-                "Preview state including pause state and latest frame sequence."
-            }
+            Self::Preview => "Preview state including pause state and latest frame sequence.",
             Self::Piezo => {
                 "Latest piezo/contact sample as uncalibrated pin millivolts on the piezo device clock, not sensor aligned and not calibrated force or contact timing; null when no sample is available."
             }
@@ -258,12 +256,8 @@ impl BridgeToolKind {
             Self::Write(ServiceCommand::ResumePreview) => {
                 "Resume live preview rendering after pause_preview."
             }
-            Self::Write(ServiceCommand::StartRerunStream) => {
-                "Start the derived Rerun stream view."
-            }
-            Self::Write(ServiceCommand::StopRerunStream) => {
-                "Stop the derived Rerun stream view."
-            }
+            Self::Write(ServiceCommand::StartRerunStream) => "Start the derived Rerun stream view.",
+            Self::Write(ServiceCommand::StopRerunStream) => "Stop the derived Rerun stream view.",
             Self::Write(ServiceCommand::StartRecording) => {
                 "Start recording through the supervisor recording gate."
             }
@@ -703,10 +697,7 @@ mod tests {
             "start_recording",
             "stop_recording",
         ];
-        assert_eq!(
-            BridgeToolKind::ALL.map(|kind| kind.name()),
-            expected_names
-        );
+        assert_eq!(BridgeToolKind::ALL.map(|kind| kind.name()), expected_names);
         let mut names = std::collections::BTreeSet::new();
         for kind in BridgeToolKind::ALL {
             let name = kind.name();

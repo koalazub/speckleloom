@@ -1013,8 +1013,8 @@ fn cleanup_failed_output(output: &Path, primary: ReplayIndexError) -> ReplayInde
         }),
     };
     if cleanup_error.is_none()
-        && let Err(source) = File::open(replay_index_parent(output))
-            .and_then(|directory| directory.sync_all())
+        && let Err(source) =
+            File::open(replay_index_parent(output)).and_then(|directory| directory.sync_all())
     {
         cleanup_error = Some(ReplayIndexError::CleanupDirectory { source });
     }

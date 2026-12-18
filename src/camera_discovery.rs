@@ -1,7 +1,8 @@
 use crate::ui_design;
+#[cfg(test)]
+use native_acquisition::CameraAmbiguityResolutionError;
 use native_acquisition::{
-    CameraAmbiguityResolutionError, CameraConnection, CameraIdentity as CoreCameraIdentity,
-    CameraModelId as CoreCameraModelId,
+    CameraConnection, CameraIdentity as CoreCameraIdentity, CameraModelId as CoreCameraModelId,
     CameraOpenErrorKind as CoreCameraOpenErrorKind, CameraOpenFailure, CameraProbeOutcome,
     CameraReconcileAction, CameraReconcileTrigger, CameraReconciler,
     CameraSelector as CoreCameraSelector, CameraSerial as CoreCameraSerial,
@@ -56,7 +57,11 @@ fn core_speed(speed: CameraUsbSpeed) -> CoreCameraUsbSpeed {
     }
 }
 
-fn core_selector_from_serial(serial: &CameraSerial, bus_number: u8, address: u8) -> CoreCameraSelector {
+fn core_selector_from_serial(
+    serial: &CameraSerial,
+    bus_number: u8,
+    address: u8,
+) -> CoreCameraSelector {
     match serial {
         CameraSerial::Known(serial) => CoreCameraSelector::Serial(serial.clone()),
         CameraSerial::Unavailable => CoreCameraSelector::UsbLocation {
@@ -113,7 +118,9 @@ fn core_enumerated_camera(camera: &DiscoveredCamera) -> CoreEnumeratedCamera {
 
 fn core_discovery_error(error: &CameraDiscoveryError) -> native_acquisition::CameraDiscoveryError {
     match error {
-        CameraDiscoveryError::Usb(message) => native_acquisition::CameraDiscoveryError::Usb(message.clone()),
+        CameraDiscoveryError::Usb(message) => {
+            native_acquisition::CameraDiscoveryError::Usb(message.clone())
+        }
         CameraDiscoveryError::DuplicateIdentity(identity) => {
             native_acquisition::CameraDiscoveryError::DuplicateIdentity(
                 core_identity_from_identity(identity),
@@ -657,10 +664,12 @@ impl CameraDiscovery {
         }
     }
 
+    #[cfg(test)]
     pub fn reconciliation_connection(&self) -> &CameraConnection {
         self.reconciler.connection()
     }
 
+    #[cfg(test)]
     pub fn ambiguous_candidates(&self) -> Option<(ReconcileGeneration, Vec<CoreCameraIdentity>)> {
         match self.reconciler.connection() {
             CameraConnection::Ambiguous {
@@ -671,6 +680,7 @@ impl CameraDiscovery {
         }
     }
 
+    #[cfg(test)]
     pub fn resolve_camera_ambiguity(
         &mut self,
         generation: ReconcileGeneration,
@@ -678,7 +688,9 @@ impl CameraDiscovery {
         now: Instant,
     ) -> Result<CameraReconcileAction, CameraAmbiguityResolutionError> {
         let mono = self.mono_time(now);
-        let action = self.reconciler.resolve_ambiguity(generation, identity, mono)?;
+        let action = self
+            .reconciler
+            .resolve_ambiguity(generation, identity, mono)?;
         self.apply_reconcile_action(&action);
         Ok(action)
     }
@@ -832,7 +844,7 @@ impl CameraDiscovery {
             .unwrap_or_else(|| "prophesee".to_owned());
         let enumerated = cameras
             .iter()
-            .map(|camera| core_enumerated_camera(*camera))
+            .map(|camera| core_enumerated_camera(camera))
             .collect();
         let action = self.reconciler.complete_probe(
             generation,
@@ -967,12 +979,9 @@ impl CameraDiscovery {
         self.state_revision = self.state_revision.wrapping_add(1);
         if let Some(core_generation) = self.reconciler.pending_probe() {
             let mono = self.mono_time(Instant::now());
-            let action = self.reconciler.complete_probe(
-                core_generation,
-                core_outcome,
-                mono,
-                &provider,
-            );
+            let action =
+                self.reconciler
+                    .complete_probe(core_generation, core_outcome, mono, &provider);
             self.apply_reconcile_action(&action);
         }
         true
@@ -1085,7 +1094,9 @@ impl CameraDiscovery {
                 identity,
                 ..
             } if self.opening_announced == Some(generation.sequence())
-                && self.opening_deadline.is_some_and(|deadline| now >= deadline) =>
+                && self
+                    .opening_deadline
+                    .is_some_and(|deadline| now >= deadline) =>
             {
                 Some(identity.clone())
             }
@@ -1124,10 +1135,7 @@ impl CameraDiscovery {
                     return AutoConnectDecision::Idle;
                 }
                 if let Some(reason) = availability.busy_reason(CameraConnectScope::Auto) {
-                    let notice = CameraAttachNotice {
-                        camera,
-                        reason,
-                    };
+                    let notice = CameraAttachNotice { camera, reason };
                     self.prompt = Some(notice.clone());
                     self.scheduled_wake = None;
                     return AutoConnectDecision::Prompt(notice);
@@ -1588,7 +1596,11 @@ mod tests {
             discovery.update_auto_connect(CameraAvailability::default()),
             AutoConnectDecision::Idle
         );
-        probe_result(&mut discovery, CameraDiscoveryOrigin::Startup, Ok(Vec::new()));
+        probe_result(
+            &mut discovery,
+            CameraDiscoveryOrigin::Startup,
+            Ok(Vec::new()),
+        );
         assert_eq!(
             discovery.update_auto_connect(CameraAvailability::default()),
             AutoConnectDecision::Idle
@@ -1707,7 +1719,11 @@ mod tests {
             discovery.update_auto_connect(CameraAvailability::default()),
             AutoConnectDecision::Connect(_)
         ));
-        probe_result(&mut discovery, CameraDiscoveryOrigin::Startup, Ok(Vec::new()));
+        probe_result(
+            &mut discovery,
+            CameraDiscoveryOrigin::Startup,
+            Ok(Vec::new()),
+        );
         assert_eq!(
             discovery.update_auto_connect(CameraAvailability::default()),
             AutoConnectDecision::Idle
@@ -2018,9 +2034,7 @@ mod tests {
             ),
             AutoConnectDecision::Connect(attached)
         );
-        assert!(
-            discovery.connecting_auto_connect_generation().unwrap() > first_generation
-        );
+        assert!(discovery.connecting_auto_connect_generation().unwrap() > first_generation);
     }
 
     #[test]
@@ -2158,10 +2172,7 @@ mod tests {
         ));
         let (_, first_deadline) = discovery.retry_deadline().expect("retry failure");
         assert_eq!(
-            discovery.update_auto_connect_at(
-                CameraAvailability::PreviewSession,
-                first_deadline
-            ),
+            discovery.update_auto_connect_at(CameraAvailability::PreviewSession, first_deadline),
             AutoConnectDecision::Idle
         );
         let (_, rescheduled) = discovery.retry_deadline().expect("retry rescheduled");
@@ -2253,18 +2264,14 @@ mod tests {
         );
         assert!(matches!(
             discovery.reconciliation_connection(),
-            CameraConnection::Opening { identity, .. } if identity == candidates[0]
+            CameraConnection::Opening { identity, .. } if *identity == candidates[0]
         ));
         assert_eq!(
             discovery.update_auto_connect_at(CameraAvailability::default(), now),
             AutoConnectDecision::Connect(first)
         );
         assert_eq!(
-            discovery.resolve_camera_ambiguity(
-                generation,
-                core_identity_from_camera(&second),
-                now
-            ),
+            discovery.resolve_camera_ambiguity(generation, core_identity_from_camera(&second), now),
             Err(CameraAmbiguityResolutionError::NotAmbiguous)
         );
     }
@@ -2297,10 +2304,7 @@ mod tests {
         let connecting = discovery.connecting_auto_connect_generation().unwrap();
         let mono_start = discovery.mono_time(start);
         let trigger = core.trigger(CameraReconcileTrigger::Startup, mono_start);
-        assert!(matches!(
-            trigger,
-            CameraReconcileAction::Enumerate { .. }
-        ));
+        assert!(matches!(trigger, CameraReconcileAction::Enumerate { .. }));
         let pending = core.pending_probe().unwrap();
         let retry_action = core.complete_probe(
             pending,
@@ -2366,8 +2370,7 @@ mod tests {
             discovery.reconciliation_connection(),
             CameraConnection::Open { .. }
         ));
-        let revalidation = discovery
-            .mono_time(retry_deadline + Duration::from_secs(1));
+        let revalidation = discovery.mono_time(retry_deadline + Duration::from_secs(1));
         let closed = core.trigger(CameraReconcileTrigger::HotplugDetach, revalidation);
         assert!(matches!(closed, CameraReconcileAction::CloseCurrent { .. }));
         let adapter_closed = discovery.reconcile_topology_trigger(

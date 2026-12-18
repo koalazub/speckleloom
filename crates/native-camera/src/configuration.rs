@@ -6,13 +6,13 @@ use std::{
 use capture_protocol_core::wire;
 use native_acquisition::{
     CameraConfigurationCallStatus, CameraConfigurationDecision, CameraConfigurationRuntime,
-    CameraConfigurationSubmission, CameraConfigurationTicket, ConfigurationState,
-    PendingSensorConfiguration, SensorCall, pending_state,
+    CameraConfigurationSubmission, ConfigurationState, PendingSensorConfiguration, SensorCall,
+    pending_state,
 };
 
 use crate::{
     NativeConfigurationCall, NativeConfigurationCallStatus, NativeConfigurationError,
-    NativeConfigurationQueueSender, NativeConfigurationSubmission,
+    NativeConfigurationQueueSender, NativeConfigurationSubmission, NativeConfigurationTicket,
     NativeConfigurationValidationError, NativeSensorConfiguration,
 };
 
@@ -23,15 +23,12 @@ fn initial_state_from_configuration(
 ) -> Result<ConfigurationState, NativeConfigurationValidationError> {
     sensor.validate()?;
     let application = sensor.to_application_configuration();
-    let mut state = native_acquisition::initial_state_from_sensor(
-        &application,
-        generation.max(1),
-        50,
-        120,
-    )
-    .map_err(|_| NativeConfigurationValidationError::UnsupportedClock {
-        clock: wire::ClockValue::Internal,
-    })?;
+    let mut state =
+        native_acquisition::initial_state_from_sensor(&application, generation.max(1), 50, 120)
+            .ok()
+            .ok_or(NativeConfigurationValidationError::UnsupportedClock {
+                clock: wire::ClockValue::Internal,
+            })?;
     state.request_id = request_id.max(1);
     Ok(state)
 }
@@ -65,11 +62,7 @@ impl ConfigurationSession {
     ) -> Result<Self, NativeConfigurationValidationError> {
         let mut runtime = CameraConfigurationRuntime::new();
         if let Some(configuration) = initial_configuration {
-            runtime.replace(initial_state_from_configuration(
-                &configuration,
-                1,
-                1,
-            )?);
+            runtime.replace(initial_state_from_configuration(&configuration, 1, 1)?);
         }
         Ok(Self {
             sender,
@@ -182,9 +175,7 @@ impl ConfigurationSession {
             .runtime
             .state()
             .is_some_and(|state| state.apply_status == wire::ApplyStatus::Failed);
-        if self.runtime.pending_sensor.is_pending()
-            || self.runtime.is_quarantined()
-            || state_failed
+        if self.runtime.pending_sensor.is_pending() || self.runtime.is_quarantined() || state_failed
         {
             return Err(NativeConfigurationError::CallOutstanding);
         }
@@ -228,12 +219,12 @@ impl ConfigurationSession {
         let pending = self.runtime.pending_sensor.pending()?;
         let ticket = pending.ticket;
         self.deadline = None;
-        let outcome = self.runtime.reconcile_submission(Ok(Some(
-            CameraConfigurationSubmission {
+        let outcome = self
+            .runtime
+            .reconcile_submission(Ok(Some(CameraConfigurationSubmission {
                 ticket,
                 status: CameraConfigurationCallStatus::NotificationLost,
-            },
-        )));
+            })));
         match outcome {
             Ok(Some(_)) => {
                 let _ = self.runtime.take_reconciled_response();
@@ -251,12 +242,12 @@ impl ConfigurationSession {
     ) -> Result<Option<NativeConfigurationSubmission>, NativeConfigurationError> {
         match self.submissions.try_recv() {
             Ok(ticket) => {
-                let outcome = self
-                    .runtime
-                    .reconcile_submission(Ok(Some(CameraConfigurationSubmission {
-                        ticket,
-                        status: CameraConfigurationCallStatus::DriverCallReturned,
-                    })));
+                let outcome =
+                    self.runtime
+                        .reconcile_submission(Ok(Some(CameraConfigurationSubmission {
+                            ticket,
+                            status: CameraConfigurationCallStatus::DriverCallReturned,
+                        })));
                 match outcome {
                     Ok(Some(CameraConfigurationDecision::Rejected { .. })) => {
                         Err(self.stale_completion_error(ticket))
@@ -286,7 +277,10 @@ impl ConfigurationSession {
         }
     }
 
-    fn stale_completion_error(&self, ticket: NativeConfigurationTicket) -> NativeConfigurationError {
+    fn stale_completion_error(
+        &self,
+        ticket: NativeConfigurationTicket,
+    ) -> NativeConfigurationError {
         if let Some(pending) = self.runtime.pending_sensor.pending() {
             if ticket.session_generation != pending.ticket.session_generation {
                 return NativeConfigurationError::StaleSessionGeneration;
@@ -401,10 +395,13 @@ mod tests {
             session.call_deadline(),
             Some(start + CONFIGURATION_COMPLETION_TIMEOUT)
         );
-        assert_eq!(session.call(), NativeConfigurationCall::Awaiting {
-            ticket: pending_ticket,
-            deadline: start + CONFIGURATION_COMPLETION_TIMEOUT,
-        });
+        assert_eq!(
+            session.call(),
+            NativeConfigurationCall::Awaiting {
+                ticket: pending_ticket,
+                deadline: start + CONFIGURATION_COMPLETION_TIMEOUT,
+            }
+        );
         assert!(session.recording_requires_reopen());
         assert!(!session.is_quarantined());
 

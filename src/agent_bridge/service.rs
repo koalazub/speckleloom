@@ -887,8 +887,8 @@ fn handle_connection(
                 }
             }
             BridgeMessage::Command { id, command } => {
-                let receiver = commands
-                    .enqueue_with_source(ServiceCommand::from(command), CommandSource::Mcp);
+                let receiver =
+                    commands.enqueue_with_source(ServiceCommand::from(command), CommandSource::Mcp);
                 let outcome = match receiver.recv_timeout(BRIDGE_COMMAND_TIMEOUT) {
                     Ok(outcome) => outcome,
                     Err(mpsc::RecvTimeoutError::Timeout) => BridgeCommandOutcome {

@@ -18,18 +18,18 @@ use native_acquisition::{
     HotPixelBaselineStatus, HotPixelProfileState, HotPixelRecordingEvidence, HotPixelRuntime,
     LedgerSummary, McapStorageReceipt, MonoTime, PREVIEW_SLOT_BYTES_LIMIT, PiezoDrainOutcome,
     PiezoLink, PiezoMachine, PiezoPhase, PiezoStepOutput, PreviewPipeline, PreviewRenderer,
-    PreviewSettings, PreviewWorkerOutput, RECORDING_BATCH_HANDOFF_OVERHEAD, RERUN_QUEUE_BYTES_LIMIT,
-    RawBlockReceipt, RawRecordingCompletion, RawStorageAbort, RawStorageReceipt, RawTrialPhase,
-    ReaderClock, ReaderWaiter, ReconcileGeneration, RecordEpoch, RecordingQueueCore,
-    RecordingQueueEntry, RecordingQueueLimits, RecordingStartFailureKind, RecordingStorage,
-    RecordingStorageError, RecordingStorageHandle, RecordingStorageRequest, ReplaceLatestSlot,
-    RerunCommand, RerunLifecycle, default_evk4_capabilities, hot_pixel_report_packet,
-    initial_state_from_sensor, recording_start_configuration, reopened_state_from_sensor,
+    PreviewSettings, PreviewWorkerOutput, RECORDING_BATCH_HANDOFF_OVERHEAD,
+    RERUN_QUEUE_BYTES_LIMIT, RawBlockReceipt, RawRecordingCompletion, RawStorageAbort,
+    RawStorageReceipt, RawTrialPhase, ReaderClock, ReaderWaiter, ReconcileGeneration, RecordEpoch,
+    RecordingQueueCore, RecordingQueueEntry, RecordingQueueLimits, RecordingStartFailureKind,
+    RecordingStorage, RecordingStorageError, RecordingStorageHandle, RecordingStorageRequest,
+    ReplaceLatestSlot, RerunCommand, RerunLifecycle, default_evk4_capabilities,
+    hot_pixel_report_packet, initial_state_from_sensor, recording_start_configuration,
+    reopened_state_from_sensor,
 };
 use native_stream_types::{
     EVK4_HOT_PIXEL_PROFILE, MAX_NATIVE_BATCH_EVENTS, NativeDeviceInfo, NativeDriverHealth,
-    NativeEvent, NativeTrigger, PiezoBatch, SensorGeometry, decode_piezo_batch,
-    encode_piezo_batch,
+    NativeEvent, NativeTrigger, PiezoBatch, SensorGeometry, decode_piezo_batch, encode_piezo_batch,
 };
 
 use crate::clock::SimDuration;
@@ -991,7 +991,12 @@ struct DerivedPiezoRecord {
 fn encode_raw_block_payload(batch: &CapturedBatch) -> Vec<u8> {
     let capacity = RAW_BATCH_HEADER_BYTES
         .saturating_add(batch.events.len().saturating_mul(RAW_EVENT_RECORD_BYTES))
-        .saturating_add(batch.triggers.len().saturating_mul(RAW_TRIGGER_RECORD_BYTES));
+        .saturating_add(
+            batch
+                .triggers
+                .len()
+                .saturating_mul(RAW_TRIGGER_RECORD_BYTES),
+        );
     let mut bytes = Vec::with_capacity(capacity);
     bytes.extend_from_slice(&RAW_BATCH_MAGIC);
     bytes.extend_from_slice(&batch.sensor_clock_us.to_le_bytes());
@@ -1016,22 +1021,38 @@ fn decode_raw_block_payload(payload: &[u8]) -> Result<DecodedRawBatch, Recording
     let mut cursor = RawPayloadCursor::new(payload);
     let magic = match cursor.take(4) {
         Some(value) => value,
-        None => return Err(raw_derivation_error("raw block payload header is truncated")),
+        None => {
+            return Err(raw_derivation_error(
+                "raw block payload header is truncated",
+            ));
+        }
     };
     if magic != &RAW_BATCH_MAGIC[..] {
         return Err(raw_derivation_error("raw block payload magic mismatch"));
     }
     let sensor_clock_us = match cursor.read_u64() {
         Some(value) => value,
-        None => return Err(raw_derivation_error("raw block payload sensor clock is missing")),
+        None => {
+            return Err(raw_derivation_error(
+                "raw block payload sensor clock is missing",
+            ));
+        }
     };
     let event_count = match cursor.read_u32() {
         Some(value) => value as usize,
-        None => return Err(raw_derivation_error("raw block payload event count is missing")),
+        None => {
+            return Err(raw_derivation_error(
+                "raw block payload event count is missing",
+            ));
+        }
     };
     let trigger_count = match cursor.read_u32() {
         Some(value) => value as usize,
-        None => return Err(raw_derivation_error("raw block payload trigger count is missing")),
+        None => {
+            return Err(raw_derivation_error(
+                "raw block payload trigger count is missing",
+            ));
+        }
     };
     let required = event_count
         .checked_mul(RAW_EVENT_RECORD_BYTES)
@@ -1041,7 +1062,9 @@ fn decode_raw_block_payload(payload: &[u8]) -> Result<DecodedRawBatch, Recording
                 .and_then(|trigger_bytes| bytes.checked_add(trigger_bytes))
         });
     if required != Some(cursor.remaining()) {
-        return Err(raw_derivation_error("raw block payload length does not match counts"));
+        return Err(raw_derivation_error(
+            "raw block payload length does not match counts",
+        ));
     }
     let mut events = Vec::with_capacity(event_count);
     for _ in 0..event_count {
@@ -1121,15 +1144,27 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
     }
     let name_len = match read_u16_le(bytes, 52) {
         Some(value) => value as usize,
-        None => return Err(raw_derivation_error("raw evidence source name length is missing")),
+        None => {
+            return Err(raw_derivation_error(
+                "raw evidence source name length is missing",
+            ));
+        }
     };
     let serial_len = match read_u16_le(bytes, 54) {
         Some(value) => value as usize,
-        None => return Err(raw_derivation_error("raw evidence source serial length is missing")),
+        None => {
+            return Err(raw_derivation_error(
+                "raw evidence source serial length is missing",
+            ));
+        }
     };
     let manifest_len = match read_u32_le(bytes, 56) {
         Some(value) => value as usize,
-        None => return Err(raw_derivation_error("raw evidence manifest length is missing")),
+        None => {
+            return Err(raw_derivation_error(
+                "raw evidence manifest length is missing",
+            ));
+        }
     };
     let header_len = RAW_FILE_HEADER_BYTES
         .checked_add(name_len)
@@ -1141,7 +1176,9 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
         .checked_sub(RAW_COMPLETION_RECORD_BYTES)
         .ok_or_else(|| raw_derivation_error("raw evidence completion record is missing"))?;
     if header_len > end {
-        return Err(raw_derivation_error("raw evidence header exceeds block section"));
+        return Err(raw_derivation_error(
+            "raw evidence header exceeds block section",
+        ));
     }
     let mut offset = header_len;
     let mut blocks = Vec::new();
@@ -1153,17 +1190,25 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
             .checked_add(RAW_RECORD_HEADER_BYTES)
             .ok_or_else(|| raw_derivation_error("raw evidence record offset overflows"))?;
         if header_end > end {
-            return Err(raw_derivation_error("raw evidence record header is truncated"));
+            return Err(raw_derivation_error(
+                "raw evidence record header is truncated",
+            ));
         }
         let record_header = match bytes.get(offset..header_end) {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw evidence record header is missing")),
+            None => {
+                return Err(raw_derivation_error(
+                    "raw evidence record header is missing",
+                ));
+            }
         };
         let record_magic = &record_header[0..4];
         let kind = u16::from_le_bytes([record_header[4], record_header[5]]);
         let flags = u16::from_le_bytes([record_header[6], record_header[7]]);
         if flags != 0 {
-            return Err(raw_derivation_error("raw evidence record flags are nonzero"));
+            return Err(raw_derivation_error(
+                "raw evidence record flags are nonzero",
+            ));
         }
         let body_len = u32::from_le_bytes([
             record_header[8],
@@ -1185,7 +1230,9 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
             .checked_add(RAW_RECORD_TRAILER_BYTES)
             .ok_or_else(|| raw_derivation_error("raw evidence record trailer length overflows"))?;
         if trailer_end > end {
-            return Err(raw_derivation_error("raw evidence record body is truncated"));
+            return Err(raw_derivation_error(
+                "raw evidence record body is truncated",
+            ));
         }
         let body = match bytes.get(body_start..body_end) {
             Some(value) => value,
@@ -1193,7 +1240,11 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
         };
         let trailer = match bytes.get(body_end..trailer_end) {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw evidence record trailer is missing")),
+            None => {
+                return Err(raw_derivation_error(
+                    "raw evidence record trailer is missing",
+                ));
+            }
         };
         if trailer != &RAW_RECORD_TRAILER_MAGIC[..] {
             return Err(raw_derivation_error("raw evidence record trailer mismatch"));
@@ -1268,12 +1319,16 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
                 return Err(raw_derivation_error("raw attachment checksum mismatch"));
             }
         } else {
-            return Err(raw_derivation_error("raw evidence record kind is unsupported"));
+            return Err(raw_derivation_error(
+                "raw evidence record kind is unsupported",
+            ));
         }
         offset = trailer_end;
     }
     if offset != end {
-        return Err(raw_derivation_error("raw evidence block section has trailing bytes"));
+        return Err(raw_derivation_error(
+            "raw evidence block section has trailing bytes",
+        ));
     }
     Ok(blocks)
 }
@@ -1285,7 +1340,9 @@ fn parse_piezo_spool_for_derivation(
     let mut records = Vec::new();
     while offset < bytes.len() {
         if bytes.len() - offset < 4 {
-            return Err(raw_derivation_error("piezo spool record header is truncated"));
+            return Err(raw_derivation_error(
+                "piezo spool record header is truncated",
+            ));
         }
         let length = u32::from_le_bytes([
             bytes[offset],
@@ -1335,15 +1392,15 @@ fn build_derived_mcap(
     for block in blocks {
         if !block.events.is_empty() {
             let payload = encode_native_events(&block.events);
-            let record = match encode_mcap_record(McapChannel::Events, block.log_time_unix_ns, &payload)
-            {
-                Ok(record) => record,
-                Err(_) => {
-                    return Err(raw_derivation_error(
-                        "derived MCAP event record could not be encoded",
-                    ));
-                }
-            };
+            let record =
+                match encode_mcap_record(McapChannel::Events, block.log_time_unix_ns, &payload) {
+                    Ok(record) => record,
+                    Err(_) => {
+                        return Err(raw_derivation_error(
+                            "derived MCAP event record could not be encoded",
+                        ));
+                    }
+                };
             bytes.extend_from_slice(&record);
             events_written = events_written.saturating_add(block.events.len() as u64);
         }
@@ -1366,15 +1423,18 @@ fn build_derived_mcap(
         if record.samples == 0 {
             continue;
         }
-        let mcap_record =
-            match encode_mcap_record(McapChannel::Piezo, record.log_time_unix_ns, &record.payload) {
-                Ok(value) => value,
-                Err(_) => {
-                    return Err(raw_derivation_error(
-                        "derived MCAP piezo record could not be encoded",
-                    ));
-                }
-            };
+        let mcap_record = match encode_mcap_record(
+            McapChannel::Piezo,
+            record.log_time_unix_ns,
+            &record.payload,
+        ) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(raw_derivation_error(
+                    "derived MCAP piezo record could not be encoded",
+                ));
+            }
+        };
         bytes.extend_from_slice(&mcap_record);
         piezo_samples_written = piezo_samples_written.saturating_add(record.samples);
     }
@@ -1418,10 +1478,7 @@ fn write_derived_mcap(
             Err(error) => Some(error),
             Ok(()) => match sync_result {
                 Err(error) => Some(error),
-                Ok(()) => match close_result {
-                    Err(error) => Some(error),
-                    Ok(()) => None,
-                },
+                Ok(()) => close_result.err(),
             },
         },
     };
@@ -2066,6 +2123,7 @@ pub(crate) struct AcquisitionSimulation {
     camera_retry_deadline_noops: u64,
     camera_retry_backoff_ns: u64,
     retry_attempt: u32,
+    pending_retry_fault: Option<AcquisitionFault>,
     config: CameraConfigurationRuntime,
     config_readbacks: u64,
     session_reopens: u64,
@@ -2149,6 +2207,7 @@ impl AcquisitionSimulation {
             camera_retry_deadline_noops: 0,
             camera_retry_backoff_ns: 0,
             retry_attempt: 0,
+            pending_retry_fault: None,
             config: CameraConfigurationRuntime::new(),
             config_readbacks: 0,
             session_reopens: 0,
@@ -2256,9 +2315,7 @@ impl AcquisitionSimulation {
         if let CameraConnection::RetryWait { retry_at, .. } = self.reconciler.connection() {
             let deadline_ns = (*retry_at).nanoseconds();
             if deadline_ns >= now_ns {
-                delay = deadline_ns
-                    .saturating_sub(now_ns)
-                    .saturating_add(1);
+                delay = deadline_ns.saturating_sub(now_ns).saturating_add(1);
             }
         }
         let wake_at = context.wake_at_after(SimDuration::from_nanoseconds(delay))?;
@@ -2308,42 +2365,17 @@ impl AcquisitionSimulation {
         now_ns: u64,
     ) -> Result<(), SimulationError> {
         let now = MonoTime::from_nanoseconds(now_ns);
-        let _ = self.reconciler.complete_probe(
+        let action = self.reconciler.complete_probe(
             generation,
-            CameraProbeOutcome::OpenSucceeded {
-                identity: identity.clone(),
-            },
-            now,
-            PROVIDER,
-        );
-        if matches!(self.reconciler.connection(), CameraConnection::Open { .. }) {
-            return Ok(());
-        }
-        let sync_action = self
-            .reconciler
-            .trigger(CameraReconcileTrigger::ManualReconnectAll, now);
-        let sync_generation = match sync_action {
-            CameraReconcileAction::Enumerate { generation } => generation,
-            _ => return Err(SimulationError::Invariant { code: 63 }),
-        };
-        emit(
-            context,
-            AcquisitionTraceEvent::Camera {
-                action: AcquisitionCameraAction::Enumerate,
-                generation: sync_generation.sequence(),
-                devices: 0,
-                attempt: 0,
-            },
-        )?;
-        let _ = self.reconciler.complete_probe(
-            sync_generation,
             CameraProbeOutcome::OpenSucceeded { identity },
             now,
             PROVIDER,
         );
-        match self.reconciler.connection() {
-            CameraConnection::Open { .. } => Ok(()),
-            _ => Err(SimulationError::Invariant { code: 64 }),
+        self.emit_reconcile_action(context, &action, now_ns)?;
+        if matches!(self.reconciler.connection(), CameraConnection::Open { .. }) {
+            Ok(())
+        } else {
+            Err(SimulationError::Invariant { code: 63 })
         }
     }
 
@@ -2365,7 +2397,10 @@ impl AcquisitionSimulation {
                     },
                 )?;
             }
-            CameraReconcileAction::Open { generation, identity } => {
+            CameraReconcileAction::Open {
+                generation,
+                identity,
+            } => {
                 let sequence = generation.sequence();
                 let reopening = self.camera_opens > 0 && !self.camera_open;
                 emit(
@@ -2434,12 +2469,8 @@ impl AcquisitionSimulation {
             } => {
                 self.camera_ambiguities = self.camera_ambiguities.saturating_add(1);
                 let now = MonoTime::from_nanoseconds(now_ns);
-                let unknown =
-                    enumerated_camera_with(CAMERA_UNKNOWN_SERIAL, 9).identity(PROVIDER);
-                match self
-                    .reconciler
-                    .resolve_ambiguity(*generation, unknown, now)
-                {
+                let unknown = enumerated_camera_with(CAMERA_UNKNOWN_SERIAL, 9).identity(PROVIDER);
+                match self.reconciler.resolve_ambiguity(*generation, unknown, now) {
                     Err(CameraAmbiguityResolutionError::UnknownCandidate(_)) => {
                         self.camera_ambiguity_rejections =
                             self.camera_ambiguity_rejections.saturating_add(1);
@@ -2451,11 +2482,10 @@ impl AcquisitionSimulation {
                 };
                 let stale_generation =
                     ReconcileGeneration::from_sequence(generation.sequence().saturating_add(1));
-                match self.reconciler.resolve_ambiguity(
-                    stale_generation,
-                    candidate.clone(),
-                    now,
-                ) {
+                match self
+                    .reconciler
+                    .resolve_ambiguity(stale_generation, candidate.clone(), now)
+                {
                     Err(CameraAmbiguityResolutionError::StaleGeneration { .. }) => {
                         self.camera_ambiguity_rejections =
                             self.camera_ambiguity_rejections.saturating_add(1);
@@ -3450,6 +3480,7 @@ impl AcquisitionSimulation {
                     CameraReconcileAction::Noop => {
                         self.camera_retry_deadline_noops =
                             self.camera_retry_deadline_noops.saturating_add(1);
+                        self.pending_retry_fault = Some(AcquisitionFault::UsbBusy);
                     }
                     _ => return Err(SimulationError::Invariant { code: 85 }),
                 }
@@ -3479,12 +3510,9 @@ impl AcquisitionSimulation {
                     detached_generation.sequence().saturating_sub(1),
                 );
                 let stale_outcome = CameraProbeOutcome::Enumerated(vec![enumerated_camera()]);
-                let stale_action = self.reconciler.complete_probe(
-                    stale_generation,
-                    stale_outcome,
-                    now,
-                    PROVIDER,
-                );
+                let stale_action =
+                    self.reconciler
+                        .complete_probe(stale_generation, stale_outcome, now, PROVIDER);
                 match stale_action {
                     CameraReconcileAction::Noop => {
                         self.camera_stale_probes_rejected =
@@ -3530,10 +3558,14 @@ impl AcquisitionSimulation {
         now_ns: u64,
         fault: Option<AcquisitionFault>,
     ) -> Result<(), SimulationError> {
-        if matches!(self.reconciler.connection(), CameraConnection::RetryWait { .. }) {
-            let deadline_action = self
-                .reconciler
-                .trigger(CameraReconcileTrigger::RetryDeadline, MonoTime::from_nanoseconds(now_ns));
+        if matches!(
+            self.reconciler.connection(),
+            CameraConnection::RetryWait { .. }
+        ) {
+            let deadline_action = self.reconciler.trigger(
+                CameraReconcileTrigger::RetryDeadline,
+                MonoTime::from_nanoseconds(now_ns),
+            );
             if !matches!(&deadline_action, CameraReconcileAction::Enumerate { .. }) {
                 return Err(SimulationError::Invariant { code: 93 });
             }
@@ -3553,8 +3585,8 @@ impl AcquisitionSimulation {
                     attempt: self.retry_attempt,
                 },
             )?;
-            if fault == Some(AcquisitionFault::UsbBusy) {
-                self.observe_fault(context, AcquisitionFault::UsbBusy, true)?;
+            if let Some(retry_fault) = self.pending_retry_fault.take() {
+                self.observe_fault(context, retry_fault, true)?;
             }
         }
         if !self.camera_open {
@@ -4645,25 +4677,13 @@ impl AcquisitionSimulation {
                                 },
                             )?;
                         }
-                        self.recover_derived_from_raw(
-                            context,
-                            epoch,
-                            handle,
-                            completed_unix_ns,
-                        )?;
+                        self.recover_derived_from_raw(context, epoch, handle, completed_unix_ns)?;
                         {
                             let storage = self.storage_mut()?;
                             storage.clear_vfs_faults();
                         }
                     } else if let Some(core) = self.core.as_mut() {
-                        core.complete_derived_recording(
-                            epoch,
-                            0,
-                            0,
-                            0,
-                            0,
-                            Some(message.as_str()),
-                        );
+                        core.complete_derived_recording(epoch, 0, 0, 0, 0, Some(message.as_str()));
                         core.stats_mut()
                             .derived
                             .derivation_failed(DerivedOutputFailure::recovery(message));
@@ -5115,10 +5135,7 @@ impl Simulation for AcquisitionSimulation {
         );
         let _ = writeln!(output, "raw_durable={}", u64::from(raw_durable));
         let _ = writeln!(output, "derived_durable={}", u64::from(derived_durable));
-        let _ = writeln!(
-            output,
-            "derived_markers_present={derived_markers_present}"
-        );
+        let _ = writeln!(output, "derived_markers_present={derived_markers_present}");
         let _ = writeln!(output, "failed_channels={}", self.failed_channels);
         let failed_names = ChannelId::ALL
             .iter()

@@ -45,7 +45,6 @@ use prophesee_events::replay_index::{
     build_replay_index, inspect_replay_index,
 };
 
-
 mod protocol {
     pub use native_replay::replay_protocol::*;
 }
@@ -1530,7 +1529,9 @@ fn replay_index_production_codec_and_simulation_identity_parity_with_real_files(
     );
     assert_eq!(
         simulated_summary.header.entry_count,
-        payload.len().div_ceil(capture_sim::REPLAY_INDEX_ENTRY_BYTES) as u64
+        payload
+            .len()
+            .div_ceil(capture_sim::REPLAY_INDEX_ENTRY_BYTES) as u64
     );
     assert_eq!(
         simulated_summary.header.entry_count,
@@ -1538,10 +1539,22 @@ fn replay_index_production_codec_and_simulation_identity_parity_with_real_files(
     );
     assert_eq!(receipt.summary.file_bytes, virtual_index.len() as u64);
     let production_from_sim = inspect_replay_index(&virtual_index).unwrap();
-    assert_eq!(production_from_sim.header.source_size, simulated_summary.header.source_size);
-    assert_eq!(production_from_sim.header.entry_count, simulated_summary.header.entry_count);
-    assert_eq!(production_from_sim.header.entries_crc, simulated_summary.header.entries_crc);
-    assert_eq!(production_from_sim.header.activity_crc, simulated_summary.header.activity_crc);
+    assert_eq!(
+        production_from_sim.header.source_size,
+        simulated_summary.header.source_size
+    );
+    assert_eq!(
+        production_from_sim.header.entry_count,
+        simulated_summary.header.entry_count
+    );
+    assert_eq!(
+        production_from_sim.header.entries_crc,
+        simulated_summary.header.entries_crc
+    );
+    assert_eq!(
+        production_from_sim.header.activity_crc,
+        simulated_summary.header.activity_crc
+    );
     assert_eq!(production_from_sim.file_bytes, simulated_summary.file_bytes);
 
     let mutated_source = p("idx/mutated.mcap");

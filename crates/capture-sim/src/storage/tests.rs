@@ -1118,7 +1118,10 @@ fn replay_source_identity_index_and_quarantine_are_enforced() {
             .entry_count,
         1
     );
-    assert_eq!(receipt.summary.file_bytes, vfs.file_bytes(&output).unwrap().len() as u64);
+    assert_eq!(
+        receipt.summary.file_bytes,
+        vfs.file_bytes(&output).unwrap().len() as u64
+    );
     FinalizationOracle::verify(
         &vfs,
         &FinalizationExpectation::new(FinalizationProtocol::ReplayIndex, &output),

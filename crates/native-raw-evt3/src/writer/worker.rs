@@ -124,7 +124,9 @@ pub(super) fn run_writer(
     let preamble_bytes = preamble.len() as u64;
     let startup_result = match sink.write_record(&preamble) {
         Ok(()) => match sink.sync_all() {
-            Ok(()) => sink.sync_directory().map_err(|error| ("sync_directory", error)),
+            Ok(()) => sink
+                .sync_directory()
+                .map_err(|error| ("sync_directory", error)),
             Err(error) => Err(("sync_preamble", error)),
         },
         Err(error) => Err(("write_preamble", error)),
@@ -256,30 +258,31 @@ fn finalize(sink: &mut dyn EvidenceSink, shared: &Arc<WriterShared>, scratch: &m
     } else {
         let _ = sink.sync_all();
     }
-    if sink_failure.is_none() && directory_sync_needed {
-        if let Err(error) = sink.sync_directory() {
-            if completion_bytes != 0 {
-                match sink.truncate_tail(completion_bytes) {
-                    Ok(()) => {
-                        completion_bytes = 0;
-                        let _ = sink.sync_all();
-                    }
-                    Err(truncate_error) => {
-                        sink_failure = Some((
-                            "truncate_completion".to_owned(),
-                            io::Error::new(
-                                truncate_error.kind(),
-                                format!(
-                                    "{error}; cannot remove unacknowledged completion marker: {truncate_error}"
-                                ),
+    if sink_failure.is_none()
+        && directory_sync_needed
+        && let Err(error) = sink.sync_directory()
+    {
+        if completion_bytes != 0 {
+            match sink.truncate_tail(completion_bytes) {
+                Ok(()) => {
+                    completion_bytes = 0;
+                    let _ = sink.sync_all();
+                }
+                Err(truncate_error) => {
+                    sink_failure = Some((
+                        "truncate_completion".to_owned(),
+                        io::Error::new(
+                            truncate_error.kind(),
+                            format!(
+                                "{error}; cannot remove unacknowledged completion marker: {truncate_error}"
                             ),
-                        ));
-                    }
+                        ),
+                    ));
                 }
             }
-            if sink_failure.is_none() {
-                sink_failure = Some(("sync_directory".to_owned(), error));
-            }
+        }
+        if sink_failure.is_none() {
+            sink_failure = Some(("sync_directory".to_owned(), error));
         }
     }
     let mut state = lock_state(shared);

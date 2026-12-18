@@ -8,7 +8,6 @@ pub(crate) use service::{AgentBridge, BridgeWorkerFault, socket_path_from_env};
 use crate::capture_protocol::{
     HotPixelBaselineReport, HotPixelProfileState, configuration::Evk4DeviceCapabilities, wire,
 };
-use app_service_core::bridge::BridgeReadTool;
 use crate::process_supervisor::{
     CompletionReason, HotPixelBaselineCancellationReason, HotPixelBaselineLifecycle,
     HotPixelCalibrationInvalidationReason, HotPixelCalibrationStatus,
@@ -16,6 +15,7 @@ use crate::process_supervisor::{
     RecordingPreparationStage, Snapshot, Supervisor,
 };
 use crate::session_diagnostics::{DiagnosticKind, DiagnosticSeverity};
+use app_service_core::bridge::BridgeReadTool;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub(crate) const MAX_BRIDGE_MESSAGE_BYTES: usize = 1_048_576;

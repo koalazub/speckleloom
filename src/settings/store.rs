@@ -1472,8 +1472,8 @@ mod tests {
         let path = directory.path().join("destination.conf");
         fs::create_dir(&path).unwrap();
         fs::write(path.join("keep"), b"known-good").unwrap();
-        let error = SettingsStorageFailure::write_atomic(&path, b"output_dir=/tmp/events\n")
-            .unwrap_err();
+        let error =
+            SettingsStorageFailure::write_atomic(&path, b"output_dir=/tmp/events\n").unwrap_err();
         assert!(error.to_string().contains("Could not replace settings"));
         assert!(path.is_dir());
         assert_eq!(fs::read(path.join("keep")).unwrap(), b"known-good");

@@ -10,11 +10,11 @@ use std::{
 
 use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::configuration;
-use native_acquisition::{
-    FailureCategory, MonoTime, OutputBusCore, OutputFailure as CoreOutputFailure, OutputLimits,
-};
 pub(super) use native_acquisition::{
     DiagnosticsCounters, DiagnosticsPriority, DiagnosticsTicket, OutputItem, QueueLifecycle,
+};
+use native_acquisition::{
+    FailureCategory, MonoTime, OutputBusCore, OutputFailure as CoreOutputFailure, OutputLimits,
 };
 use native_stream_types::{NativeDeviceInfo, NativePreviewFrame};
 use sha2::{Digest, Sha256};
@@ -892,7 +892,7 @@ mod tests {
     #[test]
     fn output_bus_adapter_wakes_waiters_and_preserves_ordering() {
         let bus = OutputBus::default();
-        bus.publish_critical(vec![1]);
+        bus.publish_critical(vec![1]).unwrap();
         bus.publish_frame(vec![2]);
         bus.publish_piezo(vec![3]);
         assert!(matches!(

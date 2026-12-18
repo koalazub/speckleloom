@@ -59,26 +59,17 @@ impl Oracle for NonEvaluatingOracle {
 
 fn required_evaluations(scenario: ScenarioId, id: OracleId) -> &'static [&'static str] {
     match (scenario, id) {
-        (
-            ScenarioId::ProtocolPipeline,
-            OracleId::Protocol,
-        ) => &[
+        (ScenarioId::ProtocolPipeline, OracleId::Protocol) => &[
             "protocol.request_issued",
             "protocol.request_accepted",
             "protocol.response_accepted",
         ],
-        (
-            ScenarioId::ProtocolPipeline,
-            OracleId::Liveness,
-        ) => &[
+        (ScenarioId::ProtocolPipeline, OracleId::Liveness) => &[
             "liveness.request_issued",
             "liveness.response_accepted",
             "liveness.completion",
         ],
-        (
-            ScenarioId::ProtocolPipeline,
-            OracleId::Accounting,
-        ) => &[
+        (ScenarioId::ProtocolPipeline, OracleId::Accounting) => &[
             "accounting.message_sent",
             "accounting.message_delivered",
             "accounting.message_balance",
@@ -543,9 +534,8 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
                 );
             }
             assert!(
-                trace.contains(
-                    "storage actor=701 event=phase phase=quarantine outcome=quarantined"
-                ),
+                trace
+                    .contains("storage actor=701 event=phase phase=quarantine outcome=quarantined"),
                 "{case}:\n{trace}"
             );
             assert!(trace.contains("storage actor=701 event=crash"));
@@ -581,11 +571,7 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
             assert_eq!(field(&output, "artifacts"), "10", "{case}: {output}");
             assert_eq!(field(&output, "phases"), "16", "{case}: {output}");
             assert_eq!(field(&output, "open_handles"), "0", "{case}: {output}");
-            assert_eq!(
-                field(&output, "history_dropped"),
-                "0",
-                "{case}: {output}"
-            );
+            assert_eq!(field(&output, "history_dropped"), "0", "{case}: {output}");
             assert!(
                 output.contains(&format!(
                     "fault={} recovered=1 durable_after=1",
@@ -747,10 +733,7 @@ fn standard_oracle_registry_exposes_every_typed_invariant() {
     let mut registry = OracleRegistry::standard();
     assert_eq!(registry.len(), OracleId::ALL.len());
     assert!(!registry.is_empty());
-    assert_eq!(
-        registry.ids().collect::<Vec<_>>(),
-        OracleId::ALL.to_vec()
-    );
+    assert_eq!(registry.ids().collect::<Vec<_>>(), OracleId::ALL.to_vec());
     let mut names = BTreeSet::new();
     let mut codes = BTreeSet::new();
     for &id in OracleId::ALL {
@@ -797,7 +780,9 @@ fn non_evaluating_oracle_is_detected_by_domain_evaluation_counters() {
     assert!(report.oracle_execution.observe_calls(OracleId::Protocol) > 0);
     assert_eq!(report.oracle_execution.finish_calls(OracleId::Protocol), 1);
     assert_eq!(
-        report.oracle_execution.total_evaluations(OracleId::Protocol),
+        report
+            .oracle_execution
+            .total_evaluations(OracleId::Protocol),
         0
     );
     assert!(
@@ -813,7 +798,12 @@ fn non_evaluating_oracle_is_detected_by_domain_evaluation_counters() {
             .evaluation_count(OracleId::Protocol, "protocol.request_issued")
             > 0
     );
-    assert!(standard.oracle_execution.total_evaluations(OracleId::Protocol) > 0);
+    assert!(
+        standard
+            .oracle_execution
+            .total_evaluations(OracleId::Protocol)
+            > 0
+    );
 }
 
 #[test]
@@ -940,9 +930,7 @@ fn storage_faults_hit_single_main_lifecycle_and_preserve_channels() {
         assert_eq!(field(&output, "history_dropped"), "0");
         assert!(field(&output, "crashes").parse::<u64>().unwrap() >= 2);
         assert!(field(&output, "short_writes").parse::<u64>().unwrap() >= 1);
-        assert!(
-            field(&output, "injected_faults").parse::<u64>().unwrap() >= 5
-        );
+        assert!(field(&output, "injected_faults").parse::<u64>().unwrap() >= 5);
         for fault in StorageFault::ALL {
             assert!(output.contains(&format!(
                 "fault={} recovered=1 durable_after=1",
@@ -985,7 +973,9 @@ fn storage_faults_hit_single_main_lifecycle_and_preserve_channels() {
                 "storage actor=701 event=phase phase={phase} outcome=completed"
             )));
         }
-        assert!(trace.contains("storage actor=701 event=phase phase=quarantine outcome=quarantined"));
+        assert!(
+            trace.contains("storage actor=701 event=phase phase=quarantine outcome=quarantined")
+        );
         assert!(trace.contains("durable_artifacts=10 verified=1"));
         assert!(trace.contains(
             "storage actor=701 event=finalize artifacts=10 faults_recovered=8 verified=1"

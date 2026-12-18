@@ -13,8 +13,8 @@ use capture_sim::{
     McapRecording, PiezoSample, PiezoSpoolWriter, RECORDING_MARKER_CONTENT,
     REPLAY_INDEX_ACTIVITY_BYTES, REPLAY_INDEX_CHANNEL_BYTES, REPLAY_INDEX_ENTRY_BYTES,
     REPLAY_INDEX_HEADER_BYTES, REPLAY_INDEX_MAGIC, REPLAY_INDEX_VERSION, Vfs, VfsPath,
-    encode_piezo_batch, encode_raw_block_record, encode_raw_completion_record,
-    encode_replay_index, recording_marker_paths, validate_replay_index, validate_settings_bytes,
+    encode_piezo_batch, encode_raw_block_record, encode_raw_completion_record, encode_replay_index,
+    recording_marker_paths, validate_replay_index, validate_settings_bytes,
 };
 use native_raw_evt3::{
     CompletionMarker, Evt3InitialState, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec,
@@ -451,10 +451,7 @@ fn replay_index_simulated_and_production_codecs_consume_each_other_and_reject_re
     let simulated_index = vfs.file_bytes(&p("source.idx")).unwrap().to_vec();
     let simulated_summary =
         capture_sim::validate_replay_index_path(&vfs, &p("source.idx")).unwrap();
-    assert_eq!(
-        &simulated_index[..8],
-        &PRODUCTION_INDEX_MAGIC[..]
-    );
+    assert_eq!(&simulated_index[..8], &PRODUCTION_INDEX_MAGIC[..]);
     let production_reads_simulation = inspect_replay_index(&simulated_index).unwrap();
     assert_replay_index_header_parity(
         &simulated_summary.header,
@@ -489,9 +486,7 @@ fn replay_index_simulated_and_production_codecs_consume_each_other_and_reject_re
     );
     assert_eq!(
         production_reads_simulation.header.entry_count,
-        sim_payload
-            .len()
-            .div_ceil(REPLAY_INDEX_ENTRY_BYTES) as u64
+        sim_payload.len().div_ceil(REPLAY_INDEX_ENTRY_BYTES) as u64
     );
     let reencoded = encode_replay_index(
         receipt.identity.size_bytes,
@@ -632,12 +627,13 @@ fn real_filesystem_artifact_chains_preserve_ordered_cleanup_and_no_overwrite() {
     let raw_bytes = fs::read(&raw_path).unwrap();
     let recovered = RecoveredRecording::read(&raw_path).unwrap();
     assert_eq!(recovered.blocks.len(), 1);
+    assert!(matches!(recovered.outcome, RecoveryOutcome::Complete(_)));
     assert!(matches!(
-        recovered.outcome,
-        RecoveryOutcome::Complete(_)
-    ));
-    assert!(matches!(
-        RawEvt3Writer::create(&raw_path, production_raw_spec(), RawEvt3PoolConfig::default()),
+        RawEvt3Writer::create(
+            &raw_path,
+            production_raw_spec(),
+            RawEvt3PoolConfig::default()
+        ),
         Err(native_raw_evt3::RawEvt3Error::AlreadyExists(_))
     ));
     assert_eq!(fs::read(&raw_path).unwrap(), raw_bytes);
@@ -746,7 +742,10 @@ fn real_filesystem_artifact_chains_preserve_ordered_cleanup_and_no_overwrite() {
     let index_report = build_replay_index(&mcap_path, &index_path).unwrap();
     assert_eq!(index_report.event_count, 1);
     let index_bytes = fs::read(&index_path).unwrap();
-    assert_eq!(inspect_replay_index(&index_bytes).unwrap().file_bytes, index_bytes.len() as u64);
+    assert_eq!(
+        inspect_replay_index(&index_bytes).unwrap().file_bytes,
+        index_bytes.len() as u64
+    );
     assert!(matches!(
         build_replay_index(&mcap_path, &index_path),
         Err(prophesee_events::replay_index::ReplayIndexError::DestinationExists { .. })

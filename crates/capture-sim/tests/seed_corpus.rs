@@ -822,19 +822,19 @@ fn storage_lifecycle_default_executes_finalization_recovery_and_accounting() {
                 "trace missing completed phase {phase}:\n{trace}"
             );
         }
-        assert!(trace.contains("storage actor=701 event=phase phase=quarantine outcome=quarantined"));
+        assert!(
+            trace.contains("storage actor=701 event=phase phase=quarantine outcome=quarantined")
+        );
         assert!(
             trace.contains("storage actor=701 event=phase phase=crash_recovery outcome=completed")
         );
-        assert!(trace.contains(
-            "storage actor=701 event=phase phase=storage_fault outcome=not_requested"
-        ));
         assert!(
-            trace.contains("storage actor=701 event=phase phase=accounting outcome=completed")
+            trace.contains(
+                "storage actor=701 event=phase phase=storage_fault outcome=not_requested"
+            )
         );
-        assert!(
-            trace.contains("storage actor=701 event=phase phase=finalize outcome=completed")
-        );
+        assert!(trace.contains("storage actor=701 event=phase phase=accounting outcome=completed"));
+        assert!(trace.contains("storage actor=701 event=phase phase=finalize outcome=completed"));
         assert!(trace.contains("storage actor=701 event=crash"));
         assert!(trace.contains("durable_artifacts=10 verified=1"));
         assert!(trace.contains("storage actor=701 event=accounting"));

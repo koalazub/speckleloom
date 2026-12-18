@@ -1,20 +1,24 @@
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Condvar, Mutex},
 };
 
 use native_acquisition::AdmissionFailure as CoreAdmissionFailure;
 use native_camera::NativeRawRecordingEpoch;
-use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch};
-
-pub(super) use native_acquisition::{
-    RAW_PIEZO_PENDING_BYTES_LIMIT, RECORDER_ERROR_BYTES_LIMIT, RECORDER_QUEUE_CAPACITY,
-    RECORDER_QUEUE_CONTROL_LIMIT, RECORDER_QUEUE_FAILURE_RESERVE,
-    RECORDER_QUEUE_FIXED_RESERVE_BYTES, RECORDER_START_CONFIGURATION_BYTES_LIMIT,
-    RECORDING_BATCH_HANDOFF_OVERHEAD, RECORDING_PENDING_BYTES_LIMIT,
+use native_stream_types::{
+    NativeBatch, NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch,
 };
+
 use super::output::QueueLifecycle;
+#[cfg(test)]
+pub(super) use native_acquisition::{
+    RAW_PIEZO_PENDING_BYTES_LIMIT, RECORDER_ERROR_BYTES_LIMIT, RECORDER_QUEUE_CONTROL_LIMIT,
+    RECORDER_START_CONFIGURATION_BYTES_LIMIT, RECORDING_PENDING_BYTES_LIMIT,
+};
+pub(super) use native_acquisition::{
+    RECORDER_QUEUE_CAPACITY, RECORDER_QUEUE_FIXED_RESERVE_BYTES, RECORDING_BATCH_HANDOFF_OVERHEAD,
+};
 
 pub(super) enum RecorderInput {
     Start(PathBuf, NativeRecordingConfiguration),
@@ -79,9 +83,7 @@ fn admission_ensure(failure: &mut AdmissionFailure, error: String) -> String {
             *failure = AdmissionFailure::Pending(message.clone());
             message
         }
-        AdmissionFailure::Pending(message) | AdmissionFailure::Reported(message) => {
-            message.clone()
-        }
+        AdmissionFailure::Pending(message) | AdmissionFailure::Reported(message) => message.clone(),
     }
 }
 
@@ -461,7 +463,7 @@ pub(super) fn bounded_recording_error(error: String) -> String {
 }
 
 pub(super) fn recorder_start_retained_bytes(
-    path: &PathBuf,
+    path: &Path,
     configuration: &NativeRecordingConfiguration,
 ) -> usize {
     native_acquisition::recorder_start_retained_bytes(

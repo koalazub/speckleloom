@@ -12,12 +12,12 @@ use crate::storage::{
     FinalizationExpectation, FinalizationOracle, FinalizationProtocol, FinalizationStage,
     FinalizationViolation, IoErrorClass, McapChannel, McapRecording, PiezoSample, PiezoSpoolWriter,
     RawEvt3Recording, RrdArtifactWriter, RrdOpen, RrdReservation, SettingsDocument, SettingsStore,
-    StagedRrdPublication, StorageAccounting,
-    StorageError, StorageInvariantViolation, StorageLimits, StorageLimitsError, StorageResource,
-    TruncateOpen, Vfs, VfsOperation, VfsPath, clip_temporary_path, encode_mcap_artifact,
-    export_clip, piezo_spool_path, quarantine_artifact, raw_evidence_path, read_piezo_spool,
-    recording_marker_paths, settings_temp_path, validate_mcap_path, validate_raw_path,
-    validate_replay_index_path, validate_rrd_path, write_replay_index, write_rrd_artifact,
+    StagedRrdPublication, StorageAccounting, StorageError, StorageInvariantViolation,
+    StorageLimits, StorageLimitsError, StorageResource, TruncateOpen, Vfs, VfsOperation, VfsPath,
+    clip_temporary_path, encode_mcap_artifact, export_clip, piezo_spool_path, quarantine_artifact,
+    raw_evidence_path, read_piezo_spool, recording_marker_paths, settings_temp_path,
+    validate_mcap_path, validate_raw_path, validate_replay_index_path, validate_rrd_path,
+    write_replay_index, write_rrd_artifact,
 };
 use crate::supervisor::{SupervisorFault, SupervisorMachine, SupervisorReport, SupervisorSpec};
 use crate::trace::{
@@ -890,11 +890,7 @@ fn append_mutation(vfs: &mut Vfs, source: &VfsPath) -> Result<(), FinalizationEr
     Ok(())
 }
 
-fn write_pressure_file(
-    vfs: &mut Vfs,
-    path: &VfsPath,
-    bytes: u64,
-) -> Result<(), SimulationError> {
+fn write_pressure_file(vfs: &mut Vfs, path: &VfsPath, bytes: u64) -> Result<(), SimulationError> {
     let handle = vfs.create_new_file(path).map_err(storage_failure)?;
     let pattern = [0x5a_u8; 4096];
     let mut remaining = bytes;
@@ -1129,9 +1125,14 @@ impl StorageSimulation {
                     FaultOutcome::CrashBefore,
                 )])?;
                 vfs.set_fault_plan(plan);
-                let mut recording =
-                    RawEvt3Recording::create(vfs, &recording_path, 1_000 + seed % 1_000, 1_280, 720)
-                        .map_err(finalization_failure)?;
+                let mut recording = RawEvt3Recording::create(
+                    vfs,
+                    &recording_path,
+                    1_000 + seed % 1_000,
+                    1_280,
+                    720,
+                )
+                .map_err(finalization_failure)?;
                 recording
                     .admit_block(vfs, 2_000 + seed % 1_000, 500, &payload_a)
                     .map_err(finalization_failure)?;
@@ -1162,7 +1163,8 @@ impl StorageSimulation {
                     1_403,
                 )?;
                 if vfs.symlink_metadata(&expected_raw_path).is_ok() {
-                    vfs.remove_file(&expected_raw_path).map_err(storage_failure)?;
+                    vfs.remove_file(&expected_raw_path)
+                        .map_err(storage_failure)?;
                 }
                 vfs.sync_dir(&rec).map_err(storage_failure)?;
             } else {
@@ -1305,7 +1307,7 @@ impl StorageSimulation {
             let path = storage_path("out/derived.mcap")?;
             let out = storage_path("out")?;
             if no_space {
-                let (mut reservation, handle) =
+                let (reservation, handle) =
                     DerivedMcapReservation::reserve(vfs, &path).map_err(finalization_failure)?;
                 let marker = reservation.marker().clone();
                 let fillers = press_capacity(vfs, &out, 3)?;
@@ -1331,8 +1333,7 @@ impl StorageSimulation {
                 }
                 vfs.sync_dir(&out).map_err(storage_failure)?;
                 storage_check(
-                    vfs.symlink_metadata(&path).is_err()
-                        && vfs.symlink_metadata(&marker).is_err(),
+                    vfs.symlink_metadata(&path).is_err() && vfs.symlink_metadata(&marker).is_err(),
                     1_423,
                 )?;
                 let accounting = vfs.verify_invariants().map_err(storage_invariant)?;
@@ -1583,14 +1584,15 @@ impl StorageSimulation {
                     ),
                     1_442,
                 )?;
-                let partial_bytes = vfs.file_bytes(&spool_path).map_err(storage_failure)?.to_vec();
+                let partial_bytes = vfs
+                    .file_bytes(&spool_path)
+                    .map_err(storage_failure)?
+                    .to_vec();
                 storage_check(partial_bytes.len() == 3, 1_443)?;
                 writer.preserve(vfs).map_err(finalization_failure)?;
                 sync_existing_durable(vfs, &spool_path)?;
-                let quarantine =
-                    storage_path("rec/session.mcap.piezo.partial.quarantine")?;
-                quarantine_artifact(vfs, &spool_path, &quarantine)
-                    .map_err(finalization_failure)?;
+                let quarantine = storage_path("rec/session.mcap.piezo.partial.quarantine")?;
+                quarantine_artifact(vfs, &spool_path, &quarantine).map_err(finalization_failure)?;
                 storage_check(vfs.symlink_metadata(&spool_path).is_err(), 1_444)?;
                 storage_check(
                     vfs.file_bytes(&quarantine).map_err(storage_failure)?
@@ -1670,10 +1672,7 @@ impl StorageSimulation {
                 };
                 storage_check(
                     error.stage == FinalizationStage::CloseArtifact
-                        && matches!(
-                            &error.cause,
-                            Some(StorageError::InvalidHandle { .. })
-                        ),
+                        && matches!(&error.cause, Some(StorageError::InvalidHandle { .. })),
                     1_452,
                 )?;
                 storage_check(
@@ -1767,7 +1766,9 @@ impl StorageSimulation {
                 storage_check(collision, 1_462)?;
                 storage_check(
                     vfs.file_bytes(&output).map_err(storage_failure)? == corrupt
-                        && vfs.file_bytes(&existing_quarantine).map_err(storage_failure)?
+                        && vfs
+                            .file_bytes(&existing_quarantine)
+                            .map_err(storage_failure)?
                             == preserved,
                     1_463,
                 )?;
@@ -1780,7 +1781,9 @@ impl StorageSimulation {
                     1_465,
                 )?;
                 storage_check(
-                    vfs.file_bytes(&existing_quarantine).map_err(storage_failure)? == preserved,
+                    vfs.file_bytes(&existing_quarantine)
+                        .map_err(storage_failure)?
+                        == preserved,
                     1_466,
                 )?;
                 let metadata = vfs.metadata(&stale_quarantine).map_err(storage_failure)?;
@@ -1998,8 +2001,7 @@ impl StorageSimulation {
                 durable_artifacts = durable_artifacts.saturating_add(1);
             }
             if short_write {
-                let quarantine =
-                    storage_path("rec/session.mcap.piezo.partial.quarantine")?;
+                let quarantine = storage_path("rec/session.mcap.piezo.partial.quarantine")?;
                 let bytes = vfs.file_bytes(&quarantine).map_err(storage_failure)?;
                 storage_check(bytes.len() == 3, 1_335)?;
                 let metadata = vfs.metadata(&quarantine).map_err(storage_failure)?;

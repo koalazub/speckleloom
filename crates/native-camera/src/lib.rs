@@ -22,13 +22,11 @@ pub use native_acquisition::{
     HotPixelDetector, HotPixelEvidenceState, HotPixelGeometryError, HotPixelProfileState,
     HotPixelRecordingEvidence, HotPixelRuntime, PendingDisplayConfiguration,
     PendingSensorConfiguration, SensorCall, driver_call_returned_state, failed_state,
-    hot_pixel_baseline_metadata, hot_pixel_report_packet, initial_state_from_sensor,
-    pending_state, rejected_hot_pixel_report, rejected_state, reopened_state_from_sensor,
-    unchanged_sensor_state, validate_visualization_settings,
+    hot_pixel_baseline_metadata, hot_pixel_report_packet, initial_state_from_sensor, pending_state,
+    rejected_hot_pixel_report, rejected_state, reopened_state_from_sensor, unchanged_sensor_state,
+    validate_visualization_settings,
 };
-use native_stream_types::{
-    NativeBatch, NativeDeviceInfo, NativeDriverHealth,
-};
+use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeDriverHealth};
 use neuromorphic_drivers::{devices::prophesee_evk4, flag::Flag, usb::Overflow};
 use std::{
     collections::VecDeque,
@@ -2412,9 +2410,7 @@ mod tests {
         };
         let mut valid = camera.initial_sensor_configuration().unwrap();
         valid.biases.fo = valid.biases.fo.saturating_add(1);
-        camera
-            .submit_sensor_configuration(pending, &valid)
-            .unwrap();
+        camera.submit_sensor_configuration(pending, &valid).unwrap();
         let stale = NativeConfigurationTicket {
             session_generation: 72,
             request_id: 2,
@@ -4149,10 +4145,7 @@ mod tests {
                 rate_hz: 101.0,
             }
         );
-        assert_eq!(
-            native.start(1, 0).status,
-            core.start(1, 0).status
-        );
+        assert_eq!(native.start(1, 0).status, core.start(1, 0).status);
         assert_eq!(native.cancel(), core.cancel());
         assert_eq!(native.start(2, 0), core.start(2, 0));
         let cancelled_native = native.cancel();

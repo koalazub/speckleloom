@@ -1038,7 +1038,10 @@ impl fmt::Display for OracleViolation {
                     "storage recorded {faults} recovered faults with only {recovered_channels} recovered channels"
                 ),
                 StorageViolation::AccountOpenHandles { handles } => {
-                    write!(formatter, "storage accounting retained {handles} open handles")
+                    write!(
+                        formatter,
+                        "storage accounting retained {handles} open handles"
+                    )
                 }
             },
         }
@@ -1485,7 +1488,8 @@ impl Oracle for ProtocolOracle {
                 sequence,
                 payload_bytes,
             } => {
-                self.evaluations.record(OracleEvaluationKind::ProtocolRequestIssued);
+                self.evaluations
+                    .record(OracleEvaluationKind::ProtocolRequestIssued);
                 if self.issued.contains(&sequence) {
                     return Err(protocol_failure(
                         ProtocolViolation::DuplicateIssue { actor, sequence },
@@ -1511,7 +1515,8 @@ impl Oracle for ProtocolOracle {
             TraceEventKind::RequestRetried {
                 actor, sequence, ..
             } => {
-                self.evaluations.record(OracleEvaluationKind::ProtocolRequestRetried);
+                self.evaluations
+                    .record(OracleEvaluationKind::ProtocolRequestRetried);
                 if !self.outstanding.contains_key(&sequence) {
                     return Err(protocol_failure(
                         ProtocolViolation::RetryWithoutOutstanding { actor, sequence },
@@ -1522,7 +1527,8 @@ impl Oracle for ProtocolOracle {
             TraceEventKind::RequestAccepted {
                 actor, sequence, ..
             } => {
-                self.evaluations.record(OracleEvaluationKind::ProtocolRequestAccepted);
+                self.evaluations
+                    .record(OracleEvaluationKind::ProtocolRequestAccepted);
                 if !self.issued.contains(&sequence) {
                     return Err(protocol_failure(
                         ProtocolViolation::ServerAcceptedUnknownRequest { actor, sequence },
@@ -1541,7 +1547,8 @@ impl Oracle for ProtocolOracle {
                 sequence,
                 payload_bytes,
             } => {
-                self.evaluations.record(OracleEvaluationKind::ProtocolResponseAccepted);
+                self.evaluations
+                    .record(OracleEvaluationKind::ProtocolResponseAccepted);
                 if self.accepted.contains(&sequence) {
                     return Err(protocol_failure(
                         ProtocolViolation::DuplicateAcceptance { actor, sequence },
@@ -1640,11 +1647,13 @@ impl Oracle for LivenessOracle {
     ) -> Result<(), OracleFailure> {
         match record.event {
             TraceEventKind::RequestIssued { sequence, .. } => {
-                self.evaluations.record(OracleEvaluationKind::LivenessRequestIssued);
+                self.evaluations
+                    .record(OracleEvaluationKind::LivenessRequestIssued);
                 self.outstanding.insert(sequence);
             }
             TraceEventKind::ResponseAccepted { sequence, .. } => {
-                self.evaluations.record(OracleEvaluationKind::LivenessResponseAccepted);
+                self.evaluations
+                    .record(OracleEvaluationKind::LivenessResponseAccepted);
                 self.outstanding.remove(&sequence);
             }
             _ => {}
@@ -1734,7 +1743,8 @@ impl Oracle for AccountingOracle {
     ) -> Result<(), OracleFailure> {
         match record.event {
             TraceEventKind::MessageSent { payload_bytes, .. } => {
-                self.evaluations.record(OracleEvaluationKind::AccountingMessageSent);
+                self.evaluations
+                    .record(OracleEvaluationKind::AccountingMessageSent);
                 self.sent = self.sent.saturating_add(1);
                 self.sent_bytes = self.sent_bytes.saturating_add(payload_bytes);
             }
@@ -2513,7 +2523,8 @@ impl Oracle for ReplayOracle {
                 actor,
                 event: ReplayTraceEvent::CommandSent { sequence, .. },
             } => {
-                self.evaluations.record(OracleEvaluationKind::ReplayCommandSent);
+                self.evaluations
+                    .record(OracleEvaluationKind::ReplayCommandSent);
                 self.commands_sent.insert((actor, sequence), record.time);
             }
             TraceEventKind::Replay { actor, event } => {
@@ -2611,8 +2622,7 @@ impl AcquisitionOracle {
         record: &TraceRecord,
         context: &OracleContext<'_>,
     ) -> Result<(), OracleFailure> {
-        self.evaluations
-            .record(acquisition_evaluation_kind(event));
+        self.evaluations.record(acquisition_evaluation_kind(event));
         self.saw_activity = true;
         if self.shutdown {
             return Err(acquisition_failure(
@@ -3042,15 +3052,18 @@ impl Oracle for AcquisitionOracle {
     }
 
     fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
+        if !self.saw_activity {
+            return Ok(());
+        }
         self.evaluations
             .record(OracleEvaluationKind::AcquisitionCompletionCheck);
-        if self.saw_activity && !self.finalized {
+        if !self.finalized {
             return Err(acquisition_failure(
                 AcquisitionViolation::MissingFinalization,
                 context,
             ));
         }
-        if self.saw_activity && !self.shutdown {
+        if !self.shutdown {
             return Err(acquisition_failure(
                 AcquisitionViolation::MissingShutdown,
                 context,
@@ -3176,9 +3189,7 @@ impl Oracle for StorageOracle {
             return Err(storage_failure(violation, context));
         }
         match event {
-            StorageTraceEvent::Phase {
-                phase, outcome, ..
-            } => {
+            StorageTraceEvent::Phase { phase, outcome, .. } => {
                 self.evaluations.record(OracleEvaluationKind::StoragePhase);
                 self.phases.insert(phase, outcome);
                 if STORAGE_ARTIFACT_PHASES.contains(&phase)
@@ -3251,7 +3262,8 @@ impl Oracle for StorageOracle {
                 node_limit,
                 history_dropped,
             } => {
-                self.evaluations.record(OracleEvaluationKind::StorageAccounting);
+                self.evaluations
+                    .record(OracleEvaluationKind::StorageAccounting);
                 if total_file_bytes > capacity_bytes {
                     return Err(storage_failure(
                         StorageViolation::AccountCapacityExceeded {
@@ -3320,7 +3332,8 @@ impl Oracle for StorageOracle {
                 faults_recovered,
                 verified,
             } => {
-                self.evaluations.record(OracleEvaluationKind::StorageFinalize);
+                self.evaluations
+                    .record(OracleEvaluationKind::StorageFinalize);
                 if self.finalized {
                     return Err(storage_failure(
                         StorageViolation::DuplicateFinalize,
@@ -3412,9 +3425,12 @@ impl Oracle for StorageOracle {
     }
 
     fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
+        if !self.saw_activity {
+            return Ok(());
+        }
         self.evaluations
             .record(OracleEvaluationKind::StorageCompletionCheck);
-        if self.saw_activity && !self.finalized {
+        if !self.finalized {
             return Err(storage_failure(StorageViolation::MissingFinalize, context));
         }
         Ok(())
@@ -4222,31 +4238,45 @@ mod tests {
             })
         );
 
-        let phase_event = |phase: StorageTracePhase, outcome: StorageTraceOutcome| {
-            StorageTraceEvent::Phase {
+        let phase_event =
+            |phase: StorageTracePhase, outcome: StorageTraceOutcome| StorageTraceEvent::Phase {
                 phase,
                 outcome,
                 bytes: 1,
                 entries: 1,
-            }
-        };
+            };
         let mut oracle = StorageOracle::new();
         let mut sequence = 1_u64;
         for (phase, outcome) in [
             (StorageTracePhase::Prepare, StorageTraceOutcome::Completed),
             (StorageTracePhase::RawEvt3, StorageTraceOutcome::Completed),
-            (StorageTracePhase::McapRecording, StorageTraceOutcome::Completed),
-            (StorageTracePhase::DerivedMcap, StorageTraceOutcome::Recovered),
+            (
+                StorageTracePhase::McapRecording,
+                StorageTraceOutcome::Completed,
+            ),
+            (
+                StorageTracePhase::DerivedMcap,
+                StorageTraceOutcome::Recovered,
+            ),
             (StorageTracePhase::NativeRrd, StorageTraceOutcome::Completed),
             (StorageTracePhase::StagedRrd, StorageTraceOutcome::Completed),
             (
                 StorageTracePhase::ExportDirectory,
                 StorageTraceOutcome::Completed,
             ),
-            (StorageTracePhase::PiezoSpool, StorageTraceOutcome::Completed),
+            (
+                StorageTracePhase::PiezoSpool,
+                StorageTraceOutcome::Completed,
+            ),
             (StorageTracePhase::Settings, StorageTraceOutcome::Completed),
-            (StorageTracePhase::ReplayIndex, StorageTraceOutcome::Completed),
-            (StorageTracePhase::ClipExport, StorageTraceOutcome::Completed),
+            (
+                StorageTracePhase::ReplayIndex,
+                StorageTraceOutcome::Completed,
+            ),
+            (
+                StorageTracePhase::ClipExport,
+                StorageTraceOutcome::Completed,
+            ),
             (
                 StorageTracePhase::Quarantine,
                 StorageTraceOutcome::Quarantined,
@@ -4296,10 +4326,7 @@ mod tests {
                 StorageTracePhase::Accounting,
                 StorageTraceOutcome::Completed,
             ),
-            phase_event(
-                StorageTracePhase::Finalize,
-                StorageTraceOutcome::Completed,
-            ),
+            phase_event(StorageTracePhase::Finalize, StorageTraceOutcome::Completed),
             StorageTraceEvent::Finalize {
                 artifacts: 10,
                 faults_recovered: 1,
@@ -4379,14 +4406,13 @@ mod tests {
             time: SimTime::from_nanoseconds(sequence),
             event: TraceEventKind::Storage { actor, event },
         };
-        let phase = |phase: StorageTracePhase, outcome: StorageTraceOutcome| {
-            StorageTraceEvent::Phase {
+        let phase =
+            |phase: StorageTracePhase, outcome: StorageTraceOutcome| StorageTraceEvent::Phase {
                 phase,
                 outcome,
                 bytes: 1,
                 entries: 1,
-            }
-        };
+            };
         let accounting = StorageTraceEvent::Accounting {
             total_file_bytes: 1,
             durable_file_bytes: 1,
@@ -4491,10 +4517,7 @@ mod tests {
                 StorageTracePhase::Accounting,
                 StorageTraceOutcome::Completed,
             ),
-            phase(
-                StorageTracePhase::Finalize,
-                StorageTraceOutcome::Completed,
-            ),
+            phase(StorageTracePhase::Finalize, StorageTraceOutcome::Completed),
             StorageTraceEvent::Finalize {
                 artifacts: 10,
                 faults_recovered: 0,
@@ -4527,10 +4550,7 @@ mod tests {
                 StorageTracePhase::Accounting,
                 StorageTraceOutcome::Completed,
             ),
-            phase(
-                StorageTracePhase::Finalize,
-                StorageTraceOutcome::Completed,
-            ),
+            phase(StorageTracePhase::Finalize, StorageTraceOutcome::Completed),
             StorageTraceEvent::Finalize {
                 artifacts: 10,
                 faults_recovered: 1,
@@ -4558,10 +4578,7 @@ mod tests {
                 StorageTracePhase::Accounting,
                 StorageTraceOutcome::Completed,
             ),
-            phase(
-                StorageTracePhase::Finalize,
-                StorageTraceOutcome::Completed,
-            ),
+            phase(StorageTracePhase::Finalize, StorageTraceOutcome::Completed),
             StorageTraceEvent::Finalize {
                 artifacts: 9,
                 faults_recovered: 0,

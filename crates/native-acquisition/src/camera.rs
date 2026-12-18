@@ -438,10 +438,24 @@ impl CameraReconciler {
         now: crate::time::MonoTime,
         provider: &str,
     ) -> CameraReconcileAction {
-        if self.pending_probe != Some(generation) {
+        let open_completion = matches!(
+            outcome,
+            CameraProbeOutcome::OpenSucceeded { .. } | CameraProbeOutcome::OpenFailed { .. }
+        );
+        let open_generation = match &self.connection {
+            CameraConnection::Opening { generation, .. }
+            | CameraConnection::RetryWait { generation, .. } => Some(*generation),
+            _ => None,
+        };
+        let pending_matches = self.pending_probe == Some(generation);
+        let open_matches =
+            open_completion && self.pending_probe.is_none() && open_generation == Some(generation);
+        if !pending_matches && !open_matches {
             return CameraReconcileAction::Noop;
         }
-        self.pending_probe = None;
+        if pending_matches {
+            self.pending_probe = None;
+        }
         match outcome {
             CameraProbeOutcome::EnumerationFailed(error) => {
                 let class = CameraFailureClass::Transient;

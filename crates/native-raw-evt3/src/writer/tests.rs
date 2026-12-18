@@ -342,13 +342,14 @@ fn create_and_finish_sync_file_content_before_parent_directory() {
     let path = directory.path().join("ordered.evt3");
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink_events = Arc::clone(&events);
-    let writer = create_with_sink_factory(&path, spec(), RawEvt3PoolConfig::default(), move |file| {
-        Box::new(RecordingSink {
-            file,
-            events: sink_events,
+    let writer =
+        create_with_sink_factory(&path, spec(), RawEvt3PoolConfig::default(), move |file| {
+            Box::new(RecordingSink {
+                file,
+                events: sink_events,
+            })
         })
-    })
-    .unwrap();
+        .unwrap();
     writer
         .admit_block(
             super::HostReceipt {
@@ -455,10 +456,7 @@ fn finalization_directory_sync_failure_latches_incomplete_without_completion_mar
         .unwrap();
     let receipt = writer.finish();
     match receipt.outcome {
-        RawEvt3Outcome::Incomplete(crate::IncompleteReason::SinkFailure {
-            operation,
-            message,
-        }) => {
+        RawEvt3Outcome::Incomplete(crate::IncompleteReason::SinkFailure { operation, message }) => {
             assert_eq!(operation, "sync_directory");
             assert!(message.contains("injected directory sync failure"));
         }
