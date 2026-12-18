@@ -320,9 +320,10 @@ mod tests {
     fn probe_reports_poison_without_recovering_guard() {
         let probe = Arc::new(SmokeProbe::new(PresentationSubject::GpuPattern));
         let poisoned = Arc::clone(&probe);
-        let outcome = catch_unwind(AssertUnwindSafe(move || match poisoned.lock() {
-            Ok(_guard) => std::panic::resume_unwind(Box::new("poison probe lock")),
-            Err(_) => {}
+        let outcome = catch_unwind(AssertUnwindSafe(move || {
+            if let Ok(_guard) = poisoned.lock() {
+                std::panic::resume_unwind(Box::new("poison probe lock"));
+            }
         }));
         assert!(outcome.is_err());
         assert!(matches!(

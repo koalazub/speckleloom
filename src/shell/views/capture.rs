@@ -4023,10 +4023,7 @@ impl Render for CaptureWindow {
 
         let command_palette_overlay = match self.command_palette.as_ref() {
             Some(state) => {
-                let palette_entries = match self.palette_entries_for(state) {
-                    Ok(entries) => entries,
-                    Err(_) => Vec::new(),
-                };
+                let palette_entries = self.palette_entries_for(state).unwrap_or_default();
                 Some(self.render_command_palette(state, &palette_entries, p, cx))
             }
             None => None,

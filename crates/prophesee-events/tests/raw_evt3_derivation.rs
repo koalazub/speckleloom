@@ -465,12 +465,10 @@ fn encode_batch(encoder: &mut Evt3Encoder, batch: &NativeBatch) -> anyhow::Resul
         .collect())
 }
 
-fn manifest_entries(
-    native_path: &Path,
-) -> anyhow::Result<(
-    Vec<ManifestEntry>,
-    BTreeMap<String, BTreeMap<String, String>>,
-)> {
+type ManifestMetadata = BTreeMap<String, BTreeMap<String, String>>;
+type ManifestEntries = (Vec<ManifestEntry>, ManifestMetadata);
+
+fn manifest_entries(native_path: &Path) -> anyhow::Result<ManifestEntries> {
     let native_bytes = fs::read(native_path).context("read native fixture")?;
     let metadata = read_metadata(&native_bytes)?;
     let mut entries = Vec::new();

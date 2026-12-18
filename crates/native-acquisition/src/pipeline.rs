@@ -1428,7 +1428,7 @@ mod tests {
             32,
             MonoTime::ZERO,
         ));
-        assert!(matches!(core.stats().raw.failure(), None));
+        assert!(core.stats().raw.failure().is_none());
         core.complete_derived_recording(epoch, 4, 1, 1, 128, None);
         assert_eq!(
             core.stats().raw.phase(),

@@ -551,7 +551,7 @@ fn npy_payload(
     let major = *bytes
         .get(6)
         .with_context(|| format!("{} NPY major version", path.display()))?;
-    let (header_start, header_length) = match major {
+    let (header_start, header_length): (usize, usize) = match major {
         1 => {
             let length_bytes: [u8; 2] = bytes
                 .get(8..10)

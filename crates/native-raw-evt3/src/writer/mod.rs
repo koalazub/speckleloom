@@ -500,16 +500,14 @@ impl RawEvt3Writer {
             })
         } else if receipt.unix_ns == 0 {
             Some(IncompleteReason::InvalidReceiptTimestamp)
-        } else if let Some(previous) = state
-            .last_receipt_monotonic_ns
-            .filter(|previous| receipt.monotonic_ns < *previous)
-        {
-            Some(IncompleteReason::NonMonotonicReceipt {
-                previous_monotonic_ns: previous,
-                monotonic_ns: receipt.monotonic_ns,
-            })
         } else {
-            None
+            state
+                .last_receipt_monotonic_ns
+                .filter(|previous| receipt.monotonic_ns < *previous)
+                .map(|previous| IncompleteReason::NonMonotonicReceipt {
+                    previous_monotonic_ns: previous,
+                    monotonic_ns: receipt.monotonic_ns,
+                })
         };
         if let Some(reason) = rejection {
             state.latch(reason.clone());
