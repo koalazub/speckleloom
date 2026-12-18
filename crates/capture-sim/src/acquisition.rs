@@ -888,11 +888,11 @@ fn parse_vfs_path(
     }
 }
 
-fn stored_recording_mut<'a>(
-    recordings: &'a mut BTreeMap<u64, StoredRecording>,
+fn stored_recording_mut(
+    recordings: &mut BTreeMap<u64, StoredRecording>,
     handle: RecordingStorageHandle,
     operation: RecordingStorageOperation,
-) -> Result<&'a mut StoredRecording, RecordingStorageError> {
+) -> Result<&mut StoredRecording, RecordingStorageError> {
     match recordings.get_mut(&handle.raw()) {
         Some(record) => Ok(record),
         None => Err(RecordingStorageError::new(

@@ -55,16 +55,20 @@ impl FaultController {
         }
     }
 
+    fn lock_state(&self) -> io::Result<std::sync::MutexGuard<'_, FaultState>> {
+        match self.state.lock() {
+            Ok(state) => Ok(state),
+            Err(poisoned) => Err(io::Error::other(poisoned.to_string())),
+        }
+    }
+
     fn arm(
         &self,
         operation: FaultOperation,
         skip: usize,
         message: &'static str,
     ) -> io::Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| io::Error::other("fault controller lock poisoned"))?;
+        let mut state = self.lock_state()?;
         state.plans.push(FaultPlan {
             operation,
             skip,
@@ -74,10 +78,7 @@ impl FaultController {
     }
 
     fn check(&self, operation: FaultOperation) -> io::Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| io::Error::other("fault controller lock poisoned"))?;
+        let mut state = self.lock_state()?;
         let Some(index) = state
             .plans
             .iter()
@@ -466,7 +467,7 @@ fn failed_start_cleanup_faults_are_aggregated_typed_errors()
         )));
     };
     assert!(matches!(
-        first,
+        first.as_ref(),
         IncompleteOutputCleanupError::Marker(CompletionMarkerError::Io(_))
     ));
     assert_eq!(additional.len(), 2);

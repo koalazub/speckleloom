@@ -6,7 +6,7 @@ mod storage;
 mod storage_fault_tests;
 
 use configuration::{ValidatedRecordingConfiguration, configuration_retained_bytes};
-use storage::{RecordingDirectory, RecordingFile, RecordingStorage, RealRecordingStorage};
+use storage::{RecordingFile, RecordingStorage, RealRecordingStorage};
 
 use std::{
     borrow::Cow,
@@ -2862,10 +2862,7 @@ fn finalization_failure(
     } else {
         combined
     };
-    let cleanup = match cleanup_option {
-        Some(cleanup) => cleanup,
-        None => NativeRecordingFinalizationCleanup::default(),
-    };
+    let cleanup = cleanup_option.unwrap_or_default();
     let mut failure = WriterFailure::finalization(message, cleanup);
     failure.source = source;
     failure
