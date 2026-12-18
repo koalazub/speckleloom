@@ -61,7 +61,7 @@ rust-lock:
 rust-lock-refresh:
     cargo update --package prophesee-gpui --package prophesee-events --package gpui --package gpui_platform --package native-piezo
 
-rust-clippy: clean-if-needed
+rust-clippy: clean-if-needed swift-appkit-build
     cargo clippy --workspace --all-targets --locked -- -D elided_lifetimes_in_paths
 
 rust-clippy-package package:
@@ -122,7 +122,7 @@ rune-nix-check:
 
 check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus (sim-sweep "16") rune-pin-check
 
-style-guardrail: (rust-test-target "prophesee-gpui" "style_guardrail")
+style-guardrail: swift-appkit-build (rust-test-target "prophesee-gpui" "style_guardrail")
 
 check: check-fast rust-clippy research-clippy test research-test package
     nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.bundle' 'path:{{justfile_directory()}}#checks.aarch64-darwin.installer'

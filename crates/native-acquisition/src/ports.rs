@@ -485,6 +485,7 @@ impl fmt::Display for RecordingStorageOperation {
 
 trait RecordingStorageSourceValue: std::error::Error + Send + Sync + 'static {
     fn as_error(&self) -> &(dyn std::error::Error + 'static);
+    fn as_any(&self) -> &dyn std::any::Any;
     fn equals(&self, other: &dyn RecordingStorageSourceValue) -> bool;
 }
 
@@ -496,8 +497,12 @@ where
         self
     }
 
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn equals(&self, other: &dyn RecordingStorageSourceValue) -> bool {
-        let Some(other) = other.as_error().downcast_ref::<E>() else {
+        let Some(other) = other.as_any().downcast_ref::<E>() else {
             return false;
         };
         format!("{self:?}") == format!("{other:?}")
@@ -523,25 +528,27 @@ impl RecordingStorageSourceError {
     where
         E: std::error::Error + 'static,
     {
-        self.source.as_error().downcast_ref::<E>()
+        self.source.as_ref().as_any().downcast_ref::<E>()
     }
 }
 
 impl fmt::Display for RecordingStorageSourceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self.source.as_error(), formatter)
+        fmt::Display::fmt(self.source.as_ref().as_error(), formatter)
     }
 }
 
 impl fmt::Debug for RecordingStorageSourceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.source.as_error(), formatter)
+        fmt::Debug::fmt(self.source.as_ref().as_error(), formatter)
     }
 }
 
 impl PartialEq for RecordingStorageSourceError {
     fn eq(&self, other: &Self) -> bool {
-        self.source.equals(other.source.as_ref())
+        self.source
+            .as_ref()
+            .equals(other.source.as_ref())
     }
 }
 
@@ -549,7 +556,7 @@ impl Eq for RecordingStorageSourceError {}
 
 impl std::error::Error for RecordingStorageSourceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_error())
+        Some(self.source.as_ref().as_error())
     }
 }
 
