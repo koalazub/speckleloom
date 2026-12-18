@@ -8,6 +8,7 @@ use std::{
     time::Instant,
 };
 
+use anyhow::{Context, anyhow};
 use mcap::{Attachment, Summary};
 use native_raw_evt3::{
     AttachmentKind, ContainerVersion, Evt3InitialState, HostReceipt, ManifestEntry,
@@ -35,6 +36,13 @@ use sha2::{Digest, Sha256};
 
 const CREATED_NS: u64 = 1_700_000_000_000_000_000;
 
+fn expect_err<T, E>(result: Result<T, E>, context: &str) -> anyhow::Result<E> {
+    match result {
+        Ok(_) => Err(anyhow!("{context}: expected error")),
+        Err(error) => Ok(error),
+    }
+}
+
 fn device() -> NativeDeviceInfo {
     NativeDeviceInfo {
         name: "synthetic-raw-evt3-fixture".into(),
@@ -44,11 +52,11 @@ fn device() -> NativeDeviceInfo {
     }
 }
 
-fn assert_incomplete_evidence(error: &DerivationError) {
+fn assert_incomplete_evidence(error: &DerivationError) -> anyhow::Result<()> {
     let issue = match error {
         DerivationError::Source(RawEvt3ReadError::Incomplete { source }) => source,
         DerivationError::Raw(RawEvt3Error::Incomplete(issue)) => issue,
-        _ => panic!("expected incomplete raw evidence, got {error}"),
+        _ => return Err(anyhow!("expected incomplete raw evidence, got {error}")),
     };
     assert!(
         !issue.to_string().is_empty(),
@@ -67,6 +75,7 @@ fn assert_incomplete_evidence(error: &DerivationError) {
         preserved,
         "incomplete recovery issue is preserved as the error source"
     );
+    Ok(())
 }
 
 fn configuration() -> NativeRecordingConfiguration {
@@ -286,43 +295,44 @@ fn fixture_batches() -> Vec<NativeBatch> {
     ]
 }
 
-fn write_native_fixture(path: &Path) {
-    write_native_fixture_with_configuration(path, &configuration());
+fn write_native_fixture(path: &Path) -> anyhow::Result<()> {
+    write_native_fixture_with_configuration(path, &configuration())
 }
 
 fn write_native_fixture_with_configuration(
     path: &Path,
     configuration: &NativeRecordingConfiguration,
-) {
-    let mut recorder =
-        NativeRecorder::start(path, &device(), Some(configuration)).expect("start native writer");
+) -> anyhow::Result<()> {
+    let mut recorder = NativeRecorder::start(path, &device(), Some(configuration))
+        .context("start native writer")?;
     for batch in fixture_batches() {
         recorder
             .submit(std::sync::Arc::new(batch))
-            .expect("admit native batch");
+            .context("admit native batch")?;
     }
-    recorder.finish().expect("finish native writer");
+    recorder.finish().context("finish native writer")?;
+    Ok(())
 }
 
-fn read_metadata(bytes: &[u8]) -> BTreeMap<String, BTreeMap<String, String>> {
+fn read_metadata(bytes: &[u8]) -> anyhow::Result<BTreeMap<String, BTreeMap<String, String>>> {
     let summary = Summary::read(bytes)
-        .expect("read MCAP summary")
-        .expect("summary");
+        .context("read MCAP summary")?
+        .context("MCAP summary")?;
     let mut metadata = BTreeMap::new();
     for index in &summary.metadata_indexes {
-        let record = mcap::read::metadata(bytes, index).expect("read metadata");
+        let record = mcap::read::metadata(bytes, index).context("read metadata")?;
         metadata.insert(record.name, record.metadata);
     }
-    metadata
+    Ok(metadata)
 }
 
-fn read_attachments(bytes: &[u8]) -> BTreeMap<String, Attachment<'static>> {
+fn read_attachments(bytes: &[u8]) -> anyhow::Result<BTreeMap<String, Attachment<'static>>> {
     let summary = Summary::read(bytes)
-        .expect("read MCAP summary")
-        .expect("summary");
+        .context("read MCAP summary")?
+        .context("MCAP summary")?;
     let mut attachments = BTreeMap::new();
     for index in &summary.attachment_indexes {
-        let attachment = mcap::read::attachment(bytes, index).expect("read attachment");
+        let attachment = mcap::read::attachment(bytes, index).context("read attachment")?;
         attachments.insert(
             attachment.name.clone(),
             Attachment {
@@ -334,19 +344,19 @@ fn read_attachments(bytes: &[u8]) -> BTreeMap<String, Attachment<'static>> {
             },
         );
     }
-    attachments
+    Ok(attachments)
 }
 
-fn topics(bytes: &[u8]) -> BTreeMap<String, Vec<Vec<u8>>> {
+fn topics(bytes: &[u8]) -> anyhow::Result<BTreeMap<String, Vec<Vec<u8>>>> {
     let mut messages: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
-    for message in mcap::MessageStream::new(bytes).expect("open derived MCAP messages") {
-        let message = message.expect("read derived MCAP message");
+    for message in mcap::MessageStream::new(bytes).context("open derived MCAP messages")? {
+        let message = message.context("read derived MCAP message")?;
         messages
             .entry(message.channel.topic.clone())
             .or_default()
             .push(message.data.to_vec());
     }
-    messages
+    Ok(messages)
 }
 
 struct Evt3Encoder {
@@ -417,7 +427,7 @@ impl Evt3Encoder {
     }
 }
 
-fn encode_batch(encoder: &mut Evt3Encoder, batch: &NativeBatch) -> Vec<u8> {
+fn encode_batch(encoder: &mut Evt3Encoder, batch: &NativeBatch) -> anyhow::Result<Vec<u8>> {
     let start = encoder.words.len();
     let mut items = Vec::new();
     for (index, event) in batch.events.iter().enumerate() {
@@ -445,23 +455,30 @@ fn encode_batch(encoder: &mut Evt3Encoder, batch: &NativeBatch) -> Vec<u8> {
             encoder.push_event(event);
         }
     }
-    encoder.words[start..]
+    let words = encoder
+        .words
+        .get(start..)
+        .context("encoded EVT3 batch word range")?;
+    Ok(words
         .iter()
         .flat_map(|word| word.to_le_bytes())
-        .collect()
+        .collect())
 }
 
 fn manifest_entries(
     native_path: &Path,
-) -> (
+) -> anyhow::Result<(
     Vec<ManifestEntry>,
     BTreeMap<String, BTreeMap<String, String>>,
-) {
-    let native_bytes = fs::read(native_path).expect("read native fixture");
-    let metadata = read_metadata(&native_bytes);
+)> {
+    let native_bytes = fs::read(native_path).context("read native fixture")?;
+    let metadata = read_metadata(&native_bytes)?;
     let mut entries = Vec::new();
     for name in ["bench", "recording_configuration", "recording_context"] {
-        for (key, value) in &metadata[name] {
+        let fields = metadata
+            .get(name)
+            .with_context(|| format!("native fixture metadata record {name}"))?;
+        for (key, value) in fields {
             let value = if value.is_empty() {
                 "\0".to_owned()
             } else {
@@ -470,19 +487,19 @@ fn manifest_entries(
             entries.push(ManifestEntry::new(format!("{name}.{key}"), value));
         }
     }
-    (entries, metadata)
+    Ok((entries, metadata))
 }
 
-fn write_raw_fixture(path: &Path, native_path: &Path) {
-    write_raw_fixture_with_attachments(path, native_path, Vec::new());
+fn write_raw_fixture(path: &Path, native_path: &Path) -> anyhow::Result<()> {
+    write_raw_fixture_with_attachments(path, native_path, Vec::new())
 }
 
 fn write_raw_fixture_with_attachments(
     path: &Path,
     native_path: &Path,
     attachments: Vec<RawEvt3Attachment>,
-) {
-    write_raw_fixture_version(path, native_path, attachments, ContainerVersion::CURRENT);
+) -> anyhow::Result<()> {
+    write_raw_fixture_version(path, native_path, attachments, ContainerVersion::CURRENT)
 }
 
 fn write_raw_fixture_version(
@@ -490,7 +507,7 @@ fn write_raw_fixture_version(
     native_path: &Path,
     attachments: Vec<RawEvt3Attachment>,
     version: ContainerVersion,
-) {
+) -> anyhow::Result<()> {
     write_raw_container(
         path,
         native_path,
@@ -498,7 +515,7 @@ fn write_raw_fixture_version(
         attachments,
         version,
         &fixture_batches(),
-    );
+    )
 }
 
 fn write_raw_fixture_with_session(
@@ -506,7 +523,7 @@ fn write_raw_fixture_with_session(
     native_path: &Path,
     session_id: [u8; 16],
     batches: &[NativeBatch],
-) {
+) -> anyhow::Result<()> {
     write_raw_container(
         path,
         native_path,
@@ -514,7 +531,7 @@ fn write_raw_fixture_with_session(
         Vec::new(),
         ContainerVersion::CURRENT,
         batches,
-    );
+    )
 }
 
 fn write_raw_container(
@@ -524,8 +541,8 @@ fn write_raw_container(
     attachments: Vec<RawEvt3Attachment>,
     version: ContainerVersion,
     batches: &[NativeBatch],
-) {
-    let (entries, _) = manifest_entries(native_path);
+) -> anyhow::Result<()> {
+    let (entries, _) = manifest_entries(native_path)?;
     let spec = RawEvt3Spec::new(
         SourceIdentity::new(
             SourceKind::Synthetic,
@@ -533,19 +550,24 @@ fn write_raw_container(
             device().name,
             device().serial,
         )
-        .unwrap(),
-        SensorGeometry::new(device().width, device().height).unwrap(),
+        .context("raw EVT3 source identity")?,
+        SensorGeometry::new(device().width, device().height)
+            .context("raw EVT3 sensor geometry")?,
         CREATED_NS,
         session_id,
     )
     .with_manifest_entries(entries)
     .with_attachments(attachments)
     .with_container_version(version);
-    let writer =
-        RawEvt3Writer::create(path, spec, RawEvt3PoolConfig::new(8, 64 * 1024).unwrap()).unwrap();
+    let writer = RawEvt3Writer::create(
+        path,
+        spec,
+        RawEvt3PoolConfig::new(8, 64 * 1024).context("raw EVT3 pool config")?,
+    )
+    .context("create raw EVT3 writer")?;
     let mut encoder = Evt3Encoder::new();
     for (index, batch) in batches.iter().enumerate() {
-        let payload = encode_batch(&mut encoder, batch);
+        let payload = encode_batch(&mut encoder, batch)?;
         writer
             .admit_block(
                 HostReceipt {
@@ -554,14 +576,15 @@ fn write_raw_container(
                 },
                 &payload,
             )
-            .expect("admit raw EVT3 block");
+            .context("admit raw EVT3 block")?;
     }
     let receipt = writer.finish();
     assert!(matches!(receipt.outcome, RawEvt3Outcome::Complete(_)));
+    Ok(())
 }
 
-fn read_replay(path: &Path) -> (Vec<NativeEvent>, Vec<NativeTrigger>) {
-    let mut reader = NativeReplayReader::open(path).expect("open replay source");
+fn read_replay(path: &Path) -> anyhow::Result<(Vec<NativeEvent>, Vec<NativeTrigger>)> {
+    let mut reader = NativeReplayReader::open(path).context("open replay source")?;
     let mut events = Vec::new();
     let mut triggers = Vec::new();
     let mut batch = NativeBatch {
@@ -573,22 +596,22 @@ fn read_replay(path: &Path) -> (Vec<NativeEvent>, Vec<NativeTrigger>) {
     };
     while reader
         .read_batch_into(&mut batch)
-        .expect("read replay batch")
+        .context("read replay batch")?
     {
         events.extend(batch.events.iter().copied());
         triggers.extend(batch.triggers.iter().copied());
     }
-    (events, triggers)
+    Ok((events, triggers))
 }
 
 #[test]
-fn offline_derivation_matches_native_writer_and_existing_readers() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn offline_derivation_matches_native_writer_and_existing_readers() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-fixture.mcap");
     let container_path = directory.path().join("raw-fixture.evt3");
     let derived_path = directory.path().join("derived-fixture.mcap");
-    write_native_fixture(&native_path);
-    write_raw_fixture(&container_path, &native_path);
+    write_native_fixture(&native_path)?;
+    write_raw_fixture(&container_path, &native_path)?;
 
     let report = derive_raw_evt3_container(
         &container_path,
@@ -597,7 +620,7 @@ fn offline_derivation_matches_native_writer_and_existing_readers() {
             checkpoint_interval_blocks: 1,
         },
     )
-    .expect("derive event MCAP");
+    .context("derive event MCAP")?;
 
     assert_eq!(report.output, derived_path);
     assert_eq!(report.container_name, "raw-evt3-evidence-v2");
@@ -631,10 +654,10 @@ fn offline_derivation_matches_native_writer_and_existing_readers() {
     assert!(report.output_bytes > 0);
     assert!(!PathBuf::from(format!("{}.incomplete", derived_path.display())).exists());
 
-    let native_bytes = fs::read(&native_path).expect("read native MCAP");
-    let derived_bytes = fs::read(&derived_path).expect("read derived MCAP");
-    let native_topics = topics(&native_bytes);
-    let derived_topics = topics(&derived_bytes);
+    let native_bytes = fs::read(&native_path).context("read native MCAP")?;
+    let derived_bytes = fs::read(&derived_path).context("read derived MCAP")?;
+    let native_topics = topics(&native_bytes)?;
+    let derived_topics = topics(&derived_bytes)?;
     for topic in ["/events", "/triggers", "/dsp/rates"] {
         assert_eq!(
             derived_topics.get(topic),
@@ -647,8 +670,8 @@ fn offline_derivation_matches_native_writer_and_existing_readers() {
         native_topics.get("/dsp/frames")
     );
 
-    let native_metadata = read_metadata(&native_bytes);
-    let derived_metadata = read_metadata(&derived_bytes);
+    let native_metadata = read_metadata(&native_bytes)?;
+    let derived_metadata = read_metadata(&derived_bytes)?;
     for name in [
         "bench",
         "recording_configuration",
@@ -663,30 +686,96 @@ fn offline_derivation_matches_native_writer_and_existing_readers() {
     }
     let derivation = derived_metadata
         .get("raw_derivation")
-        .expect("derived provenance metadata");
-    assert_eq!(derivation["container_name"], "raw-evt3-evidence-v2");
-    assert_eq!(derivation["container_version"], "2");
-    assert_eq!(derivation["primary_artifact"], "raw_evt3_evidence_v2");
-    assert_eq!(derivation["source_kind"], "synthetic");
-    assert_eq!(derivation["block_count"], "2");
-    assert_eq!(derivation["session_id"], "abababababababababababababababab");
-    assert_eq!(derivation["derivation_version"], "raw-evt3-to-mcap-v1");
+        .context("derived provenance metadata")?;
     assert_eq!(
-        derivation["provenance_attachments"],
+        derivation
+            .get("container_name")
+            .context("container_name")?
+            .as_str(),
+        "raw-evt3-evidence-v2"
+    );
+    assert_eq!(
+        derivation
+            .get("container_version")
+            .context("container_version")?
+            .as_str(),
+        "2"
+    );
+    assert_eq!(
+        derivation
+            .get("primary_artifact")
+            .context("primary_artifact")?
+            .as_str(),
+        "raw_evt3_evidence_v2"
+    );
+    assert_eq!(
+        derivation
+            .get("source_kind")
+            .context("source_kind")?
+            .as_str(),
+        "synthetic"
+    );
+    assert_eq!(
+        derivation
+            .get("block_count")
+            .context("block_count")?
+            .as_str(),
+        "2"
+    );
+    assert_eq!(
+        derivation
+            .get("session_id")
+            .context("session_id")?
+            .as_str(),
+        "abababababababababababababababab"
+    );
+    assert_eq!(
+        derivation
+            .get("derivation_version")
+            .context("derivation_version")?
+            .as_str(),
+        "raw-evt3-to-mcap-v1"
+    );
+    assert_eq!(
+        derivation
+            .get("provenance_attachments")
+            .context("provenance_attachments")?
+            .as_str(),
         "absent_from_raw_evt3_evidence_v2"
     );
-    assert_eq!(derivation["attachment_count"], "0");
-    assert_eq!(derivation["reproduced_attachments"], "");
     assert_eq!(
-        derivation["unavailable_attachments"],
+        derivation
+            .get("attachment_count")
+            .context("attachment_count")?
+            .as_str(),
+        "0"
+    );
+    assert_eq!(
+        derivation
+            .get("reproduced_attachments")
+            .context("reproduced_attachments")?
+            .as_str(),
+        ""
+    );
+    assert_eq!(
+        derivation
+            .get("unavailable_attachments")
+            .context("unavailable_attachments")?
+            .as_str(),
         "configuration-state.pcapmsg,device-capabilities.pcapmsg"
     );
     assert_eq!(
-        derivation["provenance_declarations"],
+        derivation
+            .get("provenance_declarations")
+            .context("provenance_declarations")?
+            .as_str(),
         "reconciled_from_container_attachments"
     );
     assert_eq!(
-        derivation["device_attachment"],
+        derivation
+            .get("device_attachment")
+            .context("device_attachment")?
+            .as_str(),
         "reconstructed_from_container_header"
     );
     let manifest_fields: usize = derived_metadata
@@ -696,20 +785,27 @@ fn offline_derivation_matches_native_writer_and_existing_readers() {
         .sum();
     assert_eq!(manifest_fields, report.manifest_entry_count);
 
-    let native_attachments = read_attachments(&native_bytes);
-    let derived_attachments = read_attachments(&derived_bytes);
+    let native_attachments = read_attachments(&native_bytes)?;
+    let derived_attachments = read_attachments(&derived_bytes)?;
     let name = "device.pcapmsg";
+    let derived_device = derived_attachments
+        .get(name)
+        .with_context(|| format!("derived attachment {name}"))?;
+    let native_device = native_attachments
+        .get(name)
+        .with_context(|| format!("native attachment {name}"))?;
+    assert_eq!(derived_device.media_type, native_device.media_type);
     assert_eq!(
-        derived_attachments[name].media_type,
-        native_attachments[name].media_type
-    );
-    assert_eq!(
-        derived_attachments[name].data, native_attachments[name].data,
+        derived_device.data, native_device.data,
         "synthesized device attachment differs from the native writer"
     );
 
-    let native_summary = Summary::read(&native_bytes).unwrap().unwrap();
-    let derived_summary = Summary::read(&derived_bytes).unwrap().unwrap();
+    let native_summary = Summary::read(&native_bytes)
+        .context("read native summary")?
+        .context("native summary")?;
+    let derived_summary = Summary::read(&derived_bytes)
+        .context("read derived summary")?
+        .context("derived summary")?;
     for (topic, expected) in [
         ("/events", "speckle.events.v1"),
         ("/triggers", "speckle.triggers.v1"),
@@ -720,26 +816,29 @@ fn offline_derivation_matches_native_writer_and_existing_readers() {
             .channels
             .values()
             .find(|channel| channel.topic == topic)
-            .expect("native channel");
+            .context("native channel")?;
         let derived_channel = derived_summary
             .channels
             .values()
             .find(|channel| channel.topic == topic)
-            .expect("derived channel");
+            .context("derived channel")?;
         assert_eq!(
             native_channel.message_encoding,
             derived_channel.message_encoding
         );
-        let native_schema = native_channel.schema.as_ref().expect("native schema");
-        let derived_schema = derived_channel.schema.as_ref().expect("derived schema");
+        let native_schema = native_channel.schema.as_ref().context("native schema")?;
+        let derived_schema = derived_channel
+            .schema
+            .as_ref()
+            .context("derived schema")?;
         assert_eq!(native_schema.name, derived_schema.name);
         assert_eq!(native_schema.encoding, derived_schema.encoding);
         assert_eq!(native_schema.data, derived_schema.data);
         assert_eq!(native_schema.name, expected);
     }
 
-    let (native_events, native_triggers) = read_replay(&native_path);
-    let (derived_events, derived_triggers) = read_replay(&derived_path);
+    let (native_events, native_triggers) = read_replay(&native_path)?;
+    let (derived_events, derived_triggers) = read_replay(&derived_path)?;
     assert_eq!(derived_events, native_events);
     assert_eq!(derived_triggers, native_triggers);
     assert_eq!(derived_events.len(), 6);
@@ -747,10 +846,10 @@ fn offline_derivation_matches_native_writer_and_existing_readers() {
 
     let native_inspection =
         prophesee_events::provenance::inspect(&native_path, &AtomicBool::new(false))
-            .expect("inspect native fixture");
+            .context("inspect native fixture")?;
     let derived_inspection =
         prophesee_events::provenance::inspect(&derived_path, &AtomicBool::new(false))
-            .expect("inspect derived fixture");
+            .context("inspect derived fixture")?;
     assert_eq!(derived_inspection.event_count, 6);
     assert_eq!(derived_inspection.trigger_count, 4);
     assert_eq!(
@@ -777,13 +876,9 @@ fn offline_derivation_matches_native_writer_and_existing_readers() {
         native_inspection.bench_metadata
     );
 
-    let container_bytes = fs::read(&container_path).expect("read raw container");
-    let mut digest = String::new();
-    for byte in Sha256::digest(&container_bytes) {
-        use std::fmt::Write as _;
-        write!(&mut digest, "{byte:02x}").unwrap();
-    }
-    assert_eq!(report.container_sha256, digest);
+    let container_bytes = fs::read(&container_path).context("read raw container")?;
+    let container_digest: [u8; 32] = Sha256::digest(&container_bytes).into();
+    assert_eq!(report.container_sha256, hex_text(&container_digest));
     println!(
         "native_events={} native_triggers={} derived_events={} derived_triggers={} blocks={} payload_bytes={} checkpoints={} event_payloads_equal=true trigger_payloads_equal=true rate_payloads_equal=true schemas_equal=true metadata_equal=true device_attachment_equal=true replay_equal=true provenance_equal=true container_sha256={}",
         native_events.len(),
@@ -795,6 +890,7 @@ fn offline_derivation_matches_native_writer_and_existing_readers() {
         report.checkpoint_index.len(),
         report.container_sha256
     );
+    Ok(())
 }
 
 #[test]
@@ -815,8 +911,8 @@ fn derivation_cache_fingerprint_tracks_the_checkpoint_layout() {
 }
 
 #[test]
-fn derivation_uses_manifest_evt3_state_for_packed_prefix_events() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn derivation_uses_manifest_evt3_state_for_packed_prefix_events() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let raw_path = directory.path().join("initial-state.evt3");
     let derived_path = directory.path().join("initial-state.mcap");
     let state = Evt3InitialState {
@@ -828,7 +924,7 @@ fn derivation_uses_manifest_evt3_state_for_packed_prefix_events() {
         y: 5,
         polarity_on: true,
     };
-    let (entries, _) = manifest_entries_for_empty(&directory);
+    let entries = manifest_entries_for_empty(&directory)?;
     let spec = RawEvt3Spec::new(
         SourceIdentity::new(
             SourceKind::Synthetic,
@@ -836,8 +932,9 @@ fn derivation_uses_manifest_evt3_state_for_packed_prefix_events() {
             device().name,
             device().serial,
         )
-        .unwrap(),
-        SensorGeometry::new(device().width, device().height).unwrap(),
+        .context("raw EVT3 source identity")?,
+        SensorGeometry::new(device().width, device().height)
+            .context("raw EVT3 sensor geometry")?,
         CREATED_NS,
         [0xce; 16],
     )
@@ -847,9 +944,9 @@ fn derivation_uses_manifest_evt3_state_for_packed_prefix_events() {
     let writer = RawEvt3Writer::create(
         &raw_path,
         spec,
-        RawEvt3PoolConfig::new(8, 64 * 1024).unwrap(),
+        RawEvt3PoolConfig::new(8, 64 * 1024).context("raw EVT3 pool config")?,
     )
-    .unwrap();
+    .context("create initial-state EVT3 writer")?;
     let payload: Vec<u8> = [0x4003u16]
         .iter()
         .flat_map(|word| word.to_le_bytes())
@@ -862,16 +959,16 @@ fn derivation_uses_manifest_evt3_state_for_packed_prefix_events() {
             },
             &payload,
         )
-        .unwrap();
+        .context("admit initial-state EVT3 block")?;
     assert!(matches!(
         writer.finish().outcome,
         RawEvt3Outcome::Complete(_)
     ));
     let report = derive_raw_evt3_container(&raw_path, &derived_path, &DerivationOptions::default())
-        .expect("derive from captured EVT3 state");
+        .context("derive from captured EVT3 state")?;
     assert_eq!(report.sensor_clock_seed_source, "manifest");
     assert_eq!(report.sensor_clock_seed_us, Some(1_000));
-    let (events, triggers) = read_replay(&derived_path);
+    let (events, triggers) = read_replay(&derived_path)?;
     assert!(triggers.is_empty());
     assert_eq!(
         events,
@@ -890,21 +987,24 @@ fn derivation_uses_manifest_evt3_state_for_packed_prefix_events() {
             }
         ]
     );
+    Ok(())
 }
 
-fn manifest_entries_for_empty(directory: &tempfile::TempDir) -> (Vec<ManifestEntry>, ()) {
+fn manifest_entries_for_empty(directory: &tempfile::TempDir) -> anyhow::Result<Vec<ManifestEntry>> {
     let native_path = directory.path().join("native-empty.mcap");
-    write_native_fixture(&native_path);
-    (manifest_entries(&native_path).0, ())
+    write_native_fixture(&native_path)?;
+    let (entries, _) = manifest_entries(&native_path)?;
+    Ok(entries)
 }
 
 #[test]
-fn derived_mcap_copies_piezo_spool_samples_and_rejects_truncated_records() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn derived_mcap_copies_piezo_spool_samples_and_rejects_truncated_records()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-fixture.mcap");
-    write_native_fixture(&native_path);
+    write_native_fixture(&native_path)?;
     let raw_path = directory.path().join("with-piezo.evt3");
-    write_raw_fixture(&raw_path, &native_path);
+    write_raw_fixture(&raw_path, &native_path)?;
     let spool = directory.path().join("with-piezo.piezo.partial");
     let batch = PiezoBatch {
         samples: vec![
@@ -920,10 +1020,10 @@ fn derived_mcap_copies_piezo_spool_samples_and_rejects_truncated_records() {
             },
         ],
     };
-    let encoded = encode_piezo_batch(&batch).unwrap();
+    let encoded = encode_piezo_batch(&batch).context("encode piezo fixture batch")?;
     let mut spool_bytes = (encoded.len() as u32).to_le_bytes().to_vec();
     spool_bytes.extend_from_slice(&encoded);
-    fs::write(&spool, &spool_bytes).unwrap();
+    fs::write(&spool, &spool_bytes).context("write piezo fixture spool")?;
     let derived_path = directory.path().join("with-piezo.mcap");
     let report = derive_raw_evt3_container_with_piezo(
         &raw_path,
@@ -931,43 +1031,53 @@ fn derived_mcap_copies_piezo_spool_samples_and_rejects_truncated_records() {
         &DerivationOptions::default(),
         Some(&spool),
     )
-    .expect("derive with piezo spool");
+    .context("derive with piezo spool")?;
     assert_eq!(report.piezo_sample_count, 2);
-    let derived_bytes = fs::read(&derived_path).unwrap();
-    let messages: Vec<_> = mcap::MessageStream::new(&derived_bytes)
-        .unwrap()
-        .map(|message| message.expect("derived message"))
-        .collect();
+    let derived_bytes = fs::read(&derived_path).context("read derived piezo MCAP")?;
+    let messages = mcap::MessageStream::new(&derived_bytes)
+        .context("open derived piezo MCAP messages")?
+        .map(|message| message.context("read derived piezo MCAP message"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let piezo: Vec<_> = messages
         .iter()
         .filter(|message| message.channel.topic == "/piezo/samples")
         .collect();
     assert_eq!(piezo.len(), 1);
-    assert_eq!(piezo[0].data.as_ref(), encoded.as_slice());
-    assert_eq!(decode_piezo_batch(piezo[0].data.as_ref()).unwrap(), batch);
+    let sample_message = piezo
+        .first()
+        .copied()
+        .context("piezo sample topic message")?;
+    assert_eq!(sample_message.data.as_ref(), encoded.as_slice());
+    assert_eq!(
+        decode_piezo_batch(sample_message.data.as_ref()).context("decode piezo samples")?,
+        batch
+    );
 
     let truncated_spool = directory.path().join("truncated.piezo.partial");
-    fs::write(&truncated_spool, [1_u8, 2, 3]).unwrap();
+    fs::write(&truncated_spool, [1_u8, 2, 3]).context("write truncated piezo spool")?;
     let failed_path = directory.path().join("truncated.mcap");
-    let error = derive_raw_evt3_container_with_piezo(
-        &raw_path,
-        &failed_path,
-        &DerivationOptions::default(),
-        Some(&truncated_spool),
-    )
-    .expect_err("a truncated piezo header must be refused");
+    let error = expect_err(
+        derive_raw_evt3_container_with_piezo(
+            &raw_path,
+            &failed_path,
+            &DerivationOptions::default(),
+            Some(&truncated_spool),
+        ),
+        "a truncated piezo header must be refused",
+    )?;
     assert!(error.to_string().contains("ends inside a record header"));
     assert!(!failed_path.exists());
+    Ok(())
 }
 
 #[test]
-fn seeded_sensor_clock_keeps_late_raw_block_timestamps_absolute() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn seeded_sensor_clock_keeps_late_raw_block_timestamps_absolute() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-fixture.mcap");
     let raw_path = directory.path().join("late.evt3");
     let derived_path = directory.path().join("late.mcap");
-    write_native_fixture(&native_path);
-    let (entries, _) = manifest_entries(&native_path);
+    write_native_fixture(&native_path)?;
+    let (entries, _) = manifest_entries(&native_path)?;
     let spec = RawEvt3Spec::new(
         SourceIdentity::new(
             SourceKind::Synthetic,
@@ -975,8 +1085,9 @@ fn seeded_sensor_clock_keeps_late_raw_block_timestamps_absolute() {
             device().name,
             device().serial,
         )
-        .unwrap(),
-        SensorGeometry::new(device().width, device().height).unwrap(),
+        .context("raw EVT3 source identity")?,
+        SensorGeometry::new(device().width, device().height)
+            .context("raw EVT3 sensor geometry")?,
         CREATED_NS,
         [0xcd; 16],
     )
@@ -985,9 +1096,9 @@ fn seeded_sensor_clock_keeps_late_raw_block_timestamps_absolute() {
     let writer = RawEvt3Writer::create(
         &raw_path,
         spec,
-        RawEvt3PoolConfig::new(8, 64 * 1024).unwrap(),
+        RawEvt3PoolConfig::new(8, 64 * 1024).context("raw EVT3 pool config")?,
     )
-    .unwrap();
+    .context("create late-seed EVT3 writer")?;
     let payload: Vec<u8> = [0x896Fu16, 0x66C3, 0x0009, 0x2811, 0x66C4, 0x2812]
         .iter()
         .flat_map(|word| word.to_le_bytes())
@@ -1000,15 +1111,15 @@ fn seeded_sensor_clock_keeps_late_raw_block_timestamps_absolute() {
             },
             &payload,
         )
-        .unwrap();
+        .context("admit late-seed EVT3 block")?;
     assert!(matches!(
         writer.finish().outcome,
         RawEvt3Outcome::Complete(_)
     ));
 
     derive_raw_evt3_container(&raw_path, &derived_path, &DerivationOptions::default())
-        .expect("derive seeded raw EVT3");
-    let (events, _) = read_replay(&derived_path);
+        .context("derive seeded raw EVT3")?;
+    let (events, _) = read_replay(&derived_path)?;
     assert_eq!(
         events,
         vec![
@@ -1026,11 +1137,12 @@ fn seeded_sensor_clock_keeps_late_raw_block_timestamps_absolute() {
             }
         ]
     );
+    Ok(())
 }
 
 #[test]
-fn derived_attachments_reproduce_native_writer_bytes() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn derived_attachments_reproduce_native_writer_bytes() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-snapshots.mcap");
     let container_path = directory.path().join("raw-snapshots.evt3");
     let derived_path = directory.path().join("derived-snapshots.mcap");
@@ -1039,7 +1151,7 @@ fn derived_attachments_reproduce_native_writer_bytes() {
     write_native_fixture_with_configuration(
         &native_path,
         &snapshot_configuration(&state_packet, &capabilities_packet),
-    );
+    )?;
     write_raw_fixture_with_attachments(
         &container_path,
         &native_path,
@@ -1055,7 +1167,7 @@ fn derived_attachments_reproduce_native_writer_bytes() {
                 capabilities_packet.clone(),
             ),
         ],
-    );
+    )?;
 
     let report = derive_raw_evt3_container(
         &container_path,
@@ -1064,7 +1176,7 @@ fn derived_attachments_reproduce_native_writer_bytes() {
             checkpoint_interval_blocks: 1,
         },
     )
-    .expect("derive event MCAP with attachments");
+    .context("derive event MCAP with attachments")?;
 
     assert_eq!(report.container_version, 2);
     assert_eq!(report.attachment_count, 2);
@@ -1079,48 +1191,72 @@ fn derived_attachments_reproduce_native_writer_bytes() {
     assert_eq!(report.event_count, 6);
     assert_eq!(report.trigger_count, 4);
 
-    let native_bytes = fs::read(&native_path).expect("read native MCAP");
-    let derived_bytes = fs::read(&derived_path).expect("read derived MCAP");
-    let native_attachments = read_attachments(&native_bytes);
-    let derived_attachments = read_attachments(&derived_bytes);
+    let native_bytes = fs::read(&native_path).context("read native MCAP")?;
+    let derived_bytes = fs::read(&derived_path).context("read derived MCAP")?;
+    let native_attachments = read_attachments(&native_bytes)?;
+    let derived_attachments = read_attachments(&derived_bytes)?;
     assert_eq!(derived_attachments.len(), native_attachments.len());
     for name in [
         "configuration-state.pcapmsg",
         "device-capabilities.pcapmsg",
         "device.pcapmsg",
     ] {
+        let derived_attachment = derived_attachments
+            .get(name)
+            .with_context(|| format!("derived attachment {name}"))?;
+        let native_attachment = native_attachments
+            .get(name)
+            .with_context(|| format!("native attachment {name}"))?;
         assert_eq!(
-            derived_attachments[name].media_type, native_attachments[name].media_type,
+            derived_attachment.media_type, native_attachment.media_type,
             "derived attachment {name} media type differs"
         );
         assert_eq!(
-            derived_attachments[name].data, native_attachments[name].data,
+            derived_attachment.data, native_attachment.data,
             "derived attachment {name} payload differs from the native writer"
         );
     }
 
-    let native_metadata = read_metadata(&native_bytes);
-    let derived_metadata = read_metadata(&derived_bytes);
+    let native_metadata = read_metadata(&native_bytes)?;
+    let derived_metadata = read_metadata(&derived_bytes)?;
     assert_eq!(
         derived_metadata.get("recording_configuration"),
         native_metadata.get("recording_configuration")
     );
     let derivation = derived_metadata
         .get("raw_derivation")
-        .expect("derived provenance metadata");
+        .context("derived provenance metadata")?;
     assert_eq!(
-        derivation["provenance_attachments"],
+        derivation
+            .get("provenance_attachments")
+            .context("provenance_attachments")?
+            .as_str(),
         "reproduced_from_raw_evt3_evidence_v2"
     );
-    assert_eq!(derivation["attachment_count"], "2");
     assert_eq!(
-        derivation["reproduced_attachments"],
+        derivation
+            .get("attachment_count")
+            .context("attachment_count")?
+            .as_str(),
+        "2"
+    );
+    assert_eq!(
+        derivation
+            .get("reproduced_attachments")
+            .context("reproduced_attachments")?
+            .as_str(),
         "configuration-state.pcapmsg,device-capabilities.pcapmsg"
     );
-    assert_eq!(derivation["unavailable_attachments"], "");
+    assert_eq!(
+        derivation
+            .get("unavailable_attachments")
+            .context("unavailable_attachments")?
+            .as_str(),
+        ""
+    );
 
     let inspection = prophesee_events::provenance::inspect(&derived_path, &AtomicBool::new(false))
-        .expect("inspect derived snapshots");
+        .context("inspect derived snapshots")?;
     assert_eq!(
         inspection.configuration_state_packet.as_deref(),
         Some(state_packet.as_slice())
@@ -1136,27 +1272,28 @@ fn derived_attachments_reproduce_native_writer_bytes() {
         state_packet.len(),
         capabilities_packet.len()
     );
+    Ok(())
 }
 
 #[test]
-fn version_one_containers_derive_without_attachment_claims() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn version_one_containers_derive_without_attachment_claims() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-legacy.mcap");
     let container_path = directory.path().join("raw-legacy.evt3");
     let derived_path = directory.path().join("derived-legacy.mcap");
-    write_native_fixture(&native_path);
+    write_native_fixture(&native_path)?;
     write_raw_fixture_version(
         &container_path,
         &native_path,
         Vec::new(),
         ContainerVersion::V1,
-    );
+    )?;
     let report = derive_raw_evt3_container(
         &container_path,
         &derived_path,
         &DerivationOptions::default(),
     )
-    .expect("derive version 1 container");
+    .context("derive version 1 container")?;
     assert_eq!(report.container_name, "raw-evt3-evidence-v1");
     assert_eq!(report.container_version, 1);
     assert_eq!(report.attachment_count, 0);
@@ -1168,30 +1305,46 @@ fn version_one_containers_derive_without_attachment_claims() {
             "device-capabilities.pcapmsg".to_owned()
         ]
     );
-    let derived_bytes = fs::read(&derived_path).expect("read derived MCAP");
-    let derived_metadata = read_metadata(&derived_bytes);
+    let derived_bytes = fs::read(&derived_path).context("read derived MCAP")?;
+    let derived_metadata = read_metadata(&derived_bytes)?;
     let derivation = derived_metadata
         .get("raw_derivation")
-        .expect("derived provenance metadata");
+        .context("derived provenance metadata")?;
     assert_eq!(
-        derivation["provenance_attachments"],
+        derivation
+            .get("provenance_attachments")
+            .context("provenance_attachments")?
+            .as_str(),
         "unavailable_in_raw_evt3_evidence_v1"
     );
-    assert_eq!(derivation["provenance_declarations"], "stripped_legacy_v1");
-    assert_eq!(derivation["primary_artifact"], "raw_evt3_evidence_v1");
-    let attachments = read_attachments(&derived_bytes);
+    assert_eq!(
+        derivation
+            .get("provenance_declarations")
+            .context("provenance_declarations")?
+            .as_str(),
+        "stripped_legacy_v1"
+    );
+    assert_eq!(
+        derivation
+            .get("primary_artifact")
+            .context("primary_artifact")?
+            .as_str(),
+        "raw_evt3_evidence_v1"
+    );
+    let attachments = read_attachments(&derived_bytes)?;
     assert!(!attachments.contains_key("configuration-state.pcapmsg"));
     assert!(!attachments.contains_key("device-capabilities.pcapmsg"));
     assert!(attachments.contains_key("device.pcapmsg"));
+    Ok(())
 }
 
 #[test]
-fn attachment_names_outside_the_established_mapping_are_refused() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn attachment_names_outside_the_established_mapping_are_refused() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-renamed.mcap");
     let container_path = directory.path().join("raw-renamed.evt3");
     let derived_path = directory.path().join("derived-renamed.mcap");
-    write_native_fixture(&native_path);
+    write_native_fixture(&native_path)?;
     write_raw_fixture_with_attachments(
         &container_path,
         &native_path,
@@ -1200,13 +1353,15 @@ fn attachment_names_outside_the_established_mapping_are_refused() {
             "renamed-state.pcapmsg",
             configuration_state_packet(),
         )],
-    );
-    let error = derive_raw_evt3_container(
-        &container_path,
-        &derived_path,
-        &DerivationOptions::default(),
-    )
-    .expect_err("a renamed provenance attachment must be refused");
+    )?;
+    let error = expect_err(
+        derive_raw_evt3_container(
+            &container_path,
+            &derived_path,
+            &DerivationOptions::default(),
+        ),
+        "a renamed provenance attachment must be refused",
+    )?;
     assert!(matches!(
         &error,
         DerivationError::AttachmentNameMismatch { .. }
@@ -1218,18 +1373,20 @@ fn attachment_names_outside_the_established_mapping_are_refused() {
         "{error}"
     );
     assert!(!derived_path.exists());
+    Ok(())
 }
 
 #[test]
-fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_publication() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_publication()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-fixture.mcap");
-    write_native_fixture(&native_path);
+    write_native_fixture(&native_path)?;
     let complete = directory.path().join("complete.evt3");
-    write_raw_fixture(&complete, &native_path);
+    write_raw_fixture(&complete, &native_path)?;
 
     let cancelled = directory.path().join("cancelled.evt3");
-    let (entries, _) = manifest_entries(&native_path);
+    let (entries, _) = manifest_entries(&native_path)?;
     let spec = RawEvt3Spec::new(
         SourceIdentity::new(
             SourceKind::Synthetic,
@@ -1237,8 +1394,9 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
             device().name,
             device().serial,
         )
-        .unwrap(),
-        SensorGeometry::new(device().width, device().height).unwrap(),
+        .context("raw EVT3 source identity")?,
+        SensorGeometry::new(device().width, device().height)
+            .context("raw EVT3 sensor geometry")?,
         CREATED_NS,
         [0xcd; 16],
     )
@@ -1246,65 +1404,74 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
     let writer = RawEvt3Writer::create(
         &cancelled,
         spec,
-        RawEvt3PoolConfig::new(8, 64 * 1024).unwrap(),
+        RawEvt3PoolConfig::new(8, 64 * 1024).context("raw EVT3 pool config")?,
     )
-    .unwrap();
+    .context("create cancelled EVT3 writer")?;
     writer.cancel();
     let receipt = writer.finish();
     assert!(matches!(receipt.outcome, RawEvt3Outcome::Incomplete(_)));
     let cancelled_output = directory.path().join("cancelled.mcap");
-    let error =
-        derive_raw_evt3_container(&cancelled, &cancelled_output, &DerivationOptions::default())
-            .expect_err("incomplete raw evidence must be refused");
-    assert_incomplete_evidence(&error);
+    let error = expect_err(
+        derive_raw_evt3_container(&cancelled, &cancelled_output, &DerivationOptions::default()),
+        "incomplete raw evidence must be refused",
+    )?;
+    assert_incomplete_evidence(&error)?;
     assert!(!cancelled_output.exists());
     assert!(!PathBuf::from(format!("{}.incomplete", cancelled_output.display())).exists());
 
-    let complete_bytes = fs::read(&complete).expect("read complete container");
-    let recovered = RecoveredRecording::read(&complete).expect("recover complete container");
+    let complete_bytes = fs::read(&complete).context("read complete container")?;
+    let recovered = RecoveredRecording::read(&complete).context("recover complete container")?;
     assert!(matches!(recovered.outcome, RecoveryOutcome::Complete(_)));
-    let second = &recovered.blocks[1];
+    let second = recovered.blocks.get(1).context("second recovery block")?;
     let mut missing_block = complete_bytes.clone();
     missing_block.drain(
         second.record_offset_bytes as usize
             ..(second.record_offset_bytes + second.record_bytes) as usize,
     );
     let missing_path = directory.path().join("missing-block.evt3");
-    fs::write(&missing_path, missing_block).expect("write missing-block container");
+    fs::write(&missing_path, missing_block).context("write missing-block container")?;
     let missing_output = directory.path().join("missing-block.mcap");
-    let error = derive_raw_evt3_container(
-        &missing_path,
-        &missing_output,
-        &DerivationOptions::default(),
-    )
-    .expect_err("missing block must be refused");
-    assert_incomplete_evidence(&error);
+    let error = expect_err(
+        derive_raw_evt3_container(
+            &missing_path,
+            &missing_output,
+            &DerivationOptions::default(),
+        ),
+        "missing block must be refused",
+    )?;
+    assert_incomplete_evidence(&error)?;
     assert!(!missing_output.exists());
 
     let mut truncated = complete_bytes;
+    assert!(truncated.len() > 8);
     truncated.truncate(truncated.len() - 8);
     let truncated_path = directory.path().join("truncated.evt3");
-    fs::write(&truncated_path, truncated).expect("write truncated container");
+    fs::write(&truncated_path, truncated).context("write truncated container")?;
     let truncated_output = directory.path().join("truncated.mcap");
-    let error = derive_raw_evt3_container(
-        &truncated_path,
-        &truncated_output,
-        &DerivationOptions::default(),
-    )
-    .expect_err("truncated completion must be refused");
-    assert_incomplete_evidence(&error);
+    let error = expect_err(
+        derive_raw_evt3_container(
+            &truncated_path,
+            &truncated_output,
+            &DerivationOptions::default(),
+        ),
+        "truncated completion must be refused",
+    )?;
+    assert_incomplete_evidence(&error)?;
     assert!(!truncated_output.exists());
 
     let existing = directory.path().join("existing.mcap");
-    fs::write(&existing, b"preserve-existing-derived-output").unwrap();
-    let error = derive_raw_evt3_container(&complete, &existing, &DerivationOptions::default())
-        .expect_err("existing output must not be overwritten");
+    fs::write(&existing, b"preserve-existing-derived-output")
+        .context("write existing output fixture")?;
+    let error = expect_err(
+        derive_raw_evt3_container(&complete, &existing, &DerivationOptions::default()),
+        "existing output must not be overwritten",
+    )?;
     assert!(matches!(
         &error,
         DerivationError::OutputExists { path } if path == &existing
     ));
     assert_eq!(
-        fs::read(&existing).unwrap(),
+        fs::read(&existing).context("reread existing output fixture")?,
         b"preserve-existing-derived-output".to_vec()
     );
 
@@ -1316,18 +1483,21 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
             device().name,
             device().serial,
         )
-        .unwrap(),
-        SensorGeometry::new(device().width, device().height).unwrap(),
+        .context("raw EVT3 replay source identity")?,
+        SensorGeometry::new(device().width, device().height)
+            .context("raw EVT3 sensor geometry")?,
         CREATED_NS,
         [0xef; 16],
     );
     let writer = RawEvt3Writer::create(
         &replay_container,
         replay_spec,
-        RawEvt3PoolConfig::new(8, 64 * 1024).unwrap(),
+        RawEvt3PoolConfig::new(8, 64 * 1024).context("raw EVT3 pool config")?,
     )
-    .unwrap();
-    let payload = encode_batch(&mut Evt3Encoder::new(), &fixture_batches()[0]);
+    .context("create replay EVT3 writer")?;
+    let batches = fixture_batches();
+    let first_batch = batches.first().context("first fixture batch")?;
+    let payload = encode_batch(&mut Evt3Encoder::new(), first_batch)?;
     writer
         .admit_block(
             HostReceipt {
@@ -1336,31 +1506,34 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
             },
             &payload,
         )
-        .unwrap();
+        .context("admit replay EVT3 block")?;
     assert!(matches!(
         writer.finish().outcome,
         RawEvt3Outcome::Complete(_)
     ));
     let replay_output = directory.path().join("replay.mcap");
-    let error = derive_raw_evt3_container(
-        &replay_container,
-        &replay_output,
-        &DerivationOptions::default(),
-    )
-    .expect_err("replay-source raw evidence must not be relabelled");
+    let error = expect_err(
+        derive_raw_evt3_container(
+            &replay_container,
+            &replay_output,
+            &DerivationOptions::default(),
+        ),
+        "replay-source raw evidence must not be relabelled",
+    )?;
     assert!(matches!(&error, DerivationError::ReplaySource));
     assert!(!replay_output.exists());
+    Ok(())
 }
 
 fn events_cli() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_prophesee-events"))
 }
 
-fn run_events_cli(arguments: &[&OsStr]) -> Output {
+fn run_events_cli(arguments: &[&OsStr]) -> anyhow::Result<Output> {
     Command::new(events_cli())
         .args(arguments)
         .output()
-        .expect("run the events CLI")
+        .context("run the events CLI")
 }
 
 fn cli_stdout(output: &Output) -> String {
@@ -1386,14 +1559,14 @@ fn assert_cli_failure(output: &Output, expected: &str) {
 }
 
 #[test]
-fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() {
-    let help = run_events_cli(&[OsStr::new("--help")]);
+fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() -> anyhow::Result<()> {
+    let help = run_events_cli(&[OsStr::new("--help")])?;
     assert!(help.status.success(), "{}", cli_stderr(&help));
     assert!(cli_stdout(&help).contains("derive-raw"));
     assert!(cli_stdout(&help).contains("--checkpoint-blocks"));
     assert!(cli_stdout(&help).contains("raw-seek"));
 
-    let missing_seek_input = run_events_cli(&[OsStr::new("raw-seek")]);
+    let missing_seek_input = run_events_cli(&[OsStr::new("raw-seek")])?;
     assert_cli_failure(&missing_seek_input, "Usage");
 
     let missing_checkpoint = run_events_cli(&[
@@ -1401,7 +1574,7 @@ fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() {
         OsStr::new("input.evt3"),
         OsStr::new("--from-block"),
         OsStr::new("1"),
-    ]);
+    ])?;
     assert_cli_failure(&missing_checkpoint, "raw-seek requires --checkpoint");
 
     let missing_from_block = run_events_cli(&[
@@ -1409,7 +1582,7 @@ fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() {
         OsStr::new("input.evt3"),
         OsStr::new("--checkpoint"),
         OsStr::new("input.pcapckp"),
-    ]);
+    ])?;
     assert_cli_failure(&missing_from_block, "raw-seek requires --from-block");
 
     let invalid_from_block = run_events_cli(&[
@@ -1419,7 +1592,7 @@ fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() {
         OsStr::new("input.pcapckp"),
         OsStr::new("--from-block"),
         OsStr::new("soon"),
-    ]);
+    ])?;
     assert_cli_failure(&invalid_from_block, "invalid --from-block");
 
     let exclusive_recovery = run_events_cli(&[
@@ -1431,7 +1604,7 @@ fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() {
         OsStr::new("1"),
         OsStr::new("--resynchronise"),
         OsStr::new("--verify-full"),
-    ]);
+    ])?;
     assert_cli_failure(&exclusive_recovery, "mutually exclusive");
 
     let unknown_seek_option = run_events_cli(&[
@@ -1443,20 +1616,20 @@ fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() {
         OsStr::new("1"),
         OsStr::new("--frobnicate"),
         OsStr::new("value"),
-    ]);
+    ])?;
     assert_cli_failure(&unknown_seek_option, "Unknown raw-seek option");
 
-    let missing_input = run_events_cli(&[OsStr::new("derive-raw")]);
+    let missing_input = run_events_cli(&[OsStr::new("derive-raw")])?;
     assert_cli_failure(&missing_input, "Usage");
 
-    let missing_output = run_events_cli(&[OsStr::new("derive-raw"), OsStr::new("input.evt3")]);
+    let missing_output = run_events_cli(&[OsStr::new("derive-raw"), OsStr::new("input.evt3")])?;
     assert_cli_failure(&missing_output, "derive-raw requires --output");
 
     let missing_value = run_events_cli(&[
         OsStr::new("derive-raw"),
         OsStr::new("input.evt3"),
         OsStr::new("--output"),
-    ]);
+    ])?;
     assert_cli_failure(&missing_value, "--output requires a value");
 
     let zero_interval = run_events_cli(&[
@@ -1466,7 +1639,7 @@ fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() {
         OsStr::new("derived.mcap"),
         OsStr::new("--checkpoint-blocks"),
         OsStr::new("0"),
-    ]);
+    ])?;
     assert_cli_failure(&zero_interval, "must be positive");
 
     let invalid_interval = run_events_cli(&[
@@ -1476,7 +1649,7 @@ fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() {
         OsStr::new("derived.mcap"),
         OsStr::new("--checkpoint-blocks"),
         OsStr::new("many"),
-    ]);
+    ])?;
     assert_cli_failure(&invalid_interval, "invalid --checkpoint-blocks");
 
     let unknown_option = run_events_cli(&[
@@ -1486,7 +1659,7 @@ fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() {
         OsStr::new("derived.mcap"),
         OsStr::new("--frobnicate"),
         OsStr::new("value"),
-    ]);
+    ])?;
     assert_cli_failure(&unknown_option, "Unknown derive-raw option");
 
     let repeated_output = run_events_cli(&[
@@ -1496,43 +1669,46 @@ fn events_cli_exposes_derive_raw_usage_and_rejects_invalid_invocations() {
         OsStr::new("first.mcap"),
         OsStr::new("--output"),
         OsStr::new("second.mcap"),
-    ]);
+    ])?;
     assert_cli_failure(&repeated_output, "only once");
+    Ok(())
 }
 
 #[test]
-fn events_cli_refuses_existing_output_and_incomplete_containers() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn events_cli_refuses_existing_output_and_incomplete_containers() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-cli.mcap");
     let container_path = directory.path().join("raw-cli.evt3");
-    write_native_fixture(&native_path);
-    write_raw_fixture(&container_path, &native_path);
+    write_native_fixture(&native_path)?;
+    write_raw_fixture(&container_path, &native_path)?;
 
     let existing = directory.path().join("existing.mcap");
-    fs::write(&existing, b"preserve-existing-derived-output").unwrap();
+    fs::write(&existing, b"preserve-existing-derived-output")
+        .context("write existing output fixture")?;
     let refused = run_events_cli(&[
         OsStr::new("derive-raw"),
         container_path.as_os_str(),
         OsStr::new("--output"),
         existing.as_os_str(),
-    ]);
+    ])?;
     assert_cli_failure(&refused, "already exists");
     assert_eq!(
-        fs::read(&existing).unwrap(),
+        fs::read(&existing).context("reread existing output fixture")?,
         b"preserve-existing-derived-output".to_vec()
     );
 
     let truncated = directory.path().join("truncated.evt3");
-    let mut bytes = fs::read(&container_path).unwrap();
+    let mut bytes = fs::read(&container_path).context("read complete container")?;
+    assert!(bytes.len() > 8);
     bytes.truncate(bytes.len() - 8);
-    fs::write(&truncated, bytes).unwrap();
+    fs::write(&truncated, bytes).context("write truncated container")?;
     let truncated_output = directory.path().join("truncated.mcap");
     let refused = run_events_cli(&[
         OsStr::new("derive-raw"),
         truncated.as_os_str(),
         OsStr::new("--output"),
         truncated_output.as_os_str(),
-    ]);
+    ])?;
     assert_cli_failure(&refused, "incomplete");
     assert!(!truncated_output.exists());
     assert!(!PathBuf::from(format!("{}.incomplete", truncated_output.display())).exists());
@@ -1544,19 +1720,20 @@ fn events_cli_refuses_existing_output_and_incomplete_containers() {
         absent.as_os_str(),
         OsStr::new("--output"),
         absent_output.as_os_str(),
-    ]);
+    ])?;
     assert_cli_failure(&refused, "raw EVT3 container I/O failed");
     assert!(!absent_output.exists());
+    Ok(())
 }
 
 #[test]
-fn events_cli_derives_the_existing_raw_fixture_end_to_end() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn events_cli_derives_the_existing_raw_fixture_end_to_end() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-cli-end-to-end.mcap");
     let container_path = directory.path().join("raw-cli-end-to-end.evt3");
     let derived_path = directory.path().join("derived-cli-end-to-end.mcap");
-    write_native_fixture(&native_path);
-    write_raw_fixture(&container_path, &native_path);
+    write_native_fixture(&native_path)?;
+    write_raw_fixture(&container_path, &native_path)?;
 
     let output = Command::new(events_cli())
         .arg("derive-raw")
@@ -1566,7 +1743,7 @@ fn events_cli_derives_the_existing_raw_fixture_end_to_end() {
         .arg("--checkpoint-blocks")
         .arg("1")
         .output()
-        .expect("run derive-raw");
+        .context("run derive-raw")?;
     assert!(
         output.status.success(),
         "derive-raw failed: stdout={} stderr={}",
@@ -1592,13 +1769,13 @@ fn events_cli_derives_the_existing_raw_fixture_end_to_end() {
     assert!(sidecar_path.is_file());
     assert_eq!(
         read_checkpoint_sidecar(&sidecar_path)
-            .expect("read CLI checkpoint sidecar")
+            .context("read CLI checkpoint sidecar")?
             .len(),
         2
     );
     assert!(!PathBuf::from(format!("{}.incomplete", derived_path.display())).exists());
     let inspection = prophesee_events::provenance::inspect(&derived_path, &AtomicBool::new(false))
-        .expect("inspect CLI-derived MCAP");
+        .context("inspect CLI-derived MCAP")?;
     assert_eq!(inspection.event_count, 6);
     assert_eq!(inspection.trigger_count, 4);
     assert_eq!(inspection.completion, CompletionClassification::Verified);
@@ -1606,21 +1783,23 @@ fn events_cli_derives_the_existing_raw_fixture_end_to_end() {
         "cli_derivation_events=6 cli_derivation_triggers=4 container_version=2 output={}",
         derived_path.display()
     );
+    Ok(())
 }
 
-fn container_geometry(recording: &RawEvt3Recording) -> (u16, u16) {
-    (
-        u16::try_from(recording.header.geometry.width_px()).unwrap(),
-        u16::try_from(recording.header.geometry.height_px()).unwrap(),
-    )
+fn container_geometry(recording: &RawEvt3Recording) -> anyhow::Result<(u16, u16)> {
+    Ok((
+        u16::try_from(recording.header.geometry.width_px()).context("container width")?,
+        u16::try_from(recording.header.geometry.height_px()).context("container height")?,
+    ))
 }
 
 fn decode_sequential_range(
     recording: &RawEvt3Recording,
     from_block_sequence: u64,
-) -> (Vec<NativeEvent>, Vec<NativeTrigger>) {
-    let (width, height) = container_geometry(recording);
-    let mut decoder = Evt3Decoder::new(width, height, 1).unwrap();
+) -> anyhow::Result<(Vec<NativeEvent>, Vec<NativeTrigger>)> {
+    let (width, height) = container_geometry(recording)?;
+    let mut decoder =
+        Evt3Decoder::new(width, height, 1).context("create sequential EVT3 decoder")?;
     let mut events = Vec::new();
     let mut triggers = Vec::new();
     let mut selected_events = Vec::new();
@@ -1628,22 +1807,17 @@ fn decode_sequential_range(
     for block in &recording.blocks {
         decoder
             .decode_block(block, &mut events, &mut triggers)
-            .unwrap();
+            .context("decode sequential EVT3 block")?;
         if block.sequence >= from_block_sequence {
             selected_events.extend(events.iter().copied());
             selected_triggers.extend(triggers.iter().copied());
         }
     }
-    (selected_events, selected_triggers)
+    Ok((selected_events, selected_triggers))
 }
 
 fn hex_text(bytes: &[u8]) -> String {
-    let mut output = String::new();
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut output, "{byte:02x}").unwrap();
-    }
-    output
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn overflow_batches() -> Vec<NativeBatch> {
@@ -1658,13 +1832,13 @@ fn overflow_batches() -> Vec<NativeBatch> {
 }
 
 #[test]
-fn derivation_publishes_a_bound_checkpoint_sidecar_without_overwriting() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn derivation_publishes_a_bound_checkpoint_sidecar_without_overwriting() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-sidecar.mcap");
     let container_path = directory.path().join("raw-sidecar.evt3");
     let derived_path = directory.path().join("derived-sidecar.mcap");
-    write_native_fixture(&native_path);
-    write_raw_fixture(&container_path, &native_path);
+    write_native_fixture(&native_path)?;
+    write_raw_fixture(&container_path, &native_path)?;
     let report = derive_raw_evt3_container(
         &container_path,
         &derived_path,
@@ -1672,24 +1846,26 @@ fn derivation_publishes_a_bound_checkpoint_sidecar_without_overwriting() {
             checkpoint_interval_blocks: 1,
         },
     )
-    .expect("derive with a checkpoint sidecar");
+    .context("derive with a checkpoint sidecar")?;
     let sidecar_path = checkpoint_sidecar_path(&derived_path);
     assert_eq!(report.checkpoint_sidecar, sidecar_path);
     assert_eq!(report.checkpoint_index.len(), 2);
     assert!(report.checkpoint_sidecar_bytes > 0);
     assert_eq!(
         report.checkpoint_sidecar_bytes,
-        fs::metadata(&sidecar_path).expect("sidecar metadata").len()
+        fs::metadata(&sidecar_path)
+            .context("sidecar metadata")?
+            .len()
     );
-    let index = read_checkpoint_sidecar(&sidecar_path).expect("read published sidecar");
+    let index = read_checkpoint_sidecar(&sidecar_path).context("read published sidecar")?;
     assert_eq!(index, report.checkpoint_index);
-    let binding = index.binding().expect("published sidecar is bound");
-    let container_bytes = fs::read(&container_path).expect("read raw container");
+    let binding = index.binding().context("published sidecar is bound")?;
+    let container_bytes = fs::read(&container_path).context("read raw container")?;
     assert_eq!(binding.container_bytes, container_bytes.len() as u64);
     assert_eq!(hex_text(&binding.container_sha256), report.container_sha256);
     assert_eq!(hex_text(&binding.session_id), report.session_id);
-    for entry in fs::read_dir(directory.path()).expect("read fixture directory") {
-        let name = entry.expect("directory entry").file_name();
+    for entry in fs::read_dir(directory.path()).context("read fixture directory")? {
+        let name = entry.context("directory entry")?.file_name();
         assert!(
             !name.to_string_lossy().contains(".staging"),
             "staging residue survived: {}",
@@ -1697,54 +1873,85 @@ fn derivation_publishes_a_bound_checkpoint_sidecar_without_overwriting() {
         );
     }
 
-    let encoded = fs::read(&sidecar_path).expect("read sidecar bytes");
+    let encoded = fs::read(&sidecar_path).context("read sidecar bytes")?;
     let corrupted_path = directory.path().join("corrupted.pcapckp");
     let mut corrupted = encoded.clone();
-    let last = corrupted.len() - 1;
-    corrupted[last] ^= 0xff;
-    fs::write(&corrupted_path, corrupted).unwrap();
+    let last = corrupted
+        .len()
+        .checked_sub(1)
+        .context("sidecar trailing byte offset")?;
+    let last_byte = corrupted
+        .get_mut(last)
+        .context("sidecar trailing byte bounds")?;
+    *last_byte ^= 0xff;
+    fs::write(&corrupted_path, corrupted).context("write corrupted sidecar")?;
+    let error = expect_err(
+        read_checkpoint_sidecar(&corrupted_path),
+        "corrupted sidecar checksum must be rejected",
+    )?;
     assert!(matches!(
-        read_checkpoint_sidecar(&corrupted_path).unwrap_err(),
+        error,
         CheckpointSidecarError::Checkpoint(CheckpointError::InvalidCrc)
     ));
     let header_corrupted_path = directory.path().join("header-corrupted.pcapckp");
     let mut header_corrupted = encoded.clone();
-    header_corrupted[40] ^= 0xff;
-    fs::write(&header_corrupted_path, header_corrupted).unwrap();
+    let header_byte = header_corrupted
+        .get_mut(40)
+        .context("sidecar header byte bounds")?;
+    *header_byte ^= 0xff;
+    fs::write(&header_corrupted_path, header_corrupted).context("write header-corrupted sidecar")?;
+    let error = expect_err(
+        read_checkpoint_sidecar(&header_corrupted_path),
+        "corrupted sidecar header checksum must be rejected",
+    )?;
     assert!(matches!(
-        read_checkpoint_sidecar(&header_corrupted_path).unwrap_err(),
+        error,
         CheckpointSidecarError::Checkpoint(CheckpointError::InvalidHeaderCrc)
     ));
     let truncated_path = directory.path().join("truncated.pcapckp");
-    fs::write(&truncated_path, &encoded[..16]).unwrap();
+    fs::write(
+        &truncated_path,
+        encoded
+            .get(..16)
+            .context("truncated sidecar prefix bounds")?,
+    )
+    .context("write truncated sidecar")?;
+    let error = expect_err(
+        read_checkpoint_sidecar(&truncated_path),
+        "truncated sidecar must be rejected",
+    )?;
     assert!(matches!(
-        read_checkpoint_sidecar(&truncated_path).unwrap_err(),
+        error,
         CheckpointSidecarError::Checkpoint(CheckpointError::Truncated)
     ));
 
     let second_output = directory.path().join("second.mcap");
     let second_sidecar = checkpoint_sidecar_path(&second_output);
-    fs::write(&second_sidecar, b"preserve-existing-sidecar").unwrap();
-    let error = derive_raw_evt3_container(
-        &container_path,
-        &second_output,
-        &DerivationOptions::default(),
-    )
-    .expect_err("an existing checkpoint sidecar must not be overwritten");
+    fs::write(&second_sidecar, b"preserve-existing-sidecar")
+        .context("write existing sidecar fixture")?;
+    let error = expect_err(
+        derive_raw_evt3_container(
+            &container_path,
+            &second_output,
+            &DerivationOptions::default(),
+        ),
+        "an existing checkpoint sidecar must not be overwritten",
+    )?;
     assert!(matches!(
         error,
         DerivationError::CheckpointSidecarExists { path } if path == second_sidecar
     ));
     assert_eq!(
-        fs::read(&second_sidecar).unwrap(),
+        fs::read(&second_sidecar).context("reread existing sidecar fixture")?,
         b"preserve-existing-sidecar".to_vec()
     );
     assert!(!second_output.exists());
 
     let truncated_container = directory.path().join("truncated-seek.evt3");
     let mut truncated = container_bytes.clone();
+    assert!(truncated.len() > 8);
     truncated.truncate(truncated.len() - 8);
-    fs::write(&truncated_container, truncated).unwrap();
+    fs::write(&truncated_container, truncated).context("write truncated seek container")?;
     let output = run_events_cli(&[
         OsStr::new("raw-seek"),
         truncated_container.as_os_str(),
@@ -1752,25 +1959,26 @@ fn derivation_publishes_a_bound_checkpoint_sidecar_without_overwriting() {
         sidecar_path.as_os_str(),
         OsStr::new("--from-block"),
         OsStr::new("1"),
-    ]);
+    ])?;
     assert_cli_failure(&output, "incomplete");
     println!(
         "sidecar_bytes={} checkpoints={} bound=true corruption_refused=true overwrite_refused=true",
         report.checkpoint_sidecar_bytes,
         report.checkpoint_index.len()
     );
+    Ok(())
 }
 
 #[test]
-fn checkpoint_sidecars_cannot_seek_a_different_raw_container() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn checkpoint_sidecars_cannot_seek_a_different_raw_container() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-binding.mcap");
     let first_path = directory.path().join("raw-binding-first.evt3");
     let second_path = directory.path().join("raw-binding-second.evt3");
     let derived_path = directory.path().join("derived-binding.mcap");
-    write_native_fixture(&native_path);
-    write_raw_fixture_with_session(&first_path, &native_path, [0xab; 16], &fixture_batches());
-    write_raw_fixture_with_session(&second_path, &native_path, [0xcd; 16], &fixture_batches());
+    write_native_fixture(&native_path)?;
+    write_raw_fixture_with_session(&first_path, &native_path, [0xab; 16], &fixture_batches())?;
+    write_raw_fixture_with_session(&second_path, &native_path, [0xcd; 16], &fixture_batches())?;
     derive_raw_evt3_container(
         &first_path,
         &derived_path,
@@ -1778,12 +1986,14 @@ fn checkpoint_sidecars_cannot_seek_a_different_raw_container() {
             checkpoint_interval_blocks: 1,
         },
     )
-    .expect("derive first container");
+    .context("derive first container")?;
     let sidecar_path = checkpoint_sidecar_path(&derived_path);
-    let index = read_checkpoint_sidecar(&sidecar_path).expect("read sidecar");
-    let second = RawEvt3Recording::read(&second_path).expect("read second container");
-    let error = seek_raw_evt3_tail(&second, &index, 1, false, |_| {})
-        .expect_err("a sidecar must not seek another container");
+    let index = read_checkpoint_sidecar(&sidecar_path).context("read sidecar")?;
+    let second = RawEvt3Recording::read(&second_path).context("read second container")?;
+    let error = expect_err(
+        seek_raw_evt3_tail(&second, &index, 1, false, |_| {}),
+        "a sidecar must not seek another container",
+    )?;
     assert!(matches!(error, RawSeekError::SessionMismatch { .. }));
     assert!(
         error
@@ -1798,19 +2008,20 @@ fn checkpoint_sidecars_cannot_seek_a_different_raw_container() {
         sidecar_path.as_os_str(),
         OsStr::new("--from-block"),
         OsStr::new("2"),
-    ]);
+    ])?;
     assert_cli_failure(&output, "does not match container session");
     println!("foreign_container_refused=true typed=SessionMismatch");
+    Ok(())
 }
 
 #[test]
-fn raw_seek_resumes_from_a_published_checkpoint_with_an_exact_tail() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn raw_seek_resumes_from_a_published_checkpoint_with_an_exact_tail() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-seek.mcap");
     let container_path = directory.path().join("raw-seek.evt3");
     let derived_path = directory.path().join("derived-seek.mcap");
-    write_native_fixture(&native_path);
-    write_raw_fixture(&container_path, &native_path);
+    write_native_fixture(&native_path)?;
+    write_raw_fixture(&container_path, &native_path)?;
     derive_raw_evt3_container(
         &container_path,
         &derived_path,
@@ -1818,18 +2029,18 @@ fn raw_seek_resumes_from_a_published_checkpoint_with_an_exact_tail() {
             checkpoint_interval_blocks: 1,
         },
     )
-    .expect("derive seekable container");
+    .context("derive seekable container")?;
     let sidecar_path = checkpoint_sidecar_path(&derived_path);
-    let recording = RawEvt3Recording::read(&container_path).expect("read raw container");
-    let index = read_checkpoint_sidecar(&sidecar_path).expect("read sidecar");
+    let recording = RawEvt3Recording::read(&container_path).context("read raw container")?;
+    let index = read_checkpoint_sidecar(&sidecar_path).context("read sidecar")?;
     let mut events = Vec::new();
     let mut triggers = Vec::new();
     let report = seek_raw_evt3_tail(&recording, &index, 1, false, |decoded| {
         events.extend_from_slice(decoded.events);
         triggers.extend_from_slice(decoded.triggers);
     })
-    .expect("seek from the published checkpoint");
-    let (expected_events, expected_triggers) = decode_sequential_range(&recording, 1);
+    .context("seek from the published checkpoint")?;
+    let (expected_events, expected_triggers) = decode_sequential_range(&recording, 1)?;
     assert_eq!(report.checkpoint_next_block_sequence, 1);
     assert_eq!(report.first_block_sequence, Some(1));
     assert_eq!(report.last_block_sequence, Some(1));
@@ -1839,7 +2050,7 @@ fn raw_seek_resumes_from_a_published_checkpoint_with_an_exact_tail() {
     assert_eq!(report.trigger_count, 2);
     assert_eq!(
         report.digest_sha256,
-        sequential_tail_digest(&recording, 1).unwrap()
+        sequential_tail_digest(&recording, 1).context("sequential tail digest")?
     );
 
     let output = run_events_cli(&[
@@ -1850,7 +2061,7 @@ fn raw_seek_resumes_from_a_published_checkpoint_with_an_exact_tail() {
         OsStr::new("--from-block"),
         OsStr::new("1"),
         OsStr::new("--verify-full"),
-    ]);
+    ])?;
     assert!(
         output.status.success(),
         "raw-seek failed: stdout={} stderr={}",
@@ -1872,21 +2083,22 @@ fn raw_seek_resumes_from_a_published_checkpoint_with_an_exact_tail() {
         "seek_tail_blocks=1 events=3 triggers=2 digest={} exact=true",
         report.digest_sha256
     );
+    Ok(())
 }
 
 #[test]
-fn raw_seek_resumes_across_the_evt3_timestamp_overflow() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn raw_seek_resumes_across_the_evt3_timestamp_overflow() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-overflow.mcap");
     let container_path = directory.path().join("raw-overflow.evt3");
     let derived_path = directory.path().join("derived-overflow.mcap");
-    write_native_fixture(&native_path);
+    write_native_fixture(&native_path)?;
     write_raw_fixture_with_session(
         &container_path,
         &native_path,
         [0xab; 16],
         &overflow_batches(),
-    );
+    )?;
     derive_raw_evt3_container(
         &container_path,
         &derived_path,
@@ -1894,42 +2106,42 @@ fn raw_seek_resumes_across_the_evt3_timestamp_overflow() {
             checkpoint_interval_blocks: 1,
         },
     )
-    .expect("derive overflow fixture");
+    .context("derive overflow fixture")?;
     let sidecar_path = checkpoint_sidecar_path(&derived_path);
-    let index = read_checkpoint_sidecar(&sidecar_path).expect("read sidecar");
+    let index = read_checkpoint_sidecar(&sidecar_path).context("read sidecar")?;
     assert_eq!(index.len(), 4);
     let after_overflow = index
         .entries()
         .iter()
         .find(|checkpoint| checkpoint.next_block_sequence == 3)
-        .expect("checkpoint after the overflow block");
+        .context("checkpoint after the overflow block")?;
     assert!(
         after_overflow.sensor_time_us > 1 << 24,
         "checkpoint must be captured above the 24-bit boundary"
     );
     assert_eq!(after_overflow.state.overflows, 1);
 
-    let recording = RawEvt3Recording::read(&container_path).expect("read overflow container");
+    let recording = RawEvt3Recording::read(&container_path).context("read overflow container")?;
     let mut events = Vec::new();
     let report = seek_raw_evt3_tail(&recording, &index, 3, false, |decoded| {
         events.extend_from_slice(decoded.events);
     })
-    .expect("resume after the overflow");
-    let (expected_events, _) = decode_sequential_range(&recording, 3);
+    .context("resume after the overflow")?;
+    let (expected_events, _) = decode_sequential_range(&recording, 3)?;
     assert_eq!(events, expected_events);
     assert_eq!(report.event_count, 1);
     assert_eq!(report.first_event_us, Some((1 << 24) + 280));
     assert_eq!(
         report.digest_sha256,
-        sequential_tail_digest(&recording, 3).unwrap()
+        sequential_tail_digest(&recording, 3).context("sequential tail digest")?
     );
 
     let mut crossing_events = Vec::new();
     let crossing = seek_raw_evt3_tail(&recording, &index, 2, false, |decoded| {
         crossing_events.extend_from_slice(decoded.events);
     })
-    .expect("resume before and cross the overflow");
-    let (expected_crossing, _) = decode_sequential_range(&recording, 2);
+    .context("resume before and cross the overflow")?;
+    let (expected_crossing, _) = decode_sequential_range(&recording, 2)?;
     assert_eq!(crossing_events, expected_crossing);
     assert_eq!(crossing.event_count, 2);
     assert_eq!(
@@ -1948,7 +2160,7 @@ fn raw_seek_resumes_across_the_evt3_timestamp_overflow() {
         OsStr::new("--from-block"),
         OsStr::new("3"),
         OsStr::new("--verify-full"),
-    ]);
+    ])?;
     assert!(
         output.status.success(),
         "raw-seek overflow failed: stdout={} stderr={}",
@@ -1962,16 +2174,18 @@ fn raw_seek_resumes_across_the_evt3_timestamp_overflow() {
         "overflow_checkpoint_us={} overflows={} resumed_events={} exact=true",
         after_overflow.sensor_time_us, after_overflow.state.overflows, crossing.event_count
     );
+    Ok(())
 }
 
 #[test]
-fn raw_seek_resynchronises_a_partial_block_and_refuses_the_gap_without_recovery() {
-    let directory = tempfile::tempdir().expect("temp directory");
+fn raw_seek_resynchronises_a_partial_block_and_refuses_the_gap_without_recovery()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-partial.mcap");
     let container_path = directory.path().join("raw-partial.evt3");
     let derived_path = directory.path().join("derived-partial.mcap");
-    write_native_fixture(&native_path);
-    write_raw_fixture(&container_path, &native_path);
+    write_native_fixture(&native_path)?;
+    write_raw_fixture(&container_path, &native_path)?;
     derive_raw_evt3_container(
         &container_path,
         &derived_path,
@@ -1979,14 +2193,18 @@ fn raw_seek_resynchronises_a_partial_block_and_refuses_the_gap_without_recovery(
             checkpoint_interval_blocks: 1,
         },
     )
-    .expect("derive partial fixture");
+    .context("derive partial fixture")?;
     let sidecar_path = checkpoint_sidecar_path(&derived_path);
-    let index = read_checkpoint_sidecar(&sidecar_path).expect("read sidecar");
+    let index = read_checkpoint_sidecar(&sidecar_path).context("read sidecar")?;
     let checkpoint = *index
         .at_or_before(1)
-        .expect("checkpoint before the partial block");
-    let recording = RawEvt3Recording::read(&container_path).expect("read raw container");
-    let mut partial = recording.blocks[1].clone();
+        .context("checkpoint before the partial block")?;
+    let recording = RawEvt3Recording::read(&container_path).context("read raw container")?;
+    let mut partial = recording
+        .blocks
+        .get(1)
+        .context("second raw container block")?
+        .clone();
     let mut words: Vec<u16> = partial
         .payload
         .as_chunks::<2>()
@@ -1997,22 +2215,27 @@ fn raw_seek_resynchronises_a_partial_block_and_refuses_the_gap_without_recovery(
     let first_y = words
         .iter()
         .position(|word| word >> 12 == 0)
-        .expect("first Y word in the encoded block");
+        .context("first Y word in the encoded block")?;
     words.remove(first_y);
     partial.payload = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     partial.sequence = 2;
 
-    let (width, height) = container_geometry(&recording);
-    let mut sequential = Evt3Decoder::new(width, height, 1).unwrap();
+    let (width, height) = container_geometry(&recording)?;
+    let mut sequential =
+        Evt3Decoder::new(width, height, 1).context("create sequential EVT3 decoder")?;
     let mut events = Vec::new();
     let mut triggers = Vec::new();
+    let first_block = recording
+        .blocks
+        .first()
+        .context("first raw container block")?;
     sequential
-        .decode_block(&recording.blocks[0], &mut events, &mut triggers)
-        .unwrap();
+        .decode_block(first_block, &mut events, &mut triggers)
+        .context("decode first raw container block")?;
     sequential
         .decode_block(&partial, &mut events, &mut triggers)
-        .unwrap();
-    let expected_suffix = events[1..].to_vec();
+        .context("decode partial raw container block")?;
+    let expected_suffix = events.get(1..).context("decoded suffix events")?.to_vec();
     assert!(!expected_suffix.is_empty());
 
     let mut recovered = Vec::new();
@@ -2025,24 +2248,30 @@ fn raw_seek_resynchronises_a_partial_block_and_refuses_the_gap_without_recovery(
         true,
         |decoded| recovered.extend_from_slice(decoded.events),
     )
-    .expect("resynchronise the partial block");
+    .context("resynchronise the partial block")?;
     assert_eq!(report.resynchronisations, 1);
     assert_eq!(report.discontinuities.len(), 1);
-    assert_eq!(report.discontinuities[0].expected_sequence, 1);
-    assert_eq!(report.discontinuities[0].found_sequence, 2);
+    let discontinuity = report
+        .discontinuities
+        .first()
+        .context("first seek discontinuity")?;
+    assert_eq!(discontinuity.expected_sequence, 1);
+    assert_eq!(discontinuity.found_sequence, 2);
     assert_eq!(report.suppressed_events, 1);
     assert_eq!(recovered, expected_suffix);
 
-    let error = seek_evt3_tail(
-        width,
-        height,
-        index.interval_blocks(),
-        &checkpoint,
-        std::slice::from_ref(&partial),
-        false,
-        |_| {},
-    )
-    .expect_err("a block gap must be refused without explicit recovery");
+    let error = expect_err(
+        seek_evt3_tail(
+            width,
+            height,
+            index.interval_blocks(),
+            &checkpoint,
+            std::slice::from_ref(&partial),
+            false,
+            |_| {},
+        ),
+        "a block gap must be refused without explicit recovery",
+    )?;
     assert!(matches!(
         error,
         RawSeekError::SequenceDiscontinuity {
@@ -2055,4 +2284,5 @@ fn raw_seek_resynchronises_a_partial_block_and_refuses_the_gap_without_recovery(
         report.suppressed_events,
         recovered.len()
     );
+    Ok(())
 }

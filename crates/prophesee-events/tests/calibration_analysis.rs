@@ -1,5 +1,6 @@
 use std::{path::Path, time::Duration};
 
+use anyhow::{Context, anyhow};
 use native_raw_evt3::{
     HostReceipt, ManifestEntry, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec, RawEvt3Writer,
     SensorGeometry, SourceIdentity, SourceKind, SourceModel,
@@ -17,6 +18,16 @@ const CREATED_NS: u64 = 1_700_000_000_000_000_000;
 const HOT_X: u16 = 1167;
 const HOT_Y: u16 = 601;
 const HOT_MASK_CODE: u64 = 770_448;
+
+fn expect_err<T, E>(
+    result: std::result::Result<T, E>,
+    context: &str,
+) -> anyhow::Result<E> {
+    match result {
+        Ok(_) => Err(anyhow!("{context}: expected error")),
+        Err(error) => Ok(error),
+    }
+}
 
 struct Evt3Encoder {
     words: Vec<u16>,
@@ -92,7 +103,7 @@ fn write_container(
     height: u32,
     phases: &[CalibrationPhase],
     events: &[NativeEvent],
-) {
+) -> anyhow::Result<()> {
     let spec = RawEvt3Spec::new(
         SourceIdentity::new(
             SourceKind::Synthetic,
@@ -100,14 +111,18 @@ fn write_container(
             "calibration-fixture",
             "calibration-test",
         )
-        .unwrap(),
-        SensorGeometry::new(width, height).unwrap(),
+        .context("calibration source identity")?,
+        SensorGeometry::new(width, height).context("calibration sensor geometry")?,
         CREATED_NS,
         [0x5a; 16],
     )
     .with_manifest_entries(phase_markers(phases));
-    let writer =
-        RawEvt3Writer::create(path, spec, RawEvt3PoolConfig::new(8, 64 * 1024).unwrap()).unwrap();
+    let writer = RawEvt3Writer::create(
+        path,
+        spec,
+        RawEvt3PoolConfig::new(8, 64 * 1024).context("calibration library pool")?,
+    )
+    .context("create raw EVT3 calibration container")?;
     let payload = Evt3Encoder::new().encode(events);
     writer
         .admit_block(
@@ -117,9 +132,10 @@ fn write_container(
             },
             &payload,
         )
-        .unwrap();
+        .context("admit calibration event block")?;
     let receipt = writer.finish();
     assert!(matches!(receipt.outcome, RawEvt3Outcome::Complete(_)));
+    Ok(())
 }
 
 fn phase_markers(phases: &[CalibrationPhase]) -> Vec<ManifestEntry> {
@@ -208,11 +224,11 @@ fn evk4_phases() -> Vec<CalibrationPhase> {
     .collect()
 }
 
-fn evk4_geometry() -> (u16, u16) {
-    (
-        u16::try_from(EVK4_HOT_PIXEL_PROFILE.mask.sensor_width).expect("EVK4 width"),
-        u16::try_from(EVK4_HOT_PIXEL_PROFILE.mask.sensor_height).expect("EVK4 height"),
-    )
+fn evk4_geometry() -> anyhow::Result<(u16, u16)> {
+    Ok((
+        u16::try_from(EVK4_HOT_PIXEL_PROFILE.mask.sensor_width).context("EVK4 width")?,
+        u16::try_from(EVK4_HOT_PIXEL_PROFILE.mask.sensor_height).context("EVK4 height")?,
+    ))
 }
 
 fn noise_pixels(width: u16, height: u16) -> Vec<(u16, u16)> {
@@ -236,9 +252,9 @@ fn noise_pixels(width: u16, height: u16) -> Vec<(u16, u16)> {
     pixels
 }
 
-fn evk4_events(phases: &[CalibrationPhase]) -> Vec<NativeEvent> {
+fn evk4_events(phases: &[CalibrationPhase]) -> anyhow::Result<Vec<NativeEvent>> {
     let mut events = Vec::new();
-    let (width, height) = evk4_geometry();
+    let (width, height) = evk4_geometry()?;
     for phase in phases {
         if phase.kind == CalibrationPhaseKind::StuckHpfMax {
             continue;
@@ -255,7 +271,7 @@ fn evk4_events(phases: &[CalibrationPhase]) -> Vec<NativeEvent> {
     let stuck_phase = phases
         .iter()
         .find(|phase| phase.kind == CalibrationPhaseKind::StuckHpfMax)
-        .unwrap();
+        .context("stuck HPF max phase")?;
     for index in 0..600_u64 {
         events.push(NativeEvent {
             t_us: stuck_phase.count_start_sensor_us() + index * 300,
@@ -267,7 +283,7 @@ fn evk4_events(phases: &[CalibrationPhase]) -> Vec<NativeEvent> {
     let white_low = phases
         .iter()
         .find(|phase| phase.kind == CalibrationPhaseKind::WhiteLow)
-        .unwrap();
+        .context("white low phase")?;
     for index in 0..1200_u64 {
         events.push(NativeEvent {
             t_us: white_low.count_start_sensor_us() + index * 150,
@@ -279,7 +295,7 @@ fn evk4_events(phases: &[CalibrationPhase]) -> Vec<NativeEvent> {
     let dark = phases
         .iter()
         .find(|phase| phase.kind == CalibrationPhaseKind::Dark)
-        .unwrap();
+        .context("dark phase")?;
     for (ordinal, (x, y)) in noise_pixels(width, height).into_iter().enumerate() {
         let count = if ordinal < 40 { 1 } else { 2 };
         for event_index in 0..count {
@@ -294,7 +310,7 @@ fn evk4_events(phases: &[CalibrationPhase]) -> Vec<NativeEvent> {
             });
         }
     }
-    events
+    Ok(events)
 }
 
 fn compact_profile() -> HotPixelProfile {
@@ -318,21 +334,21 @@ fn compact_profile() -> HotPixelProfile {
 }
 
 #[test]
-fn phase_fixture_classifies_exact_hot_pixel_and_packs_its_mask_code() {
-    let directory = tempfile::tempdir().unwrap();
+fn phase_fixture_classifies_exact_hot_pixel_and_packs_its_mask_code() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
     let container = directory.path().join("calibration.evt3");
     let phases = evk4_phases();
-    let events = evk4_events(&phases);
-    let (width, height) = evk4_geometry();
+    let events = evk4_events(&phases)?;
+    let (width, height) = evk4_geometry()?;
     write_container(
         &container,
         u32::from(width),
         u32::from(height),
         &phases,
         &events,
-    );
+    )?;
 
-    let report = analyze_calibration_container(&container, EVK4_HOT_PIXEL_PROFILE).unwrap();
+    let report = analyze_calibration_container(&container, EVK4_HOT_PIXEL_PROFILE)?;
 
     assert_eq!(report.profile, EVK4_HOT_PIXEL_PROFILE);
     assert_eq!(report.container, container);
@@ -344,13 +360,25 @@ fn phase_fixture_classifies_exact_hot_pixel_and_packs_its_mask_code() {
     assert_eq!(report.events_outside_phases, 0);
     assert_eq!(report.events_in_settle, 0);
     assert_eq!(report.phases.len(), 9);
-    assert_eq!(report.phases[0].kind, CalibrationPhaseKind::Dark);
-    assert_eq!(report.phases[0].events, 620);
-    assert_eq!(report.phases[0].observed_pixels, 81);
-    assert_eq!(report.phases[6].kind, CalibrationPhaseKind::StuckHpfMax);
-    assert_eq!(report.phases[6].events, 600);
-    assert_eq!(report.phases[8].kind, CalibrationPhaseKind::Dark);
-    assert_eq!(report.phases[8].events, 500);
+    let first_phase = report
+        .phases
+        .first()
+        .context("first calibration phase")?;
+    assert_eq!(first_phase.kind, CalibrationPhaseKind::Dark);
+    assert_eq!(first_phase.events, 620);
+    assert_eq!(first_phase.observed_pixels, 81);
+    let stuck_phase = report
+        .phases
+        .get(6)
+        .context("stuck HPF max calibration phase")?;
+    assert_eq!(stuck_phase.kind, CalibrationPhaseKind::StuckHpfMax);
+    assert_eq!(stuck_phase.events, 600);
+    let last_phase = report
+        .phases
+        .get(8)
+        .context("final calibration phase")?;
+    assert_eq!(last_phase.kind, CalibrationPhaseKind::Dark);
+    assert_eq!(last_phase.events, 500);
     assert_eq!(report.thresholds.dark_active_pixels, 81);
     assert_eq!(report.thresholds.dark_active_median_events, 2);
     assert_eq!(report.thresholds.dark_threshold_events, 200);
@@ -372,7 +400,10 @@ fn phase_fixture_classifies_exact_hot_pixel_and_packs_its_mask_code() {
     );
     assert_eq!(report.candidates.len(), 1);
 
-    let candidate = &report.candidates[0];
+    let candidate = report
+        .candidates
+        .first()
+        .context("hot pixel candidate")?;
     assert_eq!(candidate.rank, 0);
     assert_eq!((candidate.x, candidate.y), (HOT_X, HOT_Y));
     assert_eq!(candidate.mask_code, HOT_MASK_CODE);
@@ -389,24 +420,41 @@ fn phase_fixture_classifies_exact_hot_pixel_and_packs_its_mask_code() {
     assert_eq!(candidate.neighbour_dark_rate_hz, 0.0);
     assert!(candidate.isolation_ratio > 2.0);
     assert_eq!(candidate.phases.len(), 9);
-    assert_eq!(candidate.phases[0].events, 500);
-    assert_eq!(candidate.phases[0].interval_count, 499);
-    assert_eq!(candidate.phases[0].mean_interval_us, Some(400.0));
-    assert_eq!(candidate.phases[0].minimum_interval_us, Some(400));
-    assert_eq!(candidate.phases[0].maximum_interval_us, Some(400));
-    assert_eq!(candidate.phases[6].events, 0);
-    assert_eq!(candidate.phases[7].kind, CalibrationPhaseKind::DeadCheck);
-    assert_eq!(candidate.phases[7].events, 500);
+    let candidate_first_phase = candidate
+        .phases
+        .first()
+        .context("candidate first calibration phase")?;
+    assert_eq!(candidate_first_phase.events, 500);
+    assert_eq!(candidate_first_phase.interval_count, 499);
+    assert_eq!(candidate_first_phase.mean_interval_us, Some(400.0));
+    assert_eq!(candidate_first_phase.minimum_interval_us, Some(400));
+    assert_eq!(candidate_first_phase.maximum_interval_us, Some(400));
+    let candidate_stuck_phase = candidate
+        .phases
+        .get(6)
+        .context("candidate stuck phase")?;
+    assert_eq!(candidate_stuck_phase.events, 0);
+    let candidate_dead_check = candidate
+        .phases
+        .get(7)
+        .context("candidate dead check phase")?;
+    assert_eq!(candidate_dead_check.kind, CalibrationPhaseKind::DeadCheck);
+    assert_eq!(candidate_dead_check.events, 500);
 
     assert_eq!(report.mask.entries.len(), 1);
-    assert_eq!(report.mask.entries[0].slot, 0);
-    assert_eq!(report.mask.entries[0].code, HOT_MASK_CODE);
+    let mask_entry = report
+        .mask
+        .entries
+        .first()
+        .context("packed hot pixel mask entry")?;
+    assert_eq!(mask_entry.slot, 0);
+    assert_eq!(mask_entry.code, HOT_MASK_CODE);
     assert_eq!(
-        report.mask.entries[0].code,
+        mask_entry.code,
         EVK4_HOT_PIXEL_PROFILE
             .mask
             .pixel_code(HOT_X, HOT_Y)
-            .unwrap()
+            .context("EVK4 hot pixel mask code")?
     );
     assert_eq!(
         report.mask.words.len(),
@@ -418,11 +466,12 @@ fn phase_fixture_classifies_exact_hot_pixel_and_packs_its_mask_code() {
             .read_entry(&report.mask.words, 0),
         Some(HOT_MASK_CODE)
     );
+    Ok(())
 }
 
 #[test]
-fn compact_profile_geometry_drives_counts_and_mask_codes() {
-    let directory = tempfile::tempdir().unwrap();
+fn compact_profile_geometry_drives_counts_and_mask_codes() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
     let container = directory.path().join("compact.evt3");
     let profile = compact_profile();
     let width = profile.mask.sensor_width;
@@ -431,6 +480,7 @@ fn compact_profile_geometry_drives_counts_and_mask_codes() {
         calibration_phase(0, CalibrationPhaseKind::Dark, 0, 10_000, 1_000),
         calibration_phase(1, CalibrationPhaseKind::WhiteLow, 10_000, 20_000, 1_000),
     ];
+    let dark_phase = phases.first().context("dark phase")?;
     let mut events = Vec::new();
     let hot_pixels = [(7, 5, 30_u64, 250_u64), (9, 6, 12_u64, 600_u64)];
     for phase in &phases {
@@ -447,27 +497,27 @@ fn compact_profile_geometry_drives_counts_and_mask_codes() {
     }
     for index in 0..20_u64 {
         events.push(NativeEvent {
-            t_us: phases[0].count_start_sensor_us() + 300 + index * 100,
+            t_us: dark_phase.count_start_sensor_us() + 300 + index * 100,
             x: 10 + (index % 16) as u16,
             y: 10 + (index / 16) as u16,
             on: index.is_multiple_of(2),
         });
     }
     events.push(NativeEvent {
-        t_us: phases[0].count_start_sensor_us() + 500,
+        t_us: dark_phase.count_start_sensor_us() + 500,
         x: 1,
         y: 1,
         on: true,
     });
     events.push(NativeEvent {
-        t_us: phases[0].count_start_sensor_us() + 1_500,
+        t_us: dark_phase.count_start_sensor_us() + 1_500,
         x: 2,
         y: 2,
         on: false,
     });
-    write_container(&container, width, height, &phases, &events);
+    write_container(&container, width, height, &phases, &events)?;
 
-    let report = analyze_calibration_container(&container, profile).unwrap();
+    let report = analyze_calibration_container(&container, profile)?;
 
     assert_eq!(report.sensor_width, width);
     assert_eq!(report.sensor_height, height);
@@ -479,23 +529,45 @@ fn compact_profile_geometry_drives_counts_and_mask_codes() {
         u64::from(width) * u64::from(height) - 24
     );
     assert_eq!(report.candidates.len(), 2);
-    let strongest_code = profile.mask.pixel_code(7, 5).unwrap();
-    let second_code = profile.mask.pixel_code(9, 6).unwrap();
-    let strongest = &report.candidates[0];
+    let strongest_code = profile
+        .mask
+        .pixel_code(7, 5)
+        .context("strongest hot pixel mask code")?;
+    let second_code = profile
+        .mask
+        .pixel_code(9, 6)
+        .context("second hot pixel mask code")?;
+    let strongest = report
+        .candidates
+        .first()
+        .context("strongest hot pixel candidate")?;
     assert_eq!((strongest.x, strongest.y), (7, 5));
     assert_eq!(strongest.mask_code, strongest_code);
     assert_eq!(strongest.dark_excess_events, 25);
     assert!(strongest.confidence > 0.9);
-    let second = &report.candidates[1];
+    let second = report
+        .candidates
+        .get(1)
+        .context("second hot pixel candidate")?;
     assert_eq!((second.x, second.y), (9, 6));
     assert_eq!(second.mask_code, second_code);
     assert_eq!(second.dark_excess_events, 7);
     assert!(second.confidence > 0.9);
     assert_eq!(report.mask.entries.len(), 2);
-    assert_eq!(report.mask.entries[0].slot, 0);
-    assert_eq!(report.mask.entries[0].code, strongest_code);
-    assert_eq!(report.mask.entries[1].slot, 1);
-    assert_eq!(report.mask.entries[1].code, second_code);
+    let first_mask_entry = report
+        .mask
+        .entries
+        .first()
+        .context("first packed mask entry")?;
+    assert_eq!(first_mask_entry.slot, 0);
+    assert_eq!(first_mask_entry.code, strongest_code);
+    let second_mask_entry = report
+        .mask
+        .entries
+        .get(1)
+        .context("second packed mask entry")?;
+    assert_eq!(second_mask_entry.slot, 1);
+    assert_eq!(second_mask_entry.code, second_code);
     assert_eq!(report.mask.words.len(), profile.mask.word_count);
     assert_eq!(
         profile.mask.read_entry(&report.mask.words, 0),
@@ -508,11 +580,12 @@ fn compact_profile_geometry_drives_counts_and_mask_codes() {
     assert_eq!(report.thresholds.dark_active_pixels, 24);
     assert_eq!(report.thresholds.dark_active_median_events, 1);
     assert_eq!(report.thresholds.dark_threshold_events, 5);
+    Ok(())
 }
 
 #[test]
-fn analysis_refuses_malformed_phase_markers_with_typed_errors() {
-    let directory = tempfile::tempdir().unwrap();
+fn analysis_refuses_malformed_phase_markers_with_typed_errors() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
     let container = directory.path().join("overlapping.evt3");
     let phases = vec![
         calibration_phase(0, CalibrationPhaseKind::Dark, 0, 100_000, 1_000),
@@ -524,39 +597,46 @@ fn analysis_refuses_malformed_phase_markers_with_typed_errors() {
         y: HOT_Y,
         on: true,
     }];
-    let (width, height) = evk4_geometry();
+    let (width, height) = evk4_geometry()?;
     write_container(
         &container,
         u32::from(width),
         u32::from(height),
         &phases,
         &events,
-    );
+    )?;
 
-    let error = analyze_calibration_container(&container, EVK4_HOT_PIXEL_PROFILE).unwrap_err();
+    let error = expect_err(
+        analyze_calibration_container(&container, EVK4_HOT_PIXEL_PROFILE),
+        "overlapping phase markers must be rejected",
+    )?;
     assert!(matches!(
         error,
         CalibrationAnalysisError::Markers(CalibrationMarkerError::OverlappingPhases { .. })
     ));
+    Ok(())
 }
 
 #[test]
-fn analysis_refuses_profile_geometry_that_does_not_match_the_container() {
-    let directory = tempfile::tempdir().unwrap();
+fn analysis_refuses_profile_geometry_that_does_not_match_the_container() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
     let container = directory.path().join("geometry.evt3");
     let phases = evk4_phases();
-    let events = evk4_events(&phases);
-    let (width, height) = evk4_geometry();
+    let events = evk4_events(&phases)?;
+    let (width, height) = evk4_geometry()?;
     write_container(
         &container,
         u32::from(width),
         u32::from(height),
         &phases,
         &events,
-    );
+    )?;
 
     let profile = compact_profile();
-    let error = analyze_calibration_container(&container, profile).unwrap_err();
+    let error = expect_err(
+        analyze_calibration_container(&container, profile),
+        "mismatched profile geometry must be rejected",
+    )?;
     assert!(matches!(
         error,
         CalibrationAnalysisError::GeometryMismatch {
@@ -569,4 +649,5 @@ fn analysis_refuses_profile_geometry_that_does_not_match_the_container() {
             && profile_width == profile.mask.sensor_width
             && profile_height == profile.mask.sensor_height
     ));
+    Ok(())
 }
