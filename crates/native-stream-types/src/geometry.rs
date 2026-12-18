@@ -535,8 +535,8 @@ mod tests {
     }
 
     #[test]
-    fn evk4_linear_masks_derive_word_counts_and_trailing_bit_limits(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn evk4_linear_masks_derive_word_counts_and_trailing_bit_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(EVK4_X_MASK_PROFILE.bit_count(), 1280);
         assert_eq!(EVK4_X_MASK_PROFILE.word_count(), 20);
         assert_eq!(EVK4_X_MASK_PROFILE.trailing_bits(), 0);
@@ -591,8 +591,8 @@ mod tests {
     }
 
     #[test]
-    fn sensor_geometry_accepts_evk4_and_reports_structured_policy_errors(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn sensor_geometry_accepts_evk4_and_reports_structured_policy_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             EVK4_SENSOR_GEOMETRY,
             SensorGeometry::new(EVK4_SENSOR_WIDTH_PX, EVK4_SENSOR_HEIGHT_PX)?
@@ -643,8 +643,8 @@ mod tests {
     }
 
     #[test]
-    fn geometry_policies_keep_preview_uint16_raw_evt3_and_rerun_bounds_distinct(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn geometry_policies_keep_preview_uint16_raw_evt3_and_rerun_bounds_distinct()
+    -> Result<(), Box<dyn std::error::Error>> {
         let preview = SensorGeometry::new_bounded(1280, 720, PREVIEW_SENSOR_BOUNDS)?;
         assert_eq!(preview.pixel_count(), 921_600);
         assert_eq!(
@@ -715,8 +715,8 @@ mod tests {
     }
 
     #[test]
-    fn sensor_geometry_detects_byte_count_overflow_without_wrapping(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn sensor_geometry_detects_byte_count_overflow_without_wrapping()
+    -> Result<(), Box<dyn std::error::Error>> {
         let huge = SensorGeometry::new_bounded(
             u32::MAX,
             u32::MAX,
@@ -737,8 +737,8 @@ mod tests {
     }
 
     #[test]
-    fn preview_edge_rejects_zero_and_values_above_the_wire_limit(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn preview_edge_rejects_zero_and_values_above_the_wire_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(PreviewEdge::new(0), Err(PreviewEdgeError::Zero));
         assert_eq!(
             PreviewEdge::new(1281),
@@ -755,8 +755,8 @@ mod tests {
     }
 
     #[test]
-    fn frame_geometry_reports_zero_bounds_mismatch_and_maximum_dimensions(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn frame_geometry_reports_zero_bounds_mismatch_and_maximum_dimensions()
+    -> Result<(), Box<dyn std::error::Error>> {
         let maximum = FrameGeometry::new(1280, 1280, 1280, 1280)?;
         assert_eq!(maximum.width(), 1280);
         assert_eq!(maximum.height(), 1280);

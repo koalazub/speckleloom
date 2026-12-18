@@ -38,9 +38,7 @@ async fn close_wait_includes_native_cli_escalation_and_reaping(cx: &mut TestAppC
             .lines()
             .find_map(|line| line.strip_prefix("CLOSE_JOB_PID="))
         {
-            break process_id
-                .parse::<i32>()
-                .expect("native child process id");
+            break process_id.parse::<i32>().expect("native child process id");
         }
         assert!(snapshot.status.is_active());
         assert!(changes.changed().await);
@@ -387,9 +385,9 @@ async fn independent_snapshot_consumers_and_terminal_wait_follow_real_child_even
     ));
     std::future::poll_fn(|cx| match close_wait.as_mut().poll(cx) {
         Poll::Pending => Poll::Ready(()),
-        Poll::Ready(_) => std::panic::resume_unwind(Box::new(
-            "child was terminal before the stop release",
-        )),
+        Poll::Ready(_) => {
+            std::panic::resume_unwind(Box::new("child was terminal before the stop release"))
+        }
     })
     .await;
     supervisor.stop();

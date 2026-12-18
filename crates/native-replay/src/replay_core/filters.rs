@@ -41,9 +41,8 @@ pub struct FilterState {
 impl FilterState {
     pub fn new(width: u32, height: u32) -> Result<Self, ReplayFilterError> {
         let geometry = SensorGeometry::new(width, height).map_err(ReplayFilterError::Geometry)?;
-        let pipeline =
-            EventFilterPipeline::new(geometry.width(), geometry.height(), Vec::new())
-                .map_err(ReplayFilterError::Pipeline)?;
+        let pipeline = EventFilterPipeline::new(geometry.width(), geometry.height(), Vec::new())
+            .map_err(ReplayFilterError::Pipeline)?;
         Ok(Self {
             geometry,
             status: FilterStatus::Active {

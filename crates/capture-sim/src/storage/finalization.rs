@@ -235,7 +235,10 @@ impl fmt::Display for ArtifactViolation {
                 formatter.write_str("raw EVT3 file magic does not match PCAPEV3E")
             }
             Self::RawHeaderSourceIdentity { source } => {
-                write!(formatter, "raw EVT3 header source identity is invalid: {source}")
+                write!(
+                    formatter,
+                    "raw EVT3 header source identity is invalid: {source}"
+                )
             }
             Self::RawHeaderGeometry { source } => {
                 write!(formatter, "raw EVT3 header geometry is invalid: {source}")
@@ -352,7 +355,10 @@ impl fmt::Display for ArtifactViolation {
                 "piezo spool record length {length_bytes} exceeds limit {limit}"
             ),
             Self::PiezoSpoolLengthConversion { source } => {
-                write!(formatter, "piezo spool record length conversion failed: {source}")
+                write!(
+                    formatter,
+                    "piezo spool record length conversion failed: {source}"
+                )
             }
             Self::PiezoSpoolEncode { source } => {
                 write!(formatter, "piezo spool batch encoding failed: {source}")
@@ -384,7 +390,10 @@ impl fmt::Display for ArtifactViolation {
             ),
             Self::ReplayIndexTruncated => formatter.write_str("replay index is truncated"),
             Self::ReplayIndexIntegerConversion { source } => {
-                write!(formatter, "replay index integer conversion failed: {source}")
+                write!(
+                    formatter,
+                    "replay index integer conversion failed: {source}"
+                )
             }
             Self::ReplayIndexHeaderLengthMismatch { expected, actual } => write!(
                 formatter,

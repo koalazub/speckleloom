@@ -91,12 +91,18 @@ fn patch(path: &Path, uuid: [u8; 16]) -> Result<()> {
             ),
         ));
     }
-    let commands =
-        u32::from_le_bytes([command_count_0, command_count_1, command_count_2, command_count_3])
-            as u64;
-    let command_bytes =
-        u32::from_le_bytes([command_bytes_0, command_bytes_1, command_bytes_2, command_bytes_3])
-            as u64;
+    let commands = u32::from_le_bytes([
+        command_count_0,
+        command_count_1,
+        command_count_2,
+        command_count_3,
+    ]) as u64;
+    let command_bytes = u32::from_le_bytes([
+        command_bytes_0,
+        command_bytes_1,
+        command_bytes_2,
+        command_bytes_3,
+    ]) as u64;
     let command_end = MACH_HEADER_64
         .checked_add(command_bytes)
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "load command span overflow"))?;
@@ -105,7 +111,16 @@ fn patch(path: &Path, uuid: [u8; 16]) -> Result<()> {
         file.seek(SeekFrom::Start(offset))?;
         let mut command = [0u8; 8];
         file.read_exact(&mut command)?;
-        let [kind_0, kind_1, kind_2, kind_3, size_0, size_1, size_2, size_3] = command;
+        let [
+            kind_0,
+            kind_1,
+            kind_2,
+            kind_3,
+            size_0,
+            size_1,
+            size_2,
+            size_3,
+        ] = command;
         let kind = u32::from_le_bytes([kind_0, kind_1, kind_2, kind_3]);
         let size = u32::from_le_bytes([size_0, size_1, size_2, size_3]) as u64;
         let next = offset
@@ -174,7 +189,8 @@ mod tests {
             0x55, 0x52,
         ];
         assert_eq!(
-            parse_uuid("50524341-5050-4341-5050-434150545552").expect("patch_lc_uuid test operation"),
+            parse_uuid("50524341-5050-4341-5050-434150545552")
+                .expect("patch_lc_uuid test operation"),
             expected
         );
         assert_eq!(

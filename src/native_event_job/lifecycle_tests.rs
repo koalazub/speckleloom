@@ -242,7 +242,15 @@ fn running_cli_ignoring_sigint_is_killed_and_reaped_before_terminal_notification
     assert!(terminal.diagnostics.contains("SIGKILL"));
     assert_reaped(pid);
     assert!(!manager.cancel().expect("terminal cancellation is inert"));
-    assert!(manager.inner.state.lock().expect("native event job lifecycle test operation").cancellation.is_none());
+    assert!(
+        manager
+            .inner
+            .state
+            .lock()
+            .expect("native event job lifecycle test operation")
+            .cancellation
+            .is_none()
+    );
     assert_eq!(
         fs::read(&fixture.source).expect("native event job lifecycle test operation"),
         b"immutable lifecycle source"
@@ -268,7 +276,11 @@ fn cancellation_deadline_is_serviced_while_both_pipes_continuously_emit_untermin
     .expect("continuous-output fixture is actually running");
     let pid = reported_pid(&ready, "READY_PID=");
     let started_at = Instant::now();
-    assert!(manager.cancel().expect("native event job lifecycle test operation"));
+    assert!(
+        manager
+            .cancel()
+            .expect("native event job lifecycle test operation")
+    );
     let terminal = wait_for(
         &manager,
         &mut subscription,
@@ -434,7 +446,11 @@ fn huge_and_malformed_utf8_on_both_pipes_preserves_sentinels_progress_and_viewer
     .expect("both bounded drains survived huge and malformed output");
     assert!(ready.diagnostics.len() <= super::MAX_DIAGNOSTIC_BYTES);
     let pid = reported_pid(&ready, "READY_PID=");
-    assert!(manager.cancel().expect("native event job lifecycle test operation"));
+    assert!(
+        manager
+            .cancel()
+            .expect("native event job lifecycle test operation")
+    );
     let terminal = wait_for(
         &manager,
         &mut subscription,
@@ -456,7 +472,13 @@ fn huge_and_malformed_utf8_on_both_pipes_preserves_sentinels_progress_and_viewer
 fn truncated_protocol_shaped_lines_cannot_change_viewer_or_progress_state() {
     let manager = short_deadline_manager();
     let id = JobDescriptor::new(1).expect("test job descriptor");
-    manager.inner.state.lock().expect("native event job lifecycle test operation").snapshot.id = Some(id);
+    manager
+        .inner
+        .state
+        .lock()
+        .expect("native event job lifecycle test operation")
+        .snapshot
+        .id = Some(id);
     for (stream, text) in [
         (OutputStream::Stdout, "PCAP_EVENT_SOURCE_VIEWER\t1234"),
         (OutputStream::Stderr, "PCAP_EVENT_PROGRESS\texport\t50\t100"),
@@ -519,8 +541,20 @@ fn terminal_jobs_keep_final_unterminated_output_and_restart_with_a_fresh_lifecyc
         assert_eq!(terminal.source.as_ref(), Some(&fixture.source));
         assert_eq!(terminal.kind, Some(NativeEventJobKind::ExportArrays));
         assert_reaped(reported_pid(&terminal, "CLI_PID="));
-        assert!(!manager.cancel().expect("native event job lifecycle test operation"));
-        assert!(manager.inner.state.lock().expect("native event job lifecycle test operation").cancellation.is_none());
+        assert!(
+            !manager
+                .cancel()
+                .expect("native event job lifecycle test operation")
+        );
+        assert!(
+            manager
+                .inner
+                .state
+                .lock()
+                .expect("native event job lifecycle test operation")
+                .cancellation
+                .is_none()
+        );
         previous_id = id.get();
     }
 }

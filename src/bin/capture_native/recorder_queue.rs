@@ -145,9 +145,7 @@ impl RecorderQueue {
         }
     }
 
-    pub(super) fn worker_cleanup_failure(
-        &self,
-    ) -> Option<super::acquisition::CaptureWorkersError> {
+    pub(super) fn worker_cleanup_failure(&self) -> Option<super::acquisition::CaptureWorkersError> {
         self.lock_state().worker_cleanup_failure.clone()
     }
 
@@ -186,9 +184,12 @@ impl RecorderQueue {
     }
 
     fn poisoned_error(&self, state: &RecorderQueueState) -> Option<QueueError> {
-        state.poison.as_ref().map(|poison| QueueError::ReportedFailure {
-            message: poison.to_string(),
-        })
+        state
+            .poison
+            .as_ref()
+            .map(|poison| QueueError::ReportedFailure {
+                message: poison.to_string(),
+            })
     }
 
     pub(super) fn request_raw_fatal_failure(&self, message: String) {

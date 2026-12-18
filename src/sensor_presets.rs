@@ -114,10 +114,9 @@ impl PartialEq for PresetError {
                 },
             ) => left_field == right_field && left_source.to_string() == right_source.to_string(),
             (Self::InvalidBoolean(left), Self::InvalidBoolean(right)) => left == right,
-            (
-                Self::InvalidMask { expected: left },
-                Self::InvalidMask { expected: right },
-            ) => left == right,
+            (Self::InvalidMask { expected: left }, Self::InvalidMask { expected: right }) => {
+                left == right
+            }
             (Self::MaskWordRange(left), Self::MaskWordRange(right)) => {
                 left.to_string() == right.to_string()
             }
@@ -952,7 +951,10 @@ pub fn save_new(
         .to_string();
     let preset = SensorPreset::from_draft(name, driver, configuration)?;
     let bytes = preset.encode()?;
-    let directory = match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    let directory = match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         Some(parent) => parent,
         None => Path::new("."),
     };

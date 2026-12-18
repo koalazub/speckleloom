@@ -201,8 +201,9 @@ impl JobInner {
                 eprintln!("native event job state lock was poisoned: {poisoned}");
                 let mut state = poisoned.into_inner();
                 state.snapshot.status = NativeEventJobStatus::Failed {
-                    message: "Native event job state was interrupted. Reopen the app, then try again."
-                        .into(),
+                    message:
+                        "Native event job state was interrupted. Reopen the app, then try again."
+                            .into(),
                 };
                 state.cancellation = None;
                 state
@@ -1227,7 +1228,8 @@ mod tests {
             ]
             .map(OsString::from)
         );
-        let roi = super::SpatialRoi::new(608, 328, 672, 392).expect("native event job test operation");
+        let roi =
+            super::SpatialRoi::new(608, 328, 672, 392).expect("native event job test operation");
         assert_eq!(
             cli_arguments(
                 NativeEventJobKind::AnalyzeRerun {
@@ -1297,7 +1299,10 @@ mod tests {
             NativeEventJobKind::InspectInterval {
                 start_us: 1_500_000,
                 end_us_exclusive: 2_000_000,
-                roi: Some(super::SpatialRoi::new(600, 320, 664, 384).expect("native event job test operation")),
+                roi: Some(
+                    super::SpatialRoi::new(600, 320, 664, 384)
+                        .expect("native event job test operation"),
+                ),
             },
             source,
             None,
@@ -1796,7 +1801,10 @@ mod tests {
         );
         assert!(error.contains("Open in Rerun"), "{error}");
         let snapshot = manager.snapshot();
-        assert_eq!(snapshot.id, Some(JobDescriptor::new(21).expect("native event job test operation")));
+        assert_eq!(
+            snapshot.id,
+            Some(JobDescriptor::new(21).expect("native event job test operation"))
+        );
         assert!(snapshot.status.is_active());
         assert_eq!(
             manager
@@ -1812,7 +1820,10 @@ mod tests {
                 .expect_err("an active job must refuse a second start"),
             error
         );
-        assert_eq!(manager.snapshot().id, Some(JobDescriptor::new(21).expect("native event job test operation")));
+        assert_eq!(
+            manager.snapshot().id,
+            Some(JobDescriptor::new(21).expect("native event job test operation"))
+        );
     }
 
     #[test]
@@ -2007,7 +2018,11 @@ mod tests {
         id: JobDescriptor,
         status: NativeEventJobStatus,
     ) {
-        let mut state = manager.inner.state.lock().expect("native event job test operation");
+        let mut state = manager
+            .inner
+            .state
+            .lock()
+            .expect("native event job test operation");
         state.snapshot = NativeEventJobSnapshot {
             id: Some(id),
             kind: Some(NativeEventJobKind::ExportArrays),
@@ -2041,14 +2056,25 @@ mod tests {
             "CLI reaping is unconfirmed".into(),
         );
         let snapshot = manager.snapshot();
-        assert_eq!(snapshot.id, Some(JobDescriptor::new(7).expect("native event job test operation")));
+        assert_eq!(
+            snapshot.id,
+            Some(JobDescriptor::new(7).expect("native event job test operation"))
+        );
         assert!(matches!(
             snapshot.status,
             NativeEventJobStatus::Failed { ref message }
                 if message.contains("CLI reaping is unconfirmed")
         ));
         assert!(!snapshot.status.is_active());
-        assert!(manager.inner.state.lock().expect("native event job test operation").cancellation.is_none());
+        assert!(
+            manager
+                .inner
+                .state
+                .lock()
+                .expect("native event job test operation")
+                .cancellation
+                .is_none()
+        );
         assert!(manager.can_start());
     }
 
@@ -2064,7 +2090,15 @@ mod tests {
                 if message.contains("thread panicked")
         ));
         assert!(!failed.status.is_active());
-        assert!(manager.inner.state.lock().expect("native event job test operation").cancellation.is_none());
+        assert!(
+            manager
+                .inner
+                .state
+                .lock()
+                .expect("native event job test operation")
+                .cancellation
+                .is_none()
+        );
 
         seed_active_job(
             &manager,

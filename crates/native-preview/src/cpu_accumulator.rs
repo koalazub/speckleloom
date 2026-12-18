@@ -127,16 +127,13 @@ impl CpuHistograms {
             for bucket in 0..self.bucket_count {
                 let start = bucket * cells + offset;
                 let end = start + output.len();
-                let (Some(positive), Some(negative)) = (
-                    self.positive.get(start..end),
-                    self.negative.get(start..end),
-                ) else {
+                let (Some(positive), Some(negative)) =
+                    (self.positive.get(start..end), self.negative.get(start..end))
+                else {
                     continue;
                 };
-                for ((balance, positive), negative) in balances
-                    .iter_mut()
-                    .zip(positive)
-                    .zip(negative)
+                for ((balance, positive), negative) in
+                    balances.iter_mut().zip(positive).zip(negative)
                 {
                     *balance += i64::from(*positive) - i64::from(*negative);
                 }

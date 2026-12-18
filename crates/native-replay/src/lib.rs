@@ -88,7 +88,10 @@ impl std::fmt::Display for NativeReplayError {
             Self::LimitExceeded(error) => write!(formatter, "replay limit exceeded: {error}"),
             Self::InvalidOption(error) => write!(formatter, "invalid replay option: {error}"),
             Self::IntegerConversion { context, source } => {
-                write!(formatter, "replay {context} exceeds its integer range: {source}")
+                write!(
+                    formatter,
+                    "replay {context} exceeds its integer range: {source}"
+                )
             }
             Self::StatePoisoned { context } => {
                 write!(formatter, "replay state lock is poisoned: {context}")

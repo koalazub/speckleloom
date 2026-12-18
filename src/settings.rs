@@ -221,9 +221,7 @@ impl BenchInputs {
             BenchNumericField::AmplitudeVpp => self.amplitude_vpp = (input, subscription),
             BenchNumericField::OffsetV => self.offset_v = (input, subscription),
             BenchNumericField::PhaseDeg => self.phase_deg = (input, subscription),
-            BenchNumericField::Ch4ScaleVPerDiv => {
-                self.ch4_scale_v_per_div = (input, subscription)
-            }
+            BenchNumericField::Ch4ScaleVPerDiv => self.ch4_scale_v_per_div = (input, subscription),
             BenchNumericField::TimebaseScaleSPerDiv => {
                 self.timebase_scale_s_per_div = (input, subscription)
             }
@@ -742,8 +740,14 @@ impl SettingsWindow {
             cx.notify();
             return;
         }
-        let [frequency_hz, amplitude_vpp, offset_v, phase_deg, ch4_scale_v_per_div, timebase_scale_s_per_div] =
-            parsed;
+        let [
+            frequency_hz,
+            amplitude_vpp,
+            offset_v,
+            phase_deg,
+            ch4_scale_v_per_div,
+            timebase_scale_s_per_div,
+        ] = parsed;
         let candidate = BenchPreset {
             wavegen: WavegenPreset {
                 waveform,
@@ -2381,7 +2385,9 @@ mod tests {
             "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\ndarken_bench_displays=true\n",
         )
         .expect("settings test operation");
-        let loaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings test operation")
+            .expect("settings test operation");
         assert!(!loaded.auto_setup_bench());
         assert!(loaded.auto_setup_camera_connect());
         assert!(!loaded.auto_setup_hot_pixel_calibration());
@@ -2422,7 +2428,9 @@ mod tests {
             ..Default::default()
         };
         custom.save_to(&path).expect("settings test operation");
-        let reloaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
+        let reloaded = Settings::load_outcome_from(&path)
+            .expect("settings test operation")
+            .expect("settings test operation");
         assert_eq!(reloaded, custom);
         assert!(reloaded.auto_setup_bench());
         assert!(!reloaded.auto_setup_camera_connect());
@@ -2641,7 +2649,10 @@ mod tests {
                 "expected Malformed for {bad_line}"
             );
             assert!(Settings::default().save_to(&path).is_err());
-            assert_eq!(fs::read_to_string(&path).expect("settings test operation"), original);
+            assert_eq!(
+                fs::read_to_string(&path).expect("settings test operation"),
+                original
+            );
         }
     }
 
@@ -2676,7 +2687,10 @@ mod tests {
                 "expected Invalid for {invalid_lines:?}"
             );
             assert!(Settings::default().save_to(&path).is_err());
-            assert_eq!(fs::read_to_string(&path).expect("settings test operation"), original);
+            assert_eq!(
+                fs::read_to_string(&path).expect("settings test operation"),
+                original
+            );
         }
         let baseline = Settings::default();
         let overflow = BenchPreset {
@@ -2750,7 +2764,9 @@ mod tests {
             })
             .expect("settings test operation");
         custom.save_to(&path).expect("settings test operation");
-        let loaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings test operation")
+            .expect("settings test operation");
         assert_eq!(
             loaded.needle_scope_channel(),
             native_instruments::ScopeChannel::Two
@@ -2766,7 +2782,9 @@ mod tests {
             })
             .expect("settings test operation");
         cleared.save_to(&path).expect("settings test operation");
-        let loaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings test operation")
+            .expect("settings test operation");
         assert!(loaded.needle_calibration().is_none());
         assert_eq!(loaded.needle_soft_limits(), limits);
     }
@@ -2788,7 +2806,9 @@ mod tests {
             "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\n",
         )
         .expect("settings test operation");
-        let loaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings test operation")
+            .expect("settings test operation");
         assert!(loaded.needle_calibration().is_none());
         assert_eq!(
             loaded.needle_soft_limits(),
@@ -2883,7 +2903,9 @@ mod tests {
             })
             .expect("settings test operation");
         settings.save_to(&path).expect("settings test operation");
-        let loaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings test operation")
+            .expect("settings test operation");
         assert_eq!(loaded.default_centre_view(), CentreView::Needle);
     }
 }

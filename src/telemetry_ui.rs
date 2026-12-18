@@ -121,12 +121,7 @@ impl TelemetryPanel {
         self.observe_painted_frame_at(source, sequence, Instant::now());
     }
 
-    pub(crate) fn observe_painted_frame_at(
-        &mut self,
-        source: Source,
-        sequence: u64,
-        now: Instant,
-    ) {
+    pub(crate) fn observe_painted_frame_at(&mut self, source: Source, sequence: u64, now: Instant) {
         if self.phase != Phase::Running || self.source != Some(source) {
             return;
         }

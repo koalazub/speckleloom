@@ -100,7 +100,10 @@ impl Display for FilterError {
                 write!(formatter, "min_neighbors must be between 1 and {maximum}")
             }
             Self::EventCoordinateOutsideGeometry { x, y } => {
-                write!(formatter, "event coordinate ({x}, {y}) is outside sensor geometry")
+                write!(
+                    formatter,
+                    "event coordinate ({x}, {y}) is outside sensor geometry"
+                )
             }
             Self::TemporalStateNotConfigured => {
                 formatter.write_str("temporal filter state is not configured")

@@ -1399,10 +1399,14 @@ mod tests {
             .expect("recording preparation test operation");
         assert_eq!(tracker.next_step(), Some(PreparationStep::DarkenDisplays));
         assert!(plan.preparation_step_enabled(PreparationStep::DarkenDisplays));
-        tracker.complete(PreparationStep::DarkenDisplays).expect("recording preparation test operation");
+        tracker
+            .complete(PreparationStep::DarkenDisplays)
+            .expect("recording preparation test operation");
         assert_eq!(tracker.next_step(), Some(PreparationStep::ArmBench));
         assert!(plan.preparation_step_enabled(PreparationStep::ArmBench));
-        tracker.complete(PreparationStep::ArmBench).expect("recording preparation test operation");
+        tracker
+            .complete(PreparationStep::ArmBench)
+            .expect("recording preparation test operation");
         assert!(tracker.is_ready());
         let empty = RecordingPreparationPlan {
             calibrate_hot_pixels: false,

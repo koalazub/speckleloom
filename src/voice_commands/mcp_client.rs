@@ -106,10 +106,7 @@ impl std::error::Error for McpCleanupError {
 impl fmt::Display for McpClientError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Spawn {
-                executable,
-                source,
-            } => write!(
+            Self::Spawn { executable, source } => write!(
                 formatter,
                 "failed to start MCP server {}: {source}",
                 executable.display()
@@ -119,19 +116,13 @@ impl fmt::Display for McpClientError {
                 "failed to pipe MCP server {} stdio",
                 executable.display()
             ),
-            Self::StdioCleanup {
-                executable,
-                source,
-            } => write!(
+            Self::StdioCleanup { executable, source } => write!(
                 formatter,
                 "failed to stop unusable MCP server {}: {source}",
                 executable.display()
             ),
             Self::Parse { method, source } => {
-                write!(
-                    formatter,
-                    "failed to parse MCP {method} response: {source}"
-                )
+                write!(formatter, "failed to parse MCP {method} response: {source}")
             }
             Self::MissingId { method } => write!(formatter, "MCP {method} response missing id"),
             Self::BothResultAndError { method } => {
@@ -213,8 +204,8 @@ fn parse_rpc_reply<T: DeserializeOwned>(
     line: &str,
     method: &'static str,
 ) -> Result<RpcReply<T>, McpClientError> {
-    let raw: RawRpcReply<T> = serde_json::from_str(line)
-        .map_err(|source| McpClientError::Parse { method, source })?;
+    let raw: RawRpcReply<T> =
+        serde_json::from_str(line).map_err(|source| McpClientError::Parse { method, source })?;
     let id = raw.id.ok_or(McpClientError::MissingId { method })?;
     match (raw.result, raw.error) {
         (Some(result), None) => Ok(RpcReply {
@@ -423,8 +414,8 @@ impl McpStdioClient {
     }
 
     fn write_message(&mut self, message: &Value) -> Result<(), McpClientError> {
-        let mut line = serde_json::to_string(message)
-            .map_err(|source| McpClientError::Encode { source })?;
+        let mut line =
+            serde_json::to_string(message).map_err(|source| McpClientError::Encode { source })?;
         line.push('\n');
         self.writer
             .write_all(line.as_bytes())
@@ -591,7 +582,10 @@ mod tests {
         )
         .expect("tool result");
         assert_eq!(result.joined_texts(), "first\nsecond");
-        assert_eq!(interpret_tool_result(result).expect("MCP client test operation"), "first\nsecond");
+        assert_eq!(
+            interpret_tool_result(result).expect("MCP client test operation"),
+            "first\nsecond"
+        );
         let empty_entry: McpCallResult = serde_json::from_str(
             r#"{"content":[{"type":"text","text":""},{"type":"text","text":"second"}]}"#,
         )
@@ -623,7 +617,8 @@ mod tests {
         .expect("tool reply");
         assert_eq!(reply.id, 7);
         assert_eq!(
-            interpret_tool_result(reply.outcome.expect("MCP client test operation")).expect("MCP client test operation"),
+            interpret_tool_result(reply.outcome.expect("MCP client test operation"))
+                .expect("MCP client test operation"),
             "queued"
         );
     }
@@ -634,7 +629,10 @@ mod tests {
         assert_eq!(ids.allocate().expect("MCP client test operation"), 1);
         assert_eq!(ids.allocate().expect("MCP client test operation"), 2);
         let mut edge = McpRequestIds::Next(u64::MAX - 1);
-        assert_eq!(edge.allocate().expect("MCP client test operation"), u64::MAX - 1);
+        assert_eq!(
+            edge.allocate().expect("MCP client test operation"),
+            u64::MAX - 1
+        );
         assert!(matches!(
             edge.allocate(),
             Err(McpClientError::RequestIdExhausted)
@@ -688,6 +686,10 @@ mod tests {
             other => panic!("expected parse error, got {other:?}"),
         }
         assert!(std::error::Error::source(&error).is_some());
-        assert!(error.to_string().contains("failed to parse MCP initialize response"));
+        assert!(
+            error
+                .to_string()
+                .contains("failed to parse MCP initialize response")
+        );
     }
 }

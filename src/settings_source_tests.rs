@@ -25,7 +25,9 @@ fn older_preferences_without_default_source_use_camera() {
         "output_dir=/captures\naccumulation_ms=80\nfit_to_window=false\n",
     )
     .expect("settings source test operation");
-    let value = Settings::load_outcome_from(&path).expect("settings source test operation").expect("settings source test operation");
+    let value = Settings::load_outcome_from(&path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(value.default_source, DefaultSource::Camera);
     assert_eq!(value.accumulation_ms, 80);
     assert!(!value.fit_to_window);
@@ -44,9 +46,17 @@ fn invalid_default_source_cannot_be_overwritten_without_explicit_recovery() {
         Err(SettingsLoadError::Malformed { line: 4, .. })
     ));
     assert!(Settings::default().save_to(&path).is_err());
-    assert_eq!(fs::read(&path).expect("settings source test operation"), original);
-    let backup = Settings::default().recover_to(&path).expect("settings source test operation");
-    assert_eq!(fs::read(backup).expect("settings source test operation"), original);
+    assert_eq!(
+        fs::read(&path).expect("settings source test operation"),
+        original
+    );
+    let backup = Settings::default()
+        .recover_to(&path)
+        .expect("settings source test operation");
+    assert_eq!(
+        fs::read(backup).expect("settings source test operation"),
+        original
+    );
     assert_eq!(
         Settings::load_outcome_from(&path).expect("settings source test operation"),
         Some(Settings::default())
@@ -86,8 +96,16 @@ fn settings_choices_activate_from_the_keyboard_in_order(cx: &mut TestAppContext)
     window_cx.update(|window, app| window.draw(app).clear(app));
     press_and_release_keys(window_cx, "tab tab space");
     window_cx.run_until_parked();
-    assert_eq!(shared.lock().expect("settings source test operation").default_source, DefaultSource::Replay);
-    let loaded = Settings::load_outcome_from(&path).expect("settings source test operation").expect("settings source test operation");
+    assert_eq!(
+        shared
+            .lock()
+            .expect("settings source test operation")
+            .default_source,
+        DefaultSource::Replay
+    );
+    let loaded = Settings::load_outcome_from(&path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(loaded.default_source, DefaultSource::Replay);
 }
 
@@ -96,7 +114,10 @@ fn window_size_choices_persist_without_touching_other_preferences(cx: &mut TestA
     let mounted = mount_settings(cx, Settings::default(), 640.0, 1400.0, 16.0);
     let shared = mounted.shared.clone();
     let path = mounted.path.clone();
-    let initial = shared.lock().expect("settings source test operation").clone();
+    let initial = shared
+        .lock()
+        .expect("settings source test operation")
+        .clone();
     let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
     for (selector, expected) in [
         ("window-size-compact", WindowSize::Compact),
@@ -116,8 +137,16 @@ fn window_size_choices_persist_without_touching_other_preferences(cx: &mut TestA
         window_cx.run_until_parked();
         window_cx.update(|window, app| window.draw(app).clear(app));
         window_cx.run_until_parked();
-        let loaded = Settings::load_outcome_from(&path).expect("settings source test operation").expect("settings source test operation");
-        assert_eq!(shared.lock().expect("settings source test operation").window_size, expected);
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings source test operation")
+            .expect("settings source test operation");
+        assert_eq!(
+            shared
+                .lock()
+                .expect("settings source test operation")
+                .window_size,
+            expected
+        );
         assert_eq!(loaded.window_size, expected);
         assert_eq!(loaded.output_dir, initial.output_dir);
         assert_eq!(loaded.accumulation_ms, initial.accumulation_ms);
@@ -134,7 +163,10 @@ fn actual_default_source_controls_persist_without_writing_real_preferences(
     let directory = tempfile::tempdir().expect("settings source test operation");
     let path = directory.path().join("preferences.conf");
     let shared = Arc::new(Mutex::new(Settings::default()));
-    let initial = shared.lock().expect("settings source test operation").clone();
+    let initial = shared
+        .lock()
+        .expect("settings source test operation")
+        .clone();
     let window_shared = shared.clone();
     let window_path = path.clone();
     let (_, window_cx) = cx.add_window_view(move |window, cx| {
@@ -158,8 +190,16 @@ fn actual_default_source_controls_persist_without_writing_real_preferences(
         window_cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         window_cx.run_until_parked();
         window_cx.update(|window, app| window.draw(app).clear(app));
-        let loaded = Settings::load_outcome_from(&path).expect("settings source test operation").expect("settings source test operation");
-        assert_eq!(shared.lock().expect("settings source test operation").default_source, expected);
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings source test operation")
+            .expect("settings source test operation");
+        assert_eq!(
+            shared
+                .lock()
+                .expect("settings source test operation")
+                .default_source,
+            expected
+        );
         assert_eq!(loaded.default_source, expected);
         assert_eq!(loaded.output_dir, initial.output_dir);
         assert_eq!(loaded.accumulation_ms, initial.accumulation_ms);
@@ -280,13 +320,29 @@ fn settings_checkbox_activates_from_enter(cx: &mut TestAppContext) {
     }
     press_and_release_keys(&mut window_cx, "enter");
     window_cx.run_until_parked();
-    assert!(!mounted.shared.lock().expect("settings source test operation").fit_to_window);
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    assert!(
+        !mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .fit_to_window
+    );
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert!(!loaded.fit_to_window);
     press_and_release_keys(&mut window_cx, "space");
     window_cx.run_until_parked();
-    assert!(mounted.shared.lock().expect("settings source test operation").fit_to_window);
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    assert!(
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .fit_to_window
+    );
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert!(loaded.fit_to_window);
 }
 
@@ -310,7 +366,9 @@ fn shortcut_editor_captures_a_key_and_persists_it(cx: &mut TestAppContext) {
             .bindings(PlaybackAction::TogglePlayback),
         ["shift-space".to_owned()]
     );
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(
         loaded
             .playback_shortcuts
@@ -328,8 +386,17 @@ fn theme_choices_persist_and_update_the_mounted_appearance(cx: &mut TestAppConte
         .expect("rendered theme control");
     window_cx.simulate_click(bounds.center(), gpui::Modifiers::default());
     window_cx.run_until_parked();
-    assert_eq!(mounted.shared.lock().expect("settings source test operation").theme, ThemeMode::Light);
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    assert_eq!(
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .theme,
+        ThemeMode::Light
+    );
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(loaded.theme, ThemeMode::Light);
 }
 
@@ -348,8 +415,17 @@ fn accumulation_pop_up_persists_the_selected_preset(cx: &mut TestAppContext) {
         .expect("rendered accumulation pop-up item");
     window_cx.simulate_click(item.center(), gpui::Modifiers::default());
     window_cx.run_until_parked();
-    assert_eq!(mounted.shared.lock().expect("settings source test operation").accumulation_ms, 100);
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    assert_eq!(
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .accumulation_ms,
+        100
+    );
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(loaded.accumulation_ms, 100);
 }
 
@@ -368,8 +444,17 @@ fn default_centre_view_choices_persist(cx: &mut TestAppContext) {
             .expect("rendered default centre view control");
         window_cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         window_cx.run_until_parked();
-        assert_eq!(mounted.shared.lock().expect("settings source test operation").default_centre_view, expected);
-        let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+        assert_eq!(
+            mounted
+                .shared
+                .lock()
+                .expect("settings source test operation")
+                .default_centre_view,
+            expected
+        );
+        let loaded = Settings::load_outcome_from(&mounted.path)
+            .expect("settings source test operation")
+            .expect("settings source test operation");
         assert_eq!(loaded.default_centre_view, expected);
     }
 }
@@ -475,8 +560,20 @@ fn off_preset_accumulation_shows_inline_validation_in_the_preview_group(cx: &mut
 fn bench_auto_setup_and_sync_toggles_persist(cx: &mut TestAppContext) {
     let mounted = mount_settings(cx, Settings::default(), 640.0, 4200.0, 16.0);
     let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
-    assert!(!mounted.shared.lock().expect("settings source test operation").auto_setup_bench());
-    assert!(mounted.shared.lock().expect("settings source test operation").auto_setup_camera_connect());
+    assert!(
+        !mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .auto_setup_bench()
+    );
+    assert!(
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .auto_setup_camera_connect()
+    );
     assert!(
         !mounted
             .shared
@@ -484,9 +581,29 @@ fn bench_auto_setup_and_sync_toggles_persist(cx: &mut TestAppContext) {
             .expect("settings source test operation")
             .auto_setup_hot_pixel_calibration()
     );
-    assert!(mounted.shared.lock().expect("settings source test operation").auto_setup_wavegen());
-    assert!(mounted.shared.lock().expect("settings source test operation").auto_setup_scope());
-    assert!(mounted.shared.lock().expect("settings source test operation").bench_preset().wavegen.sync);
+    assert!(
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .auto_setup_wavegen()
+    );
+    assert!(
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .auto_setup_scope()
+    );
+    assert!(
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .bench_preset()
+            .wavegen
+            .sync
+    );
 
     for selector in [
         "auto-setup-bench-toggle",
@@ -504,7 +621,11 @@ fn bench_auto_setup_and_sync_toggles_persist(cx: &mut TestAppContext) {
         window_cx.update(|window, app| window.draw(app).clear(app));
     }
 
-    let in_memory = mounted.shared.lock().expect("settings source test operation").clone();
+    let in_memory = mounted
+        .shared
+        .lock()
+        .expect("settings source test operation")
+        .clone();
     assert!(in_memory.auto_setup_bench());
     assert!(!in_memory.auto_setup_camera_connect());
     assert!(in_memory.auto_setup_hot_pixel_calibration());
@@ -516,7 +637,9 @@ fn bench_auto_setup_and_sync_toggles_persist(cx: &mut TestAppContext) {
         BenchInstrumentTargets::None
     );
 
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(loaded, in_memory);
 
     let scope_bounds = window_cx
@@ -526,7 +649,11 @@ fn bench_auto_setup_and_sync_toggles_persist(cx: &mut TestAppContext) {
     window_cx.run_until_parked();
     window_cx.update(|window, app| window.draw(app).clear(app));
     assert_eq!(
-        mounted.shared.lock().expect("settings source test operation").active_bench_targets(),
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .active_bench_targets(),
         BenchInstrumentTargets::ScopeOnly
     );
 }
@@ -552,7 +679,9 @@ fn bench_waveform_switches_persist_and_toggle_input_read_only(cx: &mut TestAppCo
             .waveform,
         WaveformFunction::Noise
     );
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(
         loaded.bench_preset().wavegen.waveform,
         WaveformFunction::Noise
@@ -619,7 +748,9 @@ fn bench_waveform_switches_persist_and_toggle_input_read_only(cx: &mut TestAppCo
             .waveform,
         WaveformFunction::Square
     );
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(
         loaded.bench_preset().wavegen.waveform,
         WaveformFunction::Square
@@ -668,8 +799,17 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
             timebase_scale_s_per_div: 0.2,
         },
     };
-    assert_eq!(mounted.shared.lock().expect("settings source test operation").bench_preset(), expected);
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    assert_eq!(
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .bench_preset(),
+        expected
+    );
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(loaded.bench_preset(), expected);
 
     mounted.settings.update(&mut window_cx, |view, cx| {
@@ -694,8 +834,17 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
             .debug_bounds("settings-bench-preset-notice")
             .is_some()
     );
-    assert_eq!(mounted.shared.lock().expect("settings source test operation").bench_preset(), expected);
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    assert_eq!(
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .bench_preset(),
+        expected
+    );
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(loaded.bench_preset(), expected);
 
     mounted.settings.update(&mut window_cx, |view, cx| {
@@ -726,7 +875,14 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
     });
     assert!(amp_err);
     assert!(offset_err);
-    assert_eq!(mounted.shared.lock().expect("settings source test operation").bench_preset(), expected);
+    assert_eq!(
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .bench_preset(),
+        expected
+    );
 
     let offset_bounds = window_cx
         .debug_bounds("bench-wavegen-offset-input")
@@ -751,10 +907,16 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
     window_cx.update(|window, app| window.draw(app).clear(app));
 
     assert_eq!(
-        mounted.shared.lock().expect("settings source test operation").bench_preset(),
+        mounted
+            .shared
+            .lock()
+            .expect("settings source test operation")
+            .bench_preset(),
         BenchPreset::default()
     );
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(loaded.bench_preset(), BenchPreset::default());
     let texts = mounted.settings.read_with(&window_cx, |view, app| {
         [
@@ -812,7 +974,9 @@ fn bench_numeric_input_submit_applies_and_persists(cx: &mut TestAppContext) {
             .frequency_hz,
         2.5
     );
-    let loaded = Settings::load_outcome_from(&mounted.path).expect("settings source test operation").expect("settings source test operation");
+    let loaded = Settings::load_outcome_from(&mounted.path)
+        .expect("settings source test operation")
+        .expect("settings source test operation");
     assert_eq!(loaded.bench_preset().wavegen.frequency_hz, 2.5);
 }
 
@@ -842,7 +1006,11 @@ fn switching_from_dc_to_sine_falls_back_invalid_frequency_and_rejects_headroom_o
     window_cx.simulate_click(sine_bounds.center(), gpui::Modifiers::default());
     window_cx.run_until_parked();
     window_cx.update(|window, app| window.draw(app).clear(app));
-    let switched = mounted.shared.lock().expect("settings source test operation").bench_preset();
+    let switched = mounted
+        .shared
+        .lock()
+        .expect("settings source test operation")
+        .bench_preset();
     assert_eq!(switched.wavegen.waveform, WaveformFunction::Sine);
     assert_eq!(switched.wavegen.frequency_hz, DEFAULT_WAVEGEN_FREQUENCY_HZ);
     assert_eq!(

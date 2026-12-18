@@ -186,8 +186,7 @@ fn pump_bridge_tick(
             changed = true;
         }
     }
-    match try_lock_voice_listener_status(&this.voice_listener_status).map(|status| status.clone())
-    {
+    match try_lock_voice_listener_status(&this.voice_listener_status).map(|status| status.clone()) {
         Ok(voice_status) => {
             if state.last_voice_status.as_ref() != Some(&voice_status) {
                 state.last_voice_status = Some(voice_status);
@@ -316,8 +315,7 @@ impl CaptureWindow {
                     },
                     Ok(Ok(None)) => this.status = "No recording inspected.".into(),
                     Ok(Err(error)) => {
-                        this.status =
-                            format!("Couldn't open the file picker: {error}. Try again.");
+                        this.status = format!("Couldn't open the file picker: {error}. Try again.");
                     }
                     Err(error) => {
                         this.status = format!("The file picker closed: {error}. Try again.");
@@ -390,10 +388,7 @@ impl CaptureWindow {
                             if let Err(error) =
                                 handle.update(cx, |_, window, _| window.remove_window())
                             {
-                                report_detached_ui_update(
-                                    "stale provenance window removal",
-                                    error,
-                                );
+                                report_detached_ui_update("stale provenance window removal", error);
                             }
                         }
                         return;
@@ -402,8 +397,8 @@ impl CaptureWindow {
                     match &opened {
                         Ok(handle) => {
                             if let Some(previous) = this.provenance.open(*handle) {
-                                if let Err(error) = previous
-                                    .update(cx, |_, window, _| window.remove_window())
+                                if let Err(error) =
+                                    previous.update(cx, |_, window, _| window.remove_window())
                                 {
                                     report_detached_ui_update(
                                         "replaced provenance window removal",
@@ -414,9 +409,8 @@ impl CaptureWindow {
                             this.status = "Recording details loaded.".into();
                         }
                         Err(error) => {
-                            this.status = format!(
-                                "Couldn't open the recording details: {error}. Try again."
-                            );
+                            this.status =
+                                format!("Couldn't open the recording details: {error}. Try again.");
                         }
                     }
                     cx.notify();
@@ -424,8 +418,7 @@ impl CaptureWindow {
                 if let Err(error) = handled {
                     report_detached_ui_update("provenance inspection UI update", error);
                     if let Ok(handle) = opened
-                        && let Err(error) =
-                            handle.update(cx, |_, window, _| window.remove_window())
+                        && let Err(error) = handle.update(cx, |_, window, _| window.remove_window())
                     {
                         report_detached_ui_update("orphaned provenance window removal", error);
                     }
@@ -989,8 +982,10 @@ impl CaptureWindow {
                             needle_view::step_scope_ch4_scale(scope.ch4_scale_v_per_div, zoom_in);
                     }
                     needle_view::ScopeZoomAxis::Timebase => {
-                        scope.timebase_scale_s_per_div =
-                            needle_view::step_scope_timebase(scope.timebase_scale_s_per_div, zoom_in);
+                        scope.timebase_scale_s_per_div = needle_view::step_scope_timebase(
+                            scope.timebase_scale_s_per_div,
+                            zoom_in,
+                        );
                     }
                 }
                 let next_preset = native_instruments::BenchPreset { scope, ..preset };
@@ -1264,17 +1259,16 @@ impl CaptureWindow {
         self.settings_subscription = Some(cx.subscribe(
             settings,
             |this, _, event: &settings::SettingsChanged, cx| {
-                let (theme, centre_view) =
-                    match with_preferences(&this.preferences, |settings| {
-                        (settings.theme(), settings.default_centre_view())
-                    }) {
-                        Ok(settings) => settings,
-                        Err(error) => {
-                            this.status = error.to_string();
-                            cx.notify();
-                            return;
-                        }
-                    };
+                let (theme, centre_view) = match with_preferences(&this.preferences, |settings| {
+                    (settings.theme(), settings.default_centre_view())
+                }) {
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        this.status = error.to_string();
+                        cx.notify();
+                        return;
+                    }
+                };
                 cx.set_window_appearance(theme.appearance());
                 this.set_centre_view(centre_view);
                 this.sync_agent_bridge();
@@ -1453,18 +1447,18 @@ impl CaptureWindow {
             let handled = this.update(cx, |this, cx| match &result {
                 Ok(handle) => {
                     if !this.camera_controls_handle.finish_opening(ticket, *handle) {
-                        if let Err(error) =
-                            handle.update(cx, |_, window, _| window.remove_window())
+                        if let Err(error) = handle.update(cx, |_, window, _| window.remove_window())
                         {
-                            report_detached_ui_update("stale camera controls window removal", error);
+                            report_detached_ui_update(
+                                "stale camera controls window removal",
+                                error,
+                            );
                         }
                     }
                 }
                 Err(error) => {
                     this.camera_controls_handle.fail_opening(ticket);
-                    this.status = format!(
-                        "Could not open camera controls: {error}"
-                    );
+                    this.status = format!("Could not open camera controls: {error}");
                     cx.notify();
                 }
             });
@@ -1509,7 +1503,10 @@ impl CaptureWindow {
         &self,
         state: &command_palette::CommandPaletteState,
     ) -> Result<Vec<command_palette::PaletteEntry>, UiStateLockError> {
-        Ok(command_palette::entries(&state.query, self.palette_context()?))
+        Ok(command_palette::entries(
+            &state.query,
+            self.palette_context()?,
+        ))
     }
 
     pub(crate) fn open_settings_group(
@@ -2193,14 +2190,12 @@ impl CaptureWindow {
                     async move { settings::Settings::save_shared_to(&shared, &preferences_path) },
                 )
                 .await;
-            if let Err(error) = result
-                && let Err(update_error) = this.update(cx, |this, cx| {
-                    this.status = format!(
-                        "Couldn't save the bench setup setting: {error}. Open Settings to review it."
-                    );
-                    cx.notify();
-                })
-            {
+            if let Err(error) = result && let Err(update_error) = this.update(cx, |this, cx| {
+                this.status = format!(
+                    "Couldn't save the bench setup setting: {error}. Open Settings to review it."
+                );
+                cx.notify();
+            }) {
                 report_detached_ui_update("bench setup save update", update_error);
             }
         })
@@ -2292,17 +2287,16 @@ impl CaptureWindow {
                     }
                     return false;
                 }
-                let accumulation_ms =
-                    match with_preferences(&self.preferences, |preferences| {
-                        preferences.accumulation_ms()
-                    }) {
-                        Ok(accumulation_ms) => accumulation_ms,
-                        Err(error) => {
-                            self.status = error.to_string();
-                            cx.notify();
-                            return false;
-                        }
-                    };
+                let accumulation_ms = match with_preferences(&self.preferences, |preferences| {
+                    preferences.accumulation_ms()
+                }) {
+                    Ok(accumulation_ms) => accumulation_ms,
+                    Err(error) => {
+                        self.status = error.to_string();
+                        cx.notify();
+                        return false;
+                    }
+                };
                 match self.supervisor.start_calibrated_recording(
                     "auto-calibration-preview".into(),
                     accumulation_ms,
@@ -2383,14 +2377,12 @@ impl CaptureWindow {
                     async move { settings::Settings::save_shared_to(&shared, &preferences_path) },
                 )
                 .await;
-            if let Err(error) = result
-                && let Err(update_error) = this.update(cx, |this, cx| {
-                    this.status = format!(
-                        "Couldn't save the bench display setting: {error}. Open Settings to review it."
-                    );
-                    cx.notify();
-                })
-            {
+            if let Err(error) = result && let Err(update_error) = this.update(cx, |this, cx| {
+                this.status = format!(
+                    "Couldn't save the bench display setting: {error}. Open Settings to review it."
+                );
+                cx.notify();
+            }) {
                 report_detached_ui_update("bench display save update", update_error);
             }
         })
@@ -2429,14 +2421,12 @@ impl CaptureWindow {
                     async move { settings::Settings::save_shared_to(&shared, &preferences_path) },
                 )
                 .await;
-            if let Err(error) = result
-                && let Err(update_error) = this.update(cx, |this, cx| {
-                    this.status = format!(
-                        "Couldn't save the voice commands setting: {error}. Open Settings to review it."
-                    );
-                    cx.notify();
-                })
-            {
+            if let Err(error) = result && let Err(update_error) = this.update(cx, |this, cx| {
+                this.status = format!(
+                    "Couldn't save the voice commands setting: {error}. Open Settings to review it."
+                );
+                cx.notify();
+            }) {
                 report_detached_ui_update("voice commands save update", update_error);
             }
         })
@@ -2594,7 +2584,9 @@ impl CaptureWindow {
                         match receiver.recv() {
                             Ok(outcome) if outcome.accepted => Ok("queued".to_owned()),
                             Ok(outcome) => Err(outcome.message),
-                            Err(error) => Err(format!("voice command outcome unavailable: {error}")),
+                            Err(error) => {
+                                Err(format!("voice command outcome unavailable: {error}"))
+                            }
                         }
                     },
                     |_transcript| {},
@@ -2765,15 +2757,14 @@ impl CaptureWindow {
     pub(crate) fn spawn_bridge_pump(&mut self, cx: &mut Context<'_, Self>) {
         let queue = self.bridge_command_queue.clone();
         let subscription = self.supervisor.subscribe();
-        let last_voice_status =
-            match try_lock_voice_listener_status(&self.voice_listener_status) {
-                Ok(status) => Some(status.clone()),
-                Err(error) => {
-                    self.status = error.to_string();
-                    cx.notify();
-                    None
-                }
-            };
+        let last_voice_status = match try_lock_voice_listener_status(&self.voice_listener_status) {
+            Ok(status) => Some(status.clone()),
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                None
+            }
+        };
         let initial_needle_visibility =
             self.show_event_view && self.active_centre_panes().contains(CentrePaneKind::Needle);
         let needle_visibility =
@@ -3250,9 +3241,8 @@ impl CaptureWindow {
                         return;
                     }
                 };
-                let stem =
-                    recording_policy::session_stem(prefs.output_dir(), started_at)
-                        .with_extension("mcap");
+                let stem = recording_policy::session_stem(prefs.output_dir(), started_at)
+                    .with_extension("mcap");
                 match stem.file_name() {
                     Some(name) => name.to_string_lossy().into_owned(),
                     None => "recording.mcap".into(),
@@ -4335,9 +4325,7 @@ impl CaptureWindow {
                     settings.developer_mode(),
                 ),
                 Err(error) => {
-                    self.status = format!(
-                        "Replay export destination cannot be updated: {error}"
-                    );
+                    self.status = format!("Replay export destination cannot be updated: {error}");
                     cx.notify();
                     return;
                 }

@@ -181,8 +181,7 @@ pub(super) fn run_writer(
                             Some((index, sequence, receipt, buffer))
                         }
                         None => {
-                            state.in_flight_blocks =
-                                state.in_flight_blocks.saturating_sub(1);
+                            state.in_flight_blocks = state.in_flight_blocks.saturating_sub(1);
                             state.latch(IncompleteReason::WriterPanicked);
                             None
                         }

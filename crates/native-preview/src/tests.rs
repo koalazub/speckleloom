@@ -1186,8 +1186,7 @@ fn preview_errors_preserve_typed_sources_and_send_sync_static() {
         Some(&PreviewError::SensorClockRegressed)
     );
     assert_eq!(
-        std::error::Error::source(wrapper)
-            .and_then(|source| source.downcast_ref::<PreviewError>()),
+        std::error::Error::source(wrapper).and_then(|source| source.downcast_ref::<PreviewError>()),
         Some(&PreviewError::SensorClockRegressed)
     );
 

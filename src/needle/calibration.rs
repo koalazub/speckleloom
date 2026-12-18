@@ -23,9 +23,7 @@ pub enum NeedleCalibrationError {
     SoftLimitsMustBracketZero,
     SoftLimitsMinimumNotLessThanMaximum,
     SeparationNotFinite,
-    SeparationNotNumber {
-        source: std::num::ParseFloatError,
-    },
+    SeparationNotNumber { source: std::num::ParseFloatError },
     SeparationEmpty,
     CalibrationZeroNotFinite,
     CalibrationSlopeInvalid,
@@ -34,19 +32,11 @@ pub enum NeedleCalibrationError {
     LvdtVoltageNotFinite,
     LvdtDisplacementNotFinite,
     LvdtPeakToPeakVoltageInvalid,
-    PointVoltageNotFinite {
-        point: CalibrationPointLabel,
-    },
-    PointPositionNotFinite {
-        point: CalibrationPointLabel,
-    },
+    PointVoltageNotFinite { point: CalibrationPointLabel },
+    PointPositionNotFinite { point: CalibrationPointLabel },
     PointsNotDistinct,
-    PointAMissing {
-        channel: ScopeChannel,
-    },
-    PointBMissing {
-        channel: ScopeChannel,
-    },
+    PointAMissing { channel: ScopeChannel },
+    PointBMissing { channel: ScopeChannel },
 }
 
 impl std::fmt::Display for NeedleCalibrationError {
@@ -58,10 +48,12 @@ impl std::fmt::Display for NeedleCalibrationError {
             Self::SoftLimitsMustBracketZero => {
                 formatter.write_str("Needle soft limits must bracket zero displacement.")
             }
-            Self::SoftLimitsMinimumNotLessThanMaximum => formatter
-                .write_str("Needle soft limit minimum must be less than the maximum."),
-            Self::SeparationNotFinite => formatter
-                .write_str("Known separation must be a finite number greater than 0 mm."),
+            Self::SoftLimitsMinimumNotLessThanMaximum => {
+                formatter.write_str("Needle soft limit minimum must be less than the maximum.")
+            }
+            Self::SeparationNotFinite => {
+                formatter.write_str("Known separation must be a finite number greater than 0 mm.")
+            }
             Self::SeparationNotNumber { .. } => {
                 formatter.write_str("Known separation must be a number in mm.")
             }
@@ -82,13 +74,18 @@ impl std::fmt::Display for NeedleCalibrationError {
             Self::LvdtDisplacementNotFinite => {
                 formatter.write_str("LVDT displacement is not finite.")
             }
-            Self::LvdtPeakToPeakVoltageInvalid => formatter
-                .write_str("LVDT peak-to-peak voltage must be finite and nonnegative."),
+            Self::LvdtPeakToPeakVoltageInvalid => {
+                formatter.write_str("LVDT peak-to-peak voltage must be finite and nonnegative.")
+            }
             Self::PointVoltageNotFinite { point } => {
                 write!(formatter, "Point {} voltage must be finite.", point.label())
             }
             Self::PointPositionNotFinite { point } => {
-                write!(formatter, "Point {} position must be finite.", point.label())
+                write!(
+                    formatter,
+                    "Point {} position must be finite.",
+                    point.label()
+                )
             }
             Self::PointsNotDistinct => {
                 formatter.write_str("Calibration points need distinct positions.")
@@ -409,14 +406,10 @@ pub fn fit_calibration_from_points(
         (CalibrationPointLabel::B, point_b),
     ] {
         if !point.voltage_v.is_finite() {
-            return Err(NeedleCalibrationError::PointVoltageNotFinite {
-                point: point_label,
-            });
+            return Err(NeedleCalibrationError::PointVoltageNotFinite { point: point_label });
         }
         if !point.position_mm.is_finite() {
-            return Err(NeedleCalibrationError::PointPositionNotFinite {
-                point: point_label,
-            });
+            return Err(NeedleCalibrationError::PointPositionNotFinite { point: point_label });
         }
     }
     let delta_mm = point_b.position_mm - point_a.position_mm;

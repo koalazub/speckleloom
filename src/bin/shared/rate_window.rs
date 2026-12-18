@@ -180,11 +180,11 @@ impl EventRateWindow {
     pub(super) fn snapshot(&self) -> Option<EventWindowSnapshot> {
         let latest = self.latest_bucket?;
         let oldest = latest.saturating_sub(EVENT_RATE_BUCKET_COUNT as u64 - 1);
-        let (total_events, positive_events, negative_events, span_us) =
-            match self.totals_and_span() {
-                Some(totals) => totals,
-                None => (0, 0, 0, 0),
-            };
+        let (total_events, positive_events, negative_events, span_us) = match self.totals_and_span()
+        {
+            Some(totals) => totals,
+            None => (0, 0, 0, 0),
+        };
         let rates = self.rates();
         let buckets = (oldest..=latest)
             .map(|bucket| {

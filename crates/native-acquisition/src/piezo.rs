@@ -401,9 +401,7 @@ impl PiezoMachine {
             let transition_error = if matches!(self.phase, PiezoPhase::Absent) {
                 None
             } else {
-                self.phase
-                    .transition(PiezoPhase::Absent)
-                    .err()
+                self.phase.transition(PiezoPhase::Absent).err()
             };
             if let Some(transition_error) = transition_error {
                 let error = self.latch(

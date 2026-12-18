@@ -71,11 +71,10 @@ impl ReplayRequest {
         if !metadata.is_file() {
             return Err(ReplaySelectionError::NotRegularFile(path));
         }
-        let mut file =
-            fs::File::open(&path).map_err(|source| ReplaySelectionError::Metadata {
-                path: path.clone(),
-                source,
-            })?;
+        let mut file = fs::File::open(&path).map_err(|source| ReplaySelectionError::Metadata {
+            path: path.clone(),
+            source,
+        })?;
         let mut magic = [0; MCAP_MAGIC.len()];
         if let Err(source) = file.read_exact(&mut magic) {
             eprintln!(
@@ -187,8 +186,9 @@ impl ReplayDerivationError {
                     && left_source.kind() == right_source.kind()
                     && left_source.raw_os_error() == right_source.raw_os_error()
             }
-            (Self::Read { .. }, Self::Read { .. })
-            | (Self::Derive { .. }, Self::Derive { .. }) => true,
+            (Self::Read { .. }, Self::Read { .. }) | (Self::Derive { .. }, Self::Derive { .. }) => {
+                true
+            }
             _ => false,
         }
     }
@@ -242,8 +242,9 @@ pub enum ReplaySelectionError {
 impl PartialEq for ReplaySelectionError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::NoFiles, Self::NoFiles)
-            | (Self::NoRecordingLoaded, Self::NoRecordingLoaded) => true,
+            (Self::NoFiles, Self::NoFiles) | (Self::NoRecordingLoaded, Self::NoRecordingLoaded) => {
+                true
+            }
             (Self::MultipleFiles(left), Self::MultipleFiles(right)) => left == right,
             (Self::UnsupportedFile(left), Self::UnsupportedFile(right))
             | (Self::MissingFile(left), Self::MissingFile(right))
@@ -449,9 +450,8 @@ fn derive_raw_evt3(raw: PathBuf) -> Result<ReplayRequest, ReplaySelectionError> 
             },
         )
     })?;
-    let sha256 = source_sha256_hex(&raw).map_err(|source| {
-        derivation_error(&raw, ReplayDerivationError::Read { source })
-    })?;
+    let sha256 = source_sha256_hex(&raw)
+        .map_err(|source| derivation_error(&raw, ReplayDerivationError::Read { source }))?;
     let hash_directory = directory
         .join(&sha256)
         .join(derivation_cache_fingerprint(&DerivationOptions::default()));
@@ -496,9 +496,7 @@ fn derive_raw_evt3(raw: PathBuf) -> Result<ReplayRequest, ReplaySelectionError> 
     }
     let temporary = unique_derived_path(&hash_directory);
     let report = derive_raw_evt3_container(&raw, &temporary, &DerivationOptions::default())
-        .map_err(|source| {
-            derivation_error(&raw, ReplayDerivationError::Derive { source })
-        })?;
+        .map_err(|source| derivation_error(&raw, ReplayDerivationError::Derive { source }))?;
     if report.container_sha256 != sha256 {
         remove_derivation_temporary(&temporary);
         return Err(derivation_error(
@@ -553,7 +551,11 @@ mod tests {
                 source: io::Error::new(io::ErrorKind::PermissionDenied, "cache denied"),
             },
         };
-        assert!(derivation.to_string().contains("cannot create cache: cache denied"));
+        assert!(
+            derivation
+                .to_string()
+                .contains("cannot create cache: cache denied")
+        );
         assert!(std::error::Error::source(&derivation).is_some());
         let metadata = ReplaySelectionError::Metadata {
             path: PathBuf::from("trial.mcap"),
@@ -570,8 +572,8 @@ mod tests {
             "prophesee-missing-replay-{}.mcap",
             std::process::id()
         ));
-        let error = ReplayRequest::validate(missing.clone())
-            .expect_err("missing replay file must fail");
+        let error =
+            ReplayRequest::validate(missing.clone()).expect_err("missing replay file must fail");
         assert_eq!(error, ReplaySelectionError::MissingFile(missing));
     }
 }

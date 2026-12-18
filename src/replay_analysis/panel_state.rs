@@ -263,10 +263,7 @@ impl ReplayAnalysisPanel {
         let rerun_link_task = cx.spawn(async move |this, cx| {
             while subscription.changed().await {
                 if let Err(error) = this.update(cx, |_, cx| cx.notify()) {
-                    crate::shell::report_detached_ui_update(
-                        "replay playback link update",
-                        error,
-                    );
+                    crate::shell::report_detached_ui_update("replay playback link update", error);
                     return;
                 }
             }
@@ -426,10 +423,7 @@ impl ReplayAnalysisPanel {
                 panel.cursor_animation_frame = CursorAnimationFrame::Idle;
                 cx.notify();
             }) {
-                crate::shell::report_detached_ui_update(
-                    "replay cursor animation update",
-                    error,
-                );
+                crate::shell::report_detached_ui_update("replay cursor animation update", error);
             }
         });
     }
@@ -585,10 +579,7 @@ impl ReplayAnalysisPanel {
                 panel.expire_request_at(Instant::now(), cx);
                 panel.arm_request_deadline(cx);
             }) {
-                crate::shell::report_detached_ui_update(
-                    "replay request deadline update",
-                    error,
-                );
+                crate::shell::report_detached_ui_update("replay request deadline update", error);
             }
         });
         self.request_deadline = Some(RequestDeadline { at, _task: task });
@@ -1294,7 +1285,9 @@ impl ReplayAnalysisPanel {
                         end_us_exclusive: range.end_us_exclusive,
                         roi,
                     },
-                    Ok(None) => native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0, roi },
+                    Ok(None) => {
+                        native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0, roi }
+                    }
                     Err(error) => {
                         self.message = Some(error.to_string());
                         cx.notify();

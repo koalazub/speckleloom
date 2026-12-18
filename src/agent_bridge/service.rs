@@ -180,14 +180,8 @@ pub(crate) enum BridgeWorkerFault {
 impl PartialEq for BridgeWorkerFault {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (
-                Self::ConnectionSpawn { source: left },
-                Self::ConnectionSpawn { source: right },
-            )
-            | (
-                Self::ListenerAccept { source: left },
-                Self::ListenerAccept { source: right },
-            ) => {
+            (Self::ConnectionSpawn { source: left }, Self::ConnectionSpawn { source: right })
+            | (Self::ListenerAccept { source: left }, Self::ListenerAccept { source: right }) => {
                 left.kind() == right.kind()
                     && left.raw_os_error() == right.raw_os_error()
                     && left.as_ref().to_string() == right.as_ref().to_string()
@@ -202,7 +196,9 @@ impl Eq for BridgeWorkerFault {}
 impl BridgeWorkerFault {
     fn clone_io_error(error: &io::Error) -> io::Error {
         match error.raw_os_error() {
-            Some(code) if error.kind() != io::ErrorKind::Other => io::Error::from_raw_os_error(code),
+            Some(code) if error.kind() != io::ErrorKind::Other => {
+                io::Error::from_raw_os_error(code)
+            }
             _ => io::Error::new(error.kind(), error.to_string()),
         }
     }
@@ -887,9 +883,8 @@ pub(super) fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
 }
 
 fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
-    let length = u32::try_from(payload.len()).map_err(|source| {
-        io::Error::new(io::ErrorKind::InvalidInput, source)
-    })?;
+    let length = u32::try_from(payload.len())
+        .map_err(|source| io::Error::new(io::ErrorKind::InvalidInput, source))?;
     writer.write_all(&length.to_le_bytes())?;
     writer.write_all(payload)?;
     writer.flush()
@@ -1336,7 +1331,10 @@ mod tests {
         assert!(commands.is_closed());
         assert!(commands.generation() > 0);
         assert!(matches!(
-            faults.lock().expect("agent bridge service test operation").clone(),
+            faults
+                .lock()
+                .expect("agent bridge service test operation")
+                .clone(),
             Some(BridgeWorkerFault::ListenerAccept { .. })
         ));
     }

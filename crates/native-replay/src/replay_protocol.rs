@@ -318,8 +318,9 @@ impl DecodeError {
 }
 
 pub fn decode_control(bytes: &[u8]) -> Result<ControlMessage, DecodeError> {
-    let envelope = capture_protocol_core::decode_envelope(bytes)
-        .map_err(|source| DecodeError::protocol_source(DiagnosticCategory::Control, false, source))?;
+    let envelope = capture_protocol_core::decode_envelope(bytes).map_err(|source| {
+        DecodeError::protocol_source(DiagnosticCategory::Control, false, source)
+    })?;
     match envelope.payload_type() {
         wire::Payload::Command => decode_command_envelope(&envelope).map(ControlMessage::Command),
         wire::Payload::ConfigurationState => {
@@ -581,8 +582,9 @@ pub struct DecodedReplaySnapshot {
 }
 
 pub fn decode_worker_message(bytes: &[u8]) -> Result<WorkerMessage, DecodeError> {
-    let envelope = capture_protocol_core::decode_envelope(bytes)
-        .map_err(|source| DecodeError::protocol_source(DiagnosticCategory::Protocol, true, source))?;
+    let envelope = capture_protocol_core::decode_envelope(bytes).map_err(|source| {
+        DecodeError::protocol_source(DiagnosticCategory::Protocol, true, source)
+    })?;
     match envelope.payload_type() {
         wire::Payload::ReplayAnalysisReady => decode_replay_ready(&envelope),
         wire::Payload::ReplayAnalysisResult => decode_replay_result(&envelope),
@@ -1876,9 +1878,7 @@ pub fn encode_export_cancel(
     )
 }
 
-pub fn encode_replay_command(
-    command: &ReplayCommand,
-) -> Result<Vec<u8>, ReplayProtocolError> {
+pub fn encode_replay_command(command: &ReplayCommand) -> Result<Vec<u8>, ReplayProtocolError> {
     let mut builder = FlatBufferBuilder::new();
     let input_path = builder.create_string(match command.input_path.as_deref() {
         Some(path) => path,
@@ -2037,16 +2037,16 @@ mod tests {
         context: &str,
     ) -> Result<DecodeError, Box<dyn std::error::Error>> {
         match result {
-            Ok(_) => Err(
-                std::io::Error::other(format!("{context}: expected decode failure")).into(),
-            ),
+            Ok(_) => {
+                Err(std::io::Error::other(format!("{context}: expected decode failure")).into())
+            }
             Err(error) => Ok(error),
         }
     }
 
     #[test]
-    fn replay_snapshot_round_trips_all_filters_and_counts(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn replay_snapshot_round_trips_all_filters_and_counts() -> Result<(), Box<dyn std::error::Error>>
+    {
         let filters = vec![
             FilterSpec::TemporalRange {
                 start_us: 10,
@@ -2105,21 +2105,19 @@ mod tests {
             activity_off: &[3, 2, 1],
         };
         let packet = replay_ready(9, &snapshot)?;
-        let (generation, decoded) = match decode_success(
-            decode_worker_message(&packet),
-            "worker message",
-        )? {
-            WorkerMessage::ReplayReady {
-                generation,
-                snapshot,
-            } => (generation, snapshot),
-            other => {
-                return Err(std::io::Error::other(format!(
-                    "expected replay ready, received {other:?}"
-                ))
-                .into());
-            }
-        };
+        let (generation, decoded) =
+            match decode_success(decode_worker_message(&packet), "worker message")? {
+                WorkerMessage::ReplayReady {
+                    generation,
+                    snapshot,
+                } => (generation, snapshot),
+                other => {
+                    return Err(std::io::Error::other(format!(
+                        "expected replay ready, received {other:?}"
+                    ))
+                    .into());
+                }
+            };
         assert_eq!(generation, 9);
         assert_eq!(decoded.source_path.as_str(), snapshot.source_path);
         assert_eq!(decoded.playback, snapshot.playback);
@@ -2132,8 +2130,8 @@ mod tests {
     }
 
     #[test]
-    fn initial_configuration_packet_matches_display_request_wire_format(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn initial_configuration_packet_matches_display_request_wire_format()
+    -> Result<(), Box<dyn std::error::Error>> {
         let visualization = VisualizationSettings {
             target_fps: 60,
             accumulation_ms: 80,
@@ -2207,8 +2205,8 @@ mod tests {
     }
 
     #[test]
-    fn typed_replay_commands_round_trip_through_the_wire(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn typed_replay_commands_round_trip_through_the_wire() -> Result<(), Box<dyn std::error::Error>>
+    {
         let filter = FilterSpec::Polarity {
             include_on: true,
             include_off: false,
@@ -2357,8 +2355,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_packets_decode_through_the_shared_codec(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn replay_packets_decode_through_the_shared_codec() -> Result<(), Box<dyn std::error::Error>> {
         let ready = session_ready(
             Some(&DeviceInfo {
                 name: "Prophesee EVK4".to_owned(),
@@ -2384,16 +2381,16 @@ mod tests {
         );
 
         let error = session_error(DiagnosticCategory::Acquisition, &"x".repeat(9_000))?;
-        let (category, message) =
-            match capture_protocol_core::decode_size_prefixed(&error, &mut 0)? {
-                CommonMessage::Error { category, message } => (category, message),
-                other => {
-                    return Err(std::io::Error::other(format!(
-                        "expected error packet, received {other:?}"
-                    ))
-                    .into());
-                }
-            };
+        let (category, message) = match capture_protocol_core::decode_size_prefixed(&error, &mut 0)?
+        {
+            CommonMessage::Error { category, message } => (category, message),
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "expected error packet, received {other:?}"
+                ))
+                .into());
+            }
+        };
         assert_eq!(category, "acquisition");
         assert_eq!(message.len(), 8_192);
 
@@ -2425,18 +2422,16 @@ mod tests {
             processing_ms: 8.25,
             representative_window: None,
         })?;
-        let decoded = match decode_success(
-            decode_worker_message(&diagnostics),
-            "diagnostics message",
-        )? {
-            WorkerMessage::Diagnostics(decoded) => decoded,
-            other => {
-                return Err(std::io::Error::other(format!(
-                    "expected diagnostics message, received {other:?}"
-                ))
-                .into());
-            }
-        };
+        let decoded =
+            match decode_success(decode_worker_message(&diagnostics), "diagnostics message")? {
+                WorkerMessage::Diagnostics(decoded) => decoded,
+                other => {
+                    return Err(std::io::Error::other(format!(
+                        "expected diagnostics message, received {other:?}"
+                    ))
+                    .into());
+                }
+            };
         assert_eq!(decoded.sensor_clock_us, Some(1_000));
         assert_eq!(decoded.total_events, Some(42));
         assert_eq!(decoded.preview_sequence, Some(9));
@@ -2471,8 +2466,8 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_endpoint_two_to_the_64_round_trips_through_commands_and_snapshots(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn exclusive_endpoint_two_to_the_64_round_trips_through_commands_and_snapshots()
+    -> Result<(), Box<dyn std::error::Error>> {
         let exclusive_max = SENSOR_TIME_END_EXCLUSIVE_MAX;
         for operation in [
             ReplayOperation::SetOutPoint {
@@ -2520,9 +2515,10 @@ mod tests {
             width: 320,
             height: 240,
             rate: 1.0,
-            playback: PlaybackSelection::Committed(
-                SensorTimeRange::new(u64::MAX - 1, exclusive_max)?,
-            ),
+            playback: PlaybackSelection::Committed(SensorTimeRange::new(
+                u64::MAX - 1,
+                exclusive_max,
+            )?),
             filters: &[],
             filters_bypassed: false,
             filter_counts: None,
@@ -2571,8 +2567,8 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_endpoint_above_two_to_the_64_is_rejected(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn exclusive_endpoint_above_two_to_the_64_is_rejected() -> Result<(), Box<dyn std::error::Error>>
+    {
         let invalid = SENSOR_TIME_END_EXCLUSIVE_MAX + 1;
         let command = ReplayCommand {
             generation: 7,
@@ -2604,8 +2600,8 @@ mod tests {
     }
 
     #[test]
-    fn export_receipt_exclusive_max_round_trips_and_invalid_halves_reject(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn export_receipt_exclusive_max_round_trips_and_invalid_halves_reject()
+    -> Result<(), Box<dyn std::error::Error>> {
         let receipt = ExportReceipt {
             input_path: "/recordings/source.mcap".to_owned(),
             input_device: 1,
@@ -2631,10 +2627,8 @@ mod tests {
             None,
             Some(&receipt),
         )?;
-        let decoded = match decode_success(
-            decode_worker_message(&packet),
-            "decode export result",
-        )? {
+        let decoded = match decode_success(decode_worker_message(&packet), "decode export result")?
+        {
             WorkerMessage::ReplayResult {
                 receipt: Some(decoded),
                 ..
@@ -2677,8 +2671,8 @@ mod tests {
     }
 
     #[test]
-    fn worker_filter_chain_decode_preserves_typed_cause_at_boundary(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn worker_filter_chain_decode_preserves_typed_cause_at_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
         let filters = (0..6)
             .map(|_| FilterSpec::Polarity {
                 include_on: true,

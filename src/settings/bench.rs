@@ -170,12 +170,9 @@ impl BenchPresetNotice {
 
 pub(crate) fn parse_bench_input_f64(field: BenchNumericField, raw: &str) -> Result<f64, String> {
     let trimmed = raw.trim();
-    let parsed = trimmed.parse::<f64>().map_err(|error| {
-        format!(
-            "{} must be a finite number: {error}",
-            field.input_label()
-        )
-    })?;
+    let parsed = trimmed
+        .parse::<f64>()
+        .map_err(|error| format!("{} must be a finite number: {error}", field.input_label()))?;
     if !parsed.is_finite() {
         return Err(format!("{} must be a finite number.", field.input_label()));
     }

@@ -1112,23 +1112,24 @@ impl AcquisitionCore {
         }
         self.runtime.deactivate_request();
         match outcome {
-            RawRecordingCompletionOutcome::Complete => match self.stats.raw.path().map(str::to_owned)
-            {
-                Some(path) => {
-                    self.stats.raw = RawTrialState::Complete {
-                        path,
-                        bytes_written,
-                        blocks_admitted,
-                        blocks_written,
-                    };
-                    self.ledger.mark_raw_complete(epoch);
+            RawRecordingCompletionOutcome::Complete => {
+                match self.stats.raw.path().map(str::to_owned) {
+                    Some(path) => {
+                        self.stats.raw = RawTrialState::Complete {
+                            path,
+                            bytes_written,
+                            blocks_admitted,
+                            blocks_written,
+                        };
+                        self.ledger.mark_raw_complete(epoch);
+                    }
+                    None => self.fail_raw_recording(RawFinalizeFailure::new(
+                        RawFinalizeFailureKind::MissingEvidencePath,
+                        wire::RecordingOutcome::FailedIncomplete,
+                        "raw EVT3 evidence path is missing",
+                    )),
                 }
-                None => self.fail_raw_recording(RawFinalizeFailure::new(
-                    RawFinalizeFailureKind::MissingEvidencePath,
-                    wire::RecordingOutcome::FailedIncomplete,
-                    "raw EVT3 evidence path is missing",
-                )),
-            },
+            }
             RawRecordingCompletionOutcome::Failed { reason } => {
                 self.fail_raw_recording(RawFinalizeFailure::new(
                     RawFinalizeFailureKind::IncompleteEvidence,
@@ -1328,11 +1329,11 @@ mod tests {
     use crate::ports::CapturedBatch;
     use crate::preview::PreviewSettings;
     use crate::queue::QueueError;
+    use crate::recording::RecordingRuntimeCore;
     use crate::recording::channel::ChannelId;
     use crate::recording::mcap::DerivedOutputFailure;
     use crate::recording::mcap::DerivedOutputFailureKind;
     use crate::recording::raw::RawFinalizeFailureKind;
-    use crate::recording::RecordingRuntimeCore;
     use crate::time::MonoTime;
     use native_stream_types::{
         EVK4_HOT_PIXEL_PROFILE, NativeEvent, NativeTrigger, PiezoBatch, PiezoSample,
@@ -1426,10 +1427,7 @@ mod tests {
             32,
             MonoTime::ZERO,
         ));
-        assert!(matches!(
-            core.stats().raw.failure(),
-            None
-        ));
+        assert!(matches!(core.stats().raw.failure(), None));
         core.complete_derived_recording(epoch, 4, 1, 1, 128, None);
         assert_eq!(
             core.stats().raw.phase(),
@@ -1530,7 +1528,10 @@ mod tests {
         assert_eq!(failure.channel, ChannelId::DerivedMcap);
         assert_eq!(failure.message, queue_error.to_string());
         assert!(failure.publish);
-        assert!(matches!(outcome.route, RecordingBatchRoute::Overflow { .. }));
+        assert!(matches!(
+            outcome.route,
+            RecordingBatchRoute::Overflow { .. }
+        ));
 
         runtime.activate_request();
         let mut repeated = RecordingFailureSink {
@@ -1607,9 +1608,9 @@ mod tests {
 
         let epoch = runtime.raw_mut().begin();
         let mut raw = PiezoFailureSink {
-            raw_admission: Some(PiezoAdmissionError::queue(QueueError::RawPiezoBytesExceeded {
-                limit: 32,
-            })),
+            raw_admission: Some(PiezoAdmissionError::queue(
+                QueueError::RawPiezoBytesExceeded { limit: 32 },
+            )),
             derived_admission: None,
             unreported: None,
             raw_fatal: Vec::new(),
@@ -1619,7 +1620,10 @@ mod tests {
             .failure_publication()
             .expect("raw piezo overflow publishes");
         assert_eq!(failure.channel, ChannelId::PiezoSpool);
-        assert_eq!(failure.message, "raw piezo spool pending data exceeded its 32-byte budget");
+        assert_eq!(
+            failure.message,
+            "raw piezo spool pending data exceeded its 32-byte budget"
+        );
         assert_eq!(raw.raw_fatal.len(), 1);
         assert_eq!(
             raw.raw_fatal[0].queue_error(),

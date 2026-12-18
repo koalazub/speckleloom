@@ -105,11 +105,7 @@ pub const DEVICE_CAPABILITY_FEATURE_COUNT: usize = wire::FeatureId::ALL.len();
 
 const fn capability_attribute_count() -> usize {
     let count = wire::AttributeId::ALL.len();
-    if count == 0 {
-        0
-    } else {
-        count - 1
-    }
+    if count == 0 { 0 } else { count - 1 }
 }
 
 const EVK4_DEVICE_FEATURES: [(wire::FeatureId, wire::FeatureSupport);

@@ -97,8 +97,7 @@ impl InterruptNotifications {
     }
 
     fn record_poison(&self, poison: MutexPoison) {
-        let (mut slot, store_poison) =
-            lock_recovering(&self.failure, MutexScope::InterruptWake);
+        let (mut slot, store_poison) = lock_recovering(&self.failure, MutexScope::InterruptWake);
         if slot.is_none() {
             *slot = Some(poison);
         }
@@ -109,16 +108,14 @@ impl InterruptNotifications {
     }
 
     pub(super) fn set_wake(&self, wake: super::SessionWake) {
-        let (mut slot, poison) =
-            lock_recovering(&self.wake, MutexScope::InterruptWake);
+        let (mut slot, poison) = lock_recovering(&self.wake, MutexScope::InterruptWake);
         *slot = Some(wake);
         drop(slot);
         if let Some(poison) = poison {
             self.record_poison(poison);
         }
         if self.interrupted.load(Ordering::Acquire) {
-            let (slot, poison) =
-                lock_recovering(&self.wake, MutexScope::InterruptWake);
+            let (slot, poison) = lock_recovering(&self.wake, MutexScope::InterruptWake);
             let notify = slot.clone();
             drop(slot);
             if let Some(poison) = poison {
@@ -135,8 +132,7 @@ impl InterruptNotifications {
     }
 
     pub(super) fn take_poison(&self) -> Option<MutexPoison> {
-        let (mut slot, poison) =
-            lock_recovering(&self.failure, MutexScope::InterruptWake);
+        let (mut slot, poison) = lock_recovering(&self.failure, MutexScope::InterruptWake);
         let stored = slot.take();
         drop(slot);
         if let Some(poison) = poison {

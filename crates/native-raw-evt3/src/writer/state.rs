@@ -206,9 +206,7 @@ impl State {
     }
 }
 
-pub(super) fn lock_state(
-    shared: &WriterShared,
-) -> Result<MutexGuard<'_, State>, RawEvt3Error> {
+pub(super) fn lock_state(shared: &WriterShared) -> Result<MutexGuard<'_, State>, RawEvt3Error> {
     match shared.state.lock() {
         Ok(guard) => Ok(guard),
         Err(_) => Err(RawEvt3Error::WriterPoisoned),

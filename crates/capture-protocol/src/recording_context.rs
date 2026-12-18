@@ -463,10 +463,7 @@ mod tests {
                     let unit = *units.first().ok_or("quantity units fixture")?;
                     field.assign(
                         &mut context,
-                        ContextValue::Known(ContextQuantity {
-                            value: 2.5,
-                            unit,
-                        }),
+                        ContextValue::Known(ContextQuantity { value: 2.5, unit }),
                     );
                 }
             }
@@ -498,8 +495,7 @@ mod tests {
             },
         );
         builder.finish(invalid, None);
-        let invalid =
-            flatbuffers::root::<wire::RecordingContext<'_>>(builder.finished_data())?;
+        let invalid = flatbuffers::root::<wire::RecordingContext<'_>>(builder.finished_data())?;
         assert_eq!(
             decode_context(invalid),
             Err(RecordingContextCodecError::UnsupportedSchemaVersion)
@@ -537,8 +533,7 @@ mod tests {
             },
         );
         builder.finish(quantity, None);
-        let quantity =
-            flatbuffers::root::<wire::ContextQuantity<'_>>(builder.finished_data())?;
+        let quantity = flatbuffers::root::<wire::ContextQuantity<'_>>(builder.finished_data())?;
         assert_eq!(decode_quantity(quantity), Err(expected_error()));
         Ok(())
     }

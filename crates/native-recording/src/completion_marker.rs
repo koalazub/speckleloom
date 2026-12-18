@@ -155,7 +155,11 @@ impl Display for CompletionMarkerError {
                     write!(formatter, "; marker restore failed: {restore_error}")?;
                 }
                 if *recovery_owned {
-                    write!(formatter, "; retained recovery marker {}", recovery.display())?;
+                    write!(
+                        formatter,
+                        "; retained recovery marker {}",
+                        recovery.display()
+                    )?;
                 }
                 Ok(())
             }
@@ -264,9 +268,7 @@ pub fn begin_after_exclusive_create(path: &Path) -> Result<(), CompletionMarkerE
         })?;
     let persist = file
         .write_all(INCOMPLETE_MARKER_CONTENT)
-        .map_err(|error| {
-            MarkerIoError::new(CompletionMarkerOperation::WriteMarker, &marker, error)
-        })
+        .map_err(|error| MarkerIoError::new(CompletionMarkerOperation::WriteMarker, &marker, error))
         .and_then(|()| {
             file.sync_all().map_err(|error| {
                 MarkerIoError::new(CompletionMarkerOperation::SyncMarker, &marker, error)
@@ -327,9 +329,7 @@ fn restore_incomplete_markers(marker: &Path, recovery: &Path) -> io::Result<()> 
     Ok(())
 }
 
-pub fn finish_after_file_and_directory_sync(
-    path: &Path,
-) -> Result<(), CompletionMarkerError> {
+pub fn finish_after_file_and_directory_sync(path: &Path) -> Result<(), CompletionMarkerError> {
     finish_with_sync(path, sync_directory)
 }
 
@@ -384,11 +384,7 @@ fn finish_with_sync(
             CompletionMarkerError::io(CompletionMarkerOperation::SyncDirectory, path, error)
         })?;
         fs::remove_file(&recovery).map_err(|error| {
-            CompletionMarkerError::io(
-                CompletionMarkerOperation::RemoveRecovery,
-                &recovery,
-                error,
-            )
+            CompletionMarkerError::io(CompletionMarkerOperation::RemoveRecovery, &recovery, error)
         })?;
         sync(path).map_err(|error| {
             CompletionMarkerError::io(CompletionMarkerOperation::SyncDirectory, path, error)
@@ -433,8 +429,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marker_removal_sync_failures_remain_incomplete_and_can_retry(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn marker_removal_sync_failures_remain_incomplete_and_can_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
         for fail_at in [1, 2, 3] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("synthetic.mcap");
@@ -454,7 +450,11 @@ mod tests {
                 }
                 Err(error) => error,
             };
-            assert!(error.to_string().contains("injected directory sync failure"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("injected directory sync failure")
+            );
             assert!(marker_path(&path).exists());
             assert!(recovery_path(&marker_path(&path)).exists());
             finish_after_file_and_directory_sync(&path)?;
@@ -469,8 +469,8 @@ mod tests {
     }
 
     #[test]
-    fn marker_restore_collision_preserves_owned_recovery_and_other_path(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn marker_restore_collision_preserves_owned_recovery_and_other_path()
+    -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("synthetic.mcap");
         fs::write(&path, b"synthetic")?;
@@ -498,8 +498,8 @@ mod tests {
     }
 
     #[test]
-    fn begin_rejects_existing_recovery_marker_with_typed_failure(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn begin_rejects_existing_recovery_marker_with_typed_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("synthetic.mcap");
         fs::write(&path, b"synthetic")?;

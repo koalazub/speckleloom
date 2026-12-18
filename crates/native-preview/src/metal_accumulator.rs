@@ -170,8 +170,8 @@ impl MetalAccumulator {
         }
         let clear_count =
             u32::try_from(advance.clear_count).map_err(parameters_out_of_range_error)?;
-        let clear_start_slot = u32::try_from(advance.clear_start_slot)
-            .map_err(parameters_out_of_range_error)?;
+        let clear_start_slot =
+            u32::try_from(advance.clear_start_slot).map_err(parameters_out_of_range_error)?;
         let event_count = u32::try_from(self.event_count).map_err(event_buffer_size_error)?;
         let parameters = PreviewParameters {
             cells: self.cells,

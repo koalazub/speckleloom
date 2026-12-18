@@ -20,7 +20,9 @@ use native_stream_types::NativeDeviceInfo;
 use sha2::{Digest, Sha256};
 
 use super::{
-    mutex_poison::{MutexPoison, MutexScope, lock_recovering, wait_recovering, wait_timeout_recovering},
+    mutex_poison::{
+        MutexPoison, MutexScope, lock_recovering, wait_recovering, wait_timeout_recovering,
+    },
     rate_window::representative_window_report,
     recorder_queue::RecorderQueue,
     state::{StreamStats, recording_report},
@@ -467,12 +469,8 @@ impl OutputBus {
                     }
                 }
                 None => {
-                    let (next_state, poison) = wait_recovering(
-                        &self.state,
-                        &self.changed,
-                        state,
-                        MutexScope::OutputBus,
-                    );
+                    let (next_state, poison) =
+                        wait_recovering(&self.state, &self.changed, state, MutexScope::OutputBus);
                     state = next_state;
                     if let Some(poison) = poison {
                         self.latch_state_poison(&mut state, poison);

@@ -252,9 +252,7 @@ mod tests {
             });
         }
         assert_eq!(bucket_onsets(&buckets), vec![30, 50]);
-        assert!(
-            bucket_onsets(buckets.get(..2).expect("first two buckets")).is_empty()
-        );
+        assert!(bucket_onsets(buckets.get(..2).expect("first two buckets")).is_empty());
         let mut flat = buckets.clone();
         for bucket in &mut flat {
             bucket.median_mv = 20.0;

@@ -220,10 +220,10 @@ impl CentrePaneLayout {
             if len >= 2 {
                 break;
             }
-            let contains = ordered.get(..len).is_some_and(|slice| slice.contains(&kind));
-            if !contains
-                && let Some(slot) = ordered.get_mut(len)
-            {
+            let contains = ordered
+                .get(..len)
+                .is_some_and(|slice| slice.contains(&kind));
+            if !contains && let Some(slot) = ordered.get_mut(len) {
                 *slot = kind;
                 len += 1;
             }

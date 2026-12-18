@@ -34,8 +34,7 @@ use super::{
     runtime::RecordingRuntime,
     state::{
         StreamStats, lock_stream_stats, lock_stream_stats_observable, publish_lock_poison,
-        recording_summary_text, reset_acquisition_stats_for_reopen,
-        update_visualization_snapshot,
+        recording_summary_text, reset_acquisition_stats_for_reopen, update_visualization_snapshot,
     },
 };
 
@@ -634,8 +633,7 @@ pub(super) fn run_camera(
     let transport_telemetry = camera_session.camera()?.transport_telemetry_handle();
     let preview_slot = Arc::new(LatestSlot::new());
     {
-        let (mut status, poison) =
-            lock_stream_stats_observable(&stats, MutexScope::SessionStats);
+        let (mut status, poison) = lock_stream_stats_observable(&stats, MutexScope::SessionStats);
         status.preview.accumulation_ms = accumulation_ms;
         drop(status);
         if let Some(poison) = poison {
@@ -669,8 +667,7 @@ pub(super) fn run_camera(
     let camera_cancel = camera_session.cancel_handle();
     let wake_bus = Arc::clone(&bus);
     let wake: super::SessionWake = Arc::new(move || {
-        let (cancel, poison) =
-            lock_recovering(&camera_cancel, MutexScope::CameraCancel);
+        let (cancel, poison) = lock_recovering(&camera_cancel, MutexScope::CameraCancel);
         cancel.wake();
         drop(cancel);
         if let Some(poison) = poison {
@@ -1002,8 +999,7 @@ pub(super) fn run_camera(
     }
     drop(camera_session);
     let (recording_summary, recording_poison) = {
-        let (stats, poison) =
-            lock_stream_stats_observable(&stats, MutexScope::SessionStats);
+        let (stats, poison) = lock_stream_stats_observable(&stats, MutexScope::SessionStats);
         (recording_summary_text(&stats.recording), poison)
     };
     if let Some(poison) = recording_poison {
@@ -1032,8 +1028,9 @@ pub(super) fn run_camera(
         }
         update_visualization_snapshot(&stats, &bus, &finished);
     }
-    let total_events =
-        lock_stream_stats(&stats, MutexScope::SessionStats).acquisition.total_events;
+    let total_events = lock_stream_stats(&stats, MutexScope::SessionStats)
+        .acquisition
+        .total_events;
     match status {
         SessionStatus::Failed(failure) => Err(failure),
         SessionStatus::Running | SessionStatus::Shutdown => Ok(total_events),

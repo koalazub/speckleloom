@@ -1625,7 +1625,9 @@ mod tests {
         for stale in [ViewerToken::from_wire(0), ViewerToken::from_wire(99)] {
             assert_eq!(
                 owner.apply(
-                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::ViewerStatus { token: stale }.encode()),
+                    BrokerOwnerEvent::BrokerFrame(
+                        BrokerRequest::ViewerStatus { token: stale }.encode()
+                    ),
                     30,
                     |_| false
                 )?,
@@ -1635,7 +1637,9 @@ mod tests {
             );
             assert_eq!(
                 owner.apply(
-                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::StopViewer { token: stale }.encode()),
+                    BrokerOwnerEvent::BrokerFrame(
+                        BrokerRequest::StopViewer { token: stale }.encode()
+                    ),
                     31,
                     |_| false
                 )?,
@@ -1659,9 +1663,7 @@ mod tests {
         );
         assert_eq!(
             owner.apply(
-                BrokerOwnerEvent::BrokerFrame(
-                    BrokerRequest::StopViewer { token: valid }.encode()
-                ),
+                BrokerOwnerEvent::BrokerFrame(BrokerRequest::StopViewer { token: valid }.encode()),
                 50,
                 |_| false
             )?,
@@ -1698,9 +1700,7 @@ mod tests {
         );
         assert_eq!(
             owner.apply(
-                BrokerOwnerEvent::BrokerFrame(
-                    BrokerRequest::StopViewer { token: valid }.encode()
-                ),
+                BrokerOwnerEvent::BrokerFrame(BrokerRequest::StopViewer { token: valid }.encode()),
                 71,
                 |_| false
             )?,
@@ -1734,9 +1734,7 @@ mod tests {
         );
         assert_eq!(
             owner.apply(
-                BrokerOwnerEvent::BrokerFrame(
-                    BrokerRequest::StopViewer { token: valid }.encode()
-                ),
+                BrokerOwnerEvent::BrokerFrame(BrokerRequest::StopViewer { token: valid }.encode()),
                 90,
                 |_| false
             )?,
@@ -1876,10 +1874,7 @@ mod tests {
             vec![BrokerOwnerEffect::SignalViewer(Signal::Interrupt)]
         );
         assert_eq!(
-            owner
-                .viewer_ownership()
-                .ok_or("viewer ownership")?
-                .process,
+            owner.viewer_ownership().ok_or("viewer ownership")?.process,
             OwnedProcessState::Signalled {
                 deadline_ns: Some(20 + 3_000_000_000)
             }
@@ -1930,7 +1925,8 @@ mod tests {
 
         let mut watchdog_owner = self::owner();
         start_viewer(&mut watchdog_owner, 300, 41000, 0)?;
-        let effects = watchdog_owner.apply(BrokerOwnerEvent::Signal(Signal::User1), 10, |_| false)?;
+        let effects =
+            watchdog_owner.apply(BrokerOwnerEvent::Signal(Signal::User1), 10, |_| false)?;
         assert_eq!(
             effects,
             vec![

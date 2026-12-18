@@ -77,11 +77,7 @@ mod tests {
         let frame = builder.publish().expect("publish after gap");
         assert_eq!(frame.buckets.len(), 1);
         assert_eq!(
-            frame
-                .buckets
-                .first()
-                .expect("retained bucket")
-                .start_us,
+            frame.buckets.first().expect("retained bucket").start_us,
             GRAPH_WINDOW_US + BUCKET_US
         );
         assert_eq!(frame.stats.samples, 1);
@@ -161,11 +157,7 @@ mod tests {
         builder.push(&sample(BUCKET_US, 20.0));
         let frame = builder.publish().expect("publish capped bucket");
         assert_eq!(
-            frame
-                .buckets
-                .first()
-                .expect("capped bucket")
-                .samples,
+            frame.buckets.first().expect("capped bucket").samples,
             MAX_BUCKET_SAMPLES
         );
         assert_eq!(frame.stats.samples, MAX_BUCKET_SAMPLES);

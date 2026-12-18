@@ -1112,9 +1112,7 @@ impl CameraDiscovery {
         };
         if let Some(identity) = timeout_identity {
             if !self.fail_open_attempt(identity, AutoConnectFailureClass::Transient, now) {
-                eprintln!(
-                    "camera auto-connect timeout could not record the failed open attempt"
-                );
+                eprintln!("camera auto-connect timeout could not record the failed open attempt");
             }
             return AutoConnectDecision::Idle;
         }
@@ -1498,7 +1496,9 @@ mod tests {
         ] {
             let decision = manual_connect_decision(&state, CameraAvailability::default());
             assert_eq!(decision, ManualConnectDecision::NoCamera);
-            let message = decision.status_message().expect("camera discovery test operation");
+            let message = decision
+                .status_message()
+                .expect("camera discovery test operation");
             assert!(message.contains("USB"));
             assert!(message.contains("power"));
         }
@@ -1975,7 +1975,9 @@ mod tests {
             discovery.update_auto_connect_at(CameraAvailability::default(), start),
             AutoConnectDecision::Connect(attached.clone())
         );
-        let generation = discovery.connecting_auto_connect_generation().expect("camera discovery test operation");
+        let generation = discovery
+            .connecting_auto_connect_generation()
+            .expect("camera discovery test operation");
         let (scheduled_generation, deadline) = discovery
             .retry_deadline()
             .expect("connecting attempt schedules its timeout wake");
@@ -2001,7 +2003,12 @@ mod tests {
             discovery.update_auto_connect_at(CameraAvailability::default(), retry_at),
             AutoConnectDecision::Connect(attached)
         );
-        assert!(discovery.connecting_auto_connect_generation().expect("camera discovery test operation") > generation);
+        assert!(
+            discovery
+                .connecting_auto_connect_generation()
+                .expect("camera discovery test operation")
+                > generation
+        );
     }
 
     #[test]
@@ -2013,7 +2020,9 @@ mod tests {
             discovery.update_auto_connect_at(CameraAvailability::default(), start),
             AutoConnectDecision::Connect(attached.clone())
         );
-        let first_generation = discovery.connecting_auto_connect_generation().expect("camera discovery test operation");
+        let first_generation = discovery
+            .connecting_auto_connect_generation()
+            .expect("camera discovery test operation");
         assert!(discovery.record_auto_connect_connected(first_generation));
         assert!(matches!(
             discovery.reconciliation_connection(),
@@ -2046,7 +2055,12 @@ mod tests {
             ),
             AutoConnectDecision::Connect(attached)
         );
-        assert!(discovery.connecting_auto_connect_generation().expect("camera discovery test operation") > first_generation);
+        assert!(
+            discovery
+                .connecting_auto_connect_generation()
+                .expect("camera discovery test operation")
+                > first_generation
+        );
     }
 
     #[test]
@@ -2064,7 +2078,9 @@ mod tests {
             .expect("connecting wake scheduled");
         assert_eq!(scheduled_deadline, first_deadline);
         assert!(discovery.auto_connect_retry_wake().is_none());
-        let generation = discovery.connecting_auto_connect_generation().expect("camera discovery test operation");
+        let generation = discovery
+            .connecting_auto_connect_generation()
+            .expect("camera discovery test operation");
         assert!(discovery.record_auto_connect_failure(
             generation,
             AutoConnectFailureClass::Transient,
@@ -2093,7 +2109,9 @@ mod tests {
             discovery.update_auto_connect_at(CameraAvailability::default(), start),
             AutoConnectDecision::Connect(_)
         ));
-        let generation = discovery.connecting_auto_connect_generation().expect("camera discovery test operation");
+        let generation = discovery
+            .connecting_auto_connect_generation()
+            .expect("camera discovery test operation");
         assert!(discovery.record_auto_connect_failure(
             generation,
             AutoConnectFailureClass::Permanent,
@@ -2139,7 +2157,9 @@ mod tests {
             discovery.update_auto_connect_at(CameraAvailability::default(), start),
             AutoConnectDecision::Connect(_)
         ));
-        let generation = discovery.connecting_auto_connect_generation().expect("camera discovery test operation");
+        let generation = discovery
+            .connecting_auto_connect_generation()
+            .expect("camera discovery test operation");
         assert!(discovery.record_auto_connect_connected(generation));
         assert_eq!(discovery.connecting_auto_connect_generation(), None);
         let tracking_generation = discovery
@@ -2176,7 +2196,9 @@ mod tests {
             discovery.update_auto_connect_at(CameraAvailability::default(), start),
             AutoConnectDecision::Connect(_)
         ));
-        let generation = discovery.connecting_auto_connect_generation().expect("camera discovery test operation");
+        let generation = discovery
+            .connecting_auto_connect_generation()
+            .expect("camera discovery test operation");
         assert!(discovery.record_auto_connect_failure(
             generation,
             AutoConnectFailureClass::Transient,
@@ -2204,7 +2226,9 @@ mod tests {
             discovery.update_auto_connect_at(CameraAvailability::default(), start),
             AutoConnectDecision::Connect(_)
         ));
-        let failed_generation = discovery.connecting_auto_connect_generation().expect("camera discovery test operation");
+        let failed_generation = discovery
+            .connecting_auto_connect_generation()
+            .expect("camera discovery test operation");
         assert!(discovery.record_auto_connect_failure(
             failed_generation,
             AutoConnectFailureClass::Transient,
@@ -2313,11 +2337,15 @@ mod tests {
             discovery.update_auto_connect_at(CameraAvailability::default(), start),
             AutoConnectDecision::Connect(attached.clone())
         );
-        let connecting = discovery.connecting_auto_connect_generation().expect("camera discovery test operation");
+        let connecting = discovery
+            .connecting_auto_connect_generation()
+            .expect("camera discovery test operation");
         let mono_start = discovery.mono_time(start);
         let trigger = core.trigger(CameraReconcileTrigger::Startup, mono_start);
         assert!(matches!(trigger, CameraReconcileAction::Enumerate { .. }));
-        let pending = core.pending_probe().expect("camera discovery test operation");
+        let pending = core
+            .pending_probe()
+            .expect("camera discovery test operation");
         let retry_action = core.complete_probe(
             pending,
             CameraProbeOutcome::OpenFailed {
@@ -2347,11 +2375,15 @@ mod tests {
             discovery.auto_connect_retry_deadline(),
             Some(discovery.instant_from_mono(retry_at))
         );
-        let retry_deadline = discovery.auto_connect_retry_deadline().expect("camera discovery test operation");
+        let retry_deadline = discovery
+            .auto_connect_retry_deadline()
+            .expect("camera discovery test operation");
         let mono_retry = discovery.mono_time(retry_deadline);
         let action = core.trigger(CameraReconcileTrigger::RetryDeadline, mono_retry);
         assert!(matches!(action, CameraReconcileAction::Enumerate { .. }));
-        let pending = core.pending_probe().expect("camera discovery test operation");
+        let pending = core
+            .pending_probe()
+            .expect("camera discovery test operation");
         let open = core.complete_probe(
             pending,
             CameraProbeOutcome::Enumerated(vec![mapped]),
@@ -2364,11 +2396,15 @@ mod tests {
             AutoConnectDecision::Connect(attached.clone())
         );
         assert_eq!(discovery.reconciliation_connection(), core.connection());
-        let connecting = discovery.connecting_auto_connect_generation().expect("camera discovery test operation");
+        let connecting = discovery
+            .connecting_auto_connect_generation()
+            .expect("camera discovery test operation");
         assert!(discovery.record_auto_connect_connected(connecting));
         let direct = core.trigger(CameraReconcileTrigger::Startup, mono_retry);
         assert!(matches!(direct, CameraReconcileAction::Enumerate { .. }));
-        let pending = core.pending_probe().expect("camera discovery test operation");
+        let pending = core
+            .pending_probe()
+            .expect("camera discovery test operation");
         let _ = core.complete_probe(
             pending,
             CameraProbeOutcome::OpenSucceeded {
@@ -2443,7 +2479,9 @@ mod tests {
                 .is_none()
         );
         assert_ne!(discovery.pending_probe, older_pending);
-        let (generation, origin) = discovery.next_probe_after_finish().expect("camera discovery test operation");
+        let (generation, origin) = discovery
+            .next_probe_after_finish()
+            .expect("camera discovery test operation");
         assert_eq!(origin, CameraDiscoveryOrigin::Manual);
         assert!(discovery.finish(generation, Ok(Vec::new())));
     }

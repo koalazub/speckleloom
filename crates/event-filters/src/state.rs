@@ -38,13 +38,12 @@ impl RefractoryState {
                 invalid = Some((event.x, event.y));
                 return false;
             };
-            let previous = batch
-                .get(&pixel)
-                .copied()
-                .or_else(|| match (self.seen.get(pixel), self.last.get(pixel)) {
+            let previous = batch.get(&pixel).copied().or_else(|| {
+                match (self.seen.get(pixel), self.last.get(pixel)) {
                     (Some(true), Some(last)) => Some(*last),
                     _ => None,
-                });
+                }
+            });
             batch.insert(pixel, event.t_us);
             previous.is_none_or(|previous| event.t_us.saturating_sub(previous) >= refractory_us)
         });

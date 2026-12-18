@@ -1,7 +1,4 @@
-use std::{
-    num::TryFromIntError,
-    time::Duration,
-};
+use std::{num::TryFromIntError, time::Duration};
 
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 use native_stream_types::{

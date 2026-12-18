@@ -186,7 +186,8 @@ mod hot_pixel_protocol_tests {
 
     #[test]
     fn hot_pixel_baseline_report_decodes_through_the_backend_decoder() {
-        let bytes = capture_protocol_core::encode_hot_pixel_baseline_report(&report()).expect("capture protocol test operation");
+        let bytes = capture_protocol_core::encode_hot_pixel_baseline_report(&report())
+            .expect("capture protocol test operation");
         let mut sequence = 17;
         let Message::HotPixelBaselineReport(decoded) =
             decode_size_prefixed(&bytes, &mut sequence).expect("capture protocol test operation")
@@ -205,7 +206,11 @@ mod hot_pixel_protocol_tests {
             panic!("expected a hot-pixel baseline report");
         };
         assert_eq!(streamed, report());
-        assert!(read_message(&mut reader, &mut sequence).expect("capture protocol test operation").is_none());
+        assert!(
+            read_message(&mut reader, &mut sequence)
+                .expect("capture protocol test operation")
+                .is_none()
+        );
         assert_eq!(sequence, 17);
     }
 }

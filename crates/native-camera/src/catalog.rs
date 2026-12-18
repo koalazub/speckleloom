@@ -693,12 +693,10 @@ impl CameraProvider for PropheseeEvk4Provider {
                 device: Box::new(opened),
             }),
             decoder: Box::new(Evt3Decoder::new(
-                u16::try_from(capabilities.sensor_width).map_err(|conversion| {
-                    decoder_width(conversion, capabilities.sensor_width)
-                })?,
-                u16::try_from(capabilities.sensor_height).map_err(|conversion| {
-                    decoder_height(conversion, capabilities.sensor_height)
-                })?,
+                u16::try_from(capabilities.sensor_width)
+                    .map_err(|conversion| decoder_width(conversion, capabilities.sensor_width))?,
+                u16::try_from(capabilities.sensor_height)
+                    .map_err(|conversion| decoder_height(conversion, capabilities.sensor_height))?,
                 capabilities.transport.buffer_bytes,
             )),
             initial_configuration: Some(
@@ -790,12 +788,10 @@ impl CameraProvider for PropheseeEvk3HdProvider {
             flag: context.flag.clone(),
             runtime: Box::new(Evk3HdRuntime { device: opened }),
             decoder: Box::new(Evt3Decoder::new(
-                u16::try_from(capabilities.sensor_width).map_err(|conversion| {
-                    decoder_width(conversion, capabilities.sensor_width)
-                })?,
-                u16::try_from(capabilities.sensor_height).map_err(|conversion| {
-                    decoder_height(conversion, capabilities.sensor_height)
-                })?,
+                u16::try_from(capabilities.sensor_width)
+                    .map_err(|conversion| decoder_width(conversion, capabilities.sensor_width))?,
+                u16::try_from(capabilities.sensor_height)
+                    .map_err(|conversion| decoder_height(conversion, capabilities.sensor_height))?,
                 capabilities.transport.buffer_bytes,
             )),
             initial_configuration: None,

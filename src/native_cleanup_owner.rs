@@ -57,10 +57,23 @@ impl Display for ProcessRole {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcessOperation {
-    ResolveGroup { role: ProcessRole, pid: u32 },
-    Kill { role: ProcessRole, pid: u32, signal: Signal },
-    Wait { role: ProcessRole, pid: u32 },
-    TryWait { role: ProcessRole, pid: u32 },
+    ResolveGroup {
+        role: ProcessRole,
+        pid: u32,
+    },
+    Kill {
+        role: ProcessRole,
+        pid: u32,
+        signal: Signal,
+    },
+    Wait {
+        role: ProcessRole,
+        pid: u32,
+    },
+    TryWait {
+        role: ProcessRole,
+        pid: u32,
+    },
 }
 
 impl Display for ProcessOperation {
@@ -177,9 +190,13 @@ impl Display for StreamConfiguration {
 
 #[derive(Clone, Debug)]
 enum DiagnosticError {
-    Write { source: Arc<io::Error> },
+    Write {
+        source: Arc<io::Error>,
+    },
     WriteZero,
-    Wait { source: Arc<io::Error> },
+    Wait {
+        source: Arc<io::Error>,
+    },
     Overflow {
         capacity: usize,
         buffered: usize,
@@ -220,9 +237,7 @@ impl Error for DiagnosticError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Write { source } | Self::Wait { source } => Some(source.as_ref()),
-            Self::WriteZero | Self::Overflow { .. } | Self::Stalled { .. } | Self::Poisoned => {
-                None
-            }
+            Self::WriteZero | Self::Overflow { .. } | Self::Stalled { .. } | Self::Poisoned => None,
         }
     }
 }
@@ -321,8 +336,9 @@ impl Display for OwnerError {
                 formatter,
                 "cleanup broker reply was partial after {written} bytes"
             ),
-            Self::ViewerSpawnRequiresContext => formatter
-                .write_str("cleanup broker viewer spawn requires a request context"),
+            Self::ViewerSpawnRequiresContext => {
+                formatter.write_str("cleanup broker viewer spawn requires a request context")
+            }
             Self::InvalidSliceRange { length, capacity } => write!(
                 formatter,
                 "cleanup buffer range {length} exceeds capacity {capacity}"
@@ -412,24 +428,36 @@ impl Display for CleanupClientError {
                 write!(formatter, "native cleanup owner is missing: {source}")
             }
             Self::InvalidDescriptor { source } => {
-                write!(formatter, "native cleanup owner descriptor is invalid: {source}")
+                write!(
+                    formatter,
+                    "native cleanup owner descriptor is invalid: {source}"
+                )
             }
             Self::DescriptorOverlapsStandardIo { descriptor } => write!(
                 formatter,
                 "native cleanup owner descriptor overlaps standard I/O: {descriptor}"
             ),
             Self::InheritedStream { source } => {
-                write!(formatter, "native cleanup broker stream is unavailable: {source}")
+                write!(
+                    formatter,
+                    "native cleanup broker stream is unavailable: {source}"
+                )
             }
             Self::StreamConfiguration { operation, source } => write!(
                 formatter,
                 "cannot configure native cleanup broker {operation}: {source}"
             ),
             Self::BrokerWrite { source } => {
-                write!(formatter, "native cleanup broker failed to write request: {source}")
+                write!(
+                    formatter,
+                    "native cleanup broker failed to write request: {source}"
+                )
             }
             Self::BrokerRead { source } => {
-                write!(formatter, "native cleanup broker failed to read reply: {source}")
+                write!(
+                    formatter,
+                    "native cleanup broker failed to read reply: {source}"
+                )
             }
             Self::BrokerShutdown { source } => {
                 write!(formatter, "native cleanup broker shutdown failed: {source}")
@@ -698,10 +726,9 @@ impl<W: Write> DiagnosticSink<W> {
 
 static DIAGNOSTIC_SINK: OnceLock<Mutex<DiagnosticSink<io::Stderr>>> = OnceLock::new();
 
-fn lock_diagnostic_sink(
-) -> Result<MutexGuard<'static, DiagnosticSink<io::Stderr>>, DiagnosticError> {
-    let sink =
-        DIAGNOSTIC_SINK.get_or_init(|| Mutex::new(DiagnosticSink::new(io::stderr())));
+fn lock_diagnostic_sink() -> Result<MutexGuard<'static, DiagnosticSink<io::Stderr>>, DiagnosticError>
+{
+    let sink = DIAGNOSTIC_SINK.get_or_init(|| Mutex::new(DiagnosticSink::new(io::stderr())));
     match sink.lock() {
         Ok(guard) => Ok(guard),
         Err(_poisoned) => Err(DiagnosticError::Poisoned),
@@ -806,14 +833,16 @@ impl Signals {
                 number,
                 source: Arc::new(source),
             })?;
-            let event =
-                Event::new(ident, EventFilter::Signal, EventFlags::ADD, EventFflags::NONE)
-                    .map_err(|source| {
-                        OwnerError::io(OwnerOperation::RegisterSignalEvent, source)
-                    })?;
-            queue.register(event).map_err(|source| {
-                OwnerError::io(OwnerOperation::RegisterSignalEvent, source)
-            })?;
+            let event = Event::new(
+                ident,
+                EventFilter::Signal,
+                EventFlags::ADD,
+                EventFflags::NONE,
+            )
+            .map_err(|source| OwnerError::io(OwnerOperation::RegisterSignalEvent, source))?;
+            queue
+                .register(event)
+                .map_err(|source| OwnerError::io(OwnerOperation::RegisterSignalEvent, source))?;
         }
         Ok(state)
     }
@@ -949,10 +978,7 @@ fn send_signal_to_child(
     if let Err(source) = signal_process_group(group, signal) {
         if source.raw_os_error() == Some(libc::EPERM)
             && let Some(status) = child.try_wait().map_err(|wait_source| {
-                OwnerError::process(
-                    ProcessOperation::TryWait { role, pid },
-                    wait_source,
-                )
+                OwnerError::process(ProcessOperation::TryWait { role, pid }, wait_source)
             })?
         {
             return Ok(SignalDelivery::Exited(status));
@@ -994,9 +1020,8 @@ impl OwnedProcess {
         queue: &Queue,
         role: ProcessRole,
     ) -> Result<(Self, Option<ExitStatus>), OwnerError> {
-        let child = spawn_in_new_process_group(command).map_err(|source| {
-            OwnerError::io(OwnerOperation::SpawnProcess { role }, source)
-        })?;
+        let child = spawn_in_new_process_group(command)
+            .map_err(|source| OwnerError::io(OwnerOperation::SpawnProcess { role }, source))?;
         let mut process = Self {
             child,
             role,
@@ -1010,9 +1035,9 @@ impl OwnedProcess {
         )
         .map_err(|source| OwnerError::io(OwnerOperation::BuildProcessEvent { role }, source))
         .and_then(|event| {
-            queue
-                .register(event)
-                .map_err(|source| OwnerError::io(OwnerOperation::RegisterProcessEvent { role }, source))
+            queue.register(event).map_err(|source| {
+                OwnerError::io(OwnerOperation::RegisterProcessEvent { role }, source)
+            })
         });
         if let Err(register_error) = registration {
             match process.child.try_wait() {
@@ -1022,10 +1047,8 @@ impl OwnedProcess {
                 }
                 Ok(None) => return Err(register_error),
                 Err(source) => {
-                    let wait_error = OwnerError::process(
-                        ProcessOperation::TryWait { role, pid },
-                        source,
-                    );
+                    let wait_error =
+                        OwnerError::process(ProcessOperation::TryWait { role, pid }, source);
                     return Err(OwnerError::cleanup_failed(register_error, wait_error));
                 }
             }
@@ -1043,12 +1066,9 @@ impl OwnedProcess {
         }
         let role = self.role;
         let pid = self.child.id();
-        match self
-            .child
-            .try_wait()
-            .map_err(|source| {
-                OwnerError::process(ProcessOperation::TryWait { role, pid }, source)
-            })? {
+        match self.child.try_wait().map_err(|source| {
+            OwnerError::process(ProcessOperation::TryWait { role, pid }, source)
+        })? {
             Some(status) => {
                 self.state.mark_reaped();
                 Ok(Some(status))
@@ -1203,11 +1223,7 @@ impl<C: CleanupCore> Owner<C> {
         }
     }
 
-    fn observe_worker_exit(
-        &mut self,
-        status: ExitStatus,
-        now_ns: u64,
-    ) -> Result<(), OwnerError> {
+    fn observe_worker_exit(&mut self, status: ExitStatus, now_ns: u64) -> Result<(), OwnerError> {
         let exit = process_exit(status).into_core()?;
         self.apply_event(BrokerOwnerEvent::WorkerExitObserved(exit), now_ns)
     }
@@ -1223,11 +1239,7 @@ impl<C: CleanupCore> Owner<C> {
         self.apply_event(BrokerOwnerEvent::WorkerExitObserved(exit), 0)
     }
 
-    fn observe_viewer_exit(
-        &mut self,
-        status: ExitStatus,
-        now_ns: u64,
-    ) -> Result<(), OwnerError> {
+    fn observe_viewer_exit(&mut self, status: ExitStatus, now_ns: u64) -> Result<(), OwnerError> {
         let exit = process_exit(status).into_core()?;
         self.apply_event(BrokerOwnerEvent::ViewerExitObserved(exit), now_ns)
     }
@@ -1341,11 +1353,7 @@ impl<C: CleanupCore> Owner<C> {
         }
     }
 
-    fn apply_event(
-        &mut self,
-        event: BrokerOwnerEvent<'_>,
-        now_ns: u64,
-    ) -> Result<(), OwnerError> {
+    fn apply_event(&mut self, event: BrokerOwnerEvent<'_>, now_ns: u64) -> Result<(), OwnerError> {
         let is_shutdown = self.is_shutdown;
         let effects = self
             .core
@@ -1373,10 +1381,9 @@ impl<C: CleanupCore> Owner<C> {
             match OwnedProcess::spawn(&mut command, &self.queue, ProcessRole::Viewer) {
                 Ok(spawned) => spawned,
                 Err(spawn_error) => {
-                    let diagnostic_result = emit_diagnostic(&format!(
-                        "cannot spawn owned viewer: {spawn_error}"
-                    ))
-                    .map_err(OwnerError::Diagnostic);
+                    let diagnostic_result =
+                        emit_diagnostic(&format!("cannot spawn owned viewer: {spawn_error}"))
+                            .map_err(OwnerError::Diagnostic);
                     if let Err(diagnostic_error) = diagnostic_result {
                         return Err(OwnerError::cleanup_failed(spawn_error, diagnostic_error));
                     }
@@ -1438,9 +1445,7 @@ impl<C: CleanupCore> Owner<C> {
                     EventFlags::DELETE,
                     EventFflags::NONE,
                 )
-                .map_err(|source| {
-                    OwnerError::io(OwnerOperation::DeregisterBrokerRead, source)
-                })?;
+                .map_err(|source| OwnerError::io(OwnerOperation::DeregisterBrokerRead, source))?;
                 self.queue.register(event).map_err(|source| {
                     OwnerError::io(OwnerOperation::DeregisterBrokerRead, source)
                 })?;
@@ -1469,11 +1474,7 @@ impl<C: CleanupCore> Owner<C> {
         let is_shutdown = self.is_shutdown;
         let effects = self
             .core
-            .apply(
-                BrokerOwnerEvent::BrokerFrame(frame),
-                now_ns,
-                is_shutdown,
-            )
+            .apply(BrokerOwnerEvent::BrokerFrame(frame), now_ns, is_shutdown)
             .map_err(|source| OwnerError::broker(BrokerOperation::Apply, source))?;
         self.sync_control_handle();
         for effect in effects {
@@ -1547,13 +1548,7 @@ impl<C: CleanupCore> Owner<C> {
             });
         };
         let now_ns = self.now_ns();
-        self.apply_event(
-            BrokerOwnerEvent::ControlBytes {
-                bytes,
-                plan,
-            },
-            now_ns,
-        )
+        self.apply_event(BrokerOwnerEvent::ControlBytes { bytes, plan }, now_ns)
     }
 
     fn write_control(&mut self) -> Result<(), OwnerError> {
@@ -1679,12 +1674,10 @@ impl<C: CleanupCore> Owner<C> {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(source) => return Err(OwnerError::io(OwnerOperation::WaitEvents, source)),
             };
-            let broker_ident = descriptor_ident(self.broker.as_raw_fd()).map_err(|source| {
-                OwnerError::io(OwnerOperation::DescriptorIdent, source)
-            })?;
-            let stdin_ident = descriptor_ident(libc::STDIN_FILENO).map_err(|source| {
-                OwnerError::io(OwnerOperation::DescriptorIdent, source)
-            })?;
+            let broker_ident = descriptor_ident(self.broker.as_raw_fd())
+                .map_err(|source| OwnerError::io(OwnerOperation::DescriptorIdent, source))?;
+            let stdin_ident = descriptor_ident(libc::STDIN_FILENO)
+                .map_err(|source| OwnerError::io(OwnerOperation::DescriptorIdent, source))?;
             let Some(ready_events) = events.get(..count) else {
                 return Err(OwnerError::InvalidEventCount {
                     count,
@@ -1742,8 +1735,8 @@ pub fn run(
     is_shutdown: fn(&[u8]) -> bool,
 ) -> ExitCode {
     let result = (|| -> Result<ExitCode, OwnerError> {
-        let queue = Queue::new()
-            .map_err(|source| OwnerError::io(OwnerOperation::KqueueNew, source))?;
+        let queue =
+            Queue::new().map_err(|source| OwnerError::io(OwnerOperation::KqueueNew, source))?;
         let mut signals = Signals::new(&queue)?;
         set_nonblocking(libc::STDIN_FILENO, NonBlocking::Enabled)
             .map_err(|source| OwnerError::io(OwnerOperation::ConfigureStdin, source))?;
@@ -1778,9 +1771,8 @@ pub fn run(
             .stdin
             .take()
             .ok_or(OwnerError::MissingWorkerControl)?;
-        set_nonblocking(worker_input.as_raw_fd(), NonBlocking::Enabled).map_err(|source| {
-            OwnerError::io(OwnerOperation::ConfigureWorkerInput, source)
-        })?;
+        set_nonblocking(worker_input.as_raw_fd(), NonBlocking::Enabled)
+            .map_err(|source| OwnerError::io(OwnerOperation::ConfigureWorkerInput, source))?;
         let mut owner = Owner {
             queue,
             broker,
@@ -1829,11 +1821,10 @@ fn initialize_client() -> Result<Mutex<UnixStream>, CleanupClientError> {
     if fd <= libc::STDERR_FILENO {
         return Err(CleanupClientError::DescriptorOverlapsStandardIo { descriptor: fd });
     }
-    let stream = take_inherited_unix_stream(fd).map_err(|source| {
-        CleanupClientError::InheritedStream {
+    let stream =
+        take_inherited_unix_stream(fd).map_err(|source| CleanupClientError::InheritedStream {
             source: Arc::new(source),
-        }
-    })?;
+        })?;
     stream
         .set_read_timeout(Some(BROKER_IO_TIMEOUT))
         .map_err(|source| CleanupClientError::StreamConfiguration {
@@ -1856,10 +1847,7 @@ fn client() -> Result<&'static Mutex<UnixStream>, CleanupClientError> {
         .map_err(Clone::clone)
 }
 
-fn close_broker_stream(
-    stream: &mut UnixStream,
-    primary: CleanupClientError,
-) -> CleanupClientError {
+fn close_broker_stream(stream: &mut UnixStream, primary: CleanupClientError) -> CleanupClientError {
     match stream.shutdown(std::net::Shutdown::Both) {
         Ok(()) => primary,
         Err(source) => CleanupClientError::BrokerFailure {

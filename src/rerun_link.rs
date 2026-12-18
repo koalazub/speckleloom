@@ -360,11 +360,13 @@ fn run(shared: Arc<Shared>) {
             }
             if retry {
                 let state = shared.lock_state();
-                match shared.wake.wait_timeout_while(state, RETRY_INTERVAL, |state| {
-                    !state.lifecycle.is_closed()
-                        && state.generation == generation
-                        && state.pending == Some(cursor)
-                }) {
+                match shared
+                    .wake
+                    .wait_timeout_while(state, RETRY_INTERVAL, |state| {
+                        !state.lifecycle.is_closed()
+                            && state.generation == generation
+                            && state.pending == Some(cursor)
+                    }) {
                     Ok((_state, _timeout)) => {}
                     Err(poisoned) => {
                         eprintln!("playback retry wait lock was poisoned: {poisoned}");
@@ -568,7 +570,12 @@ mod tests {
             PathBuf::from("recording.mcap"),
             "http://127.0.0.1:1".into(),
         )));
-        let generation = link.shared.state.lock().expect("rerun link test operation").generation;
+        let generation = link
+            .shared
+            .state
+            .lock()
+            .expect("rerun link test operation")
+            .generation;
         link.configure(None);
         let state = link.shared.state.lock().expect("rerun link test operation");
         assert!(state.generation > generation);
@@ -586,12 +593,20 @@ mod tests {
         )));
         link.submit(123_456, true);
         assert_eq!(
-            link.shared.state.lock().expect("rerun link test operation").last_submitted,
+            link.shared
+                .state
+                .lock()
+                .expect("rerun link test operation")
+                .last_submitted,
             Some(cursor(123_456, true))
         );
         link.submit(123_456, false);
         assert_eq!(
-            link.shared.state.lock().expect("rerun link test operation").last_submitted,
+            link.shared
+                .state
+                .lock()
+                .expect("rerun link test operation")
+                .last_submitted,
             Some(cursor(123_456, false))
         );
         link.configure(None);

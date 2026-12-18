@@ -157,10 +157,7 @@ pub enum SupervisorOracleError {
     #[error("cleanup ended in non-terminal stage {}", .0.label())]
     CleanupNotTerminal(CleanupStage),
     #[error("process {pid} ended in {}", .phase.label())]
-    InvalidProcessPhase {
-        pid: Pid,
-        phase: ProcessPhase,
-    },
+    InvalidProcessPhase { pid: Pid, phase: ProcessPhase },
     #[error("trace has {0} records above limit {TRACE_LIMIT}")]
     TraceOverBound(usize),
     #[error("stale completion was committed")]
@@ -2642,10 +2639,8 @@ mod tests {
 
     #[test]
     fn seeded_schedule_state_and_stepping_are_deterministic() -> TestResult {
-        let first =
-            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::Baseline))?;
-        let second =
-            run_supervisor_simulation(&SupervisorSpec::new(2, SupervisorFault::Baseline))?;
+        let first = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::Baseline))?;
+        let second = run_supervisor_simulation(&SupervisorSpec::new(2, SupervisorFault::Baseline))?;
         assert_eq!(first.outcome, SupervisorOutcome::Completed);
         assert_eq!(second.outcome, SupervisorOutcome::Completed);
         assert_ne!(first.commands, second.commands);
@@ -2695,14 +2690,14 @@ mod tests {
 
     #[test]
     fn crash_signal_and_hang_end_in_typed_outcomes() -> TestResult {
-        let crash = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildCrash))?;
+        let crash =
+            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildCrash))?;
         assert_eq!(crash.outcome, SupervisorOutcome::Crashed);
         assert_eq!(crash.cleanup_escalations, 0);
         let signal =
             run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildSignal))?;
         assert_eq!(signal.outcome, SupervisorOutcome::Signaled);
-        let hang =
-            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildHang))?;
+        let hang = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildHang))?;
         assert_eq!(hang.outcome, SupervisorOutcome::Escalated);
         assert_eq!(hang.cleanup_escalations, 1);
         assert!(hang.virtual_time_ns >= DEFAULT_GRACEFUL_NS);
@@ -2840,10 +2835,7 @@ mod tests {
             FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
         let mut packet = vec![8, 0, 0, 0];
         packet.extend_from_slice(&[0u8; 8]);
-        let fault = expect_err(
-            malformed.feed(&packet, &mut messages),
-            "malformed frame",
-        )?;
+        let fault = expect_err(malformed.feed(&packet, &mut messages), "malformed frame")?;
         assert!(matches!(
             fault,
             FramingFault::Protocol(capture_protocol_core::ProtocolError::InvalidFlatbuffer(_))
@@ -3346,8 +3338,7 @@ mod tests {
                 .cleanup_effects
                 .contains(&"diagnostic:owned viewer reaped; pid=300; forced=true".to_owned())
         );
-        let first_cleanup_time =
-            broker_trace_time(&report, "|reply|begin_cleanup:accepted")?;
+        let first_cleanup_time = broker_trace_time(&report, "|reply|begin_cleanup:accepted")?;
         let viewer_interrupt_time = broker_trace_time(&report, "|signal_viewer|SIGINT")?;
         let viewer_kill_time = broker_trace_time(&report, "|kill_viewer|")?;
         let worker_kill_time = broker_trace_time(&report, "|kill_worker|")?;
@@ -3381,10 +3372,7 @@ mod tests {
             assert!(machine.kernel.cancel(wake).is_some());
         }
         machine.deadline_wake = None;
-        let error = expect_err(
-            machine.finish(),
-            "missing cleanup broker completion",
-        )?;
+        let error = expect_err(machine.finish(), "missing cleanup broker completion")?;
         match error {
             SupervisorOracleError::MissingBrokerCompletion {
                 phase,

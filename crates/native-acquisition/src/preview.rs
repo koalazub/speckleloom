@@ -197,9 +197,9 @@ impl PreviewFailure {
 
     pub fn kind(&self) -> PreviewFailureKind {
         match self {
-            Self::Settings { .. }
-            | Self::IllegalTransition { .. }
-            | Self::DisplayPolicy { .. } => PreviewFailureKind::Settings,
+            Self::Settings { .. } | Self::IllegalTransition { .. } | Self::DisplayPolicy { .. } => {
+                PreviewFailureKind::Settings
+            }
             Self::Slot { .. } => PreviewFailureKind::Slot,
             Self::FrameGeometry { .. }
             | Self::FrameExceedsSensor
@@ -1376,11 +1376,7 @@ mod tests {
             Ok(())
         }
 
-        fn update(
-            &mut self,
-            _batch: &CapturedBatch,
-            _now: MonoTime,
-        ) -> Result<(), PreviewFailure> {
+        fn update(&mut self, _batch: &CapturedBatch, _now: MonoTime) -> Result<(), PreviewFailure> {
             Ok(())
         }
 

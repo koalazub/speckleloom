@@ -1301,8 +1301,8 @@ impl ReplayAnalysisController {
                             .is_some_and(|snapshot| !snapshot.timeline.playing)
                     {
                         let last_message = self.last_message.clone();
-                        let queued = self
-                            .queue_at(ReplayOperation::SetPlayback { playing: true }, now);
+                        let queued =
+                            self.queue_at(ReplayOperation::SetPlayback { playing: true }, now);
                         self.last_message = match queued {
                             Ok(_) => last_message,
                             Err(error) => Some(error.to_string()),

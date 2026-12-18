@@ -96,7 +96,9 @@ mod tests {
 
     #[test]
     fn main_display_reports_the_bounded_fallback_on_a_worker_thread() {
-        let capabilities = std::thread::spawn(main_display).join().expect("display capability test operation");
+        let capabilities = std::thread::spawn(main_display)
+            .join()
+            .expect("display capability test operation");
         assert_eq!(
             capabilities,
             DisplayCapabilities {

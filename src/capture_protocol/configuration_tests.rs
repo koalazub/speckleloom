@@ -83,7 +83,8 @@ fn reopen_validator_accepts_only_native_open_time_clock_trigger_and_erc_changes(
         reference_period_us: 31,
         maximum_events_per_period: 4_000_000,
     });
-    let capabilities = evk4_device_capabilities("0.17.0", None).expect("capture protocol configuration test operation");
+    let capabilities = evk4_device_capabilities("0.17.0", None)
+        .expect("capture protocol configuration test operation");
 
     assert_eq!(
         validate_reopen_sensor_configuration(&before, &after, &capabilities),
@@ -102,14 +103,16 @@ fn reopen_validator_rejects_live_profile_and_oversized_erc_values() {
     let before = DeviceSensorConfiguration::default();
     let mut after = before.clone();
     after.clock = wire::ClockValue::External;
-    let mut live_capabilities = evk4_device_capabilities("0.18.2", None).expect("capture protocol configuration test operation");
+    let mut live_capabilities = evk4_device_capabilities("0.18.2", None)
+        .expect("capture protocol configuration test operation");
 
     assert!(matches!(
         validate_reopen_sensor_configuration(&before, &after, &live_capabilities),
         Err(ConfigurationError::InvalidField(_))
     ));
 
-    let capabilities = evk4_device_capabilities("0.17.0", None).expect("capture protocol configuration test operation");
+    let capabilities = evk4_device_capabilities("0.17.0", None)
+        .expect("capture protocol configuration test operation");
     after.clock = before.clock;
     after.rate_limiter = Some(RateLimiter {
         reference_period_us: 1,
@@ -132,8 +135,10 @@ fn reopen_validator_rejects_live_profile_and_oversized_erc_values() {
 #[test]
 fn production_flatbuffer_round_trip_preserves_groups_and_shadow_status() {
     let state = fixture();
-    let bytes = encode_configuration_state(&state).expect("capture protocol configuration test operation");
-    let decoded = decode_configuration_state(&bytes, Some(41), Some(8), None).expect("capture protocol configuration test operation");
+    let bytes =
+        encode_configuration_state(&state).expect("capture protocol configuration test operation");
+    let decoded = decode_configuration_state(&bytes, Some(41), Some(8), None)
+        .expect("capture protocol configuration test operation");
     assert_eq!(decoded, state);
     assert_eq!(decoded.readback_mode, wire::ReadbackMode::ApplicationShadow);
     assert_ne!(decoded.applied_origin, wire::ValueOrigin::DeviceReadback);
@@ -142,13 +147,19 @@ fn production_flatbuffer_round_trip_preserves_groups_and_shadow_status() {
 #[test]
 fn reconnect_intent_is_distinct_from_a_configuration_acknowledgement() {
     let state = fixture();
-    let reconnect = encode_camera_reconnect_request(&state).expect("capture protocol configuration test operation");
-    assert_eq!(decode_camera_reconnect_request(&reconnect).expect("capture protocol configuration test operation"), state);
+    let reconnect = encode_camera_reconnect_request(&state)
+        .expect("capture protocol configuration test operation");
+    assert_eq!(
+        decode_camera_reconnect_request(&reconnect)
+            .expect("capture protocol configuration test operation"),
+        state
+    );
     assert_eq!(
         decode_configuration_state(&reconnect, None, None, None),
         Err(ConfigurationError::WrongPayloadType)
     );
-    let ordinary = encode_configuration_state(&state).expect("capture protocol configuration test operation");
+    let ordinary =
+        encode_configuration_state(&state).expect("capture protocol configuration test operation");
     assert_eq!(
         decode_camera_reconnect_request(&ordinary),
         Err(ConfigurationError::WrongPayloadType)
@@ -189,7 +200,10 @@ fn rejects_mask_bounds_generation_ack_type_and_version_errors() {
         ))
     );
     let mut bounds = BiasBoundsTable::new();
-    bounds.insert(BiasField::Pr, BiasBounds::new(-2, 2).expect("capture protocol configuration test operation"));
+    bounds.insert(
+        BiasField::Pr,
+        BiasBounds::new(-2, 2).expect("capture protocol configuration test operation"),
+    );
     assert_eq!(
         validate_sensor_configuration(&fixture().requested, Some(&bounds)),
         Err(ConfigurationError::Field(FieldError::new(
@@ -213,18 +227,22 @@ fn rejects_mask_bounds_generation_ack_type_and_version_errors() {
         validate_configuration_state(&invalid, None, None, None),
         Err(ConfigurationError::InvalidAcknowledgement)
     );
-    let bytes = encode_configuration_state_with_versions(&fixture(), 2, 1).expect("capture protocol configuration test operation");
+    let bytes = encode_configuration_state_with_versions(&fixture(), 2, 1)
+        .expect("capture protocol configuration test operation");
     assert_eq!(
         decode_configuration_state(&bytes, None, None, None),
         Err(ConfigurationError::UnsupportedProtocolVersion(2))
     );
-    let bytes = encode_configuration_state_with_versions(&fixture(), 1, 2).expect("capture protocol configuration test operation");
+    let bytes = encode_configuration_state_with_versions(&fixture(), 1, 2)
+        .expect("capture protocol configuration test operation");
     assert_eq!(
         decode_configuration_state(&bytes, None, None, None),
         Err(ConfigurationError::UnsupportedSchemaVersion(2))
     );
-    let capabilities = evk4_device_capabilities("0.17.0", None).expect("capture protocol configuration test operation");
-    let command = encode_device_capabilities(&capabilities).expect("capture protocol configuration test operation");
+    let capabilities = evk4_device_capabilities("0.17.0", None)
+        .expect("capture protocol configuration test operation");
+    let command = encode_device_capabilities(&capabilities)
+        .expect("capture protocol configuration test operation");
     assert_eq!(
         decode_configuration_state(&command, None, None, None),
         Err(ConfigurationError::WrongPayloadType)
@@ -285,8 +303,8 @@ fn evk4_capabilities_publish_actual_factory_bias_register_defaults() {
         unknown_1: 0x74,
         unknown_2: 0x51,
     };
-    let descriptor =
-        evk4_device_capabilities_with_bias_defaults("0.17.0", None, &defaults).expect("capture protocol configuration test operation");
+    let descriptor = evk4_device_capabilities_with_bias_defaults("0.17.0", None, &defaults)
+        .expect("capture protocol configuration test operation");
     let expected = [
         (BiasField::Pr, 124),
         (BiasField::Fo, 83),
@@ -343,8 +361,12 @@ fn evk4_capabilities_publish_actual_factory_bias_register_defaults() {
             );
         }
     }
-    let packet = encode_device_capabilities(&descriptor).expect("capture protocol configuration test operation");
-    assert_eq!(decode_device_capabilities(&packet).expect("capture protocol configuration test operation"), descriptor);
+    let packet = encode_device_capabilities(&descriptor)
+        .expect("capture protocol configuration test operation");
+    assert_eq!(
+        decode_device_capabilities(&packet).expect("capture protocol configuration test operation"),
+        descriptor
+    );
 }
 
 #[test]
@@ -359,8 +381,10 @@ fn enforces_the_four_mib_envelope_limit() {
 
 #[test]
 fn transport_permissions_remain_specific_to_the_qualified_driver_profile() {
-    let native = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).expect("capture protocol configuration test operation");
-    let legacy = evk4_device_capabilities(PYTHON_DRIVER_VERSION, None).expect("capture protocol configuration test operation");
+    let native = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)
+        .expect("capture protocol configuration test operation");
+    let legacy = evk4_device_capabilities(PYTHON_DRIVER_VERSION, None)
+        .expect("capture protocol configuration test operation");
     for id in [
         wire::AttributeId::RingBufferLength,
         wire::AttributeId::RingLength,
@@ -371,8 +395,16 @@ fn transport_permissions_remain_specific_to_the_qualified_driver_profile() {
         wire::AttributeId::SerialSelector,
         wire::AttributeId::AddressSelector,
     ] {
-        let native_attribute = native.attributes.iter().find(|item| item.id == id).expect("capture protocol configuration test operation");
-        let legacy_attribute = legacy.attributes.iter().find(|item| item.id == id).expect("capture protocol configuration test operation");
+        let native_attribute = native
+            .attributes
+            .iter()
+            .find(|item| item.id == id)
+            .expect("capture protocol configuration test operation");
+        let legacy_attribute = legacy
+            .attributes
+            .iter()
+            .find(|item| item.id == id)
+            .expect("capture protocol configuration test operation");
         assert!(!native_attribute.writable, "native {id:?}");
         assert!(legacy_attribute.writable, "legacy {id:?}");
         assert_eq!(
@@ -387,37 +419,45 @@ fn native_and_legacy_capability_profiles_round_trip_in_rust() {
     let profiles = [
         (
             "native-evk4",
-            evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).expect("capture protocol configuration test operation"),
+            evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)
+                .expect("capture protocol configuration test operation"),
         ),
         (
             "legacy-evk4",
-            evk4_device_capabilities(PYTHON_DRIVER_VERSION, None).expect("capture protocol configuration test operation"),
+            evk4_device_capabilities(PYTHON_DRIVER_VERSION, None)
+                .expect("capture protocol configuration test operation"),
         ),
         (
             "patched-legacy-evk4",
-            evk4_device_capabilities(PATCHED_PYTHON_DRIVER_VERSION, None).expect("capture protocol configuration test operation"),
+            evk4_device_capabilities(PATCHED_PYTHON_DRIVER_VERSION, None)
+                .expect("capture protocol configuration test operation"),
         ),
         (
             "native-evk3",
-            evk3_hd_device_capabilities(NATIVE_DRIVER_VERSION).expect("capture protocol configuration test operation"),
+            evk3_hd_device_capabilities(NATIVE_DRIVER_VERSION)
+                .expect("capture protocol configuration test operation"),
         ),
     ];
     for (profile, descriptor) in profiles {
-        let rust_packet = encode_device_capabilities(&descriptor).expect("capture protocol configuration test operation");
+        let rust_packet = encode_device_capabilities(&descriptor)
+            .expect("capture protocol configuration test operation");
         assert_eq!(
-            decode_device_capabilities(&rust_packet).expect("capture protocol configuration test operation"),
+            decode_device_capabilities(&rust_packet)
+                .expect("capture protocol configuration test operation"),
             descriptor,
             "Rust round-trip changed the {profile} profile"
         );
     }
-    let mut unqualified = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).expect("capture protocol configuration test operation");
+    let mut unqualified = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)
+        .expect("capture protocol configuration test operation");
     unqualified.driver_version = "0.17".into();
     assert!(encode_device_capabilities(&unqualified).is_err());
 }
 
 #[test]
 fn evk4_capability_codec_round_trips_and_rejects_bad_metadata() {
-    let descriptor = evk4_device_capabilities(PYTHON_DRIVER_VERSION, None).expect("capture protocol configuration test operation");
+    let descriptor = evk4_device_capabilities(PYTHON_DRIVER_VERSION, None)
+        .expect("capture protocol configuration test operation");
     assert_eq!(
         descriptor
             .attributes
@@ -436,8 +476,13 @@ fn evk4_capability_codec_round_trips_and_rejects_bad_metadata() {
             .knowledge,
         wire::ConstraintKnowledge::Unknown
     );
-    let encoded = encode_device_capabilities(&descriptor).expect("capture protocol configuration test operation");
-    assert_eq!(decode_device_capabilities(&encoded).expect("capture protocol configuration test operation"), descriptor);
+    let encoded = encode_device_capabilities(&descriptor)
+        .expect("capture protocol configuration test operation");
+    assert_eq!(
+        decode_device_capabilities(&encoded)
+            .expect("capture protocol configuration test operation"),
+        descriptor
+    );
     let system_time = descriptor
         .attributes
         .iter()
@@ -453,12 +498,17 @@ fn evk4_capability_codec_round_trips_and_rejects_bad_metadata() {
         wire::ReadbackMode::DeviceReadback
     );
     let mut reported_bias_bounds = BiasBoundsTable::new();
-    reported_bias_bounds.insert(BiasField::Pr, BiasBounds::new(-12, 21).expect("capture protocol configuration test operation"));
-    let bounded =
-        evk4_device_capabilities(PYTHON_DRIVER_VERSION, Some(&reported_bias_bounds)).expect("capture protocol configuration test operation");
-    let bounded_packet = encode_device_capabilities(&bounded).expect("capture protocol configuration test operation");
+    reported_bias_bounds.insert(
+        BiasField::Pr,
+        BiasBounds::new(-12, 21).expect("capture protocol configuration test operation"),
+    );
+    let bounded = evk4_device_capabilities(PYTHON_DRIVER_VERSION, Some(&reported_bias_bounds))
+        .expect("capture protocol configuration test operation");
+    let bounded_packet = encode_device_capabilities(&bounded)
+        .expect("capture protocol configuration test operation");
     assert_eq!(
-        decode_device_capabilities(&bounded_packet).expect("capture protocol configuration test operation"),
+        decode_device_capabilities(&bounded_packet)
+            .expect("capture protocol configuration test operation"),
         bounded
     );
 
@@ -581,12 +631,14 @@ fn evk4_capability_codec_round_trips_and_rejects_bad_metadata() {
         decode_device_capabilities(&vec![0; MAX_ENVELOPE_BYTES + 1]),
         Err(ConfigurationError::InvalidLength)
     ));
-    let protocol_two = encode_device_capabilities_with_versions(&descriptor, 2, 1).expect("capture protocol configuration test operation");
+    let protocol_two = encode_device_capabilities_with_versions(&descriptor, 2, 1)
+        .expect("capture protocol configuration test operation");
     assert!(matches!(
         decode_device_capabilities(&protocol_two),
         Err(ConfigurationError::UnsupportedProtocolVersion(2))
     ));
-    let schema_two = encode_device_capabilities_with_versions(&descriptor, 1, 2).expect("capture protocol configuration test operation");
+    let schema_two = encode_device_capabilities_with_versions(&descriptor, 1, 2)
+        .expect("capture protocol configuration test operation");
     assert!(matches!(
         decode_device_capabilities(&schema_two),
         Err(ConfigurationError::UnsupportedSchemaVersion(2))

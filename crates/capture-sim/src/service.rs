@@ -1315,7 +1315,8 @@ mod tests {
         match error {
             SimulationError::InvariantSource {
                 code: 89,
-                source: SimulationCause::Recording(app_service_core::RecordingError::EmptyDestination),
+                source:
+                    SimulationCause::Recording(app_service_core::RecordingError::EmptyDestination),
             } => Ok(()),
             other => Err(format!("unexpected destination error: {other:?}")),
         }

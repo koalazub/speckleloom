@@ -89,7 +89,9 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             ..Default::default()
         })
         .expect("source default test operation");
-    stored.save_to(&path).expect("source default test operation");
+    stored
+        .save_to(&path)
+        .expect("source default test operation");
     let stored = settings::Settings::load_outcome_from(&path)
         .expect("source default test operation")
         .expect("source default test operation");
@@ -102,8 +104,12 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
         focus_handle.focus(window, cx);
         let replay_analysis = cx.new(replay_analysis_ui::ReplayAnalysisPanel::new);
         let telemetry = cx.new(|cx| telemetry_ui::TelemetryPanel::new(window, cx));
-        let selected_source =
-            source_from_default(window_preferences.lock().expect("source default test operation").default_source());
+        let selected_source = source_from_default(
+            window_preferences
+                .lock()
+                .expect("source default test operation")
+                .default_source(),
+        );
         CaptureWindow {
             status: "Default source fixture".into(),
             focus_handle,
@@ -218,7 +224,10 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
         Source::Synthetic
     );
     assert_eq!(
-        preferences.lock().expect("source default test operation").default_source(),
+        preferences
+            .lock()
+            .expect("source default test operation")
+            .default_source(),
         settings::DefaultSource::Replay
     );
     assert_eq!(
@@ -264,7 +273,8 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     });
     assert_eq!(export_directory, destination);
     let export_path =
-        native_event_job::export_output_path(Path::new("source.mcap"), &export_directory).expect("source default test operation");
+        native_event_job::export_output_path(Path::new("source.mcap"), &export_directory)
+            .expect("source default test operation");
     assert_eq!(export_path.parent(), Some(destination.as_path()));
     capture.update(window_cx, |view, cx| {
         view.replay_selection_generation = 9;

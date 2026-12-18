@@ -1441,28 +1441,31 @@ impl ReplayAnalysisPanel {
                         .flex_wrap()
                         .items_center()
                         .gap_1()
-                        .children(ReplayTimeUnit::ALL.into_iter().zip(&self.time_unit_focus).map(
-                            |(unit, focus)| {
-                                panel_action_button(
-                                    unit.element_id(),
-                                    unit.label(),
-                                    true,
-                                    self.time_unit == unit,
-                                    PanelAction::SelectTimeUnit(unit),
-                                    palette,
-                                    cx,
-                                )
-                                .track_focus(focus)
-                                .aria_label(unit.accessible_label())
-                                .aria_description(if self.time_unit == unit {
-                                    "Selected"
-                                } else {
-                                    "Not selected"
-                                })
-                                .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
-                                .py_0()
-                            },
-                        )),
+                        .children(
+                            ReplayTimeUnit::ALL
+                                .into_iter()
+                                .zip(&self.time_unit_focus)
+                                .map(|(unit, focus)| {
+                                    panel_action_button(
+                                        unit.element_id(),
+                                        unit.label(),
+                                        true,
+                                        self.time_unit == unit,
+                                        PanelAction::SelectTimeUnit(unit),
+                                        palette,
+                                        cx,
+                                    )
+                                    .track_focus(focus)
+                                    .aria_label(unit.accessible_label())
+                                    .aria_description(if self.time_unit == unit {
+                                        "Selected"
+                                    } else {
+                                        "Not selected"
+                                    })
+                                    .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
+                                    .py_0()
+                                }),
+                        ),
                 )
             });
 

@@ -248,11 +248,11 @@ fn validate_packet_size_bounded(
     let prefix_bytes = packet
         .get(..ENVELOPE_PREFIX_BYTES)
         .ok_or(ProtocolError::InvalidLength)?;
-    let prefix: [u8; ENVELOPE_PREFIX_BYTES] = match <[u8; ENVELOPE_PREFIX_BYTES]>::try_from(prefix_bytes)
-    {
-        Ok(prefix) => prefix,
-        Err(_) => return Err(ProtocolError::InvalidLength),
-    };
+    let prefix: [u8; ENVELOPE_PREFIX_BYTES] =
+        match <[u8; ENVELOPE_PREFIX_BYTES]>::try_from(prefix_bytes) {
+            Ok(prefix) => prefix,
+            Err(_) => return Err(ProtocolError::InvalidLength),
+        };
     let declared = declared_packet_length(prefix)?;
     if declared != packet.len().saturating_sub(ENVELOPE_PREFIX_BYTES) {
         return Err(ProtocolError::LengthMismatch);

@@ -2205,7 +2205,9 @@ mod tests {
         writer
             .write_all(&(payload.len() as u32).to_le_bytes())
             .expect("agent bridge test operation");
-        writer.write_all(payload).expect("agent bridge test operation");
+        writer
+            .write_all(payload)
+            .expect("agent bridge test operation");
         writer.flush().expect("agent bridge test operation");
     }
 
@@ -2264,7 +2266,11 @@ mod tests {
         );
         assert_eq!(present.piezo.phase, Some(BridgePiezoPhase::Streaming));
         assert_eq!(present.piezo.samples_received, Some(42));
-        let latest = present.piezo.latest.as_ref().expect("agent bridge test operation");
+        let latest = present
+            .piezo
+            .latest
+            .as_ref()
+            .expect("agent bridge test operation");
         assert_eq!(latest.sequence, 5);
         assert_eq!(latest.bucket_count, 2);
         assert_eq!(latest.onset_bucket_start_us, vec![10_000]);
@@ -2273,7 +2279,11 @@ mod tests {
             present.recent_diagnostics.session_errors[0].severity,
             BridgeDiagnosticSeverity::DataIntegrity
         );
-        let report = present.hot_pixel.latest_report.as_ref().expect("agent bridge test operation");
+        let report = present
+            .hot_pixel
+            .latest_report
+            .as_ref()
+            .expect("agent bridge test operation");
         assert_eq!(report.generation, 41);
         assert_eq!(report.candidate_count, 1);
         assert_eq!(report.pixel_mask_word_count, 3);
@@ -2325,7 +2335,9 @@ mod tests {
             assert_eq!(queued.command, BridgeCommand::PausePreview);
             queued.complete(true, "executed".to_owned());
         });
-        let outcome = receiver.recv_timeout(Duration::from_secs(2)).expect("agent bridge test operation");
+        let outcome = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("agent bridge test operation");
         executor.join().expect("agent bridge test operation");
         assert_eq!(outcome.command, BridgeCommand::PausePreview);
         assert!(outcome.accepted);
@@ -2344,7 +2356,8 @@ mod tests {
                 .expect("executor received a bridge command");
             queued.complete(true, "executed".to_owned());
         });
-        let bridge = AgentBridge::start(supervisor, socket_path.clone(), commands).expect("agent bridge test operation");
+        let bridge = AgentBridge::start(supervisor, socket_path.clone(), commands)
+            .expect("agent bridge test operation");
         assert_eq!(
             std::fs::metadata(&socket_path)
                 .expect("agent bridge test operation")
@@ -2380,7 +2393,10 @@ mod tests {
             id: 42,
             tool: BridgeTool::Snapshot,
         };
-        send_payload(&mut stream, &serde_json::to_vec(&request).expect("agent bridge test operation"));
+        send_payload(
+            &mut stream,
+            &serde_json::to_vec(&request).expect("agent bridge test operation"),
+        );
         let first_sequence = match recv_message(&mut stream) {
             BridgeMessage::Response { id: 42, result } => match *result {
                 Ok(envelope) => {
@@ -2397,7 +2413,10 @@ mod tests {
             id: 43,
             tool: BridgeTool::Snapshot,
         };
-        send_payload(&mut stream, &serde_json::to_vec(&repeated_request).expect("agent bridge test operation"));
+        send_payload(
+            &mut stream,
+            &serde_json::to_vec(&repeated_request).expect("agent bridge test operation"),
+        );
         match recv_message(&mut stream) {
             BridgeMessage::Response { id: 43, result } => match *result {
                 Ok(envelope) => assert_eq!(envelope.bridge_sequence, first_sequence),
@@ -2409,7 +2428,10 @@ mod tests {
             id: 7,
             command: BridgeCommand::PausePreview,
         };
-        send_payload(&mut stream, &serde_json::to_vec(&command).expect("agent bridge test operation"));
+        send_payload(
+            &mut stream,
+            &serde_json::to_vec(&command).expect("agent bridge test operation"),
+        );
         match recv_message(&mut stream) {
             BridgeMessage::CommandResult { id: 7, outcome } => {
                 assert!(outcome.accepted);

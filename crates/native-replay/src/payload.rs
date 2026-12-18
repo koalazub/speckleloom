@@ -336,8 +336,8 @@ mod tests {
     }
 
     #[test]
-    fn event_payload_rejects_overflowing_timestamp_without_wrapping(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn event_payload_rejects_overflowing_timestamp_without_wrapping()
+    -> Result<(), Box<dyn std::error::Error>> {
         let payload = overflowing_event_payload(u64::MAX, 1);
         let geometry = SensorGeometry::new(8, 8)?;
         let error = match decode_event_payload(&payload, geometry, |_| {}) {
@@ -361,8 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn event_payload_rejects_overflow_at_first_record(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn event_payload_rejects_overflow_at_first_record() -> Result<(), Box<dyn std::error::Error>> {
         let payload = overflowing_event_payload(u64::MAX, 7);
         let geometry = SensorGeometry::new(8, 8)?;
         let error = match decode_event_payload(&payload, geometry, |_| {}) {
@@ -396,8 +395,8 @@ mod tests {
     }
 
     #[test]
-    fn frame_payload_uses_checked_geometry_for_zero_bounds_and_length(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn frame_payload_uses_checked_geometry_for_zero_bounds_and_length()
+    -> Result<(), Box<dyn std::error::Error>> {
         let geometry = SensorGeometry::new(8, 8)?;
         let zero_width = frame_payload(0, 1, 0);
         assert!(matches!(

@@ -63,10 +63,7 @@ pub fn standard_fixture_config(
 }
 
 pub fn fixture(path: &Path, events: u64, indexed: bool) -> TestResult<FixtureReport> {
-    let report = write_fixture(
-        path,
-        &standard_fixture_config(events, 5_000, indexed, None),
-    )?;
+    let report = write_fixture(path, &standard_fixture_config(events, 5_000, indexed, None))?;
     Ok(report)
 }
 
@@ -223,7 +220,11 @@ pub fn write_clip_source_variant(
             triggers_written += 1;
             next_trigger_us = next_trigger_us
                 .checked_add(trigger_interval_us)
-                .ok_or_else(|| format!("trigger schedule overflow at {next_trigger_us} + {trigger_interval_us}"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "trigger schedule overflow at {next_trigger_us} + {trigger_interval_us}"
+                    )
+                })?;
         }
         let mut payload = Vec::with_capacity(16 + count * 10);
         payload.extend_from_slice(b"EVB1");

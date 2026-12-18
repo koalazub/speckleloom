@@ -178,8 +178,8 @@ mod tests {
     }
 
     #[test]
-    fn piezo_scan_rejects_limit_plus_one_and_accepts_exact_limit(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn piezo_scan_rejects_limit_plus_one_and_accepts_exact_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("piezo-limit.mcap");
         write_piezo_fixture(

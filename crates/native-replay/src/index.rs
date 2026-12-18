@@ -338,10 +338,7 @@ fn catch_scan<T>(scan: impl FnOnce() -> NativeReplayResult<T>) -> NativeReplayRe
     }
 }
 
-fn scan_chunk_starts_safely(
-    shared: &Arc<IndexShared>,
-    job: &IndexJob,
-) -> NativeReplayResult<()> {
+fn scan_chunk_starts_safely(shared: &Arc<IndexShared>, job: &IndexJob) -> NativeReplayResult<()> {
     catch_scan(|| scan_chunk_starts(shared, job))
 }
 
@@ -420,8 +417,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guarded_chunk_scan_reports_panics_and_latches_failed_index_state(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn guarded_chunk_scan_reports_panics_and_latches_failed_index_state()
+    -> Result<(), Box<dyn std::error::Error>> {
         let error = match catch_scan(|| -> NativeReplayResult<()> {
             std::panic::panic_any("synthetic chunk scan panic")
         }) {

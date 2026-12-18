@@ -408,8 +408,8 @@ mod tests {
     }
 
     #[test]
-    fn edit_undo_and_redo_are_disabled_without_handlers()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn edit_undo_and_redo_are_disabled_without_handlers() -> Result<(), Box<dyn std::error::Error>>
+    {
         let menus = menus(&MenuState::default());
         let edit = menu(&menus, "Edit")?;
         assert!(disabled(edit, &EditUndo)?);

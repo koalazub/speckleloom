@@ -352,9 +352,7 @@ fn parse_decimal(value: &str) -> Result<u64, CalibrationDecimalError> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(CalibrationDecimalError::NotUnsignedDecimal);
     }
-    value
-        .parse()
-        .map_err(CalibrationDecimalError::Parse)
+    value.parse().map_err(CalibrationDecimalError::Parse)
 }
 
 fn parse_index(value: &str) -> Result<usize, CalibrationDecimalError> {

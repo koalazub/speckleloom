@@ -10,8 +10,7 @@ use std::{
 use native_replay::{NativeReplayInfo, NativeReplayReader, fixture::FixtureReport};
 use protocol::{DecodedReplaySnapshot, ReplayOperation, WorkerMessage};
 use support::{
-    TestResult,
-    fixtures,
+    TestResult, fixtures,
     replay_worker::{ReplayMetrics, ReplayWorker, TimedMessage, replay_command},
     with_context,
     workspace::TempWorkspace,
@@ -570,11 +569,19 @@ fn print_json(value: &Benchmark<'_>) -> TestResult<()> {
     );
     println!(
         "  \"reader_peak_retained_bytes\": {},",
-        json_optional(value.metrics.and_then(|metrics| metrics.reader_peak_retained_bytes))
+        json_optional(
+            value
+                .metrics
+                .and_then(|metrics| metrics.reader_peak_retained_bytes)
+        )
     );
     println!(
         "  \"preview_retained_bytes\": {},",
-        json_optional(value.metrics.and_then(|metrics| metrics.preview_retained_bytes))
+        json_optional(
+            value
+                .metrics
+                .and_then(|metrics| metrics.preview_retained_bytes)
+        )
     );
     println!("  \"peak_rss_kib\": {},", value.peak_rss_kib);
     println!(
@@ -641,10 +648,9 @@ fn environment_value(name: &str) -> TestResult<Option<String>> {
     match std::env::var(name) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(value)) => Err(format!(
-            "environment variable {name} is not valid UTF-8: {value:?}"
-        )
-        .into()),
+        Err(std::env::VarError::NotUnicode(value)) => {
+            Err(format!("environment variable {name} is not valid UTF-8: {value:?}").into())
+        }
     }
 }
 

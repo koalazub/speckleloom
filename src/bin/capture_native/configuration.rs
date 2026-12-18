@@ -38,8 +38,7 @@ pub(super) fn reconcile_display_configuration_runtime(
         return Ok(());
     }
     let ((applied_generation, applied_settings, error), poison) = {
-        let (status, poison) =
-            lock_stream_stats_observable(stats, MutexScope::ConfigurationStats);
+        let (status, poison) = lock_stream_stats_observable(stats, MutexScope::ConfigurationStats);
         (
             (
                 status.preview.applied_generation,

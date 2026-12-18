@@ -20,11 +20,11 @@ use crate::writer::EvidenceSink;
 use crate::{
     AdmissionError, AttachmentKind, CONTAINER_NAME, CONTAINER_NAME_LEGACY, CONTAINER_VERSION,
     CompletionTimestampError, ContainerVersion, Evt3Encoding, Evt3InitialState,
-    Evt3TimestampStateError, GeometryErrorContext, HostReceipt, IncompleteReason, InitialStateError,
-    ManifestEntry, RawEvt3Attachment, RawEvt3Error, RawEvt3Outcome, RawEvt3PoolConfig,
-    RawEvt3Receipt, RawEvt3Spec, RawEvt3Stream, RawEvt3StreamItem, RawEvt3Writer,
-    RecoveredRecording, RecoveryIssue, RecoveryOutcome, SensorClockStartMicros, SensorGeometry,
-    SinkError, SourceIdentity, SourceKind, SourceModel,
+    Evt3TimestampStateError, GeometryErrorContext, HostReceipt, IncompleteReason,
+    InitialStateError, ManifestEntry, RawEvt3Attachment, RawEvt3Error, RawEvt3Outcome,
+    RawEvt3PoolConfig, RawEvt3Receipt, RawEvt3Spec, RawEvt3Stream, RawEvt3StreamItem,
+    RawEvt3Writer, RecoveredRecording, RecoveryIssue, RecoveryOutcome, SensorClockStartMicros,
+    SensorGeometry, SinkError, SourceIdentity, SourceKind, SourceModel,
 };
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -36,9 +36,7 @@ struct TestDirectory {
 impl TestDirectory {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let unique = NEXT_DIRECTORY.fetch_add(1, Ordering::SeqCst);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_nanos();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let path = std::env::temp_dir().join(format!(
             "native-raw-evt3-{}-{unique}-{nanos}",
             std::process::id()
@@ -195,11 +193,7 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, Box<dyn std::error::E
     Ok(u32::from_le_bytes(value))
 }
 
-fn xor_byte(
-    bytes: &mut [u8],
-    offset: usize,
-    mask: u8,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn xor_byte(bytes: &mut [u8], offset: usize, mask: u8) -> Result<(), Box<dyn std::error::Error>> {
     let byte = bytes
         .get_mut(offset)
         .ok_or_else(|| io::Error::other("byte offset is absent"))?;
@@ -208,8 +202,8 @@ fn xor_byte(
 }
 
 #[test]
-fn initial_evt3_state_roundtrips_with_a_matching_sensor_clock_seed(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn initial_evt3_state_roundtrips_with_a_matching_sensor_clock_seed()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("initial-state.evt3");
     let state = Evt3InitialState {
@@ -242,10 +236,9 @@ fn initial_evt3_state_roundtrips_with_a_matching_sensor_clock_seed(
         pool(4, 64)?,
     ) {
         Ok(_) => {
-            return Err(io::Error::other(
-                "mismatched initial state and clock must be refused",
-            )
-            .into());
+            return Err(
+                io::Error::other("mismatched initial state and clock must be refused").into(),
+            );
         }
         Err(error) => error,
     };
@@ -255,8 +248,8 @@ fn initial_evt3_state_roundtrips_with_a_matching_sensor_clock_seed(
 }
 
 #[test]
-fn initial_evt3_state_validation_rejects_impossible_timestamp_states(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn initial_evt3_state_validation_rejects_impossible_timestamp_states()
+-> Result<(), Box<dyn std::error::Error>> {
     let inconsistent = [
         (
             Evt3InitialState {
@@ -438,8 +431,8 @@ fn initial_evt3_state_validation_rejects_impossible_timestamp_states(
 }
 
 #[test]
-fn initial_evt3_state_validation_accepts_zero_and_exact_implied_minimum(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn initial_evt3_state_validation_accepts_zero_and_exact_implied_minimum()
+-> Result<(), Box<dyn std::error::Error>> {
     let zero = Evt3InitialState {
         sensor_time_us: 0,
         overflows: 0,
@@ -490,143 +483,109 @@ fn initial_evt3_state_validation_accepts_zero_and_exact_implied_minimum(
 }
 
 #[test]
-fn initial_state_decode_rejects_malformed_and_inconsistent_encodings(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn initial_state_decode_rejects_malformed_and_inconsistent_encodings()
+-> Result<(), Box<dyn std::error::Error>> {
     let cases: [(&str, fn(&RawEvt3Error) -> bool); 11] = [
-        (
-            "v1,0,0,0,1,0,0,0",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::Timestamp(
-                        Evt3TimestampStateError::SensorTimeBelowMinimum {
-                            sensor_time_us: 0,
-                            minimum_us: 1,
-                        }
-                    ))
-                )
-            },
-        ),
-        (
-            "v1,100,1,0,0,0,0,0",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::Timestamp(
-                        Evt3TimestampStateError::SensorTimeOverflowMismatch {
-                            sensor_time_us: 100,
-                            overflows: 1,
-                        }
-                    ))
-                )
-            },
-        ),
-        (
-            "v1,100,0,1,0,0,0,0",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::Timestamp(
-                        Evt3TimestampStateError::SensorTimeBelowMinimum {
-                            sensor_time_us: 100,
-                            minimum_us: 4096,
-                        }
-                    ))
-                )
-            },
-        ),
-        (
-            "v1,72057594037927936,0,0,0,0,0,0",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::Timestamp(
-                        Evt3TimestampStateError::SensorTimeOutOfRange {
-                            sensor_time_us: 72057594037927936,
-                        }
-                    ))
-                )
-            },
-        ),
-        (
-            "v1,0,0,4096,0,0,0,0",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::Timestamp(
-                        Evt3TimestampStateError::TimestampFieldsOutOfRange
-                    ))
-                )
-            },
-        ),
-        (
-            "v1,0,0,0,0,2048,0,0",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::CoordinatesOutOfRange)
-                )
-            },
-        ),
-        (
-            "v1,0,0,0,0,0,0,2",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::InvalidPolarity)
-                )
-            },
-        ),
-        (
-            "v1,0,0,0,0,0,0",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::MissingField {
-                        name: "polarity",
-                    })
-                )
-            },
-        ),
-        (
-            "v1,0,0,0,0,0,0,0,0",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::TrailingFields)
-                )
-            },
-        ),
-        (
-            "v1,18446744073709551616,0,0,0,0,0,0",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::InvalidInteger {
-                        name: "sensor time",
-                        ..
-                    })
-                )
-            },
-        ),
-        (
-            "v2,0,0,0,0,0,0,0",
-            |error| {
-                matches!(
-                    error,
-                    RawEvt3Error::InvalidInitialState(InitialStateError::UnsupportedVersion)
-                )
-            },
-        ),
+        ("v1,0,0,0,1,0,0,0", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::Timestamp(
+                    Evt3TimestampStateError::SensorTimeBelowMinimum {
+                        sensor_time_us: 0,
+                        minimum_us: 1,
+                    }
+                ))
+            )
+        }),
+        ("v1,100,1,0,0,0,0,0", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::Timestamp(
+                    Evt3TimestampStateError::SensorTimeOverflowMismatch {
+                        sensor_time_us: 100,
+                        overflows: 1,
+                    }
+                ))
+            )
+        }),
+        ("v1,100,0,1,0,0,0,0", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::Timestamp(
+                    Evt3TimestampStateError::SensorTimeBelowMinimum {
+                        sensor_time_us: 100,
+                        minimum_us: 4096,
+                    }
+                ))
+            )
+        }),
+        ("v1,72057594037927936,0,0,0,0,0,0", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::Timestamp(
+                    Evt3TimestampStateError::SensorTimeOutOfRange {
+                        sensor_time_us: 72057594037927936,
+                    }
+                ))
+            )
+        }),
+        ("v1,0,0,4096,0,0,0,0", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::Timestamp(
+                    Evt3TimestampStateError::TimestampFieldsOutOfRange
+                ))
+            )
+        }),
+        ("v1,0,0,0,0,2048,0,0", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::CoordinatesOutOfRange)
+            )
+        }),
+        ("v1,0,0,0,0,0,0,2", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::InvalidPolarity)
+            )
+        }),
+        ("v1,0,0,0,0,0,0", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::MissingField {
+                    name: "polarity",
+                })
+            )
+        }),
+        ("v1,0,0,0,0,0,0,0,0", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::TrailingFields)
+            )
+        }),
+        ("v1,18446744073709551616,0,0,0,0,0,0", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::InvalidInteger {
+                    name: "sensor time",
+                    ..
+                })
+            )
+        }),
+        ("v2,0,0,0,0,0,0,0", |error| {
+            matches!(
+                error,
+                RawEvt3Error::InvalidInitialState(InitialStateError::UnsupportedVersion)
+            )
+        }),
     ];
     for (value, expected) in cases {
         match Evt3InitialState::decode(value) {
             Err(error) => {
                 if !expected(&error) {
-                    return Err(io::Error::other(format!(
-                        "{value}: unexpected error {error}"
-                    ))
-                    .into());
+                    return Err(
+                        io::Error::other(format!("{value}: unexpected error {error}")).into(),
+                    );
                 }
             }
             Ok(state) => {
@@ -641,8 +600,8 @@ fn initial_state_decode_rejects_malformed_and_inconsistent_encodings(
 }
 
 #[test]
-fn persisted_manifest_with_inconsistent_initial_state_is_refused(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn persisted_manifest_with_inconsistent_initial_state_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("inconsistent-manifest.evt3");
     let state = Evt3InitialState {
@@ -681,10 +640,7 @@ fn persisted_manifest_with_inconsistent_initial_state_is_refused(
             assert_eq!(minimum_us, 1000);
         }
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected recovery result: {other:?}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected recovery result: {other:?}")).into());
         }
     }
 
@@ -725,18 +681,15 @@ fn persisted_manifest_with_inconsistent_initial_state_is_refused(
             assert_eq!(overflows, 0);
         }
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected recovery result: {other:?}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected recovery result: {other:?}")).into());
         }
     }
     Ok(())
 }
 
 #[test]
-fn sensor_clock_start_outside_the_timestamp_domain_is_rejected(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn sensor_clock_start_outside_the_timestamp_domain_is_rejected()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("clock-domain.evt3");
     let start = SensorClockStartMicros::new(1_u64 << 56)
@@ -784,18 +737,15 @@ fn sensor_clock_start_outside_the_timestamp_domain_is_rejected(
             assert!(message.contains("domain"), "{message}");
         }
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected recovery result: {other:?}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected recovery result: {other:?}")).into());
         }
     }
     Ok(())
 }
 
 #[test]
-fn container_roundtrip_preserves_every_block_byte_and_order(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn container_roundtrip_preserves_every_block_byte_and_order()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("roundtrip.evt3");
     let payloads = vec![payload(2, 1), payload(32, 2), payload(64, 3), payload(4, 4)];
@@ -878,10 +828,9 @@ fn existing_path_is_never_overwritten() -> Result<(), Box<dyn std::error::Error>
     match RawEvt3Writer::create(&path, spec()?, pool(4, 64)?) {
         Err(RawEvt3Error::AlreadyExists(reported)) => assert_eq!(reported, path),
         Err(other) => {
-            return Err(io::Error::other(format!(
-                "expected an existing-file error, got {other}"
-            ))
-            .into());
+            return Err(
+                io::Error::other(format!("expected an existing-file error, got {other}")).into(),
+            );
         }
         Ok(_) => {
             return Err(io::Error::other("the writer accepted an existing path").into());
@@ -892,8 +841,8 @@ fn existing_path_is_never_overwritten() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
-fn reserved_manifest_override_is_rejected_before_file_creation(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn reserved_manifest_override_is_rejected_before_file_creation()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("reserved.evt3");
     let mut spec = spec()?;
@@ -904,10 +853,9 @@ fn reserved_manifest_override_is_rejected_before_file_creation(
             assert!(message.contains("reserved"))
         }
         Err(other) => {
-            return Err(io::Error::other(format!(
-                "expected a manifest rejection, got {other}"
-            ))
-            .into());
+            return Err(
+                io::Error::other(format!("expected a manifest rejection, got {other}")).into(),
+            );
         }
         Ok(_) => {
             return Err(io::Error::other("the writer accepted a reserved manifest key").into());
@@ -929,10 +877,9 @@ fn invalid_pool_is_rejected_before_file_creation() -> Result<(), Box<dyn std::er
         match RawEvt3Writer::create(&path, spec()?, invalid) {
             Err(RawEvt3Error::InvalidConfiguration(_)) => {}
             Err(other) => {
-                return Err(io::Error::other(format!(
-                    "expected a pool rejection, got {other}"
-                ))
-                .into());
+                return Err(
+                    io::Error::other(format!("expected a pool rejection, got {other}")).into(),
+                );
             }
             Ok(_) => {
                 return Err(io::Error::other("the writer accepted an invalid pool").into());
@@ -947,8 +894,8 @@ fn invalid_pool_is_rejected_before_file_creation() -> Result<(), Box<dyn std::er
 }
 
 #[test]
-fn empty_oversized_unaligned_and_unknown_receipts_latch_incomplete(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn empty_oversized_unaligned_and_unknown_receipts_latch_incomplete()
+-> Result<(), Box<dyn std::error::Error>> {
     let cases: [(&str, Vec<u8>, IncompleteReason, HostReceipt); 4] = [
         (
             "empty",
@@ -1025,8 +972,8 @@ fn empty_oversized_unaligned_and_unknown_receipts_latch_incomplete(
 }
 
 #[test]
-fn non_monotonic_host_receipts_latch_incomplete_after_the_first_block(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn non_monotonic_host_receipts_latch_incomplete_after_the_first_block()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("receipt-order.evt3");
     let writer = RawEvt3Writer::create(&path, spec()?, pool(4, 64)?)?;
@@ -1046,10 +993,7 @@ fn non_monotonic_host_receipts_latch_incomplete_after_the_first_block(
             assert_eq!(monotonic_ns, receipt(5).monotonic_ns - 1);
         }
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected admission result: {other:?}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected admission result: {other:?}")).into());
         }
     }
     let finish = writer.finish();
@@ -1170,8 +1114,8 @@ fn release_blocked_writer(
 }
 
 #[test]
-fn pool_overflow_never_waits_for_the_sink_and_latches_incomplete(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn pool_overflow_never_waits_for_the_sink_and_latches_incomplete()
+-> Result<(), Box<dyn std::error::Error>> {
     let (sink, state) = BlockingSink::new();
     let writer = RawEvt3Writer::create_with_sink(spec()?, pool(1, 16)?, Box::new(sink))?;
     {
@@ -1214,10 +1158,9 @@ fn pool_overflow_never_waits_for_the_sink_and_latches_incomplete(
                 assert_eq!(slots, 1)
             }
             other => {
-                return Err(io::Error::other(format!(
-                    "unexpected admission result: {other:?}"
-                ))
-                .into());
+                return Err(
+                    io::Error::other(format!("unexpected admission result: {other:?}")).into(),
+                );
             }
         }
         match handle.join() {
@@ -1282,8 +1225,8 @@ impl EvidenceSink for FailingFileSink {
 }
 
 #[test]
-fn disk_full_and_unplug_latch_incomplete_and_keep_the_written_prefix(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn disk_full_and_unplug_latch_incomplete_and_keep_the_written_prefix()
+-> Result<(), Box<dyn std::error::Error>> {
     for (name, error_kind) in [
         ("disk-full", io::ErrorKind::StorageFull),
         ("unplug", io::ErrorKind::BrokenPipe),
@@ -1375,8 +1318,8 @@ impl EvidenceSink for FailingSyncSink {
 }
 
 #[test]
-fn sync_failure_latches_incomplete_without_a_completion_marker(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn sync_failure_latches_incomplete_without_a_completion_marker()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("sync-failure.evt3");
     let sink = FailingSyncSink::new(&path, 2, io::ErrorKind::StorageFull)?;
@@ -1395,10 +1338,7 @@ fn sync_failure_latches_incomplete_without_a_completion_marker(
             assert!(message.contains("injected sync failure"));
         }
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected incomplete reason {other}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected incomplete reason {other}")).into());
         }
     }
     assert_eq!(finish.blocks_written, 1);
@@ -1418,8 +1358,8 @@ fn sync_failure_latches_incomplete_without_a_completion_marker(
 }
 
 #[test]
-fn post_marker_sync_failure_removes_the_unacknowledged_completion_marker(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn post_marker_sync_failure_removes_the_unacknowledged_completion_marker()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("post-marker-sync-failure.evt3");
     let sink = FailingSyncSink::new(&path, 3, io::ErrorKind::StorageFull)?;
@@ -1438,10 +1378,7 @@ fn post_marker_sync_failure_removes_the_unacknowledged_completion_marker(
             assert!(message.contains("injected sync failure"));
         }
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected incomplete reason {other}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected incomplete reason {other}")).into());
         }
     }
     assert_eq!(finish.blocks_written, 1);
@@ -1461,8 +1398,8 @@ fn post_marker_sync_failure_removes_the_unacknowledged_completion_marker(
 }
 
 #[test]
-fn cancellation_drains_accepted_blocks_without_a_completion_marker(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn cancellation_drains_accepted_blocks_without_a_completion_marker()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("cancelled.evt3");
     let payloads = vec![payload(8, 1), payload(16, 2), payload(4, 3)];
@@ -1502,8 +1439,8 @@ fn cancellation_drains_accepted_blocks_without_a_completion_marker(
 }
 
 #[test]
-fn dropping_an_unfinished_writer_leaves_the_recording_incomplete(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn dropping_an_unfinished_writer_leaves_the_recording_incomplete()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("dropped.evt3");
     let writer = RawEvt3Writer::create(&path, spec()?, pool(4, 64)?)?;
@@ -1525,8 +1462,8 @@ fn dropping_an_unfinished_writer_leaves_the_recording_incomplete(
 }
 
 #[test]
-fn finish_without_blocks_writes_a_zero_count_completion_marker(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn finish_without_blocks_writes_a_zero_count_completion_marker()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("empty.evt3");
     let writer = RawEvt3Writer::create(&path, spec()?, pool(4, 64)?)?;
@@ -1545,8 +1482,8 @@ fn finish_without_blocks_writes_a_zero_count_completion_marker(
 }
 
 #[test]
-fn truncation_before_the_completion_marker_recovers_all_blocks(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn truncation_before_the_completion_marker_recovers_all_blocks()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("no-completion.evt3");
     let payloads = vec![payload(8, 1), payload(12, 2)];
@@ -1574,8 +1511,8 @@ fn truncation_before_the_completion_marker_recovers_all_blocks(
 }
 
 #[test]
-fn truncation_inside_the_completion_marker_is_incomplete(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn truncation_inside_the_completion_marker_is_incomplete() -> Result<(), Box<dyn std::error::Error>>
+{
     let directory = TestDirectory::new()?;
     let path = directory.path().join("partial-completion.evt3");
     let payloads = vec![payload(8, 1), payload(12, 2)];
@@ -1599,8 +1536,7 @@ fn truncation_inside_the_completion_marker_is_incomplete(
 }
 
 #[test]
-fn truncation_inside_a_block_recovers_the_exact_prefix(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn truncation_inside_a_block_recovers_the_exact_prefix() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("partial-block.evt3");
     let payloads = vec![payload(8, 1), payload(12, 2), payload(10, 3)];
@@ -1633,8 +1569,8 @@ fn truncation_inside_a_block_recovers_the_exact_prefix(
 }
 
 #[test]
-fn payload_corruption_is_rejected_by_the_block_checksum(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn payload_corruption_is_rejected_by_the_block_checksum() -> Result<(), Box<dyn std::error::Error>>
+{
     let directory = TestDirectory::new()?;
     let path = directory.path().join("corrupt.evt3");
     let payloads = vec![payload(8, 1), payload(12, 2), payload(10, 3)];
@@ -1685,17 +1621,13 @@ fn rewrite_block_sequence(
     write_bytes(bytes, body_start, &sequence.to_le_bytes())?;
     let mut crc = Crc32::new();
     crc.update(byte_range(bytes, body_start, body_bytes)?);
-    write_bytes(
-        bytes,
-        record_start + 12,
-        &crc.finish().to_le_bytes(),
-    )?;
+    write_bytes(bytes, record_start + 12, &crc.finish().to_le_bytes())?;
     Ok(())
 }
 
 #[test]
-fn block_sequence_gaps_and_regressions_are_refused_with_the_typed_issue(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn block_sequence_gaps_and_regressions_are_refused_with_the_typed_issue()
+-> Result<(), Box<dyn std::error::Error>> {
     let cases = [
         ("gap", 1usize, 5u64, 1usize, 1u64, 5u64),
         ("regression", 2usize, 0u64, 2usize, 2u64, 0u64),
@@ -1738,8 +1670,8 @@ fn block_sequence_gaps_and_regressions_are_refused_with_the_typed_issue(
 }
 
 #[test]
-fn trailing_bytes_after_the_completion_marker_are_incomplete(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn trailing_bytes_after_the_completion_marker_are_incomplete()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("trailing.evt3");
     let payloads = vec![payload(8, 1)];
@@ -1791,10 +1723,7 @@ fn completion_block_accounting_is_verified() -> Result<(), Box<dyn std::error::E
             assert!(detail.contains("marker reports 7 blocks"));
         }
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected recovery outcome: {other:?}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected recovery outcome: {other:?}")).into());
         }
     }
     Ok(())
@@ -1817,18 +1746,13 @@ fn unsupported_header_version_is_rejected() -> Result<(), Box<dyn std::error::Er
             assert!(message.contains("version"))
         }
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected recovery result: {other:?}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected recovery result: {other:?}")).into());
         }
     }
     Ok(())
 }
 
-fn header_lengths(
-    bytes: &[u8],
-) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
+fn header_lengths(bytes: &[u8]) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
     let name_length = usize::from(read_u16_le(bytes, 52)?);
     let serial_length = usize::from(read_u16_le(bytes, 54)?);
     let manifest_length = usize::try_from(read_u32_le(bytes, 56)?)?;
@@ -1843,11 +1767,7 @@ fn rewrite_header_checksum(bytes: &mut [u8]) -> Result<(), Box<dyn std::error::E
         .ok_or_else(|| io::Error::other("header length overflow"))?;
     let mut crc = Crc32::new();
     crc.update(byte_range(bytes, 0, 60)?);
-    crc.update(byte_range(
-        bytes,
-        FILE_HEADER_FIXED_BYTES,
-        variable_length,
-    )?);
+    crc.update(byte_range(bytes, FILE_HEADER_FIXED_BYTES, variable_length)?);
     write_bytes(bytes, 60, &crc.finish().to_le_bytes())?;
     Ok(())
 }
@@ -1887,10 +1807,9 @@ fn manifest_value_span(
             .checked_add(value_length)
             .ok_or_else(|| io::Error::other("manifest cursor overflow"))?;
         if cursor > manifest_end {
-            return Err(io::Error::other(
-                "manifest entry exceeds the declared manifest length",
-            )
-            .into());
+            return Err(
+                io::Error::other("manifest entry exceeds the declared manifest length").into(),
+            );
         }
         if entry_key == key {
             return Ok((value_offset, value_length));
@@ -1906,10 +1825,7 @@ fn rewrite_manifest_value(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (value_offset, value_length) = manifest_value_span(bytes, key)?;
     if replacement.len() != value_length {
-        return Err(io::Error::other(
-            "the replacement must keep the manifest byte length",
-        )
-        .into());
+        return Err(io::Error::other("the replacement must keep the manifest byte length").into());
     }
     write_bytes(bytes, value_offset, replacement.as_bytes())?;
     rewrite_header_checksum(bytes)?;
@@ -1948,10 +1864,7 @@ fn isolated_header_checksum_bit_flip_is_refused() -> Result<(), Box<dyn std::err
             assert!(message.contains("checksum"), "{message}")
         }
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected recovery result: {other:?}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected recovery result: {other:?}")).into());
         }
     }
     Ok(())
@@ -1986,8 +1899,8 @@ fn header_manifest_length_disagreement_is_refused() -> Result<(), Box<dyn std::e
 }
 
 #[test]
-fn manifest_values_disagreeing_with_the_header_are_refused(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn manifest_values_disagreeing_with_the_header_are_refused()
+-> Result<(), Box<dyn std::error::Error>> {
     let cases = [
         ("source-name", "source.name", "Forged Capture"),
         ("sensor-width", "config.sensor.width_px", "0640"),
@@ -2046,8 +1959,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[test]
-fn version_two_roundtrip_preserves_typed_attachments(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn version_two_roundtrip_preserves_typed_attachments() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("attachments.evt3");
     let attachments = attachment_payloads();
@@ -2091,8 +2003,8 @@ fn version_two_roundtrip_preserves_typed_attachments(
 }
 
 #[test]
-fn corrupted_attachment_data_is_refused_without_returning_content(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn corrupted_attachment_data_is_refused_without_returning_content()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("corrupt-attachment.evt3");
     let attachments = attachment_payloads();
@@ -2138,13 +2050,11 @@ fn corrupted_attachment_data_is_refused_without_returning_content(
     assert!(refused.attachments.is_empty());
     assert!(refused.blocks.is_empty());
     match refused.outcome {
-        RecoveryOutcome::Incomplete(RecoveryIssue::AttachmentRecordCrcMismatch { offset_bytes })
-            if offset_bytes == record_offset => {}
+        RecoveryOutcome::Incomplete(RecoveryIssue::AttachmentRecordCrcMismatch {
+            offset_bytes,
+        }) if offset_bytes == record_offset => {}
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected recovery outcome: {other:?}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected recovery outcome: {other:?}")).into());
         }
     }
 
@@ -2154,7 +2064,11 @@ fn corrupted_attachment_data_is_refused_without_returning_content(
         .checked_add(RECORD_HEADER_BYTES)
         .ok_or_else(|| io::Error::other("attachment body offset overflow"))?;
     let mut crc = Crc32::new();
-    crc.update(byte_range(&corrupt_with_record_crc, body_start, body_bytes)?);
+    crc.update(byte_range(
+        &corrupt_with_record_crc,
+        body_start,
+        body_bytes,
+    )?);
     let crc_offset = usize::try_from(record_offset)?
         .checked_add(12)
         .ok_or_else(|| io::Error::other("attachment checksum offset overflow"))?;
@@ -2176,18 +2090,15 @@ fn corrupted_attachment_data_is_refused_without_returning_content(
             assert_eq!(name.as_str(), "configuration-state.pcapmsg");
         }
         other => {
-            return Err(io::Error::other(format!(
-                "unexpected recovery outcome: {other:?}"
-            ))
-            .into());
+            return Err(io::Error::other(format!("unexpected recovery outcome: {other:?}")).into());
         }
     }
     Ok(())
 }
 
 #[test]
-fn version_one_containers_remain_readable_with_the_legacy_layout(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn version_one_containers_remain_readable_with_the_legacy_layout()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("legacy.evt3");
     let writer = RawEvt3Writer::create(
@@ -2229,8 +2140,8 @@ fn version_one_containers_remain_readable_with_the_legacy_layout(
 }
 
 #[test]
-fn version_one_specs_refuse_attachments_before_file_creation(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn version_one_specs_refuse_attachments_before_file_creation()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("legacy-attachment.evt3");
     let spec = spec()?
@@ -2241,10 +2152,9 @@ fn version_one_specs_refuse_attachments_before_file_creation(
             assert!(message.contains("version 1"), "{message}")
         }
         Err(other) => {
-            return Err(io::Error::other(format!(
-                "expected a version rejection, got {other}"
-            ))
-            .into());
+            return Err(
+                io::Error::other(format!("expected a version rejection, got {other}")).into(),
+            );
         }
         Ok(_) => {
             return Err(io::Error::other(
@@ -2258,8 +2168,8 @@ fn version_one_specs_refuse_attachments_before_file_creation(
 }
 
 #[test]
-fn invalid_attachments_are_rejected_before_file_creation(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn invalid_attachments_are_rejected_before_file_creation() -> Result<(), Box<dyn std::error::Error>>
+{
     let directory = TestDirectory::new()?;
     let path = directory.path().join("invalid-attachment.evt3");
     let duplicate_kind = vec![
@@ -2307,8 +2217,8 @@ fn invalid_attachments_are_rejected_before_file_creation(
 }
 
 #[test]
-fn raw_evt3_io_failures_convert_from_io_and_keep_the_original_source(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn raw_evt3_io_failures_convert_from_io_and_keep_the_original_source()
+-> Result<(), Box<dyn std::error::Error>> {
     let error: RawEvt3Error =
         io::Error::new(io::ErrorKind::StorageFull, "injected storage exhaustion").into();
     assert!(matches!(&error, RawEvt3Error::Io(_)));
@@ -2327,8 +2237,8 @@ fn raw_evt3_io_failures_convert_from_io_and_keep_the_original_source(
 }
 
 #[test]
-fn recovery_issues_keep_their_variant_identity_and_messages(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn recovery_issues_keep_their_variant_identity_and_messages()
+-> Result<(), Box<dyn std::error::Error>> {
     let cases = [
         (
             RecoveryIssue::MissingCompletion,
@@ -2479,8 +2389,8 @@ fn recovery_issues_keep_their_variant_identity_and_messages(
 }
 
 #[test]
-fn incomplete_reasons_stay_distinct_and_reach_admission_callers_as_a_source(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn incomplete_reasons_stay_distinct_and_reach_admission_callers_as_a_source()
+-> Result<(), Box<dyn std::error::Error>> {
     let cases = [
         (
             IncompleteReason::PoolExhausted { slots: 4 },
@@ -2583,8 +2493,8 @@ fn incomplete_reasons_stay_distinct_and_reach_admission_callers_as_a_source(
 }
 
 #[test]
-fn sensor_geometry_preserves_raw_evt3_uint16_edge_and_pixel_limits(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn sensor_geometry_preserves_raw_evt3_uint16_edge_and_pixel_limits()
+-> Result<(), Box<dyn std::error::Error>> {
     let evk4 = SensorGeometry::new(1280, 720)?;
     assert_eq!((evk4.width_px(), evk4.height_px()), (1280, 720));
     assert_eq!(evk4.pixel_count(), 921_600);
@@ -2612,8 +2522,8 @@ fn sensor_geometry_preserves_raw_evt3_uint16_edge_and_pixel_limits(
 }
 
 #[test]
-fn version_two_requires_the_attachment_channel_before_blocks(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn version_two_requires_the_attachment_channel_before_blocks()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("missing-attachments.evt3");
     let writer = RawEvt3Writer::create(&path, spec()?, pool(4, 64)?)?;
@@ -2648,8 +2558,8 @@ fn version_two_requires_the_attachment_channel_before_blocks(
 }
 
 #[test]
-fn streaming_reader_yields_blocks_and_completion_like_full_recovery(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn streaming_reader_yields_blocks_and_completion_like_full_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("streaming.evt3");
     let payloads = vec![payload(64, 1), payload(96, 2), payload(32, 3)];
@@ -2665,9 +2575,7 @@ fn streaming_reader_yields_blocks_and_completion_like_full_recovery(
                 break;
             }
             None => {
-                return Err(
-                    io::Error::other("stream ended before its completion record").into(),
-                );
+                return Err(io::Error::other("stream ended before its completion record").into());
             }
         }
     }
@@ -2690,8 +2598,7 @@ fn streaming_reader_yields_blocks_and_completion_like_full_recovery(
 }
 
 #[test]
-fn incomplete_containers_are_refused_before_decoding(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn incomplete_containers_are_refused_before_decoding() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let path = directory.path().join("incomplete.evt3");
     let writer = RawEvt3Writer::create(&path, spec()?, pool(4, 64)?)?;

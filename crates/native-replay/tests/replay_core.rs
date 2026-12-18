@@ -304,7 +304,10 @@ impl ReplayPort for MockPort {
         }
     }
 
-    fn set_preview_accumulation_ms(&mut self, _accumulation_ms: u32) -> Result<(), ReplayPortError> {
+    fn set_preview_accumulation_ms(
+        &mut self,
+        _accumulation_ms: u32,
+    ) -> Result<(), ReplayPortError> {
         Ok(())
     }
 
@@ -434,15 +437,13 @@ fn decode_packets(
         .collect()
 }
 
-fn decode_control(
-    bytes: &[u8],
-) -> Result<protocol::ControlMessage, Box<dyn std::error::Error>> {
+fn decode_control(bytes: &[u8]) -> Result<protocol::ControlMessage, Box<dyn std::error::Error>> {
     protocol::decode_control(bytes).map_err(decode_failure)
 }
 
 #[test]
-fn initial_packets_use_production_codec_and_snapshot_state() -> Result<(), Box<dyn std::error::Error>>
-{
+fn initial_packets_use_production_codec_and_snapshot_state()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
     let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO))?;
     core.send_initial_messages(&mut port, ReplayTime::ZERO, None)?;
@@ -487,8 +488,8 @@ fn initial_packets_use_production_codec_and_snapshot_state() -> Result<(), Box<d
 }
 
 #[test]
-fn replay_commands_validate_generation_sources_filters_and_selection(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn replay_commands_validate_generation_sources_filters_and_selection()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
     let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO))?;
     let now = ReplayTime::ZERO;
@@ -672,8 +673,8 @@ fn replay_commands_validate_generation_sources_filters_and_selection(
 }
 
 #[test]
-fn pacing_batches_frames_exhaustion_and_finalization_are_lossless(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn pacing_batches_frames_exhaustion_and_finalization_are_lossless()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
     let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO))?;
     assert_eq!(
@@ -750,8 +751,8 @@ fn pacing_batches_frames_exhaustion_and_finalization_are_lossless(
 }
 
 #[test]
-fn export_lifecycle_fences_stale_completions_and_cancellation(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn export_lifecycle_fences_stale_completions_and_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
     let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO))?;
     let now = ReplayTime::ZERO;
@@ -874,8 +875,8 @@ fn export_lifecycle_fences_stale_completions_and_cancellation(
 }
 
 #[test]
-fn relocation_failure_is_transactional_and_success_updates_snapshot(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn relocation_failure_is_transactional_and_success_updates_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
     let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO))?;
     let now = ReplayTime::ZERO;
@@ -948,8 +949,8 @@ fn relocation_failure_is_transactional_and_success_updates_snapshot(
 }
 
 #[test]
-fn configuration_and_control_events_match_replay_contract(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn configuration_and_control_events_match_replay_contract() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
     let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO))?;
     let now = ReplayTime::ZERO;
@@ -1025,8 +1026,8 @@ fn configuration_and_control_events_match_replay_contract(
 }
 
 #[test]
-fn output_queue_enforces_byte_count_replace_latest_and_deadlines(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn output_queue_enforces_byte_count_replace_latest_and_deadlines()
+-> Result<(), Box<dyn std::error::Error>> {
     let limits = OutputLimits {
         control_count_limit: 2,
         control_byte_limit: 8,
@@ -1071,9 +1072,7 @@ fn output_queue_enforces_byte_count_replace_latest_and_deadlines(
     let first = queue.next_packet().ok_or("missing first control packet")?;
     assert_eq!(first.bytes, vec![1, 2, 3]);
     assert_eq!(queue.queued_control_bytes(), 4);
-    let second = queue
-        .next_packet()
-        .ok_or("missing second control packet")?;
+    let second = queue.next_packet().ok_or("missing second control packet")?;
     assert_eq!(second.bytes, vec![4, 5, 6, 7]);
     let third = queue.next_packet().ok_or("missing piezo packet")?;
     assert_eq!(third.bytes, vec![7]);
@@ -1106,8 +1105,8 @@ fn output_queue_enforces_byte_count_replace_latest_and_deadlines(
 }
 
 #[test]
-fn timeline_pacing_diagnostics_and_wait_plan_are_deterministic(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn timeline_pacing_diagnostics_and_wait_plan_are_deterministic()
+-> Result<(), Box<dyn std::error::Error>> {
     let delay = pacing_delay(0, 1_000_000, 1.0);
     assert_eq!(delay, Duration::from_secs(1));
     let fast = pacing_delay(0, 1_000_000, 2.0);

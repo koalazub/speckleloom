@@ -48,10 +48,10 @@ pub use completion_marker::{
     marker_path as recording_marker_path, recovery_marker_path,
 };
 pub use configuration::NativeRecordingConfigurationError;
-pub use rates::RateError;
 pub use native_stream_types::{
     NativeDeviceInfo, NativeRecordingConfiguration, NativeRecordingReceipt,
 };
+pub use rates::RateError;
 
 pub const NATIVE_WRITER_MEMORY_RESERVE_BYTES: usize = MAX_EVENT_PAYLOAD_BYTES
     + ZSTD_LEVEL_ONE_WORKSPACE_RESERVE_BYTES
@@ -171,7 +171,9 @@ pub enum NativeRecordingError {
     DeviceGeometry(#[source] native_stream_types::SensorGeometryError),
     #[error("native MCAP chunk size exceeds its writer reservation")]
     ChunkSize,
-    #[error("recording metadata and writer/index/external reserves exceed the 32 MiB admission budget")]
+    #[error(
+        "recording metadata and writer/index/external reserves exceed the 32 MiB admission budget"
+    )]
     AdmissionBudgetExceeded,
     #[error("recording configuration exceeds the 32 MiB budget")]
     ConfigurationBudgetExceeded,
@@ -993,8 +995,7 @@ fn remove_failed_start(path: &Path) -> Result<(), IncompleteOutputCleanupError> 
             source,
         }),
     }
-    if let Err(source) =
-        File::open(output_parent(path)).and_then(|directory| directory.sync_all())
+    if let Err(source) = File::open(output_parent(path)).and_then(|directory| directory.sync_all())
     {
         failures.push(IncompleteOutputCleanupError::SyncDirectory {
             parent: output_parent(path).to_path_buf(),
@@ -1141,7 +1142,10 @@ impl NativeRecorder {
             })?;
         if let Err(error) = completion_marker::begin_after_exclusive_create(path) {
             drop(file);
-            return Err(failed_start_error(path, NativeRecordingError::Marker(error)));
+            return Err(failed_start_error(
+                path,
+                NativeRecordingError::Marker(error),
+            ));
         }
         let stats_file = match file.try_clone() {
             Ok(stats_file) => stats_file,
@@ -2057,12 +2061,11 @@ fn write_triggers(
         }
         write_message(writer, channel_id, scratch, sequence)?;
         let mut state = lock_shared(shared);
-        state.triggers_written = state
-            .triggers_written
-            .checked_add(u64::from(count))
-            .ok_or(NativeRecordingWriterError::PublishedCounterOverflow {
+        state.triggers_written = state.triggers_written.checked_add(u64::from(count)).ok_or(
+            NativeRecordingWriterError::PublishedCounterOverflow {
                 counter: "written trigger count",
-            })?;
+            },
+        )?;
         state.rising_triggers_written = state
             .rising_triggers_written
             .checked_add(rising_count)
@@ -2577,10 +2580,7 @@ mod tests {
         message.into()
     }
 
-    fn required<T>(
-        value: Option<T>,
-        context: &str,
-    ) -> Result<T, Box<dyn std::error::Error>> {
+    fn required<T>(value: Option<T>, context: &str) -> Result<T, Box<dyn std::error::Error>> {
         match value {
             Some(value) => Ok(value),
             None => Err(test_error(format!("missing {context}"))),
@@ -2653,8 +2653,7 @@ mod tests {
 
     #[test]
     fn device_geometry_policy_preserves_uint16_speckle_bounds()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let valid = NativeDeviceInfo {
             name: "device".into(),
             serial: "serial".into(),
@@ -2828,8 +2827,7 @@ mod tests {
 
     #[test]
     fn recording_topic_registry_matches_the_mcap_contract_in_order()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         use native_stream_types::mcap_contract::CHANNELS;
         assert_eq!(RecordingTopic::ALL.len(), CHANNELS.len());
         for (topic, spec) in RecordingTopic::ALL.iter().zip(CHANNELS.iter()) {
@@ -2854,8 +2852,7 @@ mod tests {
 
     #[test]
     fn directory_sync_failure_preserves_final_file_bytes_and_written_counts()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let original_directory = fixture.0.join("active");
         let relocated_directory = fixture.0.join("relocated");
@@ -2918,8 +2915,7 @@ mod tests {
 
     #[test]
     fn failed_start_cleanup_removes_markers_and_allows_retry_at_same_path()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let path = fixture.0.join("failed-start-retry.mcap");
         fs::write(&path, b"partial failed start")?;
@@ -2959,8 +2955,7 @@ mod tests {
 
     #[test]
     fn byte_bounded_queue_accepts_a_256_batch_burst_and_writes_every_field()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let recorder = fixture.start()?;
         let shared = Arc::clone(&recorder.shared);
@@ -2995,8 +2990,7 @@ mod tests {
 
     #[test]
     fn mixed_tiny_and_large_batches_round_trip_a_million_events_with_bounded_memory()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let mut recorder = fixture.start()?;
         let shared = Arc::clone(&recorder.shared);
@@ -3044,8 +3038,7 @@ mod tests {
 
     #[test]
     fn exhausted_byte_budget_is_sticky_drains_admitted_data_and_never_completes_successfully()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let recorder = fixture.start()?;
         let shared = Arc::clone(&recorder.shared);
@@ -3113,8 +3106,7 @@ mod tests {
 
     #[test]
     fn large_payload_batches_charge_owned_buffer_bytes_and_enforce_queue_budget()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let recorder = fixture.start()?;
         let shared = Arc::clone(&recorder.shared);
@@ -3188,8 +3180,7 @@ mod tests {
 
     #[test]
     fn marked_incomplete_finalization_preserves_the_lifecycle_condition()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let mut recorder = fixture.start()?;
         recorder.mark_incomplete("operator cancelled acquisition".into());
@@ -3219,8 +3210,7 @@ mod tests {
 
     #[test]
     fn asynchronous_failure_notifies_without_a_later_submission_or_finish()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let (sender, receiver) = std::sync::mpsc::sync_channel(8);
         let mut recorder = NativeRecorder::start_with_notifications(
@@ -3290,8 +3280,7 @@ mod tests {
 
     #[test]
     fn writer_status_notifications_follow_progress_cadence_not_each_batch()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let notifications = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&notifications);
@@ -3335,8 +3324,7 @@ mod tests {
 
     #[test]
     fn tiny_chunks_exhaust_index_reservations_and_drain_every_admitted_batch()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let path = fixture.0.join("tiny-chunks.mcap");
         let recorder = NativeRecorder::start_with_chunk_size(
@@ -3425,9 +3413,7 @@ mod tests {
         let mut rate_messages = 0usize;
         for message in mcap::MessageStream::new(&data)? {
             let message = message?;
-            if RecordingTopic::from_topic(&message.channel.topic)
-                == Some(RecordingTopic::Rates)
-            {
+            if RecordingTopic::from_topic(&message.channel.topic) == Some(RecordingTopic::Rates) {
                 rate_messages += 1;
             }
         }
@@ -3457,8 +3443,7 @@ mod tests {
 
     #[test]
     fn index_reservation_survives_queue_drain_and_accounts_timestamp_fragments()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let path = fixture.0.join("timestamp-fragments.mcap");
         let mut recorder = NativeRecorder::start_with_chunk_size(
@@ -3509,7 +3494,10 @@ mod tests {
             let payload = message.data.as_ref();
             assert_eq!(payload.len(), 26);
             assert_eq!(le_u32(payload, 4, "EVB1 count")?, 1);
-            assert_eq!(le_u64(payload, 8, "EVB1 base timestamp")?, expected_event.t_us);
+            assert_eq!(
+                le_u64(payload, 8, "EVB1 base timestamp")?,
+                expected_event.t_us
+            );
             assert_eq!(le_u32(payload, 16, "EVB1 event delta")?, 0);
             assert_eq!(le_u16(payload, 20, "EVB1 event x")?, expected_event.x);
             assert_eq!(le_u16(payload, 22, "EVB1 event y")?, expected_event.y);
@@ -3518,18 +3506,14 @@ mod tests {
                 u8::from(expected_event.on)
             );
         }
-        let stats = required(
-            summary.stats.as_ref(),
-            "timestamp fragment MCAP statistics",
-        )?;
+        let stats = required(summary.stats.as_ref(), "timestamp fragment MCAP statistics")?;
         assert_eq!(stats.message_count, expected.len() as u64 + 2);
         Ok(())
     }
 
     #[test]
     fn maximum_configuration_and_bridge_reservations_are_checked_before_file_creation()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let path = fixture.0.join("maximum-configuration.mcap");
         let device = NativeDeviceInfo {
@@ -3572,9 +3556,7 @@ mod tests {
         let error = match result {
             Ok(recorder) => {
                 drop(recorder);
-                return Err(test_error(
-                    "combined reserves unexpectedly allowed startup",
-                ));
+                return Err(test_error("combined reserves unexpectedly allowed startup"));
             }
             Err(error) => error,
         };
@@ -3614,8 +3596,7 @@ mod tests {
 
     #[test]
     fn finalization_cleanup_collects_flush_sync_and_stats_failures()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let cleanup = collect_cleanup_results(
             Err(io::Error::other("flush failure")),
             Err(io::Error::other("sync failure")),
@@ -3655,8 +3636,7 @@ mod tests {
 
     #[test]
     fn finalization_failure_preserves_existing_cause_and_adds_cleanup_detail()
-        -> Result<(), Box<dyn std::error::Error>>
-    {
+    -> Result<(), Box<dyn std::error::Error>> {
         let fixture = RecordingFixture::new()?;
         let recorder = fixture.start()?;
         let shared = Arc::clone(&recorder.shared);

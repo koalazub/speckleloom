@@ -300,11 +300,11 @@ impl ReplayFilterCounts {
                 ));
             }
             expected_input = stage.retained_count;
-            stage_rejected = stage_rejected
-                .checked_add(stage.rejected_count)
-                .ok_or(ReplayControllerError::InvalidSnapshot(
+            stage_rejected = stage_rejected.checked_add(stage.rejected_count).ok_or(
+                ReplayControllerError::InvalidSnapshot(
                     ReplaySnapshotError::FilterRejectionOverflow,
-                ))?;
+                ),
+            )?;
         }
         if expected_input != self.retained_count || stage_rejected != self.rejected_count {
             return Err(ReplayControllerError::InvalidSnapshot(
@@ -430,12 +430,13 @@ impl ReplayFilterField {
         chain: &mut ReplayFilterChain,
         value: &str,
     ) -> Result<(), ReplayControllerError> {
-        let filter = chain
-            .filters
-            .get_mut(self.index)
-            .ok_or(ReplayControllerError::InvalidParameters(
-                ReplayParameterError::FilterNotInChain,
-            ))?;
+        let filter =
+            chain
+                .filters
+                .get_mut(self.index)
+                .ok_or(ReplayControllerError::InvalidParameters(
+                    ReplayParameterError::FilterNotInChain,
+                ))?;
         let invalid = |expected: &'static str, source: std::num::ParseIntError| {
             ReplayControllerError::InvalidParameters(ReplayParameterError::FilterFieldValue {
                 parameter_label: self.parameter.label(),

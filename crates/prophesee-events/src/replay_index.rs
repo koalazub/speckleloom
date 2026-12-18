@@ -270,11 +270,17 @@ pub enum ReplayIndexError {
     MissingChannelSchema { topic: String },
     #[error("MCAP is missing a required sensor or derived channel")]
     MissingRequiredChannel,
-    #[error("MCAP channel count {declared} disagrees with its summary statistics ({actual} channels)")]
+    #[error(
+        "MCAP channel count {declared} disagrees with its summary statistics ({actual} channels)"
+    )]
     ChannelCountMismatch { declared: usize, actual: usize },
-    #[error("MCAP schema count {declared} disagrees with its summary statistics ({actual} schemas)")]
+    #[error(
+        "MCAP schema count {declared} disagrees with its summary statistics ({actual} schemas)"
+    )]
     SchemaCountMismatch { declared: usize, actual: usize },
-    #[error("MCAP chunk index count {declared} disagrees with its summary statistics ({actual} chunks)")]
+    #[error(
+        "MCAP chunk index count {declared} disagrees with its summary statistics ({actual} chunks)"
+    )]
     ChunkCountMismatch { declared: usize, actual: usize },
     #[error("MCAP contains no indexed chunks")]
     NoChunks,
@@ -351,7 +357,9 @@ pub enum ReplayIndexError {
     },
     #[error("chunk {ordinal} message has no schema")]
     MessageWithoutSchema { ordinal: usize },
-    #[error("chunk {ordinal} message log time {log_time} is outside its index bounds {start}..={end}")]
+    #[error(
+        "chunk {ordinal} message log time {log_time} is outside its index bounds {start}..={end}"
+    )]
     MessageTimeOutOfBounds {
         ordinal: usize,
         log_time: u64,
@@ -465,9 +473,7 @@ pub enum ReplayIndexError {
     EventInvalidPolarity { ordinal: usize },
     #[error("chunk {ordinal} event absolute sensor timestamp exceeds uint64 microseconds")]
     EventTimestampOverflow { ordinal: usize },
-    #[error(
-        "chunk {ordinal} event coordinate ({x}, {y}) exceeds device geometry {width}x{height}"
-    )]
+    #[error("chunk {ordinal} event coordinate ({x}, {y}) exceeds device geometry {width}x{height}")]
     EventCoordinateOutOfBounds {
         ordinal: usize,
         x: u16,
@@ -984,31 +990,33 @@ fn inspect_source(mmap: &[u8], file_len: u64) -> Result<SourceInspection, Replay
             detail: "MCAP DataEnd offset is outside the file".into(),
         });
     }
-    let data_end_opcode = mmap
-        .get(data_end_start)
-        .copied()
-        .ok_or_else(|| ReplayIndexError::TruncatedSource {
-            detail: "MCAP DataEnd offset is outside the file".into(),
-        })?;
+    let data_end_opcode =
+        mmap.get(data_end_start)
+            .copied()
+            .ok_or_else(|| ReplayIndexError::TruncatedSource {
+                detail: "MCAP DataEnd offset is outside the file".into(),
+            })?;
     if data_end_opcode != op::DATA_END {
         return Err(ReplayIndexError::MissingDataEnd);
     }
-    let data_end_header = data_end_start
-        .checked_add(1)
-        .ok_or_else(|| ReplayIndexError::TruncatedSource {
-            detail: "MCAP DataEnd header offset overflows usize".into(),
-        })?;
+    let data_end_header =
+        data_end_start
+            .checked_add(1)
+            .ok_or_else(|| ReplayIndexError::TruncatedSource {
+                detail: "MCAP DataEnd header offset overflows usize".into(),
+            })?;
     let data_end_length = u64_at(mmap, data_end_header, "MCAP DataEnd record header")?;
     if data_end_length != 4 {
         return Err(ReplayIndexError::InvalidDataEndLength {
             length: data_end_length,
         });
     }
-    let crc_offset = data_end_start
-        .checked_add(9)
-        .ok_or_else(|| ReplayIndexError::TruncatedSource {
-            detail: "MCAP data-section CRC offset overflows usize".into(),
-        })?;
+    let crc_offset =
+        data_end_start
+            .checked_add(9)
+            .ok_or_else(|| ReplayIndexError::TruncatedSource {
+                detail: "MCAP data-section CRC offset overflows usize".into(),
+            })?;
     let declared_crc = u32_at(mmap, crc_offset, "MCAP data-section CRC")?;
     let metadata = read_metadata(mmap, &summary)?;
     let run_stats = metadata
@@ -1016,13 +1024,14 @@ fn inspect_source(mmap: &[u8], file_len: u64) -> Result<SourceInspection, Replay
         .ok_or(ReplayIndexError::MissingRunStats)?;
     let width = metadata_u32(run_stats, "sensor_width")?;
     let height = metadata_u32(run_stats, "sensor_height")?;
-    let geometry = SensorGeometry::new_bounded(width, height, UINT16_SENSOR_BOUNDS).map_err(
-        |source| ReplayIndexError::RunStatsGeometryOutOfBounds {
-            width,
-            height,
-            source,
-        },
-    )?;
+    let geometry =
+        SensorGeometry::new_bounded(width, height, UINT16_SENSOR_BOUNDS).map_err(|source| {
+            ReplayIndexError::RunStatsGeometryOutOfBounds {
+                width,
+                height,
+                source,
+            }
+        })?;
     let geometry = Geometry(geometry);
     if let Some(bench) = metadata.get("bench") {
         for (key, value) in [("sensor_width", width), ("sensor_height", height)] {
@@ -1043,12 +1052,11 @@ fn inspect_source(mmap: &[u8], file_len: u64) -> Result<SourceInspection, Replay
     let mut channel_ids = BTreeMap::new();
     let mut assigned = AssignedChannels::default();
     for channel in summary.channels.values() {
-        let slot =
-            ChannelSlot::from_topic(&channel.topic).ok_or_else(|| {
-                ReplayIndexError::UnsupportedChannel {
-                    topic: channel.topic.clone(),
-                }
-            })?;
+        let slot = ChannelSlot::from_topic(&channel.topic).ok_or_else(|| {
+            ReplayIndexError::UnsupportedChannel {
+                topic: channel.topic.clone(),
+            }
+        })?;
         if channel_ids.insert(channel.id, slot).is_some() {
             return Err(ReplayIndexError::DuplicateChannelId { id: channel.id });
         }
@@ -1057,12 +1065,13 @@ fn inspect_source(mmap: &[u8], file_len: u64) -> Result<SourceInspection, Replay
                 topic: channel.topic.clone(),
             });
         }
-        let schema = channel
-            .schema
-            .as_ref()
-            .ok_or_else(|| ReplayIndexError::MissingChannelSchema {
-                topic: channel.topic.clone(),
-            })?;
+        let schema =
+            channel
+                .schema
+                .as_ref()
+                .ok_or_else(|| ReplayIndexError::MissingChannelSchema {
+                    topic: channel.topic.clone(),
+                })?;
         let (expected_magic, expected) = slot.expected_magic();
         if !schema.data.starts_with(expected_magic) {
             return Err(ReplayIndexError::SchemaMismatch {
@@ -1176,11 +1185,11 @@ fn decode_and_validate(
         u64::try_from(self_check_len)?,
         CRC_BUFFER_BYTES,
     )?;
-    let self_check_bytes = mmap
-        .get(..self_check_len)
-        .ok_or_else(|| ReplayIndexError::TruncatedSource {
-            detail: "MCAP CRC self-check range is outside the file".into(),
-        })?;
+    let self_check_bytes =
+        mmap.get(..self_check_len)
+            .ok_or_else(|| ReplayIndexError::TruncatedSource {
+                detail: "MCAP CRC self-check range is outside the file".into(),
+            })?;
     let self_check_direct = crc32fast::hash(self_check_bytes);
     if self_check_buffered != self_check_direct {
         return Err(ReplayIndexError::CrcSelfCheckMismatch);
@@ -1343,20 +1352,18 @@ fn source_identity(path: &Path) -> Result<SourceIdentity, ReplayIndexError> {
 }
 
 fn unix_ns(seconds: i64, nanos: i64, field: &'static str) -> Result<u64, ReplayIndexError> {
-    let seconds = u64::try_from(seconds).map_err(|source| {
-        ReplayIndexError::NegativeSourceTimestamp {
+    let seconds =
+        u64::try_from(seconds).map_err(|source| ReplayIndexError::NegativeSourceTimestamp {
             field,
             value: seconds,
             source,
-        }
-    })?;
-    let nanos = u64::try_from(nanos).map_err(|source| {
-        ReplayIndexError::NegativeSourceTimestamp {
+        })?;
+    let nanos =
+        u64::try_from(nanos).map_err(|source| ReplayIndexError::NegativeSourceTimestamp {
             field,
             value: nanos,
             source,
-        }
-    })?;
+        })?;
     seconds
         .checked_mul(1_000_000_000)
         .and_then(|base| base.checked_add(nanos))
@@ -1522,9 +1529,8 @@ fn read_metadata(
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>, ReplayIndexError> {
     let mut result = BTreeMap::new();
     for index in &summary.metadata_indexes {
-        let header_start = usize::try_from(index.offset).map_err(|source| {
-            ReplayIndexError::MetadataOffsetInvalid { source }
-        })?;
+        let header_start = usize::try_from(index.offset)
+            .map_err(|source| ReplayIndexError::MetadataOffsetInvalid { source })?;
         let body_start = header_start
             .checked_add(RECORD_HEADER_BYTES)
             .ok_or(ReplayIndexError::MetadataHeaderOverflow)?;
@@ -1538,11 +1544,7 @@ fn read_metadata(
         let header_length_start = header_start
             .checked_add(1)
             .ok_or(ReplayIndexError::MetadataHeaderOverflow)?;
-        let length = u64_at(
-            mmap,
-            header_length_start,
-            "MCAP metadata record header",
-        )?;
+        let length = u64_at(mmap, header_length_start, "MCAP metadata record header")?;
         let length_usize = usize::try_from(length)
             .map_err(|source| ReplayIndexError::MetadataLengthInvalid { source })?;
         let record_end = body_start
@@ -1579,14 +1581,14 @@ fn parse_metadata_u32(
     key: &'static str,
     encoded: &str,
 ) -> Result<u32, ReplayIndexError> {
-    encoded.parse::<u32>().map_err(|source| {
-        ReplayIndexError::InvalidMetadataInteger {
+    encoded
+        .parse::<u32>()
+        .map_err(|source| ReplayIndexError::InvalidMetadataInteger {
             context: context.to_owned(),
             key,
             value: encoded.to_owned(),
             source,
-        }
-    })
+        })
 }
 
 fn metadata_u32(
@@ -1606,14 +1608,14 @@ fn metadata_u64(
     let encoded = metadata
         .get(key)
         .ok_or(ReplayIndexError::MissingRunStatsField { key })?;
-    encoded.parse::<u64>().map_err(|source| {
-        ReplayIndexError::InvalidMetadataInteger {
+    encoded
+        .parse::<u64>()
+        .map_err(|source| ReplayIndexError::InvalidMetadataInteger {
             context: "run_stats".to_owned(),
             key,
             value: encoded.clone(),
             source,
-        }
-    })
+        })
 }
 
 fn decode_all(
@@ -1663,33 +1665,31 @@ fn decode_chunk(
         ordinal,
         ..ChunkSummary::default()
     };
-    let message_indexes: HashMap<u16, Vec<MessageIndexEntry>> = if index
-        .message_index_offsets
-        .is_empty()
-    {
-        let mut messages = summary
-            .stream_chunk(mmap, index)
-            .map_err(|source| ReplayIndexError::ChunkStream { ordinal, source })?;
-        match messages.next() {
-            None => HashMap::new(),
-            Some(Ok(_)) => {
-                return Err(ReplayIndexError::ChunkMissingMessageIndex { ordinal });
+    let message_indexes: HashMap<u16, Vec<MessageIndexEntry>> =
+        if index.message_index_offsets.is_empty() {
+            let mut messages = summary
+                .stream_chunk(mmap, index)
+                .map_err(|source| ReplayIndexError::ChunkStream { ordinal, source })?;
+            match messages.next() {
+                None => HashMap::new(),
+                Some(Ok(_)) => {
+                    return Err(ReplayIndexError::ChunkMissingMessageIndex { ordinal });
+                }
+                Some(Err(source)) => {
+                    return Err(ReplayIndexError::ChunkDecode { ordinal, source });
+                }
             }
-            Some(Err(source)) => {
-                return Err(ReplayIndexError::ChunkDecode { ordinal, source });
-            }
-        }
-    } else {
-        summary
-            .read_message_indexes(mmap, index)
-            .map_err(|source| ReplayIndexError::ChunkMessageIndexes { ordinal, source })?
-            .into_iter()
-            .map(|(channel, mut entries)| {
-                entries.sort_by_key(|entry| entry.offset);
-                (channel.id, entries)
-            })
-            .collect()
-    };
+        } else {
+            summary
+                .read_message_indexes(mmap, index)
+                .map_err(|source| ReplayIndexError::ChunkMessageIndexes { ordinal, source })?
+                .into_iter()
+                .map(|(channel, mut entries)| {
+                    entries.sort_by_key(|entry| entry.offset);
+                    (channel.id, entries)
+                })
+                .collect()
+        };
     let mut message_positions: HashMap<u16, usize> = HashMap::new();
     let mut log_start = None;
     let mut log_end = None;
@@ -1735,9 +1735,8 @@ fn decode_chunk(
                 message_log_time: message.log_time,
             });
         }
-        let message_offset = u32::try_from(index_entry.offset).map_err(|source| {
-            ReplayIndexError::MessageOffsetOverflow { ordinal, source }
-        })?;
+        let message_offset = u32::try_from(index_entry.offset)
+            .map_err(|source| ReplayIndexError::MessageOffsetOverflow { ordinal, source })?;
         result.message_count += 1;
         result.channel_messages.increment(slot);
         match slot {
@@ -1777,9 +1776,7 @@ fn decode_chunk(
                         if !result.activity.contains_key(&bucket)
                             && result.activity.len() >= MAX_ACTIVITY_BUCKETS
                         {
-                            return Err(ReplayIndexError::ChunkActivityBudgetExceeded {
-                                ordinal,
-                            });
+                            return Err(ReplayIndexError::ChunkActivityBudgetExceeded { ordinal });
                         }
                         let activity = result.activity.entry(bucket).or_default();
                         activity.0 = activity.0.saturating_add(on);
@@ -1793,9 +1790,7 @@ fn decode_chunk(
                         .last_trigger_us
                         .is_some_and(|previous| batch.first_us < previous)
                     {
-                        return Err(ReplayIndexError::ChunkTriggerTimestampsRegress {
-                            ordinal,
-                        });
+                        return Err(ReplayIndexError::ChunkTriggerTimestampsRegress { ordinal });
                     }
                     result.trigger_count += batch.count;
                     result.first_trigger_us = Some(
@@ -2131,8 +2126,9 @@ fn validate_frame_batch(
     }
     let width = u16_at(data, 12, "FRM1 frame width")?;
     let height = u16_at(data, 14, "FRM1 frame height")?;
-    let frame = SensorGeometry::new_bounded(u32::from(width), u32::from(height), UINT16_SENSOR_BOUNDS)
-        .map_err(|source| ReplayIndexError::FrameGeometryInvalid { ordinal, source })?;
+    let frame =
+        SensorGeometry::new_bounded(u32::from(width), u32::from(height), UINT16_SENSOR_BOUNDS)
+            .map_err(|source| ReplayIndexError::FrameGeometryInvalid { ordinal, source })?;
     if !frame.fits_within(geometry.0) {
         return Err(ReplayIndexError::FrameGeometryOutOfBounds { ordinal });
     }
@@ -2181,12 +2177,10 @@ fn buffered_crc(
         if read == 0 {
             return Err(ReplayIndexError::CrcSourceTruncated);
         }
-        let hashed = buffer
-            .get(..read)
-            .ok_or(ReplayIndexError::CrcBufferRange {
-                len: buffer.len(),
-                requested: read,
-            })?;
+        let hashed = buffer.get(..read).ok_or(ReplayIndexError::CrcBufferRange {
+            len: buffer.len(),
+            requested: read,
+        })?;
         hasher.update(hashed);
         bytes_read += read as u64;
         remaining -= read as u64;
@@ -2382,13 +2376,10 @@ mod tests {
 
         write_metadata_mcap(
             &source,
-            &[(
-                "run_stats",
-                run_stats_metadata(Some("4"), None),
-            )],
+            &[("run_stats", run_stats_metadata(Some("4"), None))],
         )?;
-        let error = build_replay_index(&source, &output)
-            .expect_err("missing run_stats field must fail");
+        let error =
+            build_replay_index(&source, &output).expect_err("missing run_stats field must fail");
         let ReplayIndexError::MissingRunStatsField { key } = &error else {
             return Err(anyhow!("unexpected missing field error: {error}"));
         };
@@ -2397,10 +2388,7 @@ mod tests {
 
         write_metadata_mcap(
             &source,
-            &[(
-                "run_stats",
-                run_stats_metadata(Some("wide"), Some("3")),
-            )],
+            &[("run_stats", run_stats_metadata(Some("wide"), Some("3")))],
         )?;
         let error =
             build_replay_index(&source, &output).expect_err("invalid run_stats integer must fail");
@@ -2422,10 +2410,7 @@ mod tests {
 
         write_metadata_mcap(
             &source,
-            &[(
-                "run_stats",
-                run_stats_metadata(Some("65536"), Some("1")),
-            )],
+            &[("run_stats", run_stats_metadata(Some("65536"), Some("1")))],
         )?;
         let error =
             build_replay_index(&source, &output).expect_err("out-of-bounds geometry must fail");
@@ -2468,12 +2453,16 @@ mod tests {
         let error = super::u16_at(&[1], 0, "test field").expect_err("short field must fail");
         assert!(matches!(
             error,
-            ReplayIndexError::TruncatedField { label: "test field" }
+            ReplayIndexError::TruncatedField {
+                label: "test field"
+            }
         ));
         let error = super::u32_at(&[1, 2], 0, "test field").expect_err("short field must fail");
         assert!(matches!(
             error,
-            ReplayIndexError::TruncatedField { label: "test field" }
+            ReplayIndexError::TruncatedField {
+                label: "test field"
+            }
         ));
         Ok(())
     }
@@ -2539,8 +2528,7 @@ mod tests {
         trigger.extend_from_slice(&1_u32.to_le_bytes());
         trigger.extend_from_slice(&[0; 8]);
         trigger.extend_from_slice(&[0, 2]);
-        let error =
-            decode_trigger_batch(&trigger, 2).expect_err("invalid rising edge must fail");
+        let error = decode_trigger_batch(&trigger, 2).expect_err("invalid rising edge must fail");
         assert!(matches!(
             error,
             ReplayIndexError::TriggerInvalidRising { ordinal: 2 }
@@ -2571,8 +2559,8 @@ mod tests {
         zero_frame.extend_from_slice(&[0; 8]);
         zero_frame.extend_from_slice(&0_u16.to_le_bytes());
         zero_frame.extend_from_slice(&0_u16.to_le_bytes());
-        let error = validate_frame_batch(&zero_frame, geometry, 9)
-            .expect_err("zero geometry must fail");
+        let error =
+            validate_frame_batch(&zero_frame, geometry, 9).expect_err("zero geometry must fail");
         let ReplayIndexError::FrameGeometryInvalid { ordinal, source } = &error else {
             return Err(anyhow!("unexpected frame geometry error: {error}"));
         };
@@ -2597,8 +2585,8 @@ mod tests {
         short_frame.extend_from_slice(&[0; 8]);
         short_frame.extend_from_slice(&4_u16.to_le_bytes());
         short_frame.extend_from_slice(&3_u16.to_le_bytes());
-        let error = validate_frame_batch(&short_frame, geometry, 11)
-            .expect_err("short frame must fail");
+        let error =
+            validate_frame_batch(&short_frame, geometry, 11).expect_err("short frame must fail");
         assert!(matches!(
             error,
             ReplayIndexError::FrameLengthMismatch { ordinal: 11 }

@@ -44,7 +44,9 @@ impl OutputDirectory {
         if let Err(error) = result {
             return Err(match fs::remove_dir_all(path) {
                 Ok(()) => error,
-                Err(cleanup) => format!("{error}; cannot remove incomplete export directory: {cleanup}"),
+                Err(cleanup) => {
+                    format!("{error}; cannot remove incomplete export directory: {cleanup}")
+                }
             });
         }
         Ok(Self {

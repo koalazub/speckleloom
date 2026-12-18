@@ -329,10 +329,9 @@ impl Drop for RrdOutput {
         }
         if self.marker_owned {
             match self.require_owned_marker() {
-                Ok(()) => report_cleanup_error(
-                    "remove incomplete marker",
-                    fs::remove_file(&self.marker),
-                ),
+                Ok(()) => {
+                    report_cleanup_error("remove incomplete marker", fs::remove_file(&self.marker))
+                }
                 Err(error) => eprintln!(
                     "prophesee-events: cannot verify incomplete marker {} before cleanup: {error}",
                     self.marker.display()

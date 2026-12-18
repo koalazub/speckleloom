@@ -4061,9 +4061,7 @@ impl Render for CaptureWindow {
                         "enter" => {
                             match this.palette_entries_for(&state) {
                                 Ok(palette_entries) => {
-                                    if let Some(entry) =
-                                        state.selected_entry(&palette_entries)
-                                    {
+                                    if let Some(entry) = state.selected_entry(&palette_entries) {
                                         let action = entry.action;
                                         this.activate_palette_entry(action, cx);
                                     } else {

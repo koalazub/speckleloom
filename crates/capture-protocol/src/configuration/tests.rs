@@ -115,8 +115,7 @@ fn encode_capabilities_with_raw_profiles(
 }
 
 #[test]
-fn evk4_capabilities_carry_the_named_hot_pixel_profile()
--> Result<(), Box<dyn std::error::Error>> {
+fn evk4_capabilities_carry_the_named_hot_pixel_profile() -> Result<(), Box<dyn std::error::Error>> {
     let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     assert_eq!(
         descriptor.hot_pixel_profile,
@@ -141,8 +140,8 @@ fn evk3_capabilities_carry_an_explicit_unsupported_mask_profile()
 }
 
 #[test]
-fn legacy_capabilities_without_profiles_decode_as_legacy()
--> Result<(), Box<dyn std::error::Error>> {
+fn legacy_capabilities_without_profiles_decode_as_legacy() -> Result<(), Box<dyn std::error::Error>>
+{
     let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     let packet = encode_capabilities_with_profiles(&descriptor, None, None)?;
     let decoded = decode_device_capabilities(&packet)?;
@@ -155,8 +154,8 @@ fn legacy_capabilities_without_profiles_decode_as_legacy()
 }
 
 #[test]
-fn capabilities_reject_unpaired_or_inconsistent_profiles()
--> Result<(), Box<dyn std::error::Error>> {
+fn capabilities_reject_unpaired_or_inconsistent_profiles() -> Result<(), Box<dyn std::error::Error>>
+{
     let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     let mask = EVK4_PIXEL_MASK_PROFILE;
     let detection = EVK4_HOT_PIXEL_PROFILE.detection;
@@ -399,8 +398,7 @@ fn capability_values_encode_decode_every_union_kind_and_reject_wrong_or_unknown_
         let mut builder = FlatBufferBuilder::new();
         let attribute = build_attribute(&mut builder, &descriptor)?;
         builder.finish(attribute, None);
-        let table =
-            flatbuffers::root::<wire::AttributeCapability<'_>>(builder.finished_data())?;
+        let table = flatbuffers::root::<wire::AttributeCapability<'_>>(builder.finished_data())?;
         assert_eq!(table.value_type(), kind.wire_type());
         assert_eq!(table.default_value_type(), kind.union_tag());
         assert_eq!(
@@ -952,8 +950,7 @@ fn capability_values_reject_unknown_clock_and_connection_inner_discriminants()
             },
         );
         builder.finish(attribute, None);
-        let table =
-            flatbuffers::root::<wire::AttributeCapability<'_>>(builder.finished_data())?;
+        let table = flatbuffers::root::<wire::AttributeCapability<'_>>(builder.finished_data())?;
         assert_eq!(
             decode_capability_value_expected(
                 FieldIdentity::DefaultValue,
@@ -1172,11 +1169,8 @@ fn encode_capabilities_with_first_override(
         FirstAttributeOverride::WrongDefaultTag(_) => {
             let minimum = match first.bounds.minimum.as_ref() {
                 Some(CapabilityValue::Int16(value)) => Some(
-                    wire::Int16Value::create(
-                        &mut builder,
-                        &wire::Int16ValueArgs { value: *value },
-                    )
-                    .as_union_value(),
+                    wire::Int16Value::create(&mut builder, &wire::Int16ValueArgs { value: *value })
+                        .as_union_value(),
                 ),
                 Some(_) => {
                     return Err("fixture first attribute bounds must be Int16".into());
@@ -1185,11 +1179,8 @@ fn encode_capabilities_with_first_override(
             };
             let maximum = match first.bounds.maximum.as_ref() {
                 Some(CapabilityValue::Int16(value)) => Some(
-                    wire::Int16Value::create(
-                        &mut builder,
-                        &wire::Int16ValueArgs { value: *value },
-                    )
-                    .as_union_value(),
+                    wire::Int16Value::create(&mut builder, &wire::Int16ValueArgs { value: *value })
+                        .as_union_value(),
                 ),
                 Some(_) => {
                     return Err("fixture first attribute bounds must be Int16".into());
@@ -1230,11 +1221,8 @@ fn encode_capabilities_with_first_override(
         FirstAttributeOverride::Bounds(_) => match first.default_value.as_ref() {
             Some(CapabilityValue::Int16(value)) => Some((
                 wire::AttributeValue::Int16Value,
-                wire::Int16Value::create(
-                    &mut builder,
-                    &wire::Int16ValueArgs { value: *value },
-                )
-                .as_union_value(),
+                wire::Int16Value::create(&mut builder, &wire::Int16ValueArgs { value: *value })
+                    .as_union_value(),
             )),
             _ => {
                 return Err("fixture first attribute must carry an Int16 default".into());
@@ -1342,10 +1330,7 @@ fn configuration_request_and_response_paths_validate_separately()
         PROTOCOL_VERSION,
         CONFIGURATION_SCHEMA_VERSION,
     )?;
-    assert_eq!(
-        decode_configuration_state_request(&packet)?,
-        invalid_sensor
-    );
+    assert_eq!(decode_configuration_state_request(&packet)?, invalid_sensor);
     assert_eq!(
         decode_configuration_state(&packet, Some(41), Some(8), None),
         Err(ConfigurationError::InvalidMaskLength("x_mask"))
@@ -1465,10 +1450,7 @@ fn bias_field_mappings_are_table_driven_for_every_variant() {
 fn sensor_validation_rejects_y_mask_trailing_bits_and_rate_bounds()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut invalid = DeviceSensorConfiguration::default();
-    *invalid
-        .y_mask
-        .get_mut(11)
-        .ok_or("y_mask word 11 fixture")? |= 1 << 16;
+    *invalid.y_mask.get_mut(11).ok_or("y_mask word 11 fixture")? |= 1 << 16;
     assert_eq!(
         validate_sensor_configuration(&invalid, None),
         Err(ConfigurationError::BoundsViolation(
@@ -1585,8 +1567,8 @@ fn bias_bounds_validate_with_field_identity_and_skip_missing_fields()
 }
 
 #[test]
-fn bias_descriptor_validation_reports_typed_field_errors()
--> Result<(), Box<dyn std::error::Error>> {
+fn bias_descriptor_validation_reports_typed_field_errors() -> Result<(), Box<dyn std::error::Error>>
+{
     let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     let mut invalid = descriptor.clone();
     invalid

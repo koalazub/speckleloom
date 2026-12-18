@@ -69,8 +69,8 @@ impl CameraSession {
                 }
                 let length = u32::from_le_bytes(prefix) as usize;
                 if !(8..=4 * 1024 * 1024).contains(&length) {
-                    if let Err(send_error) = sender
-                        .send(Err(format!("invalid native packet length {length}")))
+                    if let Err(send_error) =
+                        sender.send(Err(format!("invalid native packet length {length}")))
                     {
                         eprintln!("native camera packet channel closed: {send_error}");
                     }
@@ -236,10 +236,9 @@ fn native_camera_streams_records_and_resumes_after_controls() -> TestResult<()> 
         Ok(value) => value.parse::<u64>()?,
         Err(std::env::VarError::NotPresent) => 1,
         Err(std::env::VarError::NotUnicode(value)) => {
-            return Err(format!(
-                "PROPHESEE_CAMERA_RECORD_SECONDS is not valid UTF-8: {value:?}"
-            )
-            .into());
+            return Err(
+                format!("PROPHESEE_CAMERA_RECORD_SECONDS is not valid UTF-8: {value:?}").into(),
+            );
         }
     };
     assert!(
@@ -296,9 +295,12 @@ fn native_camera_streams_records_and_resumes_after_controls() -> TestResult<()> 
         !recording.exists(),
         "preview alone must not create a recording"
     );
-    let recording_path = recording
-        .to_str()
-        .ok_or_else(|| format!("camera recording path is not valid UTF-8: {}", recording.display()))?;
+    let recording_path = recording.to_str().ok_or_else(|| {
+        format!(
+            "camera recording path is not valid UTF-8: {}",
+            recording.display()
+        )
+    })?;
     session.command(CommandKind::StartRecording, Some(recording_path))?;
     let recording_clock = last_clock;
     let mut acknowledged = false;
@@ -381,9 +383,9 @@ fn native_camera_streams_records_and_resumes_after_controls() -> TestResult<()> 
     let (events_written, _triggers_written, bytes_written) = loop {
         let packet = session.next()?;
         if let Some(diagnostics) = envelope(&packet)?.payload_as_diagnostics() {
-            let recording_state = diagnostics
-                .recording()
-                .ok_or("camera diagnostics packet while stopping recording is missing recording state")?;
+            let recording_state = diagnostics.recording().ok_or(
+                "camera diagnostics packet while stopping recording is missing recording state",
+            )?;
             if recording_state.phase() == wire::RecordingPhase::Failed {
                 return Err(format!(
                     "recording stop failed: error={:?} outcome={:?}",

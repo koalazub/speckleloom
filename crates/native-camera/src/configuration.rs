@@ -23,13 +23,9 @@ fn initial_state_from_configuration(
 ) -> Result<ConfigurationState, NativeConfigurationValidationError> {
     sensor.validate()?;
     let application = sensor.to_application_configuration();
-    let mut state = native_acquisition::initial_state_from_sensor(
-        &application,
-        generation.max(1),
-        50,
-        120,
-    )
-    .map_err(NativeConfigurationValidationError::InitialState)?;
+    let mut state =
+        native_acquisition::initial_state_from_sensor(&application, generation.max(1), 50, 120)
+            .map_err(NativeConfigurationValidationError::InitialState)?;
     state.request_id = request_id.max(1);
     Ok(state)
 }
@@ -353,7 +349,10 @@ mod tests {
         session: &ConfigurationSession,
         increment: u8,
     ) -> NativeSensorConfiguration {
-        let mut configuration = session.initial_configuration().expect("initial configuration query").expect("initial configuration present");
+        let mut configuration = session
+            .initial_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         configuration.biases.fo = configuration.biases.fo.saturating_add(increment);
         configuration
     }
@@ -430,9 +429,14 @@ mod tests {
                 false,
                 Instant::now(),
             ),
-            Err(NativeConfigurationError::InitialConfigurationInvalid(expected))
+            Err(NativeConfigurationError::InitialConfigurationInvalid(
+                expected
+            ))
         );
-        assert!(matches!(receiver.receiver.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(
+            receiver.receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
     }
 
     #[test]
@@ -443,7 +447,10 @@ mod tests {
             submissions,
         } = fixture();
         let start = Instant::now();
-        let initial = session.initial_configuration().expect("initial configuration query").expect("initial configuration present");
+        let initial = session
+            .initial_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         let requested = bumped_configuration(&session, 1);
         let pending_ticket = ticket(73, 2);
         assert_eq!(
@@ -453,7 +460,12 @@ mod tests {
         let queued = receiver.receiver.try_recv().unwrap();
         assert_eq!(queued.ticket, pending_ticket);
         assert_eq!(queued.configuration, requested);
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(initial.clone()));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(initial.clone())
+        );
         assert_eq!(
             session.call_deadline(),
             Some(start + CONFIGURATION_COMPLETION_TIMEOUT)
@@ -500,7 +512,12 @@ mod tests {
                 ticket: pending_ticket
             }
         );
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(requested.clone()));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(requested.clone())
+        );
         assert!(session.recording_requires_reopen());
         assert_eq!(session.call_deadline(), None);
         let core_result = core
@@ -533,7 +550,10 @@ mod tests {
         } = fixture();
         let start = Instant::now();
         let pending = ticket(73, 2);
-        let initial = session.initial_configuration().expect("initial configuration query").expect("initial configuration present");
+        let initial = session
+            .initial_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         let requested = bumped_configuration(&session, 1);
         session
             .submit_at(pending, &requested, true, false, start)
@@ -559,7 +579,12 @@ mod tests {
         );
         assert!(session.is_quarantined());
         assert_eq!(session.call_deadline(), None);
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(initial.clone()));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(initial.clone())
+        );
         assert!(session.recording_requires_reopen());
 
         let mut core = core_runtime_with_initial();
@@ -585,7 +610,12 @@ mod tests {
             session.try_next_submission(),
             Err(NativeConfigurationError::StaleRequestId)
         );
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(initial.clone()));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(initial.clone())
+        );
         assert!(session.recording_requires_reopen());
         assert!(session.is_quarantined());
 
@@ -606,7 +636,12 @@ mod tests {
         assert_eq!(session.call(), NativeConfigurationCall::Idle);
         assert!(!session.is_quarantined());
         assert!(!session.recording_requires_reopen());
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(initial.clone()));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(initial.clone())
+        );
 
         session
             .submit_at(retry, &retry_configuration, true, false, deadline)
@@ -614,14 +649,24 @@ mod tests {
         let queued = receiver.receiver.try_recv().unwrap();
         assert_eq!(queued.ticket, retry);
         assert_eq!(queued.configuration, retry_configuration);
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(initial.clone()));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(initial.clone())
+        );
 
         submissions.send(pending).unwrap();
         assert_eq!(
             session.try_next_submission(),
             Err(NativeConfigurationError::StaleRequestId)
         );
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(initial));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(initial)
+        );
         assert!(session.recording_requires_reopen());
 
         submissions.send(retry).unwrap();
@@ -630,7 +675,12 @@ mod tests {
             completed.status,
             NativeConfigurationCallStatus::DriverCallReturned
         );
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(retry_configuration));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(retry_configuration)
+        );
         assert!(session.recording_requires_reopen());
     }
 
@@ -644,7 +694,10 @@ mod tests {
         } = fixture();
         let start = Instant::now();
         let pending = ticket(73, 2);
-        let initial = session.initial_configuration().expect("initial configuration query").expect("initial configuration present");
+        let initial = session
+            .initial_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         let requested = bumped_configuration(&session, 1);
         session
             .submit_at(pending, &requested, true, false, start)
@@ -664,7 +717,12 @@ mod tests {
                 deadline,
             }
         );
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(initial.clone()));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(initial.clone())
+        );
         assert!(session.recording_requires_reopen());
 
         submissions.send(ticket(73, 3)).unwrap();
@@ -679,7 +737,12 @@ mod tests {
                 deadline,
             }
         );
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(initial.clone()));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(initial.clone())
+        );
 
         submissions.send(pending).unwrap();
         let completed = session.try_next_submission().unwrap().unwrap();
@@ -694,7 +757,12 @@ mod tests {
             session.call(),
             NativeConfigurationCall::Returned { ticket: pending }
         );
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(requested));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(requested)
+        );
         assert!(session.recording_requires_reopen());
 
         submissions.send(pending).unwrap();
@@ -718,7 +786,10 @@ mod tests {
         } = fixture();
         let start = Instant::now();
         let pending = ticket(73, 2);
-        let initial = session.initial_configuration().expect("initial configuration query").expect("initial configuration present");
+        let initial = session
+            .initial_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         let requested = bumped_configuration(&session, 1);
         session
             .submit_at(pending, &requested, true, false, start)
@@ -733,7 +804,12 @@ mod tests {
             session.call(),
             NativeConfigurationCall::Failed { ticket: pending }
         );
-        assert_eq!(session.initial_configuration().expect("initial configuration query"), Some(initial));
+        assert_eq!(
+            session
+                .initial_configuration()
+                .expect("initial configuration query"),
+            Some(initial)
+        );
         assert!(session.recording_requires_reopen());
         assert!(!session.is_quarantined());
         assert_eq!(session.call_deadline(), None);
@@ -761,7 +837,10 @@ mod tests {
             submissions,
         } = fixture();
         let start = Instant::now();
-        let initial = session.initial_configuration().expect("initial configuration query").expect("initial configuration present");
+        let initial = session
+            .initial_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         let requested = bumped_configuration(&session, 1);
         let pending = ticket(73, 2);
         session

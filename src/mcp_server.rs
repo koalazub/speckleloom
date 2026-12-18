@@ -199,7 +199,10 @@ pub(crate) fn run() -> i32 {
             .serve(rmcp::transport::stdio())
             .await
             .context("start MCP server stdio service")?;
-        service.waiting().await.context("wait for MCP server shutdown")?;
+        service
+            .waiting()
+            .await
+            .context("wait for MCP server shutdown")?;
         Ok::<(), anyhow::Error>(())
     });
     match outcome {

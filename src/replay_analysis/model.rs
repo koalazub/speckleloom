@@ -449,9 +449,8 @@ impl std::fmt::Display for ReplayRangeError {
         match self {
             Self::PlaybackSelection { source } => match source {
                 PlaybackSelectionError::EmptyRange { .. }
-                | PlaybackSelectionError::EndExceedsSensorBoundary { .. } => formatter.write_str(
-                    "Enter a valid time range. The start must come before the end.",
-                ),
+                | PlaybackSelectionError::EndExceedsSensorBoundary { .. } => formatter
+                    .write_str("Enter a valid time range. The start must come before the end."),
                 PlaybackSelectionError::UnorderedBounds { .. } => {
                     formatter.write_str("Inclusive replay time bounds must be ordered.")
                 }
@@ -675,9 +674,8 @@ impl std::fmt::Display for ReplayControllerError {
                     formatter,
                     "Temporal filter state exceeds the {MAX_FILTER_STATE_BYTES}-byte published budget."
                 ),
-                event_filters::FilterError::InvalidTemporalRange => formatter.write_str(
-                    "Enter a valid time range. The start must come before the end.",
-                ),
+                event_filters::FilterError::InvalidTemporalRange => formatter
+                    .write_str("Enter a valid time range. The start must come before the end."),
                 event_filters::FilterError::TemporalRangeOutsideReplay => {
                     formatter.write_str("Choose a time range inside the replay.")
                 }
@@ -685,9 +683,8 @@ impl std::fmt::Display for ReplayControllerError {
                 | event_filters::FilterError::SpatialRoiOutsideGeometry => formatter.write_str(
                     "The selected area must have a positive size and stay inside the sensor frame.",
                 ),
-                event_filters::FilterError::ZeroRefractory => formatter.write_str(
-                    "Per-pixel refractory duration must be at least 1 microsecond.",
-                ),
+                event_filters::FilterError::ZeroRefractory => formatter
+                    .write_str("Per-pixel refractory duration must be at least 1 microsecond."),
                 event_filters::FilterError::ZeroNeighborWindow
                 | event_filters::FilterError::InvalidNeighborRadius => write!(
                     formatter,

@@ -8,7 +8,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(invoked) = env::args_os().next() else {
         return Err("test child requires argv[0]".into());
     };
-    let name = match Path::new(&invoked).file_name().and_then(|name| name.to_str()) {
+    let name = match Path::new(&invoked)
+        .file_name()
+        .and_then(|name| name.to_str())
+    {
         Some(name) => name,
         None => "",
     };

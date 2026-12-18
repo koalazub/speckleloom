@@ -138,10 +138,7 @@ impl WindowSize {
     ) -> (f32, f32) {
         let (width, height) = match self.preset_dimensions() {
             Some(dimensions) => dimensions,
-            None => (
-                display.visible_width as f32,
-                display.visible_height as f32,
-            ),
+            None => (display.visible_width as f32, display.visible_height as f32),
         };
         let max_width = display.visible_width as f32;
         let max_height = display.visible_height as f32;

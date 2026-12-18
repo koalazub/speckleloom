@@ -12,10 +12,10 @@ pub use format::{
     CONTAINER_VERSION_LEGACY, CompletionMarker, ContainerHeader, ContainerVersion,
     EMPTY_MANIFEST_VALUE, EVT3_ENCODING, EvidenceManifest, Evt3Encoding, Evt3InitialState,
     Evt3TimestampStateError, FILE_MAGIC, GeometryErrorContext, InitialStateError,
-    MANIFEST_SENSOR_CLOCK_START, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS,
-    MAX_EVT3_SENSOR_TIME_US, ManifestEntry, ManifestFieldError, RawEvt3Attachment, RawEvt3Spec,
-    SensorClockStartMicros, SensorGeometry, SourceIdentity, SourceKind, SourceModel, TextContext,
-    WRITER_NAME, validate_evt3_timestamp_state,
+    MANIFEST_SENSOR_CLOCK_START, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_EVT3_SENSOR_TIME_US,
+    ManifestEntry, ManifestFieldError, RawEvt3Attachment, RawEvt3Spec, SensorClockStartMicros,
+    SensorGeometry, SourceIdentity, SourceKind, SourceModel, TextContext, WRITER_NAME,
+    validate_evt3_timestamp_state,
 };
 pub use reader::{
     RawEvt3Stream, RawEvt3StreamItem, RawEvt3StreamSummary, RecoveredBlock, RecoveredRecording,
@@ -24,8 +24,8 @@ pub use reader::{
 pub use writer::{
     AdmissionError, CompletionTimestampError, EvidenceSink, HostReceipt, IncompleteReason,
     RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Receipt, RawEvt3Writer, RawEvt3WriterPhase,
-    RawEvt3WriterStats, SinkError, encode_evidence_block_record,
-    encode_evidence_completion_record, encode_evidence_preamble,
+    RawEvt3WriterStats, SinkError, encode_evidence_block_record, encode_evidence_completion_record,
+    encode_evidence_preamble,
 };
 
 #[derive(Debug, thiserror::Error)]

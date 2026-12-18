@@ -64,7 +64,8 @@ mod tests {
                 1,
                 [0x11; 16],
             );
-            let writer = RawEvt3Writer::create(&path, spec, RawEvt3PoolConfig::default()).expect("replay selection test operation");
+            let writer = RawEvt3Writer::create(&path, spec, RawEvt3PoolConfig::default())
+                .expect("replay selection test operation");
             let payload: Vec<u8> = [0x6005u16, 0x0009, 0x2811, 0x2012, 0xA301, 0xA500]
                 .iter()
                 .flat_map(|word| word.to_le_bytes())
@@ -117,7 +118,8 @@ mod tests {
     fn loop_selection_persists_with_the_recording_and_reports_its_range() {
         let root = TemporaryDirectory::new("loop");
         let path = root.mcap("looped.mcap");
-        let request = ReplayRequest::validate(path.clone()).expect("replay selection test operation");
+        let request =
+            ReplayRequest::validate(path.clone()).expect("replay selection test operation");
         let mut selection = ReplaySelection::Empty;
         selection.load(request.clone());
         assert!(selection.toggle_looping());
@@ -137,11 +139,13 @@ mod tests {
     fn playback_selection_tracks_drafts_and_commits_only_complete_ranges() {
         use super::{PlaybackSelection, PlaybackSelectionError, SensorTimeRange};
 
-        let in_only = PlaybackSelection::from_endpoints(Some(250), None).expect("replay selection test operation");
+        let in_only = PlaybackSelection::from_endpoints(Some(250), None)
+            .expect("replay selection test operation");
         assert_eq!(in_only, PlaybackSelection::InPoint { in_point_us: 250 });
         assert_eq!(in_only.committed(), None);
 
-        let out_only = PlaybackSelection::from_endpoints(None, Some(750)).expect("replay selection test operation");
+        let out_only = PlaybackSelection::from_endpoints(None, Some(750))
+            .expect("replay selection test operation");
         assert_eq!(
             out_only,
             PlaybackSelection::OutPointExclusive {
@@ -150,7 +154,8 @@ mod tests {
         );
         assert_eq!(out_only.committed(), None);
 
-        let committed = PlaybackSelection::from_endpoints(Some(250), Some(750)).expect("replay selection test operation");
+        let committed = PlaybackSelection::from_endpoints(Some(250), Some(750))
+            .expect("replay selection test operation");
         assert_eq!(
             committed.committed(),
             Some(SensorTimeRange::new(250, 750).expect("replay selection test operation"))
@@ -194,13 +199,20 @@ mod tests {
     fn restart_preserves_the_loaded_path_and_loop_preference() {
         let root = TemporaryDirectory::new("restart");
         let path = root.mcap("restart.mcap");
-        let request = ReplayRequest::validate(path.clone()).expect("replay selection test operation");
+        let request =
+            ReplayRequest::validate(path.clone()).expect("replay selection test operation");
         let mut selection = ReplaySelection::Empty;
         selection.load(request.clone());
         selection.set_looping(true);
         selection.load(request.clone());
         assert!(selection.looping());
-        assert_eq!(selection.restart_request().expect("replay selection test operation").path(), path);
+        assert_eq!(
+            selection
+                .restart_request()
+                .expect("replay selection test operation")
+                .path(),
+            path
+        );
         selection.set_looping(false);
         assert!(selection.is_loaded());
     }
@@ -209,7 +221,8 @@ mod tests {
     fn only_single_regular_mcap_files_with_mcap_signature_are_admitted() {
         let root = TemporaryDirectory::new("admission");
         let valid = root.mcap("capture.MCAP");
-        let request = ReplayRequest::from_external_paths(std::slice::from_ref(&valid)).expect("replay selection test operation");
+        let request = ReplayRequest::from_external_paths(std::slice::from_ref(&valid))
+            .expect("replay selection test operation");
         assert_eq!(request.path(), valid);
         assert_eq!(request.source_kind(), ReplaySourceKind::Mcap);
         assert_eq!(request.evidence_path(), None);
@@ -296,8 +309,11 @@ mod tests {
         let derived = root.mcap("cache.mcap");
         let evidence = root.0.join("trial.evt3");
         let renamed = root.0.join("renamed.evt3");
-        let mut request = ReplayRequest::from_derived(derived.clone(), evidence).expect("replay selection test operation");
-        request.relocate_evidence(renamed.clone()).expect("replay selection test operation");
+        let mut request = ReplayRequest::from_derived(derived.clone(), evidence)
+            .expect("replay selection test operation");
+        request
+            .relocate_evidence(renamed.clone())
+            .expect("replay selection test operation");
         assert_eq!(request.path(), derived);
         assert_eq!(request.display_path(), renamed);
         assert_eq!(request.evidence_path(), Some(renamed.as_path()));

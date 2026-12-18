@@ -621,8 +621,12 @@ pub enum ConfigurationError {
     InvalidRequestId,
     InvalidAcknowledgement,
     InvalidMaskLength(&'static str),
-    PixelMaskEntryUnreadable { offset: usize },
-    PixelMaskEntryInvalid { offset: usize },
+    PixelMaskEntryUnreadable {
+        offset: usize,
+    },
+    PixelMaskEntryInvalid {
+        offset: usize,
+    },
     WrongPayloadType,
     TooLarge,
     InvalidLength,

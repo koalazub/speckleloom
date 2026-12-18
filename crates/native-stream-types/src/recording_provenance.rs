@@ -493,9 +493,10 @@ impl RecordingProvenanceMetadata {
                 key: acknowledged_key,
             },
         )?;
-        let acknowledged = ProvenanceStatus::parse_declared(acknowledged_raw).map_err(|source| {
-            RecordingProvenanceMetadataError::InvalidAcknowledgedApplicationStatus { source }
-        })?;
+        let acknowledged =
+            ProvenanceStatus::parse_declared(acknowledged_raw).map_err(|source| {
+                RecordingProvenanceMetadataError::InvalidAcknowledgedApplicationStatus { source }
+            })?;
         Ok(Self {
             configuration_state,
             device_capabilities,
@@ -516,7 +517,10 @@ fn decode_snapshot(
                 key: status_key.key(),
             })?;
     let status = ProvenanceStatus::parse_declared(status_raw).map_err(|source| {
-        RecordingProvenanceMetadataError::InvalidStatus { snapshot: kind, source }
+        RecordingProvenanceMetadataError::InvalidStatus {
+            snapshot: kind,
+            source,
+        }
     })?;
     let sha256_key = kind.sha256_key();
     let sha256_raw =
@@ -528,7 +532,10 @@ fn decode_snapshot(
     let missing_reason_key = kind.missing_reason_key();
     let missing_reason = match metadata.get(missing_reason_key.key()) {
         Some(value) => SnapshotMissingReason::parse(value).map_err(|source| {
-            RecordingProvenanceMetadataError::InvalidMissingReason { snapshot: kind, source }
+            RecordingProvenanceMetadataError::InvalidMissingReason {
+                snapshot: kind,
+                source,
+            }
         })?,
         None => SnapshotMissingReason::NotDeclared,
     };
@@ -564,8 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn provenance_metadata_wire_contract_round_trips(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn provenance_metadata_wire_contract_round_trips() -> Result<(), Box<dyn std::error::Error>> {
         let hash = "a".repeat(64);
         let metadata =
             RecordingProvenanceMetadata::from_snapshot_hashes(Some(hash.clone()), None, true);
@@ -619,8 +625,8 @@ mod tests {
     }
 
     #[test]
-    fn provenance_metadata_decodes_legacy_partial_declarations(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn provenance_metadata_decodes_legacy_partial_declarations()
+    -> Result<(), Box<dyn std::error::Error>> {
         let hash = "b".repeat(64);
         let fields = BTreeMap::from([
             ("configuration_state_status".into(), "available".into()),
@@ -655,8 +661,8 @@ mod tests {
     }
 
     #[test]
-    fn provenance_metadata_rejects_invalid_wire_values_and_missing_fields(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn provenance_metadata_rejects_invalid_wire_values_and_missing_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
         let base =
             RecordingProvenanceMetadata::from_snapshot_hashes(None, None, false).to_metadata();
         for (key, value, expected) in [
@@ -719,8 +725,8 @@ mod tests {
     }
 
     #[test]
-    fn provenance_enum_wire_names_are_explicit_and_stable(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn provenance_enum_wire_names_are_explicit_and_stable() -> Result<(), Box<dyn std::error::Error>>
+    {
         assert_eq!(
             ProvenanceStatus::ALL.map(ProvenanceStatus::as_str),
             ["available", "unavailable", "legacy_unknown"]
@@ -744,7 +750,10 @@ mod tests {
             assert_eq!(SnapshotMissingReason::parse(reason.as_str())?, reason);
         }
         for declaration in ProvenanceDeclaration::ALL {
-            assert_eq!(ProvenanceDeclaration::parse(declaration.as_str())?, declaration);
+            assert_eq!(
+                ProvenanceDeclaration::parse(declaration.as_str())?,
+                declaration
+            );
         }
         assert_eq!(
             ProvenanceStatus::parse_declared("legacy_unknown"),

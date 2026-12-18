@@ -91,25 +91,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         match argument {
             "--payload" => {
-                let value = arguments
-                    .get(position)
-                    .ok_or("--payload requires a path")?;
+                let value = arguments.get(position).ok_or("--payload requires a path")?;
                 position += 1;
                 payload = Some(PathBuf::from(value.as_os_str()));
             }
             "--stderr" => {
-                let value = arguments
-                    .get(position)
-                    .ok_or("--stderr requires a path")?;
+                let value = arguments.get(position).ok_or("--stderr requires a path")?;
                 position += 1;
                 stderr = Some(PathBuf::from(value.as_os_str()));
             }
             "--exit" => {
                 let value = arguments.get(position).ok_or("--exit requires a status")?;
                 position += 1;
-                let value = value
-                    .to_str()
-                    .ok_or("--exit status must be valid UTF-8")?;
+                let value = value.to_str().ok_or("--exit status must be valid UTF-8")?;
                 exit = value.parse::<i32>()?;
             }
             "--hold-stdin" => hold_stdin = true,
@@ -138,9 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--ready" => {
                 let value = arguments.get(position).ok_or("--ready requires text")?;
                 position += 1;
-                let value = value
-                    .to_str()
-                    .ok_or("--ready text must be valid UTF-8")?;
+                let value = value.to_str().ok_or("--ready text must be valid UTF-8")?;
                 ready = Some(value.to_owned());
             }
             "--completed" => {}
@@ -221,10 +213,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut byte = [0_u8; 1];
         let bytes_read = std::io::stdin().read(&mut byte)?;
         if bytes_read > byte.len() {
-            return Err(format!(
-                "stdin read returned {bytes_read} bytes for a one-byte buffer"
-            )
-            .into());
+            return Err(
+                format!("stdin read returned {bytes_read} bytes for a one-byte buffer").into(),
+            );
         }
     }
     if stall {
@@ -502,7 +493,8 @@ fn lifecycle(mode: &str) -> ! {
                 );
             }
             fixture_expect(
-                stdout.write_all(b"STDOUT_SENTINEL_\xff_\xce\xbc\nPCAP_EVENT_SOURCE_VIEWER\t4321\n"),
+                stdout
+                    .write_all(b"STDOUT_SENTINEL_\xff_\xce\xbc\nPCAP_EVENT_SOURCE_VIEWER\t4321\n"),
                 "write stdout sentinel",
             );
             fixture_expect(

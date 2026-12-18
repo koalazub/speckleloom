@@ -5,15 +5,13 @@ use native_stream_types::{NativeBatch, SensorGeometry};
 
 use crate::diagnostic_category::DiagnosticCategory;
 
-use native_acquisition::{
-    HotPixelGeometryError, HotPixelRuntime as CoreHotPixelRuntime,
-};
 pub(super) use native_acquisition::{
     HotPixelBaselineReport as NativeHotPixelReport, HotPixelBaselineStatus as NativeHotPixelStatus,
     HotPixelRecordingEvidence, hot_pixel_baseline_metadata, rejected_hot_pixel_report,
 };
 #[cfg(test)]
 pub(super) use native_acquisition::{HotPixelCandidate, HotPixelEvidenceState};
+use native_acquisition::{HotPixelGeometryError, HotPixelRuntime as CoreHotPixelRuntime};
 
 use super::output::{OutputBus, publish_error};
 

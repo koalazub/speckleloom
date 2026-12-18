@@ -37,9 +37,8 @@ pub(super) enum CameraArgumentsError {
 impl fmt::Display for CameraArgumentsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage => formatter.write_str(
-                "usage: capture_native camera [--accumulation-ms N] [--preview-fps N]",
-            ),
+            Self::Usage => formatter
+                .write_str("usage: capture_native camera [--accumulation-ms N] [--preview-fps N]"),
             Self::UnsupportedMode(mode) => {
                 write!(formatter, "unsupported native worker mode: {mode}")
             }
@@ -48,10 +47,16 @@ impl fmt::Display for CameraArgumentsError {
             }
             Self::MissingValue(flag) => write!(formatter, "{flag} requires a value"),
             Self::InvalidAccumulation(error) => {
-                write!(formatter, "--accumulation-ms must be an unsigned integer: {error}")
+                write!(
+                    formatter,
+                    "--accumulation-ms must be an unsigned integer: {error}"
+                )
             }
             Self::InvalidPreviewFps(error) => {
-                write!(formatter, "--preview-fps must be an unsigned integer: {error}")
+                write!(
+                    formatter,
+                    "--preview-fps must be an unsigned integer: {error}"
+                )
             }
             Self::PreviewFpsOutOfRange => {
                 formatter.write_str("--preview-fps must be between 1 and 240")
@@ -111,9 +116,7 @@ pub(super) fn parse_argument_list(
                     .map_err(CameraArgumentsError::InvalidPreviewFps)?;
             }
             other => {
-                return Err(CameraArgumentsError::UnsupportedArgument(
-                    other.to_owned(),
-                ));
+                return Err(CameraArgumentsError::UnsupportedArgument(other.to_owned()));
             }
         }
     }
@@ -206,8 +209,7 @@ pub(super) fn main() -> ExitCode {
         result = Err(error.into());
     }
     let (total_events, poison) = {
-        let (stats, poison) =
-            lock_stream_stats_observable(&stats, MutexScope::EntryStats);
+        let (stats, poison) = lock_stream_stats_observable(&stats, MutexScope::EntryStats);
         (stats.acquisition.total_events, poison)
     };
     if let Some(poison) = poison {
@@ -234,8 +236,7 @@ pub(super) fn main() -> ExitCode {
     }
     let (final_generation, final_sequence) = bus.next_diagnostic_tag();
     let (final_diagnostics, poison) = {
-        let (stats, poison) =
-            lock_stream_stats_observable(&stats, MutexScope::EntryStats);
+        let (stats, poison) = lock_stream_stats_observable(&stats, MutexScope::EntryStats);
         let diagnostics = diagnostics_packet(
             &stats,
             recorder_queue.pending_bytes(),

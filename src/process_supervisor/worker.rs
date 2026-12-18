@@ -141,10 +141,14 @@ impl Drop for Supervisor {
             match sender.try_send(Control::Stop) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(_)) => {
-                    eprintln!("capture shutdown stop was not queued because the control queue is full");
+                    eprintln!(
+                        "capture shutdown stop was not queued because the control queue is full"
+                    );
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => {
-                    eprintln!("capture shutdown stop was not queued because the control channel is closed");
+                    eprintln!(
+                        "capture shutdown stop was not queued because the control channel is closed"
+                    );
                 }
             }
         }
@@ -663,7 +667,12 @@ pub fn run_worker(
     let cleanup_origin = Instant::now();
     let mut processes = ProcessTable::new();
     if let Err(error) = processes.track(process_pid, 1) {
-        fail_unstarted_capture(&mut child, &inner, &notifications, format!("Could not track capture process: {error}"));
+        fail_unstarted_capture(
+            &mut child,
+            &inner,
+            &notifications,
+            format!("Could not track capture process: {error}"),
+        );
         return;
     }
     if let Err(error) = processes.transition(process_pid, ProcessEvent::Exec) {
@@ -756,19 +765,13 @@ pub fn run_worker(
                         fail_stdout_stream(
                             &stdout_state,
                             &stdout_latch,
-                            format!(
-                                "capture protocol read count {read} exceeded the read buffer"
-                            ),
+                            format!("capture protocol read count {read} exceeded the read buffer"),
                         );
                         break;
                     };
-                    match decoder.feed_with(
-                        chunk,
-                        &mut messages,
-                        |packet, last_sequence| {
-                            crate::capture_protocol::decode_size_prefixed(packet, last_sequence)
-                        },
-                    ) {
+                    match decoder.feed_with(chunk, &mut messages, |packet, last_sequence| {
+                        crate::capture_protocol::decode_size_prefixed(packet, last_sequence)
+                    }) {
                         Ok(()) => {
                             for message in messages.drain(..) {
                                 accept_stdout_message(

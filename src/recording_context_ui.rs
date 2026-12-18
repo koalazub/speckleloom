@@ -192,10 +192,7 @@ impl RecordingContextWindow {
                     }
                     cx.notify();
                 }) {
-                    crate::shell::report_detached_ui_update(
-                        "recording context lock update",
-                        error,
-                    );
+                    crate::shell::report_detached_ui_update("recording context lock update", error);
                     break;
                 }
                 if crate::runtime_probe::enabled() {
@@ -491,9 +488,7 @@ impl RecordingContextWindow {
     fn collect_draft(&self, cx: &App) -> ContextDraft {
         let mut draft = self.draft.clone();
         for field in Field::ALL {
-            if let (Some(value), Some(entry)) =
-                (draft.value_mut(field), self.fields.get(field))
-            {
+            if let (Some(value), Some(entry)) = (draft.value_mut(field), self.fields.get(field)) {
                 value.text = entry.input.read(cx).text().to_string();
             }
         }
@@ -780,17 +775,17 @@ impl RecordingContextWindow {
                                             field.label(),
                                             unit_label(unit)
                                         ))
-                                        .aria_description(format!(
-                                            "Selects {} as the unit for {}.",
-                                            unit_label(unit),
-                                            field.label()
-                                        )),
+                                        .aria_description(
+                                            format!(
+                                                "Selects {} as the unit for {}.",
+                                                unit_label(unit),
+                                                field.label()
+                                            ),
+                                        ),
                                         true,
                                         cx.listener(move |this, _, window, cx| {
                                             if !this.locked() {
-                                                if let Some(value) =
-                                                    this.draft.value_mut(field)
-                                                {
+                                                if let Some(value) = this.draft.value_mut(field) {
                                                     value.unit = unit;
                                                 }
                                                 this.sync_edit_state(window, cx);
@@ -1806,9 +1801,7 @@ mod tests {
 
     fn click(cx: &mut gpui::VisualTestContext, id: &'static str) {
         cx.update(|window, app| window.draw(app).clear(app));
-        let bounds = cx
-            .debug_bounds(id)
-            .expect("missing control");
+        let bounds = cx.debug_bounds(id).expect("missing control");
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         cx.update(|window, app| window.draw(app).clear(app));
     }
@@ -1989,10 +1982,7 @@ mod tests {
         keys(window_cx, "cmd-enter");
         assert_eq!(
             view.read_with(window_cx, |view, _| {
-                view.issues
-                    .first()
-                    .expect("validation issue")
-                    .field
+                view.issues.first().expect("validation issue").field
             }),
             Field::Quantity(QuantityField::ContactForce)
         );
@@ -2174,11 +2164,7 @@ mod tests {
                 .text()
                 .expect("clipboard evidence text")
         });
-        assert!(copied.contains(
-            recording_path
-                .to_str()
-                .expect("recording path is UTF-8")
-        ));
+        assert!(copied.contains(recording_path.to_str().expect("recording path is UTF-8")));
         assert!(copied.contains("試料 🧪"));
         assert!(copied.contains("12.5 Raw counts"));
         assert!(!copied.contains("next synthetic fixture"));
@@ -2245,10 +2231,7 @@ mod tests {
         keys(window_cx, "enter");
         assert_eq!(
             view.read_with(window_cx, |view, _| {
-                view.issues
-                    .first()
-                    .expect("validation issue")
-                    .field
+                view.issues.first().expect("validation issue").field
             }),
             Field::Quantity(QuantityField::ContactForce)
         );

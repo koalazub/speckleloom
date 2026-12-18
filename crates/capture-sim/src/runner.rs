@@ -126,7 +126,10 @@ impl fmt::Display for SimulationCause {
             }
             Self::SensorGeometry(error) => write!(formatter, "sensor geometry failed: {error}"),
             Self::LedgerViolation(violation) => {
-                write!(formatter, "recording ledger verification failed: {violation:?}")
+                write!(
+                    formatter,
+                    "recording ledger verification failed: {violation:?}"
+                )
             }
             Self::Path(error) => write!(formatter, "virtual path failed: {error}"),
             Self::FaultPlan(error) => write!(formatter, "fault plan failed: {error}"),

@@ -273,9 +273,9 @@ impl PreparationError {
     pub const fn is_retryable(&self) -> bool {
         match self {
             Self::Failed { .. } => true,
-            Self::AlreadyCompleted { .. }
-            | Self::UnexpectedStep { .. }
-            | Self::NotRequired => false,
+            Self::AlreadyCompleted { .. } | Self::UnexpectedStep { .. } | Self::NotRequired => {
+                false
+            }
         }
     }
 }

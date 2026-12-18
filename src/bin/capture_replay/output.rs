@@ -378,7 +378,8 @@ mod tests {
     }
 
     fn full_pipe() -> (OwnedFd, OwnedFd) {
-        let (reader, writer) = crate::unix_lifecycle::pipe_pair().expect("replay output test operation");
+        let (reader, writer) =
+            crate::unix_lifecycle::pipe_pair().expect("replay output test operation");
         crate::unix_lifecycle::set_nonblocking(
             writer.as_raw_fd(),
             crate::unix_lifecycle::NonBlocking::Enabled,
@@ -530,7 +531,8 @@ mod tests {
 
     #[test]
     fn descriptor_writer_preserves_large_packet_across_partial_writes() {
-        let (reader, writer) = crate::unix_lifecycle::pipe_pair().expect("replay output test operation");
+        let (reader, writer) =
+            crate::unix_lifecycle::pipe_pair().expect("replay output test operation");
         let expected = (0..256 * 1024)
             .map(|index| u8::try_from(index % 251).expect("pattern byte"))
             .collect::<Vec<_>>();

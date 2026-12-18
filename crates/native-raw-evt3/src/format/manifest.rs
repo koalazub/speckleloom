@@ -71,12 +71,13 @@ impl EvidenceManifest {
         let Some(value) = self.entries.get(MANIFEST_SENSOR_CLOCK_START) else {
             return Ok(None);
         };
-        let parsed = value.parse::<u64>().map_err(|source| {
-            RawEvt3Error::InvalidManifestInteger {
-                field: MANIFEST_SENSOR_CLOCK_START,
-                source,
-            }
-        })?;
+        let parsed =
+            value
+                .parse::<u64>()
+                .map_err(|source| RawEvt3Error::InvalidManifestInteger {
+                    field: MANIFEST_SENSOR_CLOCK_START,
+                    source,
+                })?;
         match SensorClockStartMicros::new(parsed) {
             Some(start) => Ok(Some(start)),
             None => Err(RawEvt3Error::InvalidContainer(

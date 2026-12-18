@@ -22,9 +22,7 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, CheckpointError> {
 }
 
 fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], CheckpointError> {
-    let end = offset
-        .checked_add(N)
-        .ok_or(CheckpointError::Truncated)?;
+    let end = offset.checked_add(N).ok_or(CheckpointError::Truncated)?;
     let slice = bytes.get(offset..end).ok_or(CheckpointError::Truncated)?;
     let array = slice.first_chunk::<N>().ok_or(CheckpointError::Truncated)?;
     Ok(*array)

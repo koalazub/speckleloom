@@ -200,18 +200,16 @@ fn chunk_from_record(
     options: &ReplayOptions,
     has_message_indexes: bool,
 ) -> NativeReplayResult<ReplayChunk> {
-    let start = usize::try_from(raw.offset).map_err(|source| {
-        NativeReplayError::IntegerConversion {
+    let start =
+        usize::try_from(raw.offset).map_err(|source| NativeReplayError::IntegerConversion {
             context: "chunk offset",
             source,
-        }
-    })?;
-    let length = usize::try_from(raw.length).map_err(|source| {
-        NativeReplayError::IntegerConversion {
+        })?;
+    let length =
+        usize::try_from(raw.length).map_err(|source| NativeReplayError::IntegerConversion {
             context: "chunk length",
             source,
-        }
-    })?;
+        })?;
     let end = start
         .checked_add(length)
         .ok_or_else(|| NativeReplayError::InvalidSource("chunk length overflows".to_owned()))?;
@@ -277,7 +275,10 @@ pub(super) fn projected_entry_bytes(
     chunks: &[ReplayChunk],
 ) -> usize {
     let entry_bytes = size_of::<super::ReplayEntry>() + 2 * size_of::<u32>() + size_of::<u64>();
-    let entries = match summary.as_deref().and_then(|summary| summary.stats.as_ref()) {
+    let entries = match summary
+        .as_deref()
+        .and_then(|summary| summary.stats.as_ref())
+    {
         Some(stats) => {
             let events = match signatures
                 .event_channel_id
@@ -318,12 +319,11 @@ pub(crate) fn read_chunk_payload<'a>(
             source,
         }
     })?;
-    let length = usize::try_from(chunk.length).map_err(|source| {
-        NativeReplayError::IntegerConversion {
+    let length =
+        usize::try_from(chunk.length).map_err(|source| NativeReplayError::IntegerConversion {
             context: "chunk length",
             source,
-        }
-    })?;
+        })?;
     let end = start
         .checked_add(length)
         .ok_or_else(|| NativeReplayError::InvalidSource("chunk length overflows".to_owned()))?;
@@ -410,20 +410,17 @@ fn scan_raw_chunks(bytes: &[u8], data_end: usize) -> NativeReplayResult<Vec<RawC
                 "MCAP record header is truncated".to_owned(),
             ));
         }
-        let Some(&[opcode, b1, b2, b3, b4, b5, b6, b7, b8]) =
-            bytes.get(offset..header_end)
-        else {
+        let Some(&[opcode, b1, b2, b3, b4, b5, b6, b7, b8]) = bytes.get(offset..header_end) else {
             return Err(NativeReplayError::InvalidSource(
                 "MCAP record header is truncated".to_owned(),
             ));
         };
         let length = u64::from_le_bytes([b1, b2, b3, b4, b5, b6, b7, b8]);
-        let length = usize::try_from(length).map_err(|source| {
-            NativeReplayError::IntegerConversion {
+        let length =
+            usize::try_from(length).map_err(|source| NativeReplayError::IntegerConversion {
                 context: "MCAP record length",
                 source,
-            }
-        })?;
+            })?;
         let record_end = header_end.checked_add(length).ok_or_else(|| {
             NativeReplayError::InvalidSource("MCAP record length overflows".to_owned())
         })?;

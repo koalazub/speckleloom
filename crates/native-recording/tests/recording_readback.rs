@@ -72,9 +72,7 @@ fn parse_events_payload(
     Ok(events)
 }
 
-fn parse_triggers_payload(
-    data: &[u8],
-) -> Result<Vec<(u64, u8, bool)>, Box<dyn std::error::Error>> {
+fn parse_triggers_payload(data: &[u8]) -> Result<Vec<(u64, u8, bool)>, Box<dyn std::error::Error>> {
     let (count, body) = payload_header(data, b"TRG1")?;
     let (records, remainder) = body.as_chunks::<10>();
     if !remainder.is_empty() || records.len() != count {
@@ -216,8 +214,8 @@ fn declared_recording_context() -> context_protocol::RecordingContext {
 }
 
 #[test]
-fn recording_context_native_writer_snapshot_and_command_round_trip(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn recording_context_native_writer_snapshot_and_command_round_trip()
+-> Result<(), Box<dyn std::error::Error>> {
     use context_protocol::{
         CalibrationStatus, ContextQuantity, ContextUnit, ContextValue, LoadingMode,
         RecordingContext,
@@ -226,8 +224,7 @@ fn recording_context_native_writer_snapshot_and_command_round_trip(
     let path = scratch.path().join("context.mcap");
     let default_path = scratch.path().join("default.mcap");
     let expected = declared_recording_context();
-    let default_recorder =
-        NativeRecorder::start(&default_path, &device(), Some(&configuration()))?;
+    let default_recorder = NativeRecorder::start(&default_path, &device(), Some(&configuration()))?;
     let default_bytes = default_recorder.stats().configuration_bytes;
     default_recorder.finish()?;
     let mut configuration = configuration();
@@ -238,29 +235,28 @@ fn recording_context_native_writer_snapshot_and_command_round_trip(
     assert!(stats.retained_bytes <= MAX_NATIVE_RECORDING_BYTES);
     configuration.set_recording_context(&context_protocol::RecordingContext::default())?;
     assert_ne!(configuration.recording_context()?, expected);
-    recorder
-        .submit(batch(
-            vec![
-                NativeEvent {
-                    t_us: 100,
-                    x: 2,
-                    y: 3,
-                    on: true,
-                },
-                NativeEvent {
-                    t_us: 200,
-                    x: 4,
-                    y: 5,
-                    on: false,
-                },
-            ],
-            vec![NativeTrigger {
-                t_us: 150,
-                id: 3,
-                rising: true,
-            }],
-            200,
-        ))?;
+    recorder.submit(batch(
+        vec![
+            NativeEvent {
+                t_us: 100,
+                x: 2,
+                y: 3,
+                on: true,
+            },
+            NativeEvent {
+                t_us: 200,
+                x: 4,
+                y: 5,
+                on: false,
+            },
+        ],
+        vec![NativeTrigger {
+            t_us: 150,
+            id: 3,
+            rising: true,
+        }],
+        200,
+    ))?;
     recorder.finish()?;
     assert!(!path.with_extension("mcap.incomplete").exists());
     let mut parity_contexts = vec![
@@ -320,8 +316,8 @@ fn recording_context_native_writer_snapshot_and_command_round_trip(
 }
 
 #[test]
-fn recording_context_invalid_metadata_fails_before_file_creation(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn recording_context_invalid_metadata_fails_before_file_creation()
+-> Result<(), Box<dyn std::error::Error>> {
     let scratch = ScratchDirectory::new()?;
     for (index, (key, value)) in [
         ("schema_version", "2"),
@@ -349,16 +345,14 @@ fn recording_context_invalid_metadata_fails_before_file_creation(
         match NativeRecorder::start(&path, &device(), Some(&configuration)) {
             Err(NativeRecordingError::Configuration(_)) => {}
             Err(other) => {
-                return Err(format!(
-                    "expected configuration rejection for {field}, got {other:?}"
-                )
-                .into());
+                return Err(
+                    format!("expected configuration rejection for {field}, got {other:?}").into(),
+                );
             }
             Ok(_) => {
-                return Err(format!(
-                    "invalid recording context metadata {field} must be rejected"
-                )
-                .into());
+                return Err(
+                    format!("invalid recording context metadata {field} must be rejected").into(),
+                );
             }
         }
         assert!(!path.exists());
@@ -384,8 +378,8 @@ fn recording_context_invalid_metadata_fails_before_file_creation(
 }
 
 #[test]
-fn actual_native_mcap_round_trips_through_the_native_reader(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn actual_native_mcap_round_trips_through_the_native_reader()
+-> Result<(), Box<dyn std::error::Error>> {
     let scratch = ScratchDirectory::new()?;
     let path = match std::env::var_os("NATIVE_RECORDING_TEST_ARTIFACT_DIR") {
         Some(directory) => {
@@ -497,8 +491,8 @@ fn actual_native_mcap_round_trips_through_the_native_reader(
 }
 
 #[test]
-fn byte_overflow_is_sticky_and_cannot_return_a_success_receipt(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn byte_overflow_is_sticky_and_cannot_return_a_success_receipt()
+-> Result<(), Box<dyn std::error::Error>> {
     let scratch = ScratchDirectory::new()?;
     let path = scratch.path().join("overflow-synthetic-fixture.mcap");
     let attachment_bytes = 7 * 1024 * 1024 / 2;
@@ -574,8 +568,8 @@ fn byte_overflow_is_sticky_and_cannot_return_a_success_receipt(
 }
 
 #[test]
-fn existing_destinations_and_missing_output_directories_fail_without_overwrite(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn existing_destinations_and_missing_output_directories_fail_without_overwrite()
+-> Result<(), Box<dyn std::error::Error>> {
     let scratch = ScratchDirectory::new()?;
     let existing = scratch.path().join("existing.mcap");
     fs::write(&existing, b"preserve-existing-bytes")?;
@@ -602,10 +596,9 @@ fn existing_destinations_and_missing_output_directories_fail_without_overwrite(
     match error {
         NativeRecordingError::CreateFile { path, .. } => assert_eq!(path, missing_parent),
         other => {
-            return Err(format!(
-                "expected CreateFile error for missing parent, got {other:?}"
-            )
-            .into());
+            return Err(
+                format!("expected CreateFile error for missing parent, got {other:?}").into(),
+            );
         }
     }
     assert!(!missing_parent.exists());
@@ -613,8 +606,8 @@ fn existing_destinations_and_missing_output_directories_fail_without_overwrite(
 }
 
 #[test]
-fn device_geometry_failure_preserves_sensor_geometry_source(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn device_geometry_failure_preserves_sensor_geometry_source()
+-> Result<(), Box<dyn std::error::Error>> {
     let scratch = ScratchDirectory::new()?;
     let path = scratch.path().join("invalid-geometry.mcap");
     let invalid = NativeDeviceInfo {
@@ -631,17 +624,19 @@ fn device_geometry_failure_preserves_sensor_geometry_source(
     let Some(source) = std::error::Error::source(&error) else {
         return Err("device geometry error must preserve its source".into());
     };
-    assert!(source
-        .downcast_ref::<native_stream_types::SensorGeometryError>()
-        .is_some());
+    assert!(
+        source
+            .downcast_ref::<native_stream_types::SensorGeometryError>()
+            .is_some()
+    );
     assert!(!path.exists());
     Ok(())
 }
 
 fn verify_native_readback(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
-    let summary =
-        mcap::Summary::read(&bytes)?.ok_or_else(|| invalid_data("native MCAP summary is missing"))?;
+    let summary = mcap::Summary::read(&bytes)?
+        .ok_or_else(|| invalid_data("native MCAP summary is missing"))?;
     assert!(summary.stats.is_some());
     assert!(!summary.chunk_indexes.is_empty());
     assert!(summary.chunk_indexes.iter().any(|chunk| {
@@ -723,8 +718,7 @@ fn verify_native_readback(path: &Path) -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
-fn piezo_samples_round_trip_through_native_mcap_reader(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn piezo_samples_round_trip_through_native_mcap_reader() -> Result<(), Box<dyn std::error::Error>> {
     let scratch = ScratchDirectory::new()?;
     let path = scratch.path().join("piezo.mcap");
     let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))?;
@@ -798,8 +792,8 @@ fn piezo_samples_round_trip_through_native_mcap_reader(
 }
 
 #[test]
-fn full_recording_carries_events_triggers_rates_and_piezo_samples(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn full_recording_carries_events_triggers_rates_and_piezo_samples()
+-> Result<(), Box<dyn std::error::Error>> {
     let scratch = ScratchDirectory::new()?;
     let path = scratch.path().join("full-recording.mcap");
     let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))?;

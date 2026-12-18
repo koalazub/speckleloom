@@ -68,7 +68,10 @@ fn source_stamp(metadata: &fs::Metadata) -> Result<SourceStamp, ClipError> {
 }
 
 fn parent_directory(path: &Path) -> &Path {
-    match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         Some(parent) => parent,
         None => Path::new("."),
     }

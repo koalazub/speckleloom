@@ -135,7 +135,8 @@ impl EventFilterPipeline {
                         Ok(width) => width,
                         Err(_) => return Err(FilterError::SensorGeometryOutOfBounds),
                     };
-                    self.temporal.apply_refractory(events, width, refractory_us)?;
+                    self.temporal
+                        .apply_refractory(events, width, refractory_us)?;
                 }
                 FilterSpec::SpatiotemporalNeighbor {
                     time_window_us,
@@ -193,8 +194,8 @@ mod tests {
     }
 
     #[test]
-    fn temporal_spatial_and_polarity_filters_preserve_stage_counts(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn temporal_spatial_and_polarity_filters_preserve_stage_counts()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut pipeline = pipeline(vec![
             FilterSpec::TemporalRange {
                 start_us: 10,
@@ -232,8 +233,8 @@ mod tests {
     }
 
     #[test]
-    fn refractory_filters_per_pixel_and_advances_state_with_rejected_events(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn refractory_filters_per_pixel_and_advances_state_with_rejected_events()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut pipeline = pipeline(vec![FilterSpec::PerPixelRefractory { refractory_us: 10 }])?;
         let mut first = vec![
             event(0, 1, 1, true),
@@ -252,8 +253,8 @@ mod tests {
     }
 
     #[test]
-    fn neighbor_filter_requires_nearby_events_and_excludes_same_timestamp(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn neighbor_filter_requires_nearby_events_and_excludes_same_timestamp()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut pipeline = pipeline(vec![FilterSpec::SpatiotemporalNeighbor {
             time_window_us: 10,
             radius_px: 1,
@@ -272,8 +273,8 @@ mod tests {
     }
 
     #[test]
-    fn seek_and_generation_changes_reset_temporal_state(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn seek_and_generation_changes_reset_temporal_state() -> Result<(), Box<dyn std::error::Error>>
+    {
         let mut pipeline = pipeline(vec![FilterSpec::PerPixelRefractory { refractory_us: 50 }])?;
         let mut events = vec![event(100, 0, 0, true)];
         assert_eq!(pipeline.apply(&mut events, 1, false)?.retained_count, 1);
@@ -287,8 +288,8 @@ mod tests {
     }
 
     #[test]
-    fn configure_rejects_duplicate_kinds_and_oversized_roi(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn configure_rejects_duplicate_kinds_and_oversized_roi()
+    -> Result<(), Box<dyn std::error::Error>> {
         let Err(duplicate_error) = EventFilterPipeline::try_new(
             4,
             3,
@@ -326,8 +327,8 @@ mod tests {
     }
 
     #[test]
-    fn combined_temporal_filters_keep_independent_state(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn combined_temporal_filters_keep_independent_state() -> Result<(), Box<dyn std::error::Error>>
+    {
         let mut pipeline = pipeline(vec![
             FilterSpec::PerPixelRefractory { refractory_us: 5 },
             FilterSpec::SpatiotemporalNeighbor {
@@ -349,8 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_rejects_events_outside_sensor_geometry(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn apply_rejects_events_outside_sensor_geometry() -> Result<(), Box<dyn std::error::Error>> {
         let mut pipeline = pipeline(Vec::new())?;
         let mut events = vec![event(10, 3, 2, true), event(20, 4, 2, true)];
         let error = match pipeline.apply(&mut events, 1, false) {

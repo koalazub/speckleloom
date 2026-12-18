@@ -313,26 +313,21 @@ pub(crate) fn render_calibration_section(
     let notice = state
         .notice
         .clone()
-        .or_else(|| {
-            state
-                .candidate_error
-                .clone()
-                .map(NeedleNotice::warning)
-        })
+        .or_else(|| state.candidate_error.clone().map(NeedleNotice::warning))
         .map(|notice| {
-        let color = notice_color(notice.tone, p);
-        div()
-            .id("needle-calibration-notice")
-            .debug_selector(|| "needle-calibration-notice".to_owned())
-            .role(Role::Status)
-            .w_full()
-            .min_w_0()
-            .whitespace_normal()
-            .text_size(rems(ui_design::CAPTION_TEXT_REM))
-            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-            .text_color(rgb(color))
-            .child(notice.message)
-    });
+            let color = notice_color(notice.tone, p);
+            div()
+                .id("needle-calibration-notice")
+                .debug_selector(|| "needle-calibration-notice".to_owned())
+                .role(Role::Status)
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                .text_color(rgb(color))
+                .child(notice.message)
+        });
 
     div()
         .id("needle-calibration-panel")

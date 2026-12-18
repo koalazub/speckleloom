@@ -1808,7 +1808,9 @@ impl Supervisor {
                     });
                     if transition.is_err() {
                         if let Err(error) = self.stop_hot_pixel_baseline() {
-                            eprintln!("calibrated recording baseline rollback stop failed: {error}");
+                            eprintln!(
+                                "calibrated recording baseline rollback stop failed: {error}"
+                            );
                         }
                         return CalibratedRecordingAdvance::Waiting;
                     }

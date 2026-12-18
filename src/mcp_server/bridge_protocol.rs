@@ -101,7 +101,10 @@ impl std::fmt::Display for BridgeError {
             ),
             Self::Io { operation, source } => write!(formatter, "{operation} failed: {source}"),
             Self::TimedOut { timeout, .. } => {
-                write!(formatter, "agent bridge request timed out after {timeout:?}")
+                write!(
+                    formatter,
+                    "agent bridge request timed out after {timeout:?}"
+                )
             }
             Self::Reported(message) => formatter.write_str(message),
             Self::Protocol { context } => formatter.write_str(context),
@@ -118,9 +121,7 @@ impl std::error::Error for BridgeError {
             Self::ProtocolSource { source, .. } => {
                 Some(source.as_ref() as &(dyn std::error::Error + 'static))
             }
-            Self::SocketPathNotConfigured
-            | Self::Reported(_)
-            | Self::Protocol { .. } => None,
+            Self::SocketPathNotConfigured | Self::Reported(_) | Self::Protocol { .. } => None,
         }
     }
 }

@@ -754,7 +754,8 @@ mod tests {
         set_cloexec(descriptor, CloseOnExec::Disabled).expect("unix lifecycle test operation");
         let disabled = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
         assert_eq!(disabled & libc::FD_CLOEXEC, 0);
-        file.write_all(b"fixture").expect("unix lifecycle test operation");
+        file.write_all(b"fixture")
+            .expect("unix lifecycle test operation");
     }
 
     #[test]
@@ -822,26 +823,50 @@ mod tests {
     #[test]
     fn nonblocking_descriptor_helpers_preserve_mode_and_transfer_bytes() {
         let (reader, writer) = super::pipe_pair().expect("unix lifecycle test operation");
-        set_nonblocking(reader.as_raw_fd(), NonBlocking::Enabled).expect("unix lifecycle test operation");
-        set_nonblocking(writer.as_raw_fd(), NonBlocking::Enabled).expect("unix lifecycle test operation");
+        set_nonblocking(reader.as_raw_fd(), NonBlocking::Enabled)
+            .expect("unix lifecycle test operation");
+        set_nonblocking(writer.as_raw_fd(), NonBlocking::Enabled)
+            .expect("unix lifecycle test operation");
         let mut buffer = [0_u8; 1];
         let empty = read_descriptor(reader.as_raw_fd(), &mut buffer).unwrap_err();
         assert_eq!(empty.kind(), std::io::ErrorKind::WouldBlock);
-        set_nonblocking(reader.as_raw_fd(), NonBlocking::Disabled).expect("unix lifecycle test operation");
-        set_nonblocking(writer.as_raw_fd(), NonBlocking::Disabled).expect("unix lifecycle test operation");
-        assert_eq!(write_descriptor(writer.as_raw_fd(), b"x").expect("unix lifecycle test operation"), 1);
-        assert_eq!(read_descriptor(reader.as_raw_fd(), &mut buffer).expect("unix lifecycle test operation"), 1);
+        set_nonblocking(reader.as_raw_fd(), NonBlocking::Disabled)
+            .expect("unix lifecycle test operation");
+        set_nonblocking(writer.as_raw_fd(), NonBlocking::Disabled)
+            .expect("unix lifecycle test operation");
+        assert_eq!(
+            write_descriptor(writer.as_raw_fd(), b"x").expect("unix lifecycle test operation"),
+            1
+        );
+        assert_eq!(
+            read_descriptor(reader.as_raw_fd(), &mut buffer)
+                .expect("unix lifecycle test operation"),
+            1
+        );
         assert_eq!(buffer, [b'x']);
-        assert_eq!(write_descriptor(writer.as_raw_fd(), b"").expect("unix lifecycle test operation"), 0);
+        assert_eq!(
+            write_descriptor(writer.as_raw_fd(), b"").expect("unix lifecycle test operation"),
+            0
+        );
     }
 
     #[test]
     fn typed_signal_set_tracks_configured_signals() {
         let mut set = super::signals::SignalSet::empty();
-        assert!(!set.contains(super::signals::Signal::Interrupt).expect("unix lifecycle test operation"));
-        set.add(super::signals::Signal::Interrupt).expect("unix lifecycle test operation");
-        assert!(set.contains(super::signals::Signal::Interrupt).expect("unix lifecycle test operation"));
-        assert!(!set.contains(super::signals::Signal::User1).expect("unix lifecycle test operation"));
+        assert!(
+            !set.contains(super::signals::Signal::Interrupt)
+                .expect("unix lifecycle test operation")
+        );
+        set.add(super::signals::Signal::Interrupt)
+            .expect("unix lifecycle test operation");
+        assert!(
+            set.contains(super::signals::Signal::Interrupt)
+                .expect("unix lifecycle test operation")
+        );
+        assert!(
+            !set.contains(super::signals::Signal::User1)
+                .expect("unix lifecycle test operation")
+        );
         assert_eq!(
             super::signals::Signal::from_number(libc::SIGUSR1),
             Some(super::signals::Signal::User1)

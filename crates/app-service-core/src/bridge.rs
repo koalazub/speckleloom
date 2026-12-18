@@ -288,9 +288,10 @@ impl BridgeToolKind {
             }
             Self::Write(ServiceCommand::StartRecording) => {
                 let parsed_destination = match destination {
-                    Some(value) => Some(RecordingDestination::new(value).map_err(|source| {
-                        BridgeIntentError::InvalidDestination { source }
-                    })?),
+                    Some(value) => Some(
+                        RecordingDestination::new(value)
+                            .map_err(|source| BridgeIntentError::InvalidDestination { source })?,
+                    ),
                     None => None,
                 };
                 Ok(BridgeToolCall::Command {

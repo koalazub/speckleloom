@@ -444,14 +444,8 @@ fn spawn_in_child_process_group(command: &mut Command) -> std::io::Result<Child>
 
 #[derive(Debug)]
 enum ChildSignalError {
-    InvalidPid {
-        pid: u32,
-        source: std::io::Error,
-    },
-    Signal {
-        pid: u32,
-        source: std::io::Error,
-    },
+    InvalidPid { pid: u32, source: std::io::Error },
+    Signal { pid: u32, source: std::io::Error },
 }
 
 impl std::fmt::Display for ChildSignalError {
@@ -479,14 +473,10 @@ impl std::error::Error for ChildSignalError {
 }
 
 fn signal_child_pid(pid: u32) -> Result<(), ChildSignalError> {
-    let group = ProcessGroupId::from_child_id(pid).map_err(|source| ChildSignalError::InvalidPid {
-        pid,
-        source,
-    })?;
-    signal_process_group(group, Signal::Kill).map_err(|source| ChildSignalError::Signal {
-        pid,
-        source,
-    })
+    let group = ProcessGroupId::from_child_id(pid)
+        .map_err(|source| ChildSignalError::InvalidPid { pid, source })?;
+    signal_process_group(group, Signal::Kill)
+        .map_err(|source| ChildSignalError::Signal { pid, source })
 }
 
 fn lock_child_pid(child_pid: &Mutex<Option<u32>>) -> MutexGuard<'_, Option<u32>> {
@@ -530,10 +520,7 @@ pub(crate) fn hex_binary() -> PathBuf {
 #[derive(Debug)]
 enum TranscriptReadError {
     Io(std::io::Error),
-    CountOutOfBounds {
-        read: usize,
-        capacity: usize,
-    },
+    CountOutOfBounds { read: usize, capacity: usize },
 }
 
 impl std::fmt::Display for TranscriptReadError {
@@ -561,9 +548,7 @@ fn read_bounded_transcript(stdout: &mut ChildStdout) -> Result<Vec<u8>, Transcri
     let mut transcript = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
-        let read = stdout
-            .read(&mut chunk)
-            .map_err(TranscriptReadError::Io)?;
+        let read = stdout.read(&mut chunk).map_err(TranscriptReadError::Io)?;
         if read == 0 {
             break;
         }

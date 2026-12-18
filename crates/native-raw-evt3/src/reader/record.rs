@@ -114,7 +114,8 @@ pub(super) fn read_header(
             "container creation timestamp is zero".into(),
         ));
     }
-    let session_id = array_at::<16>(&fixed, 36).ok_or_else(|| invalid("file header is truncated"))?;
+    let session_id =
+        array_at::<16>(&fixed, 36).ok_or_else(|| invalid("file header is truncated"))?;
     if session_id == [0u8; 16] {
         return Err(RawEvt3Error::InvalidContainer(
             "container session identity is zero".into(),
@@ -364,16 +365,18 @@ fn parse_block(
     if reserved != 0 {
         return Ok(block_issue("reserved field is nonzero"));
     }
-    let payload_bytes =
-        match (usize::try_from(payload_length), body_bytes.checked_sub(BLOCK_BODY_BYTES)) {
-            (Ok(value), Some(expected)) if value == expected => value,
-            _ => {
-                return Ok(ParsedRecord::Issue(RecoveryIssue::InvalidRecordLength {
-                    offset_bytes: offset,
-                    body_bytes: body_length,
-                }));
-            }
-        };
+    let payload_bytes = match (
+        usize::try_from(payload_length),
+        body_bytes.checked_sub(BLOCK_BODY_BYTES),
+    ) {
+        (Ok(value), Some(expected)) if value == expected => value,
+        _ => {
+            return Ok(ParsedRecord::Issue(RecoveryIssue::InvalidRecordLength {
+                offset_bytes: offset,
+                body_bytes: body_length,
+            }));
+        }
+    };
     if payload_bytes == 0 || payload_bytes > MAX_BLOCK_PAYLOAD_BYTES || payload_bytes % 2 != 0 {
         return Ok(ParsedRecord::Issue(RecoveryIssue::InvalidRecordLength {
             offset_bytes: offset,
@@ -611,8 +614,9 @@ fn decode_attachments(body: &[u8], offset: u64) -> Result<Vec<RawEvt3Attachment>
         let Some(flags) = u16_at(header, 2) else {
             return Err(field_issue("attachment entry header is truncated"));
         };
-        let name_length =
-            usize::from(u16_at(header, 4).ok_or_else(|| field_issue("attachment entry header is truncated"))?);
+        let name_length = usize::from(
+            u16_at(header, 4).ok_or_else(|| field_issue("attachment entry header is truncated"))?,
+        );
         let Some(reserved) = u16_at(header, 6) else {
             return Err(field_issue("attachment entry header is truncated"));
         };

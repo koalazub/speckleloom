@@ -115,8 +115,7 @@ pub(super) fn finish_recording(
         }
     }
     let (completed_path, poison) = {
-        let (stats, poison) =
-            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+        let (stats, poison) = lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let raw_phase = stats.recording.raw.phase();
         let remove =
             stats.recording.derived.is_complete() || raw_phase == RawTrialPhase::Incomplete;
@@ -134,13 +133,9 @@ pub(super) fn finish_recording(
     }
 }
 
-fn cleanup_irrecoverable_piezo_spool(
-    stats: &Arc<Mutex<StreamStats>>,
-    bus: &OutputBus,
-) {
+fn cleanup_irrecoverable_piezo_spool(stats: &Arc<Mutex<StreamStats>>, bus: &OutputBus) {
     let (path, poison) = {
-        let (stats, poison) =
-            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+        let (stats, poison) = lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let raw_phase = stats.recording.raw.phase();
         let remove =
             stats.recording.derived.is_complete() || raw_phase == RawTrialPhase::Incomplete;
@@ -370,11 +365,7 @@ pub(super) fn recorder_worker(
                             spool_failure = Some(failure);
                             queue.request_raw_fatal_failure(error);
                             if let Err(cleanup_error) = remove_piezo_spool(&path) {
-                                publish_error(
-                                    &bus,
-                                    DiagnosticCategory::PiezoSpool,
-                                    &cleanup_error,
-                                );
+                                publish_error(&bus, DiagnosticCategory::PiezoSpool, &cleanup_error);
                             }
                             drop(configuration);
                             drop(path);
@@ -847,10 +838,8 @@ impl RecordingStart<'_> {
     ) -> Result<(), RecordingStartFailure> {
         let admission = (|| {
             let (phase, poison) = {
-                let (stats, poison) = lock_stream_stats_observable(
-                    self.stats,
-                    MutexScope::RecordingStats,
-                );
+                let (stats, poison) =
+                    lock_stream_stats_observable(self.stats, MutexScope::RecordingStats);
                 (stats.recording.phase(), poison)
             };
             if let Some(poison) = poison {
@@ -960,11 +949,7 @@ impl RecordingStart<'_> {
                 Err(error) => {
                     drop(reservation);
                     if let Err(cleanup_error) = remove_piezo_spool(path) {
-                        publish_error(
-                            self.bus,
-                            DiagnosticCategory::PiezoSpool,
-                            &cleanup_error,
-                        );
+                        publish_error(self.bus, DiagnosticCategory::PiezoSpool, &cleanup_error);
                     }
                     return Err(RecordingStartFailure::new(
                         RecordingStartFailureKind::RawEvidence,
@@ -986,11 +971,7 @@ impl RecordingStart<'_> {
                     let report = stop.finish();
                     apply_raw_stop(&report, self.stats, self.bus);
                     if let Err(cleanup_error) = remove_piezo_spool(path) {
-                        publish_error(
-                            self.bus,
-                            DiagnosticCategory::PiezoSpool,
-                            &cleanup_error,
-                        );
+                        publish_error(self.bus, DiagnosticCategory::PiezoSpool, &cleanup_error);
                     }
                     return Err(RecordingStartFailure::new(
                         RecordingStartFailureKind::RawEvidence,
@@ -1009,11 +990,7 @@ impl RecordingStart<'_> {
                 let report = stop.finish();
                 apply_raw_stop(&report, self.stats, self.bus);
                 if let Err(cleanup_error) = remove_piezo_spool(path) {
-                    publish_error(
-                        self.bus,
-                        DiagnosticCategory::PiezoSpool,
-                        &cleanup_error,
-                    );
+                    publish_error(self.bus, DiagnosticCategory::PiezoSpool, &cleanup_error);
                 }
                 return Err(RecordingStartFailure::new(
                     RecordingStartFailureKind::RawEvidence,
@@ -1044,11 +1021,7 @@ impl RecordingStart<'_> {
                 let report = stop.finish();
                 apply_raw_stop(&report, self.stats, self.bus);
                 if let Err(cleanup_error) = remove_piezo_spool(path) {
-                    publish_error(
-                        self.bus,
-                        DiagnosticCategory::PiezoSpool,
-                        &cleanup_error,
-                    );
+                    publish_error(self.bus, DiagnosticCategory::PiezoSpool, &cleanup_error);
                 }
                 return Err(RecordingStartFailure::new(
                     RecordingStartFailureKind::DerivedStart,

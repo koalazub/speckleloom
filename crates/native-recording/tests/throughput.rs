@@ -223,199 +223,182 @@ fn readback(
                 raw_file_bytes += count as u64;
                 reader.notify_read(count);
             }
-            LinearReadEvent::Record { opcode, data } => {
-                match mcap::parse_record(opcode, data)? {
-                    Record::Channel(channel) => {
-                        channels.insert(channel.id, channel.topic);
-                    }
-                    Record::Message { header, data } => {
-                        let data: &[u8] = data.as_ref();
-                        let topic = channels.get(&header.channel_id).ok_or_else(|| {
-                            invalid_data(format!(
-                                "missing channel topic for channel {}",
-                                header.channel_id
-                            ))
-                        })?;
-                        match topic.as_str() {
-                            "/events" => {
-                                let (count, body) = payload_header(data, b"EVB1")?;
-                                let Some((base_bytes, records_data)) =
-                                    body.split_first_chunk::<8>()
-                                else {
-                                    return Err(invalid_data(
-                                        "event payload is missing its eight-byte base timestamp",
-                                    )
-                                    .into());
-                                };
-                                let base = u64::from_le_bytes(*base_bytes);
-                                let (records, remainder) = records_data.as_chunks::<10>();
-                                if !remainder.is_empty() || records.len() != count {
-                                    return Err(invalid_data(format!(
+            LinearReadEvent::Record { opcode, data } => match mcap::parse_record(opcode, data)? {
+                Record::Channel(channel) => {
+                    channels.insert(channel.id, channel.topic);
+                }
+                Record::Message { header, data } => {
+                    let data: &[u8] = data.as_ref();
+                    let topic = channels.get(&header.channel_id).ok_or_else(|| {
+                        invalid_data(format!(
+                            "missing channel topic for channel {}",
+                            header.channel_id
+                        ))
+                    })?;
+                    match topic.as_str() {
+                        "/events" => {
+                            let (count, body) = payload_header(data, b"EVB1")?;
+                            let Some((base_bytes, records_data)) = body.split_first_chunk::<8>()
+                            else {
+                                return Err(invalid_data(
+                                    "event payload is missing its eight-byte base timestamp",
+                                )
+                                .into());
+                            };
+                            let base = u64::from_le_bytes(*base_bytes);
+                            let (records, remainder) = records_data.as_chunks::<10>();
+                            if !remainder.is_empty() || records.len() != count {
+                                return Err(invalid_data(format!(
                                         "event payload expected {count} ten-byte records, found {} records and {} trailing bytes",
                                         records.len(),
                                         remainder.len()
                                     ))
                                     .into());
-                                }
-                                for record in records {
-                                    let [
-                                        delta0,
-                                        delta1,
-                                        delta2,
-                                        delta3,
-                                        x0,
-                                        x1,
-                                        y0,
-                                        y1,
-                                        on,
-                                        reserved,
-                                    ] = *record;
-                                    assert!(on <= 1);
-                                    assert_eq!(reserved, 0);
-                                    let actual = NativeEvent {
-                                        t_us: base
-                                            + u64::from(u32::from_le_bytes([
-                                                delta0, delta1, delta2, delta3,
-                                            ])),
-                                        x: u16::from_le_bytes([x0, x1]),
-                                        y: u16::from_le_bytes([y0, y1]),
-                                        on: on == 1,
-                                    };
-                                    assert_eq!(actual, event(event_count));
-                                    let [on_count, off_count, _rising_count] = expected_rates
-                                        .entry(actual.t_us / 10_000)
-                                        .or_default();
-                                    if actual.on {
-                                        *on_count += 1;
-                                    } else {
-                                        *off_count += 1;
-                                    }
-                                    event_fingerprint.event(&actual);
-                                    event_count += 1;
-                                }
                             }
-                            "/triggers" => {
-                                let (count, body) = payload_header(data, b"TRG1")?;
-                                let (records, remainder) = body.as_chunks::<10>();
-                                if !remainder.is_empty() || records.len() != count {
-                                    return Err(invalid_data(format!(
+                            for record in records {
+                                let [delta0, delta1, delta2, delta3, x0, x1, y0, y1, on, reserved] =
+                                    *record;
+                                assert!(on <= 1);
+                                assert_eq!(reserved, 0);
+                                let actual = NativeEvent {
+                                    t_us: base
+                                        + u64::from(u32::from_le_bytes([
+                                            delta0, delta1, delta2, delta3,
+                                        ])),
+                                    x: u16::from_le_bytes([x0, x1]),
+                                    y: u16::from_le_bytes([y0, y1]),
+                                    on: on == 1,
+                                };
+                                assert_eq!(actual, event(event_count));
+                                let [on_count, off_count, _rising_count] =
+                                    expected_rates.entry(actual.t_us / 10_000).or_default();
+                                if actual.on {
+                                    *on_count += 1;
+                                } else {
+                                    *off_count += 1;
+                                }
+                                event_fingerprint.event(&actual);
+                                event_count += 1;
+                            }
+                        }
+                        "/triggers" => {
+                            let (count, body) = payload_header(data, b"TRG1")?;
+                            let (records, remainder) = body.as_chunks::<10>();
+                            if !remainder.is_empty() || records.len() != count {
+                                return Err(invalid_data(format!(
                                         "trigger payload expected {count} ten-byte records, found {} records and {} trailing bytes",
                                         records.len(),
                                         remainder.len()
                                     ))
                                     .into());
-                                }
-                                for record in records {
-                                    let [t0, t1, t2, t3, t4, t5, t6, t7, id, rising] = *record;
-                                    assert!(rising <= 1);
-                                    let actual = NativeTrigger {
-                                        t_us: u64::from_le_bytes([t0, t1, t2, t3, t4, t5, t6, t7]),
-                                        id,
-                                        rising: rising == 1,
-                                    };
-                                    let expected = expected_triggers.get(trigger_count).ok_or_else(|| {
+                            }
+                            for record in records {
+                                let [t0, t1, t2, t3, t4, t5, t6, t7, id, rising] = *record;
+                                assert!(rising <= 1);
+                                let actual = NativeTrigger {
+                                    t_us: u64::from_le_bytes([t0, t1, t2, t3, t4, t5, t6, t7]),
+                                    id,
+                                    rising: rising == 1,
+                                };
+                                let expected = expected_triggers.get(trigger_count).ok_or_else(|| {
                                         invalid_data(format!(
                                             "recorded trigger {trigger_count} exceeds expected trigger count {}",
                                             expected_triggers.len()
                                         ))
                                     })?;
-                                    assert_eq!(&actual, expected);
-                                    let [_on_count, _off_count, rising_count] = expected_rates
-                                        .entry(actual.t_us / 10_000)
-                                        .or_default();
-                                    *rising_count += u64::from(actual.rising);
-                                    trigger_fingerprint.trigger(&actual);
-                                    trigger_count += 1;
-                                }
+                                assert_eq!(&actual, expected);
+                                let [_on_count, _off_count, rising_count] =
+                                    expected_rates.entry(actual.t_us / 10_000).or_default();
+                                *rising_count += u64::from(actual.rising);
+                                trigger_fingerprint.trigger(&actual);
+                                trigger_count += 1;
                             }
-                            "/dsp/rates" => {
-                                let (count, body) = payload_header(data, b"RTE1")?;
-                                assert!((1..=4096).contains(&count));
-                                let expected_bytes = count.checked_mul(24).ok_or_else(|| {
-                                    invalid_data("rate payload byte length overflows")
-                                })?;
-                                if body.len() != expected_bytes {
-                                    return Err(invalid_data(format!(
-                                        "rate payload expected {expected_bytes} row bytes, found {}",
-                                        body.len()
-                                    ))
-                                    .into());
-                                }
-                                let (rows, remainder) = body.as_chunks::<24>();
-                                if !remainder.is_empty() || rows.len() != count {
-                                    return Err(invalid_data(format!(
+                        }
+                        "/dsp/rates" => {
+                            let (count, body) = payload_header(data, b"RTE1")?;
+                            assert!((1..=4096).contains(&count));
+                            let expected_bytes = count.checked_mul(24).ok_or_else(|| {
+                                invalid_data("rate payload byte length overflows")
+                            })?;
+                            if body.len() != expected_bytes {
+                                return Err(invalid_data(format!(
+                                    "rate payload expected {expected_bytes} row bytes, found {}",
+                                    body.len()
+                                ))
+                                .into());
+                            }
+                            let (rows, remainder) = body.as_chunks::<24>();
+                            if !remainder.is_empty() || rows.len() != count {
+                                return Err(invalid_data(format!(
                                         "rate payload expected {count} 24-byte rows, found {} rows and {} trailing bytes",
                                         rows.len(),
                                         remainder.len()
                                     ))
                                     .into());
-                                }
-                                for row in rows {
-                                    let row = row.as_slice();
-                                    let center = u64::from_le_bytes(read_array::<8>(row, 0)?);
-                                    let values = vec![
-                                        f32::from_le_bytes(read_array::<4>(row, 8)?),
-                                        f32::from_le_bytes(read_array::<4>(row, 12)?),
-                                        f32::from_le_bytes(read_array::<4>(row, 16)?),
-                                        f32::from_le_bytes(read_array::<4>(row, 20)?),
-                                    ];
-                                    actual_rates.push((center, values));
-                                }
                             }
-                            topic => {
-                                return Err(invalid_data(format!(
-                                    "unexpected native sensor topic {topic}"
-                                ))
-                                .into());
+                            for row in rows {
+                                let row = row.as_slice();
+                                let center = u64::from_le_bytes(read_array::<8>(row, 0)?);
+                                let values = vec![
+                                    f32::from_le_bytes(read_array::<4>(row, 8)?),
+                                    f32::from_le_bytes(read_array::<4>(row, 12)?),
+                                    f32::from_le_bytes(read_array::<4>(row, 16)?),
+                                    f32::from_le_bytes(read_array::<4>(row, 20)?),
+                                ];
+                                actual_rates.push((center, values));
                             }
                         }
+                        topic => {
+                            return Err(invalid_data(format!(
+                                "unexpected native sensor topic {topic}"
+                            ))
+                            .into());
+                        }
                     }
-                    Record::Attachment { crc, .. } => {
-                        assert_ne!(crc, 0);
-                        validated_attachment_count += 1;
-                    }
-                    Record::DataEnd(end) => data_crc_present = end.data_section_crc != 0,
-                    Record::Metadata(metadata) if metadata.name == "run_stats" => {
-                        let derived_rate_error = metadata
-                            .metadata
-                            .get("derived_rate_error")
-                            .ok_or_else(|| {
-                                invalid_data("run_stats metadata is missing derived_rate_error")
-                            })?;
-                        assert_eq!(derived_rate_error, "");
-                        let published = metadata
-                            .metadata
-                            .get("derived_rate_published_events")
-                            .ok_or_else(|| {
-                                invalid_data(
-                                    "run_stats metadata is missing derived_rate_published_events",
-                                )
-                            })?;
-                        assert_eq!(published, &event_count.to_string());
-                        let skipped = metadata
-                            .metadata
-                            .get("derived_rate_skipped_events")
-                            .ok_or_else(|| {
-                                invalid_data(
-                                    "run_stats metadata is missing derived_rate_skipped_events",
-                                )
-                            })?;
-                        assert_eq!(skipped, "0");
-                        let stranded = metadata
-                            .metadata
-                            .get("derived_rate_stranded_events")
-                            .ok_or_else(|| {
-                                invalid_data(
-                                    "run_stats metadata is missing derived_rate_stranded_events",
-                                )
-                            })?;
-                        assert_eq!(stranded, "0");
-                        rate_metadata_verified = true;
-                    }
-                    Record::Footer(footer) => summary_crc_present = footer.summary_crc != 0,
-                    _ => {}
                 }
-            }
+                Record::Attachment { crc, .. } => {
+                    assert_ne!(crc, 0);
+                    validated_attachment_count += 1;
+                }
+                Record::DataEnd(end) => data_crc_present = end.data_section_crc != 0,
+                Record::Metadata(metadata) if metadata.name == "run_stats" => {
+                    let derived_rate_error =
+                        metadata.metadata.get("derived_rate_error").ok_or_else(|| {
+                            invalid_data("run_stats metadata is missing derived_rate_error")
+                        })?;
+                    assert_eq!(derived_rate_error, "");
+                    let published = metadata
+                        .metadata
+                        .get("derived_rate_published_events")
+                        .ok_or_else(|| {
+                            invalid_data(
+                                "run_stats metadata is missing derived_rate_published_events",
+                            )
+                        })?;
+                    assert_eq!(published, &event_count.to_string());
+                    let skipped = metadata
+                        .metadata
+                        .get("derived_rate_skipped_events")
+                        .ok_or_else(|| {
+                            invalid_data(
+                                "run_stats metadata is missing derived_rate_skipped_events",
+                            )
+                        })?;
+                    assert_eq!(skipped, "0");
+                    let stranded = metadata
+                        .metadata
+                        .get("derived_rate_stranded_events")
+                        .ok_or_else(|| {
+                            invalid_data(
+                                "run_stats metadata is missing derived_rate_stranded_events",
+                            )
+                        })?;
+                    assert_eq!(stranded, "0");
+                    rate_metadata_verified = true;
+                }
+                Record::Footer(footer) => summary_crc_present = footer.summary_crc != 0,
+                _ => {}
+            },
         }
     }
     assert!(data_crc_present && summary_crc_present);
@@ -476,10 +459,7 @@ fn json_object(fields: Vec<(&str, String)>) -> String {
 }
 
 fn write_artifact(path: &Path, contents: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     writeln!(file, "{contents}")?;
     file.sync_all()?;
     Ok(())
@@ -605,9 +585,7 @@ fn measure(
     );
     submit_ns.sort_unstable();
     let percentile = |percent: usize| -> Result<usize, Box<dyn std::error::Error>> {
-        let index = (submit_ns.len() * percent)
-            .div_ceil(100)
-            .saturating_sub(1);
+        let index = (submit_ns.len() * percent).div_ceil(100).saturating_sub(1);
         let Some(value) = submit_ns.get(index).copied() else {
             return Err(invalid_data("submit latency samples are empty").into());
         };
@@ -778,8 +756,8 @@ fn measure(
 }
 
 #[test]
-fn native_recording_software_throughput_retains_stage_costs_and_crc_readback(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn native_recording_software_throughput_retains_stage_costs_and_crc_readback()
+-> Result<(), Box<dyn std::error::Error>> {
     let temporary = tempfile::tempdir()?;
     let root = match std::env::var_os("NATIVE_RECORDING_THROUGHPUT_DIR") {
         Some(directory) => PathBuf::from(directory),

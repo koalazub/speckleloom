@@ -403,7 +403,9 @@ mod tests {
             Some("10000")
         );
         assert_eq!(
-            metadata.get("empty_rate_windows_omitted").map(String::as_str),
+            metadata
+                .get("empty_rate_windows_omitted")
+                .map(String::as_str),
             Some("0")
         );
         assert_eq!(
@@ -415,7 +417,9 @@ mod tests {
             Some("3")
         );
         assert_eq!(
-            metadata.get("derived_rate_published_events").map(String::as_str),
+            metadata
+                .get("derived_rate_published_events")
+                .map(String::as_str),
             Some("3")
         );
         assert_eq!(

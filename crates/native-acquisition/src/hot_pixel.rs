@@ -1014,8 +1014,9 @@ mod tests {
         };
         let error = super::HotPixelGeometryError::Overflow { source };
         assert_eq!(
-            std::error::Error::source(&error)
-                .and_then(|source| source.downcast_ref::<native_stream_types::SensorGeometryError>()),
+            std::error::Error::source(&error).and_then(|source| {
+                source.downcast_ref::<native_stream_types::SensorGeometryError>()
+            }),
             Some(&source)
         );
         assert!(error.to_string().contains("overflows"));

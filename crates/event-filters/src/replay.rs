@@ -306,8 +306,8 @@ mod tests {
     use native_stream_types::SensorGeometry;
 
     #[test]
-    fn shared_time_domain_preserves_half_open_bounds_and_selection_transitions(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn shared_time_domain_preserves_half_open_bounds_and_selection_transitions()
+    -> Result<(), Box<dyn std::error::Error>> {
         let range = SensorTimeRange::new(u64::MAX - 1, SENSOR_TIME_END_EXCLUSIVE_MAX)?;
         assert!(range.contains(u64::MAX));
         assert!(range.contains_boundary(SENSOR_TIME_END_EXCLUSIVE_MAX));
@@ -348,8 +348,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_filter_validation_enforces_replay_bounds_identity_and_byte_budget(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn shared_filter_validation_enforces_replay_bounds_identity_and_byte_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
         let geometry = SensorGeometry::new(1280, 720)?;
         let bounds = SensorTimeRange::new(100, 301)?;
         let temporal = FilterSpec::TemporalRange {

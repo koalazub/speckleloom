@@ -525,18 +525,19 @@ impl NativeRerun {
     #[cfg(test)]
     pub fn wait_for_samples(&self, count: u64, timeout: Duration) -> bool {
         let snapshot = self.status.lock_snapshot();
-        let (snapshot, _) = match self
-            .status
-            .changed
-            .wait_timeout_while(snapshot, timeout, |snapshot| {
-                snapshot.sampled_events < count && snapshot.phase != Phase::Failed
-            }) {
-            Ok(outcome) => outcome,
-            Err(poisoned) => {
-                eprintln!("native Rerun sample wait lock was poisoned: {poisoned}");
-                poisoned.into_inner()
-            }
-        };
+        let (snapshot, _) =
+            match self
+                .status
+                .changed
+                .wait_timeout_while(snapshot, timeout, |snapshot| {
+                    snapshot.sampled_events < count && snapshot.phase != Phase::Failed
+                }) {
+                Ok(outcome) => outcome,
+                Err(poisoned) => {
+                    eprintln!("native Rerun sample wait lock was poisoned: {poisoned}");
+                    poisoned.into_inner()
+                }
+            };
         snapshot.sampled_events >= count
     }
 
@@ -1876,7 +1877,9 @@ impl LogSink for NativeRrdSink {
                 eprintln!("native RRD writer lock was poisoned: {poisoned}");
                 let mut state = poisoned.into_inner();
                 state.reject("native RRD writer lock was poisoned".into());
-                return Err(SinkFlushError::failed("native RRD writer lock was poisoned"));
+                return Err(SinkFlushError::failed(
+                    "native RRD writer lock was poisoned",
+                ));
             }
         };
         if let Some(error) = state.state.failure() {
@@ -1938,10 +1941,7 @@ fn validate_rrd_footer(file: &mut File) -> Result<(), String> {
             return Err("RRD must contain exactly one footer entry".into());
         }
         let footer = StreamFooter::from_rrd_bytes(&footer)?;
-        let entry = footer
-            .entries
-            .first()
-            .ok_or("RRD footer has no entry")?;
+        let entry = footer.entries.first().ok_or("RRD footer has no entry")?;
         let span = entry.rrd_footer_byte_span_from_start_excluding_header;
         if span.len > MAX_RRD_FOOTER_BYTES
             || span.start
@@ -1970,7 +1970,10 @@ fn validate_rrd_footer(file: &mut File) -> Result<(), String> {
 }
 
 fn sync_rrd_directory(path: &Path) -> std::io::Result<()> {
-    let parent = match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    let parent = match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         Some(parent) => parent,
         None => Path::new("."),
     };
@@ -2110,7 +2113,11 @@ mod blueprint_layout {
             File::open(path).expect("native rerun test operation"),
         ))
         .expect("native rerun test operation");
-        read_messages(decoder.map(|message| message.expect("native rerun test operation")).collect())
+        read_messages(
+            decoder
+                .map(|message| message.expect("native rerun test operation"))
+                .collect(),
+        )
     }
 
     fn read_messages(messages: Vec<LogMsg>) -> LayoutReadback {
@@ -2134,7 +2141,8 @@ mod blueprint_layout {
             if store.kind() != re_log_types::StoreKind::Blueprint {
                 continue;
             }
-            let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).expect("native rerun test operation");
+            let chunk =
+                re_chunk::Chunk::from_arrow_msg(&arrow).expect("native rerun test operation");
             let entity = chunk.entity_path().to_string();
             if entity.starts_with("/container/") {
                 let kind = chunk
@@ -2308,7 +2316,8 @@ mod blueprint_layout {
     fn native_blueprint_opens_paused_on_overview_events_and_bounds_each_tab() {
         let directory = tempfile::tempdir().expect("native rerun test operation");
         let path = directory.path().join("native-blueprint-layout.rrd");
-        let session = NativeRerun::start_recording(path.clone(), 8, 8).expect("native rerun test operation");
+        let session =
+            NativeRerun::start_recording(path.clone(), 8, 8).expect("native rerun test operation");
         let snapshot = session.shutdown();
         assert_eq!(snapshot.recording_state, RecordingState::Finalized);
         assert_eq!(snapshot.phase, Phase::Disabled);
@@ -2556,7 +2565,8 @@ mod blueprint_layout {
     fn native_overview_activity_image_contains_lit_event_pixels() {
         let directory = tempfile::tempdir().expect("native rerun test operation");
         let path = directory.path().join("native-overview-pixels.rrd");
-        let session = NativeRerun::start_recording(path.clone(), 8, 8).expect("native rerun test operation");
+        let session =
+            NativeRerun::start_recording(path.clone(), 8, 8).expect("native rerun test operation");
         session.submit(super::tests::fixture_batch());
         assert!(session.wait_for_samples(3, Duration::from_secs(10)));
         let snapshot = session.shutdown();
@@ -2571,7 +2581,8 @@ mod blueprint_layout {
             let LogMsg::ArrowMsg(_, arrow) = message.expect("native rerun test operation") else {
                 continue;
             };
-            let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).expect("native rerun test operation");
+            let chunk =
+                re_chunk::Chunk::from_arrow_msg(&arrow).expect("native rerun test operation");
             let entity = chunk.entity_path().to_string();
             let lit = |buffer: &rerun::components::ImageBuffer| {
                 buffer.0.iter().filter(|value| **value != 0).count()

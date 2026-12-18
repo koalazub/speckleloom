@@ -2498,7 +2498,12 @@ mod tests {
             capture_protocol::wire::RecordingPhase::Idle,
             false,
         );
-        value.diagnostics.as_mut().expect("command state test operation").visualization.phase = Some(phase);
+        value
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .visualization
+            .phase = Some(phase);
         value
     }
 
@@ -2512,7 +2517,9 @@ mod tests {
             state.rerun_command_target(),
             Some((UiCommand::EnableRerun, true))
         );
-        state.request_rerun(true).expect("command state test operation");
+        state
+            .request_rerun(true)
+            .expect("command state test operation");
         assert!(!state.rerun_action_available());
         state.reconcile(&rerun_snapshot(61, VisualizationPhase::Connecting));
         assert!(!state.rerun_pending());
@@ -2521,7 +2528,9 @@ mod tests {
             state.rerun_command_target(),
             Some((UiCommand::DisableRerun, false))
         );
-        state.request_rerun(false).expect("command state test operation");
+        state
+            .request_rerun(false)
+            .expect("command state test operation");
         state.reconcile(&rerun_snapshot(61, VisualizationPhase::Disabled));
         assert!(!state.rerun_pending());
         assert_eq!(
@@ -2540,15 +2549,21 @@ mod tests {
         use capture_protocol::{UiCommand, wire::VisualizationPhase};
         let mut state = CommandState::default();
         let mut failed = rerun_snapshot(62, VisualizationPhase::Failed);
-        failed.diagnostics.as_mut().expect("command state test operation").visualization.error =
-            Some("viewer unavailable".into());
+        failed
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .visualization
+            .error = Some("viewer unavailable".into());
         state.reconcile(&failed);
         assert!(state.has_error());
         assert_eq!(
             state.rerun_command_target(),
             Some((UiCommand::EnableRerun, true))
         );
-        state.request_rerun(true).expect("command state test operation");
+        state
+            .request_rerun(true)
+            .expect("command state test operation");
         state.reconcile(&rerun_snapshot(61, VisualizationPhase::Connecting));
         assert!(state.rerun_pending());
         assert!(!state.rerun_action_available());
@@ -2566,7 +2581,9 @@ mod tests {
         use capture_protocol::wire::{RecordingPhase, VisualizationPhase};
         let mut state = CommandState::default();
         state.reconcile(&rerun_snapshot(63, VisualizationPhase::Disabled));
-        state.request_rerun(true).expect("command state test operation");
+        state
+            .request_rerun(true)
+            .expect("command state test operation");
         assert!(state.rerun_pending());
         assert!(!state.recording_pending());
         assert_eq!(state.recording_phase(), Some(RecordingPhase::Idle));
@@ -2585,13 +2602,20 @@ mod tests {
         let snapshot = snapshot(41, capture_protocol::wire::RecordingPhase::Idle, false);
         state.reconcile(&snapshot);
         assert_eq!(state.preview_paused(), Some(false));
-        state.request_preview(true).expect("command state test operation");
+        state
+            .request_preview(true)
+            .expect("command state test operation");
         assert!(state.preview_pending());
         assert_eq!(state.preview_paused(), Some(false));
         state.reject_preview("capture command queue is full");
         assert!(!state.preview_pending());
         assert_eq!(state.preview_paused(), Some(false));
-        assert!(state.message().expect("command state test operation").contains("rejected"));
+        assert!(
+            state
+                .message()
+                .expect("command state test operation")
+                .contains("rejected")
+        );
         assert!(state.has_error());
     }
 
@@ -2601,7 +2625,9 @@ mod tests {
         let mut state = CommandState::default();
         state.reconcile(&snapshot(45, RecordingPhase::Idle, false));
 
-        state.request_preview(true).expect("command state test operation");
+        state
+            .request_preview(true)
+            .expect("command state test operation");
         assert_eq!(
             state.request_preview(false),
             Err(CommandTransitionError::AlreadyPending)
@@ -2663,7 +2689,9 @@ mod tests {
             state.request_rerun(false),
             Err(CommandTransitionError::InvalidPhase)
         );
-        state.request_rerun(true).expect("command state test operation");
+        state
+            .request_rerun(true)
+            .expect("command state test operation");
         assert_eq!(
             state.request_rerun(true),
             Err(CommandTransitionError::AlreadyPending)
@@ -2677,7 +2705,9 @@ mod tests {
             state.request_rerun(true),
             Err(CommandTransitionError::InvalidPhase)
         );
-        state.request_rerun(false).expect("command state test operation");
+        state
+            .request_rerun(false)
+            .expect("command state test operation");
         assert!(state.rerun_pending());
     }
 
@@ -2720,7 +2750,9 @@ mod tests {
             capture_protocol::wire::RecordingPhase::Recording,
             true,
         ));
-        state.request_preview(false).expect("command state test operation");
+        state
+            .request_preview(false)
+            .expect("command state test operation");
         state.begin_source(Source::Synthetic);
         state.reconcile(&snapshot(
             1,
@@ -2755,12 +2787,27 @@ mod tests {
             .request_recording_stop("/scratch/current.mcap".into())
             .expect("command state test operation");
         let mut unrelated = snapshot(44, capture_protocol::wire::RecordingPhase::Completed, true);
-        unrelated.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/old.mcap".into());
+        unrelated
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording
+            .path = Some("/scratch/old.mcap".into());
         state.reconcile(&unrelated);
         assert!(state.recording_pending());
-        assert!(!state.message().expect("command state test operation").contains("finalized:"));
+        assert!(
+            !state
+                .message()
+                .expect("command state test operation")
+                .contains("finalized:")
+        );
         let mut current = snapshot(44, capture_protocol::wire::RecordingPhase::Completed, true);
-        current.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/current.mcap".into());
+        current
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording
+            .path = Some("/scratch/current.mcap".into());
         state.reconcile(&current);
         assert!(!state.recording_pending());
         assert_eq!(
@@ -2781,10 +2828,20 @@ mod tests {
             .request_recording_start("/scratch/active.mcap".into())
             .expect("command state test operation");
         let mut failed = snapshot(52, capture_protocol::wire::RecordingPhase::Failed, false);
-        failed.diagnostics.as_mut().expect("command state test operation").recording.error = Some("disk write failed".into());
+        failed
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording
+            .error = Some("disk write failed".into());
         state.reconcile(&failed);
         assert!(!state.recording_pending());
-        assert!(state.message().expect("command state test operation").contains("disk write failed"));
+        assert!(
+            state
+                .message()
+                .expect("command state test operation")
+                .contains("disk write failed")
+        );
         assert!(state.has_error());
         assert!(!state.recording_can_start());
         state.reconcile(&snapshot(
@@ -2792,7 +2849,12 @@ mod tests {
             capture_protocol::wire::RecordingPhase::Idle,
             false,
         ));
-        assert!(state.message().expect("command state test operation").contains("disk write failed"));
+        assert!(
+            state
+                .message()
+                .expect("command state test operation")
+                .contains("disk write failed")
+        );
     }
 
     #[test]
@@ -2815,8 +2877,12 @@ mod tests {
     fn explicit_idle_start_rejection_clears_only_the_matching_pending_start() {
         use capture_protocol::wire::{RecordingPhase, VisualizationPhase};
         let mut current = snapshot(91, RecordingPhase::Idle, false);
-        current.diagnostics.as_mut().expect("command state test operation").visualization.phase =
-            Some(VisualizationPhase::Connected);
+        current
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .visualization
+            .phase = Some(VisualizationPhase::Connected);
         current
             .diagnostics
             .as_mut()
@@ -2832,13 +2898,26 @@ mod tests {
         assert!(state.recording_pending());
 
         let mut rejected = current.clone();
-        let recording = &mut rejected.diagnostics.as_mut().expect("command state test operation").recording;
+        let recording = &mut rejected
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording;
         recording.path = Some("/scratch/other.mcap".into());
         recording.error = Some("live sensor update has no hardware-completion barrier".into());
         state.reconcile(&rejected);
         assert!(state.recording_pending());
-        rejected.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/active.mcap".into());
-        rejected.diagnostics.as_mut().expect("command state test operation").diagnostic_sequence += 1;
+        rejected
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording
+            .path = Some("/scratch/active.mcap".into());
+        rejected
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .diagnostic_sequence += 1;
         state.reconcile(&rejected);
         assert!(!state.recording_pending());
         assert!(state.recording_can_start());
@@ -2853,7 +2932,12 @@ mod tests {
                 .expect("command state test operation")
                 .contains("no hardware-completion barrier")
         );
-        assert!(!state.message().expect("command state test operation").contains("finalized"));
+        assert!(
+            !state
+                .message()
+                .expect("command state test operation")
+                .contains("finalized")
+        );
         assert_eq!(
             rejected
                 .diagnostics
@@ -2872,7 +2956,9 @@ mod tests {
         use capture_protocol::wire::{RecordingPhase, VisualizationPhase};
         let mut state = CommandState::default();
         state.reconcile(&snapshot(120, RecordingPhase::Idle, false));
-        state.request_preview(true).expect("command state test operation");
+        state
+            .request_preview(true)
+            .expect("command state test operation");
         let baseline = state
             .diagnostic_sequence()
             .expect("accepted diagnostics tag");
@@ -2902,8 +2988,12 @@ mod tests {
             .request_recording_start("/scratch/next.mcap".into())
             .expect("command state test operation");
         let mut stale_recording = snapshot(120, RecordingPhase::Recording, false);
-        stale_recording.diagnostics.as_mut().expect("command state test operation").recording.path =
-            Some("/scratch/next.mcap".into());
+        stale_recording
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording
+            .path = Some("/scratch/next.mcap".into());
         stale_recording
             .diagnostics
             .as_mut()
@@ -2915,12 +3005,19 @@ mod tests {
         assert!(state.recording_pending());
         assert_eq!(state.recording_phase(), Some(RecordingPhase::Idle));
         let mut started = snapshot(120, RecordingPhase::Recording, false);
-        started.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/next.mcap".into());
+        started
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording
+            .path = Some("/scratch/next.mcap".into());
         state.reconcile(&started);
         assert!(!state.recording_pending());
         assert_eq!(state.recording_active(), Some(true));
 
-        state.request_rerun(true).expect("command state test operation");
+        state
+            .request_rerun(true)
+            .expect("command state test operation");
         let mut stale_rerun = snapshot(120, RecordingPhase::Recording, false);
         stale_rerun
             .diagnostics
@@ -2951,7 +3048,11 @@ mod tests {
             .expect("command state test operation");
         let mut rejected = snapshot(130, RecordingPhase::Failed, false);
         {
-            let recording = &mut rejected.diagnostics.as_mut().expect("command state test operation").recording;
+            let recording = &mut rejected
+                .diagnostics
+                .as_mut()
+                .expect("command state test operation")
+                .recording;
             recording.path = Some("/scratch/rejected.mcap".into());
             recording.outcome = RecordingOutcome::Rejected;
             recording.error = Some("destination is not writable".into());
@@ -2968,7 +3069,11 @@ mod tests {
             .expect("command state test operation");
         let mut incomplete = snapshot(130, RecordingPhase::Failed, false);
         {
-            let recording = &mut incomplete.diagnostics.as_mut().expect("command state test operation").recording;
+            let recording = &mut incomplete
+                .diagnostics
+                .as_mut()
+                .expect("command state test operation")
+                .recording;
             recording.path = Some("/scratch/retry.mcap".into());
             recording.outcome = RecordingOutcome::FailedIncomplete;
             recording.error = Some("writer failed after admission".into());
@@ -3041,7 +3146,9 @@ mod tests {
         supervisor
             .command(UiCommand::PausePreview, String::new(), 0)
             .expect("command state test operation");
-        command_state.request_preview(true).expect("command state test operation");
+        command_state
+            .request_preview(true)
+            .expect("command state test operation");
         snapshot = wait_for_snapshot(
             &supervisor,
             &subscription,
@@ -3063,7 +3170,9 @@ mod tests {
         supervisor
             .command(UiCommand::ResumePreview, String::new(), 0)
             .expect("command state test operation");
-        command_state.request_preview(false).expect("command state test operation");
+        command_state
+            .request_preview(false)
+            .expect("command state test operation");
         snapshot = wait_for_snapshot(
             &supervisor,
             &subscription,
@@ -3158,7 +3267,9 @@ mod tests {
         let error = inactive_supervisor
             .command(UiCommand::PausePreview, String::new(), 0)
             .unwrap_err();
-        command_state.request_preview(true).expect("command state test operation");
+        command_state
+            .request_preview(true)
+            .expect("command state test operation");
         command_state.reject_preview(&error);
         assert_eq!(command_state.preview_paused(), Some(false));
         assert!(!command_state.preview_pending());
@@ -3323,12 +3434,20 @@ mod tests {
             .request_recording_start("/scratch/trial.mcap".into())
             .expect("command state test operation");
         let mut starting = snapshot(71, RecordingPhase::Recording, false);
-        starting.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/trial.evt3".into());
+        starting
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording
+            .path = Some("/scratch/trial.evt3".into());
         state.reconcile(&starting);
         assert!(!state.recording_pending());
         assert_eq!(state.recording_phase(), Some(RecordingPhase::Recording));
         assert!(
-            state.message().expect("command state test operation").contains("Recording to"),
+            state
+                .message()
+                .expect("command state test operation")
+                .contains("Recording to"),
             "{:?}",
             state.message()
         );
@@ -3338,7 +3457,11 @@ mod tests {
             .expect("command state test operation");
         let mut completed = snapshot(71, RecordingPhase::Completed, false);
         {
-            let recording = &mut completed.diagnostics.as_mut().expect("command state test operation").recording;
+            let recording = &mut completed
+                .diagnostics
+                .as_mut()
+                .expect("command state test operation")
+                .recording;
             recording.path = Some("/scratch/trial.evt3".into());
             recording.finalized = true;
             recording.outcome = RecordingOutcome::Completed;
@@ -3403,8 +3526,12 @@ mod tests {
         use capture_protocol::wire::RecordingPhase;
         let mut state = CommandState::default();
         state.reconcile(&snapshot(65, RecordingPhase::Idle, false));
-        state.request_preview(true).expect("command state test operation");
-        state.request_rerun(true).expect("command state test operation");
+        state
+            .request_preview(true)
+            .expect("command state test operation");
+        state
+            .request_rerun(true)
+            .expect("command state test operation");
 
         let preview_failure = ControlDeliveryFailure {
             command: UiCommand::PausePreview,
@@ -3544,7 +3671,11 @@ mod tests {
         state.begin_source(capture_protocol::Source::Synthetic);
         let mut live = snapshot(74, RecordingPhase::Recording, false);
         {
-            let recording = &mut live.diagnostics.as_mut().expect("command state test operation").recording;
+            let recording = &mut live
+                .diagnostics
+                .as_mut()
+                .expect("command state test operation")
+                .recording;
             recording.path = Some("/scratch/live.mcap".into());
             recording.error = Some("derived event MCAP: live MCAP write failed".into());
             recording.error_category = Some("recording_submit".into());
@@ -3569,7 +3700,11 @@ mod tests {
         raw.begin_source(capture_protocol::Source::Synthetic);
         let mut failed = snapshot(75, RecordingPhase::Failed, false);
         {
-            let recording = &mut failed.diagnostics.as_mut().expect("command state test operation").recording;
+            let recording = &mut failed
+                .diagnostics
+                .as_mut()
+                .expect("command state test operation")
+                .recording;
             recording.path = Some("/scratch/live.mcap".into());
             recording.outcome = RecordingOutcome::FailedIncomplete;
             recording.error = Some("raw finalize failed".into());
@@ -3633,7 +3768,12 @@ mod tests {
             CoreRecordingPhase::Failed(RecordingFailure::Invalidated { .. })
         ));
         let mut stale = snapshot(81, RecordingPhase::Recording, false);
-        stale.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/one.mcap".into());
+        stale
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording
+            .path = Some("/scratch/one.mcap".into());
         state.reconcile(&stale);
         assert!(
             state
@@ -3687,7 +3827,12 @@ mod tests {
         assert_eq!(frozen.settings_revision(), 2);
         assert_eq!(frozen.destination_revision(), 3);
         let mut confirmed = snapshot(81, RecordingPhase::Recording, false);
-        confirmed.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/three.mcap".into());
+        confirmed
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording
+            .path = Some("/scratch/three.mcap".into());
         state.reconcile(&confirmed);
         assert!(!state.recording_pending());
         assert!(state.service_state().frozen_context.is_some());
@@ -3754,7 +3899,12 @@ mod tests {
             Some(InvalidationCause::SettingsChanged)
         );
         let mut recording = snapshot(71, RecordingPhase::Recording, false);
-        recording.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/trial.mcap".into());
+        recording
+            .diagnostics
+            .as_mut()
+            .expect("command state test operation")
+            .recording
+            .path = Some("/scratch/trial.mcap".into());
         state.reconcile(&recording);
         assert!(!state.recording_pending());
         assert_eq!(

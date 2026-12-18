@@ -238,15 +238,13 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
             },
         );
         builder.finish_size_prefixed(envelope, Some("PCAP"));
-        let diagnostics = match capture_protocol::decode_size_prefixed(
-            builder.finished_data(),
-            &mut 0,
-        ) {
-            Ok(capture_protocol::Message::Diagnostics(diagnostics)) => Ok(diagnostics),
-            Ok(_) => Err("unexpected fixture message variant".to_owned()),
-            Err(error) => Err(error.to_string()),
-        }
-        .expect("fixture diagnostics failed to decode");
+        let diagnostics =
+            match capture_protocol::decode_size_prefixed(builder.finished_data(), &mut 0) {
+                Ok(capture_protocol::Message::Diagnostics(diagnostics)) => Ok(diagnostics),
+                Ok(_) => Err("unexpected fixture message variant".to_owned()),
+                Err(error) => Err(error.to_string()),
+            }
+            .expect("fixture diagnostics failed to decode");
         super::Snapshot {
             phase: Phase::Running,
             source: Some(Source::Synthetic),
@@ -285,11 +283,15 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
         assert!(view.command_state.recording_pending());
         assert!(view.command_state.rerun_pending());
         assert!(matches!(
-            command_receiver.try_recv().expect("replay drop test operation"),
+            command_receiver
+                .try_recv()
+                .expect("replay drop test operation"),
             crate::process_supervisor::Control::StartRecording(_)
         ));
         assert!(matches!(
-            command_receiver.try_recv().expect("replay drop test operation"),
+            command_receiver
+                .try_recv()
+                .expect("replay drop test operation"),
             crate::process_supervisor::Control::Command(
                 crate::capture_protocol::UiCommand::EnableRerun,
                 _,
@@ -372,7 +374,9 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
         );
     })
     .expect("replay drop test operation");
-    let status = root.read_with(cx, |view, _| view.status.clone()).expect("replay drop test operation");
+    let status = root
+        .read_with(cx, |view, _| view.status.clone())
+        .expect("replay drop test operation");
     assert_eq!(status, "Opening the recording…");
     cx.run_until_parked();
     let pending_swap = root

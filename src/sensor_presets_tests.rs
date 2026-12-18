@@ -3,7 +3,8 @@ use std::sync::{Arc, Barrier};
 
 fn driver() -> PresetDriver {
     PresetDriver::from_capabilities(
-        &configuration::evk4_device_capabilities("0.17.0", None).expect("sensor preset test operation"),
+        &configuration::evk4_device_capabilities("0.17.0", None)
+            .expect("sensor preset test operation"),
     )
     .expect("sensor preset test operation")
 }
@@ -61,7 +62,10 @@ fn legacy_preset_on_disk_contract_pins_exact_ordered_keys_values_and_decode() {
         "rate_limiter.reference_period_us=200\n",
         "rate_limiter.maximum_events_per_period=4194303\n",
     );
-    assert_eq!(fs::read_to_string(&path).expect("sensor preset test operation"), expected);
+    assert_eq!(
+        fs::read_to_string(&path).expect("sensor preset test operation"),
+        expected
+    );
     let legacy_path = directory.path().join("Legacy.sensor-preset");
     fs::write(
         &legacy_path,
@@ -95,7 +99,12 @@ fn named_preset_round_trip_preserves_exact_integers_and_draft_provenance() {
         })
     );
     assert_eq!(loaded.configuration().x_mask[19], u64::MAX);
-    assert_eq!(fs::read_dir(directory.path()).expect("sensor preset test operation").count(), 1);
+    assert_eq!(
+        fs::read_dir(directory.path())
+            .expect("sensor preset test operation")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -107,8 +116,16 @@ fn existing_preset_and_other_existing_files_are_never_overwritten() {
         save_new(&path, driver(), sensor_configuration()).unwrap_err(),
         PresetError::AlreadyExists
     );
-    assert_eq!(fs::read(&path).expect("sensor preset test operation"), b"user-authored contents");
-    assert_eq!(fs::read_dir(directory.path()).expect("sensor preset test operation").count(), 1);
+    assert_eq!(
+        fs::read(&path).expect("sensor preset test operation"),
+        b"user-authored contents"
+    );
+    assert_eq!(
+        fs::read_dir(directory.path())
+            .expect("sensor preset test operation")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -135,9 +152,17 @@ fn concurrent_publication_has_one_complete_winner_and_no_temporary_files() {
     assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
     assert_eq!(
         load(&path, &driver()).expect("sensor preset test operation"),
-        results.into_iter().find_map(Result::ok).expect("sensor preset test operation")
+        results
+            .into_iter()
+            .find_map(Result::ok)
+            .expect("sensor preset test operation")
     );
-    assert_eq!(fs::read_dir(directory.path()).expect("sensor preset test operation").count(), 1);
+    assert_eq!(
+        fs::read_dir(directory.path())
+            .expect("sensor preset test operation")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -232,7 +257,8 @@ fn bounded_loading_rejects_large_nonregular_and_symlink_files() {
     assert!(load(&link, &driver()).is_err());
     assert!(save_new(&link, driver(), sensor_configuration()).is_err());
     let fifo = directory.path().join("Pipe.sensor-preset");
-    let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("sensor preset test operation");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
+        .expect("sensor preset test operation");
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     assert!(load(&fifo, &driver()).is_err());
 }
@@ -259,10 +285,19 @@ fn invalid_save_never_publishes_a_file_and_disabled_limiter_round_trips() {
     let mut config = sensor_configuration();
     config.biases.fo = 256;
     assert!(save_new(&path, driver(), config).is_err());
-    assert_eq!(fs::read_dir(directory.path()).expect("sensor preset test operation").count(), 0);
-    save_new(&path, driver(), DeviceSensorConfiguration::default()).expect("sensor preset test operation");
     assert_eq!(
-        load(&path, &driver()).expect("sensor preset test operation").configuration().rate_limiter,
+        fs::read_dir(directory.path())
+            .expect("sensor preset test operation")
+            .count(),
+        0
+    );
+    save_new(&path, driver(), DeviceSensorConfiguration::default())
+        .expect("sensor preset test operation");
+    assert_eq!(
+        load(&path, &driver())
+            .expect("sensor preset test operation")
+            .configuration()
+            .rate_limiter,
         None
     );
 }
@@ -270,13 +305,15 @@ fn invalid_save_never_publishes_a_file_and_disabled_limiter_round_trips() {
 #[test]
 fn preset_driver_requires_exact_native_camera_profile() {
     for version in ["0.18.2", "test-driver", "0.17.1"] {
-        let capabilities = configuration::evk4_device_capabilities(version, None).expect("sensor preset test operation");
+        let capabilities = configuration::evk4_device_capabilities(version, None)
+            .expect("sensor preset test operation");
         assert_eq!(
             PresetDriver::from_capabilities(&capabilities),
             Err(PresetError::DriverProfileMismatch)
         );
     }
-    let mut capabilities = configuration::evk4_device_capabilities("0.17.0", None).expect("sensor preset test operation");
+    let mut capabilities = configuration::evk4_device_capabilities("0.17.0", None)
+        .expect("sensor preset test operation");
     capabilities.model = wire::DeviceModel::PropheseeEvk3Hd;
     assert_eq!(
         PresetDriver::from_capabilities(&capabilities),
@@ -327,7 +364,9 @@ fn preset_io_errors_preserve_operation_and_source() {
     assert!(error.to_string().contains("Cannot open sensor preset"));
     let source = std::error::Error::source(&error).expect("preset IO error keeps its source");
     assert_eq!(
-        source.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+        source
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
         Some(std::io::ErrorKind::NotFound)
     );
 }

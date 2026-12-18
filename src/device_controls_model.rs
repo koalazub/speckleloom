@@ -3015,8 +3015,8 @@ mod tests {
 
     #[test]
     fn typed_control_errors_preserve_parse_sources_and_display_copy() {
-        let threshold_error = parse_raw_threshold_code("not-a-code")
-            .expect_err("invalid raw threshold code");
+        let threshold_error =
+            parse_raw_threshold_code("not-a-code").expect_err("invalid raw threshold code");
         assert!(matches!(
             &threshold_error,
             CameraControlError::RawThresholdParse { .. }

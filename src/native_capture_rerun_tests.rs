@@ -69,7 +69,13 @@ fn finalized(
 fn wait_recording_started(stats: &Arc<Mutex<StreamStats>>, bus: &OutputBus, deadline: Instant) {
     let mut state = bus.state.lock().expect("output state");
     loop {
-        if stats.lock().expect("native capture rerun test operation").recording.phase() == wire::RecordingPhase::Recording {
+        if stats
+            .lock()
+            .expect("native capture rerun test operation")
+            .recording
+            .phase()
+            == wire::RecordingPhase::Recording
+        {
             return;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -97,8 +103,17 @@ fn production_handler_disables_and_reenables_after_reaping_old_session() {
         &stats,
         &bus,
     );
-    let generation = lifecycle.session.as_ref().expect("native capture rerun test operation").snapshot().generation;
-    lifecycle.session.as_ref().expect("native capture rerun test operation").submit(fixture_batch(4));
+    let generation = lifecycle
+        .session
+        .as_ref()
+        .expect("native capture rerun test operation")
+        .snapshot()
+        .generation;
+    lifecycle
+        .session
+        .as_ref()
+        .expect("native capture rerun test operation")
+        .submit(fixture_batch(4));
     assert!(
         lifecycle
             .session
@@ -149,7 +164,18 @@ fn production_handler_disables_and_reenables_after_reaping_old_session() {
         &bus,
     );
     finalized(&mut lifecycle, &stats, &bus, &second);
-    assert!(first.metadata().expect("native capture rerun test operation").len() > 0 && second.metadata().expect("native capture rerun test operation").len() > 0);
+    assert!(
+        first
+            .metadata()
+            .expect("native capture rerun test operation")
+            .len()
+            > 0
+            && second
+                .metadata()
+                .expect("native capture rerun test operation")
+                .len()
+                > 0
+    );
 }
 
 #[test]
@@ -175,7 +201,11 @@ fn production_handler_finalizes_an_empty_headless_session() {
     );
     finalized(&mut lifecycle, &stats, &bus, &path);
     assert_eq!(
-        stats.lock().expect("native capture rerun test operation").visualization.phase,
+        stats
+            .lock()
+            .expect("native capture rerun test operation")
+            .visualization
+            .phase,
         wire::VisualizationPhase::Disabled
     );
 }
@@ -199,7 +229,12 @@ fn idle_disable_and_reenable_progress_only_from_lifecycle_notifications() {
         &stats,
         &bus,
     );
-    let generation = lifecycle.session.as_ref().expect("native capture rerun test operation").snapshot().generation;
+    let generation = lifecycle
+        .session
+        .as_ref()
+        .expect("native capture rerun test operation")
+        .snapshot()
+        .generation;
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::DisableRerun,
@@ -239,7 +274,12 @@ fn idle_disable_and_reenable_progress_only_from_lifecycle_notifications() {
         reap_native_rerun(&mut lifecycle, geometry(), &stats, &bus);
     }
     for path in [first, second] {
-        assert!(path.metadata().expect("native capture rerun test operation").len() > 0);
+        assert!(
+            path.metadata()
+                .expect("native capture rerun test operation")
+                .len()
+                > 0
+        );
         assert!(!PathBuf::from(format!("{}.INCOMPLETE.txt", path.display())).exists());
     }
 }
@@ -269,9 +309,14 @@ fn visualization_sampling_preserves_exact_primary_mcap_events_and_triggers() {
         height: 24,
     };
     let batch = fixture_batch(8_192);
-    let mut baseline = NativeRecorder::start(&baseline_path, &info, None).expect("native capture rerun test operation");
-    baseline.submit(batch.clone()).expect("native capture rerun test operation");
-    baseline.finish().expect("native capture rerun test operation");
+    let mut baseline = NativeRecorder::start(&baseline_path, &info, None)
+        .expect("native capture rerun test operation");
+    baseline
+        .submit(batch.clone())
+        .expect("native capture rerun test operation");
+    baseline
+        .finish()
+        .expect("native capture rerun test operation");
     let queue = Arc::new(RecorderQueue::new());
     let stats = Arc::new(Mutex::new(StreamStats::default()));
     let bus = Arc::new(OutputBus::default());
@@ -327,10 +372,16 @@ fn visualization_sampling_preserves_exact_primary_mcap_events_and_triggers() {
             .sampled_events,
         4096
     );
-    queue.push_control(RecorderInput::Stop).expect("native capture rerun test operation");
-    queue.push_control(RecorderInput::Shutdown).expect("native capture rerun test operation");
+    queue
+        .push_control(RecorderInput::Stop)
+        .expect("native capture rerun test operation");
+    queue
+        .push_control(RecorderInput::Shutdown)
+        .expect("native capture rerun test operation");
     queue.close();
-    recording.join().expect("native capture rerun test operation");
+    recording
+        .join()
+        .expect("native capture rerun test operation");
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::DisableRerun,
@@ -343,7 +394,11 @@ fn visualization_sampling_preserves_exact_primary_mcap_events_and_triggers() {
         sensor_payloads(&recorded_path),
         sensor_payloads(&baseline_path)
     );
-    let recording = stats.lock().expect("native capture rerun test operation").recording.clone();
+    let recording = stats
+        .lock()
+        .expect("native capture rerun test operation")
+        .recording
+        .clone();
     assert_eq!(recording.derived.events_written, batch.events.len() as u64);
     assert_eq!(
         recording.derived.triggers_written,

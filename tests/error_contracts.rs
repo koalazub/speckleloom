@@ -1,10 +1,6 @@
 mod support;
 
-use std::{
-    error::Error,
-    io,
-    path::PathBuf,
-};
+use std::{error::Error, io, path::PathBuf};
 
 use capture_protocol_core::{
     MAX_ENVELOPE_BYTES, MAX_ENVELOPE_PACKET_BYTES, ProtocolError, declared_packet_length,
@@ -15,8 +11,8 @@ use event_filters::{
     PlaybackSelectionError, validate_filter_identity, validate_playback_rate,
 };
 use native_camera::{CameraOpenError, CameraOpenErrorKind, NativeConfigurationValidationError};
-use native_raw_evt3::{RawEvt3Error, RecoveryIssue};
 use native_preview::{MetalError, NativePreview, PreviewError};
+use native_raw_evt3::{RawEvt3Error, RecoveryIssue};
 use native_replay::{
     NativeReplayError, NativeReplayReader, ReplayOptions,
     replay_index_codec::REPLAY_INDEX_HEADER_BYTES,
@@ -52,7 +48,10 @@ fn assert_invalid_replay_option(
             assert_eq!(detail.as_str(), expected_detail);
             assert_eq!(
                 error.to_string(),
-                format!("{} {expected_detail}", contracts::INVALID_REPLAY_OPTION_PREFIX)
+                format!(
+                    "{} {expected_detail}",
+                    contracts::INVALID_REPLAY_OPTION_PREFIX
+                )
             );
             assert!(
                 Error::source(error).is_none(),
@@ -403,7 +402,10 @@ fn event_filter_and_playback_bounds_report_typed_errors() -> TestResult<()> {
         "zero refractory must be rejected",
     )?;
     assert_eq!(zero_refractory, FilterError::ZeroRefractory);
-    assert_eq!(zero_refractory.to_string(), "refractory_us must be positive");
+    assert_eq!(
+        zero_refractory.to_string(),
+        "refractory_us must be positive"
+    );
     assert!(Error::source(&zero_refractory).is_none());
 
     let duplicate = expect_error(
@@ -419,7 +421,10 @@ fn event_filter_and_playback_bounds_report_typed_errors() -> TestResult<()> {
         ]),
         "duplicate filter kinds must be rejected",
     )?;
-    assert_eq!(duplicate, FilterError::DuplicateFilterKind(FilterKind::Polarity));
+    assert_eq!(
+        duplicate,
+        FilterError::DuplicateFilterKind(FilterKind::Polarity)
+    );
     assert_eq!(
         duplicate.to_string(),
         "a filter type may appear only once in the pipeline"
@@ -518,7 +523,10 @@ fn preview_errors_are_typed_and_failed_updates_leave_state_unchanged() -> TestRe
     assert_eq!(preview.stats().accumulation_ms, 30);
 
     let metal = PreviewError::Metal(MetalError::ClearFailed);
-    assert_eq!(metal.to_string(), "Metal preview histograms could not be cleared");
+    assert_eq!(
+        metal.to_string(),
+        "Metal preview histograms could not be cleared"
+    );
     assert_eq!(metal, PreviewError::from(MetalError::ClearFailed));
     Ok(())
 }
@@ -533,10 +541,9 @@ fn protocol_boundaries_and_decode_errors_preserve_typed_classification() -> Test
     assert_eq!(short_length.to_string(), contracts::PROTOCOL_INVALID_LENGTH);
     assert!(Error::source(&short_length).is_none());
 
-    let oversized_prefix = with_context(
-        u32::try_from(MAX_ENVELOPE_BYTES + 1),
-        || "packet length bound must fit u32".to_owned(),
-    )?
+    let oversized_prefix = with_context(u32::try_from(MAX_ENVELOPE_BYTES + 1), || {
+        "packet length bound must fit u32".to_owned()
+    })?
     .to_le_bytes();
     let large_length = expect_error(
         declared_packet_length(oversized_prefix),

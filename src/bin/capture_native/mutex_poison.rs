@@ -113,11 +113,7 @@ pub(super) fn wait_timeout_recovering<'a, T>(
         Err(poisoned) => {
             let (guard, timeout_result) = poisoned.into_inner();
             mutex.clear_poison();
-            (
-                guard,
-                timeout_result,
-                Some(MutexPoison::new(scope)),
-            )
+            (guard, timeout_result, Some(MutexPoison::new(scope)))
         }
     }
 }
@@ -135,11 +131,7 @@ pub(super) fn wait_timeout_while_recovering<'a, T>(
         Err(poisoned) => {
             let (guard, timeout_result) = poisoned.into_inner();
             mutex.clear_poison();
-            (
-                guard,
-                timeout_result,
-                Some(MutexPoison::new(scope)),
-            )
+            (guard, timeout_result, Some(MutexPoison::new(scope)))
         }
     }
 }

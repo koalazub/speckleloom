@@ -105,12 +105,12 @@ impl NativeReplayReader {
                                         source,
                                     }
                                 })?,
-                                trigger_offset: u32::try_from(trigger_offset).map_err(|source| {
-                                    NativeReplayError::IntegerConversion {
+                                trigger_offset: u32::try_from(trigger_offset).map_err(
+                                    |source| NativeReplayError::IntegerConversion {
                                         context: "chunk trigger offset",
                                         source,
-                                    }
-                                })?,
+                                    },
+                                )?,
                                 channel_id: header.channel_id,
                             });
                         }
@@ -139,12 +139,12 @@ impl NativeReplayReader {
                                         source,
                                     }
                                 })?,
-                                trigger_offset: u32::try_from(trigger_offset).map_err(|source| {
-                                    NativeReplayError::IntegerConversion {
+                                trigger_offset: u32::try_from(trigger_offset).map_err(
+                                    |source| NativeReplayError::IntegerConversion {
                                         context: "chunk trigger offset",
                                         source,
-                                    }
-                                })?,
+                                    },
+                                )?,
                                 channel_id: header.channel_id,
                             });
                         }

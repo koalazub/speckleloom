@@ -41,7 +41,8 @@ mod tests {
     use gpui::{Keystroke, Modifiers, OperatingSystem};
 
     fn key(value: &str) -> Keystroke {
-        Keystroke::parse_with_os(value, OperatingSystem::Mac).expect("playback shortcut test operation")
+        Keystroke::parse_with_os(value, OperatingSystem::Mac)
+            .expect("playback shortcut test operation")
     }
 
     #[test]

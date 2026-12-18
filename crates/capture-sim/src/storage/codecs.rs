@@ -393,9 +393,8 @@ pub fn validate_mcap_artifact(bytes: &[u8]) -> Result<McapArtifactSummary, Artif
                 limit: MCAP_MAX_RECORD_PAYLOAD_BYTES,
             });
         }
-        let length_usize = usize::try_from(length).map_err(|source| {
-            ArtifactViolation::McapRecordLengthConversion { source }
-        })?;
+        let length_usize = usize::try_from(length)
+            .map_err(|source| ArtifactViolation::McapRecordLengthConversion { source })?;
         let record_total = MCAP_RECORD_HEADER_BYTES.saturating_add(length_usize);
         if remaining.len() < record_total {
             return Err(ArtifactViolation::McapRecordTruncated { offset });
@@ -485,9 +484,8 @@ pub struct PiezoSample {
 pub fn encode_piezo_batch(samples: &[PiezoSample]) -> Result<Vec<u8>, ArtifactViolation> {
     let total = PIEZO_HEADER_BYTES.saturating_add(samples.len().saturating_mul(PIEZO_RECORD_BYTES));
     if total > PIEZO_MAX_RECORD_BYTES {
-        let length_bytes = u32::try_from(total).map_err(|source| {
-            ArtifactViolation::PiezoSpoolLengthConversion { source }
-        })?;
+        let length_bytes = u32::try_from(total)
+            .map_err(|source| ArtifactViolation::PiezoSpoolLengthConversion { source })?;
         return Err(ArtifactViolation::PiezoSpoolRecordTooLarge {
             length_bytes,
             limit: PIEZO_MAX_RECORD_BYTES,
@@ -509,9 +507,8 @@ pub fn encode_piezo_batch(samples: &[PiezoSample]) -> Result<Vec<u8>, ArtifactVi
 
 pub fn validate_piezo_payload(payload: &[u8]) -> Result<u64, ArtifactViolation> {
     if payload.len() > PIEZO_MAX_RECORD_BYTES {
-        let length_bytes = u32::try_from(payload.len()).map_err(|source| {
-            ArtifactViolation::PiezoSpoolLengthConversion { source }
-        })?;
+        let length_bytes = u32::try_from(payload.len())
+            .map_err(|source| ArtifactViolation::PiezoSpoolLengthConversion { source })?;
         return Err(ArtifactViolation::PiezoSpoolRecordTooLarge {
             length_bytes,
             limit: PIEZO_MAX_RECORD_BYTES,

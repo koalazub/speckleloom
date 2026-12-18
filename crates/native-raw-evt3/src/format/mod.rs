@@ -9,6 +9,7 @@ pub(crate) use codec::{
 };
 pub(crate) use crc::Crc32;
 pub use manifest::EvidenceManifest;
+pub use manifest::ManifestFieldError;
 pub(crate) use types::is_valid_attachment_name;
 pub use types::{
     AttachmentKind, CompletionMarker, ContainerHeader, ContainerVersion, Evt3Encoding,
@@ -16,7 +17,6 @@ pub use types::{
     ManifestEntry, RawEvt3Attachment, RawEvt3Spec, SensorClockStartMicros, SensorGeometry,
     SourceIdentity, SourceKind, SourceModel, TextContext, validate_evt3_timestamp_state,
 };
-pub use manifest::ManifestFieldError;
 
 pub const CONTAINER_VERSION: u16 = ContainerVersion::CURRENT.code();
 pub const CONTAINER_NAME: &str = ContainerVersion::CURRENT.container_name();

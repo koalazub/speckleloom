@@ -191,10 +191,7 @@ impl PiezoBatchSink for RecorderQueueSink<'_> {
             .map_err(PiezoAdmissionError::from)
     }
 
-    fn admit_derived_piezo(
-        &mut self,
-        batch: &Arc<PiezoBatch>,
-    ) -> Result<(), PiezoAdmissionError> {
+    fn admit_derived_piezo(&mut self, batch: &Arc<PiezoBatch>) -> Result<(), PiezoAdmissionError> {
         self.queue
             .push_piezo(Arc::clone(batch))
             .map_err(PiezoAdmissionError::from)
@@ -260,12 +257,7 @@ impl CameraReadPipeline<'_> {
             (result, poison)
         };
         if let Some(poison) = poison {
-            super::preview::fail_preview_poison(
-                self.preview_slot,
-                self.stats,
-                self.bus,
-                poison,
-            );
+            super::preview::fail_preview_poison(self.preview_slot, self.stats, self.bus, poison);
         }
         let (accepted, routed_diagnostic_clock_us) = routing_result?;
         *self.last_diagnostic_clock_us = routed_diagnostic_clock_us;
@@ -317,17 +309,16 @@ impl CameraReadRouter<'_> {
         if *self.recording_requested {
             recording.activate_request();
         }
-        let mut hot_pixel = match HotPixelRuntime::new(
-            capture_protocol_core::HotPixelProfileState::Legacy,
-        ) {
-            Ok(hot_pixel) => hot_pixel,
-            Err(error) => {
-                return Err(CameraReadFailure {
-                    category: DiagnosticCategory::HotPixelProfile,
-                    message: format!("legacy hot-pixel runtime could not initialize: {error}"),
-                });
-            }
-        };
+        let mut hot_pixel =
+            match HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Legacy) {
+                Ok(hot_pixel) => hot_pixel,
+                Err(error) => {
+                    return Err(CameraReadFailure {
+                        category: DiagnosticCategory::HotPixelProfile,
+                        message: format!("legacy hot-pixel runtime could not initialize: {error}"),
+                    });
+                }
+            };
         let result = CameraReadPipeline {
             stats: self.stats,
             bus: self.bus,
@@ -432,8 +423,7 @@ pub(super) fn drain_piezo(
     }
     let phase = reader.phase();
     let (status_changed, poison) = {
-        let (mut state, poison) =
-            lock_stream_stats_observable(stats, MutexScope::AcquisitionStats);
+        let (mut state, poison) = lock_stream_stats_observable(stats, MutexScope::AcquisitionStats);
         state.piezo.samples_received = state.piezo.samples_received.saturating_add(received);
         let update = PiezoStatus::transition(
             state.piezo.phase,

@@ -145,9 +145,7 @@ impl std::fmt::Display for TimecodeParseError {
 fn parse_decimal_u128(digits: &str) -> Option<u128> {
     digits.bytes().try_fold(0_u128, |accumulator, byte| {
         let digit = byte.checked_sub(b'0')?;
-        accumulator
-            .checked_mul(10)?
-            .checked_add(u128::from(digit))
+        accumulator.checked_mul(10)?.checked_add(u128::from(digit))
     })
 }
 
@@ -204,8 +202,7 @@ pub(super) fn parse_replay_timecode(
     }
     let fraction_us = match fraction {
         Some(digits) => {
-            let value =
-                parse_decimal_u128(digits).ok_or(TimecodeParseError::OutOfRange)?;
+            let value = parse_decimal_u128(digits).ok_or(TimecodeParseError::OutOfRange)?;
             let scale = 10_u128
                 .checked_pow((6 - digits.len()) as u32)
                 .ok_or(TimecodeParseError::OutOfRange)?;

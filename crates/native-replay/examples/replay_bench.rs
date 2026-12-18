@@ -296,10 +296,11 @@ fn percentile(values: &[f64], percentile: f64) -> Result<f64, &'static str> {
         return Ok(0.0);
     }
     let rank = ((percentile / 100.0) * values.len() as f64).ceil() as usize;
-    let index = rank
-        .saturating_sub(1)
-        .min(values.len().saturating_sub(1));
-    values.get(index).copied().ok_or("percentile index is out of range")
+    let index = rank.saturating_sub(1).min(values.len().saturating_sub(1));
+    values
+        .get(index)
+        .copied()
+        .ok_or("percentile index is out of range")
 }
 
 fn json_string(text: &str) -> String {

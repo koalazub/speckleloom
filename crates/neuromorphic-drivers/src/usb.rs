@@ -348,9 +348,10 @@ impl EventLoop {
             Ok(thread) => thread,
             Err(_) => return Err(Error::EventLoopSpawn),
         };
-        let thread_error_reporter: Box<dyn Fn(Error) + Send + Sync> = Box::new(move |error: Error| {
-            thread_error_flag.store_error_if_not_set(error);
-        });
+        let thread_error_reporter: Box<dyn Fn(Error) + Send + Sync> =
+            Box::new(move |error: Error| {
+                thread_error_flag.store_error_if_not_set(error);
+            });
         Ok(Self {
             context,
             running,
@@ -926,14 +927,18 @@ fn handle_usb_transfer_callback(transfer_pointer: *mut libusb1_sys::libusb_trans
         overflow,
     } = outcome;
     if overflow {
-        contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (context.ring.on_overflow)(Overflow(()));
-        })));
+        contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || {
+                (context.ring.on_overflow)(Overflow(()));
+            },
+        )));
     }
     if let Some(error) = error {
-        contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (context.ring.on_error)(error);
-        })));
+        contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || {
+                (context.ring.on_error)(error);
+            },
+        )));
     }
     if resubmit {
         let submit_status = unsafe { libusb1_sys::libusb_submit_transfer(transfer_pointer) };
@@ -943,9 +948,11 @@ fn handle_usb_transfer_callback(transfer_pointer: *mut libusb1_sys::libusb_trans
             }
             mark_transfer_complete_after_submit_failure(context);
             let error = Error::from(rusb_error_from_libusb_status(submit_status));
-            contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (context.ring.on_error)(error);
-            })));
+            contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || {
+                    (context.ring.on_error)(error);
+                },
+            )));
         }
     }
 }
@@ -961,9 +968,11 @@ fn handle_usb_transfer_callback_panic(transfer_pointer: *mut libusb1_sys::libusb
     }
     let context = unsafe { &*context_pointer };
     mark_transfer_complete_after_submit_failure(context);
-    contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (context.ring.on_error)(Error::TransferCallbackPanicked);
-    })));
+    contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || {
+            (context.ring.on_error)(Error::TransferCallbackPanicked);
+        },
+    )));
 }
 
 #[no_mangle]
@@ -1375,9 +1384,11 @@ fn next_buffer(
 
 impl Ring {
     fn report_error(&self, error: Error) {
-        contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (self.context.on_error)(error);
-        })));
+        contain_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || {
+                (self.context.on_error)(error);
+            },
+        )));
     }
 
     pub fn backlog(&self) -> usize {
@@ -1450,7 +1461,8 @@ impl Drop for Ring {
         {
             let (mut shared, _) = lock_ring_context_recovering(&self.context.shared);
             if let Some(transfer) = self.transfers.first() {
-                let _cancel_status = unsafe { libusb1_sys::libusb_cancel_transfer(transfer.as_ptr()) };
+                let _cancel_status =
+                    unsafe { libusb1_sys::libusb_cancel_transfer(transfer.as_ptr()) };
             }
             for status in shared.transfer_statuses.iter_mut() {
                 if matches!(status, TransferStatus::Active) {

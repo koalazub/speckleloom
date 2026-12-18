@@ -8,11 +8,26 @@ mod tests {
 
     #[test]
     fn parses_modifier_order_and_normalizes_config_bindings() {
-        assert_eq!(normalize_binding("shift-space").expect("playback shortcut binding test operation"), "shift-space");
-        assert_eq!(normalize_binding(" CMD-Shift-A ").expect("playback shortcut binding test operation"), "shift-cmd-a");
-        assert_eq!(normalize_binding("A").expect("playback shortcut binding test operation"), "shift-a");
-        assert_eq!(normalize_binding("-").expect("playback shortcut binding test operation"), "-");
-        assert_eq!(normalize_binding("f12").expect("playback shortcut binding test operation"), "f12");
+        assert_eq!(
+            normalize_binding("shift-space").expect("playback shortcut binding test operation"),
+            "shift-space"
+        );
+        assert_eq!(
+            normalize_binding(" CMD-Shift-A ").expect("playback shortcut binding test operation"),
+            "shift-cmd-a"
+        );
+        assert_eq!(
+            normalize_binding("A").expect("playback shortcut binding test operation"),
+            "shift-a"
+        );
+        assert_eq!(
+            normalize_binding("-").expect("playback shortcut binding test operation"),
+            "-"
+        );
+        assert_eq!(
+            normalize_binding("f12").expect("playback shortcut binding test operation"),
+            "f12"
+        );
         assert!(normalize_binding("").is_err());
         assert!(normalize_binding("shift").is_err());
         assert!(normalize_binding("not a shortcut").is_err());
@@ -20,7 +35,8 @@ mod tests {
 
     #[test]
     fn matches_keys_and_modifiers_without_gpui_types() {
-        let shift_space = ShortcutKey::parse("shift-space").expect("playback shortcut binding test operation");
+        let shift_space =
+            ShortcutKey::parse("shift-space").expect("playback shortcut binding test operation");
         let typed = ShortcutKey::new(
             "space",
             KeyModifiers {
@@ -53,7 +69,8 @@ mod tests {
             app_service_core::ShortcutKey::parse("cmd-shift-space")
                 .expect("playback shortcut binding test operation")
                 .config_binding(),
-            normalize_binding("shift-super-space").expect("playback shortcut binding test operation")
+            normalize_binding("shift-super-space")
+                .expect("playback shortcut binding test operation")
         );
     }
 }

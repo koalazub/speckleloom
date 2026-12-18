@@ -235,9 +235,7 @@ pub fn normalize_binding(value: &str) -> Result<String, ShortcutError> {
         return Err(ShortcutError::ModifierOnly);
     }
     if !valid_key(&keystroke.key) {
-        return Err(ShortcutError::UnsupportedKey {
-            key: keystroke.key,
-        });
+        return Err(ShortcutError::UnsupportedKey { key: keystroke.key });
     }
     Ok(keystroke.config_binding())
 }
@@ -640,9 +638,9 @@ impl Settings {
         if output.contains('\n') || output.contains('\r') || output.contains('\0') {
             return Err(SettingsError::InvalidOutputDirectory);
         }
-        self.playback_shortcuts.validate().map_err(|source| {
-            SettingsError::PlaybackShortcuts { source }
-        })?;
+        self.playback_shortcuts
+            .validate()
+            .map_err(|source| SettingsError::PlaybackShortcuts { source })?;
         Ok(())
     }
 
@@ -690,9 +688,9 @@ impl Settings {
             SettingsCommand::SetAutoSetupWavegen(value) => self.auto_setup_wavegen = *value,
             SettingsCommand::SetAutoSetupScope(value) => self.auto_setup_scope = *value,
             SettingsCommand::SetPlaybackShortcuts(value) => {
-                value.validate().map_err(|source| {
-                    SettingsError::PlaybackShortcuts { source }
-                })?;
+                value
+                    .validate()
+                    .map_err(|source| SettingsError::PlaybackShortcuts { source })?;
                 self.playback_shortcuts = (**value).clone();
             }
             SettingsCommand::ReplaceShortcut { action, binding } => {
@@ -733,9 +731,7 @@ pub enum SettingsError {
     EmptyOutputDirectory,
     #[error("output destination contains an invalid character")]
     InvalidOutputDirectory,
-    #[error(
-        "preview accumulation {0} ms is outside {MIN_ACCUMULATION_MS}..={MAX_ACCUMULATION_MS}"
-    )]
+    #[error("preview accumulation {0} ms is outside {MIN_ACCUMULATION_MS}..={MAX_ACCUMULATION_MS}")]
     AccumulationOutOfRange(u32),
     #[error("{source}")]
     PlaybackShortcuts {
@@ -1455,8 +1451,8 @@ mod tests {
     }
 
     #[test]
-    fn storage_seam_round_trip_errors_and_revision_are_deterministic(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn storage_seam_round_trip_errors_and_revision_are_deterministic()
+    -> Result<(), Box<dyn std::error::Error>> {
         let storage = MemoryStorage::new(None);
         let outcome = load_settings(&storage)?;
         assert!(outcome.clean());
@@ -1496,7 +1492,10 @@ mod tests {
         assert!(matches!(&read_error, SettingsStorageError::Read { .. }));
         assert!(read_error.is_retryable());
         assert!(std::error::Error::source(&read_error).is_some());
-        assert_eq!(read_error.to_string(), "could not read settings: unreadable");
+        assert_eq!(
+            read_error.to_string(),
+            "could not read settings: unreadable"
+        );
         let failing = MemoryStorage {
             value: RefCell::new(None),
             fail_read: false,

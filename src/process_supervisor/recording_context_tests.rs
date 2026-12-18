@@ -34,7 +34,8 @@ fn diagnostics(phase: wire::RecordingPhase, path: Option<&str>, finalized: bool)
     );
     builder.finish_size_prefixed(envelope, Some("PCAP"));
     let capture_protocol::Message::Diagnostics(diagnostics) =
-        capture_protocol::decode_size_prefixed(builder.finished_data(), &mut 0).expect("recording context test operation")
+        capture_protocol::decode_size_prefixed(builder.finished_data(), &mut 0)
+            .expect("recording context test operation")
     else {
         panic!("expected diagnostics");
     };
@@ -62,17 +63,26 @@ fn context(sample: &str) -> RecordingContext {
 }
 
 fn queued_context(receiver: &Receiver<Control>) -> RecordingContext {
-    let Control::StartRecording(bytes) = receiver.try_recv().expect("recording context test operation") else {
+    let Control::StartRecording(bytes) = receiver
+        .try_recv()
+        .expect("recording context test operation")
+    else {
         panic!("expected typed recording admission");
     };
-    let envelope = wire::size_prefixed_root_as_envelope(&bytes).expect("recording context test operation");
-    let command = envelope.payload_as_command().expect("recording context test operation");
+    let envelope =
+        wire::size_prefixed_root_as_envelope(&bytes).expect("recording context test operation");
+    let command = envelope
+        .payload_as_command()
+        .expect("recording context test operation");
     assert_eq!(command.kind(), wire::CommandKind::StartRecording);
     recording_context::command_context(command).expect("recording context test operation")
 }
 
 fn accept_diagnostics(supervisor: &Supervisor, diagnostics: Diagnostics) {
-    let mut snapshot = supervisor.inner.lock().expect("recording context test operation");
+    let mut snapshot = supervisor
+        .inner
+        .lock()
+        .expect("recording context test operation");
     reconcile_recording_context(&mut snapshot, &diagnostics.recording);
     snapshot.diagnostics = Some(diagnostics);
 }
@@ -81,7 +91,9 @@ fn accept_diagnostics(supervisor: &Supervisor, diagnostics: Diagnostics) {
 fn recording_context_is_frozen_by_generic_start_until_matching_finalization() {
     let (supervisor, receiver) = ready();
     let first = context("sample α");
-    supervisor.update_recording_context(first.clone()).expect("recording context test operation");
+    supervisor
+        .update_recording_context(first.clone())
+        .expect("recording context test operation");
     supervisor
         .command(UiCommand::StartRecording, "first.mcap".into(), 50)
         .expect("recording context test operation");
@@ -113,7 +125,9 @@ fn recording_context_is_frozen_by_generic_start_until_matching_finalization() {
     );
     assert!(!supervisor.snapshot().recording_context_locked);
     let second = context("sample β");
-    supervisor.update_recording_context(second.clone()).expect("recording context test operation");
+    supervisor
+        .update_recording_context(second.clone())
+        .expect("recording context test operation");
     assert_eq!(supervisor.snapshot().recorded_context, Some(first));
     assert!(supervisor.start_recording("first.mcap".into(), 50).is_err());
     supervisor
@@ -141,12 +155,16 @@ fn recording_context_queue_failure_and_validation_leave_draft_editable() {
     supervisor
         .update_recording_context(context("editable"))
         .expect("recording context test operation");
-    receiver.try_recv().expect("recording context test operation");
+    receiver
+        .try_recv()
+        .expect("recording context test operation");
     for invalid in ["", "bad\npath", &"x".repeat(4097)] {
         assert!(supervisor.start_recording(invalid.into(), 50).is_err());
         assert!(!supervisor.snapshot().recording_context_locked);
     }
-    supervisor.start_recording("valid.mcap".into(), 50).expect("recording context test operation");
+    supervisor
+        .start_recording("valid.mcap".into(), 50)
+        .expect("recording context test operation");
     assert!(supervisor.snapshot().recording_context_locked);
 }
 
@@ -163,13 +181,20 @@ fn recording_context_start_excludes_configuration_and_failed_or_replay_state() {
     ] {
         let (supervisor, _receiver) = ready();
         {
-            let mut snapshot = supervisor.inner.lock().expect("recording context test operation");
+            let mut snapshot = supervisor
+                .inner
+                .lock()
+                .expect("recording context test operation");
             match state {
                 "configuration" => snapshot.pending_configuration_request = Some((1, 2)),
                 "reopen" => snapshot.pending_camera_reopen = true,
                 "failed" => {
-                    snapshot.diagnostics.as_mut().expect("recording context test operation").recording.phase =
-                        Some(wire::RecordingPhase::Failed)
+                    snapshot
+                        .diagnostics
+                        .as_mut()
+                        .expect("recording context test operation")
+                        .recording
+                        .phase = Some(wire::RecordingPhase::Failed)
                 }
                 "replay" => snapshot.source = Some(capture_protocol::Source::Replay),
                 "unknown" => snapshot.diagnostics = None,
@@ -212,7 +237,9 @@ fn recording_context_update_racing_start_has_one_atomic_snapshot() {
     let (supervisor, receiver) = ready();
     let first = context("before");
     let second = context("racing edit");
-    supervisor.update_recording_context(first.clone()).expect("recording context test operation");
+    supervisor
+        .update_recording_context(first.clone())
+        .expect("recording context test operation");
     let barrier = Barrier::new(2);
     let updated = thread::scope(|scope| {
         let edit = scope.spawn(|| {
@@ -223,7 +250,9 @@ fn recording_context_update_racing_start_has_one_atomic_snapshot() {
         supervisor
             .start_recording("atomic.mcap".into(), 50)
             .expect("recording context test operation");
-        edit.join().expect("recording context test operation").is_ok()
+        edit.join()
+            .expect("recording context test operation")
+            .is_ok()
     });
     let frozen = if updated { second } else { first };
     assert_eq!(queued_context(&receiver), frozen);

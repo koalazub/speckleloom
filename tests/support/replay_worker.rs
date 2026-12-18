@@ -161,9 +161,7 @@ impl ReplayWorker {
                         let at = Instant::now();
                         match protocol::decode_worker_message(&bytes) {
                             Ok(message) => {
-                                if let Err(send_error) =
-                                    sender.send(TimedMessage { message, at })
-                                {
+                                if let Err(send_error) = sender.send(TimedMessage { message, at }) {
                                     eprintln!("replay worker message channel closed: {send_error}");
                                     return;
                                 }
@@ -304,10 +302,9 @@ impl ReplayWorker {
                 snapshot,
                 receipt,
             }),
-            other => Err(format!(
-                "expected ReplayResult for request {request_id}, got {other:?}"
-            )
-            .into()),
+            other => {
+                Err(format!("expected ReplayResult for request {request_id}, got {other:?}").into())
+            }
         }
     }
 
@@ -342,7 +339,10 @@ impl ReplayWorker {
         Ok(message.message)
     }
 
-    pub fn wait_for(&mut self, predicate: impl Fn(&WorkerMessage) -> bool) -> TestResult<TimedMessage> {
+    pub fn wait_for(
+        &mut self,
+        predicate: impl Fn(&WorkerMessage) -> bool,
+    ) -> TestResult<TimedMessage> {
         let started = Instant::now();
         let mut deferred = VecDeque::new();
         let mut found = None;
@@ -575,7 +575,12 @@ pub fn replay_command(
 ) -> TestResult<ReplayCommand> {
     let input_path = canonical
         .to_str()
-        .ok_or_else(|| format!("replay input path is not valid UTF-8: {}", canonical.display()))?
+        .ok_or_else(|| {
+            format!(
+                "replay input path is not valid UTF-8: {}",
+                canonical.display()
+            )
+        })?
         .to_owned();
     Ok(ReplayCommand {
         generation,
@@ -663,14 +668,13 @@ impl RssSampler {
                 }
                 let (lock, condvar) = &*thread_stop;
                 let guard = lock_unpoisoned(lock);
-                let (guard, _) = match condvar.wait_timeout_while(
-                    guard,
-                    Duration::from_millis(50),
-                    |stop| !*stop,
-                ) {
-                    Ok(result) => result,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
+                let (guard, _) =
+                    match condvar
+                        .wait_timeout_while(guard, Duration::from_millis(50), |stop| !*stop)
+                    {
+                        Ok(result) => result,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
                 if *guard {
                     break;
                 }

@@ -1429,10 +1429,7 @@ mod tests {
             Field::Quantity(QuantityField::ContactTiming),
             Field::Text(TextField::ProfileSha256),
         ] {
-            draft
-                .value_mut(field)
-                .expect("draft field")
-                .state = ValueState::Supplied;
+            draft.value_mut(field).expect("draft field").state = ValueState::Supplied;
         }
         draft
             .value_mut(Field::Quantity(QuantityField::ContactForce))
@@ -1684,10 +1681,7 @@ mod tests {
         let issues = draft.context().expect_err("missing calibration reference");
         assert_eq!(issues.len(), 1);
         let issue = issues.first().expect("calibration reference issue");
-        assert_eq!(
-            issue.field,
-            Field::Text(TextField::CalibrationReference)
-        );
+        assert_eq!(issue.field, Field::Text(TextField::CalibrationReference));
         assert_eq!(
             issue.message,
             "Supply the calibration reference, or change calibration status to Unknown, Not applicable or Uncalibrated."

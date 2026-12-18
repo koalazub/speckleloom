@@ -172,9 +172,7 @@ impl Supervisor {
                 request.request_id.0,
             ))
             .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => {
-                    "replay-analysis control queue is full".to_owned()
-                }
+                mpsc::TrySendError::Full(_) => "replay-analysis control queue is full".to_owned(),
                 mpsc::TrySendError::Disconnected(_) => "capture control is disconnected".to_owned(),
             })?;
         request_state.last_request_id = request.request_id.0;

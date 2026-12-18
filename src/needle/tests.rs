@@ -1,9 +1,9 @@
 use super::*;
-use std::error::Error;
 use native_instruments::{
     AttributeId, BenchInstrumentsUpdate, InstrumentSetupState, InstrumentSnapshot, InstrumentValue,
     LvdtReading, ScopeAttribute, ScopeChannel, WaveformFunction, WavegenAttribute, WavegenPreset,
 };
+use std::error::Error;
 
 fn measured(mean: f64, p2p: Option<f64>, ts: u64) -> LvdtReading {
     LvdtReading::Measured {
@@ -518,10 +518,38 @@ fn drag_mapping_clamps_to_usable_range_and_inverts() {
     };
     let range = NeedleTravelRange::derive(Some(&calibration), &scope, soft);
     assert_eq!(range.target_from_axis_fraction(0.0), Some(0.0));
-    assert!((range.target_from_axis_fraction(1.0).expect("max axis target") - 0.8).abs() < 1e-12);
-    assert!((range.target_from_axis_fraction(-1.0).expect("min axis target") + 0.8).abs() < 1e-12);
-    assert!((range.target_from_axis_fraction(2.5).expect("clamped max target") - 0.8).abs() < 1e-12);
-    assert!((range.target_from_axis_fraction(-2.5).expect("clamped min target") + 0.8).abs() < 1e-12);
+    assert!(
+        (range
+            .target_from_axis_fraction(1.0)
+            .expect("max axis target")
+            - 0.8)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (range
+            .target_from_axis_fraction(-1.0)
+            .expect("min axis target")
+            + 0.8)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (range
+            .target_from_axis_fraction(2.5)
+            .expect("clamped max target")
+            - 0.8)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (range
+            .target_from_axis_fraction(-2.5)
+            .expect("clamped min target")
+            + 0.8)
+            .abs()
+            < 1e-12
+    );
     assert_eq!(range.target_from_axis_fraction(f64::NAN), None);
     assert_eq!(range.clamp_mm(5.0), 0.8);
     assert_eq!(range.clamp_mm(-5.0), -0.8);

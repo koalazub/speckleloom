@@ -181,9 +181,12 @@ mod tests {
             &error,
             OutputFolderError::Inaccessible { path, .. } if path == &missing
         ));
-        let source = std::error::Error::source(&error).expect("inaccessible error keeps its source");
+        let source =
+            std::error::Error::source(&error).expect("inaccessible error keeps its source");
         assert_eq!(
-            source.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            source
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
             Some(std::io::ErrorKind::NotFound)
         );
         assert!(!missing.exists());

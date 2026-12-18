@@ -74,10 +74,14 @@ impl std::fmt::Display for UsbWatcherError {
             }
             Self::NotificationPort => formatter
                 .write_str("native USB watcher could not create an IOKit notification port"),
-            Self::NotificationFailure => formatter
-                .write_str("native USB watcher could not install IOKit USB notifications"),
+            Self::NotificationFailure => {
+                formatter.write_str("native USB watcher could not install IOKit USB notifications")
+            }
             Self::InstallStatus(status) => {
-                write!(formatter, "native USB watcher could not install: status {status}")
+                write!(
+                    formatter,
+                    "native USB watcher could not install: status {status}"
+                )
             }
             Self::StateUnavailable => {
                 formatter.write_str("native USB watcher hook state is unavailable")

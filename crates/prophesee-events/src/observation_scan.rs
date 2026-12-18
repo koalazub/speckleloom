@@ -227,9 +227,8 @@ pub(crate) fn payload_may_intersect(
                 let base = u64::from_le_bytes(*data.get(8..16)?.first_chunk::<8>()?);
                 let first = u32::from_le_bytes(*data.get(16..20)?.first_chunk::<4>()?);
                 let last_start = data.len().checked_sub(10)?;
-                let last = u32::from_le_bytes(
-                    *data.get(last_start..last_start + 4)?.first_chunk::<4>()?,
-                );
+                let last =
+                    u32::from_le_bytes(*data.get(last_start..last_start + 4)?.first_chunk::<4>()?);
                 Some((
                     base.checked_add(first.into())?,
                     base.checked_add(last.into())?,
@@ -238,9 +237,8 @@ pub(crate) fn payload_may_intersect(
             BatchKind::Triggers => {
                 let first = u64::from_le_bytes(*data.get(8..16)?.first_chunk::<8>()?);
                 let last_start = data.len().checked_sub(10)?;
-                let last = u64::from_le_bytes(
-                    *data.get(last_start..last_start + 8)?.first_chunk::<8>()?,
-                );
+                let last =
+                    u64::from_le_bytes(*data.get(last_start..last_start + 8)?.first_chunk::<8>()?);
                 Some((first, last))
             }
         }

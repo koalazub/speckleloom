@@ -18,14 +18,10 @@ fn trigger(t_us: u64) -> NativeTrigger {
 }
 
 #[test]
-fn regression_and_finalized_bin_rejections_are_transactional(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn regression_and_finalized_bin_rejections_are_transactional()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut accumulator = Accumulator::default();
-    accumulator.visit(
-        &[event(8_000, true)],
-        &[],
-        &mut |_| Ok::<(), RateError>(()),
-    )?;
+    accumulator.visit(&[event(8_000, true)], &[], &mut |_| Ok::<(), RateError>(()))?;
     let before = accumulator;
     assert_eq!(
         accumulator.validate(&[event(7_999, true)], &[]),
@@ -61,8 +57,8 @@ fn regression_and_finalized_bin_rejections_are_transactional(
 }
 
 #[test]
-fn bin_count_overflow_preserves_pending_state_and_publishes_nothing(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn bin_count_overflow_preserves_pending_state_and_publishes_nothing()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut rates = DerivedRates::default();
     rates.accumulator.pending = Some(Bin {
         index: 0,
@@ -102,8 +98,8 @@ fn bin_count_overflow_preserves_pending_state_and_publishes_nothing(
 }
 
 #[test]
-fn sparse_maximum_gap_has_fixed_state_and_reuses_the_payload_allocation(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn sparse_maximum_gap_has_fixed_state_and_reuses_the_payload_allocation()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut rates = DerivedRates::default();
     let mut payload = Vec::with_capacity(MAX_PAYLOAD_BYTES);
     let pointer = payload.as_ptr();
@@ -143,8 +139,8 @@ fn sparse_maximum_gap_has_fixed_state_and_reuses_the_payload_allocation(
 }
 
 #[test]
-fn bounded_payload_output_failure_propagates_and_only_written_counts_are_published(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn bounded_payload_output_failure_propagates_and_only_written_counts_are_published()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut rates = DerivedRates::default();
     let mut payload = Vec::with_capacity(MAX_PAYLOAD_BYTES);
     let events: Vec<_> = (0..2 * MAX_ROWS + 1)
@@ -178,8 +174,8 @@ fn bounded_payload_output_failure_propagates_and_only_written_counts_are_publish
 }
 
 #[test]
-fn final_pending_output_failure_is_primary_and_finish_publishes_once(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn final_pending_output_failure_is_primary_and_finish_publishes_once()
+-> Result<(), Box<dyn std::error::Error>> {
     for fail in [false, true] {
         let mut rates = DerivedRates::default();
         let mut payload = Vec::with_capacity(MAX_PAYLOAD_BYTES);

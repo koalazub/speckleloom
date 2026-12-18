@@ -213,9 +213,11 @@ impl RequestWatcher {
         let directory_file = File::open(directory)?;
         let queue = Arc::new(Kqueue::new()?);
         queue.register_changes(&[
-            vnode_event(usize::try_from(directory_file.as_raw_fd()).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
-            })?)?,
+            vnode_event(
+                usize::try_from(directory_file.as_raw_fd()).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                })?,
+            )?,
             user_event(
                 EventFlags::ADD | EventFlags::ENABLE | EventFlags::CLEAR,
                 EventFflags::NONE,
@@ -242,7 +244,9 @@ impl RequestWatcher {
         ) {
             Ok(event) => {
                 if let Err(error) = self.queue.register_changes(&[event]) {
-                    eprintln!("could not signal the software-test request watcher to stop: {error}");
+                    eprintln!(
+                        "could not signal the software-test request watcher to stop: {error}"
+                    );
                 }
             }
             Err(error) => {
@@ -503,9 +507,7 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                             let accumulation_ms = view
                                 .preferences
                                 .lock()
-                                .map_err(|error| {
-                                    format!("Preferences are unavailable: {error}")
-                                })?
+                                .map_err(|error| format!("Preferences are unavailable: {error}"))?
                                 .accumulation_ms();
                             view.supervisor
                                 .command(command, String::new(), accumulation_ms)?;
@@ -589,16 +591,15 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                     Err(e) => e,
                 };
             }
-            let (viewport, window_bounds) =
-                match main_window.update(cx, |_, window, _| {
-                    (window.viewport_size(), window.bounds())
-                }) {
-                    Ok(bounds) => bounds,
-                    Err(error) => {
-                        eprintln!("could not inspect the software-test window bounds: {error}");
-                        break;
-                    }
-                };
+            let (viewport, window_bounds) = match main_window
+                .update(cx, |_, window, _| (window.viewport_size(), window.bounds()))
+            {
+                Ok(bounds) => bounds,
+                Err(error) => {
+                    eprintln!("could not inspect the software-test window bounds: {error}");
+                    break;
+                }
+            };
             let evidence = this.update(cx, |view, cx| {
                 let s = view.supervisor.snapshot();
                 let prefs = match view.preferences.lock() {
@@ -755,7 +756,10 @@ mod event_tests {
         }
 
         fn wake_by_ref(self: &Arc<Self>) {
-            *self.notified.lock().expect("runtime probe watcher test operation") = true;
+            *self
+                .notified
+                .lock()
+                .expect("runtime probe watcher test operation") = true;
             self.changed.notify_one();
         }
     }
@@ -776,9 +780,15 @@ mod event_tests {
             if remaining.is_zero() {
                 return false;
             }
-            let mut notified = waiter.notified.lock().expect("runtime probe watcher test operation");
+            let mut notified = waiter
+                .notified
+                .lock()
+                .expect("runtime probe watcher test operation");
             while !*notified {
-                let (next, result) = waiter.changed.wait_timeout(notified, remaining).expect("runtime probe watcher test operation");
+                let (next, result) = waiter
+                    .changed
+                    .wait_timeout(notified, remaining)
+                    .expect("runtime probe watcher test operation");
                 notified = next;
                 if result.timed_out() && !*notified {
                     return false;
@@ -815,8 +825,10 @@ mod event_tests {
 
     fn replace_request(directory: &Path, id: u64) {
         let temporary = directory.join("request.tmp");
-        std::fs::write(&temporary, format!("{id}\tstatus\t\n")).expect("runtime probe watcher test operation");
-        std::fs::rename(temporary, directory.join("request.tsv")).expect("runtime probe watcher test operation");
+        std::fs::write(&temporary, format!("{id}\tstatus\t\n"))
+            .expect("runtime probe watcher test operation");
+        std::fs::rename(temporary, directory.join("request.tsv"))
+            .expect("runtime probe watcher test operation");
     }
 
     #[test]
@@ -824,15 +836,23 @@ mod event_tests {
         let directory = TestDirectory::new();
         replace_request(&directory.0, 7);
         let (notifier, mut receiver) = event_channel();
-        let watcher = RequestWatcher::start(&directory.0, notifier).expect("runtime probe watcher test operation");
+        let watcher = RequestWatcher::start(&directory.0, notifier)
+            .expect("runtime probe watcher test operation");
         assert!(await_signal(&mut receiver, Duration::from_secs(3)));
-        assert_eq!(next_request(&directory.0, 0).expect("runtime probe watcher test operation").id, 7);
+        assert_eq!(
+            next_request(&directory.0, 0)
+                .expect("runtime probe watcher test operation")
+                .id,
+            7
+        );
         drop(watcher);
     }
 
     #[test]
     fn atomic_state_publication_wakes_before_the_receiver_waits() {
-        let _serial = TEST_NOTIFIER_LOCK.lock().expect("runtime probe watcher test operation");
+        let _serial = TEST_NOTIFIER_LOCK
+            .lock()
+            .expect("runtime probe watcher test operation");
         let directory = TestDirectory::new();
         let (notifier, mut receiver) = event_channel();
         let notifier_id = activate_notifier(notifier);
@@ -841,7 +861,8 @@ mod event_tests {
         notify();
         assert!(await_signal(&mut receiver, Duration::from_secs(3)));
         assert_eq!(
-            std::fs::read_to_string(directory.0.join("evidence.txt")).expect("runtime probe watcher test operation"),
+            std::fs::read_to_string(directory.0.join("evidence.txt"))
+                .expect("runtime probe watcher test operation"),
             evidence
         );
         clear_notifier(notifier_id);
@@ -849,7 +870,9 @@ mod event_tests {
 
     #[test]
     fn atomic_state_publication_wakes_a_registered_receiver() {
-        let _serial = TEST_NOTIFIER_LOCK.lock().expect("runtime probe watcher test operation");
+        let _serial = TEST_NOTIFIER_LOCK
+            .lock()
+            .expect("runtime probe watcher test operation");
         let directory = TestDirectory::new();
         let (notifier, mut receiver) = event_channel();
         let notifier_id = activate_notifier(notifier);
@@ -858,12 +881,14 @@ mod event_tests {
             &mut receiver,
             Duration::from_secs(3),
             || {
-                write_evidence(&directory.0, evidence).expect("runtime probe watcher test operation");
+                write_evidence(&directory.0, evidence)
+                    .expect("runtime probe watcher test operation");
                 notify();
             }
         ));
         assert_eq!(
-            std::fs::read_to_string(directory.0.join("evidence.txt")).expect("runtime probe watcher test operation"),
+            std::fs::read_to_string(directory.0.join("evidence.txt"))
+                .expect("runtime probe watcher test operation"),
             evidence
         );
         clear_notifier(notifier_id);
@@ -873,7 +898,8 @@ mod event_tests {
     fn coalesced_atomic_requests_wake_a_registered_waiter_with_the_latest_id() {
         let directory = TestDirectory::new();
         let (notifier, mut receiver) = event_channel();
-        let watcher = RequestWatcher::start(&directory.0, notifier).expect("runtime probe watcher test operation");
+        let watcher = RequestWatcher::start(&directory.0, notifier)
+            .expect("runtime probe watcher test operation");
         assert!(await_signal_after(
             &mut receiver,
             Duration::from_secs(3),
@@ -882,13 +908,20 @@ mod event_tests {
                 replace_request(&directory.0, 2);
             }
         ));
-        assert_eq!(next_request(&directory.0, 0).expect("runtime probe watcher test operation").id, 2);
+        assert_eq!(
+            next_request(&directory.0, 0)
+                .expect("runtime probe watcher test operation")
+                .id,
+            2
+        );
         drop(watcher);
     }
 
     #[test]
     fn notifier_slot_is_the_single_enabled_source() {
-        let _serial = TEST_NOTIFIER_LOCK.lock().expect("runtime probe watcher test operation");
+        let _serial = TEST_NOTIFIER_LOCK
+            .lock()
+            .expect("runtime probe watcher test operation");
         let (notifier, _receiver) = event_channel();
         assert!(!enabled());
         let notifier_id = activate_notifier(notifier);

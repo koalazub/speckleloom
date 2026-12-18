@@ -29,11 +29,17 @@ impl HookFixture {
                 cleanup,
                 executor,
                 reply: Arc::new(move |terminal| {
-                    reply_log.lock().expect("native termination test operation").push(terminal);
+                    reply_log
+                        .lock()
+                        .expect("native termination test operation")
+                        .push(terminal);
                     Ok(())
                 }),
                 schedule_wake: Arc::new(move |delay| {
-                    schedule_log.lock().expect("native termination test operation").push(delay);
+                    schedule_log
+                        .lock()
+                        .expect("native termination test operation")
+                        .push(delay);
                     notifications.notify();
                     Ok(())
                 }),
@@ -56,16 +62,28 @@ impl HookFixture {
     }
 
     fn replies(&self) -> Vec<bool> {
-        self.replies.lock().expect("native termination test operation").clone()
+        self.replies
+            .lock()
+            .expect("native termination test operation")
+            .clone()
     }
 
     fn scheduled(&self) -> Vec<Duration> {
-        self.scheduled.lock().expect("native termination test operation").clone()
+        self.scheduled
+            .lock()
+            .expect("native termination test operation")
+            .clone()
     }
 
     async fn wait_for_schedules(&self, count: usize) {
         loop {
-            if self.scheduled.lock().expect("native termination test operation").len() >= count {
+            if self
+                .scheduled
+                .lock()
+                .expect("native termination test operation")
+                .len()
+                >= count
+            {
                 return;
             }
             assert!(self.delivered.changed().await);
@@ -469,7 +487,8 @@ async fn slow_flush(cx: &mut TestAppContext, failed: bool) {
     let jobs = NativeEventJobManager::default();
     let mut jobs_changed = jobs.subscribe();
     let job_cli = scratch.path().join("supervisor-fixture-job");
-    std::os::unix::fs::symlink(fixture_program(), &job_cli).expect("native termination test operation");
+    std::os::unix::fs::symlink(fixture_program(), &job_cli)
+        .expect("native termination test operation");
     jobs.start(
         job_cli,
         NativeEventJobKind::ExportArrays,

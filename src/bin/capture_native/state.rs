@@ -666,8 +666,7 @@ pub(super) fn update_recording_stats(
     update: impl FnOnce(&mut RecordingStats),
 ) {
     let (critical, poison) = {
-        let (mut stats, poison) =
-            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+        let (mut stats, poison) = lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let prior = RecordingDiagnosticsKey::capture(&stats.recording);
         update(&mut stats.recording);
         (

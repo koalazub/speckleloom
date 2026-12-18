@@ -1315,7 +1315,10 @@ mod tests {
             rows.get(2).expect("reason row").2,
             "Waiting for event-batch statistics"
         );
-        assert_eq!(rows.get(3).expect("provenance row").2, "Application display policy");
+        assert_eq!(
+            rows.get(3).expect("provenance row").2,
+            "Application display policy"
+        );
         assert_eq!(rows.get(4).expect("observed batches row").2, "Unavailable");
         assert_eq!(rows.get(5).expect("median rate row").2, "Unavailable");
         adjustment.observed_batches = Some(0);

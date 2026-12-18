@@ -47,7 +47,9 @@ impl Display for PresentationFailure {
                 subject: PresentationSubject::RuneWindow,
                 built: true,
                 timed_out: false,
-            } => formatter.write_str("rune window drew a frame but did not present one before exit"),
+            } => {
+                formatter.write_str("rune window drew a frame but did not present one before exit")
+            }
             Self::FrameNotPresented {
                 subject: PresentationSubject::RuneWindow,
                 built: false,
@@ -63,8 +65,7 @@ impl Display for PresentationFailure {
                 subject: PresentationSubject::RuneWindow,
                 built: false,
                 timed_out: true,
-            } => formatter
-                .write_str("rune window did not build and draw a frame before timeout"),
+            } => formatter.write_str("rune window did not build and draw a frame before timeout"),
             Self::FrameNotPresented {
                 subject: PresentationSubject::GpuPattern,
                 built: false,
@@ -83,9 +84,7 @@ impl Display for PresentationFailure {
             Self::GpuDeviceLost => {
                 formatter.write_str("GPU device was lost before the pattern engine was ready")
             }
-            Self::GpuEngineNotBuilt => {
-                formatter.write_str("GPU pattern engine could not be built")
-            }
+            Self::GpuEngineNotBuilt => formatter.write_str("GPU pattern engine could not be built"),
             Self::GpuInitializationPanicked => {
                 formatter.write_str("GPU pattern engine panicked during initialization")
             }
@@ -353,7 +352,9 @@ mod tests {
             QuitDelayError::InvalidNumber { value, .. } if value.as_str() == "not-a-number"
         ));
         let Some(source) = error.source() else {
-            return Err(std::io::Error::other("quit delay error must preserve parse source").into());
+            return Err(
+                std::io::Error::other("quit delay error must preserve parse source").into(),
+            );
         };
         assert!(source.downcast_ref::<std::num::ParseIntError>().is_some());
         Ok(())

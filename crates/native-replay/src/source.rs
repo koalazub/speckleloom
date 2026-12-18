@@ -52,10 +52,11 @@ impl SourceIdentity {
 }
 
 fn unix_ns(seconds: i64, nanos: i64) -> NativeReplayResult<u64> {
-    let seconds = u64::try_from(seconds).map_err(|source| NativeReplayError::IntegerConversion {
-        context: "source timestamp seconds",
-        source,
-    })?;
+    let seconds =
+        u64::try_from(seconds).map_err(|source| NativeReplayError::IntegerConversion {
+            context: "source timestamp seconds",
+            source,
+        })?;
     let nanos = u64::try_from(nanos).map_err(|source| NativeReplayError::IntegerConversion {
         context: "source timestamp nanoseconds",
         source,
@@ -91,7 +92,9 @@ pub(crate) fn validate_file_crcs(bytes: &[u8]) -> NativeReplayResult<()> {
                     NativeReplayError::InvalidSource("MCAP read cursor overflows".to_owned())
                 })?;
                 let chunk = bytes.get(cursor..end).ok_or_else(|| {
-                    NativeReplayError::InvalidSource("MCAP read chunk is outside the source".to_owned())
+                    NativeReplayError::InvalidSource(
+                        "MCAP read chunk is outside the source".to_owned(),
+                    )
                 })?;
                 reader.insert(take).copy_from_slice(chunk);
                 cursor = end;

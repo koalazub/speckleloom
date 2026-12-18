@@ -132,7 +132,9 @@ fn texture_keeps_sparse_positive_and_negative_pixels() {
     let (image, positive, negative) =
         PreviewFrame::make_image(&[0, 1, 0, 2, 0, 0], 3, 2).expect("valid test image");
     assert_eq!((positive, negative), (1, 1));
-    let bytes = image.as_bytes(0).expect("process supervisor test operation");
+    let bytes = image
+        .as_bytes(0)
+        .expect("process supervisor test operation");
     assert_eq!(bytes.len(), 24);
     assert_eq!(&bytes[4..8], &[255, 205, 0, 255]);
     assert_eq!(&bytes[12..16], &[0, 184, 255, 255]);
@@ -156,7 +158,12 @@ fn texture_keeps_sparse_positive_and_negative_pixels() {
     );
     let (invalid, _, _) =
         PreviewFrame::make_image(&[3], 1, 1).expect("invalid pixel maps to black");
-    assert_eq!(invalid.as_bytes(0).expect("process supervisor test operation"), &[0, 0, 0, 255]);
+    assert_eq!(
+        invalid
+            .as_bytes(0)
+            .expect("process supervisor test operation"),
+        &[0, 0, 0, 255]
+    );
     assert!(PreviewFrame::make_image(&[0], 2, 2).is_none());
 }
 fn wait(s: &Supervisor, phase: Phase) -> Snapshot {
@@ -267,7 +274,12 @@ fn wait_until_synthetic_recorded(
         },
         "synthetic recording did not publish written events",
     );
-    snapshot.diagnostics.as_ref().expect("process supervisor test operation").recording.clone()
+    snapshot
+        .diagnostics
+        .as_ref()
+        .expect("process supervisor test operation")
+        .recording
+        .clone()
 }
 
 fn frame_message(sequence: u64, pixels: &[u8]) -> Vec<u8> {
@@ -587,7 +599,8 @@ fn real_child_error_packets_are_typed_deduplicated_and_not_joined_with_stderr() 
     );
     assert!(snapshot.stderr.contains("duplicated detail"));
     assert!(!snapshot.message.contains(cause));
-    let primary = SessionDiagnostic::primary(&snapshot.session_errors).expect("process supervisor test operation");
+    let primary = SessionDiagnostic::primary(&snapshot.session_errors)
+        .expect("process supervisor test operation");
     assert_eq!(primary.title(), "No camera connected");
     assert_eq!(primary.copy_text().matches(cause).count(), 1);
 }
@@ -769,7 +782,11 @@ fn file_sha256(path: &Path) -> String {
 fn directory_entries(path: &Path) -> Vec<std::ffi::OsString> {
     let mut entries = fs::read_dir(path)
         .expect("process supervisor test operation")
-        .map(|entry| entry.expect("process supervisor test operation").file_name())
+        .map(|entry| {
+            entry
+                .expect("process supervisor test operation")
+                .file_name()
+        })
         .collect::<Vec<_>>();
     entries.sort();
     entries
@@ -871,7 +888,9 @@ fn synthetic_child_publishes_final_count_and_image_without_output_file() {
     let mut encoded = frame_message(1, &[1, 2]);
     encoded.extend(finished_message(2));
     let supervisor = Supervisor::new();
-    supervisor.start(child_for_bytes(&encoded, "", 0)).expect("process supervisor test operation");
+    supervisor
+        .start(child_for_bytes(&encoded, "", 0))
+        .expect("process supervisor test operation");
     let done = wait(&supervisor, Phase::Completed);
     assert_eq!(done.total_events, 2);
     assert_eq!(done.output_bytes, 0);
@@ -1005,7 +1024,9 @@ fn replay_analysis_handshake_and_reopen_cycle() {
         std::process::id()
     ));
     fs::create_dir(&directory).expect("process supervisor test operation");
-    let directory = directory.canonicalize().expect("process supervisor test operation");
+    let directory = directory
+        .canonicalize()
+        .expect("process supervisor test operation");
     let input = directory.join("analysis source with spaces ü.mcap");
     let export = directory.join("analysis exported clip.mcap");
     let (expected_events, expected_triggers) = replay_recording(&input);
@@ -1033,7 +1054,9 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     assert_ne!(generation, 0);
     assert_eq!(
         ready.snapshot.timeline.source_path,
-        input.canonicalize().expect("process supervisor test operation")
+        input
+            .canonicalize()
+            .expect("process supervisor test operation")
     );
     let eof_snapshot = wait_for_event(
         &supervisor,
@@ -1151,7 +1174,8 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     };
     assert_eq!(filtered_snapshot.filters, filters);
 
-    let range = crate::replay_analysis_ui::SensorTimeRange::new(100, 131).expect("process supervisor test operation");
+    let range = crate::replay_analysis_ui::SensorTimeRange::new(100, 131)
+        .expect("process supervisor test operation");
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: ready.generation,
@@ -1225,7 +1249,9 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     assert_ne!(reopened.generation, ready.generation);
     assert_eq!(
         reopened.snapshot.timeline.source_path,
-        input.canonicalize().expect("process supervisor test operation")
+        input
+            .canonicalize()
+            .expect("process supervisor test operation")
     );
     assert!(
         supervisor
@@ -1294,7 +1320,9 @@ fn replay_analysis_relocates_after_rename_and_accepts_playback() {
         std::process::id()
     ));
     fs::create_dir(&directory).expect("process supervisor test operation");
-    let directory = directory.canonicalize().expect("process supervisor test operation");
+    let directory = directory
+        .canonicalize()
+        .expect("process supervisor test operation");
     let input = directory.join("rename source.mcap");
     let renamed = directory.join("rename target.mcap");
     let _ = replay_recording(&input);
@@ -1341,7 +1369,9 @@ fn replay_analysis_relocates_after_rename_and_accepts_playback() {
     else {
         panic!("source relocation was not acknowledged: {relocated:?}");
     };
-    let renamed = renamed.canonicalize().expect("process supervisor test operation");
+    let renamed = renamed
+        .canonicalize()
+        .expect("process supervisor test operation");
     assert_eq!(relocated_snapshot.timeline.source_path, renamed);
     let updated_snapshot = wait_for_event(
         &supervisor,
@@ -1407,7 +1437,9 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
     let directory =
         std::env::temp_dir().join(format!("gpui loop replay {} {unique}", std::process::id()));
     fs::create_dir(&directory).expect("process supervisor test operation");
-    let directory = directory.canonicalize().expect("process supervisor test operation");
+    let directory = directory
+        .canonicalize()
+        .expect("process supervisor test operation");
     let input = directory.join("loop source.mcap");
     let info = NativeDeviceInfo {
         name: "Synthetic loop fixture".into(),
@@ -1457,7 +1489,9 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
     let ready = ready_snapshot
         .replay_analysis_ready
         .expect("validated loop replay readiness");
-    let canonical = input.canonicalize().expect("process supervisor test operation");
+    let canonical = input
+        .canonicalize()
+        .expect("process supervisor test operation");
     assert!(!ready.snapshot.timeline.playback_loop);
 
     let _ = wait_for_event(
@@ -1682,7 +1716,10 @@ fn malformed_analysis_replay_fails_without_ready_and_drains_pipes() {
     assert!(!diagnostic.detail.is_empty());
     assert!(!failed.stderr.contains("acquisition:"));
     assert_eq!(failed.output_bytes, 0);
-    assert_eq!(fs::read(&input).expect("process supervisor test operation"), b"not an MCAP recording");
+    assert_eq!(
+        fs::read(&input).expect("process supervisor test operation"),
+        b"not an MCAP recording"
+    );
     fs::remove_dir_all(directory).expect("process supervisor test operation");
 }
 
@@ -1801,7 +1838,12 @@ fn duplicate_start_is_rejected() {
     let output = std::env::temp_dir().join(format!("gpui-duplicate-{}.mcap", std::process::id()));
     let s = Supervisor::new();
     s.start(launch(
-        &[worker().to_str().expect("process supervisor test operation"), "synthetic"],
+        &[
+            worker()
+                .to_str()
+                .expect("process supervisor test operation"),
+            "synthetic",
+        ],
         output.clone(),
     ))
     .expect("process supervisor test operation");
@@ -1818,7 +1860,8 @@ fn preview_is_bounded_under_overflow() {
     }
     encoded.extend(finished_message(0));
     let s = Supervisor::new();
-    s.start(child_for_bytes(&encoded, "", 0)).expect("process supervisor test operation");
+    s.start(child_for_bytes(&encoded, "", 0))
+        .expect("process supervisor test operation");
     let done = wait(&s, Phase::Completed);
     let frame = done
         .frame
@@ -1826,7 +1869,10 @@ fn preview_is_bounded_under_overflow() {
     assert_eq!(frame.sequence, 1024);
     assert_eq!((frame.positive_count, frame.negative_count), (1, 1));
     assert_eq!(
-        frame.image.as_bytes(0).expect("process supervisor test operation"),
+        frame
+            .image
+            .as_bytes(0)
+            .expect("process supervisor test operation"),
         &[255, 205, 0, 255, 0, 184, 255, 255]
     );
     assert_eq!(done.output_bytes, 0);
@@ -1856,7 +1902,9 @@ fn successful_exit_without_session_finished_is_error_and_fails_unconfirmed_recor
         "/scratch/abandoned.mcap",
     );
     let supervisor = Supervisor::new();
-    supervisor.start(child_for_bytes(&bytes, "", 0)).expect("process supervisor test operation");
+    supervisor
+        .start(child_for_bytes(&bytes, "", 0))
+        .expect("process supervisor test operation");
     let snapshot = wait(&supervisor, Phase::Error);
     assert!(
         snapshot.message.contains("completion acknowledgement"),
@@ -1957,7 +2005,15 @@ fn recording_start_and_stop_are_independent_of_preview_and_session() {
     let s = Supervisor::new();
     let subscription = s.subscribe();
     s.start_source(
-        launch(&[worker().to_str().expect("process supervisor test operation"), "synthetic"], PathBuf::new()),
+        launch(
+            &[
+                worker()
+                    .to_str()
+                    .expect("process supervisor test operation"),
+                "synthetic",
+            ],
+            PathBuf::new(),
+        ),
         Some(capture_protocol::Source::Synthetic),
     )
     .expect("process supervisor test operation");
@@ -1997,12 +2053,29 @@ fn recording_start_and_stop_are_independent_of_preview_and_session() {
     );
     assert_eq!(finalized.phase, Phase::Running);
     assert!(finalized.frame.is_some());
-    let recording = finalized.diagnostics.expect("process supervisor test operation").recording;
-    assert!(recording.events_written.expect("process supervisor test operation") > 0);
-    assert_eq!(decoded_event_count(&out), recording.events_written.expect("process supervisor test operation"));
+    let recording = finalized
+        .diagnostics
+        .expect("process supervisor test operation")
+        .recording;
+    assert!(
+        recording
+            .events_written
+            .expect("process supervisor test operation")
+            > 0
+    );
     assert_eq!(
-        fs::metadata(&out).expect("process supervisor test operation").len(),
-        recording.bytes_written.expect("process supervisor test operation")
+        decoded_event_count(&out),
+        recording
+            .events_written
+            .expect("process supervisor test operation")
+    );
+    assert_eq!(
+        fs::metadata(&out)
+            .expect("process supervisor test operation")
+            .len(),
+        recording
+            .bytes_written
+            .expect("process supervisor test operation")
     );
     assert!(recording.finalized);
     s.stop();
@@ -2022,7 +2095,15 @@ fn recording_failure_keeps_preview_running_until_source_exit() {
     let subscription = supervisor.subscribe();
     supervisor
         .start_source(
-            launch(&[worker().to_str().expect("process supervisor test operation"), "synthetic"], PathBuf::new()),
+            launch(
+                &[
+                    worker()
+                        .to_str()
+                        .expect("process supervisor test operation"),
+                    "synthetic",
+                ],
+                PathBuf::new(),
+            ),
             Some(capture_protocol::Source::Synthetic),
         )
         .expect("process supervisor test operation");
@@ -2055,8 +2136,10 @@ fn recording_failure_keeps_preview_running_until_source_exit() {
     );
     let recording_started = wait_until_synthetic_recorded(&supervisor, &subscription);
     assert!(recording_started.events_written.unwrap_or(0) > 0);
-    fs::rename(&recording_directory, &relocated_directory).expect("process supervisor test operation");
-    std::os::unix::fs::symlink(dir.join("missing"), &recording_directory).expect("process supervisor test operation");
+    fs::rename(&recording_directory, &relocated_directory)
+        .expect("process supervisor test operation");
+    std::os::unix::fs::symlink(dir.join("missing"), &recording_directory)
+        .expect("process supervisor test operation");
     let relocated_output = relocated_directory.join("failed.mcap");
     assert!(relocated_output.is_file());
     supervisor
@@ -2133,11 +2216,19 @@ fn recording_failure_keeps_preview_running_until_source_exit() {
     );
     assert!(preview_progress.frame.is_some());
     assert!(
-        decoded_event_count(&relocated_output) >= failed.events_written.expect("process supervisor test operation"),
+        decoded_event_count(&relocated_output)
+            >= failed
+                .events_written
+                .expect("process supervisor test operation"),
         "failed recording contains fewer decoded events than its published count"
     );
     assert!(
-        fs::metadata(&relocated_output).expect("process supervisor test operation").len() >= failed.bytes_written.expect("process supervisor test operation"),
+        fs::metadata(&relocated_output)
+            .expect("process supervisor test operation")
+            .len()
+            >= failed
+                .bytes_written
+                .expect("process supervisor test operation"),
         "failed recording is smaller than its last published byte count"
     );
     assert!(failed.triggers_written.is_some());
@@ -2148,7 +2239,8 @@ fn recording_failure_keeps_preview_running_until_source_exit() {
 fn synthetic_rate_is_published() {
     let s = Supervisor::new();
     let subscription = s.subscribe();
-    s.start(launch(&["synthetic"], PathBuf::new())).expect("process supervisor test operation");
+    s.start(launch(&["synthetic"], PathBuf::new()))
+        .expect("process supervisor test operation");
     wait_for_synthetic_ready(&s, &subscription);
     let current = wait_for_event(
         &s,
@@ -2237,7 +2329,8 @@ fn malformed_and_truncated_binary_messages_are_protocol_errors() {
         ("truncated-prefix", vec![0x0a, 0x00, 0x00]),
     ] {
         let s = Supervisor::new();
-        s.start(child_for_bytes(&encoded, "", 0)).expect("process supervisor test operation");
+        s.start(child_for_bytes(&encoded, "", 0))
+            .expect("process supervisor test operation");
         let result = wait(&s, Phase::Error);
         assert!(
             result.message.contains("stdout protocol error"),
@@ -2427,7 +2520,9 @@ fn lifecycle_failure_categories_are_distinct_through_supervisor_and_diagnostics(
         payload.extend(finished_message(0));
         let supervisor = Supervisor::new();
         let subscription = supervisor.subscribe();
-        supervisor.start(child_for_bytes(&payload, "", 0)).expect("process supervisor test operation");
+        supervisor
+            .start(child_for_bytes(&payload, "", 0))
+            .expect("process supervisor test operation");
         let snapshot = wait_for_event(
             &supervisor,
             &subscription,

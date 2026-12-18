@@ -160,8 +160,7 @@ pub fn encode_piezo_batch(batch: &PiezoBatch) -> Result<Vec<u8>, PiezoCodecError
         let Ok(dt_us) = u32::try_from(sample.device_us - first_device_us) else {
             return Err(PiezoCodecError::DeviceDeltaExceedsU32);
         };
-        let Ok(host_dt_us) =
-            u32::try_from((sample.host_mono_ns - first_host_mono_ns) / 1_000)
+        let Ok(host_dt_us) = u32::try_from((sample.host_mono_ns - first_host_mono_ns) / 1_000)
         else {
             return Err(PiezoCodecError::HostDeltaExceedsU32);
         };
@@ -322,8 +321,8 @@ mod tests {
     }
 
     #[test]
-    fn piezo_decode_rejects_truncated_and_reserved_payloads(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn piezo_decode_rejects_truncated_and_reserved_payloads()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             decode_piezo_batch(&[0u8; 10]),
             Err(PiezoCodecError::TruncatedHeader)

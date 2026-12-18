@@ -604,10 +604,7 @@ mod tests {
         truncated.extend_from_slice(b"bench");
         let error = bounded_metadata(mcap::records::op::METADATA, &truncated)
             .expect_err("truncated metadata must fail");
-        assert!(matches!(
-            error,
-            ProvenanceError::MetadataTruncatedLength
-        ));
+        assert!(matches!(error, ProvenanceError::MetadataTruncatedLength));
         Ok(())
     }
 }

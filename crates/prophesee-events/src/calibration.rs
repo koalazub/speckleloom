@@ -178,7 +178,9 @@ pub enum CalibrationAnalysisError {
         candidate_limit: usize,
         limit: usize,
     },
-    #[error("calibration candidate slot index exceeds uint32 for {candidate_limit} candidates: {source}")]
+    #[error(
+        "calibration candidate slot index exceeds uint32 for {candidate_limit} candidates: {source}"
+    )]
     CandidateSlotOverflow {
         candidate_limit: usize,
         #[source]

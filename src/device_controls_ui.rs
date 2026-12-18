@@ -707,9 +707,7 @@ impl DeviceControlsWindow {
         cx.notify();
     }
 
-    fn preset_input(
-        &self,
-    ) -> Result<(PresetDraftCheckpoint, PresetDriver), CameraControlError> {
+    fn preset_input(&self) -> Result<(PresetDraftCheckpoint, PresetDriver), CameraControlError> {
         if self.preset_state.is_busy() || self.edit_session.is_open() {
             return Err(CameraControlError::EditorOrPresetOperationActive);
         }
@@ -1145,22 +1143,19 @@ impl DeviceControlsWindow {
         } else {
             HotPixelMaskSelection::Selected(self.hot_pixel.selection.clone())
         };
-        let settings =
-            match crate::settings::Settings::load_outcome_from(&crate::settings::Settings::file_path())
-            {
-                Ok(Some(settings)) => settings,
-                Ok(None) => crate::settings::Settings::default(),
-                Err(error) => {
-                    self.message = format!(
-                        "Calibrate and Record could not read saved settings: {error}"
-                    );
-                    cx.notify();
-                    return;
-                }
-            };
-        let timestamp = match std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-        {
+        let settings = match crate::settings::Settings::load_outcome_from(
+            &crate::settings::Settings::file_path(),
+        ) {
+            Ok(Some(settings)) => settings,
+            Ok(None) => crate::settings::Settings::default(),
+            Err(error) => {
+                self.message =
+                    format!("Calibrate and Record could not read saved settings: {error}");
+                cx.notify();
+                return;
+            }
+        };
+        let timestamp = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
             Ok(timestamp) => timestamp,
             Err(error) => {
                 self.message = format!(
@@ -1239,9 +1234,7 @@ impl DeviceControlsWindow {
             cx.background_executor()
                 .timer(remaining.max(Duration::from_millis(10)))
                 .await;
-            if let Err(error) =
-                this.update(cx, |view, cx| view.advance_calibrated_recording(cx))
-            {
+            if let Err(error) = this.update(cx, |view, cx| view.advance_calibrated_recording(cx)) {
                 crate::shell::report_detached_ui_update(
                     "calibrated recording deadline update",
                     error,
@@ -1341,9 +1334,8 @@ impl Drop for DeviceControlsWindow {
             .is_some()
             && let Err(error) = self.supervisor.stop_hot_pixel_baseline()
         {
-            self.hot_pixel.message = format!(
-                "Hot-pixel baseline stop failed while closing controls: {error}"
-            );
+            self.hot_pixel.message =
+                format!("Hot-pixel baseline stop failed while closing controls: {error}");
         }
     }
 }
@@ -3368,10 +3360,9 @@ impl DeviceControlsWindow {
             .flex()
             .flex_col()
             .gap(rems(ui_design::SPACE_TIGHT_REM));
-        if let (Some(apply_reason), Some(revert_reason)) = (
-            apply_availability.reason(),
-            revert_availability.reason(),
-        ) && apply_reason == revert_reason
+        if let (Some(apply_reason), Some(revert_reason)) =
+            (apply_availability.reason(), revert_availability.reason())
+            && apply_reason == revert_reason
         {
             footer_reasons = footer_reasons.child(
                 caption_with_color(
@@ -3651,7 +3642,8 @@ mod tests {
     }
 
     fn capabilities() -> Evk4DeviceCapabilities {
-        configuration::evk4_device_capabilities("ui-test-descriptor", None).expect("UI test capabilities fixture")
+        configuration::evk4_device_capabilities("ui-test-descriptor", None)
+            .expect("UI test capabilities fixture")
     }
 
     fn configuration_state(
@@ -3776,11 +3768,15 @@ mod tests {
         press_and_release_keys(window_cx, "tab enter");
         assert_eq!(view.read_with(window_cx, |view, _| view.disabled_count), 0);
 
-        let disabled_bounds = window_cx.debug_bounds("keyboard-disabled").expect("device controls test fixture");
+        let disabled_bounds = window_cx
+            .debug_bounds("keyboard-disabled")
+            .expect("device controls test fixture");
         window_cx.simulate_click(disabled_bounds.center(), gpui::Modifiers::default());
         assert_eq!(view.read_with(window_cx, |view, _| view.disabled_count), 0);
         let action_count_before_pointer = view.read_with(window_cx, |view, _| view.action_count);
-        let action_bounds = window_cx.debug_bounds("keyboard-action").expect("device controls test fixture");
+        let action_bounds = window_cx
+            .debug_bounds("keyboard-action")
+            .expect("device controls test fixture");
         window_cx.simulate_click(action_bounds.center(), gpui::Modifiers::default());
         assert_eq!(
             view.read_with(window_cx, |view, _| view.action_count),
@@ -3811,7 +3807,11 @@ mod tests {
             view.read_with(window_cx, |view, _| {
                 (
                     view.edit_session.target(),
-                    view.controller.configuration().expect("camera configuration fixture").x_mask.clone(),
+                    view.controller
+                        .configuration()
+                        .expect("camera configuration fixture")
+                        .x_mask
+                        .clone(),
                     view.message.clone(),
                 )
             }),
@@ -3827,7 +3827,11 @@ mod tests {
             view.read_with(window_cx, |view, _| {
                 (
                     view.edit_session.target(),
-                    view.controller.configuration().expect("camera configuration fixture").x_mask.clone(),
+                    view.controller
+                        .configuration()
+                        .expect("camera configuration fixture")
+                        .x_mask
+                        .clone(),
                 )
             }),
             (None, vec![0; 20])
@@ -3847,8 +3851,10 @@ mod tests {
         state.applied_origin = wire::ValueOrigin::ApplicationShadow;
         state.readback_mode = wire::ReadbackMode::ApplicationShadow;
         let mut snapshot = live_camera_snapshot(state.clone());
-        snapshot.device_capabilities =
-            Some(configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture"));
+        snapshot.device_capabilities = Some(
+            configuration::evk4_device_capabilities("0.17.0", None)
+                .expect("EVK4 0.17.0 capabilities fixture"),
+        );
         snapshot.acknowledged_configuration = Some(original.clone());
         snapshot.diagnostics = Some(diagnostics_with_recording_phase(Some(
             wire::RecordingPhase::Idle,
@@ -3876,7 +3882,11 @@ mod tests {
             view.read_with(window_cx, |view, _| {
                 (
                     view.edit_session.target(),
-                    view.controller.configuration().expect("camera configuration fixture").biases.diff_on,
+                    view.controller
+                        .configuration()
+                        .expect("camera configuration fixture")
+                        .biases
+                        .diff_on,
                     view.controller.dirty(),
                 )
             }),
@@ -4008,7 +4018,8 @@ mod tests {
 
     #[test]
     fn expert_raw_threshold_descriptor_requires_native_evk4_wire_representation_bounds() {
-        let capabilities = configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture");
+        let capabilities = configuration::evk4_device_capabilities("0.17.0", None)
+            .expect("EVK4 0.17.0 capabilities fixture");
         for (field, expected_path) in [
             (BiasField::DiffOn, "biases.diff_on"),
             (BiasField::DiffOff, "biases.diff_off"),
@@ -4071,7 +4082,8 @@ mod tests {
 
     #[test]
     fn expert_raw_threshold_controller_commits_to_draft_without_claiming_application() {
-        let capabilities = configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture");
+        let capabilities = configuration::evk4_device_capabilities("0.17.0", None)
+            .expect("EVK4 0.17.0 capabilities fixture");
         let original = DeviceSensorConfiguration::default();
         let mut controller = DeviceControlsController::default();
         controller.rebase(57, original.clone(), Some(original.clone()));
@@ -4093,7 +4105,9 @@ mod tests {
             .set_expert_raw_threshold(&snapshot, BiasField::DiffOff, 255)
             .expect("device controls test fixture");
 
-        let draft = controller.configuration().expect("camera configuration fixture");
+        let draft = controller
+            .configuration()
+            .expect("camera configuration fixture");
         assert_eq!(draft.biases.diff_on, 0);
         assert_eq!(draft.biases.diff_off, i16::from(u8::MAX));
         assert!(controller.dirty());
@@ -4101,14 +4115,19 @@ mod tests {
         assert!(controller.pending_request().is_none());
         assert!(controller.submitted_request().is_none());
 
-        let committed = controller.configuration().expect("camera configuration fixture").clone();
+        let committed = controller
+            .configuration()
+            .expect("camera configuration fixture")
+            .clone();
         assert_eq!(
             controller.set_expert_raw_threshold(&snapshot, BiasField::DiffOn, 256),
             Err(CameraControlError::RawThresholdRegisterOutOfRange)
         );
         let mut wrong_profile = snapshot.clone();
-        wrong_profile.device_capabilities =
-            Some(configuration::evk4_device_capabilities("0.18.2", None).expect("EVK4 0.18.2 capabilities fixture"));
+        wrong_profile.device_capabilities = Some(
+            configuration::evk4_device_capabilities("0.18.2", None)
+                .expect("EVK4 0.18.2 capabilities fixture"),
+        );
         assert_eq!(
             controller.set_expert_raw_threshold(&wrong_profile, BiasField::DiffOn, 42),
             Err(CameraControlError::RawThresholdDescriptorUnavailable)
@@ -4160,9 +4179,7 @@ mod tests {
             }
             assert!(bias_bounds(&caps, field).is_none());
             let expected_error = match field.writability() {
-                BiasWritability::Unqualified => {
-                    CameraControlError::BiasUnqualified { field }
-                }
+                BiasWritability::Unqualified => CameraControlError::BiasUnqualified { field },
                 BiasWritability::SharedReference => {
                     CameraControlError::BiasSharedReference { field }
                 }
@@ -4170,7 +4187,12 @@ mod tests {
             };
             assert_eq!(controller.set_bias(field, 7, &caps), Err(expected_error));
             assert_eq!(
-                field.value(&controller.configuration().expect("camera configuration fixture").biases),
+                field.value(
+                    &controller
+                        .configuration()
+                        .expect("camera configuration fixture")
+                        .biases
+                ),
                 field.value(&original.biases)
             );
         }
@@ -4236,7 +4258,13 @@ mod tests {
         controller.rebase(2, DeviceSensorConfiguration::default(), None);
         let valid = vec!["3"; 20].join(",");
         assert_eq!(controller.set_mask(EditTarget::XMask, &valid), Ok(()));
-        assert_eq!(controller.configuration().expect("camera configuration fixture").x_mask, vec![3; 20]);
+        assert_eq!(
+            controller
+                .configuration()
+                .expect("camera configuration fixture")
+                .x_mask,
+            vec![3; 20]
+        );
         assert_eq!(
             controller.set_mask(EditTarget::XMask, "0, 1"),
             Err(CameraControlError::MaskWordCountMismatch {
@@ -4262,26 +4290,32 @@ mod tests {
             })
             .expect("device controls test fixture");
         let error = controller
-            .update(
-                |configuration| configuration.rate_limiter = Some(RateLimiter {
+            .update(|configuration| {
+                configuration.rate_limiter = Some(RateLimiter {
                     reference_period_us: 200,
                     maximum_events_per_period: configuration::MAX_RATE_LIMITER_EVENTS + 1,
-                }),
-            )
+                })
+            })
             .expect_err("oversized rate limiter must be rejected");
         assert!(matches!(&error, CameraControlError::Configuration { .. }));
         assert!(std::error::Error::source(&error).is_some());
         controller
             .update(|configuration| configuration.rate_limiter = None)
             .expect("device controls test fixture");
-        assert_eq!(controller.configuration().expect("camera configuration fixture").rate_limiter, None);
+        assert_eq!(
+            controller
+                .configuration()
+                .expect("camera configuration fixture")
+                .rate_limiter,
+            None
+        );
         let error = controller
-            .update(
-                |configuration| configuration.rate_limiter = Some(RateLimiter {
+            .update(|configuration| {
+                configuration.rate_limiter = Some(RateLimiter {
                     reference_period_us: 0,
-                    maximum_events_per_period: 1
-                }),
-            )
+                    maximum_events_per_period: 1,
+                })
+            })
             .expect_err("zero reference period must be rejected");
         assert!(matches!(&error, CameraControlError::Configuration { .. }));
         assert!(std::error::Error::source(&error).is_some());
@@ -4370,9 +4404,20 @@ mod tests {
             state.requested.clone(),
             Some(state.requested.clone()),
         );
-        let original = controller.configuration().expect("camera configuration fixture").clone();
+        let original = controller
+            .configuration()
+            .expect("camera configuration fixture")
+            .clone();
 
-        assert_eq!(snapshot.diagnostics.as_ref().expect("device controls test fixture").recording.phase, None);
+        assert_eq!(
+            snapshot
+                .diagnostics
+                .as_ref()
+                .expect("device controls test fixture")
+                .recording
+                .phase,
+            None
+        );
         assert_eq!(
             snapshot
                 .configuration_state
@@ -4414,7 +4459,10 @@ mod tests {
             state.requested,
             Some(acknowledged),
         );
-        let original = controller.configuration().expect("camera configuration fixture").clone();
+        let original = controller
+            .configuration()
+            .expect("camera configuration fixture")
+            .clone();
 
         assert_eq!(snapshot.diagnostics, None);
         assert_eq!(
@@ -4532,8 +4580,10 @@ mod tests {
         state.applied_origin = wire::ValueOrigin::ApplicationShadow;
         state.readback_mode = wire::ReadbackMode::ApplicationShadow;
         let mut snapshot = live_camera_snapshot(state.clone());
-        snapshot.device_capabilities =
-            Some(configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture"));
+        snapshot.device_capabilities = Some(
+            configuration::evk4_device_capabilities("0.17.0", None)
+                .expect("EVK4 0.17.0 capabilities fixture"),
+        );
         snapshot.acknowledged_configuration = Some(original.clone());
         snapshot.diagnostics = Some(diagnostics_with_recording_phase(Some(
             wire::RecordingPhase::Idle,
@@ -4556,7 +4606,9 @@ mod tests {
         assert!(controller.may_apply_live(&snapshot));
         assert!(!controller.may_apply_reopen(&snapshot));
 
-        controller.apply(&supervisor, &snapshot).expect("device controls test fixture");
+        controller
+            .apply(&supervisor, &snapshot)
+            .expect("device controls test fixture");
         let (live_packet, live_generation, live_request) =
             match receiver.try_recv().expect("queued supervisor control") {
                 crate::process_supervisor::Control::Configuration(packet, generation, request) => {
@@ -4587,7 +4639,9 @@ mod tests {
         assert!(controller.dirty());
         assert!(controller.may_apply_reopen(&snapshot));
 
-        controller.apply_reopen(&supervisor, &snapshot).expect("device controls test fixture");
+        controller
+            .apply_reopen(&supervisor, &snapshot)
+            .expect("device controls test fixture");
         let (reopen_packet, reopen_generation, reopen_request) =
             match receiver.try_recv().expect("queued supervisor control") {
                 crate::process_supervisor::Control::Configuration(packet, generation, request) => {
@@ -4597,7 +4651,8 @@ mod tests {
             }
             .expect("open-time settings did not use the camera-reopen queue route");
         assert_eq!((reopen_generation, reopen_request), (71, 3));
-        let reopened = configuration::decode_camera_reconnect_request(&reopen_packet).expect("device controls test fixture");
+        let reopened = configuration::decode_camera_reconnect_request(&reopen_packet)
+            .expect("device controls test fixture");
         assert!(!reopened.requested.enable_output);
         assert_eq!(reopened.requested.clock, wire::ClockValue::External);
         assert!(!reopened.requested.enable_external_trigger);
@@ -4630,8 +4685,10 @@ mod tests {
         state.applied = Some(original.clone());
         state.applied_origin = wire::ValueOrigin::ApplicationShadow;
         let mut snapshot = camera_request_snapshot(state, original.clone(), None);
-        snapshot.device_capabilities =
-            Some(configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture"));
+        snapshot.device_capabilities = Some(
+            configuration::evk4_device_capabilities("0.17.0", None)
+                .expect("EVK4 0.17.0 capabilities fixture"),
+        );
         let supervisor = Supervisor::new();
         let receiver = supervisor.install_test_control_channel(snapshot.clone());
         let mut controller = DeviceControlsController::default();
@@ -4641,7 +4698,9 @@ mod tests {
             .update(|value| value.enable_output = false)
             .expect("device controls test fixture");
         assert!(!controller.may_apply_reopen(&snapshot));
-        controller.apply(&supervisor, &snapshot).expect("device controls test fixture");
+        controller
+            .apply(&supervisor, &snapshot)
+            .expect("device controls test fixture");
         assert!(matches!(
             receiver.try_recv(),
             Ok(crate::process_supervisor::Control::Configuration(..))
@@ -4658,7 +4717,9 @@ mod tests {
         controller.sync(&snapshot);
         assert!(!snapshot.pending_camera_reopen);
         assert!(controller.may_apply_reopen(&snapshot));
-        controller.apply_reopen(&supervisor, &snapshot).expect("device controls test fixture");
+        controller
+            .apply_reopen(&supervisor, &snapshot)
+            .expect("device controls test fixture");
         let (packet, generation, request_id) =
             match receiver.try_recv().expect("queued supervisor control") {
                 crate::process_supervisor::Control::Configuration(packet, generation, request) => {
@@ -4668,7 +4729,8 @@ mod tests {
             }
             .expect("explicit reconnect was not queued");
         assert_eq!((generation, request_id), (71, 3));
-        let requested = configuration::decode_camera_reconnect_request(&packet).expect("device controls test fixture");
+        let requested = configuration::decode_camera_reconnect_request(&packet)
+            .expect("device controls test fixture");
         assert_eq!(requested.requested, returned.requested);
         assert_eq!(requested.requested.clock, original.clock);
         assert_eq!(
@@ -4701,8 +4763,9 @@ mod tests {
         assert_eq!(controller.applied().cloned(), Some(fresh.requested));
         assert_eq!(
             snapshot
-            .configuration_state
-            .expect("configuration state fixture").readback_mode,
+                .configuration_state
+                .expect("configuration state fixture")
+                .readback_mode,
             wire::ReadbackMode::Unavailable
         );
     }
@@ -4755,7 +4818,11 @@ mod tests {
         ));
         assert!(!controller.may_submit_after_result(&stale_result));
         assert_eq!(
-            snapshot.configuration_state.as_ref().expect("device controls test fixture").applied,
+            snapshot
+                .configuration_state
+                .as_ref()
+                .expect("device controls test fixture")
+                .applied,
             Some(acknowledged.clone())
         );
         assert_eq!(
@@ -4879,16 +4946,22 @@ mod tests {
         initial.applied = Some(original.clone());
         initial.applied_origin = wire::ValueOrigin::ApplicationShadow;
         let mut snapshot = camera_request_snapshot(initial, original.clone(), None);
-        snapshot.device_capabilities =
-            Some(configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture"));
+        snapshot.device_capabilities = Some(
+            configuration::evk4_device_capabilities("0.17.0", None)
+                .expect("EVK4 0.17.0 capabilities fixture"),
+        );
         let supervisor = Supervisor::new();
         let receiver = supervisor.install_test_control_channel(snapshot.clone());
         let mut sensor = DeviceControlsController::default();
         let mut display = DisplayControlsController::default();
         sensor.sync(&snapshot);
         display.sync(&snapshot);
-        sensor.update(|value| value.enable_output = false).expect("device controls test fixture");
-        sensor.apply(&supervisor, &snapshot).expect("device controls test fixture");
+        sensor
+            .update(|value| value.enable_output = false)
+            .expect("device controls test fixture");
+        sensor
+            .apply(&supervisor, &snapshot)
+            .expect("device controls test fixture");
         assert!(matches!(
             receiver.try_recv(),
             Ok(crate::process_supervisor::Control::Configuration(..))
@@ -4913,7 +4986,9 @@ mod tests {
         assert_eq!(sensor.configuration(), Some(&requested_sensor));
         assert!(sensor.may_submit_after_result(&snapshot));
         display.stage(|settings| settings.target_fps = 20);
-        display.apply(&supervisor, &snapshot).expect("device controls test fixture");
+        display
+            .apply(&supervisor, &snapshot)
+            .expect("device controls test fixture");
         assert!(matches!(
             receiver.try_recv(),
             Ok(crate::process_supervisor::Control::Configuration(..))
@@ -4922,12 +4997,15 @@ mod tests {
         if observe_pending {
             sensor.sync(&snapshot);
         }
-        let mut completed = snapshot.configuration_state.clone().expect("device controls test fixture");
+        let mut completed = snapshot
+            .configuration_state
+            .clone()
+            .expect("device controls test fixture");
         completed.apply_status = wire::ApplyStatus::AppliedUnverified;
         completed.acknowledged_request_id = completed.request_id;
-        let packet = configuration::encode_configuration_state(&completed).expect("device controls test fixture");
-        let completed =
-            configuration::decode_configuration_state(&packet, Some(71), Some(2), None)
+        let packet = configuration::encode_configuration_state(&completed)
+            .expect("device controls test fixture");
+        let completed = configuration::decode_configuration_state(&packet, Some(71), Some(2), None)
             .expect("display configuration state packet");
         supervisor
             .accept_worker_configuration_state_for_test(completed)
@@ -4935,17 +5013,31 @@ mod tests {
         snapshot = supervisor.snapshot();
         sensor.sync(&snapshot);
         display.sync(&snapshot);
-        assert_eq!(display.applied().expect("device controls test fixture").target_fps, 20);
+        assert_eq!(
+            display
+                .applied()
+                .expect("device controls test fixture")
+                .target_fps,
+            20
+        );
         assert_eq!(
             snapshot.acknowledged_configuration.as_ref(),
             Some(&original)
         );
         assert_eq!(
-            snapshot.configuration_state.as_ref().expect("device controls test fixture").requested,
+            snapshot
+                .configuration_state
+                .as_ref()
+                .expect("device controls test fixture")
+                .requested,
             requested_sensor
         );
         assert_eq!(
-            snapshot.configuration_state.as_ref().expect("device controls test fixture").readback_mode,
+            snapshot
+                .configuration_state
+                .as_ref()
+                .expect("device controls test fixture")
+                .readback_mode,
             wire::ReadbackMode::Unavailable
         );
         assert_eq!(sensor.applied().cloned(), Some(original.clone()));
@@ -4969,7 +5061,9 @@ mod tests {
             .update(|value| value.mask_intersection_only = true)
             .expect("device controls test fixture");
         assert!(sensor.may_apply_live(&snapshot));
-        sensor.apply(&supervisor, &snapshot).expect("device controls test fixture");
+        sensor
+            .apply(&supervisor, &snapshot)
+            .expect("device controls test fixture");
         let (packet, generation, request_id) =
             match receiver.try_recv().expect("queued supervisor control") {
                 crate::process_supervisor::Control::Configuration(packet, generation, request) => {
@@ -4979,8 +5073,7 @@ mod tests {
             }
             .expect("subsequent sensor request was not queued");
         assert_eq!((generation, request_id), (71, 4));
-        let request =
-            configuration::decode_configuration_state(&packet, Some(71), Some(3), None)
+        let request = configuration::decode_configuration_state(&packet, Some(71), Some(3), None)
             .expect("second display configuration state packet");
         assert!(!request.requested.enable_output);
         assert!(request.requested.mask_intersection_only);
@@ -5111,7 +5204,9 @@ mod tests {
         );
 
         let mut reverted_while_submitted = controller.clone();
-        reverted_while_submitted.revert().expect("device controls test fixture");
+        reverted_while_submitted
+            .revert()
+            .expect("device controls test fixture");
         assert_eq!(
             reverted_while_submitted.configuration(),
             Some(&acknowledged)
@@ -5135,7 +5230,10 @@ mod tests {
             assert_eq!(edited.submitted_request(), None);
             assert_eq!(edited.applied().cloned(), Some(requested.clone()));
             assert_eq!(
-                edited.configuration().expect("device controls test fixture").display_mode,
+                edited
+                    .configuration()
+                    .expect("device controls test fixture")
+                    .display_mode,
                 wire::DisplayMode::Manual
             );
             assert!(edited.dirty());
@@ -5387,7 +5485,8 @@ mod tests {
 
     #[test]
     fn compiled_defaults_are_available_only_for_supported_live_controls() {
-        let native = configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture");
+        let native = configuration::evk4_device_capabilities("0.17.0", None)
+            .expect("EVK4 0.17.0 capabilities fixture");
         let unqualified = capabilities();
         for id in [
             wire::AttributeId::XMask,
@@ -5413,7 +5512,8 @@ mod tests {
 
     #[test]
     fn staging_defaults_keeps_unqualified_biases_and_open_time_settings_unchanged() {
-        let mut caps = configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture");
+        let mut caps = configuration::evk4_device_capabilities("0.17.0", None)
+            .expect("EVK4 0.17.0 capabilities fixture");
         let pr = caps
             .attributes
             .iter_mut()
@@ -5464,9 +5564,13 @@ mod tests {
         )));
         snapshot.device_capabilities = Some(caps);
 
-        controller.stage_driver_defaults(&snapshot).expect("device controls test fixture");
+        controller
+            .stage_driver_defaults(&snapshot)
+            .expect("device controls test fixture");
 
-        let staged = controller.configuration().expect("camera configuration fixture");
+        let staged = controller
+            .configuration()
+            .expect("camera configuration fixture");
         assert_eq!(staged.biases.pr, 42);
         assert_eq!(staged.biases.fo, 42);
         assert_eq!(staged.x_mask, vec![0; 20]);
@@ -5573,7 +5677,10 @@ mod tests {
         );
         assert_eq!(controller.generation(), Some(11));
         assert!(!controller.dirty());
-        let mut edited = controller.configuration().expect("camera configuration fixture").clone();
+        let mut edited = controller
+            .configuration()
+            .expect("camera configuration fixture")
+            .clone();
         edited.enable_output = false;
         controller.set_draft_for_test(edited);
         controller.revert().expect("device controls test fixture");
@@ -5613,7 +5720,10 @@ mod tests {
         controller.rebase(1, DeviceSensorConfiguration::default(), None);
         controller
             .update(|configuration| {
-                *configuration.pixel_mask.first_mut().expect("pixel mask word") = 1;
+                *configuration
+                    .pixel_mask
+                    .first_mut()
+                    .expect("pixel mask word") = 1;
             })
             .expect("device controls test fixture");
         assert!(matches!(
@@ -5681,8 +5791,10 @@ mod tests {
         state.applied_origin = wire::ValueOrigin::ApplicationShadow;
         state.readback_mode = wire::ReadbackMode::ApplicationShadow;
         let mut snapshot = live_camera_snapshot(state);
-        snapshot.device_capabilities =
-            Some(configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture"));
+        snapshot.device_capabilities = Some(
+            configuration::evk4_device_capabilities("0.17.0", None)
+                .expect("EVK4 0.17.0 capabilities fixture"),
+        );
         snapshot.acknowledged_configuration = Some(configuration);
         snapshot.diagnostics = Some(diagnostics_with_recording_phase(Some(
             wire::RecordingPhase::Idle,
@@ -5996,7 +6108,11 @@ mod tests {
         sync_hot_pixel_workflow(&mut workflow, &snapshot, &supervisor);
 
         assert_eq!(workflow.observed_cancellation_generation, Some(7));
-        let cancellation = supervisor.snapshot().hot_pixel.cancellation().expect("device controls test fixture");
+        let cancellation = supervisor
+            .snapshot()
+            .hot_pixel
+            .cancellation()
+            .expect("device controls test fixture");
         assert_eq!(cancellation.generation, 7);
         assert_eq!(
             cancellation.reason,
@@ -6010,15 +6126,24 @@ mod tests {
         }
         .expect("source loss did not issue a hot-pixel stop");
         assert_eq!(generation, 7);
-        let envelope = capture_protocol_core::decode_envelope(&packet).expect("capture packet envelope");
+        let envelope =
+            capture_protocol_core::decode_envelope(&packet).expect("capture packet envelope");
         assert_eq!(
-            envelope.payload_as_command().expect("command payload").kind(),
+            envelope
+                .payload_as_command()
+                .expect("command payload")
+                .kind(),
             wire::CommandKind::StopHotPixelBaseline
         );
         let cancelled = supervisor.snapshot();
         assert_eq!(cancelled.hot_pixel.awaiting_generation(), None);
         assert_eq!(
-            cancelled.hot_pixel.latest_report.as_ref().expect("device controls test fixture").status,
+            cancelled
+                .hot_pixel
+                .latest_report
+                .as_ref()
+                .expect("device controls test fixture")
+                .status,
             wire::HotPixelBaselineStatus::Cancelled
         );
         assert_eq!(
@@ -6036,7 +6161,8 @@ mod tests {
         let first = hot_pixel_candidate(1167, 601, 10, 1.0);
         let second = hot_pixel_candidate(0, 0, 9, 1.0);
         let third = hot_pixel_candidate(1279, 719, 8, 1.0);
-        let words = hot_pixel_mask_words(&[&first, &second, &third], profile).expect("device controls test fixture");
+        let words = hot_pixel_mask_words(&[&first, &second, &third], profile)
+            .expect("device controls test fixture");
         assert_eq!(words.len(), profile.mask.word_count);
         assert_eq!(decode_hot_pixel_slot(&words, 0, profile.mask), 770_448);
         assert_eq!(decode_hot_pixel_slot(&words, 1, profile.mask), 1);
@@ -6079,7 +6205,8 @@ mod tests {
     fn hot_pixel_mask_words_follow_the_alternate_profile_and_reject_a_profile_sized_overflow() {
         let profile = alternate_hot_pixel_profile();
         let corner = hot_pixel_candidate(319, 239, 10, 1.0);
-        let words = hot_pixel_mask_words(&[&corner], profile).expect("device controls test fixture");
+        let words =
+            hot_pixel_mask_words(&[&corner], profile).expect("device controls test fixture");
         assert_eq!(words.len(), profile.mask.word_count);
         assert_eq!(decode_hot_pixel_slot(&words, 0, profile.mask), 76_800);
 
@@ -6168,7 +6295,9 @@ mod tests {
             .is_some()
         );
 
-        controller.update(|draft| draft.biases.diff_on = 9).expect("device controls test fixture");
+        controller
+            .update(|draft| draft.biases.diff_on = 9)
+            .expect("device controls test fixture");
         assert!(
             hot_pixel_apply_reason(
                 &snapshot,
@@ -6234,7 +6363,8 @@ mod tests {
             source: Some(Source::Camera),
             camera_ready: true,
             device_capabilities: Some(
-                configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture"),
+                configuration::evk4_device_capabilities("0.17.0", None)
+                    .expect("EVK4 0.17.0 capabilities fixture"),
             ),
             diagnostics: Some(diagnostics_with_recording_phase(Some(
                 wire::RecordingPhase::Idle,
@@ -6276,7 +6406,8 @@ mod tests {
             source: Some(Source::Camera),
             camera_ready: true,
             device_capabilities: Some(
-                configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture"),
+                configuration::evk4_device_capabilities("0.17.0", None)
+                    .expect("EVK4 0.17.0 capabilities fixture"),
             ),
             diagnostics: Some(diagnostics_with_recording_phase(Some(
                 wire::RecordingPhase::Idle,
@@ -6297,9 +6428,13 @@ mod tests {
         }
         .expect("camera controls did not route the hot-pixel start command");
         assert_eq!(generation, 1);
-        let envelope = capture_protocol_core::decode_envelope(&packet).expect("capture packet envelope");
+        let envelope =
+            capture_protocol_core::decode_envelope(&packet).expect("capture packet envelope");
         assert_eq!(
-            envelope.payload_as_command().expect("command payload").kind(),
+            envelope
+                .payload_as_command()
+                .expect("command payload")
+                .kind(),
             wire::CommandKind::StartHotPixelBaseline
         );
         let snapshot = view.read_with(window_cx, |view, _| view.supervisor.snapshot());
@@ -6316,9 +6451,13 @@ mod tests {
         }
         .expect("camera controls did not route the hot-pixel stop command");
         assert_eq!(generation, 1);
-        let envelope = capture_protocol_core::decode_envelope(&packet).expect("capture packet envelope");
+        let envelope =
+            capture_protocol_core::decode_envelope(&packet).expect("capture packet envelope");
         assert_eq!(
-            envelope.payload_as_command().expect("command payload").kind(),
+            envelope
+                .payload_as_command()
+                .expect("command payload")
+                .kind(),
             wire::CommandKind::StopHotPixelBaseline
         );
     }
@@ -6359,8 +6498,8 @@ mod tests {
             }
             .expect("hot-pixel apply did not use the camera configuration request route");
         assert_eq!((generation, request_id), (51, 3));
-        let decoded =
-            configuration::decode_configuration_state(&packet, Some(51), Some(2), None).expect("device controls test fixture");
+        let decoded = configuration::decode_configuration_state(&packet, Some(51), Some(2), None)
+            .expect("device controls test fixture");
         let profile = native_stream_types::EVK4_HOT_PIXEL_PROFILE;
         let mut expected = vec![0_u64; profile.mask.word_count];
         profile
@@ -6391,8 +6530,10 @@ mod tests {
         state.applied_origin = wire::ValueOrigin::ApplicationShadow;
         state.readback_mode = wire::ReadbackMode::ApplicationShadow;
         let mut snapshot = live_camera_snapshot(state);
-        snapshot.device_capabilities =
-            Some(configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture"));
+        snapshot.device_capabilities = Some(
+            configuration::evk4_device_capabilities("0.17.0", None)
+                .expect("EVK4 0.17.0 capabilities fixture"),
+        );
         snapshot.acknowledged_configuration = Some(configuration);
         snapshot.diagnostics = Some(diagnostics_with_recording_phase(Some(recording)));
         snapshot
@@ -6411,7 +6552,12 @@ mod tests {
         window_cx.update(|_, cx| {
             view.update(cx, |view, cx| view.copy_mask(EditTarget::XMask, cx));
         });
-        let copied = window_cx.update(|_, app| app.read_from_clipboard().expect("device controls test fixture").text().expect("device controls test fixture"));
+        let copied = window_cx.update(|_, app| {
+            app.read_from_clipboard()
+                .expect("device controls test fixture")
+                .text()
+                .expect("device controls test fixture")
+        });
         assert_eq!(copied, join_mask_words(&[u64::MAX; 20]));
         assert_eq!(copied.matches(',').count(), 19);
     }
@@ -6426,8 +6572,10 @@ mod tests {
         state.applied = Some(configuration.clone());
         state.applied_origin = wire::ValueOrigin::ApplicationShadow;
         let mut snapshot = live_camera_snapshot(state);
-        snapshot.device_capabilities =
-            Some(configuration::evk4_device_capabilities("0.17.0", None).expect("EVK4 0.17.0 capabilities fixture"));
+        snapshot.device_capabilities = Some(
+            configuration::evk4_device_capabilities("0.17.0", None)
+                .expect("EVK4 0.17.0 capabilities fixture"),
+        );
         snapshot.acknowledged_configuration = Some(configuration.clone());
         snapshot.diagnostics = Some(diagnostics_with_recording_phase(Some(
             wire::RecordingPhase::Idle,
@@ -6440,7 +6588,9 @@ mod tests {
         assert!(!revert.is_ready());
         assert!(revert.reason().is_some());
 
-        controller.update(|draft| draft.biases.diff_on = 9).expect("device controls test fixture");
+        controller
+            .update(|draft| draft.biases.diff_on = 9)
+            .expect("device controls test fixture");
         let (apply, revert) = sensor_action_availability(&snapshot, &controller);
         assert!(apply.is_ready() && apply.reason().is_none());
         assert!(revert.is_ready() && revert.reason().is_none());

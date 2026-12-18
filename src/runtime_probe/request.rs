@@ -99,12 +99,8 @@ pub(super) enum SettingsCommand {
 
 #[derive(Debug)]
 pub(super) enum SettingsCommandError {
-    InvalidAccumulation {
-        source: std::num::ParseIntError,
-    },
-    InvalidBoolean {
-        source: std::str::ParseBoolError,
-    },
+    InvalidAccumulation { source: std::num::ParseIntError },
+    InvalidBoolean { source: std::str::ParseBoolError },
     UnknownWindowSize(String),
 }
 
@@ -153,7 +149,10 @@ impl Display for RequestParseError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooLarge { bytes, maximum } => {
-                write!(formatter, "request is {bytes} bytes, above the {maximum}-byte bound")
+                write!(
+                    formatter,
+                    "request is {bytes} bytes, above the {maximum}-byte bound"
+                )
             }
             Self::NotUtf8(error) => write!(formatter, "request is not UTF-8: {error}"),
             Self::MissingAction => formatter.write_str("request is missing its action field"),
@@ -225,9 +224,9 @@ fn parse_command(action: &str, argument: &str) -> ProbeCommand {
         "open_settings" => ProbeCommand::OpenSettings,
         "settings_accumulation" => ProbeCommand::ApplySettings(match argument.parse::<u32>() {
             Ok(value) => SettingsCommand::Accumulation(value),
-            Err(source) => SettingsCommand::Invalid(
-                SettingsCommandError::InvalidAccumulation { source },
-            ),
+            Err(source) => {
+                SettingsCommand::Invalid(SettingsCommandError::InvalidAccumulation { source })
+            }
         }),
         "settings_fit" => ProbeCommand::ApplySettings(match argument.parse::<bool>() {
             Ok(value) => SettingsCommand::FitToWindow(value),

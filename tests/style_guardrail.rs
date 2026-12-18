@@ -362,10 +362,7 @@ fn app_ui_styles_use_rem_tokens_palette_and_font_tokens() -> TestResult<()> {
         violations.join("\n")
     );
     for (entry, used) in LEGACY_ALLOWLIST.iter().zip(allowlist_used) {
-        assert!(
-            used,
-            "stale style guardrail allowlist entry: {entry:?}"
-        );
+        assert!(used, "stale style guardrail allowlist entry: {entry:?}");
     }
     Ok(())
 }

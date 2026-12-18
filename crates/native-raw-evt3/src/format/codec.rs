@@ -7,11 +7,7 @@ use crate::format::{
     RECORD_KIND_COMPLETION, RECORD_TRAILER_MAGIC, RawEvt3Attachment,
 };
 
-fn write_at(
-    target: &mut [u8],
-    offset: usize,
-    bytes: &[u8],
-) -> Result<(), RawEvt3Error> {
+fn write_at(target: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), RawEvt3Error> {
     let end = offset.checked_add(bytes.len()).ok_or_else(|| {
         RawEvt3Error::InvalidConfiguration("container field offset overflowed".into())
     })?;
@@ -139,7 +135,11 @@ pub(crate) fn encode_attachment_record(scratch: &mut Vec<u8>, attachments: &[&Ra
     for attachment in attachments {
         append_hashed(scratch, &mut crc, &attachment.kind.code().to_le_bytes());
         append_hashed(scratch, &mut crc, &0u16.to_le_bytes());
-        append_hashed(scratch, &mut crc, &(attachment.name.len() as u16).to_le_bytes());
+        append_hashed(
+            scratch,
+            &mut crc,
+            &(attachment.name.len() as u16).to_le_bytes(),
+        );
         append_hashed(scratch, &mut crc, &0u16.to_le_bytes());
         append_hashed(
             scratch,

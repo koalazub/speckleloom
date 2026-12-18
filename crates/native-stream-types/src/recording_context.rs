@@ -861,7 +861,9 @@ impl RecordingContext {
         Ok(metadata)
     }
 
-    pub fn from_metadata(metadata: &BTreeMap<String, String>) -> Result<Self, RecordingContextError> {
+    pub fn from_metadata(
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<Self, RecordingContextError> {
         Self::from_metadata_checked(metadata)
     }
 
@@ -995,8 +997,8 @@ mod tests {
     }
 
     #[test]
-    fn context_metadata_preserves_unknown_and_not_applicable(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn context_metadata_preserves_unknown_and_not_applicable()
+    -> Result<(), Box<dyn std::error::Error>> {
         let context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
             loading_mode: LoadingMode::NoContact,
@@ -1033,8 +1035,8 @@ mod tests {
     }
 
     #[test]
-    fn context_rejects_units_nonfinite_text_hash_and_false_calibration(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn context_rejects_units_nonfinite_text_hash_and_false_calibration()
+    -> Result<(), Box<dyn std::error::Error>> {
         for value in [f64::NAN, f64::INFINITY, 1e13] {
             let context = RecordingContext {
                 contact_force: ContextValue::Known(ContextQuantity {
@@ -1102,8 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn context_metadata_pins_exact_on_disk_contract(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn context_metadata_pins_exact_on_disk_contract() -> Result<(), Box<dyn std::error::Error>> {
         let profile_sha256 = "a".repeat(64);
         let context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
@@ -1222,8 +1223,8 @@ mod tests {
     }
 
     #[test]
-    fn context_schema_descriptors_cover_accessors_metadata_and_schema_version(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn context_schema_descriptors_cover_accessors_metadata_and_schema_version()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
             loading_mode: LoadingMode::Pressure,
@@ -1310,8 +1311,8 @@ mod tests {
     }
 
     #[test]
-    fn context_field_validation_reports_typed_errors_and_missing_fields(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn context_field_validation_reports_typed_errors_and_missing_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             TextField::SkinSample.validate(&ContextValue::Known("  ".into())),
             Err(RecordingContextError::InvalidTextField {

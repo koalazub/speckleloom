@@ -565,10 +565,9 @@ impl Write for ScriptedWriter {
                 io::ErrorKind::WouldBlock,
                 "scripted would block",
             )),
-            Some(WriteStep::Error(kind)) => Err(io::Error::new(
-                kind,
-                "scripted diagnostic failure",
-            )),
+            Some(WriteStep::Error(kind)) => {
+                Err(io::Error::new(kind, "scripted diagnostic failure"))
+            }
             Some(WriteStep::Zero) => Ok(0),
             Some(WriteStep::Partial(count)) => {
                 let count = count.min(buffer.len());
@@ -603,8 +602,8 @@ impl Write for AlwaysWouldBlock {
 }
 
 #[test]
-fn diagnostic_sink_retries_partial_and_would_block_writes_without_loss(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn diagnostic_sink_retries_partial_and_would_block_writes_without_loss()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut sink = DiagnosticSink::new(ScriptedWriter::new([
         WriteStep::WouldBlock,
         WriteStep::Partial(5),
@@ -624,8 +623,8 @@ fn diagnostic_sink_retries_partial_and_would_block_writes_without_loss(
 }
 
 #[test]
-fn diagnostic_sink_latches_bounded_overflow_and_permanent_write_errors(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn diagnostic_sink_latches_bounded_overflow_and_permanent_write_errors()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut overflowing = DiagnosticSink::new(AlwaysWouldBlock);
     let message = "z".repeat(128);
     let mut overflow = None;
@@ -652,9 +651,9 @@ fn diagnostic_sink_latches_bounded_overflow_and_permanent_write_errors(
         .ok_or_else(|| io::Error::other("expected latched overflow"))?;
     assert!(matches!(latched, DiagnosticError::Overflow { .. }));
 
-    let mut failing = DiagnosticSink::new(ScriptedWriter::new([
-        WriteStep::Error(io::ErrorKind::BrokenPipe),
-    ]));
+    let mut failing = DiagnosticSink::new(ScriptedWriter::new([WriteStep::Error(
+        io::ErrorKind::BrokenPipe,
+    )]));
     let failure = failing
         .emit("broken pipe")
         .err()
@@ -678,7 +677,10 @@ fn diagnostic_sink_latches_bounded_overflow_and_permanent_write_errors(
     assert!(matches!(zero_failure, DiagnosticError::WriteZero));
 
     let mut stalled = DiagnosticSink::new(AlwaysWouldBlock);
-    assert_eq!(stalled.emit("stalled diagnostic")?, DiagnosticFlush::Pending);
+    assert_eq!(
+        stalled.emit("stalled diagnostic")?,
+        DiagnosticFlush::Pending
+    );
     let stalled_failure = stalled
         .flush_until(Instant::now(), |_remaining| Ok(()))
         .err()
@@ -688,13 +690,16 @@ fn diagnostic_sink_latches_bounded_overflow_and_permanent_write_errors(
 }
 
 #[test]
-fn unknown_exit_status_is_explicit_instead_of_fabricated_signal_zero(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn unknown_exit_status_is_explicit_instead_of_fabricated_signal_zero()
+-> Result<(), Box<dyn std::error::Error>> {
     let raw = 0x7f;
     let status = ExitStatus::from_raw(raw);
     assert_eq!(status.code(), None);
     assert_eq!(status.signal(), None);
-    assert_eq!(process_exit(status), ProcessExitObservation::Unknown { raw });
+    assert_eq!(
+        process_exit(status),
+        ProcessExitObservation::Unknown { raw }
+    );
     let failure = process_exit(status)
         .into_core()
         .err()
@@ -731,8 +736,8 @@ impl TerminationOps for FakeTermination {
 }
 
 #[test]
-fn cleanup_wait_failure_preserves_unreaped_state_latches_error_and_retries(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn cleanup_wait_failure_preserves_unreaped_state_latches_error_and_retries()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut state = ReapState::new();
     let mut first = FakeTermination {
         kill: Some(Ok(SignalDelivery::Sent)),
@@ -772,8 +777,8 @@ fn cleanup_wait_failure_preserves_unreaped_state_latches_error_and_retries(
 }
 
 #[test]
-fn cleanup_kill_failure_latches_error_while_wait_preserves_actual_reap_state(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn cleanup_kill_failure_latches_error_while_wait_preserves_actual_reap_state()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut state = ReapState::new();
     let kill_failure = OwnerError::process(
         ProcessOperation::Kill {
@@ -918,19 +923,16 @@ fn initial_worker_exit_propagates_core_apply_failure() -> Result<(), Box<dyn std
     Ok(())
 }
 
-fn started_lease(
-    token: u64,
-    port: u16,
-) -> Result<ViewerLeaseCore, Box<dyn std::error::Error>> {
-    let token = ViewerToken::new(token)
-        .ok_or_else(|| io::Error::other("viewer token must be nonzero"))?;
+fn started_lease(token: u64, port: u16) -> Result<ViewerLeaseCore, Box<dyn std::error::Error>> {
+    let token =
+        ViewerToken::new(token).ok_or_else(|| io::Error::other("viewer token must be nonzero"))?;
     let core = ViewerLeaseCore::from_reply(StartViewerReply::Started { token, port })?;
     Ok(core)
 }
 
 #[test]
-fn stale_viewer_token_rejection_preserves_typed_lease_source(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn stale_viewer_token_rejection_preserves_typed_lease_source()
+-> Result<(), Box<dyn std::error::Error>> {
     let core = started_lease(7, 4242)?;
     let error = match viewer_presence_reply(&core, ViewerStatusReply::Rejected) {
         ViewerPresence::Unknown(error) => error,
@@ -977,7 +979,10 @@ fn rejected_stop_reply_remains_typed_and_retryable() -> Result<(), Box<dyn std::
     );
     apply_stop_reply(&mut core, StopViewerReply::Stopped)?;
     assert_eq!(core.stop_request(), None);
-    assert_eq!(core.presence_request(), Err(ViewerLeaseError::AlreadyStopped));
+    assert_eq!(
+        core.presence_request(),
+        Err(ViewerLeaseError::AlreadyStopped)
+    );
     let stopped = CleanupClientError::from(ViewerLeaseError::AlreadyStopped);
     assert!(matches!(
         &stopped,

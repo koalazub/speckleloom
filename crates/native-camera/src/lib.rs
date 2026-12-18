@@ -2407,7 +2407,10 @@ mod tests {
             session_generation: 73,
             request_id: 2,
         };
-        let mut invalid = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
+        let mut invalid = camera
+            .initial_sensor_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         invalid.pixel_mask[0] = 1280 * 720 + 1;
         assert!(
             camera
@@ -2420,7 +2423,10 @@ mod tests {
             Err(TryRecvError::Empty)
         ));
 
-        let mut valid = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
+        let mut valid = camera
+            .initial_sensor_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         valid.biases.fo = valid.biases.fo.saturating_add(1);
         camera.submit_sensor_configuration(ticket, &valid).unwrap();
         assert!(matches!(
@@ -2440,7 +2446,10 @@ mod tests {
             session_generation: 73,
             request_id: 2,
         };
-        let mut valid = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
+        let mut valid = camera
+            .initial_sensor_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         valid.biases.fo = valid.biases.fo.saturating_add(1);
         camera.submit_sensor_configuration(pending, &valid).unwrap();
         let stale = NativeConfigurationTicket {
@@ -2484,7 +2493,10 @@ mod tests {
             session_generation: 73,
             request_id: 2,
         };
-        let valid = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
+        let valid = camera
+            .initial_sensor_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
 
         assert_eq!(
             camera.submit_sensor_configuration(
@@ -2744,7 +2756,10 @@ mod tests {
     fn lost_configuration_completion_quarantines_without_commit_until_reopen_reset() {
         let (mut camera, receiver, _sender) = configuration_test_camera();
         let start = Instant::now();
-        let initial = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
+        let initial = camera
+            .initial_sensor_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         let ticket = NativeConfigurationTicket {
             session_generation: 73,
             request_id: 2,
@@ -2777,7 +2792,12 @@ mod tests {
         );
         assert!(camera.recording_requires_reopen());
         assert!(camera.configuration_quarantined());
-        assert_eq!(camera.initial_sensor_configuration().expect("initial configuration query"), Some(initial.clone()));
+        assert_eq!(
+            camera
+                .initial_sensor_configuration()
+                .expect("initial configuration query"),
+            Some(initial.clone())
+        );
 
         let retry = NativeConfigurationTicket {
             session_generation: 73,
@@ -2798,7 +2818,12 @@ mod tests {
             .expect("explicit reopen resets quarantine");
         assert!(!camera.configuration_quarantined());
         assert_eq!(camera.configuration_call(), NativeConfigurationCall::Idle);
-        assert_eq!(camera.initial_sensor_configuration().expect("initial configuration query"), Some(initial));
+        assert_eq!(
+            camera
+                .initial_sensor_configuration()
+                .expect("initial configuration query"),
+            Some(initial)
+        );
         assert!(!camera.recording_requires_reopen());
 
         camera
@@ -2939,7 +2964,10 @@ mod tests {
     fn live_setter_follows_core_pending_and_returned_reopen_policy() {
         let (mut camera, receiver, sender) = configuration_test_camera();
         assert!(!camera.recording_requires_reopen());
-        let initial = camera.initial_sensor_configuration().expect("initial configuration query").expect("initial configuration present");
+        let initial = camera
+            .initial_sensor_configuration()
+            .expect("initial configuration query")
+            .expect("initial configuration present");
         let mut configuration = initial.clone();
         configuration.biases.fo = configuration.biases.fo.saturating_add(1);
         let ticket = NativeConfigurationTicket {
@@ -2950,7 +2978,12 @@ mod tests {
             .submit_sensor_configuration(ticket, &configuration)
             .unwrap();
         assert!(camera.recording_requires_reopen());
-        assert_eq!(camera.initial_sensor_configuration().expect("initial configuration query"), Some(initial.clone()));
+        assert_eq!(
+            camera
+                .initial_sensor_configuration()
+                .expect("initial configuration query"),
+            Some(initial.clone())
+        );
         let command = receiver.receiver.try_recv().unwrap();
         publish_configuration_submission(&sender, command.ticket, &camera.queue).unwrap();
         assert_eq!(
@@ -2967,7 +3000,9 @@ mod tests {
         );
         assert!(camera.recording_requires_reopen());
         assert_eq!(
-            camera.initial_sensor_configuration().expect("initial configuration query"),
+            camera
+                .initial_sensor_configuration()
+                .expect("initial configuration query"),
             Some(configuration.clone())
         );
     }

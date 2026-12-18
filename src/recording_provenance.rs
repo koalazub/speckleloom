@@ -56,7 +56,10 @@ impl std::fmt::Display for RecordingProvenanceError {
                 write!(formatter, "Recorded configuration is invalid: {source}")
             }
             Self::Capabilities { source } => {
-                write!(formatter, "Recorded device capabilities are invalid: {source}")
+                write!(
+                    formatter,
+                    "Recorded device capabilities are invalid: {source}"
+                )
             }
         }
     }
@@ -83,14 +86,14 @@ pub fn load(
     {
         return Err(RecordingProvenanceError::NotMcap);
     }
-    let inspection =
-        prophesee_events::provenance::inspect(path, cancelled).map_err(|source| {
-            RecordingProvenanceError::Inspect { source }
-        })?;
+    let inspection = prophesee_events::provenance::inspect(path, cancelled)
+        .map_err(|source| RecordingProvenanceError::Inspect { source })?;
     present(inspection)
 }
 
-fn present(inspection: RecordingInspection) -> Result<RecordingProvenance, RecordingProvenanceError> {
+fn present(
+    inspection: RecordingInspection,
+) -> Result<RecordingProvenance, RecordingProvenanceError> {
     let configuration = inspection
         .configuration_state_packet
         .as_ref()
@@ -456,14 +459,23 @@ mod tests {
             ..Default::default()
         };
         source.recording_context = Some(context.clone());
-        assert_eq!(present(source.clone()).expect("recording provenance test operation").context, Some(context));
+        assert_eq!(
+            present(source.clone())
+                .expect("recording provenance test operation")
+                .context,
+            Some(context)
+        );
         source.configuration_state_packet = Some(vec![0; 16]);
         let error = present(source).expect_err("invalid configuration packet must fail");
         assert!(matches!(
             &error,
             RecordingProvenanceError::Configuration { .. }
         ));
-        assert!(error.to_string().contains("Recorded configuration is invalid"));
+        assert!(
+            error
+                .to_string()
+                .contains("Recorded configuration is invalid")
+        );
         assert!(std::error::Error::source(&error).is_some());
         let mut source = inspection();
         source.device_capabilities_packet = Some(vec![0; 16]);
@@ -506,16 +518,24 @@ mod tests {
             },
             error: None,
         };
-        let capabilities = configuration::evk4_device_capabilities("0.17.0", None).expect("recording provenance test operation");
+        let capabilities = configuration::evk4_device_capabilities("0.17.0", None)
+            .expect("recording provenance test operation");
         let mut source = inspection();
-        source.configuration_state_packet =
-            Some(configuration::encode_configuration_state(&expected).expect("recording provenance test operation"));
-        source.device_capabilities_packet =
-            Some(configuration::encode_device_capabilities(&capabilities).expect("recording provenance test operation"));
+        source.configuration_state_packet = Some(
+            configuration::encode_configuration_state(&expected)
+                .expect("recording provenance test operation"),
+        );
+        source.device_capabilities_packet = Some(
+            configuration::encode_device_capabilities(&capabilities)
+                .expect("recording provenance test operation"),
+        );
         let presented = present(source).expect("recording provenance test operation");
         assert_eq!(presented.configuration, Some(expected));
         assert!(presented.context.is_none());
-        let recorded = presented.validation.capabilities.expect("recording provenance test operation");
+        let recorded = presented
+            .validation
+            .capabilities
+            .expect("recording provenance test operation");
         assert_eq!(recorded.driver_version, "0.17.0");
         assert_eq!(recorded.width, 1280);
         assert_eq!(recorded.height, 720);
@@ -642,8 +662,8 @@ mod tests {
         assert!(!token.load(Ordering::Acquire));
         drop(cancellation);
         assert!(token.load(Ordering::Acquire));
-        let error = load(Path::new("missing.mcap"), &token)
-            .expect_err("cancelled inspection must fail");
+        let error =
+            load(Path::new("missing.mcap"), &token).expect_err("cancelled inspection must fail");
         assert!(matches!(&error, RecordingProvenanceError::Inspect { .. }));
         assert!(error.to_string().contains("cancelled"));
         assert!(std::error::Error::source(&error).is_some());

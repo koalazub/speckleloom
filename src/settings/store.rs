@@ -48,7 +48,10 @@ impl SettingsStorageFailure {
     }
 
     fn directory(path: &Path) -> io::Result<()> {
-        let parent = match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        let parent = match path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             Some(parent) => parent,
             None => Path::new("."),
         };
@@ -1231,7 +1234,9 @@ mod tests {
         let shared = Arc::new(Mutex::new(Settings::default()));
         let poison_target = Arc::clone(&shared);
         std::thread::spawn(move || {
-            let _guard = poison_target.lock().expect("lock settings state for poison");
+            let _guard = poison_target
+                .lock()
+                .expect("lock settings state for poison");
             panic!("poison settings state");
         })
         .join()
@@ -1267,7 +1272,10 @@ mod tests {
             "{outcome:?}"
         );
         assert!(Settings::default().save_to(&path).is_err());
-        assert_eq!(fs::read(&path).expect("settings store test operation"), original);
+        assert_eq!(
+            fs::read(&path).expect("settings store test operation"),
+            original
+        );
 
         let shortcut_path = directory.path().join("unknown-shortcut.conf");
         let original = b"output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\nshortcut.unknown_action=space\n";
@@ -1282,7 +1290,10 @@ mod tests {
             "{outcome:?}"
         );
         assert!(Settings::default().save_to(&shortcut_path).is_err());
-        assert_eq!(fs::read(&shortcut_path).expect("settings store test operation"), original);
+        assert_eq!(
+            fs::read(&shortcut_path).expect("settings store test operation"),
+            original
+        );
     }
 
     #[test]
@@ -1337,11 +1348,17 @@ mod tests {
                 max_mm: 1.5,
             },
         };
-        custom.save_to(&path).expect("settings store test operation");
+        custom
+            .save_to(&path)
+            .expect("settings store test operation");
         let body = fs::read_to_string(&path).expect("settings store test operation");
         let written: Vec<&str> = body
             .lines()
-            .map(|line| line.split_once('=').expect("settings store test operation").0)
+            .map(|line| {
+                line.split_once('=')
+                    .expect("settings store test operation")
+                    .0
+            })
             .collect();
         assert_eq!(
             written.len(),
@@ -1357,7 +1374,8 @@ mod tests {
                 "descriptor {} must be written once",
                 descriptor.name
             );
-            match parse_settings_config_key(descriptor.name).expect("settings store test operation") {
+            match parse_settings_config_key(descriptor.name).expect("settings store test operation")
+            {
                 ParsedSettingsConfigKey::Descriptor(parsed) => {
                     assert_eq!(parsed.name, descriptor.name);
                 }
@@ -1380,12 +1398,16 @@ mod tests {
                 }
             }
         }
-        let loaded = Settings::load_outcome_from(&path).expect("settings store test operation").expect("settings store test operation");
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings store test operation")
+            .expect("settings store test operation");
         assert_eq!(loaded, custom);
         let mut reversed: Vec<&str> = body.lines().collect();
         reversed.reverse();
         fs::write(&path, reversed.join("\n")).expect("settings store test operation");
-        let loaded = Settings::load_outcome_from(&path).expect("settings store test operation").expect("settings store test operation");
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings store test operation")
+            .expect("settings store test operation");
         assert_eq!(loaded, custom);
     }
 
@@ -1393,12 +1415,18 @@ mod tests {
     fn atomic_settings_save_preserves_prior_file_without_temporary_leftovers() {
         let directory = tempfile::tempdir().expect("settings store test operation");
         let path = directory.path().join("preferences.conf");
-        Settings::default().save_to(&path).expect("settings store test operation");
+        Settings::default()
+            .save_to(&path)
+            .expect("settings store test operation");
         let updated = Settings::default()
             .apply_commands(&[SettingsCommand::SetAccumulationMs(80)])
             .expect("settings store test operation");
-        updated.save_to(&path).expect("settings store test operation");
-        let loaded = Settings::load_outcome_from(&path).expect("settings store test operation").expect("settings store test operation");
+        updated
+            .save_to(&path)
+            .expect("settings store test operation");
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings store test operation")
+            .expect("settings store test operation");
         assert_eq!(loaded.accumulation_ms, 80);
         let names = fs::read_dir(directory.path())
             .expect("settings store test operation")
@@ -1418,9 +1446,17 @@ mod tests {
             Err(SettingsLoadError::Read { .. })
         ));
         assert!(Settings::default().save_to(&path).is_err());
-        assert_eq!(fs::read(&path).expect("settings store test operation"), original);
-        let backup = Settings::default().recover_to(&path).expect("settings store test operation");
-        assert_eq!(fs::read(&backup).expect("settings store test operation"), original);
+        assert_eq!(
+            fs::read(&path).expect("settings store test operation"),
+            original
+        );
+        let backup = Settings::default()
+            .recover_to(&path)
+            .expect("settings store test operation");
+        assert_eq!(
+            fs::read(&backup).expect("settings store test operation"),
+            original
+        );
         assert_eq!(
             Settings::load_outcome_from(&path).expect("settings store test operation"),
             Some(Settings::default())
@@ -1438,7 +1474,9 @@ mod tests {
     fn settings_save_rejects_symlink_and_directory_destinations_without_touching_them() {
         let directory = tempfile::tempdir().expect("settings store test operation");
         let target = directory.path().join("target.conf");
-        Settings::default().save_to(&target).expect("settings store test operation");
+        Settings::default()
+            .save_to(&target)
+            .expect("settings store test operation");
         let known_good = fs::read(&target).expect("settings store test operation");
         let link = directory.path().join("link.conf");
         std::os::unix::fs::symlink(&target, &link).expect("settings store test operation");
@@ -1449,13 +1487,17 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        assert_eq!(fs::read(&target).expect("settings store test operation"), known_good);
+        assert_eq!(
+            fs::read(&target).expect("settings store test operation"),
+            known_good
+        );
         let destination = directory.path().join("destination.conf");
         fs::create_dir(&destination).expect("settings store test operation");
         assert!(Settings::default().save_to(&destination).is_err());
         assert!(destination.is_dir());
         let dangling = directory.path().join("dangling.conf");
-        std::os::unix::fs::symlink(directory.path().join("missing"), &dangling).expect("settings store test operation");
+        std::os::unix::fs::symlink(directory.path().join("missing"), &dangling)
+            .expect("settings store test operation");
         assert!(Settings::default().save_to(&dangling).is_err());
         assert_eq!(
             fs::read_link(&dangling).expect("settings store test operation"),
@@ -1470,24 +1512,46 @@ mod tests {
         let path = directory.path().join("recovery.conf");
         let first_corrupt = b"output_dir=/captures\naccumulation_ms=50\nfit_to_window=true\n\xff\n";
         fs::write(&path, first_corrupt).expect("settings store test operation");
-        let first_backup = Settings::default().recover_to(&path).expect("settings store test operation");
-        assert_eq!(fs::read(&first_backup).expect("settings store test operation"), first_corrupt);
+        let first_backup = Settings::default()
+            .recover_to(&path)
+            .expect("settings store test operation");
+        assert_eq!(
+            fs::read(&first_backup).expect("settings store test operation"),
+            first_corrupt
+        );
         let valid_bytes = fs::read(&path).expect("settings store test operation");
         assert!(Settings::default().recover_to(&path).is_err());
-        assert_eq!(fs::read(&path).expect("settings store test operation"), valid_bytes);
+        assert_eq!(
+            fs::read(&path).expect("settings store test operation"),
+            valid_bytes
+        );
         let second_corrupt = b"malformed-preferences-without-separator\n";
         fs::write(&path, second_corrupt).expect("settings store test operation");
-        let second_backup = Settings::default().recover_to(&path).expect("settings store test operation");
+        let second_backup = Settings::default()
+            .recover_to(&path)
+            .expect("settings store test operation");
         assert_ne!(first_backup, second_backup);
-        assert_eq!(fs::read(&first_backup).expect("settings store test operation"), first_corrupt);
-        assert_eq!(fs::read(&second_backup).expect("settings store test operation"), second_corrupt);
+        assert_eq!(
+            fs::read(&first_backup).expect("settings store test operation"),
+            first_corrupt
+        );
+        assert_eq!(
+            fs::read(&second_backup).expect("settings store test operation"),
+            second_corrupt
+        );
         assert_eq!(
             Settings::load_outcome_from(&path).expect("settings store test operation"),
             Some(Settings::default())
         );
         let mut names = fs::read_dir(directory.path())
             .expect("settings store test operation")
-            .map(|entry| entry.expect("settings store test operation").file_name().to_string_lossy().into_owned())
+            .map(|entry| {
+                entry
+                    .expect("settings store test operation")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect::<Vec<_>>();
         names.sort();
         assert!(
@@ -1509,10 +1573,19 @@ mod tests {
             SettingsStorageFailure::write_atomic(&path, b"output_dir=/tmp/events\n").unwrap_err();
         assert!(error.to_string().contains("Could not replace settings"));
         assert!(path.is_dir());
-        assert_eq!(fs::read(path.join("keep")).expect("settings store test operation"), b"known-good");
+        assert_eq!(
+            fs::read(path.join("keep")).expect("settings store test operation"),
+            b"known-good"
+        );
         let names = fs::read_dir(directory.path())
             .expect("settings store test operation")
-            .map(|entry| entry.expect("settings store test operation").file_name().to_string_lossy().into_owned())
+            .map(|entry| {
+                entry
+                    .expect("settings store test operation")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["destination.conf".to_owned()]);
     }
@@ -1524,7 +1597,10 @@ mod tests {
         fs::write(&file_parent, b"keep").expect("settings store test operation");
         let path = file_parent.join("settings.conf");
         assert!(Settings::default().save_to(&path).is_err());
-        assert_eq!(fs::read(&file_parent).expect("settings store test operation"), b"keep");
+        assert_eq!(
+            fs::read(&file_parent).expect("settings store test operation"),
+            b"keep"
+        );
         let names = fs::read_dir(directory.path())
             .expect("settings store test operation")
             .map(|entry| entry.expect("settings store test operation").file_name())
@@ -1574,7 +1650,8 @@ mod tests {
             fail_read: false,
             fail_write: false,
         };
-        write_rendered_settings(&storage, &settings.render_config()).expect("settings store test operation");
+        write_rendered_settings(&storage, &settings.render_config())
+            .expect("settings store test operation");
         let written = storage
             .contents
             .borrow()
@@ -1585,11 +1662,16 @@ mod tests {
         let directory = tempfile::tempdir().expect("settings store test operation");
         let path = directory.path().join("seam.conf");
         fs::write(&path, &written).expect("settings store test operation");
-        let loaded = Settings::load_outcome_from(&path).expect("settings store test operation").expect("settings store test operation");
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings store test operation")
+            .expect("settings store test operation");
         assert_eq!(loaded.accumulation_ms, 80);
         assert_eq!(loaded.output_dir, settings.output_dir);
         assert_eq!(loaded.playback_shortcuts, settings.playback_shortcuts);
-        assert_eq!(storage.read().expect("settings store test operation"), Some(written));
+        assert_eq!(
+            storage.read().expect("settings store test operation"),
+            Some(written)
+        );
 
         let failing = MemorySettingsStorage {
             contents: std::cell::RefCell::new(Some("theme=dark\n".into())),
@@ -1617,8 +1699,14 @@ mod tests {
         let missing_storage = SettingsFileStorage {
             path: missing.as_path(),
         };
-        assert_eq!(missing_storage.read().expect("settings store test operation"), None);
-        write_rendered_settings(&missing_storage, &Settings::default().render_config()).expect("settings store test operation");
+        assert_eq!(
+            missing_storage
+                .read()
+                .expect("settings store test operation"),
+            None
+        );
+        write_rendered_settings(&missing_storage, &Settings::default().render_config())
+            .expect("settings store test operation");
         assert!(
             missing_storage
                 .read()
@@ -1639,7 +1727,10 @@ mod tests {
             Settings::load_outcome_from(&invalid),
             Err(SettingsLoadError::Read { .. })
         ));
-        assert_eq!(fs::read(&invalid).expect("settings store test operation"), vec![0xff, 0xfe]);
+        assert_eq!(
+            fs::read(&invalid).expect("settings store test operation"),
+            vec![0xff, 0xfe]
+        );
     }
 
     #[test]
@@ -1648,12 +1739,17 @@ mod tests {
         let path = directory.path().join("legacy.conf");
         let original = b"output_dir=/captures\naccumulation_ms=80\nfit_to_window=false\n";
         fs::write(&path, original).expect("settings store test operation");
-        let loaded = Settings::load_outcome_from(&path).expect("settings store test operation").expect("settings store test operation");
+        let loaded = Settings::load_outcome_from(&path)
+            .expect("settings store test operation")
+            .expect("settings store test operation");
         assert_eq!(loaded.default_source, DefaultSource::Camera);
         assert_eq!(loaded.accumulation_ms, 80);
         assert_eq!(loaded.playback_shortcuts, PlaybackShortcuts::default());
         assert!(loaded.needle_calibration().is_none());
-        assert_eq!(fs::read(&path).expect("settings store test operation"), original);
+        assert_eq!(
+            fs::read(&path).expect("settings store test operation"),
+            original
+        );
         let legacy_core = app_service_core::parse_settings(
             "auto_connect_camera=false\ncalibrate_hot_pixels=true\ndarken_displays=true\n",
         );

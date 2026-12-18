@@ -876,10 +876,7 @@ fn native_display_regressed_host_clock_does_not_replenish_the_update_budget() {
 
 #[test]
 fn native_display_monotonic_conversion_rejects_regression_and_overflow() {
-    assert_eq!(
-        monotonic_nanoseconds(Duration::from_nanos(42)),
-        Some(42)
-    );
+    assert_eq!(monotonic_nanoseconds(Duration::from_nanos(42)), Some(42));
     assert_eq!(monotonic_nanoseconds(Duration::from_secs(u64::MAX)), None);
     let now = Instant::now();
     let mut controller =

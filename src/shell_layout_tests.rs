@@ -400,11 +400,7 @@ async fn recording_replaces_the_camera_chips_and_stacks_its_status_above_actions
         );
         cx.notify();
     });
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_000.), px(900.)));
     assert_eq!(
         capture.read_with(window_cx, |view, _| view.command_state.recording_phase()),
@@ -491,10 +487,7 @@ async fn pending_recording_rename_updates_displayed_name_before_recording(cx: &m
     let directory = tempfile::tempdir().expect("temporary directory");
     let output_dir = directory.path().to_path_buf();
     capture.update(window_cx, |view, cx| {
-        let mut preferences = view
-            .preferences
-            .lock()
-            .expect("lock preferences");
+        let mut preferences = view.preferences.lock().expect("lock preferences");
         let changed = preferences
             .changed(crate::settings::SettingsChanges {
                 output_dir: Some(output_dir.clone()),
@@ -506,11 +499,7 @@ async fn pending_recording_rename_updates_displayed_name_before_recording(cx: &m
         view.command_state.reconcile(&snapshot);
         cx.notify();
     });
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_000.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -579,11 +568,7 @@ async fn pending_recording_rename_updates_displayed_name_before_recording(cx: &m
 #[gpui::test]
 async fn shell_stays_inside_the_minimum_window_size(cx: &mut TestAppContext) {
     let (_capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(
         handle,
         gpui::size(px(ui_design::MIN_WIDTH), px(ui_design::MIN_HEIGHT)),
@@ -616,11 +601,7 @@ async fn shell_stays_inside_the_minimum_window_size(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn split_view_stacks_event_and_piezo_panes_without_overlap(cx: &mut TestAppContext) {
     let (_capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(800.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -676,11 +657,7 @@ async fn split_view_stacks_event_and_piezo_panes_without_overlap(cx: &mut TestAp
 #[gpui::test]
 async fn right_rail_sections_follow_centre_view(cx: &mut TestAppContext) {
     let (capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(800.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -759,11 +736,7 @@ async fn right_rail_sections_follow_centre_view(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn rail_collapse_controls_live_in_the_splitters(cx: &mut TestAppContext) {
     let (capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(800.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -774,7 +747,9 @@ async fn rail_collapse_controls_live_in_the_splitters(cx: &mut TestAppContext) {
     assert!(window_cx.debug_bounds("left-rail-toggle").is_none());
     assert!(window_cx.debug_bounds("right-rail-toggle").is_none());
 
-    let left = window_cx.debug_bounds("left-rail-collapse").expect("shell layout test operation");
+    let left = window_cx
+        .debug_bounds("left-rail-collapse")
+        .expect("shell layout test operation");
     window_cx.simulate_click(left.center(), gpui::Modifiers::default());
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -785,14 +760,18 @@ async fn rail_collapse_controls_live_in_the_splitters(cx: &mut TestAppContext) {
     assert!(window_cx.debug_bounds("left-rail-expand").is_some());
     assert!(window_cx.debug_bounds("left-rail-collapse").is_none());
 
-    let expand = window_cx.debug_bounds("left-rail-expand").expect("shell layout test operation");
+    let expand = window_cx
+        .debug_bounds("left-rail-expand")
+        .expect("shell layout test operation");
     window_cx.simulate_click(expand.center(), gpui::Modifiers::default());
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
     assert!(window_cx.debug_bounds("left-rail-collapse").is_some());
     assert!(window_cx.debug_bounds("left-rail-collapsed").is_none());
 
-    let right = window_cx.debug_bounds("right-rail-collapse").expect("shell layout test operation");
+    let right = window_cx
+        .debug_bounds("right-rail-collapse")
+        .expect("shell layout test operation");
     window_cx.simulate_click(right.center(), gpui::Modifiers::default());
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -829,10 +808,7 @@ async fn mounted_camera_error_exposes_keyboard_details_and_retry(cx: &mut TestAp
         super::session_diagnostics::DiagnosticCategory::CameraUnavailable
     );
     assert_eq!(session_error.category.as_str(), "camera_unavailable");
-    assert!(
-        session_error.detail.len()
-            <= crate::session_diagnostics::MAX_DIAGNOSTIC_DETAIL_BYTES
-    );
+    assert!(session_error.detail.len() <= crate::session_diagnostics::MAX_DIAGNOSTIC_DETAIL_BYTES);
 
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
     let (details_focus, retry_focus) = capture.read_with(window_cx, |view, _| {
@@ -1036,11 +1012,7 @@ async fn mounted_usb_event_burst_coalesces_into_one_discovery_probe(cx: &mut Tes
 #[gpui::test]
 async fn mounted_left_rail_drag_continues_outside_the_handle(cx: &mut TestAppContext) {
     let (capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
-    let handle_window = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle_window = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle_window, gpui::size(px(1800.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -1097,11 +1069,7 @@ async fn mounted_left_rail_drag_continues_outside_the_handle(cx: &mut TestAppCon
 #[gpui::test]
 async fn mounted_right_rail_drag_continues_outside_the_handle(cx: &mut TestAppContext) {
     let (capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
-    let handle_window = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle_window = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle_window, gpui::size(px(1800.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -1167,10 +1135,7 @@ fn telemetry_rail_section_follows_developer_mode(cx: &mut TestAppContext) {
         "diagnostics details stay available without developer mode"
     );
     view.update(window_cx, |view, cx| {
-        let mut preferences = view
-            .preferences
-            .lock()
-            .expect("lock preferences");
+        let mut preferences = view.preferences.lock().expect("lock preferences");
         let changed = preferences
             .changed(crate::settings::SettingsChanges {
                 developer_mode: Some(true),
@@ -1191,11 +1156,7 @@ async fn recording_pane_tops_right_rail_and_bench_toggle_flips_preferences(
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -1270,11 +1231,7 @@ async fn recording_bench_row_label_fits_inside_the_recording_pane_at_rail_width(
     cx: &mut TestAppContext,
 ) {
     let (_capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -1356,11 +1313,7 @@ fn recording_rejection_ending_in_a_period_renders_without_a_double_period() {
 #[gpui::test]
 async fn copy_diagnostics_header_button_copies_without_expanding_details(cx: &mut TestAppContext) {
     let (capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1400.), px(1800.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -1493,7 +1446,12 @@ fn preview_magnify_draft_commits_selection_and_freezes_frame() {
             y_max_exclusive: 150,
         })
     );
-    assert!(Arc::ptr_eq(view.frozen_frame.as_ref().expect("shell layout test operation"), &candidate));
+    assert!(Arc::ptr_eq(
+        view.frozen_frame
+            .as_ref()
+            .expect("shell layout test operation"),
+        &candidate
+    ));
     assert!((view.zoom - 3.0).abs() < 0.01, "zoom {}", view.zoom);
     assert!((view.pan.0 - 600.0).abs() < 1.0, "pan {:?}", view.pan);
     assert!((view.pan.1 - 300.0).abs() < 1.0, "pan {:?}", view.pan);
@@ -1615,20 +1573,17 @@ async fn command_palette_bench_search_toggles_darken_and_escape_closes(cx: &mut 
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
     window_cx.update(|window, app| window.draw(app).clear(app));
 
     assert!(window_cx.debug_bounds("command-palette").is_none());
-    assert!(!capture.read_with(window_cx, |view, _| view
-        .palette_bench_darkening()
-        .expect("palette bench darkening")));
+    assert!(!capture.read_with(window_cx, |view, _| {
+        view.palette_bench_darkening()
+            .expect("palette bench darkening")
+    }));
     assert!(!supervisor.bench_displays_required());
 
     press_and_release_keys(window_cx, "cmd-k");
@@ -1650,9 +1605,7 @@ async fn command_palette_bench_search_toggles_darken_and_escape_closes(cx: &mut 
     window_cx.update(|window, app| window.draw(app).clear(app));
     let palette_probe = capture.read_with(window_cx, |view, _| {
         view.command_palette.as_ref().map(|state| {
-            let palette_entries = view
-                .palette_entries_for(state)
-                .expect("palette entries");
+            let palette_entries = view.palette_entries_for(state).expect("palette entries");
             (
                 state.query.clone(),
                 state
@@ -1681,9 +1634,10 @@ async fn command_palette_bench_search_toggles_darken_and_escape_closes(cx: &mut 
     window_cx.update(|window, app| window.draw(app).clear(app));
     assert!(capture.read_with(window_cx, |view, _| view.command_palette.is_none()));
     assert!(window_cx.debug_bounds("command-palette").is_none());
-    assert!(capture.read_with(window_cx, |view, _| view
-        .palette_bench_darkening()
-        .expect("palette bench darkening")));
+    assert!(capture.read_with(window_cx, |view, _| {
+        view.palette_bench_darkening()
+            .expect("palette bench darkening")
+    }));
     assert!(
         supervisor.bench_displays_required(),
         "activating Darken bench displays requires bench displays in the supervisor"
@@ -1707,11 +1661,7 @@ async fn recording_auto_setup_toggle_flips_sections_syncs_supervisor_and_fits_ra
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -1788,9 +1738,10 @@ async fn recording_auto_setup_toggle_flips_sections_syncs_supervisor_and_fits_ra
         .expect("master toggle after enabling");
     window_cx.simulate_click(master_after.center(), gpui::Modifiers::default());
     window_cx.update(|window, app| window.draw(app).clear(app));
-    assert!(!capture.read_with(window_cx, |view, _| view
-        .palette_auto_setup_bench()
-        .expect("palette auto setup bench")));
+    assert!(!capture.read_with(window_cx, |view, _| {
+        view.palette_auto_setup_bench()
+            .expect("palette auto setup bench")
+    }));
     assert!(
         window_cx
             .debug_bounds("recording-auto-wavegen-toggle")
@@ -1808,10 +1759,7 @@ async fn camera_auto_connect_section_toggle_gates_startup_auto_connect(cx: &mut 
     )]);
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), discovery);
     capture.update(window_cx, |view, _| {
-        let mut prefs = view
-            .preferences
-            .lock()
-            .expect("lock preferences");
+        let mut prefs = view.preferences.lock().expect("lock preferences");
         *prefs = prefs
             .changed(settings::SettingsChanges {
                 auto_setup_camera_connect: Some(false),
@@ -1922,19 +1870,16 @@ async fn command_palette_auto_setup_bench_toggles_master_setting(cx: &mut TestAp
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
     window_cx.update(|window, app| window.draw(app).clear(app));
 
-    assert!(!capture.read_with(window_cx, |view, _| view
-        .palette_auto_setup_bench()
-        .expect("palette auto setup bench")));
+    assert!(!capture.read_with(window_cx, |view, _| {
+        view.palette_auto_setup_bench()
+            .expect("palette auto setup bench")
+    }));
     assert_eq!(
         supervisor.bench_setup_targets(),
         native_instruments::BenchInstrumentTargets::None
@@ -1946,9 +1891,7 @@ async fn command_palette_auto_setup_bench_toggles_master_setting(cx: &mut TestAp
     window_cx.update(|window, app| window.draw(app).clear(app));
     let selected_action = capture.read_with(window_cx, |view, _| {
         view.command_palette.as_ref().and_then(|state| {
-            let entries = view
-                .palette_entries_for(state)
-                .expect("palette entries");
+            let entries = view.palette_entries_for(state).expect("palette entries");
             state.selected_entry(&entries).map(|entry| entry.action)
         })
     });
@@ -1959,9 +1902,10 @@ async fn command_palette_auto_setup_bench_toggles_master_setting(cx: &mut TestAp
 
     press_and_release_keys(window_cx, "enter");
     window_cx.update(|window, app| window.draw(app).clear(app));
-    assert!(capture.read_with(window_cx, |view, _| view
-        .palette_auto_setup_bench()
-        .expect("palette auto setup bench")));
+    assert!(capture.read_with(window_cx, |view, _| {
+        view.palette_auto_setup_bench()
+            .expect("palette auto setup bench")
+    }));
     assert_eq!(
         supervisor.bench_setup_targets(),
         native_instruments::BenchInstrumentTargets::Both
@@ -1975,11 +1919,7 @@ async fn recording_rejection_uses_overlay_notifications_without_layout_shift_or_
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -2123,11 +2063,7 @@ async fn optional_missing_piezo_warning_stays_in_status_without_overlay_or_dupli
     };
     let _control = supervisor.install_test_control_channel(snapshot);
     let (_capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -2167,11 +2103,7 @@ async fn piezo_failure_renders_once_in_overlay_tray_and_dismisses(cx: &mut TestA
     };
     let _control = supervisor.install_test_control_channel(snapshot);
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -2216,11 +2148,7 @@ async fn scrolling_technical_details_does_not_move_right_rail_or_diagnostics(
     };
     let _control = supervisor.install_test_control_channel(snapshot);
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(700.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -2334,11 +2262,7 @@ async fn focus_mode_shows_one_exit_control_and_preserves_escape_and_cycle_keys(
     supervisor.suppress_bench_spawn_for_test();
     let _control = supervisor.install_test_control_channel(active_snapshot(Source::Camera, 1));
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1600.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -2426,11 +2350,7 @@ async fn focus_mode_shows_one_exit_control_and_preserves_escape_and_cycle_keys(
 #[gpui::test]
 async fn top_bar_shows_all_apparatus_status_droplets_inside_toolbar(cx: &mut TestAppContext) {
     let (_capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_000.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -2485,11 +2405,7 @@ async fn urgent_apparatus_error_stays_compact_and_shows_popover_to_the_right_on_
     };
     let _control = supervisor.install_test_control_channel(snapshot);
     let (_capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_000.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -2613,11 +2529,7 @@ async fn event_details_foreground_representative_window_and_sparkline(cx: &mut T
     };
     let _control = supervisor.install_test_control_channel(snapshot);
     let (_capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -2682,11 +2594,7 @@ async fn piezo_metrics_render_quantile_band_from_frame_buckets(cx: &mut TestAppC
     };
     let _control = supervisor.install_test_control_channel(snapshot);
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(900.)));
     capture.update(window_cx, |view, cx| {
         view.centre_view = crate::CentreView::Split;
@@ -2709,10 +2617,7 @@ async fn recheck_usb_button_retries_bench_instruments_without_sticky_status(
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
     capture.update(window_cx, |view, _| {
         {
-            let mut preferences = view
-                .preferences
-                .lock()
-                .expect("lock preferences");
+            let mut preferences = view.preferences.lock().expect("lock preferences");
             *preferences = preferences
                 .changed(settings::SettingsChanges {
                     auto_setup_bench: Some(true),
@@ -2729,11 +2634,7 @@ async fn recheck_usb_button_retries_bench_instruments_without_sticky_status(
         supervisor.bench_setup_targets(),
         native_instruments::BenchInstrumentTargets::Both
     );
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     let recheck = window_cx
@@ -2757,11 +2658,7 @@ async fn needle_view_renders_integrated_panels_and_exploded_toggle(cx: &mut Test
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -2849,11 +2746,7 @@ async fn needle_view_stays_inside_minimum_window_size(cx: &mut TestAppContext) {
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(
         handle,
         gpui::size(px(ui_design::MIN_WIDTH), px(ui_design::MIN_HEIGHT)),
@@ -2889,11 +2782,7 @@ async fn recording_toggle_rows_omit_helper_descriptions(cx: &mut TestAppContext)
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();
     let (_capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(1_800.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -2952,11 +2841,7 @@ async fn event_window_tiles_form_two_equal_columns_with_full_width_total(cx: &mu
     };
     let _control = supervisor.install_test_control_channel(snapshot);
     let (_capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
@@ -3052,11 +2937,7 @@ async fn split_view_adds_needle_reorders_and_removes_views_with_shared_state(
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
-    let handle = window_cx
-        .windows()
-        .first()
-        .copied()
-        .expect("shell window");
+    let handle = window_cx.windows().first().copied().expect("shell window");
     window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();

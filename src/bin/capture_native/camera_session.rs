@@ -188,8 +188,7 @@ impl CameraSession {
         }
         self.info = reopened.info().clone();
         let cancel_handle = reopened.cancel_handle();
-        let (mut cancel, poison) =
-            lock_recovering(&self.cancel, MutexScope::CameraCancel);
+        let (mut cancel, poison) = lock_recovering(&self.cancel, MutexScope::CameraCancel);
         if let Some(poison) = poison {
             self.handle = Some(reopened);
             return Err(NativeWorkerFailure::state(poison.to_string()));
@@ -201,8 +200,7 @@ impl CameraSession {
     }
 
     pub(super) fn interrupt_cancel(&self) -> Result<(), MutexPoison> {
-        let (cancel, poison) =
-            lock_recovering(&self.cancel, MutexScope::CameraCancel);
+        let (cancel, poison) = lock_recovering(&self.cancel, MutexScope::CameraCancel);
         if let Some(poison) = poison {
             return Err(poison);
         }
@@ -211,8 +209,7 @@ impl CameraSession {
     }
 
     pub(super) fn wake_cancel(&self) -> Result<(), MutexPoison> {
-        let (cancel, poison) =
-            lock_recovering(&self.cancel, MutexScope::CameraCancel);
+        let (cancel, poison) = lock_recovering(&self.cancel, MutexScope::CameraCancel);
         if let Some(poison) = poison {
             return Err(poison);
         }

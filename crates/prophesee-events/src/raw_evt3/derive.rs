@@ -146,7 +146,9 @@ pub enum DerivationError {
     SensorWidthOverflow,
     #[error("raw EVT3 sensor height exceeds uint16")]
     SensorHeightOverflow,
-    #[error("raw EVT3 completion timestamp {completed_unix_ns} precedes container creation {created_unix_ns}")]
+    #[error(
+        "raw EVT3 completion timestamp {completed_unix_ns} precedes container creation {created_unix_ns}"
+    )]
     CompletionPrecedesCreation {
         created_unix_ns: u64,
         completed_unix_ns: u64,
@@ -188,7 +190,9 @@ pub enum DerivationError {
         primary: Box<DerivationError>,
         cleanup: Box<DerivationError>,
     },
-    #[error("manifest EVT3 initial state timestamp {initial_state_us} disagrees with manifest sensor clock start {manifest_clock_us}")]
+    #[error(
+        "manifest EVT3 initial state timestamp {initial_state_us} disagrees with manifest sensor clock start {manifest_clock_us}"
+    )]
     ManifestInitialStateMismatch {
         manifest_clock_us: u64,
         initial_state_us: u64,
@@ -647,10 +651,11 @@ fn write_derivation(
                 TimeBasis::Seeded(SensorClockSeed::ManifestZero)
             } else {
                 TimeBasis::Seeded(SensorClockSeed::Manifest(
-                    native_raw_evt3::SensorClockStartMicros::new(state.sensor_time_us)
-                        .ok_or(DerivationError::SensorClockInvalid {
+                    native_raw_evt3::SensorClockStartMicros::new(state.sensor_time_us).ok_or(
+                        DerivationError::SensorClockInvalid {
                             sensor_time_us: state.sensor_time_us,
-                        })?,
+                        },
+                    )?,
                 ))
             };
             (decoder, seed)
@@ -941,13 +946,14 @@ fn build_provenance(
         ("sensor_height", header.geometry.height_px()),
     ] {
         if let Some(value) = bench.get(key) {
-            let parsed = value.parse::<u32>().map_err(|source| {
-                DerivationError::InvalidBenchInteger {
-                    key,
-                    value: value.clone(),
-                    source,
-                }
-            })?;
+            let parsed =
+                value
+                    .parse::<u32>()
+                    .map_err(|source| DerivationError::InvalidBenchInteger {
+                        key,
+                        value: value.clone(),
+                        source,
+                    })?;
             if parsed != expected {
                 return Err(DerivationError::BenchGeometryMismatch {
                     key,
@@ -1141,8 +1147,9 @@ fn declared_attachment(
             expected: mcap_name,
         });
     }
-    let evidence = crate::provenance_attachment(mcap_name, ATTACHMENT_MEDIA_TYPE, &attachment.payload)
-        .map_err(|message| DerivationError::ProvenanceAttachment { message })?;
+    let evidence =
+        crate::provenance_attachment(mcap_name, ATTACHMENT_MEDIA_TYPE, &attachment.payload)
+            .map_err(|message| DerivationError::ProvenanceAttachment { message })?;
     let declarations = SnapshotMetadata::from_sha256(Some(evidence.sha256.clone()))
         .entries(snapshot_kind)
         .to_vec();
@@ -1368,9 +1375,7 @@ fn write_initial_records(
             })?;
     }
     Ok(ChannelIds {
-        events: events.ok_or(DerivationError::MissingDerivedChannel {
-            channel: "/events",
-        })?,
+        events: events.ok_or(DerivationError::MissingDerivedChannel { channel: "/events" })?,
         triggers: triggers.ok_or(DerivationError::MissingDerivedChannel {
             channel: "/triggers",
         })?,
@@ -1444,12 +1449,11 @@ fn write_piezo_spool(
                 path: spool_path.clone(),
                 source,
             })?;
-        let batch = decode_piezo_batch(&payload).map_err(|source| {
-            DerivationError::PiezoSpoolPayload {
+        let batch =
+            decode_piezo_batch(&payload).map_err(|source| DerivationError::PiezoSpoolPayload {
                 path: spool_path.clone(),
                 source,
-            }
-        })?;
+            })?;
         for sample in &batch.samples {
             if last_device_us.is_some_and(|previous| sample.device_us < previous)
                 || last_host_mono_ns.is_some_and(|previous| sample.host_mono_ns < previous)
@@ -1515,12 +1519,11 @@ fn write_events(
                     timestamp_us: event.t_us,
                 },
             )?;
-            let delta = u32::try_from(delta_us).map_err(|source| {
-                DerivationError::EventDeltaOverflow {
+            let delta =
+                u32::try_from(delta_us).map_err(|source| DerivationError::EventDeltaOverflow {
                     timestamp_us: event.t_us,
                     source,
-                }
-            })?;
+                })?;
             scratch.extend_from_slice(&delta.to_le_bytes());
             scratch.extend_from_slice(&event.x.to_le_bytes());
             scratch.extend_from_slice(&event.y.to_le_bytes());
@@ -1986,14 +1989,9 @@ mod tests {
         )
         .context("synthetic source identity")?;
         let geometry = SensorGeometry::new(32, 24).context("synthetic geometry")?;
-        let spec = RawEvt3Spec::new(
-            source,
-            geometry,
-            1_700_000_000_000_000_000,
-            [0xce; 16],
-        )
-        .with_sensor_clock_start(sensor_clock_start)
-        .with_evt3_initial_state(initial_state);
+        let spec = RawEvt3Spec::new(source, geometry, 1_700_000_000_000_000_000, [0xce; 16])
+            .with_sensor_clock_start(sensor_clock_start)
+            .with_evt3_initial_state(initial_state);
         let pool = RawEvt3PoolConfig::new(8, 64 * 1024).context("raw EVT3 pool config")?;
         let writer = RawEvt3Writer::create(path, spec, pool).context("raw EVT3 writer")?;
         writer

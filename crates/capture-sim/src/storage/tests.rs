@@ -1236,7 +1236,10 @@ fn replay_index_integer_conversion_preserves_source_variant() -> Result<(), Stri
     let error = ArtifactViolation::from(
         native_replay::replay_index_codec::ReplayIndexCodecError::IntegerConversion { source },
     );
-    if !matches!(&error, ArtifactViolation::ReplayIndexIntegerConversion { .. }) {
+    if !matches!(
+        &error,
+        ArtifactViolation::ReplayIndexIntegerConversion { .. }
+    ) {
         return Err(format!("unexpected artifact violation: {error:?}"));
     }
     let preserved = std::error::Error::source(&error)

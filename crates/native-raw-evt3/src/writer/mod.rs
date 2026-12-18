@@ -146,9 +146,14 @@ impl Eq for CompletionTimestampError {}
 impl std::fmt::Display for CompletionTimestampError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BeforeUnixEpoch(error) => write!(formatter, "system clock predates the Unix epoch: {error}"),
+            Self::BeforeUnixEpoch(error) => {
+                write!(formatter, "system clock predates the Unix epoch: {error}")
+            }
             Self::NanosecondsOverflow(error) => {
-                write!(formatter, "system clock duration exceeds uint64 nanoseconds: {error}")
+                write!(
+                    formatter,
+                    "system clock duration exceeds uint64 nanoseconds: {error}"
+                )
             }
             Self::Unavailable => formatter.write_str("completion timestamp is unavailable"),
             Self::Zero => formatter.write_str("completion timestamp is zero"),
@@ -816,8 +821,8 @@ fn unix_time_ns() -> Result<u64, CompletionTimestampError> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(CompletionTimestampError::BeforeUnixEpoch)?;
-    let nanoseconds = u64::try_from(elapsed.as_nanos())
-        .map_err(CompletionTimestampError::NanosecondsOverflow)?;
+    let nanoseconds =
+        u64::try_from(elapsed.as_nanos()).map_err(CompletionTimestampError::NanosecondsOverflow)?;
     if nanoseconds == 0 {
         Err(CompletionTimestampError::Zero)
     } else {

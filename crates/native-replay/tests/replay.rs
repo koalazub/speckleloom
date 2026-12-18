@@ -30,11 +30,7 @@ fn expect_invalid_source(
     }
 }
 
-fn set_byte(
-    bytes: &mut [u8],
-    offset: usize,
-    value: u8,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn set_byte(bytes: &mut [u8], offset: usize, value: u8) -> Result<(), Box<dyn std::error::Error>> {
     let byte = bytes
         .get_mut(offset)
         .ok_or_else(|| format!("byte offset {offset} is outside the file"))?;
@@ -93,10 +89,9 @@ fn fixture_configuration_preserves_uint16_sensor_geometry_bounds()
         config.height = height;
         match config.validate() {
             Ok(()) => {
-                return Err(format!(
-                    "{width}x{height} must stay outside the uint16 sensor bounds"
-                )
-                .into());
+                return Err(
+                    format!("{width}x{height} must stay outside the uint16 sensor bounds").into(),
+                );
             }
             Err(NativeReplayError::Geometry { context, source }) => {
                 assert_eq!(context, "fixture");
@@ -185,24 +180,14 @@ fn reads_exact_counts_and_preserves_ordering() -> Result<(), Box<dyn std::error:
         assert!(buffer.triggers.len() <= options.max_triggers_per_batch);
         assert!(buffer.sensor_clock_us >= previous_batch_us);
         previous_batch_us = buffer.sensor_clock_us;
-        assert!(
-            buffer
-                .events
-                .windows(2)
-                .all(|pair| match pair {
-                    [first, second] => first.t_us <= second.t_us,
-                    _ => false,
-                })
-        );
-        assert!(
-            buffer
-                .triggers
-                .windows(2)
-                .all(|pair| match pair {
-                    [first, second] => first.t_us <= second.t_us,
-                    _ => false,
-                })
-        );
+        assert!(buffer.events.windows(2).all(|pair| match pair {
+            [first, second] => first.t_us <= second.t_us,
+            _ => false,
+        }));
+        assert!(buffer.triggers.windows(2).all(|pair| match pair {
+            [first, second] => first.t_us <= second.t_us,
+            _ => false,
+        }));
         assert!(buffer.triggers.iter().all(|trigger| trigger.rising));
         assert!(
             buffer
@@ -369,7 +354,10 @@ fn source_identity_is_checked_after_open() -> Result<(), Box<dyn std::error::Err
     let mut file = OpenOptions::new().append(true).open(&path)?;
     file.write_all(b"mutation")?;
     let error = require_error(reader.verify_source_unchanged(), "source mutation")?;
-    assert!(matches!(&error, NativeReplayError::SourceChanged), "{error}");
+    assert!(
+        matches!(&error, NativeReplayError::SourceChanged),
+        "{error}"
+    );
     Ok(())
 }
 
@@ -491,10 +479,7 @@ fn open_does_not_decode_the_data_section_body() -> Result<(), Box<dyn std::error
         .get(chunks.len() / 2)
         .copied()
         .ok_or("fixture has no middle chunk")?;
-    flip_byte(
-        &mut bytes,
-        end.checked_sub(1).ok_or("chunk end is empty")?,
-    )?;
+    flip_byte(&mut bytes, end.checked_sub(1).ok_or("chunk end is empty")?)?;
     fs::write(&path, &bytes)?;
     let options = ReplayOptions {
         background_index: false,
@@ -503,11 +488,11 @@ fn open_does_not_decode_the_data_section_body() -> Result<(), Box<dyn std::error
     };
     let mut reader = NativeReplayReader::open_with_options(&path, options)?;
     assert!(!reader.info().index_state.is_complete());
-    let error = require_error(
-        reader.index_now(),
-        "corrupt chunk must fail indexing",
-    )?;
-    assert!(matches!(&error, NativeReplayError::InvalidSource(_)), "{error}");
+    let error = require_error(reader.index_now(), "corrupt chunk must fail indexing")?;
+    assert!(
+        matches!(&error, NativeReplayError::InvalidSource(_)),
+        "{error}"
+    );
     assert!(error.to_string().contains("replay"));
     assert!(reader.info().index_state.is_failed());
     Ok(())
@@ -703,8 +688,8 @@ fn unindexed_seek_does_not_start_before_the_target_message()
 }
 
 #[test]
-fn piezo_samples_scan_returns_only_piezo_channel_samples()
--> Result<(), Box<dyn std::error::Error>> {
+fn piezo_samples_scan_returns_only_piezo_channel_samples() -> Result<(), Box<dyn std::error::Error>>
+{
     use std::collections::BTreeMap;
 
     use mcap::{
@@ -735,7 +720,8 @@ fn piezo_samples_scan_returns_only_piezo_channel_samples()
             .open(&path)?;
         let mut writer = Writer::new(std::io::BufWriter::new(file))?;
         let schema = writer.add_schema(PIEZO_SCHEMA_NAME, "speckle-bin-v1", PIEZO_SCHEMA)?;
-        let channel = writer.add_channel(schema, PIEZO_TOPIC, "speckle-bin-v1", &BTreeMap::new())?;
+        let channel =
+            writer.add_channel(schema, PIEZO_TOPIC, "speckle-bin-v1", &BTreeMap::new())?;
         writer.write_metadata(&Metadata {
             name: "bench".to_owned(),
             metadata: BTreeMap::from([("schema_version".to_owned(), "1".to_owned())]),
@@ -918,8 +904,7 @@ fn event_payload_with_step(base_us: u64, count: usize, step_us: u32) -> Vec<u8> 
 }
 
 #[test]
-fn activity_buckets_are_accounted_in_index_byte_limits()
--> Result<(), Box<dyn std::error::Error>> {
+fn activity_buckets_are_accounted_in_index_byte_limits() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("activity-accounting.mcap");
     let events = 2_000_usize;
@@ -1026,8 +1011,8 @@ fn sequential_read_rejects_cross_chunk_timestamp_regression()
 }
 
 #[test]
-fn sequential_completion_rejects_run_stats_count_mismatch()
--> Result<(), Box<dyn std::error::Error>> {
+fn sequential_completion_rejects_run_stats_count_mismatch() -> Result<(), Box<dyn std::error::Error>>
+{
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("stats-mismatch.mcap");
     write_custom_recording(

@@ -22,8 +22,7 @@ use protocol::{
     wire::{ClipExportMode, CommandKind},
 };
 use support::{
-    TestResult,
-    contracts,
+    TestResult, contracts,
     fixtures::{self, ClipSourceVariant},
     replay_worker::{ReplayReply, ReplayWorker, WorkerShutdown, decode_worker_packet},
 };
@@ -205,8 +204,14 @@ fn expect_export_failed(reply: &ReplayReply, expected_message: &str) -> TestResu
         protocol::wire::ReplayAnalysisOutcomeKind::ExportFailed,
         "unexpected export outcome in {reply:?}"
     );
-    assert!(reply.receipt.is_none(), "failed export returned receipt: {reply:?}");
-    assert!(reply.snapshot.is_none(), "failed export returned snapshot: {reply:?}");
+    assert!(
+        reply.receipt.is_none(),
+        "failed export returned receipt: {reply:?}"
+    );
+    assert!(
+        reply.snapshot.is_none(),
+        "failed export returned snapshot: {reply:?}"
+    );
     assert_eq!(
         reply.message.as_deref(),
         Some(expected_message),
@@ -219,7 +224,9 @@ fn assert_no_partial_entries(directory: &Path) -> TestResult<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().ends_with(".partial") {
-            return Err(format!("clip export left partial entry {}", entry.path().display()).into());
+            return Err(
+                format!("clip export left partial entry {}", entry.path().display()).into(),
+            );
         }
     }
     Ok(())
@@ -428,9 +435,9 @@ fn seek_step_pause_resume_and_typed_rejections() -> TestResult<()> {
     );
     let forward_snapshot = expect_snapshot(&step_forward, "forward step")?;
     assert_eq!(forward_snapshot.cursor_us, next_target);
-    let previous_target = forward_snapshot
-        .previous_step_target_us
-        .ok_or_else(|| format!("forward snapshot has no previous step target: {forward_snapshot:?}"))?;
+    let previous_target = forward_snapshot.previous_step_target_us.ok_or_else(|| {
+        format!("forward snapshot has no previous step target: {forward_snapshot:?}")
+    })?;
     let step_backward = process.send_replay_command(
         generation,
         4,
@@ -461,28 +468,20 @@ fn seek_step_pause_resume_and_typed_rejections() -> TestResult<()> {
             WorkerMessage::Diagnostics(diagnostics) if !diagnostics.preview_paused
         )
     })?;
-    process.send(
-        &protocol::encode_display_request(
-            generation,
-            2,
-            VisualizationSettings {
-                target_fps: 60,
-                accumulation_ms: 100,
-                ..VisualizationSettings::default()
-            },
-        )?,
-    )?;
+    process.send(&protocol::encode_display_request(
+        generation,
+        2,
+        VisualizationSettings {
+            target_fps: 60,
+            accumulation_ms: 100,
+            ..VisualizationSettings::default()
+        },
+    )?)?;
     let display = process.wait_for(|message| {
         matches!(message, WorkerMessage::Configuration { request_id: 2, .. })
     })?;
     let display = display.message;
-    let (
-        request_id,
-        apply_status,
-        acknowledged_request_id,
-        visualization,
-        error,
-    ) = match display {
+    let (request_id, apply_status, acknowledged_request_id, visualization, error) = match display {
         WorkerMessage::Configuration {
             request_id,
             apply_status,
@@ -971,7 +970,12 @@ fn filtered_derived_clip_export_records_filter_provenance_and_filtered_counts() 
     let (generation, _) = assert_initial_messages(&mut process, 9_999)?;
     let output_path = output
         .to_str()
-        .ok_or_else(|| format!("filtered clip output path is not valid UTF-8: {}", output.display()))?
+        .ok_or_else(|| {
+            format!(
+                "filtered clip output path is not valid UTF-8: {}",
+                output.display()
+            )
+        })?
         .to_owned();
     let reply = process.send_replay_command(
         generation,
@@ -1101,7 +1105,12 @@ fn clip_export_failure_paths_are_reported_through_the_worker() -> TestResult<()>
     let (generation, _) = assert_initial_messages(&mut process, 9_999)?;
     let output_path = output
         .to_str()
-        .ok_or_else(|| format!("existing clip output path is not valid UTF-8: {}", output.display()))?
+        .ok_or_else(|| {
+            format!(
+                "existing clip output path is not valid UTF-8: {}",
+                output.display()
+            )
+        })?
         .to_owned();
     let reply = process.send_replay_command(
         generation,
@@ -1531,9 +1540,12 @@ fn synthetic_worker_releases_batches_and_writes_a_readable_recording() -> TestRe
     assert!(saw_configuration);
     assert!(saw_diagnostics);
     assert!(saw_frame);
-    let recording_path = recording
-        .to_str()
-        .ok_or_else(|| format!("synthetic recording path is not valid UTF-8: {}", recording.display()))?;
+    let recording_path = recording.to_str().ok_or_else(|| {
+        format!(
+            "synthetic recording path is not valid UTF-8: {}",
+            recording.display()
+        )
+    })?;
     process.send_command_with_path(CommandKind::StartRecording, recording_path, 20)?;
     process.send_command(CommandKind::ResumePreview)?;
     process.send_command(CommandKind::StopRecording)?;
@@ -1603,7 +1615,10 @@ fn fatal_control_input_error_finishes_with_error_and_nonzero_exit() -> TestResul
     assert_eq!(category, DiagnosticCategory::Control);
     assert_eq!(message, contracts::CONTROL_INPUT_TOO_LARGE);
     let shutdown = process.close_stdin_and_wait()?;
-    assert_eq!(shutdown.error.as_deref(), Some(contracts::CONTROL_INPUT_TOO_LARGE));
+    assert_eq!(
+        shutdown.error.as_deref(),
+        Some(contracts::CONTROL_INPUT_TOO_LARGE)
+    );
     assert!(!shutdown.success);
     assert_eq!(shutdown.exit_code, 3);
 
@@ -1618,7 +1633,10 @@ fn fatal_control_input_error_finishes_with_error_and_nonzero_exit() -> TestResul
     assert_eq!(category, DiagnosticCategory::Control);
     assert_eq!(message, contracts::CONTROL_INPUT_TOO_LARGE);
     let shutdown = synthetic.close_stdin_and_wait()?;
-    assert_eq!(shutdown.error.as_deref(), Some(contracts::CONTROL_INPUT_TOO_LARGE));
+    assert_eq!(
+        shutdown.error.as_deref(),
+        Some(contracts::CONTROL_INPUT_TOO_LARGE)
+    );
     assert!(!shutdown.success);
     assert_eq!(shutdown.exit_code, 3);
     Ok(())
@@ -1675,9 +1693,9 @@ fn filter_change_commits_first_batch_counts_and_paused_preview_state() -> TestRe
         WorkerMessage::Diagnostics(before) => before,
         other => return Err(format!("expected paused Diagnostics, got {other:?}").into()),
     };
-    let before_events = before
-        .total_events
-        .ok_or_else(|| format!("diagnostics before filters are missing total_events: {before:?}"))?;
+    let before_events = before.total_events.ok_or_else(|| {
+        format!("diagnostics before filters are missing total_events: {before:?}")
+    })?;
     process.send_command(CommandKind::ResumePreview)?;
     process.wait_for(|message| {
         matches!(
@@ -1728,8 +1746,8 @@ fn filter_change_commits_first_batch_counts_and_paused_preview_state() -> TestRe
 }
 
 #[test]
-fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_components() -> TestResult<()>
-{
+fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_components()
+-> TestResult<()> {
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("source.mcap");
     let _fixture = fixtures::clip_fixture(&input, 10_000, 150)?;
@@ -2076,9 +2094,7 @@ mod preview_fault_protocol {
             self, DiagnosticCategory, ReplayOperation, VisualizationSettings, WorkerMessage,
         },
     };
-    use crate::support::{
-        TestResult, panic_payload_message, replay_worker::replay_command,
-    };
+    use crate::support::{TestResult, panic_payload_message, replay_worker::replay_command};
 
     const PREVIEW_FAULT_ENVIRONMENT: &str = "CAPTURE_REPLAY_TEST_PREVIEW_FAULT";
     const MESSAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2093,9 +2109,9 @@ mod preview_fault_protocol {
 
     impl FaultWorker {
         fn spawn(path: &Path, fault: &str, extra_arguments: &[&str]) -> TestResult<Self> {
-            let input = path
-                .to_str()
-                .ok_or_else(|| format!("fault input path is not valid UTF-8: {}", path.display()))?;
+            let input = path.to_str().ok_or_else(|| {
+                format!("fault input path is not valid UTF-8: {}", path.display())
+            })?;
             let mut command = Command::new(env!("CARGO_BIN_EXE_capture_replay"));
             command
                 .args([
@@ -2354,7 +2370,11 @@ mod preview_fault_protocol {
         ReplayError::PreviewReset(PreviewError::Metal(MetalError::ClearFailed).to_string())
     }
 
-    fn run_faulted_operation(path: &Path, canonical: &Path, operation: ReplayOperation) -> TestResult<()> {
+    fn run_faulted_operation(
+        path: &Path,
+        canonical: &Path,
+        operation: ReplayOperation,
+    ) -> TestResult<()> {
         let mut worker = FaultWorker::spawn(path, "reset", &[])?;
         let generation = worker.wait_ready_generation()?;
         let command = replay_command(generation, 1, canonical, operation)?;

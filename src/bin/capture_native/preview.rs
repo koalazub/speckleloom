@@ -17,13 +17,9 @@ use native_preview::{LatestSlotCounters, NativePreview, NativePreviewFrame, Prev
 use native_stream_types::{NativeBatch, SensorGeometry};
 
 use super::{
-    mutex_poison::{
-        MutexPoison, MutexScope, wait_recovering, wait_timeout_while_recovering,
-    },
+    mutex_poison::{MutexPoison, MutexScope, wait_recovering, wait_timeout_while_recovering},
     output::{OutputBus, publish_error},
-    state::{
-        StreamStats, lock_stream_stats, lock_stream_stats_observable, publish_lock_poison,
-    },
+    state::{StreamStats, lock_stream_stats, lock_stream_stats_observable, publish_lock_poison},
 };
 
 pub(super) use native_acquisition::PreviewSettings;
@@ -95,10 +91,7 @@ pub(super) fn instant_after_duration(
 }
 
 fn mono_instant(origin: Instant, time: MonoTime) -> Result<Instant, PreviewClockError> {
-    instant_after_duration(
-        origin,
-        time.saturating_duration_since(MonoTime::ZERO),
-    )
+    instant_after_duration(origin, time.saturating_duration_since(MonoTime::ZERO))
 }
 
 fn preview_clock_failure(error: PreviewClockError) -> PreviewFailure {
@@ -349,12 +342,8 @@ impl<T: RetainedBytes> LatestSlot<T> {
                 self.changed.notify_all();
                 return None;
             }
-            let (next_state, poison) = wait_recovering(
-                &self.state,
-                &self.changed,
-                state,
-                MutexScope::PreviewSlot,
-            );
+            let (next_state, poison) =
+                wait_recovering(&self.state, &self.changed, state, MutexScope::PreviewSlot);
             state = next_state;
             if let Some(poison) = poison {
                 state.slot.close();
@@ -499,8 +488,7 @@ fn latch_preview_failure(
     let category = preview_failure_category(&failure);
     let message = failure.message();
     let poison = {
-        let (mut status, poison) =
-            lock_stream_stats_observable(stats, MutexScope::PreviewStats);
+        let (mut status, poison) = lock_stream_stats_observable(stats, MutexScope::PreviewStats);
         status.preview.error = Some(message.clone());
         status.preview.failure = Some(failure);
         poison
@@ -539,8 +527,7 @@ fn sync_preview_application_stats(
     core: &PreviewStats,
     stats: &Mutex<StreamStats>,
 ) -> Option<MutexPoison> {
-    let (mut status, poison) =
-        lock_stream_stats_observable(stats, MutexScope::PreviewStats);
+    let (mut status, poison) = lock_stream_stats_observable(stats, MutexScope::PreviewStats);
     status.preview.paused = core.paused;
     status.preview.applied_generation = core.applied_generation;
     status.preview.applied_settings = core.applied_settings.clone();
@@ -566,8 +553,7 @@ fn sync_preview_skipped_batches(
     pipeline: &mut PreviewPipeline<NativePreviewBackend>,
     stats: &Mutex<StreamStats>,
 ) -> Option<MutexPoison> {
-    let (status, poison) =
-        lock_stream_stats_observable(stats, MutexScope::PreviewStats);
+    let (status, poison) = lock_stream_stats_observable(stats, MutexScope::PreviewStats);
     let skipped = status.preview.skipped_batches;
     drop(status);
     pipeline.sync_skipped_batches(skipped);

@@ -18,28 +18,38 @@ mod tests {
     #[test]
     fn set_filters_resets_bypass_and_reports_counts_after_apply() {
         let mut state = FilterState::new(8, 8).expect("replay filter state test operation");
-        state.set_bypass(true).expect("replay filter state test operation");
+        state
+            .set_bypass(true)
+            .expect("replay filter state test operation");
         assert!(state.filters_bypassed());
         assert!(state.filters().is_empty());
         let filters = vec![event_filters::FilterSpec::Polarity {
             include_on: true,
             include_off: false,
         }];
-        state.set_filters(filters.clone()).expect("replay filter state test operation");
+        state
+            .set_filters(filters.clone())
+            .expect("replay filter state test operation");
         assert!(!state.filters_bypassed());
         assert_eq!(state.filters(), filters.as_slice());
         assert!(state.filter_counts().is_none());
         let mut events = vec![event(10, true), event(20, false), event(30, true)];
-        state.apply(&mut events, 1).expect("replay filter state test operation");
+        state
+            .apply(&mut events, 1)
+            .expect("replay filter state test operation");
         assert_eq!(events.len(), 2);
         let counts = state.filter_counts().expect("active filter counts");
         assert_eq!(counts.input_count, 3);
         assert_eq!(counts.retained_count, 2);
-        state.set_bypass(true).expect("replay filter state test operation");
+        state
+            .set_bypass(true)
+            .expect("replay filter state test operation");
         assert!(state.filters_bypassed());
         assert!(state.filter_counts().is_none());
         assert_eq!(state.filters(), filters.as_slice());
-        state.set_bypass(false).expect("replay filter state test operation");
+        state
+            .set_bypass(false)
+            .expect("replay filter state test operation");
         assert!(!state.filters_bypassed());
         assert_eq!(state.filters(), filters.as_slice());
     }
@@ -51,7 +61,9 @@ mod tests {
             include_off: false,
         }];
         let mut state = FilterState::new(8, 8).expect("replay filter state test operation");
-        state.set_filters(filters.clone()).expect("replay filter state test operation");
+        state
+            .set_filters(filters.clone())
+            .expect("replay filter state test operation");
         let invalid = vec![
             event_filters::FilterSpec::Polarity {
                 include_on: true,
@@ -65,7 +77,9 @@ mod tests {
         assert!(state.prepare(FilterChange::Set(invalid)).is_err());
         assert_eq!(state.filters(), filters.as_slice());
         let mut events = vec![event(10, true), event(20, false)];
-        state.apply(&mut events, 1).expect("replay filter state test operation");
+        state
+            .apply(&mut events, 1)
+            .expect("replay filter state test operation");
         assert_eq!(events.len(), 1);
         let prepared = state
             .prepare(FilterChange::Bypass(true))

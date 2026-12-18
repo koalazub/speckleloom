@@ -32,9 +32,7 @@ use super::{
     recording_error::{
         DerivedOutputFailure, RawFinalizeFailure, RawFinalizeFailureKind, RecordingLifecycleError,
     },
-    state::{
-        RawTrialState, StreamStats, lock_stream_stats_observable, publish_lock_poison,
-    },
+    state::{RawTrialState, StreamStats, lock_stream_stats_observable, publish_lock_poison},
 };
 
 pub(super) fn raw_evidence_path(recording_path: &Path) -> Result<PathBuf, String> {
@@ -411,8 +409,7 @@ impl NativeRawBlockSink for RawEvt3BlockSink {
         receipt: NativeRawBlockReceipt,
         bytes: &[u8],
     ) -> Result<(), NativeRawAdmissionFailure> {
-        let (writer, poison) =
-            lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
+        let (writer, poison) = lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
         if let Some(poison) = poison {
             return Err(NativeRawAdmissionFailure::failure(poison.to_string()));
         }
@@ -538,8 +535,7 @@ impl RawRecordingSession {
 
     pub(super) fn wait_ready(&self) -> Result<(), String> {
         let waiter = {
-            let (writer, poison) =
-                lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
+            let (writer, poison) = lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
             if let Some(poison) = poison {
                 return Err(poison.to_string());
             }
@@ -569,13 +565,11 @@ impl RawRecordingSession {
     ) -> RawRecordingStop {
         let sink_detached = detach_sink();
         let (telemetry, admission_failure) = evidence();
-        let (writer, poison) =
-            lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
+        let (writer, poison) = lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
         let writer = writer.take();
         let admission_failure = if let Some(poison) = poison {
-            admission_failure.or_else(|| {
-                Some(NativeRawAdmissionFailure::failure(poison.to_string()))
-            })
+            admission_failure
+                .or_else(|| Some(NativeRawAdmissionFailure::failure(poison.to_string())))
         } else {
             admission_failure
         };
@@ -668,8 +662,7 @@ pub(super) fn apply_raw_stop(
     bus: &OutputBus,
 ) -> Option<RawFinalizeFailure> {
     let (failure, poison) = {
-        let (mut stats, poison) =
-            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+        let (mut stats, poison) = lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let mut failure = None;
         let recording = &mut stats.recording;
         let path = report.path.to_string_lossy().into_owned();
@@ -823,8 +816,7 @@ pub(super) fn fail_raw_finalization_panic(
     bus: &OutputBus,
 ) -> Option<RawFinalizeFailure> {
     let (failure, poison) = {
-        let (mut stats, poison) =
-            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+        let (mut stats, poison) = lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let failure = RawFinalizeFailure::new(
             RawFinalizeFailureKind::FinalizationPanic,
             wire::RecordingOutcome::FailedIncomplete,
@@ -859,8 +851,7 @@ pub(super) fn recover_derived_mcap(
     bus: &Arc<OutputBus>,
 ) -> Result<prophesee_events::raw_evt3::RawDerivationReport, DerivedOutputFailure> {
     let (paths, poison) = {
-        let (stats, poison) =
-            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+        let (stats, poison) = lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let recording = &stats.recording;
         let paths = (|| -> Result<(PathBuf, PathBuf), DerivedOutputFailure> {
             if recording.raw.phase() != super::state::RawTrialPhase::Complete {
@@ -950,8 +941,7 @@ pub(super) fn recover_derived_mcap(
 
 pub(super) fn complete_derived_recovery(stats: &Arc<Mutex<StreamStats>>, bus: &Arc<OutputBus>) {
     let (already_complete, poison) = {
-        let (stats, poison) =
-            lock_stream_stats_observable(stats, MutexScope::RecordingStats);
+        let (stats, poison) = lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         (stats.recording.derived.is_complete(), poison)
     };
     if let Some(poison) = poison {

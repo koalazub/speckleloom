@@ -61,11 +61,9 @@ impl SnapshotSignal {
         let mut state = lock_signal_state(&self.state);
         let generation = cursor.load(Ordering::Relaxed);
         if state.generation == generation && !state.closed {
-            let (next, _) = match self
-                .changed
-                .wait_timeout_while(state, timeout, |state| {
-                    state.generation == generation && !state.closed
-                }) {
+            let (next, _) = match self.changed.wait_timeout_while(state, timeout, |state| {
+                state.generation == generation && !state.closed
+            }) {
                 Ok(outcome) => outcome,
                 Err(poisoned) => {
                     eprintln!("snapshot signal wait lock was poisoned: {poisoned}");

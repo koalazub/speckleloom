@@ -95,12 +95,10 @@ fn control_fault_error(fault: ControlWriteFault) -> io::Error {
 fn wait_writable(fd: RawFd, core: &mut ControlPipeCore, origin: Instant) -> io::Result<()> {
     let now = elapsed_ns(origin, Instant::now());
     let timeout_ms = match core.deadline_ns() {
-        Some(deadline) => {
-            match i32::try_from(deadline.saturating_sub(now).div_ceil(1_000_000)) {
-                Ok(millis) => millis,
-                Err(_) => i32::MAX,
-            }
-        }
+        Some(deadline) => match i32::try_from(deadline.saturating_sub(now).div_ceil(1_000_000)) {
+            Ok(millis) => millis,
+            Err(_) => i32::MAX,
+        },
         None => -1,
     };
     let mut poll = libc::pollfd {
@@ -194,7 +192,9 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         let mut written = Vec::new();
-        reader.read_to_end(&mut written).expect("control pipe test operation");
+        reader
+            .read_to_end(&mut written)
+            .expect("control pipe test operation");
         assert!(!written.is_empty());
         assert!(written.len() < crate::capture_protocol::MAX_ENVELOPE_BYTES);
     }
@@ -208,9 +208,12 @@ mod tests {
             pipe.send(&vec![0; oversized]).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        pipe.send(b"complete packet").expect("control pipe test operation");
+        pipe.send(b"complete packet")
+            .expect("control pipe test operation");
         let mut received = [0; 15];
-        reader.read_exact(&mut received).expect("control pipe test operation");
+        reader
+            .read_exact(&mut received)
+            .expect("control pipe test operation");
         assert_eq!(&received, b"complete packet");
     }
 
@@ -224,7 +227,9 @@ mod tests {
         let expected = packet.clone();
         let reader_thread = std::thread::spawn(move || {
             let mut received = vec![0; expected.len()];
-            reader.read_exact(&mut received).expect("control pipe test operation");
+            reader
+                .read_exact(&mut received)
+                .expect("control pipe test operation");
             received
         });
         pipe.send(&packet).expect("control pipe test operation");

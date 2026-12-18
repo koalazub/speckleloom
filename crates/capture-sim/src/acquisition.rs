@@ -1523,15 +1523,16 @@ impl VfsRecordingStorage {
         occurrence: u32,
         outcome: FaultOutcome,
     ) -> Result<(), SimulationError> {
-        let path = match path {
-            Some(value) => Some(VfsPath::parse(value).map_err(|source| {
-                SimulationError::InvariantSource {
-                    code: 301,
-                    source: SimulationCause::Path(source),
-                }
-            })?),
-            None => None,
-        };
+        let path =
+            match path {
+                Some(value) => Some(VfsPath::parse(value).map_err(|source| {
+                    SimulationError::InvariantSource {
+                        code: 301,
+                        source: SimulationCause::Path(source),
+                    }
+                })?),
+                None => None,
+            };
         let rule = FaultRule {
             trigger: FaultTrigger::Operation {
                 operation,
@@ -1540,10 +1541,11 @@ impl VfsRecordingStorage {
             },
             outcome,
         };
-        let plan = FaultPlan::new(vec![rule]).map_err(|source| SimulationError::InvariantSource {
-            code: 302,
-            source: SimulationCause::FaultPlan(source),
-        })?;
+        let plan =
+            FaultPlan::new(vec![rule]).map_err(|source| SimulationError::InvariantSource {
+                code: 302,
+                source: SimulationCause::FaultPlan(source),
+            })?;
         self.vfs.set_fault_plan(plan);
         Ok(())
     }
@@ -1557,12 +1559,12 @@ impl VfsRecordingStorage {
         raw_complete: bool,
         derived_complete: bool,
     ) -> Result<(), SimulationError> {
-        self.vfs.verify_invariants().map_err(|source| {
-            SimulationError::InvariantSource {
+        self.vfs
+            .verify_invariants()
+            .map_err(|source| SimulationError::InvariantSource {
                 code: 251,
                 source: SimulationCause::StorageInvariant(source),
-            }
-        })?;
+            })?;
         let Some((_, record)) = self.recordings.iter().next() else {
             return Ok(());
         };
@@ -2625,12 +2627,13 @@ impl AcquisitionSimulation {
     }
 
     fn reopen_camera_session(&mut self) -> Result<(), SimulationError> {
-        let (_serial, model) = self.camera.begin_reopen().map_err(|source| {
-            SimulationError::InvariantSource {
-                code: 120,
-                source: SimulationCause::CameraReopen(source),
-            }
-        })?;
+        let (_serial, model) =
+            self.camera
+                .begin_reopen()
+                .map_err(|source| SimulationError::InvariantSource {
+                    code: 120,
+                    source: SimulationCause::CameraReopen(source),
+                })?;
         self.camera
             .reopen_succeeded(device_info(), model)
             .map_err(|source| SimulationError::InvariantSource {
@@ -2854,12 +2857,12 @@ impl AcquisitionSimulation {
         let Some(core) = self.core.as_ref() else {
             return Ok(());
         };
-        core.queue().verify_invariants().map_err(|source| {
-            SimulationError::InvariantSource {
+        core.queue()
+            .verify_invariants()
+            .map_err(|source| SimulationError::InvariantSource {
                 code: 21,
                 source: SimulationCause::Queue(source),
-            }
-        })?;
+            })?;
         let limits = core.queue().limits();
         let count_limit = limits.max_items as u64;
         let count = core.queue().len() as u64;
@@ -3423,12 +3426,12 @@ impl AcquisitionSimulation {
             let Some(preview) = self.preview.as_mut() else {
                 return Err(SimulationError::Invariant { code: 32 });
             };
-            preview
-                .update_settings(settings, now)
-                .map_err(|source| SimulationError::InvariantSource {
+            preview.update_settings(settings, now).map_err(|source| {
+                SimulationError::InvariantSource {
                     code: 33,
                     source: SimulationCause::Preview(source),
-                })?
+                }
+            })?
         };
         if matches!(output, PreviewWorkerOutput::Failed(_)) {
             return Err(SimulationError::Invariant { code: 34 });
@@ -4064,12 +4067,12 @@ impl AcquisitionSimulation {
             handle
         } else {
             let storage = self.storage_mut()?;
-            storage
-                .create_recording(&request)
-                .map_err(|source| SimulationError::InvariantSource {
+            storage.create_recording(&request).map_err(|source| {
+                SimulationError::InvariantSource {
                     code: 144,
                     source: SimulationCause::RecordingStorage(source),
-                })?
+                }
+            })?
         };
         self.storage_handle = Some(handle);
         let open_spool = {
@@ -4661,12 +4664,12 @@ impl AcquisitionSimulation {
             {
                 let storage = self.storage_mut()?;
                 storage.mark_mcap_incomplete(handle, message);
-                storage
-                    .abandon_mcap(handle, message)
-                    .map_err(|source| SimulationError::InvariantSource {
+                storage.abandon_mcap(handle, message).map_err(|source| {
+                    SimulationError::InvariantSource {
                         code: 230,
                         source: SimulationCause::RecordingStorage(source),
-                    })?;
+                    }
+                })?;
             }
             if raw_complete_receipt {
                 self.recover_derived_from_raw(context, epoch, handle, completed_unix_ns)?;
@@ -4784,12 +4787,12 @@ impl AcquisitionSimulation {
             let Some(core) = self.core.as_ref() else {
                 return Err(SimulationError::Invariant { code: 20 });
             };
-            core.ledger()
-                .verify_trial(epoch)
-                .map_err(|source| SimulationError::InvariantSource {
+            core.ledger().verify_trial(epoch).map_err(|source| {
+                SimulationError::InvariantSource {
                     code: 193,
                     source: SimulationCause::LedgerViolation(source),
-                })?
+                }
+            })?
         };
         let (raw_complete, derived_complete, queue_empty) = {
             let Some(core) = self.core.as_mut() else {
@@ -4969,12 +4972,11 @@ impl Simulation for AcquisitionSimulation {
         })?;
         self.preview = Some(pipeline);
         self.core = Some(AcquisitionCore::new(hot_pixel, preview_settings));
-        let storage = VfsRecordingStorage::new().map_err(|source| {
-            SimulationError::InvariantSource {
+        let storage =
+            VfsRecordingStorage::new().map_err(|source| SimulationError::InvariantSource {
                 code: 2,
                 source: SimulationCause::StorageLimits(source),
-            }
-        })?;
+            })?;
         self.storage = Some(storage);
         self.emit_preview_snapshot(context, AcquisitionPreviewState::Live, None)?;
         self.next_ordinal = 1;

@@ -373,12 +373,12 @@ pub fn validate_replay_index_bytes(
             actual: bytes.len().saturating_sub(channels_end),
         });
     }
-    let entries_bytes = bytes
-        .get(entries_start..entries_end)
-        .ok_or(ReplayIndexCodecError::EntriesLengthMismatch {
+    let entries_bytes = bytes.get(entries_start..entries_end).ok_or(
+        ReplayIndexCodecError::EntriesLengthMismatch {
             expected: entries_len,
             actual: bytes.len().saturating_sub(entries_start),
-        })?;
+        },
+    )?;
     let entries_crc = replay_index_crc32(entries_bytes);
     if entries_crc != header.entries_crc {
         return Err(ReplayIndexCodecError::EntriesCrcMismatch {
@@ -386,12 +386,12 @@ pub fn validate_replay_index_bytes(
             calculated: entries_crc,
         });
     }
-    let activity_bytes = bytes
-        .get(channels_end..activity_end)
-        .ok_or(ReplayIndexCodecError::ActivityLengthMismatch {
+    let activity_bytes = bytes.get(channels_end..activity_end).ok_or(
+        ReplayIndexCodecError::ActivityLengthMismatch {
             expected: REPLAY_INDEX_ACTIVITY_BYTES,
             actual: bytes.len().saturating_sub(channels_end),
-        })?;
+        },
+    )?;
     let activity_crc = replay_index_crc32(activity_bytes);
     if activity_crc != header.activity_crc {
         return Err(ReplayIndexCodecError::ActivityCrcMismatch {
@@ -534,11 +534,7 @@ mod tests {
         encode_replay_index_artifact, encode_replay_index_channel, pad_replay_index_entries,
         replay_index_crc32, validate_replay_index_bytes,
     };
-    use std::{
-        collections::BTreeMap,
-        io,
-        ops::Range,
-    };
+    use std::{collections::BTreeMap, io, ops::Range};
 
     fn bytes_at(bytes: &[u8], range: Range<usize>) -> Result<&[u8], io::Error> {
         bytes
@@ -594,10 +590,7 @@ mod tests {
         assert_eq!(header.version, REPLAY_INDEX_VERSION);
         assert_eq!(header.header_bytes, REPLAY_INDEX_HEADER_BYTES as u32);
         let bytes = header.encode();
-        assert_eq!(
-            bytes_at(&bytes, 0..8)?,
-            REPLAY_INDEX_MAGIC.as_slice()
-        );
+        assert_eq!(bytes_at(&bytes, 0..8)?, REPLAY_INDEX_MAGIC.as_slice());
         assert!(matches!(
             ReplayIndexHeader::decode(&bytes),
             Ok(decoded) if decoded == header
@@ -652,8 +645,8 @@ mod tests {
     }
 
     #[test]
-    fn validation_accepts_encoded_layout_and_rejects_crc_and_length_drift(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn validation_accepts_encoded_layout_and_rejects_crc_and_length_drift()
+    -> Result<(), Box<dyn std::error::Error>> {
         let entries = pad_replay_index_entries(b"entry-payload");
         let activity = encode_replay_index_activity_bins(&BTreeMap::new(), 0, 0);
         let fields = ReplayIndexHeaderFields {
@@ -717,8 +710,8 @@ mod tests {
     }
 
     #[test]
-    fn entry_channel_and_activity_encoders_follow_fixed_layout(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn entry_channel_and_activity_encoders_follow_fixed_layout()
+    -> Result<(), Box<dyn std::error::Error>> {
         let entry = ReplayIndexEntry {
             sensor_start_us: 1,
             sensor_end_us: 2,

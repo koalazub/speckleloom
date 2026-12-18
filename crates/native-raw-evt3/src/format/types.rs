@@ -164,13 +164,11 @@ impl Evt3InitialState {
         if fields.next() != Some("v1") {
             return Err(InitialStateError::UnsupportedVersion.into());
         }
-        let parse =
-            |name: &'static str, text: Option<&str>| -> Result<u64, InitialStateError> {
-                let text = text.ok_or(InitialStateError::MissingField { name })?;
-                text.parse::<u64>().map_err(|source| {
-                    InitialStateError::InvalidInteger { name, source }
-                })
-            };
+        let parse = |name: &'static str, text: Option<&str>| -> Result<u64, InitialStateError> {
+            let text = text.ok_or(InitialStateError::MissingField { name })?;
+            text.parse::<u64>()
+                .map_err(|source| InitialStateError::InvalidInteger { name, source })
+        };
         let sensor_time_us = parse("sensor time", fields.next())?;
         let overflows = match u32::try_from(parse("overflow count", fields.next())?) {
             Ok(value) => value,

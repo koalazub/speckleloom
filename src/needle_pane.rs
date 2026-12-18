@@ -483,15 +483,13 @@ pub(crate) fn render_needle_pane(
     let proximity = motion_limit_proximity(&motion, &envelope, limits, motion.center_mm());
     let point_a = capture_a;
     let point_b = capture_b;
-    let (candidate, candidate_error) = match needle_state
-        .borrow()
-        .draft_calibration(now_unix_ms.max(1))
-    {
-        Ok(calibration) => (Some(calibration), None),
-        Err(NeedleCalibrationError::PointAMissing { .. })
-        | Err(NeedleCalibrationError::PointBMissing { .. }) => (None, None),
-        Err(error) => (None, Some(error.to_string())),
-    };
+    let (candidate, candidate_error) =
+        match needle_state.borrow().draft_calibration(now_unix_ms.max(1)) {
+            Ok(calibration) => (Some(calibration), None),
+            Err(NeedleCalibrationError::PointAMissing { .. })
+            | Err(NeedleCalibrationError::PointBMissing { .. }) => (None, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
     let separation_input = if separation_editing {
         needle_state.borrow().separation_input()
     } else {
