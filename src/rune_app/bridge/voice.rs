@@ -11,7 +11,7 @@ use super::wake::wait_timeout_unpoisoned;
 use super::wake::{WakeNotify, lock_unpoisoned};
 use crate::voice_commands::{
     self, VoiceIntent, VoiceListenerContext as DictationContext,
-    VoiceListenerStatus as DictationStatus, VoiceWindowGate,
+    VoiceListenerStatus as DictationStatus, VoiceWake, VoiceWindowGate,
 };
 
 pub const MAX_VOICE_TRANSCRIPTS: usize = 32;
@@ -632,7 +632,7 @@ fn run_voice_worker(context: VoiceWorkerContext) {
     let status_for_wake = Arc::clone(&dictation_status);
     let shared_for_wake = Arc::clone(&context.shared);
     let generation = context.generation;
-    let wake = Arc::new(move || {
+    let wake: VoiceWake = Arc::new(move || {
         let status = match status_for_wake.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -784,6 +784,44 @@ mod tests {
         assert!(matches!(
             listener.start(),
             Err(VoiceError::Closed | VoiceError::AlreadyRunning)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn worker_status_updates_are_generation_fenced_and_map_unavailable_to_failure()
+    -> Result<(), String> {
+        use super::{DictationStatus, VoiceListenerStatus, apply_worker_status, lock_unpoisoned};
+        let wake = Arc::new(WakeNotify::new());
+        let listener = VoiceListener::new(wake);
+        let generation = {
+            let mut state = lock_unpoisoned(&listener.shared.state);
+            state
+                .core
+                .start()
+                .ok_or_else(|| "voice listener did not start".to_owned())?
+        };
+        assert!(apply_worker_status(
+            &listener.shared,
+            generation,
+            &DictationStatus::Listening
+        ));
+        assert_eq!(listener.snapshot().phase, VoiceListenerPhase::Listening);
+        assert!(!apply_worker_status(
+            &listener.shared,
+            generation.saturating_add(1),
+            &DictationStatus::Failed("stale worker".to_owned())
+        ));
+        assert_eq!(listener.snapshot().phase, VoiceListenerPhase::Listening);
+        assert!(apply_worker_status(
+            &listener.shared,
+            generation,
+            &DictationStatus::HexUnavailable
+        ));
+        assert_eq!(listener.snapshot().phase, VoiceListenerPhase::Failed);
+        assert!(matches!(
+            listener.snapshot().status,
+            VoiceListenerStatus::Failed(message) if message.contains("Hex is not running")
         ));
         Ok(())
     }

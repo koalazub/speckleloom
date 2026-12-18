@@ -68,6 +68,13 @@ impl AppState {
     pub fn setup(&mut self, waker: Waker) {
         self.base.setup(waker);
         self.windows.primary_ready = true;
+        if !cfg!(test)
+            && !rune::is_headless()
+            && let Err(error) = self.base.bridge.start_camera_discovery()
+        {
+            self.shell
+                .set_status(format!("Camera discovery unavailable: {error}"));
+        }
         let mut tx = Tx::default();
         self.base.bridge.poll(0.0, &mut tx);
         self.sync_bridge_state(&mut tx);

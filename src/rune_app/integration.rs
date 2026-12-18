@@ -377,13 +377,24 @@ impl AppState {
         self.voice_listener_enabled = Some(enabled);
         let snapshot = self.base.bridge.voice_listener_snapshot();
         let mut changed = false;
-        if enabled
-            && triggered
+        let should_start = enabled
+            && !self.base.bridge.admission_closed()
+            && match snapshot.phase {
+                VoiceListenerPhase::Stopped => true,
+                VoiceListenerPhase::Failed => triggered,
+                VoiceListenerPhase::Starting
+                | VoiceListenerPhase::Listening
+                | VoiceListenerPhase::Paused
+                | VoiceListenerPhase::Stopping => false,
+            };
+        let should_stop = !enabled
             && matches!(
                 snapshot.phase,
-                VoiceListenerPhase::Stopped | VoiceListenerPhase::Failed
-            )
-        {
+                VoiceListenerPhase::Starting
+                    | VoiceListenerPhase::Listening
+                    | VoiceListenerPhase::Paused
+            );
+        if should_start {
             match self.base.bridge.start_voice_listener() {
                 Ok(_) => changed = true,
                 Err(error) => {
@@ -392,15 +403,7 @@ impl AppState {
                     changed = true;
                 }
             }
-        } else if !enabled
-            && triggered
-            && matches!(
-                snapshot.phase,
-                VoiceListenerPhase::Starting
-                    | VoiceListenerPhase::Listening
-                    | VoiceListenerPhase::Paused
-            )
-        {
+        } else if should_stop {
             match self.base.bridge.stop_voice_listener() {
                 Ok(stopped) => changed |= stopped,
                 Err(error) => {
