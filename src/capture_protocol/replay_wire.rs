@@ -53,26 +53,17 @@ impl std::error::Error for ReplayPacketEncodeError {
     }
 }
 
-impl From<ReplayPacketEncodeError> for String {
-    fn from(error: ReplayPacketEncodeError) -> Self {
-        error.to_string()
-    }
-}
-
-pub(crate) fn encode_replay_packet<E>(
+pub(crate) fn encode_replay_packet(
     builder: &mut FlatBufferBuilder<'_>,
     payload_type: wire::Payload,
     payload: WIPOffset<flatbuffers::UnionWIPOffset>,
     rejection_context: &'static str,
-) -> Result<Vec<u8>, E>
-where
-    E: From<ReplayPacketEncodeError>,
-{
+) -> Result<Vec<u8>, ReplayPacketEncodeError> {
     capture_protocol_core::encode_packet_bounded(builder, payload_type, payload).map_err(|source| {
-        E::from(ReplayPacketEncodeError {
+        ReplayPacketEncodeError {
             rejection_context,
             source,
-        })
+        }
     })
 }
 

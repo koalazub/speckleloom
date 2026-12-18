@@ -8,7 +8,8 @@ use native_stream_types::SensorGeometryError;
 use crate::{
     capture_protocol::{
         replay_wire::{
-            self, ReplayExportProgressFields, ReplayFilterDecodeError, ReplayReceiptDecodeError,
+            self, ReplayExportProgressFields, ReplayFilterDecodeError, ReplayPacketEncodeError,
+            ReplayReceiptDecodeError,
         },
         wire,
     },
@@ -41,7 +42,11 @@ impl std::fmt::Display for ReplaySensorTimeBoundaryError {
     }
 }
 
-impl std::error::Error for ReplaySensorTimeBoundaryError {}
+impl std::error::Error for ReplaySensorTimeBoundaryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 impl From<replay_wire::SensorTimeBoundaryError> for ReplaySensorTimeBoundaryError {
     fn from(source: replay_wire::SensorTimeBoundaryError) -> Self {
@@ -89,7 +94,7 @@ pub(crate) enum ReplayWireError {
         source: Box<ReplayWireError>,
     },
     PacketRejected {
-        detail: String,
+        source: ReplayPacketEncodeError,
     },
     RelocatedPathMismatch,
     SnapshotMissingTimeline,
@@ -212,7 +217,7 @@ impl std::fmt::Display for ReplayWireError {
             Self::GenerationContext { generation, source } => {
                 write!(formatter, "replay generation {generation}: {source}")
             }
-            Self::PacketRejected { detail } => formatter.write_str(detail),
+            Self::PacketRejected { source } => write!(formatter, "{source}"),
             Self::RelocatedPathMismatch => {
                 formatter.write_str("relocated replay source path does not match the request path")
             }
@@ -288,13 +293,32 @@ impl std::error::Error for ReplayWireError {
             | Self::InvalidSensorTimeBounds { source }
             | Self::PlaybackSelectionMismatch { source } => Some(source),
             Self::FilterEncoding { source } | Self::FilterChainInvalid { source } => Some(source),
+            Self::FilterDecode { error, .. } => Some(error),
             Self::InvalidPlaybackRate { source } => Some(source),
             Self::InvalidGeometry { source } => Some(source),
             Self::InvalidSnapshot { source } => Some(source),
             Self::RequestContext { source, .. } | Self::GenerationContext { source, .. } => {
                 Some(source.as_ref())
             }
-            _ => None,
+            Self::PacketRejected { source } => Some(source),
+            Self::ReceiptDecode { error } => Some(error),
+            Self::PathNotUtf8 { .. }
+            | Self::GenerationRequestZero
+            | Self::CancelGenerationRequestZero { .. }
+            | Self::RelocatedPathMismatch
+            | Self::SnapshotMissingTimeline
+            | Self::SnapshotMissingSourcePath
+            | Self::FilterCountsTooManyStages
+            | Self::InvalidFilterCountTotals
+            | Self::UnexpectedPayload { .. }
+            | Self::ReadyGenerationZero
+            | Self::ReadySnapshotMissing
+            | Self::UnknownOutcome { .. }
+            | Self::ExportProgressMissing
+            | Self::InvalidExportProgress
+            | Self::ResultIdsZero
+            | Self::AppliedSnapshotMissing
+            | Self::ExportedReceiptMissing => None,
         }
     }
 }
@@ -546,7 +570,7 @@ fn encode_request_payload(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, Re
         request_offset.as_union_value(),
         "replay-analysis packet rejected",
     )
-    .map_err(|detail| ReplayWireError::PacketRejected { detail })
+    .map_err(|source| ReplayWireError::PacketRejected { source })
 }
 
 pub(crate) fn encode_cancel(
@@ -572,7 +596,7 @@ pub(crate) fn encode_cancel(
         payload.as_union_value(),
         "replay-analysis packet rejected",
     )
-    .map_err(|detail| ReplayWireError::PacketRejected { detail })
+    .map_err(|source| ReplayWireError::PacketRejected { source })
 }
 
 fn decode_snapshot(
@@ -1047,7 +1071,7 @@ mod tests {
             ready.as_union_value(),
             "replay-analysis packet rejected",
         )
-        .map_err(|detail| ReplayWireError::PacketRejected { detail })?;
+        .map_err(|source| ReplayWireError::PacketRejected { source })?;
         let envelope = capture_protocol_core::decode_envelope(&bytes)?;
         let error = match decode_ready_envelope_typed(&envelope) {
             Ok(_) => return Err("mismatched points were accepted".into()),
@@ -1079,6 +1103,224 @@ mod tests {
             Err(message) => message,
         };
         assert!(message.contains("mismatched replay in and out points"));
+        Ok(())
+    }
+
+    #[test]
+    fn filter_decode_errors_preserve_typed_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let unknown = capture_protocol_core::UnknownWireEnum {
+            enum_name: "ReplayFilterKind",
+            raw: 250,
+        };
+        let mut builder = flatbuffers::FlatBufferBuilder::new();
+        let source_path = builder.create_string("/recordings/source.mcap");
+        let timeline = wire::ReplayTimelineDescriptor::create(
+            &mut builder,
+            &wire::ReplayTimelineDescriptorArgs {
+                source_path: Some(source_path),
+                start_us: 0,
+                end_us_inclusive: 1_000,
+                cursor_us: 0,
+                width: 320,
+                height: 240,
+                rate: 1.0,
+                ..Default::default()
+            },
+        );
+        let filter = wire::ReplayFilterSpec::create(
+            &mut builder,
+            &wire::ReplayFilterSpecArgs {
+                kind: wire::ReplayFilterKind(250),
+                ..Default::default()
+            },
+        );
+        let filter_offsets = vec![filter];
+        let filters = builder.create_vector(&filter_offsets);
+        let snapshot = wire::ReplayAnalysisSnapshot::create(
+            &mut builder,
+            &wire::ReplayAnalysisSnapshotArgs {
+                timeline: Some(timeline),
+                filters: Some(filters),
+                ..Default::default()
+            },
+        );
+        let ready = wire::ReplayAnalysisReady::create(
+            &mut builder,
+            &wire::ReplayAnalysisReadyArgs {
+                generation: 1,
+                snapshot: Some(snapshot),
+            },
+        );
+        let bytes = replay_wire::encode_replay_packet(
+            &mut builder,
+            wire::Payload::ReplayAnalysisReady,
+            ready.as_union_value(),
+            "replay-analysis packet rejected",
+        )
+        .map_err(|source| ReplayWireError::PacketRejected { source })?;
+        let envelope = capture_protocol_core::decode_envelope(&bytes)?;
+        let error = match decode_ready_envelope_typed(&envelope) {
+            Ok(_) => return Err("unknown filter kind was accepted".into()),
+            Err(error) => error,
+        };
+        let ReplayWireError::GenerationContext { generation, source } = &error else {
+            return Err(format!("expected generation context error, got {error:?}").into());
+        };
+        assert_eq!(*generation, 1);
+        assert_eq!(
+            source.as_ref().to_string(),
+            "unknown replay filter kind ReplayFilterKind discriminant 250"
+        );
+        let filter_source = std::error::Error::source(source.as_ref())
+            .ok_or("filter decode error must expose its typed source")?;
+        let filter_error = filter_source
+            .downcast_ref::<ReplayFilterDecodeError>()
+            .ok_or("filter decode source must be a typed ReplayFilterDecodeError")?;
+        assert_eq!(*filter_error, ReplayFilterDecodeError::UnknownKind(unknown));
+        let wire_source = std::error::Error::source(filter_error)
+            .ok_or("unknown filter kind must expose its wire enum source")?;
+        assert_eq!(
+            wire_source.downcast_ref::<capture_protocol_core::UnknownWireEnum>(),
+            Some(&unknown)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_decode_errors_preserve_typed_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let unknown = capture_protocol_core::UnknownWireEnum {
+            enum_name: "ClipExportMode",
+            raw: 250,
+        };
+        let mut builder = flatbuffers::FlatBufferBuilder::new();
+        let input_path = builder.create_string("/recordings/source.mcap");
+        let output_path = builder.create_string("/recordings/clip.mcap");
+        let identity = wire::ClipInputIdentity::create(
+            &mut builder,
+            &wire::ClipInputIdentityArgs {
+                path: Some(input_path),
+                ..Default::default()
+            },
+        );
+        let receipt = wire::ClipExportReceipt::create(
+            &mut builder,
+            &wire::ClipExportReceiptArgs {
+                input_identity: Some(identity),
+                output_path: Some(output_path),
+                clip_type: wire::ClipExportMode(250),
+                ..Default::default()
+            },
+        );
+        let result = wire::ReplayAnalysisResult::create(
+            &mut builder,
+            &wire::ReplayAnalysisResultArgs {
+                generation: 7,
+                request_id: 11,
+                outcome: wire::ReplayAnalysisOutcomeKind::Exported,
+                snapshot: None,
+                temporal_state_reset: false,
+                message: None,
+                receipt: Some(receipt),
+            },
+        );
+        let bytes = replay_wire::encode_replay_packet(
+            &mut builder,
+            wire::Payload::ReplayAnalysisResult,
+            result.as_union_value(),
+            "replay-analysis packet rejected",
+        )
+        .map_err(|source| ReplayWireError::PacketRejected { source })?;
+        let envelope = capture_protocol_core::decode_envelope(&bytes)?;
+        let error = match decode_result_envelope_typed(&envelope) {
+            Ok(_) => return Err("unknown clip mode was accepted".into()),
+            Err(error) => error,
+        };
+        let ReplayWireError::RequestContext { source, .. } = &error else {
+            return Err(format!("expected request context error, got {error:?}").into());
+        };
+        assert_eq!(
+            source.as_ref().to_string(),
+            "clip receipt has unknown clip export mode ClipExportMode discriminant 250"
+        );
+        let receipt_source = std::error::Error::source(source.as_ref())
+            .ok_or("receipt decode error must expose its typed source")?;
+        let receipt_error = receipt_source
+            .downcast_ref::<ReplayReceiptDecodeError>()
+            .ok_or("receipt decode source must be a typed ReplayReceiptDecodeError")?;
+        assert_eq!(
+            *receipt_error,
+            ReplayReceiptDecodeError::UnknownClipMode(unknown)
+        );
+        let wire_source = std::error::Error::source(receipt_error)
+            .ok_or("unknown clip export mode must expose its wire enum source")?;
+        assert_eq!(
+            wire_source.downcast_ref::<capture_protocol_core::UnknownWireEnum>(),
+            Some(&unknown)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sensor_time_boundary_errors_preserve_typed_source_chain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let error = match sensor_time_from_halves(2, 0, "out point") {
+            Ok(_) => return Err("out-of-range sensor-time boundary was accepted".into()),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "out point exceeds the 2^64 exclusive sensor-time boundary"
+        );
+        let boundary_source = std::error::Error::source(&error)
+            .ok_or("sensor-time boundary error must expose its typed source")?;
+        let boundary_error = boundary_source
+            .downcast_ref::<ReplaySensorTimeBoundaryError>()
+            .ok_or("sensor-time boundary source must be a typed ReplaySensorTimeBoundaryError")?;
+        let wire_source = std::error::Error::source(boundary_error)
+            .ok_or("sensor-time boundary wrapper must expose its wire source")?;
+        assert_eq!(
+            wire_source.downcast_ref::<replay_wire::SensorTimeBoundaryError>(),
+            Some(&replay_wire::SensorTimeBoundaryError::ExceedsExclusiveMaximum)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replay_packet_rejection_preserves_typed_encode_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let request = ReplayAnalysisRequest {
+            generation: ReplaySessionGeneration(3),
+            request_id: ReplayRequestId(4),
+            input_path: PathBuf::from("a".repeat(capture_protocol_core::MAX_ENVELOPE_BYTES + 1)),
+            operation: ReplayOperation::SetPlayback { playing: false },
+        };
+        let error = match encode_request(&request) {
+            Ok(_) => return Err("oversized replay request was accepted".into()),
+            Err(error) => error,
+        };
+        let ReplayWireError::RequestContext { source, .. } = &error else {
+            return Err(format!("expected request context error, got {error:?}").into());
+        };
+        assert_eq!(
+            source.as_ref().to_string(),
+            format!(
+                "replay-analysis packet rejected: {}",
+                capture_protocol_core::ProtocolError::TooLarge
+            )
+        );
+        let rejected_source = std::error::Error::source(source.as_ref())
+            .ok_or("packet rejection must expose its typed encode source")?;
+        let packet_error = rejected_source
+            .downcast_ref::<replay_wire::ReplayPacketEncodeError>()
+            .ok_or("packet rejection source must be a typed ReplayPacketEncodeError")?;
+        let protocol_source = std::error::Error::source(packet_error)
+            .ok_or("packet encode error must expose its protocol source")?;
+        assert_eq!(
+            protocol_source.downcast_ref::<capture_protocol_core::ProtocolError>(),
+            Some(&capture_protocol_core::ProtocolError::TooLarge)
+        );
         Ok(())
     }
 }

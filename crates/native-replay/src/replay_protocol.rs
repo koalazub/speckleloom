@@ -1153,7 +1153,7 @@ fn finish_packet(
     payload_type: wire::Payload,
     payload: WIPOffset<flatbuffers::UnionWIPOffset>,
 ) -> Result<Vec<u8>, ReplayProtocolError> {
-    match replay_wire::encode_replay_packet::<replay_wire::ReplayPacketEncodeError>(
+    match replay_wire::encode_replay_packet(
         builder,
         payload_type,
         payload,
