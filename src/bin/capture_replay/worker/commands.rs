@@ -173,20 +173,20 @@ impl ExportHandle {
                                     Some(&receipt),
                                 )
                             }
-                            Err(replay_clip::ClipError::Cancelled) => {
+                            Err(error) => {
+                                let outcome = if matches!(
+                                    &error,
+                                    replay_clip::ClipError::Cancelled
+                                ) {
+                                    wire::ReplayAnalysisOutcomeKind::ExportCancelled
+                                } else {
+                                    wire::ReplayAnalysisOutcomeKind::ExportFailed
+                                };
+                                let message = error.to_string();
                                 protocol::replay_export_result(
                                     generation,
                                     request_id,
-                                    wire::ReplayAnalysisOutcomeKind::ExportCancelled,
-                                    Some("clip export was cancelled"),
-                                    None,
-                                )
-                            }
-                            Err(replay_clip::ClipError::Rejected(message)) => {
-                                protocol::replay_export_result(
-                                    generation,
-                                    request_id,
-                                    wire::ReplayAnalysisOutcomeKind::ExportFailed,
+                                    outcome,
                                     Some(&message),
                                     None,
                                 )

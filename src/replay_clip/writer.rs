@@ -1,7 +1,7 @@
 use super::policy::{
     CHUNK_BYTES, ClipError, ClipInputIdentity, ClipMode, ClipProgress, ClipReceipt,
     MAX_DECODED_SENSOR_BYTES, MAX_METADATA_TEXT, MAX_OUTPUT_PAYLOAD_BYTES, clip_provenance,
-    filters_json, metadata_with_provenance, rejected, temporary_path, validate_export_arguments,
+    filters_json, metadata_with_provenance, temporary_path, validate_export_arguments,
     wallclock_ns,
 };
 use event_filters::{EventFilterPipeline, FilterSpec};
@@ -39,28 +39,14 @@ struct SourceStamp {
 }
 
 fn unix_ns(seconds: i64, nanos: i64) -> Result<u64, ClipError> {
-    let seconds = match u64::try_from(seconds) {
-        Ok(seconds) => seconds,
-        Err(error) => {
-            return Err(ClipError::Rejected(format!(
-                "MCAP input timestamp is outside the supported range: {error}"
-            )));
-        }
-    };
-    let nanos = match u64::try_from(nanos) {
-        Ok(nanos) => nanos,
-        Err(error) => {
-            return Err(ClipError::Rejected(format!(
-                "MCAP input timestamp is outside the supported range: {error}"
-            )));
-        }
-    };
+    let seconds = u64::try_from(seconds)
+        .map_err(|source| ClipError::TimestampOutOfRange { source })?;
+    let nanos =
+        u64::try_from(nanos).map_err(|source| ClipError::TimestampOutOfRange { source })?;
     seconds
         .checked_mul(1_000_000_000)
         .and_then(|base| base.checked_add(nanos))
-        .ok_or_else(|| {
-            ClipError::Rejected("MCAP input timestamp is outside the supported range".into())
-        })
+        .ok_or(ClipError::TimestampOverflow)
 }
 
 fn source_stamp(metadata: &fs::Metadata) -> Result<SourceStamp, ClipError> {
@@ -88,21 +74,24 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 }
 
 fn cleanup_temporary(temporary: &Path, primary: ClipError) -> ClipError {
-    let removal = fs::remove_file(temporary);
-    match removal {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(cleanup) => {
-            return ClipError::Rejected(format!(
-                "{primary}; cannot remove clip temporary file: {cleanup}"
-            ));
-        }
-    }
-    match sync_directory(temporary) {
-        Ok(()) => primary,
-        Err(cleanup) => ClipError::Rejected(format!(
-            "{primary}; cannot sync clip temporary cleanup directory: {cleanup}"
-        )),
+    let cleanup = match fs::remove_file(temporary) {
+        Ok(()) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => Some(ClipError::RemoveCleanupTemporary { source }),
+    };
+    let cleanup = match cleanup {
+        Some(cleanup) => Some(cleanup),
+        None => match sync_directory(temporary) {
+            Ok(()) => None,
+            Err(source) => Some(ClipError::SyncCleanupDirectory { source }),
+        },
+    };
+    match cleanup {
+        Some(cleanup) => ClipError::CleanupFailed {
+            primary: Box::new(primary),
+            cleanup: Box::new(cleanup),
+        },
+        None => primary,
     }
 }
 
@@ -122,9 +111,12 @@ pub fn export_clip(
     if cancel.load(Ordering::Acquire) {
         return Err(ClipError::Cancelled);
     }
-    let input = fs::canonicalize(input).map_err(rejected)?;
-    let file = File::open(&input).map_err(rejected)?;
-    let metadata = file.metadata().map_err(rejected)?;
+    let input = fs::canonicalize(input)
+        .map_err(|source| ClipError::CanonicalizeInput { source })?;
+    let file = File::open(&input).map_err(|source| ClipError::OpenInput { source })?;
+    let metadata = file
+        .metadata()
+        .map_err(|source| ClipError::ReadInputMetadata { source })?;
     let stamp = source_stamp(&metadata)?;
     let identity = ClipInputIdentity {
         path: input.to_string_lossy().into_owned(),
@@ -134,22 +126,28 @@ pub fn export_clip(
         modified_ns: stamp.modified_ns,
         capture_id: None,
     };
-    let mmap = unsafe { Mmap::map(&file) }.map_err(rejected)?;
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|source| ClipError::MapInput { source })?;
     let summary = Summary::read(&mmap)
-        .map_err(rejected)?
-        .ok_or_else(|| ClipError::Rejected("MCAP summary is missing".into()))?;
+        .map_err(|source| ClipError::ReadMcapSummary { source })?
+        .ok_or(ClipError::MissingSummary)?;
     let mut metadata_records = Vec::new();
     for index in &summary.metadata_indexes {
-        metadata_records.push(mcap::read::metadata(&mmap, index).map_err(rejected)?);
+        metadata_records.push(
+            mcap::read::metadata(&mmap, index)
+                .map_err(|source| ClipError::ReadMcapMetadata { source })?,
+        );
     }
     let mut attachments = Vec::new();
     for index in &summary.attachment_indexes {
-        attachments.push(mcap::read::attachment(&mmap, index).map_err(rejected)?);
+        attachments.push(
+            mcap::read::attachment(&mmap, index)
+                .map_err(|source| ClipError::ReadMcapAttachment { source })?,
+        );
     }
     let bench = metadata_records
         .iter()
         .find(|record| record.name == "bench")
-        .ok_or_else(|| ClipError::Rejected("MCAP input has no bench metadata".into()))?;
+        .ok_or(ClipError::MissingBenchMetadata)?;
     let capture_id = bench
         .metadata
         .get("capture_id")
@@ -163,15 +161,11 @@ pub fn export_clip(
         .iter()
         .any(|record| record.name == "run_stats")
     {
-        return Err(ClipError::Rejected(
-            "MCAP input has no run_stats metadata".into(),
-        ));
+        return Err(ClipError::MissingRunStatsMetadata);
     }
     let applied_filters_json = filters_json(filters);
     if applied_filters_json.len() > MAX_METADATA_TEXT {
-        return Err(ClipError::Rejected(
-            "applied filter metadata exceeds the replay text limit".into(),
-        ));
+        return Err(ClipError::FilterMetadataLimit);
     }
     let clip_type = mode.clip_type();
     let provenance = clip_provenance(&identity, window, clip_type, &applied_filters_json);
@@ -207,7 +201,8 @@ pub fn export_clip(
 }
 
 fn verify_source_identity(input: &Path, expected: &SourceStamp) -> Result<(), ClipError> {
-    let metadata = fs::metadata(input).map_err(rejected)?;
+    let metadata = fs::metadata(input)
+        .map_err(|source| ClipError::ReadSourceMetadata { source })?;
     let actual = source_stamp(&metadata)?;
     if actual.device != expected.device
         || actual.inode != expected.inode
@@ -215,9 +210,7 @@ fn verify_source_identity(input: &Path, expected: &SourceStamp) -> Result<(), Cl
         || actual.modified_ns != expected.modified_ns
         || actual.changed_ns != expected.changed_ns
     {
-        return Err(ClipError::Rejected(
-            "MCAP input changed during clip export; refusing to publish the clip".into(),
-        ));
+        return Err(ClipError::SourceChanged);
     }
     Ok(())
 }
@@ -241,66 +234,65 @@ fn write_clip(
     applied_filters_json: String,
     progress: &mut impl FnMut(ClipProgress),
 ) -> Result<ClipReceipt, ClipError> {
-    let mut reader = match NativeReplayReader::open_with_options(
+    let mut reader = NativeReplayReader::open_with_options(
         input,
         ReplayOptions {
             background_index: false,
             ..ReplayOptions::default()
         },
-    ) {
-        Ok(reader) => reader,
-        Err(error) => {
-            return Err(ClipError::Rejected(format!(
-                "cannot open replay source: {error}"
-            )));
-        }
-    };
+    )
+    .map_err(|source| ClipError::OpenReplaySource { source })?;
     let (width, height) = device;
     let mut pipeline = match (mode == ClipMode::FilteredDerived)
         .then(|| EventFilterPipeline::new(width, height, filters.to_vec()))
         .transpose()
     {
         Ok(pipeline) => pipeline,
-        Err(error) => return Err(rejected(error)),
+        Err(source) => return Err(ClipError::FilterPipeline { source }),
     };
     let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(temporary)
-        .map_err(rejected)?;
+        .map_err(|source| ClipError::CreateTemporary { source })?;
     let options = WriteOptions::new()
         .profile("")
         .library("Prophesee Capture Clip Export")
         .compression(Some(Compression::Zstd))
         .chunk_size(Some(CHUNK_BYTES))
         .compression_level(1);
-    let mut writer = Writer::with_options(BufWriter::new(file), options).map_err(rejected)?;
+    let mut writer = Writer::with_options(BufWriter::new(file), options)
+        .map_err(|source| ClipError::CreateMcapWriter { source })?;
     let mut channels = BTreeMap::new();
     for spec in CHANNELS {
         let schema = writer
             .add_schema(spec.schema_name, MESSAGE_ENCODING, spec.schema)
-            .map_err(rejected)?;
+            .map_err(|source| ClipError::WriteMcapSchema { source })?;
         let channel = writer
             .add_channel(schema, spec.topic, MESSAGE_ENCODING, &BTreeMap::new())
-            .map_err(rejected)?;
+            .map_err(|source| ClipError::WriteMcapChannel { source })?;
         channels.insert(spec.topic, channel);
     }
     for record in metadata_records {
-        writer.write_metadata(record).map_err(rejected)?;
+        writer
+            .write_metadata(record)
+            .map_err(|source| ClipError::WriteMcapMetadata { source })?;
     }
     for attachment in attachments {
         if attachment.name != COMPLETION_ATTACHMENT_NAME {
-            writer.attach(attachment).map_err(rejected)?;
+            writer
+                .attach(attachment)
+                .map_err(|source| ClipError::WriteMcapAttachment { source })?;
         }
     }
     let event_channel = channels
         .get(EVENT_CHANNEL.topic)
         .copied()
-        .ok_or_else(|| ClipError::Rejected("clip event channel was not registered".into()))?;
+        .ok_or(ClipError::MissingEventChannel)?;
     let trigger_channel = channels
         .get("/triggers")
         .copied()
-        .ok_or_else(|| ClipError::Rejected("clip trigger channel was not registered".into()))?;
+        .ok_or(ClipError::MissingTriggerChannel)?;
     let mut progress_state = ClipProgress {
         input_events: 0,
         input_triggers: 0,
@@ -326,11 +318,7 @@ fn write_clip(
         match reader.read_batch_into(&mut batch) {
             Ok(true) => {}
             Ok(false) => break,
-            Err(error) => {
-                return Err(ClipError::Rejected(format!(
-                    "replay read failed during clip export: {error}"
-                )));
-            }
+            Err(source) => return Err(ClipError::ReplayRead { source }),
         }
         progress_state.input_events = progress_state
             .input_events
@@ -342,9 +330,7 @@ fn write_clip(
             .decoded_sensor_bytes
             .saturating_add(decoded_sensor_bytes(&batch));
         if progress_state.decoded_sensor_bytes > MAX_DECODED_SENSOR_BYTES {
-            return Err(ClipError::Rejected(
-                "decoded sensor batches exceed their byte budget".into(),
-            ));
+            return Err(ClipError::DecodedSensorBudget);
         }
         let selected_start = batch.events.partition_point(|event| event.t_us < start_us);
         let selected_end = batch
@@ -353,7 +339,7 @@ fn write_clip(
         let selected_events = batch
             .events
             .get(selected_start..selected_end)
-            .ok_or_else(|| ClipError::Rejected("clip event selection range is invalid".into()))?
+            .ok_or(ClipError::InvalidEventSelection)?
             .to_vec();
         let trigger_start = batch
             .triggers
@@ -364,12 +350,12 @@ fn write_clip(
         let selected_triggers = batch
             .triggers
             .get(trigger_start..trigger_end)
-            .ok_or_else(|| ClipError::Rejected("clip trigger selection range is invalid".into()))?
+            .ok_or(ClipError::InvalidTriggerSelection)?
             .to_vec();
         let selected_events = if let Some(pipeline) = pipeline.as_mut() {
             let mut events = selected_events;
-            if let Err(error) = pipeline.apply(&mut events, source_generation, false) {
-                return Err(rejected(error));
+            if let Err(source) = pipeline.apply(&mut events, source_generation, false) {
+                return Err(ClipError::FilterApply { source });
             }
             events
         } else {
@@ -413,13 +399,12 @@ fn write_clip(
             ),
         ]),
     };
-    writer.write_metadata(&run_stats).map_err(rejected)?;
+    writer
+        .write_metadata(&run_stats)
+        .map_err(|source| ClipError::WriteMcapMetadata { source })?;
     let completed = wallclock_ns()?;
-    let completion = match capture_protocol_core::encode_session_finished(events_written, 0.0, None)
-    {
-        Ok(completion) => completion,
-        Err(error) => return Err(rejected(error)),
-    };
+    let completion = capture_protocol_core::encode_session_finished(events_written, 0.0, None)
+        .map_err(|source| ClipError::EncodeCompletion { source })?;
     writer
         .attach(&Attachment {
             log_time: completed,
@@ -428,26 +413,43 @@ fn write_clip(
             media_type: ATTACHMENT_MEDIA_TYPE.into(),
             data: Cow::Owned(completion),
         })
-        .map_err(rejected)?;
-    writer.finish().map_err(rejected)?;
+        .map_err(|source| ClipError::WriteMcapAttachment { source })?;
+    writer
+        .finish()
+        .map_err(|source| ClipError::FinishMcap { source })?;
     let mut inner = writer.into_inner();
-    inner.flush().map_err(rejected)?;
+    inner
+        .flush()
+        .map_err(|source| ClipError::FlushOutput { source })?;
     let file = match inner.into_inner() {
         Ok(file) => file,
-        Err(error) => return Err(rejected(error)),
+        Err(error) => {
+            return Err(ClipError::FinalizeBufferedOutput {
+                source: error.into_error(),
+            });
+        }
     };
-    file.sync_all().map_err(rejected)?;
+    file.sync_all()
+        .map_err(|source| ClipError::SyncOutput { source })?;
     if cancel.load(Ordering::Acquire) {
         return Err(ClipError::Cancelled);
     }
     verify_source_identity(input, stamp)?;
-    fs::hard_link(temporary, output).map_err(rejected)?;
-    let output_file_bytes = fs::metadata(output).map_err(rejected)?.len();
-    sync_directory(output).map_err(rejected)?;
-    fs::remove_file(temporary).map_err(rejected)?;
-    if let Err(error) = sync_directory(output) {
-        return Err(rejected(error));
-    }
+    fs::hard_link(temporary, output).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::AlreadyExists {
+            ClipError::OutputExists { source }
+        } else {
+            ClipError::PublishOutput { source }
+        }
+    })?;
+    let output_file_bytes = fs::metadata(output)
+        .map_err(|source| ClipError::InspectOutput { source })?
+        .len();
+    sync_directory(output)
+        .map_err(|source| ClipError::SyncOutputDirectory { source })?;
+    fs::remove_file(temporary)
+        .map_err(|source| ClipError::RemovePublishedTemporary { source })?;
+    sync_directory(output).map_err(|source| ClipError::SyncOutputDirectory { source })?;
     Ok(ClipReceipt {
         input_identity: identity.clone(),
         output_path: output.to_path_buf(),
@@ -479,14 +481,8 @@ fn write_events(
     payload.extend_from_slice(&(events.len() as u32).to_le_bytes());
     payload.extend_from_slice(&base.to_le_bytes());
     for event in events {
-        let delta = match u32::try_from(event.t_us.saturating_sub(base)) {
-            Ok(delta) => delta,
-            Err(error) => {
-                return Err(ClipError::Rejected(format!(
-                    "EVB1 timestamp delta exceeds uint32: {error}"
-                )));
-            }
-        };
+        let delta = u32::try_from(event.t_us.saturating_sub(base))
+            .map_err(|source| ClipError::EvbTimestampDelta { source })?;
         payload.extend_from_slice(&delta.to_le_bytes());
         payload.extend_from_slice(&event.x.to_le_bytes());
         payload.extend_from_slice(&event.y.to_le_bytes());
@@ -525,9 +521,7 @@ fn write_payload(
     payload_bytes: &mut u64,
 ) -> Result<(), ClipError> {
     if *payload_bytes + payload.len() as u64 > MAX_OUTPUT_PAYLOAD_BYTES {
-        return Err(ClipError::Rejected(
-            "clip exceeds its output payload budget".into(),
-        ));
+        return Err(ClipError::OutputPayloadBudget);
     }
     let log_time = wallclock_ns()?;
     writer
@@ -540,7 +534,7 @@ fn write_payload(
             },
             &payload,
         )
-        .map_err(rejected)?;
+        .map_err(|source| ClipError::WriteMcapMessage { source })?;
     *sequence = sequence.saturating_add(1);
     *payload_bytes += payload.len() as u64;
     Ok(())
@@ -556,14 +550,8 @@ fn device_geometry(attachments: &[Attachment<'_>]) -> Result<(u32, u32), ClipErr
     let device = attachments
         .iter()
         .find(|attachment| attachment.name == DEVICE_ATTACHMENT_NAME)
-        .ok_or_else(|| ClipError::Rejected("MCAP is missing its device attachment".into()))?;
-    let info = match crate::protocol::decode_device_attachment(&device.data) {
-        Ok(info) => info,
-        Err(error) => {
-            return Err(ClipError::Rejected(format!(
-                "invalid device attachment: {error}"
-            )));
-        }
-    };
+        .ok_or(ClipError::MissingDeviceAttachment)?;
+    let info = crate::protocol::decode_device_attachment(&device.data)
+        .map_err(|source| ClipError::InvalidDeviceAttachment { source })?;
     Ok((info.width, info.height))
 }

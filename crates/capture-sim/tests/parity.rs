@@ -62,7 +62,11 @@ impl std::fmt::Display for ClipExportFailure {
     }
 }
 
-impl std::error::Error for ClipExportFailure {}
+impl std::error::Error for ClipExportFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.0)
+    }
+}
 
 static NEXT_TREE: AtomicU64 = AtomicU64::new(1);
 static NEXT_SETTINGS_TEMP: AtomicU64 = AtomicU64::new(1);
@@ -1383,7 +1387,23 @@ fn clip_export_publication_matches_production_writer_and_real_filesystem()
     )
     .err()
     .ok_or_else(|| io::Error::other("existing clip destination must be rejected"))?;
-    assert!(matches!(error, replay_clip::ClipError::Rejected(_)));
+    match &error {
+        replay_clip::ClipError::OutputExists { source } => {
+            assert_eq!(source.kind(), io::ErrorKind::AlreadyExists);
+        }
+        other => {
+            return Err(io::Error::other(format!(
+                "expected ClipError::OutputExists, got {other:?}"
+            ))
+            .into());
+        }
+    }
+    let source = std::error::Error::source(&error)
+        .ok_or_else(|| io::Error::other("clip overwrite error must expose a source"))?;
+    let io_source = source.downcast_ref::<io::Error>().ok_or_else(|| {
+        io::Error::other(format!("clip overwrite source must be io::Error: {source}"))
+    })?;
+    assert_eq!(io_source.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(&existing_path)?, b"known-good");
     assert_no_partial_entries(tree.root())?;
 
@@ -1422,7 +1442,29 @@ fn clip_export_publication_matches_production_writer_and_real_filesystem()
     let error = mutation_result
         .err()
         .ok_or_else(|| io::Error::other("mutated clip source must be rejected"))?;
-    assert!(matches!(error, replay_clip::ClipError::Rejected(_)));
+    match &error {
+        replay_clip::ClipError::ReplayRead { source } => {
+            assert!(matches!(
+                source,
+                native_replay::NativeReplayError::SourceChanged
+            ));
+            let exposed = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<native_replay::NativeReplayError>());
+            assert!(matches!(
+                exposed,
+                Some(native_replay::NativeReplayError::SourceChanged)
+            ));
+        }
+        replay_clip::ClipError::SourceChanged => {
+            assert!(std::error::Error::source(&error).is_none());
+        }
+        other => {
+            return Err(io::Error::other(format!(
+                "expected source-changed clip error, got {other:?}"
+            ))
+            .into());
+        }
+    }
     assert!(!mutated_output.exists());
     assert_no_partial_entries(tree.root())?;
 
@@ -1462,7 +1504,29 @@ fn clip_export_publication_matches_production_writer_and_real_filesystem()
     let error = preserved_result
         .err()
         .ok_or_else(|| io::Error::other("preserved clip source must be rejected"))?;
-    assert!(matches!(error, replay_clip::ClipError::Rejected(_)));
+    match &error {
+        replay_clip::ClipError::ReplayRead { source } => {
+            assert!(matches!(
+                source,
+                native_replay::NativeReplayError::SourceChanged
+            ));
+            let exposed = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<native_replay::NativeReplayError>());
+            assert!(matches!(
+                exposed,
+                Some(native_replay::NativeReplayError::SourceChanged)
+            ));
+        }
+        replay_clip::ClipError::SourceChanged => {
+            assert!(std::error::Error::source(&error).is_none());
+        }
+        other => {
+            return Err(io::Error::other(format!(
+                "expected source-changed clip error, got {other:?}"
+            ))
+            .into());
+        }
+    }
     assert_eq!(fs::read(&preserved_output)?, b"known-good");
     assert_no_partial_entries(tree.root())?;
 

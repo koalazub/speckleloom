@@ -1,5 +1,12 @@
 mod support;
 
+#[path = "../src/replay_clip.rs"]
+mod replay_clip;
+
+mod protocol {
+    pub use native_replay::replay_protocol::*;
+}
+
 use std::{error::Error, io, path::PathBuf};
 
 use capture_protocol_core::{
@@ -617,5 +624,78 @@ fn protocol_boundaries_and_decode_errors_preserve_typed_classification() -> Test
     assert_eq!(control_error.category, DiagnosticCategory::Command);
     assert!(!control_error.fatal);
     assert_eq!(control_error.message, contracts::UNKNOWN_COMMAND_KIND);
+    Ok(())
+}
+
+#[test]
+fn clip_errors_preserve_contract_messages_and_typed_sources() -> TestResult<()> {
+    fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+
+    assert_send_sync_static::<replay_clip::ClipError>();
+    let cancelled = replay_clip::ClipError::Cancelled;
+    assert_eq!(cancelled.to_string(), contracts::CLIP_EXPORT_CANCELLED);
+    assert!(Error::source(&cancelled).is_none());
+
+    let invalid = replay_clip::ClipError::InvalidDeviceAttachment {
+        source: replay_protocol::ReplayProtocolError::DeviceAttachmentPayload,
+    };
+    assert_eq!(
+        invalid.to_string(),
+        "invalid device attachment: device attachment is not a SessionReady packet"
+    );
+    let invalid_source = source(&invalid)?;
+    assert!(matches!(
+        invalid_source.downcast_ref::<replay_protocol::ReplayProtocolError>(),
+        Some(replay_protocol::ReplayProtocolError::DeviceAttachmentPayload)
+    ));
+
+    let overwrite = replay_clip::ClipError::OutputExists {
+        source: io::Error::new(io::ErrorKind::AlreadyExists, "clip target exists"),
+    };
+    assert_eq!(overwrite.to_string(), "clip target exists");
+    let overwrite_source = io_source(&overwrite)?;
+    assert_eq!(overwrite_source.kind(), io::ErrorKind::AlreadyExists);
+
+    let replay = replay_clip::ClipError::ReplayRead {
+        source: NativeReplayError::SourceChanged,
+    };
+    assert_eq!(
+        replay.to_string(),
+        format!(
+            "{} {}",
+            contracts::REPLAY_READ_FAILED_PREFIX,
+            NativeReplayError::SourceChanged
+        )
+    );
+    let replay_source = source(&replay)?;
+    assert!(matches!(
+        replay_source.downcast_ref::<NativeReplayError>(),
+        Some(NativeReplayError::SourceChanged)
+    ));
+
+    let cleanup = replay_clip::ClipError::CleanupFailed {
+        primary: Box::new(replay),
+        cleanup: Box::new(replay_clip::ClipError::SyncCleanupDirectory {
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "cleanup directory leaf"),
+        }),
+    };
+    assert_eq!(
+        cleanup.to_string(),
+        format!(
+            "{} {}; cannot sync clip temporary cleanup directory: cleanup directory leaf",
+            contracts::REPLAY_READ_FAILED_PREFIX,
+            NativeReplayError::SourceChanged
+        )
+    );
+    let cleanup_primary = source(&cleanup)?;
+    assert!(matches!(
+        cleanup_primary.downcast_ref::<replay_clip::ClipError>(),
+        Some(replay_clip::ClipError::ReplayRead { .. })
+    ));
+    let cleanup_leaf = source(cleanup_primary)?;
+    assert!(matches!(
+        cleanup_leaf.downcast_ref::<NativeReplayError>(),
+        Some(NativeReplayError::SourceChanged)
+    ));
     Ok(())
 }

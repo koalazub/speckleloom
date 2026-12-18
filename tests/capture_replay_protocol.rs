@@ -5,6 +5,7 @@ pub use support::protocol;
 mod replay_clip;
 
 use std::{
+    error::Error as StdError,
     fs::{self, OpenOptions},
     io::{self, Write},
     path::Path,
@@ -15,7 +16,7 @@ use std::{
 };
 
 use event_filters::FilterSpec;
-use native_replay::NativeReplayReader;
+use native_replay::{NativeReplayError, NativeReplayReader};
 use protocol::{
     DecodedReplaySnapshot, DiagnosticCategory, ReplayOperation, VisualizationSettings,
     WorkerMessage,
@@ -76,21 +77,24 @@ fn expect_clip_error(
     }
 }
 
-fn rejected_message(error: replay_clip::ClipError) -> TestResult<String> {
-    match error {
-        replay_clip::ClipError::Rejected(message) => Ok(message),
-        replay_clip::ClipError::Cancelled => {
-            Err("expected ClipError::Rejected, got ClipError::Cancelled".into())
-        }
+fn clip_source<'a>(
+    error: &'a (dyn StdError + 'static),
+) -> TestResult<&'a (dyn StdError + 'static)> {
+    Ok(StdError::source(error)
+        .ok_or_else(|| format!("clip error must expose a source: {error}"))?)
+}
+
+fn assert_no_clip_source(error: &replay_clip::ClipError) -> TestResult<()> {
+    if let Some(source) = StdError::source(error) {
+        return Err(format!("clip error must not expose a source: {error} -> {source}").into());
     }
+    Ok(())
 }
 
 fn assert_cancelled(error: replay_clip::ClipError) -> TestResult<()> {
     match error {
         replay_clip::ClipError::Cancelled => Ok(()),
-        replay_clip::ClipError::Rejected(message) => {
-            Err(format!("expected ClipError::Cancelled, got ClipError::Rejected({message})").into())
-        }
+        other => Err(format!("expected ClipError::Cancelled, got {other:?}").into()),
     }
 }
 
@@ -1761,25 +1765,35 @@ fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_componen
     let input = directory.path().join("source.mcap");
     let _fixture = fixtures::clip_fixture(&input, 10_000, 150)?;
     let cancel = Arc::new(AtomicBool::new(false));
-    let cases = [
+    let cases: [(
+        &str,
+        u64,
+        u64,
+        replay_clip::ClipMode,
+        Vec<FilterSpec>,
+        &str,
+        fn(&replay_clip::ClipError) -> bool,
+    ); 2] = [
         (
             "empty-range.mcap",
-            5_000_u64,
-            5_000_u64,
+            5_000,
+            5_000,
             replay_clip::ClipMode::OriginalEvents,
-            Vec::<FilterSpec>::new(),
+            Vec::new(),
             contracts::CLIP_RANGE_MUST_BE_ORDERED,
+            |error| matches!(error, replay_clip::ClipError::InvalidWindow),
         ),
         (
             "empty-filter.mcap",
             1_000,
             5_000,
             replay_clip::ClipMode::FilteredDerived,
-            Vec::<FilterSpec>::new(),
+            Vec::new(),
             contracts::FILTERED_DERIVED_REQUIRES_FILTER,
+            |error| matches!(error, replay_clip::ClipError::MissingFilter),
         ),
     ];
-    for (name, start_us, end_us_exclusive, mode, filters, expected) in cases {
+    for (name, start_us, end_us_exclusive, mode, filters, expected, variant_matches) in cases {
         let output = directory.path().join(name);
         let result = replay_clip::export_clip(
             &input,
@@ -1793,28 +1807,37 @@ fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_componen
             |_| {},
         );
         let error = expect_clip_error(result, "invalid clip request must be rejected")?;
-        assert_eq!(rejected_message(error)?, expected);
+        assert!(
+            variant_matches(&error),
+            "unexpected clip request error variant: {error:?}"
+        );
+        assert_eq!(error.to_string(), expected);
+        assert_no_clip_source(&error)?;
         assert!(!output.exists());
     }
-    let variants = [
+    let variants: [(ClipSourceVariant, &str, fn(&replay_clip::ClipError) -> bool); 4] = [
         (
             ClipSourceVariant::MissingSummary,
             contracts::CLIP_SOURCE_MISSING_SUMMARY,
+            |error| matches!(error, replay_clip::ClipError::MissingSummary),
         ),
         (
             ClipSourceVariant::MissingBenchMetadata,
             contracts::CLIP_SOURCE_MISSING_BENCH_METADATA,
+            |error| matches!(error, replay_clip::ClipError::MissingBenchMetadata),
         ),
         (
             ClipSourceVariant::MissingRunStatsMetadata,
             contracts::CLIP_SOURCE_MISSING_RUN_STATS,
+            |error| matches!(error, replay_clip::ClipError::MissingRunStatsMetadata),
         ),
         (
             ClipSourceVariant::MissingDeviceAttachment,
             contracts::CLIP_SOURCE_MISSING_DEVICE_ATTACHMENT,
+            |error| matches!(error, replay_clip::ClipError::MissingDeviceAttachment),
         ),
     ];
-    for (variant, expected) in variants {
+    for (variant, expected, variant_matches) in variants {
         let variant_input = directory.path().join(format!("{variant:?}.mcap"));
         let output = directory.path().join(format!("{variant:?}-clip.mcap"));
         fixtures::write_clip_source_variant(&variant_input, variant)?;
@@ -1830,7 +1853,12 @@ fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_componen
             |_| {},
         );
         let error = expect_clip_error(result, "invalid clip source must be rejected")?;
-        assert_eq!(rejected_message(error)?, expected);
+        assert!(
+            variant_matches(&error),
+            "unexpected clip source error variant: {error:?}"
+        );
+        assert_eq!(error.to_string(), expected);
+        assert_no_clip_source(&error)?;
         assert!(!output.exists());
     }
     let invalid_attachment_input = directory.path().join("invalid-attachment.mcap");
@@ -1851,7 +1879,37 @@ fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_componen
         |_| {},
     );
     let error = expect_clip_error(result, "invalid device attachment must be rejected")?;
-    let message = rejected_message(error)?;
+    match &error {
+        replay_clip::ClipError::InvalidDeviceAttachment { source } => {
+            assert!(matches!(
+                source,
+                native_replay::replay_protocol::ReplayProtocolError::Protocol { .. }
+            ));
+        }
+        other => {
+            return Err(format!(
+                "expected ClipError::InvalidDeviceAttachment, got {other:?}"
+            )
+            .into());
+        }
+    }
+    let protocol_source = clip_source(&error)?;
+    let replay_protocol_error = protocol_source
+        .downcast_ref::<native_replay::replay_protocol::ReplayProtocolError>()
+        .ok_or_else(|| {
+            format!("invalid attachment source must be ReplayProtocolError: {protocol_source}")
+        })?;
+    assert!(matches!(
+        replay_protocol_error,
+        native_replay::replay_protocol::ReplayProtocolError::Protocol { .. }
+    ));
+    let protocol_leaf = clip_source(protocol_source)?;
+    assert!(
+        protocol_leaf
+            .downcast_ref::<capture_protocol_core::ProtocolError>()
+            .is_some()
+    );
+    let message = error.to_string();
     assert!(
         message.starts_with(contracts::CLIP_SOURCE_INVALID_DEVICE_ATTACHMENT),
         "unexpected invalid attachment rejection: {message}"
@@ -1881,7 +1939,20 @@ fn direct_clip_export_refuses_overwrite_without_touching_existing_output() -> Te
         |_| {},
     );
     let error = expect_clip_error(result, "overwrite must be rejected")?;
-    assert_eq!(rejected_message(error)?, already_exists_message());
+    match &error {
+        replay_clip::ClipError::OutputExists { source } => {
+            assert_eq!(source.kind(), io::ErrorKind::AlreadyExists);
+        }
+        other => {
+            return Err(format!("expected ClipError::OutputExists, got {other:?}").into());
+        }
+    }
+    assert_eq!(error.to_string(), already_exists_message());
+    let source = clip_source(&error)?;
+    let io_error = source
+        .downcast_ref::<io::Error>()
+        .ok_or_else(|| format!("overwrite source must be io::Error: {source}"))?;
+    assert_eq!(io_error.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(&output)?, b"preexisting clip");
     assert_no_partial_entries(directory.path())?;
     Ok(())
@@ -1910,6 +1981,7 @@ fn direct_clip_export_cancels_and_removes_partial_output() -> TestResult<()> {
     );
     let error = expect_clip_error(result, "cancelled export must fail")?;
     assert_eq!(error.to_string(), contracts::CLIP_EXPORT_CANCELLED);
+    assert_no_clip_source(&error)?;
     assert_cancelled(error)?;
     assert!(!output.exists());
     assert_no_partial_entries(directory.path())?;
@@ -1926,7 +1998,9 @@ fn direct_clip_export_cancels_and_removes_partial_output() -> TestResult<()> {
         |_| {},
     );
     let error = expect_clip_error(result, "pre-cancelled export must fail")?;
-    assert!(matches!(error, replay_clip::ClipError::Cancelled));
+    assert_eq!(error.to_string(), contracts::CLIP_EXPORT_CANCELLED);
+    assert_no_clip_source(&error)?;
+    assert_cancelled(error)?;
     assert!(!output.exists());
     assert_no_partial_entries(directory.path())?;
     Ok(())
@@ -1972,13 +2046,26 @@ fn direct_clip_export_rechecks_source_identity_during_export() -> TestResult<()>
     }
     let error = expect_clip_error(result, "mutated source must be rejected")?;
     assert_eq!(
-        rejected_message(error)?,
+        error.to_string(),
         format!(
             "{} {}",
             contracts::REPLAY_READ_FAILED_PREFIX,
-            native_replay::NativeReplayError::SourceChanged
+            NativeReplayError::SourceChanged
         )
     );
+    match &error {
+        replay_clip::ClipError::ReplayRead { source } => {
+            assert!(matches!(source, NativeReplayError::SourceChanged));
+        }
+        other => {
+            return Err(format!("expected ClipError::ReplayRead, got {other:?}").into());
+        }
+    }
+    let replay_source = clip_source(&error)?;
+    assert!(matches!(
+        replay_source.downcast_ref::<NativeReplayError>(),
+        Some(NativeReplayError::SourceChanged)
+    ));
     assert!(!output.exists());
     assert_no_partial_entries(directory.path())?;
 
@@ -2016,13 +2103,26 @@ fn direct_clip_export_rechecks_source_identity_during_export() -> TestResult<()>
     assert!(replaced, "source replacement callback did not run");
     let error = expect_clip_error(result, "replaced source must not be published")?;
     assert_eq!(
-        rejected_message(error)?,
+        error.to_string(),
         format!(
             "{} {}",
             contracts::REPLAY_READ_FAILED_PREFIX,
-            native_replay::NativeReplayError::SourceChanged
+            NativeReplayError::SourceChanged
         )
     );
+    match &error {
+        replay_clip::ClipError::ReplayRead { source } => {
+            assert!(matches!(source, NativeReplayError::SourceChanged));
+        }
+        other => {
+            return Err(format!("expected ClipError::ReplayRead, got {other:?}").into());
+        }
+    }
+    let replay_source = clip_source(&error)?;
+    assert!(matches!(
+        replay_source.downcast_ref::<NativeReplayError>(),
+        Some(NativeReplayError::SourceChanged)
+    ));
     assert!(!replace_output.exists());
     assert_no_partial_entries(directory.path())?;
     Ok(())
@@ -2053,7 +2153,8 @@ fn direct_clip_export_rejects_incomplete_identity_markers() -> TestResult<()> {
             |_| {},
         );
         let error = expect_clip_error(result, "incomplete source must be rejected")?;
-        let message = rejected_message(error)?;
+        assert!(!matches!(&error, replay_clip::ClipError::Cancelled));
+        let message = error.to_string();
         assert!(
             message.contains(contracts::CLIP_SOURCE_INCOMPLETE),
             "unexpected incomplete source rejection: {message}"
@@ -2076,7 +2177,7 @@ fn direct_clip_export_rejects_incomplete_identity_markers() -> TestResult<()> {
         |_| {},
     );
     let error = expect_clip_error(result, "dangling incomplete marker must be rejected")?;
-    let _message = rejected_message(error)?;
+    assert!(!matches!(&error, replay_clip::ClipError::Cancelled));
     assert!(!output.exists());
     Ok(())
 }
