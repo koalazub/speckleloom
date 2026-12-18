@@ -1032,6 +1032,20 @@ pub(super) fn publish_error(bus: &OutputBus, category: DiagnosticCategory, messa
     bus.publish_error(category, message);
 }
 
+pub(super) fn publish_error_packet(
+    bus: &OutputBus,
+    category: DiagnosticCategory,
+    message: &str,
+) -> Result<(), OutputError> {
+    let result = error_packet(category.clone(), message).and_then(|packet| {
+        bus.publish_critical_with_operation(packet, OutputOperation::PublishError)
+    });
+    if let Err(error) = &result {
+        latch_report_failure(bus, category, message, error.clone());
+    }
+    result
+}
+
 fn configuration_state_error_message(state: &configuration::ConfigurationState) -> &str {
     state
         .error

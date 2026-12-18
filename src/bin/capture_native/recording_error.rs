@@ -8,6 +8,11 @@ use native_recording::{
 
 use crate::diagnostic_category::DiagnosticCategory;
 
+use super::{
+    camera_configuration::RecordingConfigurationError,
+    output::OutputError,
+};
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RecordingFailureScope {
@@ -18,9 +23,38 @@ pub(super) enum RecordingFailureScope {
 pub(super) use native_acquisition::RecordingStartFailureKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RecordingStartFailureCause {
+    Configuration {
+        source: Box<RecordingConfigurationError>,
+    },
+    Output {
+        source: Box<OutputError>,
+    },
+}
+
+impl fmt::Display for RecordingStartFailureCause {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Configuration { source } => write!(formatter, "{source}"),
+            Self::Output { source } => write!(formatter, "{source}"),
+        }
+    }
+}
+
+impl std::error::Error for RecordingStartFailureCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Configuration { source } => Some(&**source),
+            Self::Output { source } => Some(&**source),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RecordingStartFailure {
     kind: RecordingStartFailureKind,
     message: String,
+    cause: Option<RecordingStartFailureCause>,
 }
 
 impl RecordingStartFailure {
@@ -28,6 +62,41 @@ impl RecordingStartFailure {
         Self {
             kind,
             message: message.into(),
+            cause: None,
+        }
+    }
+
+    pub(super) fn from_configuration(
+        kind: RecordingStartFailureKind,
+        source: RecordingConfigurationError,
+    ) -> Self {
+        Self {
+            kind,
+            message: source.to_string(),
+            cause: Some(RecordingStartFailureCause::Configuration {
+                source: Box::new(source),
+            }),
+        }
+    }
+
+    pub(super) fn from_output(
+        kind: RecordingStartFailureKind,
+        source: OutputError,
+    ) -> Self {
+        Self {
+            kind,
+            message: source.to_string(),
+            cause: Some(RecordingStartFailureCause::Output {
+                source: Box::new(source),
+            }),
+        }
+    }
+
+    pub(super) fn with_bounded_message(&self, message: String) -> Self {
+        Self {
+            kind: self.kind,
+            message,
+            cause: self.cause.clone(),
         }
     }
 
@@ -47,11 +116,25 @@ impl RecordingStartFailure {
     pub(super) fn scope(&self) -> RecordingFailureScope {
         RecordingFailureScope::TrialCritical
     }
+
+    #[cfg(test)]
+    pub(super) fn cause(&self) -> Option<&RecordingStartFailureCause> {
+        self.cause.as_ref()
+    }
 }
 
 impl fmt::Display for RecordingStartFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RecordingStartFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.cause {
+            Some(cause) => Some(cause),
+            None => None,
+        }
     }
 }
 

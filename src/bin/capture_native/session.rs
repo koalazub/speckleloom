@@ -787,10 +787,7 @@ pub(super) fn run_camera(
                 &mut configuration,
                 &bus,
             ) {
-                status.replace_failure(NativeWorkerFailure::categorized(
-                    DiagnosticCategory::CameraConfiguration,
-                    format!("could not reconcile camera configuration: {error}"),
-                ));
+                status.replace_failure(error.into());
             }
             if status.is_running() {
                 loop {
@@ -836,10 +833,7 @@ pub(super) fn run_camera(
                 &mut configuration,
                 &bus,
             ) {
-                status.replace_failure(NativeWorkerFailure::categorized(
-                    DiagnosticCategory::CameraConfiguration,
-                    format!("could not reconcile camera configuration: {error}"),
-                ));
+                status.replace_failure(error.into());
             }
             if status.is_stopping() {
                 break;
@@ -891,12 +885,7 @@ pub(super) fn run_camera(
                         &mut configuration,
                         &bus,
                     ) {
-                        status.replace_failure(NativeWorkerFailure::categorized(
-                            DiagnosticCategory::CameraConfiguration,
-                            format!(
-                                "could not reconcile camera configuration after close: {error}"
-                            ),
-                        ));
+                        status.replace_failure(error.into());
                     }
                     if !configuration.pending_sensor.is_pending() {
                         break;
@@ -913,12 +902,10 @@ pub(super) fn run_camera(
                         &mut configuration,
                         &bus,
                     ) {
-                        status.replace_failure(NativeWorkerFailure::categorized(
+                        status.replace_failure(NativeWorkerFailure::camera_with_reconcile(
                             category,
-                            format!(
-                                "{}; configuration reconciliation failed: {reconciliation_error}",
-                                camera_error.message
-                            ),
+                            camera_error.message.clone(),
+                            reconciliation_error,
                         ));
                     }
                     if !configuration.pending_sensor.is_pending() {
@@ -931,7 +918,7 @@ pub(super) fn run_camera(
     })();
 
     if let Err(error) = hot_pixel.cancel(&bus) {
-        status.record_failure(NativeWorkerFailure::state(error.to_string()));
+        status.record_failure(error.into());
     }
     if let Err(error) = native_cleanup_owner::begin_cleanup() {
         status.record_failure(error.into());

@@ -873,6 +873,54 @@ fn hot_pixel_adapter_delegates_core_runtime_and_shares_packet_contract() {
 }
 
 #[test]
+fn hot_pixel_output_failure_preserves_typed_output_source_chain(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let profile = capture_protocol_core::HotPixelProfileState::Active(
+        native_stream_types::EVK4_HOT_PIXEL_PROFILE,
+    );
+    let geometry = SensorGeometry::new(1280, 720).expect("geometry");
+    let bus = OutputBus::default();
+    for _ in 0..OUTPUT_CONTROL_LIMIT {
+        bus.publish_critical(vec![1])?;
+    }
+    let mut runtime = HotPixelRuntime::new(profile)?;
+    let error = runtime
+        .start_baseline(false, 1, geometry, &bus)
+        .expect_err("saturated output must reject the hot-pixel baseline report");
+    assert!(matches!(
+        &error,
+        HotPixelError::Output(OutputError::Publish {
+            operation: OutputOperation::PublishCritical,
+            source: native_acquisition::OutputPublishError::ControlQueueFull,
+        })
+    ));
+    let output_source = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<OutputError>());
+    assert!(matches!(
+        output_source,
+        Some(OutputError::Publish {
+            operation: OutputOperation::PublishCritical,
+            source: native_acquisition::OutputPublishError::ControlQueueFull,
+        })
+    ));
+    assert!(matches!(
+        output_source
+            .and_then(|source| std::error::Error::source(source))
+            .and_then(|source| source
+                .downcast_ref::<native_acquisition::OutputPublishError>()),
+        Some(native_acquisition::OutputPublishError::ControlQueueFull)
+    ));
+    let worker_failure: NativeWorkerFailure = error.into();
+    assert!(std::error::Error::source(&worker_failure)
+        .and_then(|source| source.downcast_ref::<HotPixelError>())
+        .is_some_and(|source| matches!(
+            source,
+            HotPixelError::Output(OutputError::Publish { .. })
+        )));
+    Ok(())
+}
+
+#[test]
 fn display_cadence_adapter_matches_core_for_seeded_target_sequences() {
     use native_acquisition::{DisplayCadenceCore, MonoTime};
     let origin = Instant::now();

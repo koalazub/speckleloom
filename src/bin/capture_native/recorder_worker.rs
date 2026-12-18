@@ -2,6 +2,8 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+#[cfg(test)]
+use std::{error::Error, fmt};
 
 use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::{recording_context, wire};
@@ -9,11 +11,13 @@ use native_camera::{NativeCamera, NativeRawRecordingEpoch};
 use native_recording::{NativeRecorder, NativeRecordingPhase};
 use native_stream_types::NativeDeviceInfo;
 
+#[cfg(test)]
+use super::camera_configuration::RecordingConfigurationError;
 use super::{
     camera_configuration::{CameraConfigurationState, SensorCall, recording_start_configuration},
     hot_pixel::HotPixelRecordingEvidence,
     mutex_poison::MutexScope,
-    output::{OutputBus, publish_error},
+    output::{OutputBus, OutputError, publish_error, publish_error_packet},
     preview::{LatestSlot, PreviewInput, PreviewSettings, update_preview_slot},
     raw_recording::{
         PiezoSpoolWriter, RawAbort, RawRecordingPreparation, RawRecordingRequest, apply_raw_stop,
@@ -33,6 +37,33 @@ use super::{
         recording_raw_phase, update_recording_stats,
     },
 };
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RecordingStartQueueError {
+    Configuration { source: RecordingConfigurationError },
+    Queue { source: native_acquisition::QueueError },
+}
+
+#[cfg(test)]
+impl fmt::Display for RecordingStartQueueError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Configuration { source } => write!(formatter, "{source}"),
+            Self::Queue { source } => write!(formatter, "{source}"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Error for RecordingStartQueueError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Configuration { source } => Some(source),
+            Self::Queue { source } => Some(source),
+        }
+    }
+}
 
 pub(super) fn finish_recording(
     recorder: &mut Option<NativeRecorder>,
@@ -763,8 +794,9 @@ pub(super) fn reject_recording_start(
     path: &Path,
     recording_requested: bool,
     failure: &RecordingStartFailure,
-) -> Result<(), String> {
+) -> Result<(), OutputError> {
     let pending_control = queue.has_pending_control_operations();
+    let bounded_message = failure.message().chars().take(512).collect::<String>();
     {
         let mut stats = lock_stream_stats(stats, MutexScope::RecordingStats);
         if !recording_requested
@@ -774,8 +806,7 @@ pub(super) fn reject_recording_start(
                 wire::RecordingPhase::Idle | wire::RecordingPhase::Completed
             )
         {
-            let bounded = failure.message().chars().take(512).collect::<String>();
-            let bounded_failure = RecordingStartFailure::new(failure.kind(), bounded);
+            let bounded_failure = failure.with_bounded_message(bounded_message.clone());
             let mut rejected = RecordingStats {
                 path: Some(path.to_string_lossy().into_owned()),
                 ..RecordingStats::default()
@@ -785,11 +816,7 @@ pub(super) fn reject_recording_start(
         }
     }
     bus.force_diagnostics();
-    let packet = super::output::error_packet(
-        failure.category(),
-        &failure.message().chars().take(512).collect::<String>(),
-    )?;
-    bus.publish_critical(packet)
+    publish_error_packet(bus, failure.category(), &bounded_message)
 }
 
 #[derive(Clone, Copy)]
@@ -909,7 +936,10 @@ impl RecordingStart<'_> {
                 self.hot_pixel,
             )
             .map_err(|error| {
-                RecordingStartFailure::new(RecordingStartFailureKind::CameraConfiguration, error)
+                RecordingStartFailure::from_configuration(
+                    RecordingStartFailureKind::CameraConfiguration,
+                    error,
+                )
             })?;
             #[allow(clippy::infallible_destructuring_match)]
             let camera = match self.camera {
@@ -1060,7 +1090,10 @@ impl RecordingStart<'_> {
                 &failure,
             )
             .map_err(|error| {
-                RecordingStartFailure::new(RecordingStartFailureKind::CaptureAdmission, error)
+                RecordingStartFailure::from_output(
+                    RecordingStartFailureKind::CaptureAdmission,
+                    error,
+                )
             }),
         }
     }
@@ -1074,7 +1107,7 @@ pub(super) fn queue_recording_start(
     state: Option<&capture_protocol_core::configuration::ConfigurationState>,
     capabilities_packet: Option<&[u8]>,
     recording_requires_reopen: bool,
-) -> Result<(), String> {
+) -> Result<(), RecordingStartQueueError> {
     let pending = match pending {
         Some(pending) => {
             SensorCall::Pending(super::camera_configuration::PendingSensorConfiguration {
@@ -1104,7 +1137,7 @@ pub(super) fn queue_recording_start_typed(
     state: Option<&capture_protocol_core::configuration::ConfigurationState>,
     capabilities_packet: Option<&[u8]>,
     recording_requires_reopen: bool,
-) -> Result<(), String> {
+) -> Result<(), RecordingStartQueueError> {
     queue_recording_start_with_context(
         queue,
         path,
@@ -1125,7 +1158,7 @@ pub(super) fn queue_recording_start_with_context(
     capabilities_packet: Option<&[u8]>,
     recording_requires_reopen: bool,
     context: &recording_context::RecordingContext,
-) -> Result<(), String> {
+) -> Result<(), RecordingStartQueueError> {
     queue_recording_start_with_context_and_evidence(
         queue,
         path,
@@ -1149,7 +1182,7 @@ pub(super) fn queue_recording_start_with_context_and_evidence(
     recording_requires_reopen: bool,
     context: &recording_context::RecordingContext,
     hot_pixel: HotPixelRecordingEvidence<'_>,
-) -> Result<(), String> {
+) -> Result<(), RecordingStartQueueError> {
     let snapshot = recording_start_configuration(
         path,
         pending,
@@ -1158,9 +1191,9 @@ pub(super) fn queue_recording_start_with_context_and_evidence(
         recording_requires_reopen,
         context,
         hot_pixel,
-    )?;
-    match queue.push_control(RecorderInput::Start(path.to_path_buf(), snapshot)) {
-        Ok(()) => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
+    )
+    .map_err(|source| RecordingStartQueueError::Configuration { source })?;
+    queue
+        .push_control(RecorderInput::Start(path.to_path_buf(), snapshot))
+        .map_err(|source| RecordingStartQueueError::Queue { source })
 }

@@ -1,4 +1,8 @@
-use std::sync::Mutex;
+use std::{
+    error::Error,
+    fmt,
+    sync::Mutex,
+};
 
 use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::{configuration, recording_context, wire};
@@ -11,14 +15,155 @@ use native_stream_types::recording_provenance::{
 
 use super::{
     hot_pixel::{HotPixelRecordingEvidence, hot_pixel_baseline_metadata},
-    mutex_poison::MutexScope,
+    mutex_poison::{MutexPoison, MutexScope},
     native_configuration,
     output::{
-        OutputBus, configuration_state_packet, publish_configuration_state,
+        OutputBus, OutputError, configuration_state_packet, publish_configuration_state,
         publish_configuration_state_or_report, publish_error, sha256_hex,
     },
     state::{StreamStats, lock_stream_stats_observable, publish_lock_poison},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ConfigurationReconcileError {
+    StatsPoison { source: MutexPoison },
+    Output { source: OutputError },
+}
+
+impl fmt::Display for ConfigurationReconcileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StatsPoison { source } => write!(
+                formatter,
+                "could not read camera configuration reconciliation state: {source}"
+            ),
+            Self::Output { source } => write!(
+                formatter,
+                "could not publish camera configuration state: {source}"
+            ),
+        }
+    }
+}
+
+impl Error for ConfigurationReconcileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::StatsPoison { source } => Some(source),
+            Self::Output { source } => Some(source),
+        }
+    }
+}
+
+impl From<OutputError> for ConfigurationReconcileError {
+    fn from(source: OutputError) -> Self {
+        Self::Output { source }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecordingConfigurationPacket {
+    ConfigurationState,
+    DeviceCapabilities,
+}
+
+impl RecordingConfigurationPacket {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ConfigurationState => "configuration state",
+            Self::DeviceCapabilities => "device capabilities",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecordingContextStage {
+    Validate,
+    Embed,
+}
+
+impl RecordingContextStage {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Validate => "validate",
+            Self::Embed => "embed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RecordingConfigurationError {
+    Encode {
+        source: OutputError,
+    },
+    InvalidPacket {
+        packet: RecordingConfigurationPacket,
+        source: capture_protocol_core::ProtocolError,
+    },
+    Context {
+        stage: RecordingContextStage,
+        source: recording_context::RecordingContextError,
+    },
+    ReopenRequired,
+    PendingSubmission {
+        request_id: u64,
+    },
+    UnappliedConfiguration,
+    InvalidDestinationPath,
+}
+
+impl fmt::Display for RecordingConfigurationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Encode { source } => write!(
+                formatter,
+                "could not encode recording configuration snapshot: {source}"
+            ),
+            Self::InvalidPacket { packet, source } => write!(
+                formatter,
+                "recording {} packet exceeds the envelope contract: {source}",
+                packet.label()
+            ),
+            Self::Context { stage, source } => write!(
+                formatter,
+                "could not {} recording context: {source}",
+                stage.label()
+            ),
+            Self::ReopenRequired => formatter.write_str(
+                "Recording is blocked after an unverified live sensor update. Use Reconnect camera to re-establish the requested settings before recording.",
+            ),
+            Self::PendingSubmission { request_id } => write!(
+                formatter,
+                "camera configuration request {request_id} has not returned"
+            ),
+            Self::UnappliedConfiguration => formatter.write_str(
+                "recording requires a completed configured camera reopen after a live SDK submission",
+            ),
+            Self::InvalidDestinationPath => {
+                formatter.write_str("recording destination path is not valid UTF-8")
+            }
+        }
+    }
+}
+
+impl Error for RecordingConfigurationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Encode { source } => Some(source),
+            Self::InvalidPacket { source, .. } => Some(source),
+            Self::Context { source, .. } => Some(source),
+            Self::ReopenRequired
+            | Self::PendingSubmission { .. }
+            | Self::UnappliedConfiguration
+            | Self::InvalidDestinationPath => None,
+        }
+    }
+}
+
+impl From<OutputError> for RecordingConfigurationError {
+    fn from(source: OutputError) -> Self {
+        Self::Encode { source }
+    }
+}
 
 pub(super) use native_acquisition::{
     CameraConfigurationDecision, CameraConfigurationRuntime as ConfigurationRuntime,
@@ -33,7 +178,7 @@ pub(super) fn reconcile_display_configuration_runtime(
     runtime: &mut ConfigurationRuntime,
     stats: &Mutex<StreamStats>,
     bus: &OutputBus,
-) -> Result<(), String> {
+) -> Result<(), ConfigurationReconcileError> {
     if !runtime.pending_display.is_pending() {
         return Ok(());
     }
@@ -50,7 +195,7 @@ pub(super) fn reconcile_display_configuration_runtime(
     };
     if let Some(poison) = poison {
         publish_lock_poison(bus, &poison);
-        return Err(poison.to_string());
+        return Err(ConfigurationReconcileError::StatsPoison { source: poison });
     }
     if let Some(response) = runtime.reconcile_display_response(
         applied_generation,
@@ -66,7 +211,7 @@ pub(super) fn reconcile_configuration_submission(
     camera: &mut NativeCamera,
     runtime: &mut ConfigurationRuntime,
     bus: &OutputBus,
-) -> Result<(), String> {
+) -> Result<(), ConfigurationReconcileError> {
     let mut result = camera.try_next_configuration_submission();
     if matches!(result, Ok(None))
         && let Some(expired) = camera.expire_configuration_call(std::time::Instant::now())
@@ -85,7 +230,7 @@ fn reconcile_runtime_submission_result(
     camera_closed: bool,
     runtime: &mut ConfigurationRuntime,
     bus: &OutputBus,
-) -> Result<(), String> {
+) -> Result<(), ConfigurationReconcileError> {
     match result {
         Ok(Some(submission)) => match runtime.reconcile_submission(Ok(Some(submission))) {
             Ok(Some(CameraConfigurationDecision::Rejected { category, message })) => {
@@ -158,7 +303,7 @@ pub(super) fn reconcile_configuration_submission_result(
     pending: &mut SensorCall,
     current: &mut CameraConfigurationState,
     bus: &OutputBus,
-) -> Result<(), String> {
+) -> Result<(), ConfigurationReconcileError> {
     let mut runtime = ConfigurationRuntime::new();
     runtime.current = std::mem::take(current);
     runtime.pending_sensor = std::mem::take(pending);
@@ -174,7 +319,7 @@ pub(super) fn reconcile_display_call(
     current: &mut CameraConfigurationState,
     stats: &Mutex<StreamStats>,
     bus: &OutputBus,
-) -> Result<(), String> {
+) -> Result<(), ConfigurationReconcileError> {
     let mut runtime = ConfigurationRuntime::new();
     runtime.current = std::mem::take(current);
     runtime.pending_display = std::mem::take(pending);
@@ -190,7 +335,7 @@ pub(super) fn reconcile_display_configuration(
     current: &mut Option<configuration::ConfigurationState>,
     stats: &Mutex<StreamStats>,
     bus: &OutputBus,
-) -> Result<(), String> {
+) -> Result<(), ConfigurationReconcileError> {
     let mut display = match pending.take() {
         Some(pending) => DisplayCall::Pending(pending),
         None => DisplayCall::Idle,
@@ -209,15 +354,23 @@ pub(super) fn recording_configuration_snapshot(
     state: Option<&configuration::ConfigurationState>,
     capabilities_packet: Option<&[u8]>,
     hot_pixel: HotPixelRecordingEvidence<'_>,
-) -> Result<NativeRecordingConfiguration, String> {
+) -> Result<NativeRecordingConfiguration, RecordingConfigurationError> {
     let state_packet = state.map(configuration_state_packet).transpose()?;
-    if state_packet
-        .as_deref()
-        .is_some_and(|packet| capture_protocol_core::validate_packet_size(packet).is_err())
-        || capabilities_packet
-            .is_some_and(|packet| capture_protocol_core::validate_packet_size(packet).is_err())
-    {
-        return Err("recording configuration packet exceeds the 4 MiB envelope limit".into());
+    if let Some(packet) = state_packet.as_deref() {
+        capture_protocol_core::validate_packet_size(packet).map_err(|source| {
+            RecordingConfigurationError::InvalidPacket {
+                packet: RecordingConfigurationPacket::ConfigurationState,
+                source,
+            }
+        })?;
+    }
+    if let Some(packet) = capabilities_packet {
+        capture_protocol_core::validate_packet_size(packet).map_err(|source| {
+            RecordingConfigurationError::InvalidPacket {
+                packet: RecordingConfigurationPacket::DeviceCapabilities,
+                source,
+            }
+        })?;
     }
     let acknowledged_shadow = state.is_some_and(|state| {
         state.current.is_some()
@@ -316,41 +469,44 @@ pub(super) fn recording_start_configuration(
     recording_requires_reopen: bool,
     context: &recording_context::RecordingContext,
     hot_pixel: HotPixelRecordingEvidence<'_>,
-) -> Result<NativeRecordingConfiguration, String> {
-    context.validate()?;
+) -> Result<NativeRecordingConfiguration, RecordingConfigurationError> {
+    context.validate().map_err(|source| {
+        RecordingConfigurationError::Context {
+            stage: RecordingContextStage::Validate,
+            source,
+        }
+    })?;
     if recording_requires_reopen {
-        return Err(
-            "Recording is blocked after an unverified live sensor update. Use Reconnect camera to re-establish the requested settings before recording."
-                .into(),
-        );
+        return Err(RecordingConfigurationError::ReopenRequired);
     }
     if let Some(request) = pending.pending() {
-        return Err(format!(
-            "camera configuration request {} has not returned",
-            request.ticket.request_id
-        ));
+        return Err(RecordingConfigurationError::PendingSubmission {
+            request_id: request.ticket.request_id,
+        });
     }
     if let Some(state) = state
         && (state.apply_status == wire::ApplyStatus::DriverCallReturned
             || state.applied.as_ref() != Some(&state.requested))
     {
-        return Err(
-            "recording requires a completed configured camera reopen after a live SDK submission"
-                .into(),
-        );
+        return Err(RecordingConfigurationError::UnappliedConfiguration);
     }
     let mut start_state = state.cloned();
     if let Some(start_state) = start_state.as_mut() {
         start_state.recording.phase = wire::RecordingPhase::Starting;
         start_state.recording.output_path = Some(
             path.to_str()
-                .ok_or_else(|| "recording destination path is not valid UTF-8".to_owned())?
+                .ok_or(RecordingConfigurationError::InvalidDestinationPath)?
                 .to_owned(),
         );
     }
     let mut snapshot =
         recording_configuration_snapshot(start_state.as_ref(), capabilities_packet, hot_pixel)?;
-    snapshot.set_recording_context(context)?;
+    snapshot
+        .set_recording_context(context)
+        .map_err(|source| RecordingConfigurationError::Context {
+            stage: RecordingContextStage::Embed,
+            source,
+        })?;
     Ok(snapshot)
 }
 

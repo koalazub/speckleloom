@@ -218,15 +218,13 @@ pub(super) fn main() -> ExitCode {
             result = Err(NativeWorkerFailure::state(poison.to_string()));
         }
     }
-    let terminal_failure = result
+    let terminal_error = result
         .as_ref()
         .err()
-        .map(NativeWorkerFailure::terminal_failure);
-    let terminal_error = terminal_failure
+        .map(|failure| failure.to_string());
+    let terminal_category = result
         .as_ref()
-        .map(|failure| failure.message().to_owned());
-    let terminal_category = terminal_failure
-        .as_ref()
+        .err()
         .map_or(DiagnosticCategory::NativeWorker, |failure| {
             failure.category()
         });

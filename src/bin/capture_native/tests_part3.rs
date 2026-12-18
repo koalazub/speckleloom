@@ -25,6 +25,75 @@ fn raw_test_configuration() -> NativeRecordingConfiguration {
 }
 
 #[test]
+fn recording_configuration_snapshot_preserves_typed_encode_error_chain() {
+    let mut state = configuration_state_fixture();
+    state.requested.x_mask = vec![0];
+    let error = recording_configuration_snapshot(Some(&state), None, NO_HOT_PIXEL_EVIDENCE)
+        .expect_err("invalid configuration state must not build a recording snapshot");
+    assert!(matches!(
+        &error,
+        RecordingConfigurationError::Encode {
+            source: OutputError::ConfigurationEncode {
+                packet: OutputPacketKind::ConfigurationState,
+                source:
+                    capture_protocol_core::configuration::ConfigurationError::InvalidMaskLength(
+                        "x_mask"
+                    ),
+            }
+        }
+    ));
+    let encode_source =
+        std::error::Error::source(&error).and_then(|source| source.downcast_ref::<OutputError>());
+    assert!(matches!(
+        encode_source,
+        Some(OutputError::ConfigurationEncode {
+            packet: OutputPacketKind::ConfigurationState,
+            source: capture_protocol_core::configuration::ConfigurationError::InvalidMaskLength(
+                "x_mask"
+            ),
+        })
+    ));
+    assert!(matches!(
+        encode_source
+            .and_then(|source| std::error::Error::source(source))
+            .and_then(|source| source
+                .downcast_ref::<capture_protocol_core::configuration::ConfigurationError>()),
+        Some(capture_protocol_core::configuration::ConfigurationError::InvalidMaskLength(
+            "x_mask"
+        ))
+    ));
+}
+
+#[test]
+fn recording_start_configuration_preserves_typed_context_failure_chain() {
+    let mut context = recording_context::RecordingContext::default();
+    context.rig_identity = recording_context::ContextValue::Known("x".repeat(513));
+    let error = recording_start_configuration(
+        &PathBuf::from("recording.mcap"),
+        &SensorCall::Idle,
+        None,
+        None,
+        false,
+        &context,
+        NO_HOT_PIXEL_EVIDENCE,
+    )
+    .expect_err("overlong recording context must be rejected");
+    assert!(matches!(
+        &error,
+        RecordingConfigurationError::Context {
+            stage: crate::camera_configuration::RecordingContextStage::Validate,
+            source: recording_context::RecordingContextError::InvalidTextField { .. },
+        }
+    ));
+    assert!(matches!(
+        std::error::Error::source(&error)
+            .and_then(|source| source
+                .downcast_ref::<recording_context::RecordingContextError>()),
+        Some(recording_context::RecordingContextError::InvalidTextField { .. })
+    ));
+}
+
+#[test]
 fn raw_spec_reuses_recording_snapshot_manifest_and_typed_attachments() {
     let scratch = ScratchDirectory::new();
     let path = scratch.path().join("trial.mcap");
@@ -1024,18 +1093,27 @@ fn driver_call_returned_blocks_recording_until_a_fresh_applied_shadow_exists() {
         native_configuration::driver_call_returned_state(pending.requested, &pending.previous);
     let queue = RecorderQueue::new();
     let path = PathBuf::from("synthetic-boundary-fixture.mcap");
-    assert!(
-        queue_recording_start_typed(
-            &queue,
-            &path,
-            &SensorCall::Idle,
-            Some(&returned),
-            None,
-            false
-        )
-        .unwrap_err()
-        .contains("configured camera reopen")
-    );
+    let error = queue_recording_start_typed(
+        &queue,
+        &path,
+        &SensorCall::Idle,
+        Some(&returned),
+        None,
+        false,
+    )
+    .expect_err("driver-returned configuration blocks recording start");
+    assert!(matches!(
+        &error,
+        RecordingStartQueueError::Configuration {
+            source: crate::camera_configuration::RecordingConfigurationError::UnappliedConfiguration
+        }
+    ));
+    let cause = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<RecordingConfigurationError>());
+    assert!(matches!(
+        cause,
+        Some(RecordingConfigurationError::UnappliedConfiguration)
+    ));
     assert!(queue.state.lock().expect("recorder queue state lock").core.is_empty());
     let mut reopened = returned.clone();
     reopened.session_generation += 1;

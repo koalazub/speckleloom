@@ -636,6 +636,27 @@ fn rejected_recording_start_preserves_stream_state_and_creates_no_file() {
             wire::VisualizationPhase::Connected
         );
         assert_eq!(snapshot.visualization.sampled_events, 32);
+        let cause = match snapshot.recording.failure.as_ref() {
+            Some(RecordingLifecycleError::StartRejected(failure)) => failure.cause(),
+            _ => None,
+        };
+        let cause_matches = if requires_reopen {
+            matches!(
+                cause,
+                Some(RecordingStartFailureCause::Configuration { source })
+                    if matches!(&**source, RecordingConfigurationError::ReopenRequired)
+            )
+        } else {
+            matches!(
+                cause,
+                Some(RecordingStartFailureCause::Configuration { source })
+                    if matches!(
+                        &**source,
+                        RecordingConfigurationError::UnappliedConfiguration
+                    )
+            )
+        };
+        assert!(cause_matches);
         assert_eq!(snapshot.recording.phase(), wire::RecordingPhase::Idle);
         assert!(!recording_freezes_sensor_configuration(
             false,
@@ -676,6 +697,117 @@ fn rejected_recording_start_preserves_stream_state_and_creates_no_file() {
         );
         assert!(matches!(bus.wait_next(), Some(OutputItem::Diagnostics(_))));
     }
+}
+
+#[test]
+fn configuration_reconcile_output_failure_preserves_typed_source_chain() {
+    let owner = pending_configuration_fixture();
+    let ticket = owner.ticket;
+    let mut pending = SensorCall::Pending(owner);
+    let mut current = CameraConfigurationState::Unavailable;
+    let bus = OutputBus::default();
+    bus.close();
+    let error = reconcile_configuration_submission_result(
+        Ok(Some(NativeConfigurationSubmission {
+            ticket,
+            status: NativeConfigurationCallStatus::DriverCallReturned,
+        })),
+        false,
+        &mut pending,
+        &mut current,
+        &bus,
+    )
+    .expect_err("closed output must reject configuration state publication");
+    assert!(matches!(
+        &error,
+        ConfigurationReconcileError::Output {
+            source: OutputError::Publish {
+                operation: OutputOperation::PublishConfigurationState,
+                source: native_acquisition::OutputPublishError::Closed,
+            }
+        }
+    ));
+    let output_source = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<OutputError>());
+    assert!(matches!(
+        output_source,
+        Some(OutputError::Publish {
+            operation: OutputOperation::PublishConfigurationState,
+            source: native_acquisition::OutputPublishError::Closed,
+        })
+    ));
+    let publish_source = output_source
+        .and_then(|source| std::error::Error::source(source))
+        .and_then(|source| source.downcast_ref::<native_acquisition::OutputPublishError>());
+    assert!(matches!(
+        publish_source,
+        Some(native_acquisition::OutputPublishError::Closed)
+    ));
+    let worker_failure: NativeWorkerFailure = error.into();
+    assert_eq!(
+        worker_failure.category(),
+        crate::diagnostic_category::DiagnosticCategory::CameraConfiguration
+    );
+    assert!(matches!(
+        std::error::Error::source(&worker_failure)
+            .and_then(|source| source.downcast_ref::<ConfigurationReconcileError>()),
+        Some(ConfigurationReconcileError::Output { .. })
+    ));
+    assert_eq!(bus.lifecycle(), QueueLifecycle::Closed);
+}
+
+#[test]
+fn rejected_recording_start_reports_typed_output_failure() {
+    let stats = Mutex::new(StreamStats::default());
+    let queue = RecorderQueue::new();
+    let bus = OutputBus::default();
+    bus.close();
+    let error = reject_recording_start(
+        &stats,
+        &queue,
+        &bus,
+        Path::new("rejected.mcap"),
+        false,
+        &RecordingStartFailure::new(
+            RecordingStartFailureKind::CaptureAdmission,
+            "start rejected",
+        ),
+    )
+    .expect_err("closed output rejects the recording-start rejection packet");
+    assert!(matches!(
+        &error,
+        OutputError::Publish {
+            operation: OutputOperation::PublishError,
+            source: native_acquisition::OutputPublishError::Closed,
+        }
+    ));
+    let failure = RecordingStartFailure::from_output(
+        RecordingStartFailureKind::CaptureAdmission,
+        error.clone(),
+    );
+    assert!(matches!(
+        failure.cause(),
+        Some(RecordingStartFailureCause::Output { source })
+            if matches!(
+                &**source,
+                OutputError::Publish {
+                    operation: OutputOperation::PublishError,
+                    source: native_acquisition::OutputPublishError::Closed,
+                }
+            )
+    ));
+    assert!(matches!(
+        std::error::Error::source(&failure)
+            .and_then(|source| source.downcast_ref::<RecordingStartFailureCause>()),
+        Some(RecordingStartFailureCause::Output { .. })
+    ));
+    assert!(matches!(
+        bus.output_failure(),
+        Some(OutputFailure::Report {
+            category: crate::diagnostic_category::DiagnosticCategory::RecordingStart,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -859,7 +991,13 @@ fn recording_start_queues_starting_snapshot_and_keeps_live_state_on_rejection() 
         false,
     )
     .expect_err("full recorder queue rejects start admission");
-    assert!(error.contains("queue is full"));
+    assert!(matches!(
+        &error,
+        RecordingStartQueueError::Queue {
+            source: native_acquisition::QueueError::ControlCapacityFull
+        }
+    ));
+    assert!(error.to_string().contains("queue is full"));
     assert_eq!(state, original);
     let mut rejected_queue = rejected.state.lock().expect("recorder queue state lock");
     assert_eq!(rejected_queue.core.len(), RECORDER_QUEUE_CONTROL_LIMIT);

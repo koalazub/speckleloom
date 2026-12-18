@@ -12,7 +12,10 @@ use native_camera::{
 use native_stream_types::NativeDeviceInfo;
 
 use super::{
+    camera_configuration::ConfigurationReconcileError,
+    hot_pixel::HotPixelError,
     mutex_poison::{MutexPoison, MutexScope, lock_recovering},
+    output::OutputError,
     recording_error::CameraTerminalFailure,
 };
 
@@ -20,6 +23,14 @@ use super::{
 pub(super) enum NativeWorkerFailure {
     CameraOpen(CameraOpenError),
     Terminal(CameraTerminalFailure),
+    Output(Box<OutputError>),
+    Configuration(Box<ConfigurationReconcileError>),
+    CameraWithReconcile {
+        category: DiagnosticCategory,
+        message: String,
+        source: Box<ConfigurationReconcileError>,
+    },
+    HotPixel(Box<HotPixelError>),
 }
 
 impl NativeWorkerFailure {
@@ -31,13 +42,15 @@ impl NativeWorkerFailure {
         Self::Terminal(CameraTerminalFailure::categorized(category, message))
     }
 
-    pub(super) fn terminal_failure(&self) -> CameraTerminalFailure {
-        match self {
-            Self::CameraOpen(error) => CameraTerminalFailure::categorized(
-                camera_open_category(error.kind()),
-                format!("could not open camera: {error}"),
-            ),
-            Self::Terminal(failure) => failure.clone(),
+    pub(super) fn camera_with_reconcile(
+        category: DiagnosticCategory,
+        message: impl Into<String>,
+        source: ConfigurationReconcileError,
+    ) -> Self {
+        Self::CameraWithReconcile {
+            category,
+            message: message.into(),
+            source: Box::new(source),
         }
     }
 
@@ -45,6 +58,9 @@ impl NativeWorkerFailure {
         match self {
             Self::CameraOpen(error) => camera_open_category(error.kind()),
             Self::Terminal(failure) => failure.category(),
+            Self::Output(_) | Self::HotPixel(_) => DiagnosticCategory::NativeWorker,
+            Self::Configuration(_) => DiagnosticCategory::CameraConfiguration,
+            Self::CameraWithReconcile { category, .. } => category.clone(),
         }
     }
 }
@@ -87,6 +103,30 @@ impl std::fmt::Display for NativeWorkerFailure {
         match self {
             Self::CameraOpen(error) => write!(formatter, "could not open camera: {error}"),
             Self::Terminal(failure) => formatter.write_str(failure.message()),
+            Self::Output(error) => write!(formatter, "{error}"),
+            Self::Configuration(error) => {
+                write!(formatter, "could not reconcile camera configuration: {error}")
+            }
+            Self::CameraWithReconcile {
+                message, source, ..
+            } => write!(
+                formatter,
+                "{message}; configuration reconciliation failed: {source}"
+            ),
+            Self::HotPixel(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for NativeWorkerFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::CameraOpen(error) => Some(error),
+            Self::Terminal(_) => None,
+            Self::Output(error) => Some(&**error),
+            Self::Configuration(error) => Some(&**error),
+            Self::CameraWithReconcile { source, .. } => Some(&**source),
+            Self::HotPixel(error) => Some(&**error),
         }
     }
 }
@@ -100,6 +140,18 @@ impl From<String> for NativeWorkerFailure {
 impl From<&str> for NativeWorkerFailure {
     fn from(error: &str) -> Self {
         Self::state(error)
+    }
+}
+
+impl From<OutputError> for NativeWorkerFailure {
+    fn from(error: OutputError) -> Self {
+        Self::Output(Box::new(error))
+    }
+}
+
+impl From<ConfigurationReconcileError> for NativeWorkerFailure {
+    fn from(error: ConfigurationReconcileError) -> Self {
+        Self::Configuration(Box::new(error))
     }
 }
 

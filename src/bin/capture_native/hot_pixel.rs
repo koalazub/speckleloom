@@ -13,16 +13,16 @@ pub(super) use native_acquisition::{
 pub(super) use native_acquisition::{HotPixelCandidate, HotPixelEvidenceState};
 use native_acquisition::{HotPixelGeometryError, HotPixelRuntime as CoreHotPixelRuntime};
 
-use super::output::{OutputBus, publish_error};
+use super::output::{OutputBus, OutputError, publish_error};
 
 #[cfg(test)]
 pub(super) type HotPixelBaselineEvidence = NativeHotPixelReport;
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum HotPixelError {
     Geometry(HotPixelGeometryError),
     Protocol(capture_protocol_core::ProtocolError),
-    Output(String),
+    Output(OutputError),
 }
 
 impl fmt::Display for HotPixelError {
@@ -36,7 +36,10 @@ impl fmt::Display for HotPixelError {
                 formatter,
                 "could not encode the hot-pixel baseline report: {error}"
             ),
-            Self::Output(error) => formatter.write_str(error),
+            Self::Output(error) => write!(
+                formatter,
+                "could not publish the hot-pixel baseline report: {error}"
+            ),
         }
     }
 }
@@ -46,14 +49,14 @@ impl Error for HotPixelError {
         match self {
             Self::Geometry(error) => Some(error),
             Self::Protocol(error) => Some(error),
-            Self::Output(_) => None,
+            Self::Output(error) => Some(error),
         }
     }
 }
 
 impl From<HotPixelError> for super::camera_session::NativeWorkerFailure {
     fn from(error: HotPixelError) -> Self {
-        Self::state(error.to_string())
+        Self::HotPixel(Box::new(error))
     }
 }
 
