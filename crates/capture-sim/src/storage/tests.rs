@@ -1228,6 +1228,29 @@ fn replay_source_identity_index_and_quarantine_are_enforced() {
 }
 
 #[test]
+fn replay_index_integer_conversion_preserves_source_variant() -> Result<(), String> {
+    let source = match u8::try_from(256_u16) {
+        Ok(_) => return Err("expected conversion failure".to_owned()),
+        Err(source) => source,
+    };
+    let error = ArtifactViolation::from(
+        native_replay::replay_index_codec::ReplayIndexCodecError::IntegerConversion { source },
+    );
+    if !matches!(&error, ArtifactViolation::ReplayIndexIntegerConversion { .. }) {
+        return Err(format!("unexpected artifact violation: {error:?}"));
+    }
+    let preserved = std::error::Error::source(&error)
+        .ok_or_else(|| "replay index conversion source missing".to_owned())?;
+    if !preserved.is::<std::num::TryFromIntError>() {
+        return Err(format!("unexpected source type: {preserved:?}"));
+    }
+    if !error.to_string().contains("integer conversion failed") {
+        return Err(format!("missing conversion context: {error}"));
+    }
+    Ok(())
+}
+
+#[test]
 fn clip_export_publishes_without_overwrite_or_stale_temp() {
     let mut vfs = Vfs::new(big_limits()).unwrap();
     vfs.create_dir(&p("clips")).unwrap();

@@ -1,5 +1,9 @@
 use std::fmt;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+
+use native_raw_evt3::RawEvt3Error;
+use native_stream_types::{PiezoCodecError, SensorGeometryError};
 
 use crate::digest::OutputHash;
 
@@ -25,6 +29,39 @@ pub const EXPORT_INCOMPLETE_MARKER_CONTENT: &[u8] =
     b"This export is incomplete. Do not consume its arrays.\n";
 pub const RRD_FINALIZATION_FAILURE_PREFIX: &str = "Native RRD finalization failed: ";
 
+#[derive(Clone, Debug)]
+pub struct RawEvt3SourceError {
+    source: Arc<RawEvt3Error>,
+}
+
+impl RawEvt3SourceError {
+    pub fn new(source: RawEvt3Error) -> Self {
+        Self {
+            source: Arc::new(source),
+        }
+    }
+}
+
+impl fmt::Display for RawEvt3SourceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&*self.source, formatter)
+    }
+}
+
+impl PartialEq for RawEvt3SourceError {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source)
+    }
+}
+
+impl Eq for RawEvt3SourceError {}
+
+impl std::error::Error for RawEvt3SourceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArtifactViolation {
     RawHeaderTooShort {
@@ -32,7 +69,15 @@ pub enum ArtifactViolation {
         minimum: u64,
     },
     RawHeaderMagicMismatch,
-    RawHeaderInvalid,
+    RawHeaderSourceIdentity {
+        source: RawEvt3SourceError,
+    },
+    RawHeaderGeometry {
+        source: SensorGeometryError,
+    },
+    RawHeaderEncoding {
+        source: RawEvt3SourceError,
+    },
     RawCompletionMissing,
     RawCompletionCrcMismatch {
         declared: u32,
@@ -64,6 +109,9 @@ pub enum ArtifactViolation {
     McapRecordTooLarge {
         length_bytes: u64,
         limit: u64,
+    },
+    McapRecordLengthConversion {
+        source: std::num::TryFromIntError,
     },
     McapFooterMissing,
     McapFooterPayloadMismatch,
@@ -100,7 +148,15 @@ pub enum ArtifactViolation {
         length_bytes: u32,
         limit: usize,
     },
-    PiezoSpoolPayloadInvalid,
+    PiezoSpoolLengthConversion {
+        source: std::num::TryFromIntError,
+    },
+    PiezoSpoolEncode {
+        source: PiezoCodecError,
+    },
+    PiezoSpoolPayloadInvalid {
+        source: PiezoCodecError,
+    },
     SettingsNotUtf8,
     SettingsEmpty,
     SettingsMalformedLine {
@@ -118,6 +174,9 @@ pub enum ArtifactViolation {
         actual: u32,
     },
     ReplayIndexTruncated,
+    ReplayIndexIntegerConversion {
+        source: std::num::TryFromIntError,
+    },
     ReplayIndexHeaderLengthMismatch {
         expected: usize,
         actual: u32,
@@ -175,8 +234,14 @@ impl fmt::Display for ArtifactViolation {
             Self::RawHeaderMagicMismatch => {
                 formatter.write_str("raw EVT3 file magic does not match PCAPEV3E")
             }
-            Self::RawHeaderInvalid => {
-                formatter.write_str("raw EVT3 header configuration is invalid")
+            Self::RawHeaderSourceIdentity { source } => {
+                write!(formatter, "raw EVT3 header source identity is invalid: {source}")
+            }
+            Self::RawHeaderGeometry { source } => {
+                write!(formatter, "raw EVT3 header geometry is invalid: {source}")
+            }
+            Self::RawHeaderEncoding { source } => {
+                write!(formatter, "raw EVT3 header encoding failed: {source}")
             }
             Self::RawCompletionMissing => {
                 formatter.write_str("raw EVT3 completion record is missing")
@@ -232,6 +297,9 @@ impl fmt::Display for ArtifactViolation {
                 formatter,
                 "MCAP record length {length_bytes} exceeds limit {limit}"
             ),
+            Self::McapRecordLengthConversion { source } => {
+                write!(formatter, "MCAP record length conversion failed: {source}")
+            }
             Self::McapFooterMissing => formatter.write_str("MCAP completion footer is missing"),
             Self::McapFooterPayloadMismatch => {
                 formatter.write_str("MCAP completion footer payload does not match")
@@ -283,7 +351,15 @@ impl fmt::Display for ArtifactViolation {
                 formatter,
                 "piezo spool record length {length_bytes} exceeds limit {limit}"
             ),
-            Self::PiezoSpoolPayloadInvalid => formatter.write_str("piezo spool payload is invalid"),
+            Self::PiezoSpoolLengthConversion { source } => {
+                write!(formatter, "piezo spool record length conversion failed: {source}")
+            }
+            Self::PiezoSpoolEncode { source } => {
+                write!(formatter, "piezo spool batch encoding failed: {source}")
+            }
+            Self::PiezoSpoolPayloadInvalid { source } => {
+                write!(formatter, "piezo spool payload is invalid: {source}")
+            }
             Self::SettingsNotUtf8 => formatter.write_str("settings file is not valid UTF-8"),
             Self::SettingsEmpty => formatter.write_str("settings document is empty"),
             Self::SettingsMalformedLine { line } => {
@@ -307,6 +383,9 @@ impl fmt::Display for ArtifactViolation {
                 "replay index version {actual} does not match expected {expected}"
             ),
             Self::ReplayIndexTruncated => formatter.write_str("replay index is truncated"),
+            Self::ReplayIndexIntegerConversion { source } => {
+                write!(formatter, "replay index integer conversion failed: {source}")
+            }
             Self::ReplayIndexHeaderLengthMismatch { expected, actual } => write!(
                 formatter,
                 "replay index declares {actual} header bytes; expected {expected}"
@@ -373,7 +452,21 @@ impl fmt::Display for ArtifactViolation {
     }
 }
 
-impl std::error::Error for ArtifactViolation {}
+impl std::error::Error for ArtifactViolation {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::RawHeaderSourceIdentity { source } => Some(source),
+            Self::RawHeaderGeometry { source } => Some(source),
+            Self::RawHeaderEncoding { source } => Some(source),
+            Self::McapRecordLengthConversion { source } => Some(source),
+            Self::PiezoSpoolLengthConversion { source } => Some(source),
+            Self::PiezoSpoolEncode { source } => Some(source),
+            Self::PiezoSpoolPayloadInvalid { source } => Some(source),
+            Self::ReplayIndexIntegerConversion { source } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FinalizationStage {

@@ -80,7 +80,7 @@ mod tests {
     use super::{SupervisorWake, WakeSet};
 
     #[test]
-    fn wake_bits_are_disjoint_and_coalesce() {
+    fn wake_bits_are_disjoint_and_coalesce() -> Result<(), String> {
         let mut set = WakeSet::new();
         assert!(set.is_empty());
         assert!(set.signal(SupervisorWake::Control));
@@ -90,7 +90,7 @@ mod tests {
             set.pending(),
             SupervisorWake::Control.bit() | SupervisorWake::ChildExit.bit()
         );
-        let reasons = set.take().unwrap();
+        let reasons = set.take().ok_or("coalesced wake bits")?;
         assert!(SupervisorWake::Control.present(reasons));
         assert!(SupervisorWake::ChildExit.present(reasons));
         assert!(set.take().is_none());
@@ -100,5 +100,6 @@ mod tests {
             all |= reason.bit();
         }
         assert_eq!(all, u16::MAX >> 8);
+        Ok(())
     }
 }

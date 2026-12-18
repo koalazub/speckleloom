@@ -136,16 +136,18 @@ impl BrokerWire {
 
     pub fn encode(self) -> [u8; BROKER_REQUEST_BYTES] {
         let mut bytes = [0; BROKER_REQUEST_BYTES];
-        bytes[..8].copy_from_slice(&self.command.to_le_bytes());
-        bytes[8..].copy_from_slice(&self.argument.to_le_bytes());
+        let (command, argument) = bytes.split_at_mut(8);
+        command.copy_from_slice(&self.command.to_le_bytes());
+        argument.copy_from_slice(&self.argument.to_le_bytes());
         bytes
     }
 
     pub fn decode(bytes: &[u8; BROKER_REQUEST_BYTES]) -> Self {
         let mut command = [0; 8];
         let mut argument = [0; 8];
-        command.copy_from_slice(&bytes[..8]);
-        argument.copy_from_slice(&bytes[8..]);
+        let (command_bytes, argument_bytes) = bytes.split_at(8);
+        command.copy_from_slice(command_bytes);
+        argument.copy_from_slice(argument_bytes);
         Self {
             command: u64::from_le_bytes(command),
             argument: u64::from_le_bytes(argument),
@@ -182,20 +184,22 @@ pub enum StartViewerReply {
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BrokerReplyError {
-    InvalidPort,
+    #[error("invalid owned viewer port: {source}")]
+    InvalidPort {
+        #[source]
+        source: std::num::TryFromIntError,
+    },
 }
 
-impl fmt::Display for BrokerReplyError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl BrokerReplyError {
+    pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::InvalidPort => formatter.write_str("invalid owned viewer port"),
+            Self::InvalidPort { .. } => false,
         }
     }
 }
-
-impl std::error::Error for BrokerReplyError {}
 
 impl StartViewerReply {
     pub fn encode(self) -> [u8; BROKER_REQUEST_BYTES] {
@@ -212,7 +216,8 @@ impl StartViewerReply {
         if wire.is_rejected() {
             return Ok(Self::Rejected);
         }
-        let port = u16::try_from(wire.argument).map_err(|_| BrokerReplyError::InvalidPort)?;
+        let port = u16::try_from(wire.argument)
+            .map_err(|source| BrokerReplyError::InvalidPort { source })?;
         Ok(Self::Started {
             token: ViewerToken::from_wire(wire.command),
             port,
@@ -271,8 +276,9 @@ impl StopViewerReply {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BrokerCodecError {
+    #[error("unknown cleanup broker operation: {0}")]
     UnknownOperation(u64),
 }
 
@@ -282,19 +288,13 @@ impl BrokerCodecError {
             Self::UnknownOperation(operation) => operation,
         }
     }
-}
 
-impl fmt::Display for BrokerCodecError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::UnknownOperation(operation) => {
-                write!(formatter, "unknown cleanup broker operation: {operation}")
-            }
+            Self::UnknownOperation(_) => false,
         }
     }
 }
-
-impl std::error::Error for BrokerCodecError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrokerReply {
@@ -360,7 +360,9 @@ impl BrokerFrameReader {
     }
 
     pub fn spare_mut(&mut self) -> &mut [u8] {
-        &mut self.frame[self.filled..]
+        let filled = self.filled.min(BROKER_REQUEST_BYTES);
+        let (_, spare) = self.frame.split_at_mut(filled);
+        spare
     }
 
     pub fn commit(&mut self, count: usize) {
@@ -381,8 +383,11 @@ impl BrokerFrameReader {
     pub fn push(&mut self, chunk: &[u8]) -> Option<[u8; BROKER_REQUEST_BYTES]> {
         let take = chunk.len().min(self.remaining_capacity());
         let end = self.filled.saturating_add(take);
-        if take > 0 {
-            self.frame[self.filled..end].copy_from_slice(&chunk[..take]);
+        if take > 0
+            && let (Some(target), Some(source)) =
+                (self.frame.get_mut(self.filled..end), chunk.get(..take))
+        {
+            target.copy_from_slice(source);
             self.filled = end;
         }
         self.take_frame()
@@ -394,22 +399,19 @@ impl BrokerFrameReader {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BrokerControlError {
-    InvalidLength(ProtocolError),
+    #[error("invalid capture control packet length: {0}")]
+    InvalidLength(#[source] ProtocolError),
 }
 
-impl fmt::Display for BrokerControlError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl BrokerControlError {
+    pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::InvalidLength(error) => {
-                write!(formatter, "invalid capture control packet length: {error}")
-            }
+            Self::InvalidLength(_) => false,
         }
     }
 }
-
-impl std::error::Error for BrokerControlError {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ControlFrameBuffer {
@@ -477,7 +479,7 @@ impl PendingControl {
     }
 
     pub fn remaining(&self) -> &[u8] {
-        &self.bytes[self.offset..]
+        self.bytes.get(self.offset..).unwrap_or_default()
     }
 
     pub fn advance(&mut self, count: usize) -> bool {
@@ -731,28 +733,23 @@ pub enum LeaseState {
     Stopped,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ViewerLeaseError {
+    #[error("invalid owned viewer lease")]
     InvalidOwnedLease,
+    #[error("the owned viewer lease was already stopped")]
     AlreadyStopped,
+    #[error("native cleanup owner rejected the operation or forced viewer termination")]
     Rejected,
 }
 
-impl fmt::Display for ViewerLeaseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl ViewerLeaseError {
+    pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::InvalidOwnedLease => formatter.write_str("invalid owned viewer lease"),
-            Self::AlreadyStopped => {
-                formatter.write_str("the owned viewer lease was already stopped")
-            }
-            Self::Rejected => formatter.write_str(
-                "native cleanup owner rejected the operation or forced viewer termination",
-            ),
+            Self::InvalidOwnedLease | Self::AlreadyStopped | Self::Rejected => false,
         }
     }
 }
-
-impl std::error::Error for ViewerLeaseError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeasePresence {
@@ -890,26 +887,24 @@ pub enum BrokerOwnerEffect {
     KillWorker,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BrokerOwnerError {
-    Control(BrokerControlError),
+    #[error("{0}")]
+    Control(#[source] BrokerControlError),
+    #[error("viewer ownership generation exhausted")]
     ViewerOwnershipGenerationExhausted,
+    #[error("viewer ownership token is invalid")]
     InvalidViewerToken,
 }
 
-impl fmt::Display for BrokerOwnerError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl BrokerOwnerError {
+    pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::Control(error) => write!(formatter, "{error}"),
-            Self::ViewerOwnershipGenerationExhausted => {
-                formatter.write_str("viewer ownership generation exhausted")
-            }
-            Self::InvalidViewerToken => formatter.write_str("viewer ownership token is invalid"),
+            Self::Control(error) => error.is_retryable(),
+            Self::ViewerOwnershipGenerationExhausted | Self::InvalidViewerToken => false,
         }
     }
 }
-
-impl std::error::Error for BrokerOwnerError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrokerExit {
@@ -1457,43 +1452,53 @@ impl BrokerOwner {
 mod tests {
     use super::*;
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     fn owner() -> BrokerOwner {
         BrokerOwner::new(PRODUCTION_BROKER_POLICY)
     }
 
-    fn start_viewer(owner: &mut BrokerOwner, pid: u32, port: u16, now_ns: u64) {
+    fn viewer_token(raw: u64) -> Result<ViewerToken, String> {
+        ViewerToken::new(raw).ok_or_else(|| format!("viewer token {raw} must be nonzero"))
+    }
+
+    fn expect_err<T, E>(result: Result<T, E>, context: &str) -> Result<E, String> {
+        match result {
+            Ok(_) => Err(format!("expected {context}")),
+            Err(error) => Ok(error),
+        }
+    }
+
+    fn start_viewer(owner: &mut BrokerOwner, pid: u32, port: u16, now_ns: u64) -> TestResult {
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::StartViewer.encode()),
-                    now_ns,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(BrokerRequest::StartViewer.encode()),
+                now_ns,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::SpawnViewer]
         );
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::ViewerSpawned {
-                        pid: Pid(pid),
-                        port,
-                    },
-                    now_ns,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::ViewerSpawned {
+                    pid: Pid(pid),
+                    port,
+                },
+                now_ns,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Reply(BrokerReply::StartViewer(
                 StartViewerReply::Started {
-                    token: ViewerToken::new(1).unwrap(),
+                    token: viewer_token(1)?,
                     port,
                 }
             ))]
         );
+        Ok(())
     }
 
     #[test]
-    fn broker_wire_contract_preserves_fixed_little_endian_frames() {
+    fn broker_wire_contract_preserves_fixed_little_endian_frames() -> TestResult {
         assert_eq!(
             BrokerRequest::BeginCleanup.encode(),
             [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -1502,11 +1507,12 @@ mod tests {
             BrokerRequest::StartViewer.encode(),
             [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
-        let token = ViewerToken::new(42).unwrap();
+        let token = viewer_token(42)?;
         let status = BrokerRequest::ViewerStatus { token };
         let mut expected = [0_u8; BROKER_REQUEST_BYTES];
-        expected[..8].copy_from_slice(&2_u64.to_le_bytes());
-        expected[8..].copy_from_slice(&42_u64.to_le_bytes());
+        let (command, argument) = expected.split_at_mut(8);
+        command.copy_from_slice(&2_u64.to_le_bytes());
+        argument.copy_from_slice(&42_u64.to_le_bytes());
         assert_eq!(status.encode(), expected);
         assert_eq!(BrokerRequest::decode(&expected), Ok(status));
         let stop = BrokerRequest::StopViewer { token };
@@ -1533,31 +1539,40 @@ mod tests {
             StopViewerReply::Rejected
         );
         let mut unknown = BrokerRequest::BeginCleanup.encode();
-        unknown[..8].copy_from_slice(&17_u64.to_le_bytes());
+        let (unknown_command, _) = unknown.split_at_mut(8);
+        unknown_command.copy_from_slice(&17_u64.to_le_bytes());
         assert_eq!(
             BrokerRequest::decode(&unknown),
             Err(BrokerCodecError::UnknownOperation(17))
         );
         let invalid_port = BrokerWire::accepted(5, u64::from(u16::MAX) + 1).encode();
-        assert_eq!(
+        let error = expect_err(
             StartViewerReply::decode(&invalid_port),
-            Err(BrokerReplyError::InvalidPort)
-        );
+            "invalid owned viewer port",
+        )?;
+        assert!(matches!(&error, BrokerReplyError::InvalidPort { .. }));
+        let port_source =
+            std::error::Error::source(&error).ok_or("viewer port conversion source")?;
+        assert!(port_source.is::<std::num::TryFromIntError>());
+        assert!(!error.is_retryable());
         assert_eq!(ViewerToken::new(0), None);
         assert!(ViewerToken::from_wire(0).is_zero());
         assert_eq!(ViewerToken::from_wire(9).raw(), 9);
+        Ok(())
     }
 
     #[test]
-    fn broker_frame_reader_and_control_frame_buffer_share_incremental_codec() {
+    fn broker_frame_reader_and_control_frame_buffer_share_incremental_codec() -> TestResult {
         let frame = BrokerRequest::ViewerStatus {
-            token: ViewerToken::new(7).unwrap(),
+            token: viewer_token(7)?,
         }
         .encode();
         let mut reader = BrokerFrameReader::new();
-        assert!(reader.push(frame.get(..5).unwrap()).is_none());
+        let prefix = frame.get(..5).ok_or("frame prefix")?;
+        assert!(reader.push(prefix).is_none());
         assert_eq!(reader.filled(), 5);
-        let completed = reader.push(frame.get(5..).unwrap()).unwrap();
+        let suffix = frame.get(5..).ok_or("frame suffix")?;
+        let completed = reader.push(suffix).ok_or("completed frame")?;
         assert_eq!(completed, frame);
         assert_eq!(reader.filled(), 0);
         assert!(reader.take_frame().is_none());
@@ -1578,99 +1593,89 @@ mod tests {
         let invalid =
             BrokerControlError::InvalidLength(capture_protocol_core::ProtocolError::InvalidLength);
         assert_eq!(buffer.required_bytes(), Err(invalid.clone()));
+        let source = std::error::Error::source(&invalid);
+        assert!(source.is_some());
+        assert!(!invalid.is_retryable());
         assert_eq!(
             invalid.to_string(),
             "invalid capture control packet length: The capture protocol message has an invalid length. Restart capture and retry."
         );
+        Ok(())
     }
 
     #[test]
-    fn broker_owner_enforces_tokens_leases_and_duplicate_start_rejection() {
+    fn broker_owner_enforces_tokens_leases_and_duplicate_start_rejection() -> TestResult {
         let mut owner = owner();
-        start_viewer(&mut owner, 300, 41000, 10);
+        start_viewer(&mut owner, 300, 41000, 10)?;
         assert_eq!(
-            owner.viewer_ownership().unwrap().token,
-            ViewerToken::new(1).unwrap()
+            owner.viewer_ownership().ok_or("viewer ownership")?.token,
+            viewer_token(1)?
         );
         assert_eq!(owner.phase(), CleanupPhase::Running);
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::StartViewer.encode()),
-                    20,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(BrokerRequest::StartViewer.encode()),
+                20,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Reply(BrokerReply::StartViewer(
                 StartViewerReply::Rejected
             ))]
         );
-        for token in [ViewerToken::from_wire(0), ViewerToken::from_wire(99)] {
+        for stale in [ViewerToken::from_wire(0), ViewerToken::from_wire(99)] {
             assert_eq!(
-                owner
-                    .apply(
-                        BrokerOwnerEvent::BrokerFrame(
-                            BrokerRequest::ViewerStatus { token }.encode()
-                        ),
-                        30,
-                        |_| false
-                    )
-                    .unwrap(),
+                owner.apply(
+                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::ViewerStatus { token: stale }.encode()),
+                    30,
+                    |_| false
+                )?,
                 vec![BrokerOwnerEffect::Reply(BrokerReply::ViewerStatus(
                     ViewerStatusReply::Rejected
                 ))]
             );
             assert_eq!(
-                owner
-                    .apply(
-                        BrokerOwnerEvent::BrokerFrame(BrokerRequest::StopViewer { token }.encode()),
-                        31,
-                        |_| false
-                    )
-                    .unwrap(),
+                owner.apply(
+                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::StopViewer { token: stale }.encode()),
+                    31,
+                    |_| false
+                )?,
                 vec![BrokerOwnerEffect::Reply(BrokerReply::StopViewer(
                     StopViewerReply::Rejected
                 ))]
             );
         }
-        let valid = ViewerToken::new(1).unwrap();
+        let valid = viewer_token(1)?;
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(
-                        BrokerRequest::ViewerStatus { token: valid }.encode()
-                    ),
-                    40,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(
+                    BrokerRequest::ViewerStatus { token: valid }.encode()
+                ),
+                40,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Reply(BrokerReply::ViewerStatus(
                 ViewerStatusReply::Running
             ))]
         );
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(
-                        BrokerRequest::StopViewer { token: valid }.encode()
-                    ),
-                    50,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(
+                    BrokerRequest::StopViewer { token: valid }.encode()
+                ),
+                50,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::SignalViewer(Signal::Interrupt)]
         );
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::Reap {
-                        worker_exit: None,
-                        viewer_exit: Some(ProcessExit::Signal(2)),
-                    },
-                    60,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::Reap {
+                    worker_exit: None,
+                    viewer_exit: Some(ProcessExit::Signal(2)),
+                },
+                60,
+                |_| false
+            )?,
             vec![
                 BrokerOwnerEffect::Diagnostic(BrokerDiagnostic::ViewerReaped {
                     pid: Pid(300),
@@ -1680,143 +1685,138 @@ mod tests {
             ]
         );
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(
-                        BrokerRequest::ViewerStatus { token: valid }.encode()
-                    ),
-                    70,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(
+                    BrokerRequest::ViewerStatus { token: valid }.encode()
+                ),
+                70,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Reply(BrokerReply::ViewerStatus(
                 ViewerStatusReply::Exited
             ))]
         );
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(
-                        BrokerRequest::StopViewer { token: valid }.encode()
-                    ),
-                    71,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(
+                    BrokerRequest::StopViewer { token: valid }.encode()
+                ),
+                71,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Reply(BrokerReply::StopViewer(
                 StopViewerReply::Stopped
             ))]
         );
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::StartViewer.encode()),
-                    80,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(BrokerRequest::StartViewer.encode()),
+                80,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::SpawnViewer]
         );
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::ViewerSpawned {
-                        pid: Pid(301),
-                        port: 41001,
-                    },
-                    80,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::ViewerSpawned {
+                    pid: Pid(301),
+                    port: 41001,
+                },
+                80,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Reply(BrokerReply::StartViewer(
                 StartViewerReply::Started {
-                    token: ViewerToken::new(2).unwrap(),
+                    token: viewer_token(2)?,
                     port: 41001,
                 }
             ))]
         );
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(
-                        BrokerRequest::StopViewer { token: valid }.encode()
-                    ),
-                    90,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(
+                    BrokerRequest::StopViewer { token: valid }.encode()
+                ),
+                90,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Reply(BrokerReply::StopViewer(
                 StopViewerReply::Rejected
             ))]
         );
+        Ok(())
     }
 
     #[test]
-    fn lease_core_fences_invalid_zero_and_already_stopped_operations() {
+    fn lease_core_fences_invalid_zero_and_already_stopped_operations() -> TestResult {
         assert_eq!(
-            ViewerLeaseCore::from_reply(StartViewerReply::Rejected).unwrap_err(),
+            expect_err(
+                ViewerLeaseCore::from_reply(StartViewerReply::Rejected),
+                "rejected lease"
+            )?,
             ViewerLeaseError::Rejected
         );
         assert_eq!(
-            ViewerLeaseCore::from_reply(StartViewerReply::Started {
-                token: ViewerToken::from_wire(0),
-                port: 1,
-            })
-            .unwrap_err(),
+            expect_err(
+                ViewerLeaseCore::from_reply(StartViewerReply::Started {
+                    token: ViewerToken::from_wire(0),
+                    port: 1,
+                }),
+                "zero lease token"
+            )?,
             ViewerLeaseError::InvalidOwnedLease
         );
         assert_eq!(
-            ViewerLeaseCore::from_reply(StartViewerReply::Started {
-                token: ViewerToken::new(3).unwrap(),
-                port: 0,
-            })
-            .unwrap_err(),
+            expect_err(
+                ViewerLeaseCore::from_reply(StartViewerReply::Started {
+                    token: viewer_token(3)?,
+                    port: 0,
+                }),
+                "zero lease port"
+            )?,
             ViewerLeaseError::InvalidOwnedLease
         );
         let mut lease = ViewerLeaseCore::from_reply(StartViewerReply::Started {
-            token: ViewerToken::new(3).unwrap(),
+            token: viewer_token(3)?,
             port: 42000,
-        })
-        .unwrap();
-        assert_eq!(lease.token(), ViewerToken::new(3).unwrap());
+        })?;
+        assert_eq!(lease.token(), viewer_token(3)?);
         assert_eq!(lease.port(), 42000);
         assert_eq!(lease.state(), LeaseState::Active);
         assert_eq!(
             lease.presence_request(),
             Ok(BrokerRequest::ViewerStatus {
-                token: ViewerToken::new(3).unwrap()
+                token: viewer_token(3)?
             })
         );
-        assert_eq!(
-            lease
-                .apply_presence_reply(ViewerStatusReply::Rejected)
-                .unwrap_err(),
-            ViewerLeaseError::Rejected
-        );
+        let rejected = expect_err(
+            lease.apply_presence_reply(ViewerStatusReply::Rejected),
+            "rejected presence reply",
+        )?;
+        assert_eq!(rejected, ViewerLeaseError::Rejected);
+        assert!(!rejected.is_retryable());
         assert_eq!(
             lease.stop_request(),
             Some(BrokerRequest::StopViewer {
-                token: ViewerToken::new(3).unwrap()
+                token: viewer_token(3)?
             })
         );
-        assert_eq!(
-            lease
-                .apply_stop_reply(StopViewerReply::Rejected)
-                .unwrap_err(),
-            ViewerLeaseError::Rejected
-        );
+        let rejected = expect_err(
+            lease.apply_stop_reply(StopViewerReply::Rejected),
+            "rejected stop reply",
+        )?;
+        assert_eq!(rejected, ViewerLeaseError::Rejected);
         assert_eq!(lease.state(), LeaseState::Active);
         assert_eq!(lease.apply_stop_reply(StopViewerReply::Stopped), Ok(()));
         assert_eq!(lease.state(), LeaseState::Stopped);
         assert_eq!(lease.stop_request(), None);
+        let stopped = expect_err(lease.presence_request(), "stopped lease presence")?;
+        assert_eq!(stopped, ViewerLeaseError::AlreadyStopped);
         assert_eq!(
-            lease.presence_request().unwrap_err(),
-            ViewerLeaseError::AlreadyStopped
-        );
-        assert_eq!(
-            lease.presence_request().unwrap_err().to_string(),
+            stopped.to_string(),
             "the owned viewer lease was already stopped"
         );
+        Ok(())
     }
 
     #[test]
@@ -1841,30 +1841,26 @@ mod tests {
     }
 
     #[test]
-    fn broker_owner_deadlines_interrupt_kill_and_watchdog_paths() {
+    fn broker_owner_deadlines_interrupt_kill_and_watchdog_paths() -> TestResult {
         let mut owner = owner();
-        start_viewer(&mut owner, 300, 41000, 10);
+        start_viewer(&mut owner, 300, 41000, 10)?;
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::BeginCleanup.encode()),
-                    20,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(BrokerRequest::BeginCleanup.encode()),
+                20,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Reply(BrokerReply::BeginCleanup(
                 BeginCleanupReply::Accepted
             ))]
         );
         assert_eq!(owner.phase(), CleanupPhase::Stopping { started_at_ns: 20 });
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::BeginCleanup.encode()),
-                    100,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(BrokerRequest::BeginCleanup.encode()),
+                100,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Reply(BrokerReply::BeginCleanup(
                 BeginCleanupReply::Accepted
             ))]
@@ -1872,41 +1868,36 @@ mod tests {
         assert_eq!(owner.phase(), CleanupPhase::Stopping { started_at_ns: 20 });
         assert_eq!(owner.next_deadline_ns(), Some(20 + 2_500_000_000));
         assert_eq!(
-            owner
-                .apply(BrokerOwnerEvent::Deadlines, 20 + 2_499_999_999, |_| false)
-                .unwrap(),
+            owner.apply(BrokerOwnerEvent::Deadlines, 20 + 2_499_999_999, |_| false)?,
             Vec::<BrokerOwnerEffect>::new()
         );
         assert_eq!(
-            owner
-                .apply(BrokerOwnerEvent::Deadlines, 20 + 2_500_000_000, |_| false)
-                .unwrap(),
+            owner.apply(BrokerOwnerEvent::Deadlines, 20 + 2_500_000_000, |_| false)?,
             vec![BrokerOwnerEffect::SignalViewer(Signal::Interrupt)]
         );
         assert_eq!(
-            owner.viewer_ownership().unwrap().process,
+            owner
+                .viewer_ownership()
+                .ok_or("viewer ownership")?
+                .process,
             OwnedProcessState::Signalled {
                 deadline_ns: Some(20 + 3_000_000_000)
             }
         );
         assert_eq!(
-            owner
-                .apply(BrokerOwnerEvent::Deadlines, 20 + 3_000_000_000, |_| false)
-                .unwrap(),
+            owner.apply(BrokerOwnerEvent::Deadlines, 20 + 3_000_000_000, |_| false)?,
             vec![BrokerOwnerEffect::KillViewer]
         );
         assert!(owner.phase().failed());
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::Reap {
-                        worker_exit: None,
-                        viewer_exit: Some(ProcessExit::Signal(9)),
-                    },
-                    20 + 3_000_000_001,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::Reap {
+                    worker_exit: None,
+                    viewer_exit: Some(ProcessExit::Signal(9)),
+                },
+                20 + 3_000_000_001,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Diagnostic(
                 BrokerDiagnostic::ViewerReaped {
                     pid: Pid(300),
@@ -1915,37 +1906,31 @@ mod tests {
             )]
         );
         assert_eq!(
-            owner
-                .apply(BrokerOwnerEvent::Deadlines, 20 + 4_000_000_000, |_| false)
-                .unwrap(),
+            owner.apply(BrokerOwnerEvent::Deadlines, 20 + 4_000_000_000, |_| false)?,
             vec![
                 BrokerOwnerEffect::KillWorker,
                 BrokerOwnerEffect::Diagnostic(BrokerDiagnostic::CleanupDeadlineExceeded),
             ]
         );
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::Reap {
-                        worker_exit: Some(ProcessExit::Signal(9)),
-                        viewer_exit: None,
-                    },
-                    20 + 4_000_000_001,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::Reap {
+                    worker_exit: Some(ProcessExit::Signal(9)),
+                    viewer_exit: None,
+                },
+                20 + 4_000_000_001,
+                |_| false
+            )?,
             Vec::<BrokerOwnerEffect>::new()
         );
-        let completion = owner.completion().unwrap();
+        let completion = owner.completion().ok_or("broker completion")?;
         assert_eq!(completion.exit, BrokerExit::Forced);
         assert!(completion.forced);
         assert_eq!(completion.worker_status, ProcessExit::Signal(9));
 
         let mut watchdog_owner = self::owner();
-        start_viewer(&mut watchdog_owner, 300, 41000, 0);
-        let effects = watchdog_owner
-            .apply(BrokerOwnerEvent::Signal(Signal::User1), 10, |_| false)
-            .unwrap();
+        start_viewer(&mut watchdog_owner, 300, 41000, 0)?;
+        let effects = watchdog_owner.apply(BrokerOwnerEvent::Signal(Signal::User1), 10, |_| false)?;
         assert_eq!(
             effects,
             vec![
@@ -1955,49 +1940,48 @@ mod tests {
             ]
         );
         assert!(watchdog_owner.phase().failed());
+        Ok(())
     }
 
     #[test]
-    fn broker_owner_control_stall_deadline_preserves_first_start() {
+    fn broker_owner_control_stall_deadline_preserves_first_start() -> TestResult {
         let mut owner = owner();
-        start_viewer(&mut owner, 300, 41000, 0);
+        start_viewer(&mut owner, 300, 41000, 0)?;
         let frame = vec![8, 0, 0, 0, 80, 67, 65, 80, 1, 0, 0, 0];
-        let mut plan = owner.control_read_plan().unwrap().unwrap();
+        let mut plan = owner
+            .control_read_plan()?
+            .ok_or("initial control read plan")?;
         assert_eq!(plan.required, 4);
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::ControlBytes {
-                        bytes: frame.get(..4).unwrap(),
-                        plan,
-                    },
-                    10,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::ControlBytes {
+                    bytes: frame.get(..4).ok_or("frame prefix")?,
+                    plan,
+                },
+                10,
+                |_| false
+            )?,
             Vec::<BrokerOwnerEffect>::new()
         );
-        plan = owner.control_read_plan().unwrap().unwrap();
+        plan = owner
+            .control_read_plan()?
+            .ok_or("second control read plan")?;
         assert_eq!(plan.required, 12);
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::ControlBytes {
-                        bytes: frame.get(4..).unwrap(),
-                        plan,
-                    },
-                    10,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::ControlBytes {
+                    bytes: frame.get(4..).ok_or("frame suffix")?,
+                    plan,
+                },
+                10,
+                |_| false
+            )?,
             Vec::<BrokerOwnerEffect>::new()
         );
         assert_eq!(owner.pending_control_deadline_ns(), Some(10 + 250_000_000));
         assert_eq!(owner.next_deadline_ns(), Some(10 + 250_000_000));
         assert_eq!(
-            owner
-                .apply(BrokerOwnerEvent::Deadlines, 10 + 250_000_000, |_| false)
-                .unwrap(),
+            owner.apply(BrokerOwnerEvent::Deadlines, 10 + 250_000_000, |_| false)?,
             vec![
                 BrokerOwnerEffect::SignalWorker(Signal::Interrupt),
                 BrokerOwnerEffect::Diagnostic(BrokerDiagnostic::ControlDeliveryStalled),
@@ -2011,13 +1995,11 @@ mod tests {
             }
         );
         assert_eq!(
-            owner
-                .apply(
-                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::BeginCleanup.encode()),
-                    10 + 300_000_000,
-                    |_| false
-                )
-                .unwrap(),
+            owner.apply(
+                BrokerOwnerEvent::BrokerFrame(BrokerRequest::BeginCleanup.encode()),
+                10 + 300_000_000,
+                |_| false
+            )?,
             vec![BrokerOwnerEffect::Reply(BrokerReply::BeginCleanup(
                 BeginCleanupReply::Accepted
             ))]
@@ -2032,55 +2014,84 @@ mod tests {
             owner.next_deadline_ns(),
             Some(10 + 250_000_000 + 2_500_000_000)
         );
+        Ok(())
     }
 
     #[test]
-    fn broker_owner_control_write_completion_and_shutdown_detection() {
+    fn broker_owner_control_write_completion_and_shutdown_detection() -> TestResult {
         let mut owner = owner();
         let frame = vec![8, 0, 0, 0, 80, 67, 65, 80, 1, 0, 0, 0];
-        let plan = owner.control_read_plan().unwrap().unwrap();
-        owner
-            .apply(
-                BrokerOwnerEvent::ControlBytes {
-                    bytes: frame.get(..4).unwrap(),
-                    plan,
-                },
-                0,
-                |_| false,
-            )
-            .unwrap();
-        let plan = owner.control_read_plan().unwrap().unwrap();
-        owner
-            .apply(
-                BrokerOwnerEvent::ControlBytes {
-                    bytes: frame.get(4..).unwrap(),
-                    plan,
-                },
-                1,
-                |packet| packet == frame.as_slice(),
-            )
-            .unwrap();
+        let plan = owner
+            .control_read_plan()?
+            .ok_or("initial control read plan")?;
+        owner.apply(
+            BrokerOwnerEvent::ControlBytes {
+                bytes: frame.get(..4).ok_or("frame prefix")?,
+                plan,
+            },
+            0,
+            |_| false,
+        )?;
+        let plan = owner
+            .control_read_plan()?
+            .ok_or("second control read plan")?;
+        owner.apply(
+            BrokerOwnerEvent::ControlBytes {
+                bytes: frame.get(4..).ok_or("frame suffix")?,
+                plan,
+            },
+            1,
+            |packet| packet == frame.as_slice(),
+        )?;
         assert_eq!(owner.phase(), CleanupPhase::Stopping { started_at_ns: 1 });
         assert_eq!(owner.pending_control_remaining(), Some(frame.as_slice()));
-        owner
-            .apply(BrokerOwnerEvent::ControlWritten { count: 5 }, 2, |_| false)
-            .unwrap();
+        owner.apply(BrokerOwnerEvent::ControlWritten { count: 5 }, 2, |_| false)?;
         assert_eq!(
             owner.pending_control_remaining(),
-            Some(frame.get(5..).unwrap())
+            Some(frame.get(5..).ok_or("remaining frame")?)
         );
-        owner
-            .apply(BrokerOwnerEvent::ControlWritten { count: 7 }, 3, |_| false)
-            .unwrap();
+        owner.apply(BrokerOwnerEvent::ControlWritten { count: 7 }, 3, |_| false)?;
         assert!(!owner.has_pending_control());
         assert_eq!(
-            owner
-                .apply(BrokerOwnerEvent::ControlClosed, 4, |_| false)
-                .unwrap(),
+            owner.apply(BrokerOwnerEvent::ControlClosed, 4, |_| false)?,
             vec![BrokerOwnerEffect::SignalWorker(Signal::Interrupt)]
         );
         assert!(owner.stdin_closed());
         assert_eq!(owner.phase(), CleanupPhase::Stopping { started_at_ns: 1 });
         assert_eq!(owner.control_read_plan(), Ok(None));
+        Ok(())
+    }
+
+    #[test]
+    fn broker_owner_errors_preserve_typed_sources_and_reject_generation_exhaustion() -> TestResult {
+        let mut owner = owner();
+        owner.control_input.append(&[1, 0, 0, 0]);
+        let control_error = expect_err(owner.control_read_plan(), "invalid control length")?;
+        let control_source =
+            std::error::Error::source(&control_error).ok_or("control error source")?;
+        assert!(control_source.is::<BrokerControlError>());
+        let protocol_source =
+            std::error::Error::source(control_source).ok_or("protocol error source")?;
+        assert!(protocol_source.is::<capture_protocol_core::ProtocolError>());
+        assert!(!control_error.is_retryable());
+
+        owner.next_token = u64::MAX;
+        let exhausted = expect_err(
+            owner.apply(
+                BrokerOwnerEvent::ViewerSpawned {
+                    pid: Pid(400),
+                    port: 41000,
+                },
+                1,
+                |_| false,
+            ),
+            "exhausted viewer ownership generation",
+        )?;
+        assert_eq!(
+            exhausted,
+            BrokerOwnerError::ViewerOwnershipGenerationExhausted
+        );
+        assert!(!exhausted.is_retryable());
+        Ok(())
     }
 }

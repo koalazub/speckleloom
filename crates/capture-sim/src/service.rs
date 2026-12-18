@@ -11,7 +11,9 @@ use app_service_core::{
 use crate::clock::SimDuration;
 use crate::kernel::{ActorId, WakeId, WakeReason};
 use crate::rng::{DetRng, RngDomain, RngStream, SimSeed};
-use crate::runner::{MAX_RUN_OUTPUT_BYTES, ScenarioContext, SimulationError, SimulationEvent};
+use crate::runner::{
+    MAX_RUN_OUTPUT_BYTES, ScenarioContext, SimulationCause, SimulationError, SimulationEvent,
+};
 use crate::scenarios::Simulation;
 use crate::trace::{ServiceTraceEvent, ServiceTraceInput, ServiceTraceOutcome, TraceEventKind};
 
@@ -56,7 +58,7 @@ pub(crate) struct ServiceSimulation {
     oracle: ServiceOracle,
     variant: ServiceVariant,
     complete: bool,
-    script_error: Option<u32>,
+    script_error: Option<SimulationError>,
 }
 
 impl ServiceSimulation {
@@ -64,7 +66,7 @@ impl ServiceSimulation {
         let wake_rng = RngStream::new(seed, RngDomain::Protocol, SERVICE_ACTOR, 0).generator();
         let (steps, variant, script_error) = match build_script(seed) {
             Ok((steps, variant)) => (steps, variant, None),
-            Err(code) => (Vec::new(), ServiceVariant::default(), Some(code)),
+            Err(error) => (Vec::new(), ServiceVariant::default(), Some(error)),
         };
         let service = AppService::with_config(
             Settings::default(),
@@ -102,8 +104,8 @@ impl ServiceSimulation {
 
 impl Simulation for ServiceSimulation {
     fn start(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError> {
-        if let Some(code) = self.script_error {
-            return Err(SimulationError::ServiceInvariant { code });
+        if let Some(error) = &self.script_error {
+            return Err(error.clone());
         }
         if self.steps.is_empty() {
             self.complete = true;
@@ -842,8 +844,11 @@ fn presence_name(presence: HardwarePresence) -> &'static str {
     presence.name()
 }
 
-fn destination(value: &str, code: u32) -> Result<RecordingDestination, u32> {
-    RecordingDestination::new(value).ok().ok_or(code)
+fn destination(value: &str, code: u32) -> Result<RecordingDestination, SimulationError> {
+    RecordingDestination::new(value).map_err(|source| SimulationError::InvariantSource {
+        code,
+        source: SimulationCause::Recording(source),
+    })
 }
 
 struct ScriptBuilder {
@@ -950,7 +955,7 @@ impl ScriptBuilder {
     }
 }
 
-fn build_script(seed: SimSeed) -> Result<(Vec<ServiceInput>, ServiceVariant), u32> {
+fn build_script(seed: SimSeed) -> Result<(Vec<ServiceInput>, ServiceVariant), SimulationError> {
     let mut rng = RngStream::new(seed, RngDomain::Service, SERVICE_ACTOR, 0).generator();
     let generation_a = 7 + rng.below(5);
     let generation_b = generation_a + 1;
@@ -1296,10 +1301,25 @@ fn build_script(seed: SimSeed) -> Result<(Vec<ServiceInput>, ServiceVariant), u3
 
 #[cfg(test)]
 mod tests {
-    use super::{SERVICE_ACTOR, build_script, input_tag};
+    use super::{SERVICE_ACTOR, build_script, destination, input_tag};
     use crate::plan::{FaultSpec, ScenarioId, ScenarioPlan};
     use crate::rng::SimSeed;
-    use crate::runner::{RunOutcome, run_scenario};
+    use crate::runner::{RunOutcome, SimulationCause, SimulationError, run_scenario};
+
+    #[test]
+    fn destination_rejection_preserves_recording_error_source() -> Result<(), String> {
+        let error = match destination(" ", 89) {
+            Ok(_) => return Err("blank destination must be rejected".to_owned()),
+            Err(error) => error,
+        };
+        match error {
+            SimulationError::InvariantSource {
+                code: 89,
+                source: SimulationCause::Recording(app_service_core::RecordingError::EmptyDestination),
+            } => Ok(()),
+            other => Err(format!("unexpected destination error: {other:?}")),
+        }
+    }
 
     fn output_value(output: &str, key: &str) -> u64 {
         output

@@ -1,8 +1,7 @@
 use std::collections::VecDeque;
-use std::fmt;
 
 use crate::command::{CommandSource, ServiceCommand};
-use crate::recording::RecordingDestination;
+use crate::recording::{RecordingDestination, RecordingError};
 
 pub const MAX_BRIDGE_QUEUE_COMMANDS: usize = 64;
 const DISPLAY_TRANSCRIPT_MAX_CHARS: usize = 200;
@@ -289,10 +288,9 @@ impl BridgeToolKind {
             }
             Self::Write(ServiceCommand::StartRecording) => {
                 let parsed_destination = match destination {
-                    Some(value) => match RecordingDestination::new(value) {
-                        Ok(valid_destination) => Some(valid_destination),
-                        Err(_) => return Err(BridgeIntentError::InvalidDestination),
-                    },
+                    Some(value) => Some(RecordingDestination::new(value).map_err(|source| {
+                        BridgeIntentError::InvalidDestination { source }
+                    })?),
                     None => None,
                 };
                 Ok(BridgeToolCall::Command {
@@ -334,44 +332,40 @@ impl BridgeToolCall {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BridgeIntentError {
+    #[error("unknown bridge tool")]
     UnknownTool,
+    #[error("recording destination is not accepted by this tool")]
     UnexpectedDestination,
-    InvalidDestination,
+    #[error("recording destination is invalid: {source}")]
+    InvalidDestination {
+        #[source]
+        source: RecordingError,
+    },
 }
 
 impl BridgeIntentError {
-    pub const fn code(self) -> u32 {
+    pub const fn code(&self) -> u32 {
         match self {
             Self::UnknownTool => 1,
             Self::UnexpectedDestination => 2,
-            Self::InvalidDestination => 3,
+            Self::InvalidDestination { .. } => 3,
         }
     }
 
-    pub const fn name(self) -> &'static str {
+    pub const fn name(&self) -> &'static str {
         match self {
             Self::UnknownTool => "unknown_tool",
             Self::UnexpectedDestination => "unexpected_destination",
-            Self::InvalidDestination => "invalid_destination",
+            Self::InvalidDestination { .. } => "invalid_destination",
         }
     }
-}
 
-impl fmt::Display for BridgeIntentError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownTool => formatter.write_str("unknown bridge tool"),
-            Self::UnexpectedDestination => {
-                formatter.write_str("recording destination is not accepted by this tool")
-            }
-            Self::InvalidDestination => formatter.write_str("recording destination is invalid"),
-        }
+    pub const fn is_retryable(&self) -> bool {
+        false
     }
 }
-
-impl std::error::Error for BridgeIntentError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeIntent {
@@ -544,6 +538,7 @@ mod tests {
         bounded_display_transcript, normalize_transcript,
     };
     use crate::command::{CommandSource, ServiceCommand};
+    use crate::recording::RecordingError;
 
     #[test]
     fn voice_matcher_accepts_exact_phrases_and_rejects_extra_speech() {
@@ -662,14 +657,18 @@ mod tests {
             BridgeIntent::parse_tool_call("stop_recording", Some("x")),
             Err(BridgeIntentError::UnexpectedDestination)
         );
-        assert_eq!(
+        assert!(matches!(
             BridgeIntent::parse_tool_call("start_recording", Some(" ")),
-            Err(BridgeIntentError::InvalidDestination)
-        );
-        assert_eq!(
+            Err(BridgeIntentError::InvalidDestination {
+                source: RecordingError::EmptyDestination
+            })
+        ));
+        assert!(matches!(
             BridgeIntent::parse_tool_call("start_recording", Some("a\nb")),
-            Err(BridgeIntentError::InvalidDestination)
-        );
+            Err(BridgeIntentError::InvalidDestination {
+                source: RecordingError::InvalidDestination
+            })
+        ));
         assert_eq!(BridgeIntentError::UnknownTool.name(), "unknown_tool");
         assert_ne!(
             BridgeIntentError::UnknownTool.code(),
@@ -802,18 +801,24 @@ mod tests {
                         ),
                     })
                 );
-                assert_eq!(
+                assert!(matches!(
                     BridgeToolCall::parse(command.tool_name(), Some(" ")),
-                    Err(BridgeIntentError::InvalidDestination)
-                );
-                assert_eq!(
+                    Err(BridgeIntentError::InvalidDestination {
+                        source: RecordingError::EmptyDestination
+                    })
+                ));
+                assert!(matches!(
                     BridgeToolCall::parse(command.tool_name(), Some("a\nb")),
-                    Err(BridgeIntentError::InvalidDestination)
-                );
-                assert_eq!(
+                    Err(BridgeIntentError::InvalidDestination {
+                        source: RecordingError::InvalidDestination
+                    })
+                ));
+                assert!(matches!(
                     BridgeIntent::parse_tool_call(command.tool_name(), Some("a\nb")),
-                    Err(BridgeIntentError::InvalidDestination)
-                );
+                    Err(BridgeIntentError::InvalidDestination {
+                        source: RecordingError::InvalidDestination
+                    })
+                ));
             } else {
                 assert_eq!(
                     BridgeToolCall::parse(command.tool_name(), Some("trial")),

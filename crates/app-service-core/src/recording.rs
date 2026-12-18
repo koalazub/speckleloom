@@ -242,19 +242,21 @@ pub struct PreparationFailure {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PreparationError {
-    AlreadyCompleted {
-        step: PreparationStep,
-    },
+    #[error("preparation step {step:?} was already completed")]
+    AlreadyCompleted { step: PreparationStep },
+    #[error("unexpected preparation step: expected {expected:?}, received {actual:?}")]
     UnexpectedStep {
         expected: Option<PreparationStep>,
         actual: PreparationStep,
     },
+    #[error("preparation step {step:?} failed: {reason}")]
     Failed {
         step: PreparationStep,
         reason: String,
     },
+    #[error("preparation step is not required")]
     NotRequired,
 }
 
@@ -265,6 +267,15 @@ impl PreparationError {
             Self::UnexpectedStep { .. } => 2,
             Self::Failed { .. } => 3,
             Self::NotRequired => 4,
+        }
+    }
+
+    pub const fn is_retryable(&self) -> bool {
+        match self {
+            Self::Failed { .. } => true,
+            Self::AlreadyCompleted { .. }
+            | Self::UnexpectedStep { .. }
+            | Self::NotRequired => false,
         }
     }
 }
@@ -465,26 +476,31 @@ impl RecordingPhase {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RecordingError {
+    #[error("recording destination is empty")]
     EmptyDestination,
+    #[error("recording destination is invalid")]
     InvalidDestination,
-    AlreadyPending {
-        phase: RecordingPhase,
-    },
-    InvalidPhase {
-        phase: RecordingPhase,
-    },
+    #[error("a recording command is pending")]
+    AlreadyPending { phase: RecordingPhase },
+    #[error("the recording phase does not allow this command")]
+    InvalidPhase { phase: RecordingPhase },
+    #[error("the recording completion belongs to a stale session")]
     StaleGeneration {
         expected: SessionGeneration,
         actual: SessionGeneration,
     },
+    #[error("the recording completion has a stale sequence")]
     StaleSequence {
         expected: CommandSequence,
         actual: CommandSequence,
     },
+    #[error("no recording command is pending")]
     MissingPending,
+    #[error("the frozen recording context is missing")]
     MissingFrozenContext,
+    #[error("the frozen recording context was invalidated")]
     ContextInvalidated(InvalidationCause),
 }
 
@@ -502,35 +518,21 @@ impl RecordingError {
             Self::ContextInvalidated(_) => 9,
         }
     }
-}
 
-impl fmt::Display for RecordingError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::EmptyDestination => formatter.write_str("recording destination is empty"),
-            Self::InvalidDestination => formatter.write_str("recording destination is invalid"),
-            Self::AlreadyPending { .. } => formatter.write_str("a recording command is pending"),
-            Self::InvalidPhase { .. } => {
-                formatter.write_str("the recording phase does not allow this command")
-            }
-            Self::StaleGeneration { .. } => {
-                formatter.write_str("the recording completion belongs to a stale session")
-            }
-            Self::StaleSequence { .. } => {
-                formatter.write_str("the recording completion has a stale sequence")
-            }
-            Self::MissingPending => formatter.write_str("no recording command is pending"),
-            Self::MissingFrozenContext => {
-                formatter.write_str("the frozen recording context is missing")
-            }
-            Self::ContextInvalidated(_) => {
-                formatter.write_str("the frozen recording context was invalidated")
-            }
+            Self::AlreadyPending { .. } => true,
+            Self::EmptyDestination
+            | Self::InvalidDestination
+            | Self::InvalidPhase { .. }
+            | Self::StaleGeneration { .. }
+            | Self::StaleSequence { .. }
+            | Self::MissingPending
+            | Self::MissingFrozenContext
+            | Self::ContextInvalidated(_) => false,
         }
     }
 }
-
-impl std::error::Error for RecordingError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextInvalidation {

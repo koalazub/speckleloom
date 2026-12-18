@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::fmt;
 
 use capture_protocol_core::{CommandKind, CommonMessage, Source};
 use serde::{Deserialize, Serialize};
@@ -7,10 +6,10 @@ use sha2::{Digest, Sha256};
 use supervisor_core::{
     BeginCleanupReply, BrokerCompletion, BrokerDiagnostic, BrokerExit, BrokerFrameReader,
     BrokerOwner, BrokerOwnerEffect, BrokerOwnerError, BrokerOwnerEvent, BrokerReply, BrokerRequest,
-    CleanupEffect, CleanupEvent, CleanupOwner, CleanupPolicy, CleanupStage, ControlPipeCore,
-    ControlWriteFault, ExitStatus, FrameDecoder, PRODUCTION_BROKER_POLICY, Pid, ProcessEvent,
-    ProcessExit, ProcessPhase, ProcessTable, Signal, StartViewerReply, StopViewerReply,
-    SupervisorWake, ViewerStatusReply, ViewerToken, WakeSet, WriteProgress,
+    CleanupEffect, CleanupEvent, CleanupOwner, CleanupPhase, CleanupPolicy, CleanupStage,
+    ControlPipeCore, ControlWriteFault, ExitStatus, FrameDecoder, PRODUCTION_BROKER_POLICY, Pid,
+    ProcessEvent, ProcessExit, ProcessPhase, ProcessTable, Signal, StartViewerReply,
+    StopViewerReply, SupervisorWake, ViewerStatusReply, ViewerToken, WakeSet, WriteProgress,
 };
 
 use crate::clock::{SimClock, SimTime, WakeAt};
@@ -141,94 +140,66 @@ impl SupervisorOutcome {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SupervisorOracleError {
+    #[error("accepted command {0} has no typed result")]
     UnresolvedCommand(u64),
+    #[error("process {0} was not reaped")]
     LeakedProcess(Pid),
+    #[error("stdout queue {queued} bytes (peak {peak}) exceeds actual bound {notional}")]
     QueueOverBound {
         queued: usize,
         notional: usize,
         peak: usize,
     },
+    #[error("stderr retained {0} bytes exceeds limit")]
     StderrOverBound(usize),
-    FrameInvariant {
-        detail: String,
-    },
+    #[error("cleanup ended in non-terminal stage {}", .0.label())]
     CleanupNotTerminal(CleanupStage),
+    #[error("process {pid} ended in {}", .phase.label())]
     InvalidProcessPhase {
         pid: Pid,
         phase: ProcessPhase,
     },
+    #[error("trace has {0} records above limit {TRACE_LIMIT}")]
     TraceOverBound(usize),
+    #[error("stale completion was committed")]
     StaleCompletionCommitted,
+    #[error("wake signals {signals}, takes {takes}, notifications {notifications} inconsistent")]
     NotificationInconsistent {
         signals: u64,
         takes: u64,
         notifications: u64,
     },
-    KernelInit,
-    BrokerOwner(BrokerOwnerError),
-    BrokerKernel(KernelError),
-    BrokerInvariant {
-        detail: String,
+    #[error("simulation kernel configuration is invalid: {0}")]
+    KernelInit(#[source] KernelError),
+    #[error("simulation kernel error: {0}")]
+    Kernel(#[source] KernelError),
+    #[error("cleanup broker error: {0}")]
+    BrokerOwner(#[source] BrokerOwnerError),
+    #[error("cleanup broker kernel error: {0}")]
+    BrokerKernel(#[source] KernelError),
+    #[error("cleanup broker reply codec mismatch: {}", .reply.describe())]
+    BrokerReplyCodecMismatch { reply: BrokerReply },
+    #[error("missing cleanup broker script step {index}")]
+    MissingBrokerScriptStep { index: usize },
+    #[error("supervisor fault {} is not a cleanup broker fault", .fault.name())]
+    UnexpectedBrokerFault { fault: SupervisorFault },
+    #[error(
+        "cleanup broker did not reach completion (phase={phase:?}, reaped={reaped}, stages={stages:?})"
+    )]
+    MissingBrokerCompletion {
+        phase: CleanupPhase,
+        reaped: usize,
+        stages: Vec<CleanupStage>,
     },
 }
 
-impl fmt::Display for SupervisorOracleError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnresolvedCommand(sequence) => {
-                write!(formatter, "accepted command {sequence} has no typed result")
-            }
-            Self::LeakedProcess(pid) => write!(formatter, "process {pid} was not reaped"),
-            Self::QueueOverBound {
-                queued,
-                notional,
-                peak,
-            } => write!(
-                formatter,
-                "stdout queue {queued} bytes (peak {peak}) exceeds actual bound {notional}"
-            ),
-            Self::StderrOverBound(bytes) => {
-                write!(formatter, "stderr retained {bytes} bytes exceeds limit")
-            }
-            Self::FrameInvariant { detail } => write!(formatter, "framing invariant: {detail}"),
-            Self::CleanupNotTerminal(stage) => {
-                write!(
-                    formatter,
-                    "cleanup ended in non-terminal stage {}",
-                    stage.label()
-                )
-            }
-            Self::InvalidProcessPhase { pid, phase } => {
-                write!(formatter, "process {pid} ended in {}", phase.label())
-            }
-            Self::TraceOverBound(records) => {
-                write!(
-                    formatter,
-                    "trace has {records} records above limit {TRACE_LIMIT}"
-                )
-            }
-            Self::StaleCompletionCommitted => formatter.write_str("stale completion was committed"),
-            Self::NotificationInconsistent {
-                signals,
-                takes,
-                notifications,
-            } => write!(
-                formatter,
-                "wake signals {signals}, takes {takes}, notifications {notifications} inconsistent"
-            ),
-            Self::KernelInit => formatter.write_str("simulation kernel configuration is invalid"),
-            Self::BrokerOwner(error) => write!(formatter, "cleanup broker error: {error}"),
-            Self::BrokerKernel(error) => write!(formatter, "cleanup broker kernel error: {error}"),
-            Self::BrokerInvariant { detail } => {
-                write!(formatter, "cleanup broker invariant: {detail}")
-            }
-        }
+impl SupervisorOracleError {
+    pub const fn is_retryable(&self) -> bool {
+        false
     }
 }
-
-impl std::error::Error for SupervisorOracleError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupervisorEvent {
@@ -399,10 +370,7 @@ pub(crate) struct SupervisorMachine {
 impl SupervisorMachine {
     fn new(spec: SupervisorSpec) -> Result<Self, SupervisorOracleError> {
         let clock = SimClock::new(SimTime::ZERO);
-        let kernel = match SimKernel::new(clock, 128) {
-            Ok(kernel) => kernel,
-            Err(_) => return Err(SupervisorOracleError::KernelInit),
-        };
+        let kernel = SimKernel::new(clock, 128).map_err(SupervisorOracleError::KernelInit)?;
         let cleanup = CleanupOwner::new(spec.policy);
         let stale_prefix = matches!(spec.fault, SupervisorFault::StaleReply);
         let rng = RngStream::new(spec.seed, RngDomain::Supervisor, WORKER, 0).generator();
@@ -955,8 +923,18 @@ impl SupervisorMachine {
             }
             let kind = CommandKind::Shutdown;
             self.accept_command(kind);
-            let bytes =
-                capture_protocol_core::encode_command(kind, "", 0).unwrap_or_else(|_| Vec::new());
+            let bytes = match capture_protocol_core::encode_command(kind, "", 0) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.protocol_error =
+                        Some(format!("shutdown command encoding failed: {error}"));
+                    self.protocol_failures = self.protocol_failures.saturating_add(1);
+                    self.resolve_command(kind, Err(ControlWriteFault::WriteZero));
+                    self.trace("shutdown_encode_failed", error.to_string());
+                    self.schedule_cleanup_deadline();
+                    return;
+                }
+            };
             let shutdown_now = self.now_ns();
             match self.control.enqueue(&bytes, shutdown_now) {
                 Ok(()) => {
@@ -1003,9 +981,16 @@ impl SupervisorMachine {
         if let Some(pgid) = self.pgid {
             let members = self.table.terminate_group(pgid, Signal::Kill);
             self.trace("group_kill", format!("{}members", members.len()));
-            let reaped = self.table.reap_all_exited().unwrap_or_default();
-            for (pid, status) in reaped {
-                self.trace("reaped", format!("{pid}:{}", exit_label(status)));
+            match self.table.reap_all_exited() {
+                Ok(reaped) => {
+                    for (pid, status) in reaped {
+                        self.trace("reaped", format!("{pid}:{}", exit_label(status)));
+                    }
+                }
+                Err(error) => {
+                    self.cleanup_effects.push(format!("reap_error:{error}"));
+                    self.trace("reap_error", error.to_string());
+                }
             }
         }
         self.fail_unresolved_commands();
@@ -1325,7 +1310,7 @@ impl SupervisorMachine {
         let wake = match self.kernel.pop_next() {
             Ok(Some(wake)) => wake,
             Ok(None) => return Ok(false),
-            Err(_) => return Ok(false),
+            Err(error) => return Err(SupervisorOracleError::Kernel(error)),
         };
         self.steps = self.steps.saturating_add(1);
         if self.steps > MAX_STEPS {
@@ -1537,9 +1522,9 @@ impl SupervisorRuntime {
         }
     }
 
-    pub(crate) fn finish(self) -> SupervisorReport {
+    pub(crate) fn finish(self) -> Result<SupervisorReport, SupervisorOracleError> {
         match self {
-            Self::Process(machine) => machine.finish(),
+            Self::Process(machine) => Ok(machine.finish()),
             Self::Broker(machine) => machine.finish(),
         }
     }
@@ -1554,7 +1539,7 @@ pub fn run_supervisor_simulation(
             break;
         }
     }
-    let report = machine.finish();
+    let report = machine.finish()?;
     report.verify()?;
     Ok(report)
 }
@@ -1568,7 +1553,7 @@ pub fn run_cleanup_broker_simulation(
             break;
         }
     }
-    let report = machine.finish();
+    let report = machine.finish()?;
     report.verify()?;
     Ok(report)
 }
@@ -1890,9 +1875,7 @@ fn broker_scenario(fault: SupervisorFault) -> Result<BrokerScenarioPlan, Supervi
             ];
         }
         _ => {
-            return Err(SupervisorOracleError::BrokerInvariant {
-                detail: format!("{} is not a cleanup broker fault", fault.name()),
-            });
+            return Err(SupervisorOracleError::UnexpectedBrokerFault { fault });
         }
     }
     plan.script.sort_by_key(|step| step.at_ns);
@@ -1939,6 +1922,9 @@ pub(crate) struct BrokerCleanupMachine {
     protocol_failures: u64,
     completion: Option<BrokerCompletion>,
     completed_at_ns: Option<u64>,
+    worker_reaped: bool,
+    viewer_reaped_count: usize,
+    cleanup_stages: Vec<CleanupStage>,
     steps: u32,
     complete: bool,
 }
@@ -1946,10 +1932,7 @@ pub(crate) struct BrokerCleanupMachine {
 impl BrokerCleanupMachine {
     fn prepare(spec: SupervisorSpec) -> Result<Self, SupervisorOracleError> {
         let clock = SimClock::new(SimTime::ZERO);
-        let mut kernel = match SimKernel::new(clock, 64) {
-            Ok(kernel) => kernel,
-            Err(_) => return Err(SupervisorOracleError::KernelInit),
-        };
+        let mut kernel = SimKernel::new(clock, 64).map_err(SupervisorOracleError::KernelInit)?;
         let mut rng =
             RngStream::new(spec.seed, RngDomain::Supervisor, ActorId::new(901), 0).generator();
         let plan = broker_scenario(spec.fault)?;
@@ -1997,6 +1980,9 @@ impl BrokerCleanupMachine {
             protocol_failures: 0,
             completion: None,
             completed_at_ns: None,
+            worker_reaped: false,
+            viewer_reaped_count: 0,
+            cleanup_stages: vec![CleanupStage::Idle],
             steps: 0,
             complete: false,
         };
@@ -2010,6 +1996,26 @@ impl BrokerCleanupMachine {
         );
         machine.refresh_deadline()?;
         Ok(machine)
+    }
+
+    fn record_cleanup_stage(&mut self) {
+        let stage = match self.completion {
+            Some(completion) if completion.forced => CleanupStage::TimedOut,
+            Some(_) => CleanupStage::Complete,
+            None => match self.core.phase() {
+                CleanupPhase::Running => CleanupStage::Idle,
+                CleanupPhase::Stopping { .. } => CleanupStage::Reaping,
+                CleanupPhase::Failed { .. } => CleanupStage::TimedOut,
+            },
+        };
+        if self.cleanup_stages.last() != Some(&stage) {
+            self.cleanup_stages.push(stage);
+        }
+    }
+
+    fn reaped_count(&self) -> usize {
+        let worker = if self.worker_reaped { 1 } else { 0 };
+        worker.saturating_add(self.viewer_reaped_count)
     }
 
     fn now_ns(&self) -> u64 {
@@ -2091,6 +2097,7 @@ impl BrokerCleanupMachine {
                 );
                 self.completion = Some(completion);
             }
+            self.record_cleanup_stage();
             self.mark_complete();
             return Ok(());
         }
@@ -2169,6 +2176,7 @@ impl BrokerCleanupMachine {
             .core
             .apply(event, now_ns, |_| false)
             .map_err(broker_error)?;
+        self.record_cleanup_stage();
         self.apply_effects(effects)
     }
 
@@ -2195,9 +2203,7 @@ impl BrokerCleanupMachine {
                     BrokerReply::StopViewer(inner) => StopViewerReply::decode(&bytes) == inner,
                 };
                 if !codec_valid {
-                    return Err(SupervisorOracleError::BrokerInvariant {
-                        detail: format!("reply codec mismatch {}", reply.describe()),
-                    });
+                    return Err(SupervisorOracleError::BrokerReplyCodecMismatch { reply });
                 }
                 let description = reply.describe();
                 self.trace("reply", description.clone());
@@ -2217,6 +2223,9 @@ impl BrokerCleanupMachine {
                 let message = diagnostic.to_string();
                 self.trace("diagnostic", message.clone());
                 self.cleanup_effects.push(format!("diagnostic:{message}"));
+                if matches!(diagnostic, BrokerDiagnostic::ViewerReaped { .. }) {
+                    self.viewer_reaped_count = self.viewer_reaped_count.saturating_add(1);
+                }
                 if matches!(diagnostic, BrokerDiagnostic::UnknownOperation(_)) {
                     self.protocol_failures = self.protocol_failures.saturating_add(1);
                 }
@@ -2279,9 +2288,7 @@ impl BrokerCleanupMachine {
 
     fn handle_script(&mut self, index: usize) -> Result<(), SupervisorOracleError> {
         let Some(step) = self.script.get(index).cloned() else {
-            return Err(SupervisorOracleError::BrokerInvariant {
-                detail: format!("missing script step {index}"),
-            });
+            return Err(SupervisorOracleError::MissingBrokerScriptStep { index });
         };
         match step.action {
             BrokerScriptAction::Request(request) => {
@@ -2401,6 +2408,7 @@ impl BrokerCleanupMachine {
                 |_| false,
             )
             .map_err(broker_error)?;
+        self.record_cleanup_stage();
         self.viewer_os_present = true;
         self.viewer_spawn_count = self.viewer_spawn_count.saturating_add(1);
         self.apply_effects(effects)
@@ -2423,6 +2431,7 @@ impl BrokerCleanupMachine {
                 |_| false,
             )
             .map_err(broker_error)?;
+        self.record_cleanup_stage();
         self.apply_effects(effects)
     }
 
@@ -2443,6 +2452,10 @@ impl BrokerCleanupMachine {
                 |_| false,
             )
             .map_err(broker_error)?;
+        if self.core.worker_is_exited() {
+            self.worker_reaped = true;
+        }
+        self.record_cleanup_stage();
         self.apply_effects(effects)
     }
 
@@ -2512,12 +2525,19 @@ impl BrokerCleanupMachine {
         Ok(true)
     }
 
-    fn finish(self) -> SupervisorReport {
-        let outcome = match self.completion.map(|completion| completion.exit) {
-            Some(BrokerExit::Success) => SupervisorOutcome::Completed,
-            Some(BrokerExit::Failure) => SupervisorOutcome::ControlFailed,
-            Some(BrokerExit::Forced) => SupervisorOutcome::Escalated,
-            None => SupervisorOutcome::Crashed,
+    fn finish(mut self) -> Result<SupervisorReport, SupervisorOracleError> {
+        self.record_cleanup_stage();
+        let Some(completion) = self.completion else {
+            return Err(SupervisorOracleError::MissingBrokerCompletion {
+                phase: self.core.phase(),
+                reaped: self.reaped_count(),
+                stages: self.cleanup_stages,
+            });
+        };
+        let outcome = match completion.exit {
+            BrokerExit::Success => SupervisorOutcome::Completed,
+            BrokerExit::Failure => SupervisorOutcome::ControlFailed,
+            BrokerExit::Forced => SupervisorOutcome::Escalated,
         };
         let trace_bytes = self.trace.join("\n").into_bytes();
         let trace_hash = hash_hex(&trace_bytes);
@@ -2526,15 +2546,10 @@ impl BrokerCleanupMachine {
         output.push(b'\n');
         output.extend_from_slice(&trace_bytes);
         let output_hash = hash_hex(&output);
-        let terminal_stage = if outcome == SupervisorOutcome::Escalated {
-            CleanupStage::TimedOut
-        } else {
-            CleanupStage::Complete
-        };
-        let cleanup_stages = vec![CleanupStage::Idle, terminal_stage];
+        let process_reaped = self.reaped_count();
         let virtual_time_ns = self.completed_at_ns.unwrap_or_else(|| self.now_ns());
-        let process_reaped = 1_usize.saturating_add(self.viewer_spawn_count as usize);
-        SupervisorReport {
+        let cleanup_stages = self.cleanup_stages;
+        Ok(SupervisorReport {
             seed: self.spec.seed,
             fault: self.spec.fault,
             outcome,
@@ -2561,7 +2576,7 @@ impl BrokerCleanupMachine {
             poisoned: false,
             slow_consumer_latched: false,
             session_errors: Vec::new(),
-        }
+        })
     }
 }
 
@@ -2582,13 +2597,22 @@ mod tests {
     use super::*;
     use supervisor_core::{CleanupError, ControlPipeCore, FramingFault, WriteProgress};
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn expect_err<T, E>(result: Result<T, E>, context: &str) -> Result<E, String> {
+        match result {
+            Ok(_) => Err(format!("expected {context}")),
+            Err(error) => Ok(error),
+        }
+    }
+
     #[test]
-    fn fault_matrix_is_deterministic_and_invariant_clean() {
+    fn fault_matrix_is_deterministic_and_invariant_clean() -> TestResult {
         for fault in SupervisorFault::ALL {
             for seed in 1..=4 {
                 let spec = SupervisorSpec::new(seed, fault);
-                let first = run_supervisor_simulation(&spec).unwrap();
-                let second = run_supervisor_simulation(&spec).unwrap();
+                let first = run_supervisor_simulation(&spec)?;
+                let second = run_supervisor_simulation(&spec)?;
                 assert_eq!(first.trace_hash, second.trace_hash, "{fault:?} seed {seed}");
                 assert_eq!(
                     first.output_hash, second.output_hash,
@@ -2613,22 +2637,22 @@ mod tests {
                 assert!(first.steps > 0);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn seeded_schedule_state_and_stepping_are_deterministic() {
+    fn seeded_schedule_state_and_stepping_are_deterministic() -> TestResult {
         let first =
-            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::Baseline)).unwrap();
+            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::Baseline))?;
         let second =
-            run_supervisor_simulation(&SupervisorSpec::new(2, SupervisorFault::Baseline)).unwrap();
+            run_supervisor_simulation(&SupervisorSpec::new(2, SupervisorFault::Baseline))?;
         assert_eq!(first.outcome, SupervisorOutcome::Completed);
         assert_eq!(second.outcome, SupervisorOutcome::Completed);
         assert_ne!(first.commands, second.commands);
         let mut seen = std::collections::BTreeSet::new();
         for seed in 1..=8 {
             let report =
-                run_supervisor_simulation(&SupervisorSpec::new(seed, SupervisorFault::Baseline))
-                    .unwrap();
+                run_supervisor_simulation(&SupervisorSpec::new(seed, SupervisorFault::Baseline))?;
             let command_order = report
                 .commands
                 .iter()
@@ -2640,51 +2664,50 @@ mod tests {
         assert!(seen.len() > 1);
 
         let spec = SupervisorSpec::new(7, SupervisorFault::StaleReply);
-        let mut machine = SupervisorMachine::prepare(spec).unwrap();
+        let mut machine = SupervisorMachine::prepare(spec)?;
         let mut stepped = 0_u32;
         while !machine.is_complete() {
             assert!(machine.next_wake_deadline_ns().is_some());
-            if !machine.step_one().unwrap() {
+            if !machine.step_one()? {
                 break;
             }
             stepped = stepped.saturating_add(1);
         }
         let report = machine.finish();
-        report.verify().unwrap();
+        report.verify()?;
         assert_eq!(report.steps, stepped);
+        Ok(())
     }
 
     #[test]
-    fn seeded_runs_replay_exact_trace_and_output() {
+    fn seeded_runs_replay_exact_trace_and_output() -> TestResult {
         let spec = SupervisorSpec::new(77, SupervisorFault::StaleReply);
-        let first = run_supervisor_simulation(&spec).unwrap();
-        let replay = run_supervisor_simulation(&spec).unwrap();
+        let first = run_supervisor_simulation(&spec)?;
+        let replay = run_supervisor_simulation(&spec)?;
         assert_eq!(first.trace_hash, replay.trace_hash);
         assert_eq!(first.output_hash, replay.output_hash);
         assert_eq!(first.stale_rejections, 1);
         assert_eq!(first.duplicate_rejections, 1);
         assert_eq!(first.outcome, SupervisorOutcome::Completed);
         assert!(first.cleanup_escalations == 0);
+        Ok(())
     }
 
     #[test]
-    fn crash_signal_and_hang_end_in_typed_outcomes() {
-        let crash = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildCrash))
-            .unwrap();
+    fn crash_signal_and_hang_end_in_typed_outcomes() -> TestResult {
+        let crash = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildCrash))?;
         assert_eq!(crash.outcome, SupervisorOutcome::Crashed);
         assert_eq!(crash.cleanup_escalations, 0);
         let signal =
-            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildSignal))
-                .unwrap();
+            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildSignal))?;
         assert_eq!(signal.outcome, SupervisorOutcome::Signaled);
         let hang =
-            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildHang)).unwrap();
+            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildHang))?;
         assert_eq!(hang.outcome, SupervisorOutcome::Escalated);
         assert_eq!(hang.cleanup_escalations, 1);
         assert!(hang.virtual_time_ns >= DEFAULT_GRACEFUL_NS);
         let escalation =
-            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::CleanupEscalation))
-                .unwrap();
+            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::CleanupEscalation))?;
         assert_eq!(escalation.outcome, SupervisorOutcome::Escalated);
         assert_eq!(escalation.cleanup_escalations, 2);
         assert!(escalation.virtual_time_ns >= DEFAULT_GRACEFUL_NS + DEFAULT_INTERRUPT_NS);
@@ -2696,13 +2719,13 @@ mod tests {
                 .count(),
             2
         );
+        Ok(())
     }
 
     #[test]
-    fn grandchild_is_reaped_and_protocol_faults_surface() {
+    fn grandchild_is_reaped_and_protocol_faults_surface() -> TestResult {
         let grandchild =
-            run_supervisor_simulation(&SupervisorSpec::new(3, SupervisorFault::GrandchildLeak))
-                .unwrap();
+            run_supervisor_simulation(&SupervisorSpec::new(3, SupervisorFault::GrandchildLeak))?;
         assert_eq!(grandchild.outcome, SupervisorOutcome::Completed);
         assert!(grandchild.process_reaped >= 2);
         assert!(
@@ -2716,7 +2739,7 @@ mod tests {
             SupervisorFault::OversizedFrame,
             SupervisorFault::MalformedFrame,
         ] {
-            let report = run_supervisor_simulation(&SupervisorSpec::new(9, fault)).unwrap();
+            let report = run_supervisor_simulation(&SupervisorSpec::new(9, fault))?;
             assert_eq!(
                 report.outcome,
                 SupervisorOutcome::ProtocolFailed,
@@ -2730,13 +2753,13 @@ mod tests {
                     .all(|command| command.result.is_some())
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn control_and_poison_faults_are_typed() {
+    fn control_and_poison_faults_are_typed() -> TestResult {
         let stalled =
-            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::StalledControl))
-                .unwrap();
+            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::StalledControl))?;
         assert_eq!(stalled.outcome, SupervisorOutcome::ControlFailed);
         assert!(
             stalled
@@ -2745,8 +2768,7 @@ mod tests {
                 .any(|entry| entry.contains("control_timeout"))
         );
         let broken =
-            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::BrokenPipe))
-                .unwrap();
+            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::BrokenPipe))?;
         assert_eq!(broken.outcome, SupervisorOutcome::ControlFailed);
         assert!(
             broken
@@ -2755,45 +2777,49 @@ mod tests {
                 .any(|command| matches!(command.result, Some(Err(ControlWriteFault::BrokenPipe))))
         );
         let poisoned =
-            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::PoisonedLock))
-                .unwrap();
+            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::PoisonedLock))?;
         assert_eq!(poisoned.outcome, SupervisorOutcome::Quarantined);
         assert!(poisoned.poisoned);
         let slow =
-            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::SlowConsumer))
-                .unwrap();
+            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::SlowConsumer))?;
         assert!(slow.stdout_rejected_bytes > 0);
         assert!(slow.stdout_peak_bytes <= STDOUT_CAPACITY);
+        Ok(())
     }
 
     #[test]
-    fn framing_handles_partial_multiple_and_faults() {
-        let ready =
-            capture_protocol_core::encode_session_ready(Source::Synthetic, None, 0).unwrap();
-        let finished = capture_protocol_core::encode_session_finished(3, 0.25, None).unwrap();
+    fn framing_handles_partial_multiple_and_faults() -> TestResult {
+        let ready = capture_protocol_core::encode_session_ready(Source::Synthetic, None, 0)?;
+        let finished = capture_protocol_core::encode_session_finished(3, 0.25, None)?;
         let mut decoder =
             FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
         let mut combined = ready.clone();
         combined.extend_from_slice(&finished);
         let mut messages = Vec::new();
-        decoder.feed(&combined[..2], &mut messages).unwrap();
+        let prefix = combined.get(..2).ok_or("combined prefix")?;
+        decoder.feed(prefix, &mut messages)?;
         assert!(messages.is_empty());
-        decoder
-            .feed(&combined[2..ready.len() + 3], &mut messages)
-            .unwrap();
+        let middle_end = ready.len().checked_add(3).ok_or("middle boundary")?;
+        let middle = combined.get(2..middle_end).ok_or("combined middle")?;
+        decoder.feed(middle, &mut messages)?;
         assert_eq!(messages.len(), 1);
-        assert!(matches!(messages[0], CommonMessage::Ready { .. }));
-        decoder
-            .feed(&combined[ready.len() + 3..], &mut messages)
-            .unwrap();
+        assert!(matches!(
+            messages.first().ok_or("first message")?,
+            CommonMessage::Ready { .. }
+        ));
+        let suffix = combined.get(middle_end..).ok_or("combined suffix")?;
+        decoder.feed(suffix, &mut messages)?;
         assert_eq!(messages.len(), 2);
-        assert!(matches!(messages[1], CommonMessage::Finished { .. }));
+        assert!(matches!(
+            messages.get(1).ok_or("second message")?,
+            CommonMessage::Finished { .. }
+        ));
         assert_eq!(decoder.decoded_frames(), 2);
-        decoder.finish().unwrap();
+        decoder.finish()?;
 
         let mut truncated =
             FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
-        truncated.feed(&[1, 0, 0], &mut messages).unwrap();
+        truncated.feed(&[1, 0, 0], &mut messages)?;
         assert_eq!(
             truncated.finish(),
             Err(FramingFault::Trail { remaining: 3 })
@@ -2801,9 +2827,10 @@ mod tests {
 
         let mut oversized =
             FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
-        let fault = oversized
-            .feed(&[0xff, 0xff, 0xff, 0xff], &mut messages)
-            .unwrap_err();
+        let fault = expect_err(
+            oversized.feed(&[0xff, 0xff, 0xff, 0xff], &mut messages),
+            "oversized frame",
+        )?;
         assert!(matches!(
             fault,
             FramingFault::Protocol(capture_protocol_core::ProtocolError::TooLarge)
@@ -2813,17 +2840,21 @@ mod tests {
             FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
         let mut packet = vec![8, 0, 0, 0];
         packet.extend_from_slice(&[0u8; 8]);
-        let fault = malformed.feed(&packet, &mut messages).unwrap_err();
+        let fault = expect_err(
+            malformed.feed(&packet, &mut messages),
+            "malformed frame",
+        )?;
         assert!(matches!(
             fault,
             FramingFault::Protocol(capture_protocol_core::ProtocolError::InvalidFlatbuffer(_))
         ));
+        Ok(())
     }
 
     #[test]
-    fn control_pipe_partial_write_and_timeout_close_stream() {
+    fn control_pipe_partial_write_and_timeout_close_stream() -> TestResult {
         let mut pipe = ControlPipeCore::new(100, 64, 64);
-        pipe.enqueue(b"abcdefghij", 10).unwrap();
+        pipe.enqueue(b"abcdefghij", 10)?;
         assert_eq!(pipe.deadline_ns(), Some(110));
         assert_eq!(
             pipe.poll_write(4, 10),
@@ -2850,7 +2881,7 @@ mod tests {
             })
         );
 
-        pipe.enqueue(b"stalled", 50).unwrap();
+        pipe.enqueue(b"stalled", 50)?;
         assert_eq!(
             pipe.poll_write(0, 149),
             Ok(WriteProgress::WouldBlock { remaining: 7 })
@@ -2862,6 +2893,7 @@ mod tests {
         let mut broken = ControlPipeCore::new(100, 64, 64);
         broken.peer_closed();
         assert_eq!(broken.enqueue(b"x", 0), Err(ControlWriteFault::BrokenPipe));
+        Ok(())
     }
 
     #[test]
@@ -2913,10 +2945,10 @@ mod tests {
     }
 
     #[test]
-    fn process_table_enforces_transitions_and_group_signals() {
+    fn process_table_enforces_transitions_and_group_signals() -> TestResult {
         let mut table = ProcessTable::new();
-        let worker = table.spawn(1).unwrap();
-        let child = table.spawn_descendant(worker, 1).unwrap();
+        let worker = table.spawn(1)?;
+        let child = table.spawn_descendant(worker, 1)?;
         assert_eq!(
             table.transition(worker, ProcessEvent::Exec),
             Ok(ProcessPhase::Running)
@@ -2930,35 +2962,35 @@ mod tests {
             table.transition(worker, ProcessEvent::Exit(ExitStatus::Code(0))),
             Ok(ProcessPhase::Exited(ExitStatus::Code(0)))
         );
-        let reaped = table.reap(worker).unwrap();
+        let reaped = table.reap(worker)?;
         assert_eq!(reaped, ExitStatus::Code(0));
         assert!(table.transition(worker, ProcessEvent::Reap).is_err());
         let killed = table.terminate_group(worker, Signal::Kill);
         assert_eq!(killed, vec![child]);
         assert_eq!(
-            table.record(child).unwrap().phase,
+            table.record(child).ok_or("child record")?.phase,
             ProcessPhase::Exited(ExitStatus::Signal(Signal::Kill))
         );
-        let reaped_all = table.reap_all_exited().unwrap();
+        let reaped_all = table.reap_all_exited()?;
         assert_eq!(reaped_all.len(), 1);
         assert!(table.unreaped_pids().is_empty());
+        Ok(())
     }
 
-    fn broker_trace_time(report: &SupervisorReport, needle: &str) -> u64 {
-        report
+    fn broker_trace_time(
+        report: &SupervisorReport,
+        needle: &str,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
+        let entry = report
             .trace
             .iter()
-            .find_map(|entry| {
-                if entry.contains(needle) {
-                    entry
-                        .split('|')
-                        .next()
-                        .and_then(|raw| raw.parse::<u64>().ok())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| panic!("missing broker trace {needle}: {:?}", report.trace))
+            .find(|entry| entry.contains(needle))
+            .ok_or_else(|| format!("missing broker trace {needle}: {:?}", report.trace))?;
+        let raw = entry
+            .split('|')
+            .next()
+            .ok_or_else(|| format!("missing broker trace timestamp for {needle}"))?;
+        Ok(raw.parse::<u64>()?)
     }
 
     fn broker_effect_count(report: &SupervisorReport, expected: &str) -> usize {
@@ -2970,7 +3002,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_broker_fault_matrix_replays_exact_hashes_and_bounds() {
+    fn cleanup_broker_fault_matrix_replays_exact_hashes_and_bounds() -> TestResult {
         let cases = [
             (
                 SupervisorFault::CleanupBrokerGraceful,
@@ -3002,8 +3034,8 @@ mod tests {
             let mut hashes = std::collections::BTreeSet::new();
             for seed in 1..=4 {
                 let spec = SupervisorSpec::new(seed, fault);
-                let first = run_cleanup_broker_simulation(&spec).unwrap();
-                let second = run_cleanup_broker_simulation(&spec).unwrap();
+                let first = run_cleanup_broker_simulation(&spec)?;
+                let second = run_cleanup_broker_simulation(&spec)?;
                 assert_eq!(first.trace_hash, second.trace_hash, "{fault:?} seed {seed}");
                 assert_eq!(
                     first.output_hash, second.output_hash,
@@ -3033,7 +3065,7 @@ mod tests {
                         .any(|entry| entry.contains("|completion|exit=")),
                     "{fault:?} seed {seed}"
                 );
-                first.verify().unwrap();
+                first.verify()?;
                 hashes.insert(first.trace_hash.clone());
             }
             assert!(
@@ -3041,15 +3073,15 @@ mod tests {
                 "{fault:?} produced one trace hash across seeds"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn cleanup_broker_graceful_tokens_duplicate_rejection_and_partial_frames() {
+    fn cleanup_broker_graceful_tokens_duplicate_rejection_and_partial_frames() -> TestResult {
         let report = run_cleanup_broker_simulation(&SupervisorSpec::new(
             9,
             SupervisorFault::CleanupBrokerGraceful,
-        ))
-        .unwrap();
+        ))?;
         assert_eq!(report.outcome, SupervisorOutcome::Completed);
         assert_eq!(report.cleanup_escalations, 0);
         assert_eq!(report.protocol_failures, 1);
@@ -3060,12 +3092,12 @@ mod tests {
             .cleanup_effects
             .iter()
             .find(|effect| effect.starts_with("reply:start_viewer:started:token=1:port="))
-            .unwrap();
+            .ok_or("first viewer start effect")?;
         let started_two = report
             .cleanup_effects
             .iter()
             .find(|effect| effect.starts_with("reply:start_viewer:started:token=2:port="))
-            .unwrap();
+            .ok_or("second viewer start effect")?;
         assert!(!started_one.ends_with("port=0"));
         assert!(!started_two.ends_with("port=0"));
         assert_ne!(started_one, started_two);
@@ -3130,16 +3162,16 @@ mod tests {
                 .iter()
                 .any(|entry| entry.contains("|broker_frame|"))
         );
-        report.verify().unwrap();
+        report.verify()?;
+        Ok(())
     }
 
     #[test]
-    fn cleanup_broker_forced_ignored_interrupt_and_out_of_order_stop_rejection() {
+    fn cleanup_broker_forced_ignored_interrupt_and_out_of_order_stop_rejection() -> TestResult {
         let report = run_cleanup_broker_simulation(&SupervisorSpec::new(
             3,
             SupervisorFault::CleanupBrokerForced,
-        ))
-        .unwrap();
+        ))?;
         assert_eq!(report.outcome, SupervisorOutcome::Escalated);
         assert_eq!(report.cleanup_escalations, 1);
         assert_eq!(broker_effect_count(&report, "viewer_interrupt_ignored"), 0);
@@ -3180,15 +3212,15 @@ mod tests {
             .cleanup_effects
             .iter()
             .position(|effect| effect == "reply:viewer_status:running")
-            .unwrap();
+            .ok_or("viewer status response")?;
         let stop_rejected_index = report
             .cleanup_effects
             .iter()
             .position(|effect| effect == "reply:stop_viewer:rejected")
-            .unwrap();
+            .ok_or("stop viewer rejection")?;
         assert!(running_index < stop_rejected_index);
-        let kill_time = broker_trace_time(&report, "|kill_viewer|");
-        let worker_exit_time = broker_trace_time(&report, "|worker_exit|");
+        let kill_time = broker_trace_time(&report, "|kill_viewer|")?;
+        let worker_exit_time = broker_trace_time(&report, "|worker_exit|")?;
         assert!(kill_time < worker_exit_time);
         assert!(
             !report
@@ -3198,16 +3230,16 @@ mod tests {
         );
         assert!(report.virtual_time_ns >= 620_000_000);
         assert!(report.virtual_time_ns < 1_000_000_000);
-        report.verify().unwrap();
+        report.verify()?;
+        Ok(())
     }
 
     #[test]
-    fn cleanup_broker_watchdog_escalates_before_deadline() {
+    fn cleanup_broker_watchdog_escalates_before_deadline() -> TestResult {
         let report = run_cleanup_broker_simulation(&SupervisorSpec::new(
             7,
             SupervisorFault::CleanupBrokerWatchdog,
-        ))
-        .unwrap();
+        ))?;
         assert_eq!(report.outcome, SupervisorOutcome::Escalated);
         assert_eq!(report.cleanup_escalations, 2);
         assert!(
@@ -3232,19 +3264,19 @@ mod tests {
                 .cleanup_effects
                 .contains(&"diagnostic:owned viewer reaped; pid=300; forced=true".to_owned())
         );
-        let signal_time = broker_trace_time(&report, "|signal|SIGUSR1");
+        let signal_time = broker_trace_time(&report, "|signal|SIGUSR1")?;
         assert!(signal_time >= 120_000_000);
         assert!(report.virtual_time_ns < 250_000_000);
-        report.verify().unwrap();
+        report.verify()?;
+        Ok(())
     }
 
     #[test]
-    fn cleanup_broker_control_stall_triggers_cleanup_deadline_paths() {
+    fn cleanup_broker_control_stall_triggers_cleanup_deadline_paths() -> TestResult {
         let report = run_cleanup_broker_simulation(&SupervisorSpec::new(
             5,
             SupervisorFault::CleanupBrokerControlStall,
-        ))
-        .unwrap();
+        ))?;
         assert_eq!(report.outcome, SupervisorOutcome::Escalated);
         assert_eq!(report.cleanup_escalations, 2);
         assert_eq!(broker_effect_count(&report, "signal_worker:SIGINT"), 1);
@@ -3263,11 +3295,12 @@ mod tests {
             broker_effect_count(&report, "reply:start_viewer:rejected"),
             1
         );
-        let stall_time = broker_trace_time(&report, "|diagnostic|capture control delivery stalled");
-        let viewer_interrupt_time = broker_trace_time(&report, "|signal_viewer|SIGINT");
-        let viewer_kill_time = broker_trace_time(&report, "|kill_viewer|");
-        let deadline_time = broker_trace_time(&report, "|diagnostic|cleanup deadline exceeded");
-        let worker_kill_time = broker_trace_time(&report, "|kill_worker|");
+        let stall_time =
+            broker_trace_time(&report, "|diagnostic|capture control delivery stalled")?;
+        let viewer_interrupt_time = broker_trace_time(&report, "|signal_viewer|SIGINT")?;
+        let viewer_kill_time = broker_trace_time(&report, "|kill_viewer|")?;
+        let deadline_time = broker_trace_time(&report, "|diagnostic|cleanup deadline exceeded")?;
+        let worker_kill_time = broker_trace_time(&report, "|kill_worker|")?;
         assert_eq!(
             viewer_interrupt_time.saturating_sub(stall_time),
             2_500_000_000
@@ -3277,16 +3310,16 @@ mod tests {
         assert_eq!(worker_kill_time, deadline_time);
         assert!(report.virtual_time_ns >= deadline_time);
         assert!(report.virtual_time_ns < deadline_time + 100_000_000);
-        report.verify().unwrap();
+        report.verify()?;
+        Ok(())
     }
 
     #[test]
-    fn cleanup_broker_repeated_cleanup_preserves_first_deadline() {
+    fn cleanup_broker_repeated_cleanup_preserves_first_deadline() -> TestResult {
         let report = run_cleanup_broker_simulation(&SupervisorSpec::new(
             11,
             SupervisorFault::CleanupBrokerRepeatedDeadline,
-        ))
-        .unwrap();
+        ))?;
         assert_eq!(report.outcome, SupervisorOutcome::Escalated);
         assert_eq!(report.cleanup_escalations, 2);
         assert_eq!(
@@ -3313,10 +3346,11 @@ mod tests {
                 .cleanup_effects
                 .contains(&"diagnostic:owned viewer reaped; pid=300; forced=true".to_owned())
         );
-        let first_cleanup_time = broker_trace_time(&report, "|reply|begin_cleanup:accepted");
-        let viewer_interrupt_time = broker_trace_time(&report, "|signal_viewer|SIGINT");
-        let viewer_kill_time = broker_trace_time(&report, "|kill_viewer|");
-        let worker_kill_time = broker_trace_time(&report, "|kill_worker|");
+        let first_cleanup_time =
+            broker_trace_time(&report, "|reply|begin_cleanup:accepted")?;
+        let viewer_interrupt_time = broker_trace_time(&report, "|signal_viewer|SIGINT")?;
+        let viewer_kill_time = broker_trace_time(&report, "|kill_viewer|")?;
+        let worker_kill_time = broker_trace_time(&report, "|kill_worker|")?;
         assert_eq!(
             viewer_interrupt_time.saturating_sub(first_cleanup_time),
             2_500_000_000
@@ -3331,19 +3365,79 @@ mod tests {
         );
         assert!(report.virtual_time_ns >= worker_kill_time);
         assert!(report.virtual_time_ns < first_cleanup_time + 4_100_000_000);
-        report.verify().unwrap();
+        report.verify()?;
+        Ok(())
     }
 
     #[test]
-    fn wake_coalescing_bounds_notification_takes() {
+    fn cleanup_broker_missing_completion_and_error_branches_are_typed() -> TestResult {
+        let mut machine = BrokerCleanupMachine::prepare(SupervisorSpec::new(
+            9,
+            SupervisorFault::CleanupBrokerGraceful,
+        ))?;
+        machine.script.clear();
+        let wakes: Vec<WakeId> = machine.scheduled_wakes.drain(..).collect();
+        for wake in wakes {
+            assert!(machine.kernel.cancel(wake).is_some());
+        }
+        machine.deadline_wake = None;
+        let error = expect_err(
+            machine.finish(),
+            "missing cleanup broker completion",
+        )?;
+        match error {
+            SupervisorOracleError::MissingBrokerCompletion {
+                phase,
+                reaped,
+                stages,
+            } => {
+                assert_eq!(phase, CleanupPhase::Running);
+                assert_eq!(reaped, 0);
+                assert_eq!(stages, vec![CleanupStage::Idle]);
+            }
+            other => return Err(format!("unexpected cleanup broker error: {other:?}").into()),
+        }
+
+        let mut missing_script = BrokerCleanupMachine::prepare(SupervisorSpec::new(
+            9,
+            SupervisorFault::CleanupBrokerGraceful,
+        ))?;
+        missing_script.script.clear();
+        let missing = expect_err(
+            missing_script.handle_script(0),
+            "missing cleanup broker script step",
+        )?;
+        assert_eq!(
+            missing,
+            SupervisorOracleError::MissingBrokerScriptStep { index: 0 }
+        );
+
+        let unexpected = expect_err(
+            broker_scenario(SupervisorFault::Baseline),
+            "non-broker fault rejected by broker scenario",
+        )?;
+        assert!(matches!(
+            &unexpected,
+            SupervisorOracleError::UnexpectedBrokerFault {
+                fault: SupervisorFault::Baseline
+            }
+        ));
+        assert!(!unexpected.is_retryable());
+        assert!(std::error::Error::source(&unexpected).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn wake_coalescing_bounds_notification_takes() -> TestResult {
         let mut wakes = WakeSet::new();
         assert!(wakes.signal(SupervisorWake::StdoutState));
         assert!(!wakes.signal(SupervisorWake::StdoutState));
         assert!(wakes.signal(SupervisorWake::Stderr));
-        let combined = wakes.take().unwrap();
+        let combined = wakes.take().ok_or("coalesced wake")?;
         assert!(SupervisorWake::StdoutState.present(combined));
         assert!(SupervisorWake::Stderr.present(combined));
         assert!(wakes.take().is_none());
         assert_eq!(SimTime::from_nanoseconds(0).nanoseconds(), 0);
+        Ok(())
     }
 }

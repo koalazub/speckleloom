@@ -202,9 +202,11 @@ pub enum NoticeActionOutcome {
     AlreadyDismissed(u64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NoticePublishError {
+    #[error("notice message is empty")]
     EmptyMessage,
+    #[error("notice capacity {limit} is reached")]
     Capacity { limit: usize },
 }
 
@@ -215,20 +217,11 @@ impl NoticePublishError {
             Self::Capacity { .. } => 2,
         }
     }
-}
 
-impl std::fmt::Display for NoticePublishError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptyMessage => formatter.write_str("notice message is empty"),
-            Self::Capacity { limit } => {
-                write!(formatter, "notice capacity {limit} is reached")
-            }
-        }
+    pub const fn is_retryable(self) -> bool {
+        false
     }
 }
-
-impl std::error::Error for NoticePublishError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationCenter {

@@ -497,7 +497,9 @@ impl SupervisorProcessSimulation {
         let Some(machine) = self.machine.take() else {
             return Ok(());
         };
-        let report = machine.finish();
+        let report = machine
+            .finish()
+            .map_err(|error| SimulationError::SupervisorOracle { error })?;
         if let Err(error) = report.verify() {
             return Err(SimulationError::SupervisorOracle { error });
         }

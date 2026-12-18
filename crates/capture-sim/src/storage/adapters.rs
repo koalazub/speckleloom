@@ -1507,11 +1507,29 @@ impl PiezoSpoolWriter {
                 return Err(error);
             }
         };
+        let length = match u32::try_from(payload.len()) {
+            Ok(length) => length,
+            Err(source) => {
+                let error = FinalizationError::validation(
+                    FinalizationStage::WriteArtifact,
+                    ArtifactViolation::PiezoSpoolLengthConversion { source },
+                )
+                .with_destination(&self.path);
+                self.state = PiezoSpoolState::Failed {
+                    handle,
+                    failure: Box::new(error.clone()),
+                    records,
+                    payload_bytes,
+                    file_bytes,
+                };
+                return Err(error);
+            }
+        };
         if payload.len() > PIEZO_MAX_RECORD_BYTES {
             let error = violation_error(
                 FinalizationStage::WriteArtifact,
                 ArtifactViolation::PiezoSpoolRecordTooLarge {
-                    length_bytes: payload.len() as u32,
+                    length_bytes: length,
                     limit: PIEZO_MAX_RECORD_BYTES,
                 },
                 &self.path,
@@ -1525,24 +1543,6 @@ impl PiezoSpoolWriter {
             };
             return Err(error);
         }
-        let Some(length) = u32::try_from(payload.len()).ok() else {
-            let error = FinalizationError::validation(
-                FinalizationStage::WriteArtifact,
-                ArtifactViolation::PiezoSpoolRecordTooLarge {
-                    length_bytes: u32::MAX,
-                    limit: PIEZO_MAX_RECORD_BYTES,
-                },
-            )
-            .with_destination(&self.path);
-            self.state = PiezoSpoolState::Failed {
-                handle,
-                failure: Box::new(error.clone()),
-                records,
-                payload_bytes,
-                file_bytes,
-            };
-            return Err(error);
-        };
         let prefix = length.to_le_bytes();
         let result = vfs
             .write_all(handle, &prefix)

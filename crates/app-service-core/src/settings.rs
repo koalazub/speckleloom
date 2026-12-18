@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fmt;
 
 use crate::hardware::HardwareRequirements;
 
@@ -11,26 +10,35 @@ const KEYSTROKE_PARSE_EXPECTED_MESSAGE: &str = "Expected a sequence of modifiers
 const CONFIG_SHORTCUT_PREFIX: &str = "shortcut.";
 const DEFAULT_OUTPUT_DIR: &str = "recordings";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShortcutError {
-    message: String,
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ShortcutError {
+    #[error("Invalid keystroke \"{source}\". {KEYSTROKE_PARSE_EXPECTED_MESSAGE}")]
+    InvalidKeystroke { source: String },
+    #[error("Enter a shortcut.")]
+    EmptyBinding,
+    #[error("Add a non-modifier key to the shortcut.")]
+    ModifierOnly,
+    #[error("{key} is not a supported shortcut key.")]
+    UnsupportedKey { key: String },
+    #[error("{} needs a shortcut.", .action.label())]
+    ActionMissingBinding { action: PlaybackAction },
+    #[error("{binding} is assigned more than once.")]
+    DuplicateBinding { binding: String },
+    #[error("invalid escape \\{character}")]
+    InvalidEscape { character: char },
+    #[error("trailing escape")]
+    TrailingEscape,
 }
 
 impl ShortcutError {
-    fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
+    pub const fn is_retryable(&self) -> bool {
+        false
+    }
+
+    pub fn contains(&self, needle: &str) -> bool {
+        self.to_string().contains(needle)
     }
 }
-
-impl fmt::Display for ShortcutError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ShortcutError {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct KeyModifiers {
@@ -66,10 +74,8 @@ impl ShortcutKey {
     }
 
     pub fn parse(source: &str) -> Result<Self, ShortcutError> {
-        let invalid = || {
-            ShortcutError::new(format!(
-                "Invalid keystroke \"{source}\". {KEYSTROKE_PARSE_EXPECTED_MESSAGE}"
-            ))
+        let invalid = || ShortcutError::InvalidKeystroke {
+            source: source.to_owned(),
         };
         let mut modifiers = KeyModifiers::NONE;
         let mut key = None;
@@ -222,19 +228,16 @@ fn display_key(key: &str) -> String {
 pub fn normalize_binding(value: &str) -> Result<String, ShortcutError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(ShortcutError::new("Enter a shortcut."));
+        return Err(ShortcutError::EmptyBinding);
     }
     let keystroke = ShortcutKey::parse(trimmed)?;
     if is_modifier_key(&keystroke.key) {
-        return Err(ShortcutError::new(
-            "Add a non-modifier key to the shortcut.",
-        ));
+        return Err(ShortcutError::ModifierOnly);
     }
     if !valid_key(&keystroke.key) {
-        return Err(ShortcutError::new(format!(
-            "{} is not a supported shortcut key.",
-            keystroke.key
-        )));
+        return Err(ShortcutError::UnsupportedKey {
+            key: keystroke.key,
+        });
     }
     Ok(keystroke.config_binding())
 }
@@ -458,18 +461,14 @@ impl PlaybackShortcuts {
         for action in PLAYBACK_ACTIONS {
             let bindings = self.bindings(action);
             if bindings.is_empty() {
-                return Err(ShortcutError::new(format!(
-                    "{} needs a shortcut.",
-                    action.label()
-                )));
+                return Err(ShortcutError::ActionMissingBinding { action });
             }
             for binding in bindings {
                 let normalized = normalize_binding(binding)?;
                 if seen.iter().any(|(existing, _)| existing == &normalized) {
-                    return Err(ShortcutError::new(format!(
-                        "{} is assigned more than once.",
-                        binding_label(&normalized)
-                    )));
+                    return Err(ShortcutError::DuplicateBinding {
+                        binding: binding_label(&normalized),
+                    });
                 }
                 seen.push((normalized, action));
             }
@@ -641,9 +640,9 @@ impl Settings {
         if output.contains('\n') || output.contains('\r') || output.contains('\0') {
             return Err(SettingsError::InvalidOutputDirectory);
         }
-        self.playback_shortcuts
-            .validate()
-            .map_err(|error| SettingsError::PlaybackShortcuts(error.to_string()))?;
+        self.playback_shortcuts.validate().map_err(|source| {
+            SettingsError::PlaybackShortcuts { source }
+        })?;
         Ok(())
     }
 
@@ -691,15 +690,15 @@ impl Settings {
             SettingsCommand::SetAutoSetupWavegen(value) => self.auto_setup_wavegen = *value,
             SettingsCommand::SetAutoSetupScope(value) => self.auto_setup_scope = *value,
             SettingsCommand::SetPlaybackShortcuts(value) => {
-                value
-                    .validate()
-                    .map_err(|error| SettingsError::PlaybackShortcuts(error.to_string()))?;
+                value.validate().map_err(|source| {
+                    SettingsError::PlaybackShortcuts { source }
+                })?;
                 self.playback_shortcuts = (**value).clone();
             }
             SettingsCommand::ReplaceShortcut { action, binding } => {
                 self.playback_shortcuts
                     .replace(*action, binding)
-                    .map_err(|error| SettingsError::PlaybackShortcuts(error.to_string()))?;
+                    .map_err(|source| SettingsError::PlaybackShortcuts { source })?;
             }
         }
         Ok(())
@@ -728,31 +727,28 @@ pub enum SettingsCommand {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SettingsError {
+    #[error("output destination cannot be empty")]
     EmptyOutputDirectory,
+    #[error("output destination contains an invalid character")]
     InvalidOutputDirectory,
+    #[error(
+        "preview accumulation {0} ms is outside {MIN_ACCUMULATION_MS}..={MAX_ACCUMULATION_MS}"
+    )]
     AccumulationOutOfRange(u32),
-    PlaybackShortcuts(String),
+    #[error("{source}")]
+    PlaybackShortcuts {
+        #[source]
+        source: ShortcutError,
+    },
 }
 
-impl fmt::Display for SettingsError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyOutputDirectory => formatter.write_str("output destination cannot be empty"),
-            Self::InvalidOutputDirectory => {
-                formatter.write_str("output destination contains an invalid character")
-            }
-            Self::AccumulationOutOfRange(value) => write!(
-                formatter,
-                "preview accumulation {value} ms is outside {MIN_ACCUMULATION_MS}..={MAX_ACCUMULATION_MS}"
-            ),
-            Self::PlaybackShortcuts(message) => formatter.write_str(message),
-        }
+impl SettingsError {
+    pub const fn is_retryable(&self) -> bool {
+        false
     }
 }
-
-impl std::error::Error for SettingsError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsIssue {
@@ -796,39 +792,56 @@ impl SettingsLoadOutcome {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
 pub enum SettingsStorageError {
-    Read(String),
-    Write(String),
+    #[error("could not read settings: {source}")]
+    Read {
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
+    #[error("could not write settings: {source}")]
+    Write {
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
 }
 
-impl fmt::Display for SettingsStorageError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl SettingsStorageError {
+    pub fn read(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Read {
+            source: Box::new(source),
+        }
+    }
+
+    pub fn write(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Write {
+            source: Box::new(source),
+        }
+    }
+
+    pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::Read(reason) => write!(formatter, "could not read settings: {reason}"),
-            Self::Write(reason) => write!(formatter, "could not write settings: {reason}"),
+            Self::Read { .. } | Self::Write { .. } => true,
         }
     }
 }
 
-impl std::error::Error for SettingsStorageError {}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
 pub enum SettingsSaveError {
-    Invalid(SettingsError),
-    Storage(SettingsStorageError),
+    #[error("{0}")]
+    Invalid(#[source] SettingsError),
+    #[error("{0}")]
+    Storage(#[source] SettingsStorageError),
 }
 
-impl fmt::Display for SettingsSaveError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl SettingsSaveError {
+    pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::Invalid(error) => write!(formatter, "{error}"),
-            Self::Storage(error) => write!(formatter, "{error}"),
+            Self::Invalid(error) => error.is_retryable(),
+            Self::Storage(error) => error.is_retryable(),
         }
     }
 }
-
-impl std::error::Error for SettingsSaveError {}
 
 pub trait SettingsStorage {
     fn read(&self) -> Result<Option<String>, SettingsStorageError>;
@@ -863,8 +876,8 @@ pub fn unescape_setting_value(value: &str) -> Result<String, ShortcutError> {
             Some('n') => unescaped.push('\n'),
             Some('r') => unescaped.push('\r'),
             Some('0') => unescaped.push('\0'),
-            Some(other) => return Err(ShortcutError::new(format!("invalid escape \\{other}"))),
-            None => return Err(ShortcutError::new("trailing escape")),
+            Some(other) => return Err(ShortcutError::InvalidEscape { character: other }),
+            None => return Err(ShortcutError::TrailingEscape),
         }
     }
     Ok(unescaped)
@@ -1204,17 +1217,27 @@ mod tests {
         }
     }
 
+    #[derive(Debug, thiserror::Error)]
+    #[error("{message}")]
+    struct MemoryStorageError {
+        message: &'static str,
+    }
+
     impl SettingsStorage for MemoryStorage {
         fn read(&self) -> Result<Option<String>, SettingsStorageError> {
             if self.fail_read {
-                return Err(SettingsStorageError::Read("unreadable".into()));
+                return Err(SettingsStorageError::read(MemoryStorageError {
+                    message: "unreadable",
+                }));
             }
             Ok(self.value.borrow().clone())
         }
 
         fn write_atomic(&self, content: &str) -> Result<(), SettingsStorageError> {
             if self.fail_write {
-                return Err(SettingsStorageError::Write("disk full".into()));
+                return Err(SettingsStorageError::write(MemoryStorageError {
+                    message: "disk full",
+                }));
             }
             self.writes.borrow_mut().push(content.to_owned());
             *self.value.borrow_mut() = Some(content.to_owned());
@@ -1317,7 +1340,10 @@ mod tests {
             action: PlaybackAction::TogglePlayback,
             binding: "left".into(),
         }]);
-        assert!(matches!(conflict, Err(SettingsError::PlaybackShortcuts(_))));
+        assert!(matches!(
+            conflict,
+            Err(SettingsError::PlaybackShortcuts { .. })
+        ));
         let empty = settings.apply_commands(&[SettingsCommand::SetOutputDir("  ".into())]);
         assert_eq!(empty, Err(SettingsError::EmptyOutputDirectory));
         let mut shortcuts = PlaybackShortcuts::default();
@@ -1429,18 +1455,19 @@ mod tests {
     }
 
     #[test]
-    fn storage_seam_round_trip_errors_and_revision_are_deterministic() {
+    fn storage_seam_round_trip_errors_and_revision_are_deterministic(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let storage = MemoryStorage::new(None);
-        let outcome = load_settings(&storage).unwrap();
+        let outcome = load_settings(&storage)?;
         assert!(outcome.clean());
         assert_eq!(outcome.settings, Settings::default());
         let settings = Settings {
             voice_commands: false,
             ..Settings::default()
         };
-        save_settings(&storage, &settings).unwrap();
+        save_settings(&storage, &settings)?;
         assert_eq!(storage.writes.borrow().len(), 1);
-        let loaded = load_settings(&storage).unwrap();
+        let loaded = load_settings(&storage)?;
         assert_eq!(loaded.settings, settings);
         assert!(loaded.clean());
         let invalid_save = save_settings(
@@ -1462,22 +1489,31 @@ mod tests {
             fail_write: true,
             writes: RefCell::new(Vec::new()),
         };
-        assert_eq!(
-            load_settings(&broken),
-            Err(SettingsStorageError::Read("unreadable".into()))
-        );
+        let read_error = match load_settings(&broken) {
+            Err(error) => error,
+            Ok(_) => return Err("expected storage read error".to_owned().into()),
+        };
+        assert!(matches!(&read_error, SettingsStorageError::Read { .. }));
+        assert!(read_error.is_retryable());
+        assert!(std::error::Error::source(&read_error).is_some());
+        assert_eq!(read_error.to_string(), "could not read settings: unreadable");
         let failing = MemoryStorage {
             value: RefCell::new(None),
             fail_read: false,
             fail_write: true,
             writes: RefCell::new(Vec::new()),
         };
-        assert_eq!(
-            save_settings(&failing, &settings),
-            Err(SettingsSaveError::Storage(SettingsStorageError::Write(
-                "disk full".into()
-            )))
-        );
+        let save_error = match save_settings(&failing, &settings) {
+            Err(error) => error,
+            Ok(()) => return Err("expected storage write error".to_owned().into()),
+        };
+        assert!(matches!(
+            &save_error,
+            SettingsSaveError::Storage(SettingsStorageError::Write { .. })
+        ));
+        assert!(save_error.is_retryable());
+        assert!(std::error::Error::source(&save_error).is_some());
         assert_eq!(settings.theme, ThemeMode::Dark);
+        Ok(())
     }
 }

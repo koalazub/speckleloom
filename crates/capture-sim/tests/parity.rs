@@ -193,6 +193,28 @@ fn production_batch(
     })
 }
 
+#[derive(Debug)]
+struct SettingsTemporaryCleanupError {
+    primary: std::io::Error,
+    cleanup: std::io::Error,
+}
+
+impl std::fmt::Display for SettingsTemporaryCleanupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}; temporary settings cleanup failed: {}",
+            self.primary, self.cleanup
+        )
+    }
+}
+
+impl std::error::Error for SettingsTemporaryCleanupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
+    }
+}
+
 struct RealSettingsStorage {
     path: PathBuf,
 }
@@ -202,7 +224,7 @@ impl SettingsStorage for RealSettingsStorage {
         match fs::read_to_string(&self.path) {
             Ok(contents) => Ok(Some(contents)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(SettingsStorageError::Read(error.to_string())),
+            Err(error) => Err(SettingsStorageError::read(error)),
         }
     }
 
@@ -228,8 +250,13 @@ impl SettingsStorage for RealSettingsStorage {
             Ok(())
         })();
         if let Err(error) = result {
-            let _ = fs::remove_file(&temporary);
-            return Err(SettingsStorageError::Write(error.to_string()));
+            return Err(match fs::remove_file(&temporary) {
+                Ok(()) => SettingsStorageError::write(error),
+                Err(cleanup_error) => SettingsStorageError::write(SettingsTemporaryCleanupError {
+                    primary: error,
+                    cleanup: cleanup_error,
+                }),
+            });
         }
         Ok(())
     }

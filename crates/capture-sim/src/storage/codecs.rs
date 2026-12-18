@@ -1,6 +1,6 @@
 use crate::digest::{OutputHash, sha256};
 
-use super::finalization::ArtifactViolation;
+use super::finalization::{ArtifactViolation, RawEvt3SourceError};
 use native_raw_evt3::{
     CompletionMarker, RawEvt3Spec, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
     encode_evidence_block_record, encode_evidence_completion_record, encode_evidence_preamble,
@@ -58,8 +58,10 @@ pub const PIEZO_MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
     let end = offset.checked_add(8)?;
-    let field: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
-    Some(u64::from_le_bytes(field))
+    let field = bytes.get(offset..end)?;
+    let mut value = [0_u8; 8];
+    value.copy_from_slice(field);
+    Some(u64::from_le_bytes(value))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,15 +124,15 @@ pub fn encode_raw_header(
         RAW_SOURCE_NAME,
         RAW_SOURCE_SERIAL,
     )
-    .ok()
-    .ok_or(ArtifactViolation::RawHeaderInvalid)?;
+    .map_err(|source| ArtifactViolation::RawHeaderSourceIdentity {
+        source: RawEvt3SourceError::new(source),
+    })?;
     let geometry = SensorGeometry::new(width, height)
-        .ok()
-        .ok_or(ArtifactViolation::RawHeaderInvalid)?;
+        .map_err(|source| ArtifactViolation::RawHeaderGeometry { source })?;
     let spec = RawEvt3Spec::new(source, geometry, created_unix_ns, session_id);
-    encode_evidence_preamble(&spec)
-        .ok()
-        .ok_or(ArtifactViolation::RawHeaderInvalid)
+    encode_evidence_preamble(&spec).map_err(|source| ArtifactViolation::RawHeaderEncoding {
+        source: RawEvt3SourceError::new(source),
+    })
 }
 
 pub fn encode_raw_block_record(
@@ -391,12 +393,9 @@ pub fn validate_mcap_artifact(bytes: &[u8]) -> Result<McapArtifactSummary, Artif
                 limit: MCAP_MAX_RECORD_PAYLOAD_BYTES,
             });
         }
-        let Some(length_usize) = usize::try_from(length).ok() else {
-            return Err(ArtifactViolation::McapRecordTooLarge {
-                length_bytes: length,
-                limit: MCAP_MAX_RECORD_PAYLOAD_BYTES,
-            });
-        };
+        let length_usize = usize::try_from(length).map_err(|source| {
+            ArtifactViolation::McapRecordLengthConversion { source }
+        })?;
         let record_total = MCAP_RECORD_HEADER_BYTES.saturating_add(length_usize);
         if remaining.len() < record_total {
             return Err(ArtifactViolation::McapRecordTruncated { offset });
@@ -486,8 +485,11 @@ pub struct PiezoSample {
 pub fn encode_piezo_batch(samples: &[PiezoSample]) -> Result<Vec<u8>, ArtifactViolation> {
     let total = PIEZO_HEADER_BYTES.saturating_add(samples.len().saturating_mul(PIEZO_RECORD_BYTES));
     if total > PIEZO_MAX_RECORD_BYTES {
+        let length_bytes = u32::try_from(total).map_err(|source| {
+            ArtifactViolation::PiezoSpoolLengthConversion { source }
+        })?;
         return Err(ArtifactViolation::PiezoSpoolRecordTooLarge {
-            length_bytes: u32::try_from(total).unwrap_or(u32::MAX),
+            length_bytes,
             limit: PIEZO_MAX_RECORD_BYTES,
         });
     }
@@ -502,20 +504,21 @@ pub fn encode_piezo_batch(samples: &[PiezoSample]) -> Result<Vec<u8>, ArtifactVi
             .collect(),
     };
     encode_production_piezo_batch(&batch)
-        .ok()
-        .ok_or(ArtifactViolation::PiezoSpoolPayloadInvalid)
+        .map_err(|source| ArtifactViolation::PiezoSpoolEncode { source })
 }
 
 pub fn validate_piezo_payload(payload: &[u8]) -> Result<u64, ArtifactViolation> {
     if payload.len() > PIEZO_MAX_RECORD_BYTES {
+        let length_bytes = u32::try_from(payload.len()).map_err(|source| {
+            ArtifactViolation::PiezoSpoolLengthConversion { source }
+        })?;
         return Err(ArtifactViolation::PiezoSpoolRecordTooLarge {
-            length_bytes: u32::try_from(payload.len()).unwrap_or(u32::MAX),
+            length_bytes,
             limit: PIEZO_MAX_RECORD_BYTES,
         });
     }
     let batch = decode_piezo_batch(payload)
-        .ok()
-        .ok_or(ArtifactViolation::PiezoSpoolPayloadInvalid)?;
+        .map_err(|source| ArtifactViolation::PiezoSpoolPayloadInvalid { source })?;
     Ok(batch.samples.len() as u64)
 }
 
@@ -552,8 +555,10 @@ pub fn validate_settings_bytes(bytes: &[u8]) -> Result<(), ArtifactViolation> {
 impl From<ReplayIndexCodecError> for ArtifactViolation {
     fn from(error: ReplayIndexCodecError) -> Self {
         match error {
-            ReplayIndexCodecError::TruncatedHeader { .. }
-            | ReplayIndexCodecError::IntegerConversion { .. } => Self::ReplayIndexTruncated,
+            ReplayIndexCodecError::TruncatedHeader { .. } => Self::ReplayIndexTruncated,
+            ReplayIndexCodecError::IntegerConversion { source } => {
+                Self::ReplayIndexIntegerConversion { source }
+            }
             ReplayIndexCodecError::InvalidMagic => Self::ReplayIndexMagicMismatch,
             ReplayIndexCodecError::UnsupportedVersion { actual } => {
                 Self::ReplayIndexVersionMismatch {

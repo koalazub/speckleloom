@@ -297,15 +297,6 @@ fn presence_for(observation: HardwareObservation, domain: HardwareDomain) -> Har
     }
 }
 
-fn block_for(domain: HardwareDomain, presence: HardwarePresence) -> Option<HardwareBlockReason> {
-    match presence {
-        HardwarePresence::Available => None,
-        HardwarePresence::Absent => Some(HardwareBlockReason::Missing(domain)),
-        HardwarePresence::Ambiguous => Some(HardwareBlockReason::Ambiguous(domain)),
-        HardwarePresence::Unknown => Some(HardwareBlockReason::Unknown(domain)),
-    }
-}
-
 pub fn reconcile(
     requirements: HardwareRequirements,
     observation: HardwareObservation,
@@ -317,57 +308,65 @@ pub fn reconcile(
     for domain in HardwareDomain::ALL {
         let required = requirements.required_for(domain);
         let presence = presence_for(observation, domain);
-        let (disposition, command) = if required {
-            match presence {
-                HardwarePresence::Available => {
-                    let command = match domain {
-                        HardwareDomain::Camera if requirements.calibrate_hot_pixels => {
-                            Some(HardwareReconcileCommand::StartHotPixelCalibration)
-                        }
-                        HardwareDomain::Display => Some(HardwareReconcileCommand::DarkenDisplays),
-                        HardwareDomain::WaveformGenerator => {
-                            Some(HardwareReconcileCommand::ConfigureWavegen)
-                        }
-                        HardwareDomain::Oscilloscope => {
-                            Some(HardwareReconcileCommand::ConfigureScope)
-                        }
-                        HardwareDomain::Camera | HardwareDomain::Piezo => None,
-                    };
-                    match command {
-                        Some(step) => (DomainDisposition::Reconcile(step), Some(step)),
-                        None => (DomainDisposition::Ready, None),
+        let (disposition, command) = match (required, presence) {
+            (true, HardwarePresence::Available) => {
+                let command = match domain {
+                    HardwareDomain::Camera if requirements.calibrate_hot_pixels => {
+                        Some(HardwareReconcileCommand::StartHotPixelCalibration)
                     }
-                }
-                HardwarePresence::Absent
-                | HardwarePresence::Unknown
-                | HardwarePresence::Ambiguous => {
-                    let reason =
-                        block_for(domain, presence).unwrap_or(HardwareBlockReason::Unknown(domain));
-                    let command = match (domain, presence) {
-                        (HardwareDomain::Camera, HardwarePresence::Absent) => {
-                            Some(HardwareReconcileCommand::ConnectCamera)
-                        }
-                        (HardwareDomain::Camera, HardwarePresence::Unknown) => {
-                            Some(HardwareReconcileCommand::QueryCameraIdentity)
-                        }
-                        (HardwareDomain::Camera, HardwarePresence::Ambiguous) => {
-                            Some(HardwareReconcileCommand::ResolveCameraAmbiguity)
-                        }
-                        _ => None,
-                    };
-                    if blocking.is_none() {
-                        blocking = Some(reason);
+                    HardwareDomain::Display => Some(HardwareReconcileCommand::DarkenDisplays),
+                    HardwareDomain::WaveformGenerator => {
+                        Some(HardwareReconcileCommand::ConfigureWavegen)
                     }
-                    (DomainDisposition::Blocked(reason), command)
+                    HardwareDomain::Oscilloscope => Some(HardwareReconcileCommand::ConfigureScope),
+                    HardwareDomain::Camera | HardwareDomain::Piezo => None,
+                };
+                match command {
+                    Some(step) => (DomainDisposition::Reconcile(step), Some(step)),
+                    None => (DomainDisposition::Ready, None),
                 }
             }
-        } else if presence == HardwarePresence::Available {
-            (DomainDisposition::Ready, None)
-        } else {
-            (
+            (true, HardwarePresence::Absent) => {
+                let reason = HardwareBlockReason::Missing(domain);
+                let command = if domain == HardwareDomain::Camera {
+                    Some(HardwareReconcileCommand::ConnectCamera)
+                } else {
+                    None
+                };
+                if blocking.is_none() {
+                    blocking = Some(reason);
+                }
+                (DomainDisposition::Blocked(reason), command)
+            }
+            (true, HardwarePresence::Unknown) => {
+                let reason = HardwareBlockReason::Unknown(domain);
+                let command = if domain == HardwareDomain::Camera {
+                    Some(HardwareReconcileCommand::QueryCameraIdentity)
+                } else {
+                    None
+                };
+                if blocking.is_none() {
+                    blocking = Some(reason);
+                }
+                (DomainDisposition::Blocked(reason), command)
+            }
+            (true, HardwarePresence::Ambiguous) => {
+                let reason = HardwareBlockReason::Ambiguous(domain);
+                let command = if domain == HardwareDomain::Camera {
+                    Some(HardwareReconcileCommand::ResolveCameraAmbiguity)
+                } else {
+                    None
+                };
+                if blocking.is_none() {
+                    blocking = Some(reason);
+                }
+                (DomainDisposition::Blocked(reason), command)
+            }
+            (false, HardwarePresence::Available) => (DomainDisposition::Ready, None),
+            (false, _) => (
                 DomainDisposition::OptionalStatus,
                 Some(HardwareReconcileCommand::MarkOptionalUnavailable(domain)),
-            )
+            ),
         };
         if let Some(command) = command {
             commands.push(command);

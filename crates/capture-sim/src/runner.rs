@@ -1,6 +1,16 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
+use app_service_core::RecordingError;
+use capture_protocol_core::ProtocolError;
+use native_acquisition::{
+    AcquisitionFailure, CameraAmbiguityResolutionError, CameraConfigurationSubmissionError,
+    CameraDiscoveryError, ConfigurationError, FailureCategory, HotPixelGeometryError,
+    LedgerViolation, PreviewFailure, QueueError, RecordingConfigurationError,
+    RecordingStartFailure, RecordingStorageError,
+};
+use native_stream_types::SensorGeometryError;
+
 use crate::clock::{SimClock, SimDuration, SimTime, WakeAt};
 use crate::digest::{ConfigHash, OutputHash, sha256};
 use crate::kernel::{
@@ -12,6 +22,10 @@ use crate::oracles::{
 use crate::plan::{FaultSpec, FaultTarget, PlanError, RunLimits, ScenarioPlan, TraceLimits};
 use crate::rng::SimSeed;
 use crate::scenarios::create_simulation;
+use crate::storage::{
+    FaultPlanError, FinalizationError, FinalizationViolation, PathError, StorageError,
+    StorageInvariantViolation, StorageLimitsError,
+};
 use crate::trace::{
     BuildRevision, PROTOCOL_SCHEMA_VERSION, TRACE_SCHEMA_VERSION, TraceBuffer, TraceError,
     TraceEventKind, TraceFooter, TraceMetadata, TraceStatus,
@@ -56,6 +70,111 @@ pub enum SimulationEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SimulationCause {
+    CameraReopen(FailureCategory),
+    Configuration(ConfigurationError),
+    CameraConfigurationSubmission(CameraConfigurationSubmissionError),
+    CameraDiscovery(CameraDiscoveryError),
+    CameraAmbiguity(CameraAmbiguityResolutionError),
+    Preview(PreviewFailure),
+    Queue(QueueError),
+    Protocol(ProtocolError),
+    RecordingConfiguration(RecordingConfigurationError),
+    RecordingStart(RecordingStartFailure),
+    Recording(RecordingError),
+    RecordingStorage(RecordingStorageError),
+    HotPixelGeometry(HotPixelGeometryError),
+    SensorGeometry(SensorGeometryError),
+    LedgerViolation(LedgerViolation),
+    Path(PathError),
+    FaultPlan(FaultPlanError),
+    StorageLimits(StorageLimitsError),
+    Storage(StorageError),
+    StorageInvariant(StorageInvariantViolation),
+    Finalization(FinalizationError),
+    FinalizationViolation(FinalizationViolation),
+    Acquisition(AcquisitionFailure),
+}
+
+impl fmt::Display for SimulationCause {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CameraReopen(category) => write!(formatter, "camera reopen failed: {category}"),
+            Self::Configuration(error) => write!(formatter, "camera configuration failed: {error}"),
+            Self::CameraConfigurationSubmission(error) => {
+                write!(formatter, "camera configuration submission failed: {error}")
+            }
+            Self::CameraDiscovery(error) => write!(formatter, "camera discovery failed: {error}"),
+            Self::CameraAmbiguity(error) => {
+                write!(formatter, "camera ambiguity resolution failed: {error}")
+            }
+            Self::Preview(error) => write!(formatter, "preview failed: {error}"),
+            Self::Queue(error) => write!(formatter, "recording queue failed: {error}"),
+            Self::Protocol(error) => write!(formatter, "capture protocol failed: {error}"),
+            Self::RecordingConfiguration(error) => {
+                write!(formatter, "recording configuration failed: {error}")
+            }
+            Self::RecordingStart(error) => {
+                write!(formatter, "recording start failed: {error}")
+            }
+            Self::Recording(error) => write!(formatter, "recording policy failed: {error}"),
+            Self::RecordingStorage(error) => {
+                write!(formatter, "recording storage failed: {error}")
+            }
+            Self::HotPixelGeometry(error) => {
+                write!(formatter, "hot-pixel geometry failed: {error}")
+            }
+            Self::SensorGeometry(error) => write!(formatter, "sensor geometry failed: {error}"),
+            Self::LedgerViolation(violation) => {
+                write!(formatter, "recording ledger verification failed: {violation:?}")
+            }
+            Self::Path(error) => write!(formatter, "virtual path failed: {error}"),
+            Self::FaultPlan(error) => write!(formatter, "fault plan failed: {error}"),
+            Self::StorageLimits(error) => write!(formatter, "storage limits failed: {error}"),
+            Self::Storage(error) => write!(formatter, "storage operation failed: {error}"),
+            Self::StorageInvariant(error) => {
+                write!(formatter, "storage invariant failed: {error}")
+            }
+            Self::Finalization(error) => write!(formatter, "finalization failed: {error}"),
+            Self::FinalizationViolation(error) => {
+                write!(formatter, "finalization invariant failed: {error}")
+            }
+            Self::Acquisition(error) => write!(formatter, "acquisition failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SimulationCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Configuration(error) => Some(error),
+            Self::CameraConfigurationSubmission(error) => Some(error),
+            Self::CameraDiscovery(error) => Some(error),
+            Self::CameraAmbiguity(error) => Some(error),
+            Self::Preview(error) => Some(error),
+            Self::Queue(error) => Some(error),
+            Self::Protocol(error) => Some(error),
+            Self::RecordingConfiguration(error) => Some(error),
+            Self::Recording(error) => Some(error),
+            Self::HotPixelGeometry(error) => Some(error),
+            Self::SensorGeometry(error) => Some(error),
+            Self::Path(error) => Some(error),
+            Self::FaultPlan(error) => Some(error),
+            Self::StorageLimits(error) => Some(error),
+            Self::Storage(error) => Some(error),
+            Self::StorageInvariant(error) => Some(error),
+            Self::Finalization(error) => Some(error),
+            Self::FinalizationViolation(error) => Some(error),
+            Self::Acquisition(error) => Some(error),
+            Self::CameraReopen(_)
+            | Self::RecordingStart(_)
+            | Self::RecordingStorage(_)
+            | Self::LedgerViolation(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SimulationError {
     Kernel(KernelError),
     Oracle(OracleFailure),
@@ -92,6 +211,10 @@ pub enum SimulationError {
     },
     Invariant {
         code: u32,
+    },
+    InvariantSource {
+        code: u32,
+        source: SimulationCause,
     },
     StorageFailure {
         failure: crate::StorageError,
@@ -163,6 +286,12 @@ impl fmt::Display for SimulationError {
             Self::Invariant { code } => {
                 write!(formatter, "simulation invariant {code} was violated")
             }
+            Self::InvariantSource { code, source } => {
+                write!(
+                    formatter,
+                    "simulation invariant {code} was violated: {source}"
+                )
+            }
             Self::StorageFailure { failure } => {
                 write!(formatter, "storage failure: {failure}")
             }
@@ -185,7 +314,32 @@ impl fmt::Display for SimulationError {
     }
 }
 
-impl std::error::Error for SimulationError {}
+impl std::error::Error for SimulationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Kernel(error) => Some(error),
+            Self::Oracle(error) => Some(error),
+            Self::Trace(error) => Some(error),
+            Self::InvariantSource { source, .. } => Some(source),
+            Self::StorageFailure { failure } => Some(failure),
+            Self::FinalizationFailure { failure } => Some(failure),
+            Self::FinalizationViolation { violation } => Some(violation),
+            Self::StorageInvariant { violation } => Some(violation),
+            Self::StorageLimits { failure } => Some(failure),
+            Self::SupervisorOracle { error } => Some(error),
+            Self::TimeLimit { .. }
+            | Self::InvalidActor { .. }
+            | Self::PayloadTooLarge { .. }
+            | Self::MessageIdExhausted
+            | Self::UnexpectedWake { .. }
+            | Self::UnexpectedMessage { .. }
+            | Self::OutputTooLarge { .. }
+            | Self::InvalidFault { .. }
+            | Self::ServiceInvariant { .. }
+            | Self::Invariant { .. } => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundFailure {
@@ -1058,7 +1212,7 @@ pub fn run_scenario_with_options(
 mod tests {
     use super::{
         BoundFailure, MAX_RUN_OUTPUT_BYTES, RunError, RunFailure, RunOutcome, RunnerOptions,
-        run_scenario, run_scenario_with_options,
+        SimulationCause, SimulationError, run_scenario, run_scenario_with_options,
     };
     use crate::clock::SimTime;
     use crate::kernel::ActorId;
@@ -1072,6 +1226,32 @@ mod tests {
 
     fn default_plan() -> ScenarioPlan {
         ScenarioPlan::default_for(ScenarioId::ProtocolPipeline)
+    }
+
+    #[test]
+    fn simulation_error_preserves_typed_source_chain() -> Result<(), String> {
+        let geometry_error = match native_stream_types::SensorGeometry::new(0, 0) {
+            Ok(_) => return Err("zero sensor geometry must be rejected".to_owned()),
+            Err(error) => error,
+        };
+        let error = SimulationError::InvariantSource {
+            code: 4,
+            source: SimulationCause::SensorGeometry(geometry_error),
+        };
+        let cause = std::error::Error::source(&error)
+            .ok_or_else(|| "simulation source cause missing".to_owned())?;
+        if !cause.is::<SimulationCause>() {
+            return Err(format!("unexpected simulation source: {cause:?}"));
+        }
+        let source = std::error::Error::source(cause)
+            .ok_or_else(|| "sensor geometry source missing".to_owned())?;
+        if !source.is::<native_stream_types::SensorGeometryError>() {
+            return Err(format!("unexpected geometry source: {source:?}"));
+        }
+        if !error.to_string().contains("simulation invariant 4") {
+            return Err(format!("missing invariant context: {error}"));
+        }
+        Ok(())
     }
 
     #[test]
