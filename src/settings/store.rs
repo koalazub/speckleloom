@@ -140,19 +140,21 @@ impl SettingsStorage for SettingsFileStorage<'_> {
         match fs::read_to_string(self.path) {
             Ok(contents) => Ok(Some(contents)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(SettingsStorageError::Read(error.to_string())),
+            Err(error) => Err(SettingsStorageError::read(error)),
         }
     }
 
     fn write_atomic(&self, content: &str) -> Result<(), SettingsStorageError> {
         SettingsStorageFailure::write_atomic(self.path, content.as_bytes())
-            .map_err(|failure| SettingsStorageError::Write(failure.to_string()))
+            .map_err(SettingsStorageError::write)
     }
 }
 
 fn write_rendered_settings<S: SettingsStorage>(storage: &S, body: &str) -> Result<(), String> {
     storage.write_atomic(body).map_err(|error| match error {
-        SettingsStorageError::Read(reason) | SettingsStorageError::Write(reason) => reason,
+        SettingsStorageError::Read { source } | SettingsStorageError::Write { source } => {
+            source.to_string()
+        }
     })
 }
 
@@ -1617,9 +1619,9 @@ mod tests {
     impl app_service_core::SettingsStorage for MemorySettingsStorage {
         fn read(&self) -> Result<Option<String>, app_service_core::SettingsStorageError> {
             if self.fail_read {
-                return Err(app_service_core::SettingsStorageError::Read(
-                    "unreadable".into(),
-                ));
+                return Err(app_service_core::SettingsStorageError::read(io::Error::other(
+                    "unreadable",
+                )));
             }
             Ok(self.contents.borrow().clone())
         }
@@ -1629,8 +1631,8 @@ mod tests {
             content: &str,
         ) -> Result<(), app_service_core::SettingsStorageError> {
             if self.fail_write {
-                return Err(app_service_core::SettingsStorageError::Write(
-                    "disk full".into(),
+                return Err(app_service_core::SettingsStorageError::write(
+                    io::Error::other("disk full"),
                 ));
             }
             *self.contents.borrow_mut() = Some(content.to_owned());
@@ -1678,12 +1680,12 @@ mod tests {
             fail_read: true,
             fail_write: true,
         };
-        assert_eq!(
-            failing.read(),
-            Err(app_service_core::SettingsStorageError::Read(
-                "unreadable".into()
-            ))
-        );
+        let read_error = failing.read().expect_err("injected read failure");
+        assert!(matches!(
+            read_error,
+            app_service_core::SettingsStorageError::Read { .. }
+        ));
+        assert!(read_error.to_string().contains("unreadable"));
         assert_eq!(
             write_rendered_settings(&failing, &settings.render_config()),
             Err("disk full".to_owned())
@@ -1721,7 +1723,7 @@ mod tests {
         };
         assert!(matches!(
             invalid_storage.read(),
-            Err(app_service_core::SettingsStorageError::Read(_))
+            Err(app_service_core::SettingsStorageError::Read { .. })
         ));
         assert!(matches!(
             Settings::load_outcome_from(&invalid),

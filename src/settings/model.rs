@@ -511,8 +511,8 @@ impl Settings {
                 app_service_core::SettingsError::AccumulationOutOfRange(value) => {
                     SettingsValidationError::AccumulationMs(value)
                 }
-                app_service_core::SettingsError::PlaybackShortcuts(message) => {
-                    SettingsValidationError::PlaybackShortcuts(message)
+                app_service_core::SettingsError::PlaybackShortcuts { source } => {
+                    SettingsValidationError::PlaybackShortcuts(source.to_string())
                 }
                 app_service_core::SettingsError::EmptyOutputDirectory
                 | app_service_core::SettingsError::InvalidOutputDirectory => {

@@ -194,10 +194,7 @@ fn context_value_state(
 fn decode_text(
     text: wire::ContextText<'_>,
 ) -> Result<ContextValue<String>, RecordingContextCodecError> {
-    let value = match text.value() {
-        Some(value) => value,
-        None => "",
-    };
+    let value = text.value().unwrap_or_default();
     match context_value_state(text.state())? {
         wire::ContextValueState::Unknown if value.is_empty() => Ok(ContextValue::Unknown),
         wire::ContextValueState::Unknown => Err(RecordingContextCodecError::InvalidTextValue),

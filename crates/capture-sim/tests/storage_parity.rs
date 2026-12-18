@@ -665,7 +665,7 @@ fn real_filesystem_artifact_chains_preserve_ordered_cleanup_and_no_overwrite() {
     };
     assert!(matches!(
         prepared.start(None, Some(invalid_state)),
-        Err(native_raw_evt3::RawEvt3Error::InvalidConfiguration(_))
+        Err(native_raw_evt3::RawEvt3Error::InvalidInitialState(_))
     ));
     assert!(!invalid_path.exists());
     let mut raw_names = fs::read_dir(&raw_dir)

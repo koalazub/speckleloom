@@ -63,10 +63,13 @@ fn parse_dev_dep_msg_in_header(chunk: &[u8]) -> Result<DevDepMsgInHeader, Instru
             expected: USBTMC_MSG_IN,
         });
     }
-    let transfer_bytes = chunk
-        .get(4..8)
-        .and_then(|range| range.try_into().ok())
-        .ok_or(InstrumentError::HeaderTooShort { got: chunk.len() })?;
+    let transfer_bytes: [u8; 4] = match chunk.get(4..8) {
+        Some(range) => match range.try_into() {
+            Ok(bytes) => bytes,
+            Err(_) => return Err(InstrumentError::HeaderTooShort { got: chunk.len() }),
+        },
+        None => return Err(InstrumentError::HeaderTooShort { got: chunk.len() }),
+    };
     let transfer_size = u32::from_le_bytes(transfer_bytes) as usize;
     if transfer_size > MAX_RESPONSE_BYTES {
         return Err(InstrumentError::ResponseTooLarge {

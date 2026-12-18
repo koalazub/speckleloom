@@ -452,23 +452,21 @@ impl QuantityField {
     }
 
     pub const fn accepts_unit(self, unit: ContextUnit) -> bool {
-        match (self, unit) {
+        matches!(
+            (self, unit),
             (
                 Self::DriftRate,
                 ContextUnit::MicrometersPerSecond
-                | ContextUnit::MillimetersPerSecond
-                | ContextUnit::NewtonsPerSecond,
-            )
-            | (
+                    | ContextUnit::MillimetersPerSecond
+                    | ContextUnit::NewtonsPerSecond,
+            ) | (
                 Self::ContactForce,
                 ContextUnit::Newtons | ContextUnit::Millinewtons | ContextUnit::RawCounts,
-            )
-            | (
+            ) | (
                 Self::ContactTiming,
                 ContextUnit::Seconds | ContextUnit::Milliseconds | ContextUnit::Microseconds,
-            ) => true,
-            _ => false,
-        }
+            )
+        )
     }
 
     pub const fn requires_non_negative(self) -> bool {

@@ -45,10 +45,7 @@ impl std::error::Error for PiezoStartError {}
 fn host_monotonic_ns() -> u64 {
     static ANCHOR: OnceLock<Instant> = OnceLock::new();
     let started = ANCHOR.get_or_init(Instant::now);
-    match u64::try_from(started.elapsed().as_nanos()) {
-        Ok(nanoseconds) => nanoseconds,
-        Err(_overflow) => u64::MAX,
-    }
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn fail(control: &PiezoControl, port: &str, message: String) -> Result<(), String> {
@@ -230,10 +227,7 @@ struct MachineClock<'a, C: ReaderClock> {
 impl<C: ReaderClock> CoreReaderClock for MachineClock<'_, C> {
     fn now(&self) -> MonoTime {
         let elapsed = match self.clock.now().checked_duration_since(self.origin) {
-            Some(duration) => match u64::try_from(duration.as_nanos()) {
-                Ok(nanoseconds) => nanoseconds,
-                Err(_overflow) => u64::MAX,
-            },
+            Some(duration) => u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
             None => 0,
         };
         MonoTime::from_nanoseconds(elapsed)

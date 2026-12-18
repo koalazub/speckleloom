@@ -134,10 +134,7 @@ fn build_state<'a>(
         builder,
         &wire::TransportOptionsArgs {
             iterator_timeout_seconds_present: state.transport.iterator_timeout_seconds.is_some(),
-            iterator_timeout_seconds: match state.transport.iterator_timeout_seconds {
-                Some(value) => value,
-                None => 0.0,
-            },
+            iterator_timeout_seconds: state.transport.iterator_timeout_seconds.unwrap_or(0.0),
             raw: state.transport.raw,
             serial_selector: serial,
             address_selector: address,

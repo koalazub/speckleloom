@@ -693,6 +693,12 @@ impl std::fmt::Display for ReplayControllerError {
                 event_filters::FilterError::InvalidNeighborCount { maximum } => {
                     write!(formatter, "Minimum neighbors must be 1–{maximum}.")
                 }
+                event_filters::FilterError::EventCoordinateOutsideGeometry { .. } => {
+                    write!(
+                        formatter,
+                        "Event coordinates must stay inside the sensor frame."
+                    )
+                }
             },
             Self::NoSelection => write!(
                 formatter,

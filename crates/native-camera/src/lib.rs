@@ -723,17 +723,11 @@ struct TransportTelemetryRecorder {
 }
 
 fn microseconds(duration: Duration) -> u64 {
-    match u64::try_from(duration.as_micros()) {
-        Ok(microseconds) => microseconds,
-        Err(_overflow) => u64::MAX,
-    }
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 fn nanoseconds(duration: Duration) -> u64 {
-    match u64::try_from(duration.as_nanos()) {
-        Ok(nanoseconds) => nanoseconds,
-        Err(_overflow) => u64::MAX,
-    }
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn unix_time_ns() -> Option<u64> {
@@ -744,17 +738,11 @@ fn unix_time_ns() -> Option<u64> {
 }
 
 fn byte_count(bytes: usize) -> u64 {
-    match u64::try_from(bytes) {
-        Ok(bytes) => bytes,
-        Err(_overflow) => u64::MAX,
-    }
+    u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
 fn element_count(elements: usize) -> u64 {
-    match u64::try_from(elements) {
-        Ok(elements) => elements,
-        Err(_overflow) => u64::MAX,
-    }
+    u64::try_from(elements).unwrap_or(u64::MAX)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1876,10 +1864,7 @@ fn acquisition_loop(
         let raw_bytes = buffer.slice.len();
         let received_at = buffer.instant;
         let oldest_block_age = buffer.delay();
-        let backlog_blocks = match u64::try_from(runtime.backlog()) {
-            Ok(blocks) => blocks,
-            Err(_overflow) => u64::MAX,
-        };
+        let backlog_blocks = u64::try_from(runtime.backlog()).unwrap_or(u64::MAX);
         let health = Some(NativeDriverHealth {
             backlog_packets: backlog_blocks,
             dropped_packets: None,

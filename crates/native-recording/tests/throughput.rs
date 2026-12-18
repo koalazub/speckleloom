@@ -584,7 +584,7 @@ fn measure(
             .join(",")
     );
     submit_ns.sort_unstable();
-    let percentile = |percent: usize| -> Result<usize, Box<dyn std::error::Error>> {
+    let percentile = |percent: usize| -> Result<u128, Box<dyn std::error::Error>> {
         let index = (submit_ns.len() * percent).div_ceil(100).saturating_sub(1);
         let Some(value) = submit_ns.get(index).copied() else {
             return Err(invalid_data("submit latency samples are empty").into());

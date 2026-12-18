@@ -50,9 +50,10 @@ impl CommandKind {
     }
 
     pub fn from_wire(kind: wire::CommandKind) -> Option<Self> {
-        match Self::try_from(kind) {
-            Ok(kind) => Some(kind),
-            Err(_) => None,
+        if let Ok(kind) = Self::try_from(kind) {
+            Some(kind)
+        } else {
+            None
         }
     }
 
@@ -198,11 +199,7 @@ impl TryFrom<wire::Command<'_>> for CommandSpec {
 
     fn try_from(command: wire::Command<'_>) -> Result<Self, Self::Error> {
         let kind = CommandKind::from_wire(command.kind()).ok_or(ProtocolError::InvalidCommand)?;
-        let path = match command.path() {
-            Some(path) => path,
-            None => "",
-        }
-        .to_owned();
+        let path = command.path().unwrap_or_default().to_owned();
         let recording_context = command
             .recording_context()
             .is_some()

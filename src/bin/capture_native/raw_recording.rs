@@ -18,7 +18,8 @@ use native_camera::{
 use native_raw_evt3::{
     AdmissionError, AttachmentKind, Evt3InitialState, HostReceipt, IncompleteReason, ManifestEntry,
     RawEvt3Attachment, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Receipt, RawEvt3Spec,
-    RawEvt3Writer, SensorClockStartMicros, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
+    RawEvt3Writer, SensorClockStartMicros, SensorGeometry, SinkError, SourceIdentity, SourceKind,
+    SourceModel,
 };
 use native_recording::NativeRecordingConfiguration;
 use native_stream_types::{NativeDeviceInfo, PiezoBatch};
@@ -683,6 +684,10 @@ pub(super) fn apply_raw_stop(
                 Some(IncompleteReason::SinkFailure {
                     operation: "finalize".to_owned(),
                     message: "raw EVT3 writer handle was unavailable".to_owned(),
+                    source: SinkError::new(
+                        io::ErrorKind::Other,
+                        "raw EVT3 writer handle was unavailable",
+                    ),
                 }),
             ),
         };
@@ -702,6 +707,10 @@ pub(super) fn apply_raw_stop(
             let sink_reason = IncompleteReason::SinkFailure {
                 operation: "detach_sink".to_owned(),
                 message: "raw EVT3 block sink was not installed when recording stopped".to_owned(),
+                source: SinkError::new(
+                    io::ErrorKind::Other,
+                    "raw EVT3 block sink was not installed when recording stopped",
+                ),
             };
             let operator_abort = matches!(&report.abort, Some(RawAbort::Operator(_)));
             let execution_failure = matches!(&report.abort, Some(RawAbort::Failure(_)));

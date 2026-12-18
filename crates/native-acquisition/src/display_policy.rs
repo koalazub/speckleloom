@@ -319,9 +319,10 @@ impl AppliedDisplay {
                 }
                 PolicyProvenance::ManualRequest => wire::DisplayAdjustmentProvenance::ManualRequest,
             },
-            observed_batches: match u32::try_from(self.observed_batches()) {
-                Ok(batches) => Some(batches),
-                Err(_overflow) => None,
+            observed_batches: if let Ok(batches) = u32::try_from(self.observed_batches()) {
+                Some(batches)
+            } else {
+                None
             },
             median_events_per_us: self.median_events_per_us(),
         }

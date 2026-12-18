@@ -140,6 +140,7 @@ impl PartialEq<str> for RawFinalizeFailure {
 pub(super) enum NativeFinalizeFailureKind {
     Incomplete,
     Failed,
+    WriterFailed,
     FinalizationFailed,
     WriterPanicked,
     WriterHandleMissing,
@@ -150,6 +151,7 @@ impl NativeFinalizeFailureKind {
         match error {
             NativeRecordingFinalizeError::Incomplete { .. } => Self::Incomplete,
             NativeRecordingFinalizeError::Failed { .. } => Self::Failed,
+            NativeRecordingFinalizeError::WriterFailed { .. } => Self::WriterFailed,
             NativeRecordingFinalizeError::FinalizationFailed { .. } => Self::FinalizationFailed,
             NativeRecordingFinalizeError::WriterPanicked => Self::WriterPanicked,
             NativeRecordingFinalizeError::WriterHandleMissing => Self::WriterHandleMissing,
@@ -215,7 +217,13 @@ impl DerivedOutputFailure {
     ) -> Self {
         let kind = match error.kind() {
             NativeRecordingFailureKind::Admission => DerivedOutputFailureKind::AdmissionOverflow,
-            NativeRecordingFailureKind::Other => DerivedOutputFailureKind::Submit,
+            NativeRecordingFailureKind::Configuration
+            | NativeRecordingFailureKind::DeviceGeometry
+            | NativeRecordingFailureKind::Marker
+            | NativeRecordingFailureKind::Io
+            | NativeRecordingFailureKind::State
+            | NativeRecordingFailureKind::Writer
+            | NativeRecordingFailureKind::Startup => DerivedOutputFailureKind::Submit,
         };
         Self {
             kind,

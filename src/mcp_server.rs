@@ -389,7 +389,7 @@ impl ServerHandler for PropheseeMcpServer {
                     format!("unknown tool: {}", request.name),
                 ),
                 BridgeIntentError::UnexpectedDestination
-                | BridgeIntentError::InvalidDestination => {
+                | BridgeIntentError::InvalidDestination { .. } => {
                     (ErrorCode::INVALID_PARAMS, error.to_string())
                 }
             };

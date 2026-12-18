@@ -47,7 +47,7 @@ pub(super) fn decode_control(packet: &[u8]) -> Result<WorkerCommand, String> {
     let path = command.path().unwrap_or_default();
     let context = match recording_context::command_context(command) {
         Ok(context) => context,
-        Err(error) => return Ok(WorkerCommand::Unsupported(error)),
+        Err(error) => return Ok(WorkerCommand::Unsupported(error.to_string())),
     };
     if path.len() > super::MAX_CONTROL_PATH_BYTES {
         return Ok(WorkerCommand::Unsupported(format!(

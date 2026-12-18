@@ -247,7 +247,7 @@ fn write_clip(
     let mut pipeline = (mode == ClipMode::FilteredDerived)
         .then(|| EventFilterPipeline::new(width, height, filters.to_vec()))
         .transpose()
-        .map_err(ClipError::Rejected)?;
+        .map_err(|error| ClipError::Rejected(error.to_string()))?;
     let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)

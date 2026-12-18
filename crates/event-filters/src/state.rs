@@ -105,10 +105,9 @@ impl NeighborState {
             Ok(width) => width,
             Err(_) => return Err(FilterError::SensorGeometryOutOfBounds),
         };
-        let height_usize = match usize::try_from(height) {
-            Ok(height) => height,
-            Err(_) => return Err(FilterError::SensorGeometryOutOfBounds),
-        };
+        if usize::try_from(height).is_err() {
+            return Err(FilterError::SensorGeometryOutOfBounds);
+        }
         let width_bound = i64::from(width);
         let height_bound = i64::from(height);
         let radius = i64::from(radius_px);
@@ -226,15 +225,13 @@ impl NeighborState {
                 (None, None) => None,
             };
             let new_previous_seen = previous.is_some() || prior_last.is_some();
-            if previous.is_none() && prior_last.is_none() {
-                if let Some(prior_previous) = prior_previous {
-                    new_previous = Some(prior_previous);
-                }
+            if previous.is_none()
+                && prior_last.is_none()
+                && let Some(prior_previous) = prior_previous
+            {
+                new_previous = Some(prior_previous);
             }
-            let new_previous = match new_previous {
-                Some(previous) => previous,
-                None => 0,
-            };
+            let new_previous = new_previous.unwrap_or_default();
             match (
                 self.previous.get_mut(pixel),
                 self.previous_seen.get_mut(pixel),
