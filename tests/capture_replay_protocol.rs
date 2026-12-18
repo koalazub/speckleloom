@@ -1779,15 +1779,18 @@ fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_componen
     let input = directory.path().join("source.mcap");
     let _fixture = fixtures::clip_fixture(&input, 10_000, 150)?;
     let cancel = Arc::new(AtomicBool::new(false));
-    let cases: [(
-        &str,
+    type ClipErrorPredicate = fn(&replay_clip::ClipError) -> bool;
+    type ClipArgumentCase = (
+        &'static str,
         u64,
         u64,
         replay_clip::ClipMode,
         Vec<FilterSpec>,
-        &str,
-        fn(&replay_clip::ClipError) -> bool,
-    ); 2] = [
+        &'static str,
+        ClipErrorPredicate,
+    );
+    type ClipSourceCase = (ClipSourceVariant, &'static str, ClipErrorPredicate);
+    let cases: [ClipArgumentCase; 2] = [
         (
             "empty-range.mcap",
             5_000,
@@ -1829,7 +1832,7 @@ fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_componen
         assert_no_clip_source(&error)?;
         assert!(!output.exists());
     }
-    let variants: [(ClipSourceVariant, &str, fn(&replay_clip::ClipError) -> bool); 4] = [
+    let variants: [ClipSourceCase; 4] = [
         (
             ClipSourceVariant::MissingSummary,
             contracts::CLIP_SOURCE_MISSING_SUMMARY,
@@ -2149,7 +2152,6 @@ enum StorageOperation {
     Flush,
     SyncFile,
     HardLink,
-    Rename,
     RemoveFile,
     SyncDirectory,
     InspectOutput,
@@ -2164,7 +2166,6 @@ impl StorageOperation {
             Self::Flush => "flush",
             Self::SyncFile => "sync_file",
             Self::HardLink => "hard_link",
-            Self::Rename => "rename",
             Self::RemoveFile => "remove_file",
             Self::SyncDirectory => "sync_directory",
             Self::InspectOutput => "inspect_output",
@@ -2367,16 +2368,6 @@ impl ClipStorage for FaultStorage {
             }
             Some(action) => Err(unsupported_fault(StorageOperation::HardLink, action)),
             None => self.inner.hard_link(source, destination),
-        }
-    }
-
-    fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        match self.take(StorageOperation::Rename) {
-            Some(FaultAction::IoError(kind)) => {
-                Err(injected_error(StorageOperation::Rename, kind))
-            }
-            Some(action) => Err(unsupported_fault(StorageOperation::Rename, action)),
-            None => self.inner.rename(source, destination),
         }
     }
 
@@ -2937,7 +2928,7 @@ fn clip_storage_faults_cover_publication_and_cleanup() -> TestResult<()> {
 }
 
 #[test]
-fn clip_storage_faults_cover_source_identity_and_rename() -> TestResult<()> {
+fn clip_storage_faults_cover_source_identity() -> TestResult<()> {
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("source.mcap");
     let _fixture = fixtures::clip_fixture(&input, 10_000, 150)?;
@@ -3010,29 +3001,6 @@ fn clip_storage_faults_cover_source_identity_and_rename() -> TestResult<()> {
     assert_io_source_kind(&error, io::ErrorKind::PermissionDenied)?;
     assert!(!metadata_output.exists());
     assert_eq!(partial_entry_count(directory.path())?, 0);
-
-    let rename_source = directory.path().join("rename-source.tmp");
-    let rename_target = directory.path().join("rename-target.tmp");
-    fs::write(&rename_source, b"rename-content")?;
-    let rename_storage = FaultStorage::new(
-        vec![FaultRule {
-            operation: StorageOperation::Rename,
-            occurrence: 1,
-            action: FaultAction::IoError(io::ErrorKind::AlreadyExists),
-        }],
-        None,
-    );
-    let rename_error = ClipStorage::rename(&rename_storage, &rename_source, &rename_target)
-        .err()
-        .ok_or_else(|| io::Error::other("rename fault must fail"))?;
-    assert_eq!(rename_error.kind(), io::ErrorKind::AlreadyExists);
-    assert_eq!(fs::read(&rename_source)?, b"rename-content");
-    assert!(!rename_target.exists());
-
-    let real_storage = RealClipStorage;
-    ClipStorage::rename(&real_storage, &rename_source, &rename_target)?;
-    assert!(!rename_source.exists());
-    assert_eq!(fs::read(&rename_target)?, b"rename-content");
     Ok(())
 }
 

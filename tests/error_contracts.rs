@@ -1,6 +1,7 @@
 mod support;
 
 #[path = "../src/replay_clip.rs"]
+#[allow(dead_code)]
 mod replay_clip;
 
 mod protocol {

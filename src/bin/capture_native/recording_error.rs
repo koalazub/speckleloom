@@ -100,10 +100,6 @@ impl RecordingStartFailure {
         }
     }
 
-    pub(super) fn kind(&self) -> RecordingStartFailureKind {
-        self.kind
-    }
-
     pub(super) fn message(&self) -> &str {
         &self.message
     }

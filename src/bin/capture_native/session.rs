@@ -284,7 +284,11 @@ impl CommandContext<'_> {
                     return Ok(CommandAction::Continue);
                 }
                 if let Err(error) = self.piezo_reader.try_shutdown() {
-                    publish_error(self.bus, DiagnosticCategory::PiezoReconnect, &error);
+                    publish_error(
+                        self.bus,
+                        DiagnosticCategory::PiezoReconnect,
+                        &error.to_string(),
+                    );
                 }
                 let (next_reader, next_receiver) =
                     PiezoReader::start_with_wake(Arc::clone(self.wake));

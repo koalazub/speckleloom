@@ -1406,8 +1406,10 @@ mod tests {
     }
 
     fn invalid_configuration_state() -> configuration::ConfigurationState {
-        let mut sensor = configuration::DeviceSensorConfiguration::default();
-        sensor.x_mask = vec![0];
+        let sensor = configuration::DeviceSensorConfiguration {
+            x_mask: vec![0],
+            ..Default::default()
+        };
         configuration::ConfigurationState {
             session_generation: 1,
             request_id: 1,

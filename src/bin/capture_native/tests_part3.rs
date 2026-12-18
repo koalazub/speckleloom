@@ -66,8 +66,10 @@ fn recording_configuration_snapshot_preserves_typed_encode_error_chain() {
 
 #[test]
 fn recording_start_configuration_preserves_typed_context_failure_chain() {
-    let mut context = recording_context::RecordingContext::default();
-    context.rig_identity = recording_context::ContextValue::Known("x".repeat(513));
+    let context = recording_context::RecordingContext {
+        rig_identity: recording_context::ContextValue::Known("x".repeat(513)),
+        ..Default::default()
+    };
     let error = recording_start_configuration(
         &PathBuf::from("recording.mcap"),
         &SensorCall::Idle,

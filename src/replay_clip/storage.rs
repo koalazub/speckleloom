@@ -14,7 +14,6 @@ pub trait ClipStorage {
 
     fn create_new(&self, path: &Path) -> io::Result<Self::File>;
     fn hard_link(&self, source: &Path, destination: &Path) -> io::Result<()>;
-    fn rename(&self, source: &Path, destination: &Path) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     fn sync_directory(&self, directory: &Path) -> io::Result<()>;
     fn output_len(&self, path: &Path) -> io::Result<u64>;
@@ -64,10 +63,6 @@ impl ClipStorage for RealClipStorage {
 
     fn hard_link(&self, source: &Path, destination: &Path) -> io::Result<()> {
         fs::hard_link(source, destination)
-    }
-
-    fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        fs::rename(source, destination)
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
