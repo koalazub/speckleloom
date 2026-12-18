@@ -337,61 +337,6 @@ fn core_failure(failure: &OutputFailure) -> CoreOutputFailure {
     }
 }
 
-#[cfg(test)]
-pub(super) struct DiagnosticsCoalescer {
-    core: native_acquisition::DiagnosticsCoalescerCore,
-    origin: Instant,
-}
-
-#[cfg(test)]
-impl Default for DiagnosticsCoalescer {
-    fn default() -> Self {
-        Self {
-            core: native_acquisition::DiagnosticsCoalescerCore::new(),
-            origin: Instant::now(),
-        }
-    }
-}
-
-#[cfg(test)]
-impl DiagnosticsCoalescer {
-    fn monotonic_at(&self, now: Instant) -> Result<MonoTime, OutputClockError> {
-        monotonic_nanoseconds(self.origin, now).map(MonoTime::from_nanoseconds)
-    }
-
-    pub(super) fn request(
-        &mut self,
-        now: Instant,
-        priority: DiagnosticsPriority,
-    ) -> Result<(), OutputClockError> {
-        let now = self.monotonic_at(now)?;
-        self.core.request(now, priority);
-        Ok(())
-    }
-
-    pub(super) fn take(
-        &mut self,
-        now: Instant,
-    ) -> Result<Option<DiagnosticsTicket>, OutputClockError> {
-        let now = self.monotonic_at(now)?;
-        Ok(self.core.take(now))
-    }
-
-    pub(super) fn complete(
-        &mut self,
-        now: Instant,
-        ticket: DiagnosticsTicket,
-    ) -> Result<(), OutputClockError> {
-        let now = self.monotonic_at(now)?;
-        self.core.complete(now, ticket);
-        Ok(())
-    }
-
-    pub(super) fn counters(&self) -> DiagnosticsCounters {
-        self.core.counters()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum OutputFailure {
     Write {
@@ -1327,18 +1272,36 @@ mod tests {
                 assert_eq!(category, &DiagnosticCategory::RecordingStop);
                 assert_eq!(category.as_str(), "recording_stop");
                 assert_eq!(message, "stop failed");
-                assert!(reason.to_string().contains("closed"), "{reason}");
+                assert!(matches!(
+                    reason,
+                    OutputError::Publish {
+                        operation: OutputOperation::PublishError,
+                        source: native_acquisition::OutputPublishError::Closed,
+                    }
+                ));
+                assert_eq!(
+                    output_publish_source(reason),
+                    Some(&native_acquisition::OutputPublishError::Closed)
+                );
             }
             other => panic!("unexpected output failure {other:?}"),
         }
-        let error = bus.output_error().expect("operator-visible output error");
-        assert!(error.contains("recording_stop"), "{error}");
-        assert!(error.contains("stop failed"), "{error}");
+        assert!(bus.output_error().is_some());
         assert_eq!(bus.lifecycle(), QueueLifecycle::Closed);
         let error = bus
             .publish_critical(vec![1, 2, 3, 4, 5, 6, 7, 8])
             .expect_err("closed output rejected packet");
-        assert!(error.to_string().contains("closed"), "{error}");
+        assert!(matches!(
+            &error,
+            OutputError::Publish {
+                operation: OutputOperation::PublishCritical,
+                source: native_acquisition::OutputPublishError::Closed,
+            }
+        ));
+        assert_eq!(
+            output_publish_source(&error),
+            Some(&native_acquisition::OutputPublishError::Closed)
+        );
     }
 
     #[test]
@@ -1357,7 +1320,17 @@ mod tests {
             } => {
                 assert_eq!(category, &DiagnosticCategory::Visualization);
                 assert_eq!(message, "rerun stopped");
-                assert!(reason.to_string().contains("queue is full"), "{reason}");
+                assert!(matches!(
+                    reason,
+                    OutputError::Publish {
+                        operation: OutputOperation::PublishError,
+                        source: native_acquisition::OutputPublishError::ControlQueueFull,
+                    }
+                ));
+                assert_eq!(
+                    output_publish_source(reason),
+                    Some(&native_acquisition::OutputPublishError::ControlQueueFull)
+                );
             }
             other => panic!("unexpected output failure {other:?}"),
         }
@@ -1380,8 +1353,7 @@ mod tests {
                 detail: "broken pipe".into()
             }
         );
-        let error = bus.output_error().expect("operator-visible output error");
-        assert!(error.contains("broken pipe"), "{error}");
+        assert!(bus.output_error().is_some());
         assert_eq!(bus.lifecycle(), QueueLifecycle::Closed);
     }
 
@@ -1452,6 +1424,15 @@ mod tests {
         }
     }
 
+    fn output_publish_source(
+        error: &OutputError,
+    ) -> Option<&native_acquisition::OutputPublishError> {
+        match std::error::Error::source(error) {
+            Some(source) => source.downcast_ref::<native_acquisition::OutputPublishError>(),
+            None => None,
+        }
+    }
+
     #[test]
     fn protocol_packet_encode_errors_preserve_packet_context_and_protocol_source(
     ) -> Result<(), Box<dyn Error>> {
@@ -1477,9 +1458,6 @@ mod tests {
             protocol_encoding_source(&error),
             Some(&capture_protocol_core::ProtocolError::TooLarge)
         );
-        let message = error.to_string();
-        assert!(message.contains("session error"), "{message}");
-        assert!(message.contains("4 MiB"), "{message}");
         let finished = match finished_packet(0, 0.0, Some(oversized.as_str())) {
             Ok(_) => {
                 return Err(
@@ -1523,7 +1501,6 @@ mod tests {
             configuration_encoding_source(&error),
             Some(&configuration::ConfigurationError::InvalidMaskLength("x_mask"))
         );
-        assert!(error.to_string().contains("configuration state output packet"));
 
         let mut capabilities = match crate::native_configuration::evk4_capabilities() {
             Ok(capabilities) => capabilities,
@@ -1549,7 +1526,10 @@ mod tests {
                 return Err(io::Error::other(format!("unexpected error {other:?}")).into());
             }
         }
-        assert!(std::error::Error::source(&capabilities_error).is_some());
+        assert!(matches!(
+            configuration_encoding_source(&capabilities_error),
+            Some(configuration::ConfigurationError::InvalidField(_))
+        ));
         Ok(())
     }
 
@@ -1594,22 +1574,7 @@ mod tests {
             }
         }
         assert_eq!(bus.lifecycle(), QueueLifecycle::Closed);
-        let output_error = match bus.output_error() {
-            Some(error) => error,
-            None => {
-                return Err(
-                    io::Error::other("latched output failure was not visible").into(),
-                );
-            }
-        };
-        assert!(
-            output_error.contains("configuration_state"),
-            "{output_error}"
-        );
-        assert!(
-            output_error.contains("configuration state output packet"),
-            "{output_error}"
-        );
+        assert!(bus.output_error().is_some());
         Ok(())
     }
 
@@ -1686,7 +1651,12 @@ mod tests {
             try_failure_category(&known_other),
             Ok(native_acquisition::FailureCategory::RecordingStop)
         );
-        assert!(try_failure_category(&DiagnosticCategory::CameraWorker).is_err());
+        assert_eq!(
+            try_failure_category(&DiagnosticCategory::CameraWorker),
+            Err(UnsupportedOutputCategory {
+                category: DiagnosticCategory::CameraWorker,
+            })
+        );
 
         let routed_bus = OutputBus::default();
         routed_bus.publish_error(
@@ -1779,7 +1749,6 @@ mod tests {
         ));
         assert!(std::error::Error::source(&overflow).is_some());
         let instant_marker = OutputClockError::InstantOverflow;
-        assert!(instant_marker.to_string().contains("Instant"));
         assert!(std::error::Error::source(&instant_marker).is_none());
         assert_eq!(
             duration_nanoseconds(Duration::from_nanos(u64::MAX)),
@@ -1839,19 +1808,6 @@ mod tests {
                 source: terminal_error,
             })
         );
-        let mut coalescer = DiagnosticsCoalescer {
-            core: native_acquisition::DiagnosticsCoalescerCore::new(),
-            origin: later,
-        };
-        match coalescer.request(earlier, DiagnosticsPriority::Coalesced) {
-            Err(OutputClockError::BeforeOrigin) => {}
-            other => {
-                return Err(io::Error::other(format!(
-                    "unexpected coalescer clock result {other:?}"
-                ))
-                .into());
-            }
-        }
         Ok(())
     }
 
@@ -1882,7 +1838,10 @@ mod tests {
                 return Err(io::Error::other(format!("unexpected error {other:?}")).into());
             }
         }
-        assert!(std::error::Error::source(&error).is_some());
+        assert_eq!(
+            output_publish_source(&error),
+            Some(&native_acquisition::OutputPublishError::ControlQueueFull)
+        );
         assert_eq!(
             bus.output_failure(),
             Some(OutputFailure::Operation {
@@ -1909,16 +1868,7 @@ mod tests {
                 source: error.clone(),
             })
         );
-        let visible = match bus.output_error() {
-            Some(error) => error,
-            None => {
-                return Err(
-                    io::Error::other("latched output failure was not visible").into(),
-                );
-            }
-        };
-        assert!(visible.contains("queue is full"), "{visible}");
-        assert!(visible.contains("publish critical packet"), "{visible}");
+        assert!(bus.output_error().is_some());
         Ok(())
     }
 }

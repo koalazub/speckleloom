@@ -512,8 +512,8 @@ impl OutputBusCore {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiagnosticsCoalescerCore, DiagnosticsPriority, OUTPUT_CONTROL_LIMIT, OutputBusCore,
-        OutputFailure,
+        DiagnosticsCoalescerCore, DiagnosticsPriority, DiagnosticsScheduled, OUTPUT_CONTROL_LIMIT,
+        OutputBusCore, OutputFailure,
     };
     use crate::category::FailureCategory;
     use crate::time::MonoTime;
@@ -537,6 +537,72 @@ mod tests {
         assert_eq!(counters.published, 2);
         assert_eq!(counters.coalesced, 1);
         assert_eq!(counters.forced, 1);
+    }
+
+    #[test]
+    fn coalescer_bounds_repeated_high_rate_requests() {
+        let mut coalescer = DiagnosticsCoalescerCore::default();
+        let start = MonoTime::ZERO;
+        let mut clock = start;
+        let mut publications = 0_u64;
+        for frame in 0..600_u64 {
+            coalescer.request(clock, DiagnosticsPriority::Coalesced);
+            while let Some(ticket) = coalescer.take(clock) {
+                coalescer.complete(clock, ticket);
+                publications += 1;
+            }
+            clock = start + std::time::Duration::from_millis(frame * 8 + 1);
+        }
+        assert!((20..=40).contains(&publications), "{publications}");
+        let counters = coalescer.counters();
+        assert_eq!(counters.requested, 600);
+        assert_eq!(counters.published, publications);
+        assert!(counters.coalesced > 500);
+    }
+
+    #[test]
+    fn coalescer_coalesces_in_flight_requests_into_one_successor(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut coalescer = DiagnosticsCoalescerCore::new();
+        let start = MonoTime::ZERO;
+        coalescer.request(start, DiagnosticsPriority::Coalesced);
+        let initial = coalescer
+            .take(start)
+            .ok_or_else(|| std::io::Error::other("initial publication was not due"))?;
+        let during = start + std::time::Duration::from_millis(1);
+        for _ in 0..64 {
+            coalescer.request(during, DiagnosticsPriority::Coalesced);
+        }
+        assert_eq!(
+            coalescer.scheduled(),
+            Some(DiagnosticsScheduled {
+                due_at: during,
+                forced: false,
+            })
+        );
+        coalescer.complete(during, initial);
+        assert!(coalescer.take(during).is_none());
+        let after_interval = during + super::DIAGNOSTICS_MIN_INTERVAL;
+        assert_eq!(
+            coalescer.scheduled(),
+            Some(DiagnosticsScheduled {
+                due_at: after_interval,
+                forced: false,
+            })
+        );
+        assert_eq!(coalescer.next_deadline(during), Some(after_interval));
+        let successor = coalescer
+            .take(after_interval)
+            .ok_or_else(|| std::io::Error::other("coalesced successor request was lost"))?;
+        assert!(!successor.forced);
+        coalescer.complete(after_interval, successor);
+        assert!(coalescer.take(after_interval).is_none());
+        let counters = coalescer.counters();
+        assert_eq!(counters.requested, 65);
+        assert_eq!(counters.published, 2);
+        assert_eq!(counters.coalesced, 63);
+        assert_eq!(counters.forced, 0);
+        Ok(())
     }
 
     #[test]

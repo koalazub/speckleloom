@@ -4655,27 +4655,24 @@ fn install_test_bench_standby(
 }
 
 fn wait_for_preparation_settled(supervisor: &Supervisor) -> RecordingPreparationSnapshot {
-    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let state = supervisor.advance_recording_preparation();
         if !state.is_active() {
             return state;
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for preparation to settle; stuck in {state:?}"
-        );
         let mut receiver = supervisor
             .bench
             .updates
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(rx) = receiver.as_mut() {
-            let received = rx.recv_timeout(Duration::from_millis(50)).is_ok();
+            let received = rx.recv();
             drop(receiver);
-            if received {
-                supervisor.bench_record_event(BenchEvent::UpdateObserved);
-            }
+            assert!(
+                received.is_ok(),
+                "bench update channel closed while preparation remained active in {state:?}"
+            );
+            supervisor.bench_record_event(BenchEvent::UpdateObserved);
         } else {
             panic!("bench updates receiver must be installed while preparation is active");
         }

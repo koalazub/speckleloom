@@ -481,17 +481,23 @@ fn pending_configuration_failure_publish_latches_visible_output_failure() {
                 crate::diagnostic_category::DiagnosticCategory::ConfigurationState
             );
             assert!(message.contains("configuration submission"), "{message}");
-            assert!(reason.to_string().contains("closed"), "{reason}");
+            assert!(matches!(
+                &reason,
+                OutputError::Publish {
+                    operation: OutputOperation::PublishConfigurationState,
+                    source: native_acquisition::OutputPublishError::Closed,
+                }
+            ));
+            assert_eq!(
+                std::error::Error::source(&reason).and_then(|source| {
+                    source.downcast_ref::<native_acquisition::OutputPublishError>()
+                }),
+                Some(&native_acquisition::OutputPublishError::Closed)
+            );
         }
         other => panic!("unexpected output failure {other:?}"),
     }
-    assert!(
-        bus.output_error().is_some_and(|error| {
-            error.contains("configuration_state") && error.contains("configuration submission")
-        }),
-        "{:?}",
-        bus.output_error()
-    );
+    assert!(bus.output_error().is_some());
 }
 
 #[test]

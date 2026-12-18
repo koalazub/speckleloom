@@ -6,7 +6,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::format::{
@@ -14,8 +14,8 @@ use crate::format::{
 };
 
 use super::{
-    RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Writer, create_with_sink_factory,
-    worker::EvidenceSink,
+    RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Writer, RawEvt3WriterPhase,
+    create_with_sink_factory, worker::EvidenceSink,
 };
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -264,13 +264,11 @@ fn prepared_writer_start_returns_before_preamble_io_and_accepts_blocks()
         RawEvt3PoolConfig::default(),
         Box::new(sink),
     )?;
-    let started = Instant::now();
     let writer = prepared.start(None, None)?;
-    assert!(
-        started.elapsed() < Duration::from_millis(250),
-        "start blocked on preamble I/O"
-    );
+    assert_eq!(writer.stats()?.phase, RawEvt3WriterPhase::Accepting);
     wait_for_flag(&entered)?;
+    assert_eq!(records.load(Ordering::SeqCst), 1);
+    assert_eq!(path.metadata()?.len(), 0);
     writer.admit_block(
         super::HostReceipt {
             unix_ns: 1_700_000_001_000_000_000,
@@ -286,6 +284,7 @@ fn prepared_writer_start_returns_before_preamble_io_and_accepts_blocks()
         &[0x55, 0x66],
     )?;
     assert_eq!(writer.stats()?.ready_blocks, 2);
+    assert_eq!(path.metadata()?.len(), 0);
     {
         let (lock, signal) = &*release;
         match lock.lock() {
@@ -295,6 +294,7 @@ fn prepared_writer_start_returns_before_preamble_io_and_accepts_blocks()
         signal.notify_all();
     }
     writer.wait_ready()?;
+    assert!(path.metadata()?.len() > 0);
     let receipt = writer.finish();
     assert!(matches!(receipt.outcome, RawEvt3Outcome::Complete(_)));
     assert_eq!(receipt.blocks_accepted, 2);

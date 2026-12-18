@@ -302,10 +302,55 @@ fn raw_preparation_failure_removes_partial_spool_and_container() {
 }
 
 #[test]
-fn raw_preparation_performs_file_work_before_start_and_start_is_metadata_only() {
+fn raw_preparation_performs_file_work_before_start_and_start_is_metadata_only(
+) -> Result<(), Box<dyn std::error::Error>> {
     let scratch = ScratchDirectory::new();
+    let gate_parent = scratch.path().join("startup-gate");
+    std::fs::create_dir(&gate_parent)?;
+    let gate_path = gate_parent.join("prepared.mcap");
+    let prepared = RawRecordingPreparation::prepare(RawRecordingRequest {
+        recording_path: &gate_path,
+        info: &raw_test_info(),
+        model: &CameraModelId::new("prophesee_evk4"),
+        configuration: &raw_test_configuration(),
+    })
+    .map_err(io::Error::other)?;
+    std::fs::rename(&gate_parent, scratch.path().join("startup-gate-moved"))?;
+    let session = match prepared.start(Some(raw_test_evt3_state())) {
+        Ok(session) => session,
+        Err(error) => {
+            return Err(io::Error::other(format!(
+                "raw start unexpectedly awaited gated preamble I/O: {error}"
+            ))
+            .into());
+        }
+    };
+    let error = match session.wait_ready() {
+        Ok(()) => {
+            return Err(io::Error::other(
+                "gated preamble directory sync unexpectedly succeeded",
+            )
+            .into());
+        }
+        Err(error) => error,
+    };
+    assert!(error.contains("raw EVT3 container I/O failed"), "{error}");
+    let stop = session.stop(
+        || true,
+        || (NativeRawSinkTelemetry::default(), None),
+        None,
+    );
+    let report = stop.finish();
+    assert!(matches!(
+        report.receipt.as_ref().map(|receipt| &receipt.outcome),
+        Some(RawEvt3Outcome::Incomplete(IncompleteReason::SinkFailure {
+            operation,
+            ..
+        })) if operation.as_str() == "sync_directory"
+    ));
+
     let path = scratch.path().join("prepared.mcap");
-    let raw_path = raw_evidence_path(&path).unwrap();
+    let raw_path = raw_evidence_path(&path).map_err(io::Error::other)?;
     let spool_path = piezo_spool_path(&path);
     let prepared = RawRecordingPreparation::prepare(RawRecordingRequest {
         recording_path: &path,
@@ -313,25 +358,22 @@ fn raw_preparation_performs_file_work_before_start_and_start_is_metadata_only() 
         model: &CameraModelId::new("prophesee_evk4"),
         configuration: &raw_test_configuration(),
     })
-    .unwrap();
+    .map_err(io::Error::other)?;
     assert!(raw_path.exists());
     assert!(spool_path.exists());
-    let started = Instant::now();
-    let session = prepared.start(Some(raw_test_evt3_state())).unwrap();
-    assert!(
-        started.elapsed() < Duration::from_millis(250),
-        "raw start held the reservation while preparing container state"
-    );
-    session.wait_ready().unwrap();
+    let session = prepared
+        .start(Some(raw_test_evt3_state()))
+        .map_err(io::Error::other)?;
+    session.wait_ready().map_err(io::Error::other)?;
     let stop = session.stop(
         || true,
         || (NativeRawSinkTelemetry::default(), None),
         None,
     );
     let report = stop.finish();
-    let recovered = native_raw_evt3::RecoveredRecording::read(&report.path).unwrap();
+    let recovered = native_raw_evt3::RecoveredRecording::read(&report.path)?;
     assert_eq!(
-        recovered.manifest.evt3_initial_state().unwrap(),
+        recovered.manifest.evt3_initial_state()?,
         Some(native_raw_evt3::Evt3InitialState {
             sensor_time_us: 43_444_008,
             overflows: 2,
@@ -343,6 +385,7 @@ fn raw_preparation_performs_file_work_before_start_and_start_is_metadata_only() 
         })
     );
     assert!(spool_path.exists());
+    Ok(())
 }
 
 #[test]

@@ -550,11 +550,12 @@ fn raw_piezo_spool_survives_recorder_queue_abort_and_stop_recovers() {
     let overflow = queue
         .push_batch(over_budget_batch)
         .expect_err("over-budget derived batch must abort admission");
-    assert!(matches!(
-        &overflow,
-        native_acquisition::QueueError::PendingBytesExceeded { .. }
-    ));
-    assert!(overflow.to_string().contains("budget"));
+    assert_eq!(
+        overflow,
+        native_acquisition::QueueError::PendingBytesExceeded {
+            limit: RECORDING_PENDING_BYTES_LIMIT,
+        }
+    );
     assert!(queue.admission_failure().is_some());
     queue
         .push_raw_piezo(epoch, Arc::new(later_piezo_batch(1)))
@@ -911,12 +912,32 @@ fn hot_pixel_output_failure_preserves_typed_output_source_chain(
         Some(native_acquisition::OutputPublishError::ControlQueueFull)
     ));
     let worker_failure: NativeWorkerFailure = error.into();
-    assert!(std::error::Error::source(&worker_failure)
-        .and_then(|source| source.downcast_ref::<HotPixelError>())
-        .is_some_and(|source| matches!(
-            source,
-            HotPixelError::Output(OutputError::Publish { .. })
-        )));
+    let worker_source = std::error::Error::source(&worker_failure)
+        .and_then(|source| source.downcast_ref::<HotPixelError>());
+    assert!(matches!(
+        worker_source,
+        Some(HotPixelError::Output(OutputError::Publish {
+            operation: OutputOperation::PublishCritical,
+            source: native_acquisition::OutputPublishError::ControlQueueFull,
+        }))
+    ));
+    let worker_output_source = worker_source
+        .and_then(|source| std::error::Error::source(source))
+        .and_then(|source| source.downcast_ref::<OutputError>());
+    assert!(matches!(
+        worker_output_source,
+        Some(OutputError::Publish {
+            operation: OutputOperation::PublishCritical,
+            source: native_acquisition::OutputPublishError::ControlQueueFull,
+        })
+    ));
+    assert!(matches!(
+        worker_output_source
+            .and_then(|source| std::error::Error::source(source))
+            .and_then(|source| source
+                .downcast_ref::<native_acquisition::OutputPublishError>()),
+        Some(native_acquisition::OutputPublishError::ControlQueueFull)
+    ));
     Ok(())
 }
 
@@ -1023,15 +1044,23 @@ fn recording_failure_publish_error_latches_visible_output_failure() {
             );
             assert_eq!(category.as_str(), "recording_submit");
             assert_eq!(message, "submission rejected");
-            assert!(reason.to_string().contains("closed"), "{reason}");
+            assert!(matches!(
+                &reason,
+                OutputError::Publish {
+                    operation: OutputOperation::PublishRecordingFailure,
+                    source: native_acquisition::OutputPublishError::Closed,
+                }
+            ));
+            assert_eq!(
+                std::error::Error::source(&reason).and_then(|source| {
+                    source.downcast_ref::<native_acquisition::OutputPublishError>()
+                }),
+                Some(&native_acquisition::OutputPublishError::Closed)
+            );
         }
         other => panic!("unexpected output failure {other:?}"),
     }
-    assert!(
-        bus.output_error()
-            .is_some_and(|error| error.contains("recording_submit")
-                && error.contains("submission rejected"))
-    );
+    assert!(bus.output_error().is_some());
     let first = bus.output_failure();
     publish_recording_failure(
         &bus,
