@@ -660,7 +660,7 @@ impl ViewerOwner {
                 }
             }
             if let Err(error) = viewer.stop() {
-                fail(&status, error);
+                fail(&status, error.into());
             }
         }).map_err(|error| format!("cannot start owned viewer cleanup: {error}"))?;
         Ok(Self {
