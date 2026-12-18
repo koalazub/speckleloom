@@ -9,10 +9,10 @@ mod tests;
 
 use std::sync::Arc;
 
-pub use discovery::try_discover_piezo_port;
+pub use discovery::{PiezoDiscoveryError, try_discover_piezo_port};
 pub use native_stream_types::PiezoBatch;
-pub use phase::PiezoPhase;
-pub use reader::{PiezoReader, PiezoRecycler, PiezoStartError};
+pub use phase::{PiezoPhase, PiezoTransitionError};
+pub use reader::{PiezoReader, PiezoRecycler, PiezoShutdownError, PiezoStartError};
 pub use sample::{TickUnwrapper, parse_sample_line};
 pub use spool::{
     MAX_PIEZO_SPOOL_RECORD_BYTES, PIEZO_SPOOL_SUFFIX, PiezoSpoolError, PiezoSpoolReceipt,

@@ -6,13 +6,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use native_acquisition::PiezoCoreError;
 use native_stream_types::PiezoSample;
 use serialport::SerialPortType;
 
 use super::discovery::{port_is_piezo, select_piezo_port};
 use super::phase::PiezoControl;
 use super::reader::{
-    BatchBuffers, PiezoLink, ReaderClock, ReaderWaiter, recycle_channel, run_link, send_batch,
+    BatchBuffers, PiezoBatchDeliveryError, PiezoLink, PiezoReaderError, ReaderClock, ReaderWaiter,
+    recycle_channel, run_link, run_reader, send_batch,
 };
 use super::sample::LineBuffer;
 use super::*;
@@ -253,7 +255,7 @@ fn run_scripted_batches(
         &sender,
         None,
     ) {
-        control.record_error(error);
+        control.record_error(error.to_string());
     }
     drop(sender);
     let batches: Vec<PiezoBatch> = receiver.try_iter().collect();
@@ -318,6 +320,144 @@ fn phase_transitions_accept_valid_paths_and_reject_invalid() {
 }
 
 #[test]
+fn control_transition_reports_typed_invalid_transition() {
+    let control = PiezoControl::active(PiezoPhase::Streaming { port: "p".into() });
+    let error = control
+        .transition(PiezoPhase::Connecting { port: "p".into() })
+        .expect_err("streaming cannot transition directly to connecting");
+    assert!(matches!(
+        &error,
+        PiezoTransitionError::InvalidTransition { .. }
+    ));
+    assert_eq!(
+        error.to_string(),
+        "invalid piezo phase transition from Streaming { port: \"p\" } to Connecting { port: \"p\" }"
+    );
+    assert!(std::error::Error::source(&error).is_none());
+    assert_eq!(control.phase(), PiezoPhase::Streaming { port: "p".into() });
+}
+
+#[test]
+fn discovery_enumeration_error_preserves_serial_source() {
+    let error = PiezoDiscoveryError::from(serialport::Error::new(
+        serialport::ErrorKind::Unknown,
+        "simulated enumeration failure",
+    ));
+    assert!(matches!(&error, PiezoDiscoveryError::Enumerate { .. }));
+    assert_eq!(
+        error.to_string(),
+        "piezo serial port enumeration failed: simulated enumeration failure"
+    );
+    assert!(matches!(
+        std::error::Error::source(&error),
+        Some(source) if source.downcast_ref::<serialport::Error>().is_some()
+    ));
+}
+
+#[test]
+fn start_error_conversion_preserves_discovery_source() {
+    let discovery = PiezoDiscoveryError::MultipleCandidates {
+        candidates: vec!["/dev/cu.a".into(), "/dev/cu.b".into()],
+    };
+    let error = PiezoStartError::from(discovery);
+    assert!(matches!(&error, PiezoStartError::Discovery { .. }));
+    assert_eq!(
+        error.to_string(),
+        "multiple piezo serial port candidates: /dev/cu.a, /dev/cu.b"
+    );
+    assert!(matches!(
+        std::error::Error::source(&error),
+        Some(source) if source.downcast_ref::<PiezoDiscoveryError>().is_some()
+    ));
+}
+
+#[test]
+fn start_spawn_error_preserves_io_source_and_display() {
+    let error = PiezoStartError::Spawn {
+        port: "/dev/cu.test".into(),
+        source: io::Error::other("simulated spawn failure"),
+    };
+    assert_eq!(
+        error.to_string(),
+        "cannot start piezo reader on /dev/cu.test: cannot start piezo reader thread: simulated spawn failure"
+    );
+    assert!(matches!(
+        std::error::Error::source(&error),
+        Some(source) if source.downcast_ref::<io::Error>().is_some()
+    ));
+}
+
+#[test]
+fn reader_open_failure_preserves_serial_source_and_latches_message() {
+    let control = Arc::new(PiezoControl::active(PiezoPhase::Absent));
+    let (sender, _receiver) = sync_channel(CHANNEL_CAPACITY);
+    let error = run_reader(
+        "/dev/cu.native-piezo-missing-test-port".into(),
+        sender,
+        Arc::clone(&control),
+        None,
+    )
+    .expect_err("a missing serial port must fail with a typed open error");
+    assert!(matches!(
+        &error,
+        PiezoReaderError::OpenPort { port, .. }
+            if port.as_str() == "/dev/cu.native-piezo-missing-test-port"
+    ));
+    assert!(matches!(
+        std::error::Error::source(&error),
+        Some(source) if source.downcast_ref::<serialport::Error>().is_some()
+    ));
+    assert!(
+        error
+            .to_string()
+            .starts_with("cannot open piezo serial port /dev/cu.native-piezo-missing-test-port: ")
+    );
+    assert!(matches!(
+        control.phase(),
+        PiezoPhase::Failed { port, message }
+            if port == "/dev/cu.native-piezo-missing-test-port"
+                && message.starts_with(
+                    "cannot open piezo serial port /dev/cu.native-piezo-missing-test-port: "
+                )
+    ));
+}
+
+#[test]
+fn shutdown_error_variants_preserve_display_and_transition_source() {
+    let failed = PiezoShutdownError::Failed {
+        port: "fake".into(),
+        message: "piezo serial read failed".into(),
+    };
+    assert_eq!(failed.to_string(), "piezo serial read failed");
+    assert!(std::error::Error::source(&failed).is_none());
+    let transition = PiezoShutdownError::Phase {
+        port: "fake".into(),
+        source: PiezoTransitionError::InvalidTransition {
+            from: "Connecting { port: \"fake\" }".into(),
+            to: "Absent".into(),
+        },
+    };
+    assert_eq!(
+        transition.to_string(),
+        "cannot clear piezo phase after shutdown: invalid piezo phase transition from Connecting { port: \"fake\" } to Absent"
+    );
+    assert!(matches!(
+        std::error::Error::source(&transition),
+        Some(source) if source.downcast_ref::<PiezoTransitionError>().is_some()
+    ));
+}
+
+#[test]
+fn piezo_error_types_are_thread_safe_std_errors() {
+    fn assert_error<E: std::error::Error + Send + Sync + 'static>() {}
+    assert_error::<PiezoDiscoveryError>();
+    assert_error::<PiezoStartError>();
+    assert_error::<PiezoShutdownError>();
+    assert_error::<PiezoReaderError>();
+    assert_error::<PiezoBatchDeliveryError>();
+}
+
+#[test]
 fn control_stopping_state_preserves_last_phase_until_acknowledged() {
     let control = phase::PiezoControl::active(PiezoPhase::Connecting { port: "p".into() });
     assert!(!control.is_stop_requested());
@@ -370,7 +510,7 @@ fn shutdown_write_failure_latches_failed_phase_and_error() {
         } else {
             link.fail_stop_write = Some("injected stop write failure");
         }
-        run_link(
+        let error = run_link(
             &mut link,
             control.as_ref(),
             "fake",
@@ -379,12 +519,21 @@ fn shutdown_write_failure_latches_failed_phase_and_error() {
             &sender,
             None,
         )
-        .expect("failure is surfaced through the latched phase");
+        .expect_err("failure is surfaced through the typed reader error");
+        let source = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<PiezoCoreError>())
+            .expect("piezo reader error preserves the piezo core source");
         let expected = if fail_flush {
             "injected stop flush failure"
         } else {
             "injected stop write failure"
         };
+        assert!(matches!(
+            &error,
+            PiezoReaderError::Poll { port, .. } if port.as_str() == "fake"
+        ));
+        assert!(source.message.contains("cannot stop piezo device fake"));
+        assert!(source.message.contains(expected));
         assert!(matches!(
             control.phase(),
             PiezoPhase::Failed { port, message }
@@ -438,9 +587,29 @@ fn stalled_piezo_consumer_fails_batch_delivery_without_blocking() {
     });
     let error = send_batch(&sender, &mut buffers, &mut started, clock.now())
         .expect_err("a full bounded channel must fail visibly");
-    assert!(error.contains("consumer stalled"));
+    assert_eq!(error, PiezoBatchDeliveryError::ConsumerStalled);
+    assert!(error.to_string().contains("consumer stalled"));
     assert!(buffers.is_empty());
     drop(receiver);
+}
+
+#[test]
+fn dropped_piezo_consumer_fails_batch_delivery_with_typed_condition() {
+    let (sender, receiver) = sync_channel(1);
+    drop(receiver);
+    let clock = ManualClock::new();
+    let mut buffers = BatchBuffers::new();
+    let mut started = clock.now();
+    buffers.push(PiezoSample {
+        device_us: 30,
+        raw: 200,
+        host_mono_ns: 40,
+    });
+    let error = send_batch(&sender, &mut buffers, &mut started, clock.now())
+        .expect_err("a dropped bounded channel must fail visibly");
+    assert_eq!(error, PiezoBatchDeliveryError::ConsumerDropped);
+    assert_eq!(error.to_string(), "piezo batch consumer dropped");
+    assert!(buffers.is_empty());
 }
 
 #[test]
@@ -630,8 +799,16 @@ fn port_matching_uses_raspberry_pi_usb_ids() {
     assert!(port_is_piezo(&micropython_cdc));
     let error = select_piezo_port(vec![micropython_cdc])
         .expect_err("generic RP2040 CDC requires confirmation");
+    assert!(matches!(
+        &error,
+        PiezoDiscoveryError::UnconfirmedCandidates { candidates }
+            if candidates
+                .iter()
+                .map(String::as_str)
+                .eq(["/dev/cu.usbmodem1101"])
+    ));
     assert_eq!(
-        error,
+        error.to_string(),
         "unconfirmed piezo serial port candidates (generic RP2040 CDC or MicroPython device requires explicit piezo product identification): /dev/cu.usbmodem1101"
     );
     let other = serialport::SerialPortInfo {
@@ -744,8 +921,16 @@ fn discovery_rejects_distinct_piezo_devices_without_guessing() {
         piezo_port("/dev/cu.usbmodem12102", Some("serial-b")),
     ])
     .expect_err("two physical devices remain ambiguous");
+    assert!(matches!(
+        &error,
+        PiezoDiscoveryError::MultipleCandidates { candidates }
+            if candidates
+                .iter()
+                .map(String::as_str)
+                .eq(["/dev/cu.usbmodem12101", "/dev/cu.usbmodem12102"])
+    ));
     assert_eq!(
-        error,
+        error.to_string(),
         "multiple piezo serial port candidates: /dev/cu.usbmodem12101, /dev/cu.usbmodem12102"
     );
 }
@@ -759,8 +944,16 @@ fn discovery_reports_distinct_devices_deterministically_in_any_order() {
         piezo_port("/dev/cu.usbmodem12102", Some("serial-b")),
     ];
     let error = select_piezo_port(ports).expect_err("two physical devices remain ambiguous");
+    assert!(matches!(
+        &error,
+        PiezoDiscoveryError::MultipleCandidates { candidates }
+            if candidates
+                .iter()
+                .map(String::as_str)
+                .eq(["/dev/cu.usbmodem12101", "/dev/cu.usbmodem12102"])
+    ));
     assert_eq!(
-        error,
+        error.to_string(),
         "multiple piezo serial port candidates: /dev/cu.usbmodem12101, /dev/cu.usbmodem12102"
     );
 
@@ -772,8 +965,16 @@ fn discovery_reports_distinct_devices_deterministically_in_any_order() {
     ];
     let error =
         select_piezo_port(serialless_siblings).expect_err("two physical devices remain ambiguous");
+    assert!(matches!(
+        &error,
+        PiezoDiscoveryError::MultipleCandidates { candidates }
+            if candidates
+                .iter()
+                .map(String::as_str)
+                .eq(["/dev/cu.usbmodem12101", "/dev/cu.usbmodem12102"])
+    ));
     assert_eq!(
-        error,
+        error.to_string(),
         "multiple piezo serial port candidates: /dev/cu.usbmodem12101, /dev/cu.usbmodem12102"
     );
 }
@@ -812,8 +1013,16 @@ fn discovery_rejects_unconfirmed_generic_rp2040_candidates_without_guessing() {
         generic_rp2040_port("/dev/cu.usbmodem1102", Some("serial-h")),
     ])
     .expect_err("generic RP2040 CDC candidates remain unconfirmed");
+    assert!(matches!(
+        &error,
+        PiezoDiscoveryError::UnconfirmedCandidates { candidates }
+            if candidates
+                .iter()
+                .map(String::as_str)
+                .eq(["/dev/cu.usbmodem1101", "/dev/cu.usbmodem1102"])
+    ));
     assert_eq!(
-        error,
+        error.to_string(),
         "unconfirmed piezo serial port candidates (generic RP2040 CDC or MicroPython device requires explicit piezo product identification): /dev/cu.usbmodem1101, /dev/cu.usbmodem1102"
     );
 }

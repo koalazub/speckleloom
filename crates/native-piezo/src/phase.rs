@@ -1,6 +1,6 @@
 use std::sync::{Mutex, MutexGuard};
 
-pub use native_acquisition::PiezoPhase;
+pub use native_acquisition::{PiezoPhase, PiezoTransitionError};
 
 use crate::PiezoWake;
 
@@ -76,18 +76,18 @@ impl PiezoControl {
         self.lock().phase().clone()
     }
 
-    pub(crate) fn transition(&self, next: PiezoPhase) -> Result<(), String> {
+    pub(crate) fn transition(&self, next: PiezoPhase) -> Result<(), PiezoTransitionError> {
         let mut lifecycle = self.lock();
-        lifecycle
-            .phase_mut()
-            .transition(next)
-            .map_err(|error| error.to_string())?;
+        lifecycle.phase_mut().transition(next)?;
         drop(lifecycle);
         self.notify_wake();
         Ok(())
     }
 
-    pub(crate) fn try_start_transition(&self, next: PiezoPhase) -> Result<(), String> {
+    pub(crate) fn try_start_transition(
+        &self,
+        next: PiezoPhase,
+    ) -> Result<(), PiezoTransitionError> {
         self.transition(next)
     }
 
@@ -101,7 +101,11 @@ impl PiezoControl {
         }
     }
 
-    pub(crate) fn latch_failure(&self, port: &str, message: String) -> Result<(), String> {
+    pub(crate) fn latch_failure(
+        &self,
+        port: &str,
+        message: String,
+    ) -> Result<(), PiezoTransitionError> {
         self.record_error(message.clone());
         if matches!(self.phase(), PiezoPhase::Failed { .. }) {
             return Ok(());

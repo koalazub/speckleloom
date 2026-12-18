@@ -11,36 +11,220 @@ use std::{
 
 pub(crate) use native_acquisition::PiezoLink;
 
-use native_acquisition::{MonoTime, PiezoMachine, PiezoStepOutput, ReaderClock as CoreReaderClock};
+use native_acquisition::{
+    MonoTime, PiezoCoreError, PiezoMachine, PiezoStepOutput, PiezoTransitionError,
+    ReaderClock as CoreReaderClock,
+};
 use native_stream_types::{PiezoBatch, PiezoSample};
 
 #[cfg(test)]
 use crate::BATCH_CAPACITY;
+use crate::discovery::PiezoDiscoveryError;
 use crate::phase::{PiezoControl, PiezoPhase};
 use crate::{CHANNEL_CAPACITY, PiezoWake, READ_TIMEOUT, RECYCLE_CAPACITY, try_discover_piezo_port};
 
 const MIN_SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(1);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PiezoStartError {
-    Discovery(String),
-    Phase(String),
-    Spawn { port: String, message: String },
+    Discovery {
+        source: PiezoDiscoveryError,
+    },
+    Phase {
+        port: String,
+        source: PiezoTransitionError,
+    },
+    PhaseLatch {
+        port: String,
+        source: PiezoTransitionError,
+        latch: Box<PiezoTransitionError>,
+    },
+    Spawn {
+        port: String,
+        source: io::Error,
+    },
+    SpawnLatch {
+        port: String,
+        source: io::Error,
+        latch: Box<PiezoTransitionError>,
+    },
 }
 
 impl Display for PiezoStartError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Discovery(message) => formatter.write_str(message),
-            Self::Phase(message) => formatter.write_str(message),
-            Self::Spawn { port, message } => {
-                write!(formatter, "cannot start piezo reader on {port}: {message}")
+            Self::Discovery { source } => write!(formatter, "{source}"),
+            Self::Phase { source, .. } => write!(formatter, "{source}"),
+            Self::PhaseLatch { source, latch, .. } => {
+                write!(formatter, "{source}; failed to latch phase: {latch}")
             }
+            Self::Spawn { port, source } => write!(
+                formatter,
+                "cannot start piezo reader on {port}: cannot start piezo reader thread: {source}"
+            ),
+            Self::SpawnLatch { port, source, latch } => write!(
+                formatter,
+                "cannot start piezo reader on {port}: cannot start piezo reader thread: {source}; {latch}"
+            ),
         }
     }
 }
 
-impl std::error::Error for PiezoStartError {}
+impl std::error::Error for PiezoStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Discovery { source } => Some(source),
+            Self::Phase { source, .. } | Self::PhaseLatch { source, .. } => Some(source),
+            Self::Spawn { source, .. } | Self::SpawnLatch { source, .. } => Some(source),
+        }
+    }
+}
+
+impl From<PiezoDiscoveryError> for PiezoStartError {
+    fn from(source: PiezoDiscoveryError) -> Self {
+        Self::Discovery { source }
+    }
+}
+
+#[derive(Debug)]
+pub enum PiezoShutdownError {
+    Failed {
+        port: String,
+        message: String,
+    },
+    Phase {
+        port: String,
+        source: PiezoTransitionError,
+    },
+    PhaseLatch {
+        port: String,
+        source: PiezoTransitionError,
+        latch: Box<PiezoTransitionError>,
+    },
+}
+
+impl Display for PiezoShutdownError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed { message, .. } => formatter.write_str(message),
+            Self::Phase { source, .. } => {
+                write!(formatter, "cannot clear piezo phase after shutdown: {source}")
+            }
+            Self::PhaseLatch { source, latch, .. } => write!(
+                formatter,
+                "cannot clear piezo phase after shutdown: {source}; {latch}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PiezoShutdownError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Failed { .. } => None,
+            Self::Phase { source, .. } | Self::PhaseLatch { source, .. } => Some(source),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PiezoBatchDeliveryError {
+    ConsumerStalled,
+    ConsumerDropped,
+}
+
+impl Display for PiezoBatchDeliveryError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConsumerStalled => formatter
+                .write_str("piezo batch consumer stalled; bounded sample channel is full"),
+            Self::ConsumerDropped => formatter.write_str("piezo batch consumer dropped"),
+        }
+    }
+}
+
+impl std::error::Error for PiezoBatchDeliveryError {}
+
+#[derive(Debug)]
+pub(crate) enum PiezoReaderError {
+    OpenPort {
+        port: String,
+        source: serialport::Error,
+    },
+    Connect {
+        port: String,
+        source: PiezoCoreError,
+    },
+    Poll {
+        port: String,
+        source: PiezoCoreError,
+    },
+    Transition {
+        port: String,
+        source: PiezoTransitionError,
+    },
+    TransitionLatch {
+        port: String,
+        source: PiezoTransitionError,
+        latch: Box<PiezoTransitionError>,
+    },
+    LatchFailure {
+        port: String,
+        primary: Box<PiezoReaderError>,
+        latch: Box<PiezoTransitionError>,
+    },
+    BatchDelivery {
+        port: String,
+        source: PiezoBatchDeliveryError,
+    },
+}
+
+impl PiezoReaderError {
+    fn port(&self) -> &str {
+        match self {
+            Self::OpenPort { port, .. }
+            | Self::Connect { port, .. }
+            | Self::Poll { port, .. }
+            | Self::Transition { port, .. }
+            | Self::TransitionLatch { port, .. }
+            | Self::LatchFailure { port, .. }
+            | Self::BatchDelivery { port, .. } => port.as_str(),
+        }
+    }
+}
+
+impl Display for PiezoReaderError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OpenPort { port, source } => {
+                write!(formatter, "cannot open piezo serial port {port}: {source}")
+            }
+            Self::Connect { source, .. } | Self::Poll { source, .. } => {
+                write!(formatter, "{source}")
+            }
+            Self::Transition { source, .. } => write!(formatter, "{source}"),
+            Self::TransitionLatch { source, latch, .. } => {
+                write!(formatter, "{source}; failed to latch piezo failure: {latch}")
+            }
+            Self::LatchFailure { primary, latch, .. } => {
+                write!(formatter, "{primary}; failed to latch piezo failure: {latch}")
+            }
+            Self::BatchDelivery { source, .. } => write!(formatter, "{source}"),
+        }
+    }
+}
+
+impl std::error::Error for PiezoReaderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::OpenPort { source, .. } => Some(source),
+            Self::Connect { source, .. } | Self::Poll { source, .. } => Some(source),
+            Self::Transition { source, .. } | Self::TransitionLatch { source, .. } => Some(source),
+            Self::LatchFailure { primary, .. } => Some(&**primary),
+            Self::BatchDelivery { source, .. } => Some(source),
+        }
+    }
+}
 
 fn host_monotonic_ns() -> u64 {
     static ANCHOR: OnceLock<Instant> = OnceLock::new();
@@ -48,20 +232,38 @@ fn host_monotonic_ns() -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn fail(control: &PiezoControl, port: &str, message: String) -> Result<(), String> {
-    control.latch_failure(port, message)
+fn fail(control: &PiezoControl, error: PiezoReaderError) -> Result<(), PiezoReaderError> {
+    let port = error.port().to_owned();
+    let message = error.to_string();
+    match control.latch_failure(&port, message) {
+        Ok(()) => Err(error),
+        Err(latch) => Err(PiezoReaderError::LatchFailure {
+            port,
+            primary: Box::new(error),
+            latch: Box::new(latch),
+        }),
+    }
 }
 
-fn transition_or_fail(control: &PiezoControl, port: &str, next: PiezoPhase) -> Result<(), String> {
+fn transition_or_fail(
+    control: &PiezoControl,
+    port: &str,
+    next: PiezoPhase,
+) -> Result<(), PiezoReaderError> {
     match control.transition(next) {
         Ok(()) => Ok(()),
-        Err(error) => {
-            let message = format!("invalid piezo phase transition: {error}");
+        Err(source) => {
+            let message = format!("invalid piezo phase transition: {source}");
             match control.latch_failure(port, message) {
-                Ok(()) => Err(error),
-                Err(transition_error) => Err(format!(
-                    "{error}; failed to latch piezo failure: {transition_error}"
-                )),
+                Ok(()) => Err(PiezoReaderError::Transition {
+                    port: port.to_owned(),
+                    source,
+                }),
+                Err(latch) => Err(PiezoReaderError::TransitionLatch {
+                    port: port.to_owned(),
+                    source,
+                    latch: Box::new(latch),
+                }),
             }
         }
     }
@@ -74,9 +276,7 @@ struct SerialPiezoLink {
 impl PiezoLink for SerialPiezoLink {
     fn read(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
         let timeout = timeout.max(MIN_SERIAL_READ_TIMEOUT);
-        self.port
-            .set_timeout(timeout)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        self.port.set_timeout(timeout).map_err(io::Error::other)?;
         self.port.read(buffer)
     }
 
@@ -204,7 +404,7 @@ pub(crate) fn send_batch(
     buffers: &mut BatchBuffers,
     started: &mut Instant,
     now: Instant,
-) -> Result<(), String> {
+) -> Result<(), PiezoBatchDeliveryError> {
     if buffers.is_empty() {
         return Ok(());
     }
@@ -212,10 +412,8 @@ pub(crate) fn send_batch(
     *started = now;
     match sender.try_send(PiezoBatch { samples }) {
         Ok(()) => Ok(()),
-        Err(TrySendError::Full(_)) => {
-            Err("piezo batch consumer stalled; bounded sample channel is full".into())
-        }
-        Err(TrySendError::Disconnected(_)) => Err("piezo batch consumer dropped".into()),
+        Err(TrySendError::Full(_)) => Err(PiezoBatchDeliveryError::ConsumerStalled),
+        Err(TrySendError::Disconnected(_)) => Err(PiezoBatchDeliveryError::ConsumerDropped),
     }
 }
 
@@ -242,7 +440,7 @@ pub(crate) fn run_link<L, C, W>(
     waiter: &W,
     sender: &SyncSender<PiezoBatch>,
     recycled: Option<Receiver<Vec<PiezoSample>>>,
-) -> Result<(), String>
+) -> Result<(), PiezoReaderError>
 where
     L: PiezoLink,
     C: ReaderClock,
@@ -252,7 +450,13 @@ where
     let machine_clock = MachineClock { clock, origin };
     let mut machine = PiezoMachine::new();
     if let Err(error) = machine.connect(port, MonoTime::ZERO) {
-        return fail(control, port, error.message);
+        return fail(
+            control,
+            PiezoReaderError::Connect {
+                port: port.to_owned(),
+                source: error,
+            },
+        );
     }
     let recycled = recycled;
     loop {
@@ -287,12 +491,20 @@ where
                 Err(TrySendError::Full(_)) => {
                     return fail(
                         control,
-                        port,
-                        "piezo batch consumer stalled; bounded sample channel is full".into(),
+                        PiezoReaderError::BatchDelivery {
+                            port: port.to_owned(),
+                            source: PiezoBatchDeliveryError::ConsumerStalled,
+                        },
                     );
                 }
                 Err(TrySendError::Disconnected(_)) => {
-                    return fail(control, port, "piezo batch consumer dropped".into());
+                    return fail(
+                        control,
+                        PiezoReaderError::BatchDelivery {
+                            port: port.to_owned(),
+                            source: PiezoBatchDeliveryError::ConsumerDropped,
+                        },
+                    );
                 }
             },
             PiezoStepOutput::Done(phase) => {
@@ -301,7 +513,13 @@ where
                 }
             }
             PiezoStepOutput::Failed(error) => {
-                return fail(control, port, error.message);
+                return fail(
+                    control,
+                    PiezoReaderError::Poll {
+                        port: port.to_owned(),
+                        source: error,
+                    },
+                );
             }
         }
         if let Some(wait) = step.wait {
@@ -314,19 +532,21 @@ where
     }
 }
 
-fn run_reader(
+pub(crate) fn run_reader(
     port: String,
     sender: SyncSender<PiezoBatch>,
     control: Arc<PiezoControl>,
     recycled: Option<Receiver<Vec<PiezoSample>>>,
-) -> Result<(), String> {
+) -> Result<(), PiezoReaderError> {
     let link = match serialport::new(&port, 115_200).timeout(READ_TIMEOUT).open() {
         Ok(link) => link,
-        Err(error) => {
+        Err(source) => {
             return fail(
                 &control,
-                &port,
-                format!("cannot open piezo serial port {port}: {error}"),
+                PiezoReaderError::OpenPort {
+                    port: port.clone(),
+                    source,
+                },
             );
         }
     };
@@ -389,7 +609,7 @@ impl PiezoReader {
         wake: Option<PiezoWake>,
         recycled: Option<Receiver<Vec<PiezoSample>>>,
     ) -> Result<(Self, Receiver<PiezoBatch>), PiezoStartError> {
-        let port = try_discover_piezo_port().map_err(PiezoStartError::Discovery)?;
+        let port = try_discover_piezo_port()?;
         match port {
             Some(port) => Self::try_start_on_port_configured(port, wake, recycled),
             None => {
@@ -426,15 +646,20 @@ impl PiezoReader {
     ) -> Result<(Self, Receiver<PiezoBatch>), PiezoStartError> {
         let control = Arc::new(PiezoControl::active_with_wake(PiezoPhase::Absent, wake));
         let start_port = port.clone();
-        if let Err(error) =
+        if let Err(source) =
             control.try_start_transition(PiezoPhase::Connecting { port: port.clone() })
         {
-            let message = error.clone();
-            return Err(match control.latch_failure(&start_port, message.clone()) {
-                Ok(()) => PiezoStartError::Phase(error),
-                Err(latch_error) => PiezoStartError::Phase(format!(
-                    "{message}; failed to latch phase: {latch_error}"
-                )),
+            let message = source.to_string();
+            return Err(match control.latch_failure(&start_port, message) {
+                Ok(()) => PiezoStartError::Phase {
+                    port: start_port,
+                    source,
+                },
+                Err(latch) => PiezoStartError::PhaseLatch {
+                    port: start_port,
+                    source,
+                    latch: Box::new(latch),
+                },
             });
         }
         let (sender, receiver) = sync_channel(CHANNEL_CAPACITY);
@@ -447,7 +672,7 @@ impl PiezoReader {
                 let result_control = Arc::clone(&worker_control);
                 if let Err(error) = run_reader(port, sender, worker_control, recycled)
                     && let Err(latch_error) =
-                        result_control.latch_failure(&worker_port, error.clone())
+                        result_control.latch_failure(&worker_port, error.to_string())
                 {
                     result_control.record_error(format!("{error}; {latch_error}"));
                 }
@@ -455,14 +680,15 @@ impl PiezoReader {
             Ok(worker) => worker,
             Err(source) => {
                 let message = format!("cannot start piezo reader thread: {source}");
-                return Err(match control.latch_failure(&spawn_port, message.clone()) {
+                return Err(match control.latch_failure(&spawn_port, message) {
                     Ok(()) => PiezoStartError::Spawn {
                         port: spawn_port,
-                        message,
+                        source,
                     },
-                    Err(phase_error) => PiezoStartError::Spawn {
+                    Err(latch) => PiezoStartError::SpawnLatch {
                         port: spawn_port,
-                        message: format!("{message}; {phase_error}"),
+                        source,
+                        latch: Box::new(latch),
                     },
                 });
             }
@@ -505,7 +731,7 @@ impl PiezoReader {
         self.control.last_error()
     }
 
-    pub fn try_shutdown(&mut self) -> Result<(), String> {
+    pub fn try_shutdown(&mut self) -> Result<(), PiezoShutdownError> {
         self.control.request_stop();
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
@@ -515,25 +741,29 @@ impl PiezoReader {
                 .control
                 .latch_failure(&port, "native piezo reader thread panicked".into())
             {
-                self.control.record_error(error);
+                self.control.record_error(error.to_string());
             }
         }
         match self.control.phase() {
             PiezoPhase::Absent => Ok(()),
-            PiezoPhase::Failed { message, .. } => {
+            PiezoPhase::Failed { port, message } => {
                 self.control.notify_wake();
-                Err(match self.control.last_error() {
+                let message = match self.control.last_error() {
                     Some(error) => error,
                     None => message,
-                })
+                };
+                Err(PiezoShutdownError::Failed { port, message })
             }
-            PiezoPhase::Connecting { .. } | PiezoPhase::Streaming { .. } => {
-                let port = crate::phase::port_label(&self.control.phase());
-                if let Err(error) = self.control.transition(PiezoPhase::Absent) {
-                    let message = format!("cannot clear piezo phase after shutdown: {error}");
-                    return match self.control.latch_failure(&port, message.clone()) {
-                        Ok(()) => Err(message),
-                        Err(latch_error) => Err(format!("{message}; {latch_error}")),
+            PiezoPhase::Connecting { port } | PiezoPhase::Streaming { port } => {
+                if let Err(source) = self.control.transition(PiezoPhase::Absent) {
+                    let message = format!("cannot clear piezo phase after shutdown: {source}");
+                    return match self.control.latch_failure(&port, message) {
+                        Ok(()) => Err(PiezoShutdownError::Phase { port, source }),
+                        Err(latch) => Err(PiezoShutdownError::PhaseLatch {
+                            port,
+                            source,
+                            latch: Box::new(latch),
+                        }),
                     };
                 }
                 Ok(())
@@ -553,7 +783,7 @@ impl Drop for PiezoReader {
                 .control
                 .latch_failure(&port, "native piezo reader thread panicked".into())
             {
-                self.control.record_error(error);
+                self.control.record_error(error.to_string());
             }
             self.control.notify_wake();
         }

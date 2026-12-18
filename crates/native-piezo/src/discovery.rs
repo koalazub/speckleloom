@@ -1,8 +1,57 @@
 use std::collections::BTreeMap;
+use std::fmt::{Display, Formatter};
 
 use serialport::SerialPortType;
 
 use crate::{PIEZO_USB_PID, PIEZO_USB_VID, RP2040_CDC_PID};
+
+#[derive(Clone, Debug)]
+pub enum PiezoDiscoveryError {
+    Enumerate {
+        source: serialport::Error,
+    },
+    MultipleCandidates {
+        candidates: Vec<String>,
+    },
+    UnconfirmedCandidates {
+        candidates: Vec<String>,
+    },
+}
+
+impl Display for PiezoDiscoveryError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Enumerate { source } => {
+                write!(formatter, "piezo serial port enumeration failed: {source}")
+            }
+            Self::MultipleCandidates { candidates } => write!(
+                formatter,
+                "multiple piezo serial port candidates: {}",
+                candidates.join(", ")
+            ),
+            Self::UnconfirmedCandidates { candidates } => write!(
+                formatter,
+                "unconfirmed piezo serial port candidates (generic RP2040 CDC or MicroPython device requires explicit piezo product identification): {}",
+                candidates.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PiezoDiscoveryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Enumerate { source } => Some(source),
+            Self::MultipleCandidates { .. } | Self::UnconfirmedCandidates { .. } => None,
+        }
+    }
+}
+
+impl From<serialport::Error> for PiezoDiscoveryError {
+    fn from(source: serialport::Error) -> Self {
+        Self::Enumerate { source }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PiezoPortKind {
@@ -95,7 +144,7 @@ fn port_identity(info: &serialport::SerialPortInfo) -> Option<PiezoPortIdentity>
 
 pub(crate) fn select_piezo_port(
     ports: Vec<serialport::SerialPortInfo>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, PiezoDiscoveryError> {
     let mut grouped: BTreeMap<PiezoPortIdentity, (PiezoPortKind, String)> = BTreeMap::new();
     for info in ports {
         let Some(kind) = classify_port(&info) else {
@@ -129,26 +178,25 @@ pub(crate) fn select_piezo_port(
             .map(|(_, port_name)| port_name)
             .collect();
         candidates.sort();
-        return match candidates.as_slice() {
-            [port] => Ok(Some(port.clone())),
-            _ => Err(format!(
-                "multiple piezo serial port candidates: {}",
-                candidates.join(", ")
-            )),
+        let only = match candidates.as_slice() {
+            [port] => Some(port.clone()),
+            _ => None,
         };
+        if let Some(port) = only {
+            return Ok(Some(port));
+        }
+        return Err(PiezoDiscoveryError::MultipleCandidates { candidates });
     }
     if unconfirmed.is_empty() {
         return Ok(None);
     }
     unconfirmed.sort();
-    Err(format!(
-        "unconfirmed piezo serial port candidates (generic RP2040 CDC or MicroPython device requires explicit piezo product identification): {}",
-        unconfirmed.join(", ")
-    ))
+    Err(PiezoDiscoveryError::UnconfirmedCandidates {
+        candidates: unconfirmed,
+    })
 }
 
-pub fn try_discover_piezo_port() -> Result<Option<String>, String> {
-    serialport::available_ports()
-        .map_err(|error| format!("piezo serial port enumeration failed: {error}"))
-        .and_then(select_piezo_port)
+pub fn try_discover_piezo_port() -> Result<Option<String>, PiezoDiscoveryError> {
+    let ports = serialport::available_ports()?;
+    select_piezo_port(ports)
 }
