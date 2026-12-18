@@ -471,12 +471,13 @@ fn raw_admission_failure_is_visible_and_never_claims_completion() {
     }
     let queue = RecorderQueue::new();
     request_derived_recording_stop(Some(&message), &queue, &bus);
-    let queued = queue.state.lock().unwrap();
+    let mut queued = queue.state.lock().unwrap();
+    let popped = queued.core.pop();
+    assert_eq!(queued.core.pending_control_operations(), 1);
     assert!(matches!(
-        queued.items.front(),
+        popped,
         Some(RecorderInput::Abort(reason)) if reason == message.message()
     ));
-    assert_eq!(queued.pending_control_operations, 1);
 }
 
 #[test]
@@ -1031,7 +1032,7 @@ fn driver_call_returned_blocks_recording_until_a_fresh_applied_shadow_exists() {
         .unwrap_err()
         .contains("configured camera reopen")
     );
-    assert!(queue.state.lock().unwrap().items.is_empty());
+    assert!(queue.state.lock().unwrap().core.is_empty());
     let mut reopened = returned.clone();
     reopened.session_generation += 1;
     reopened.request_id = 1;
@@ -1196,7 +1197,7 @@ fn output_error_unwinds_through_worker_cleanup_and_finalizes_an_incomplete_recor
             .any(|window| window == b"completion.pcapmsg")
     );
     assert_eq!(
-        queue.state.lock().unwrap().lifecycle,
+        queue.state.lock().unwrap().core.lifecycle(),
         QueueLifecycle::Closed
     );
 }
@@ -1400,10 +1401,11 @@ fn raw_finalize_failure_is_applied_before_derived_stop_is_queued() {
         recording.failure_scope(),
         Some(RecordingFailureScope::TrialCritical)
     );
-    let queued = queue.state.lock().unwrap();
-    assert_eq!(queued.pending_control_operations, 1);
+    let mut queued = queue.state.lock().unwrap();
+    let popped = queued.core.pop();
+    assert_eq!(queued.core.pending_control_operations(), 1);
     assert!(matches!(
-        queued.items.front(),
+        popped,
         Some(RecorderInput::Abort(message)) if message == "raw finalize failed"
     ));
 }

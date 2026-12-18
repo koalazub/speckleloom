@@ -283,15 +283,15 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
     {
         let state = queue.state.lock().unwrap();
         assert_eq!(
-            state.recording_start_reserved,
+            state.core.recording_start_reserved(),
             core.recording_start_reserved()
         );
         assert_eq!(
-            state.pending_control_operations,
+            state.core.pending_control_operations(),
             core.pending_control_operations()
         );
         assert_eq!(
-            state.queued_configuration_bytes,
+            state.core.queued_configuration_bytes(),
             core.queued_configuration_bytes()
         );
     }
@@ -322,16 +322,19 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
     core.complete_start_operation(true);
     {
         let state = queue.state.lock().unwrap();
-        assert!(state.recording_start_reserved);
-        assert_eq!(state.pending_control_operations, 0);
-        assert_eq!(state.queued_configuration_bytes, 0);
-        assert_eq!(state.recording_start_reserved, core.recording_start_reserved());
+        assert!(state.core.recording_start_reserved());
+        assert_eq!(state.core.pending_control_operations(), 0);
+        assert_eq!(state.core.queued_configuration_bytes(), 0);
         assert_eq!(
-            state.pending_control_operations,
+            state.core.recording_start_reserved(),
+            core.recording_start_reserved()
+        );
+        assert_eq!(
+            state.core.pending_control_operations(),
             core.pending_control_operations()
         );
         assert_eq!(
-            state.queued_configuration_bytes,
+            state.core.queued_configuration_bytes(),
             core.queued_configuration_bytes()
         );
     }
@@ -444,6 +447,178 @@ fn recorder_queue_adapter_matches_core_control_and_accounting_contracts() {
     assert_eq!(
         recorder_start_retained_bytes(&path_buf, &configuration),
         native_acquisition::recorder_start_retained_bytes(path, &configuration)
+    );
+
+    let accounted = RecorderQueue::new();
+    let accounted_batch = Arc::new(NativeBatch {
+        events: vec![native_stream_types::NativeEvent {
+            t_us: 7,
+            x: 1,
+            y: 2,
+            on: true,
+        }],
+        triggers: Vec::new(),
+        sensor_clock_us: 7,
+        received_at: Instant::now(),
+        health: None,
+    });
+    let batch_bytes = accounted_batch
+        .retained_bytes()
+        .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
+    accounted
+        .push_batch(Arc::clone(&accounted_batch))
+        .unwrap();
+    let accounted_piezo = Arc::new(PiezoBatch {
+        samples: vec![PiezoSample {
+            device_us: 9,
+            raw: 3,
+            host_mono_ns: 90,
+        }],
+    });
+    let piezo_bytes = accounted_piezo
+        .retained_bytes()
+        .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
+    accounted
+        .push_piezo(Arc::clone(&accounted_piezo))
+        .unwrap();
+    assert_eq!(
+        accounted.pending_bytes(),
+        batch_bytes.saturating_add(piezo_bytes)
+    );
+    {
+        let state = accounted.state.lock().unwrap();
+        assert!(state.core.verify_invariants().is_ok());
+        let snapshot = state.core.snapshot();
+        assert_eq!(snapshot.items, 2);
+        assert_eq!(snapshot.queued_bytes, batch_bytes + piezo_bytes);
+        assert_eq!(snapshot.pending_control_operations, 0);
+    }
+    assert!(matches!(
+        accounted.wait_pop(),
+        Some(RecorderItem::Input(RecorderInput::Batch(_)))
+    ));
+    accounted.complete_batch_operation(batch_bytes);
+    assert!(matches!(
+        accounted.wait_pop(),
+        Some(RecorderItem::Input(RecorderInput::Piezo(_)))
+    ));
+    accounted.complete_batch_operation(piezo_bytes);
+    assert_eq!(accounted.pending_bytes(), 0);
+
+    let overflow_queue = RecorderQueue::new();
+    let overflow_native = Arc::new(NativeBatch {
+        events: Vec::with_capacity(
+            RECORDING_PENDING_BYTES_LIMIT / std::mem::size_of::<NativeEvent>() + 1,
+        ),
+        triggers: Vec::new(),
+        sensor_clock_us: 1,
+        received_at: Instant::now(),
+        health: None,
+    });
+    let overflow_error = overflow_queue
+        .push_batch(overflow_native)
+        .expect_err("oversized production batch must fail admission");
+    let mut overflow_core = native_acquisition::RecordingQueueCore::new();
+    let core_overflow_error = overflow_core
+        .push_batch(Arc::new(native_acquisition::CapturedBatch {
+            events: Vec::with_capacity(
+                RECORDING_PENDING_BYTES_LIMIT / std::mem::size_of::<NativeEvent>() + 1,
+            ),
+            triggers: Vec::new(),
+            sensor_clock_us: 1,
+            received_monotonic_ns: 1,
+            health: None,
+        }))
+        .expect_err("oversized core batch must fail admission")
+        .to_string();
+    assert_eq!(overflow_error, core_overflow_error);
+    assert_eq!(overflow_queue.pending_bytes(), 0);
+    assert_eq!(
+        overflow_queue.admission_failure(),
+        overflow_core.admission_failure()
+    );
+    let production_overflow_snapshot = overflow_queue.state.lock().unwrap().core.snapshot();
+    let core_overflow_snapshot = overflow_core.snapshot();
+    assert_eq!(
+        production_overflow_snapshot.items,
+        core_overflow_snapshot.items
+    );
+    assert_eq!(
+        production_overflow_snapshot.pending_control_operations,
+        core_overflow_snapshot.pending_control_operations
+    );
+    assert_eq!(
+        production_overflow_snapshot.admission_failure,
+        core_overflow_snapshot.admission_failure
+    );
+    assert!(matches!(
+        overflow_queue.wait_pop(),
+        Some(RecorderItem::Input(RecorderInput::Abort(_)))
+    ));
+    assert!(matches!(
+        overflow_core.pop(),
+        Some(native_acquisition::RecordingQueueEntry::Abort(_))
+    ));
+
+    let shutdown_queue = RecorderQueue::new();
+    let mut shutdown_core = native_acquisition::RecordingQueueCore::new();
+    shutdown_queue.close_for_shutdown(Some("teardown failure".into()));
+    shutdown_core.close_for_shutdown(Some("teardown failure".into()));
+    assert_eq!(
+        shutdown_queue.take_unreported_failure(),
+        shutdown_core.take_unreported_failure()
+    );
+    assert_eq!(
+        shutdown_queue.admission_failure(),
+        shutdown_core.admission_failure()
+    );
+    assert_eq!(
+        shutdown_queue.has_pending_control_operations(),
+        shutdown_core.has_pending_control_operations()
+    );
+    assert_eq!(
+        shutdown_queue.push_control(RecorderInput::Stop).unwrap_err(),
+        shutdown_core
+            .push_control(native_acquisition::RecordingQueueEntry::Stop)
+            .unwrap_err()
+            .to_string()
+    );
+    assert!(matches!(
+        shutdown_queue.wait_pop(),
+        Some(RecorderItem::Input(RecorderInput::Abort(_)))
+    ));
+    assert!(matches!(
+        shutdown_core.pop(),
+        Some(native_acquisition::RecordingQueueEntry::Abort(_))
+    ));
+    assert!(shutdown_queue.wait_pop().is_none());
+    assert!(shutdown_core.pop().is_none());
+
+    let reserve_info = NativeDeviceInfo {
+        name: "synthetic".into(),
+        serial: "serial".into(),
+        width: 1,
+        height: 1,
+    };
+    let reserve_queue = RecorderQueue::new();
+    let expected_reserve = {
+        let state = reserve_queue.state.lock().unwrap();
+        RECORDING_PENDING_BYTES_LIMIT
+            .saturating_add(RAW_PIEZO_PENDING_BYTES_LIMIT)
+            .saturating_add(
+                state
+                    .core
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<RecorderInput>()),
+            )
+            .saturating_add(native_acquisition::RECORDER_QUEUE_FIXED_RESERVE_BYTES)
+            .saturating_add(std::mem::size_of::<NativeDeviceInfo>())
+            .saturating_add(reserve_info.name.capacity())
+            .saturating_add(reserve_info.serial.capacity())
+    };
+    assert_eq!(
+        reserve_queue.external_reserve_bytes(&reserve_info),
+        expected_reserve
     );
 }
 

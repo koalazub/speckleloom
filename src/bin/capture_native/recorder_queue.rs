@@ -1,10 +1,11 @@
 use std::{
-    collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
-use native_acquisition::AdmissionFailure as CoreAdmissionFailure;
+use native_acquisition::{
+    QueueError, RecordingQueueCore, RecordingQueueItem, RecordingQueueLimits,
+};
 use native_camera::NativeRawRecordingEpoch;
 use native_stream_types::{
     NativeBatch, NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch,
@@ -16,9 +17,7 @@ pub(super) use native_acquisition::{
     RAW_PIEZO_PENDING_BYTES_LIMIT, RECORDER_ERROR_BYTES_LIMIT, RECORDER_QUEUE_CONTROL_LIMIT,
     RECORDER_START_CONFIGURATION_BYTES_LIMIT, RECORDING_PENDING_BYTES_LIMIT,
 };
-pub(super) use native_acquisition::{
-    RECORDER_QUEUE_CAPACITY, RECORDER_QUEUE_FIXED_RESERVE_BYTES, RECORDING_BATCH_HANDOFF_OVERHEAD,
-};
+pub(super) use native_acquisition::RECORDING_BATCH_HANDOFF_OVERHEAD;
 
 pub(super) enum RecorderInput {
     Start(PathBuf, NativeRecordingConfiguration),
@@ -33,71 +32,78 @@ pub(super) enum RecorderInput {
     Shutdown,
 }
 
-use std::sync::Arc;
-
 pub(super) enum RecorderItem {
     Input(RecorderInput),
     WriterStatus,
 }
 
-pub(super) type AdmissionFailure = CoreAdmissionFailure;
-
-fn admission_message(failure: &AdmissionFailure) -> Option<&str> {
-    match failure {
-        AdmissionFailure::None => None,
-        AdmissionFailure::Pending(message) | AdmissionFailure::Reported(message) => Some(message),
+impl RecordingQueueItem for RecorderInput {
+    fn is_control(&self) -> bool {
+        matches!(
+            self,
+            Self::Start(..) | Self::Stop | Self::Abort(_) | Self::Shutdown
+        )
     }
-}
 
-fn admission_report(failure: &mut AdmissionFailure, error: String) -> (String, bool) {
-    match failure {
-        AdmissionFailure::None => {
-            let message = bounded_recording_error(error);
-            *failure = AdmissionFailure::Reported(message.clone());
-            (message, true)
-        }
-        AdmissionFailure::Pending(message) => {
-            let message = message.clone();
-            *failure = AdmissionFailure::Reported(message.clone());
-            (message, true)
-        }
-        AdmissionFailure::Reported(message) => (message.clone(), false),
+    fn is_start(&self) -> bool {
+        matches!(self, Self::Start(..))
     }
-}
 
-fn admission_take_unreported(failure: &mut AdmissionFailure) -> Option<String> {
-    match failure {
-        AdmissionFailure::Pending(message) => {
-            let message = message.clone();
-            *failure = AdmissionFailure::Reported(message.clone());
-            Some(message)
-        }
-        AdmissionFailure::None | AdmissionFailure::Reported(_) => None,
+    fn is_terminal_control(&self) -> bool {
+        matches!(self, Self::Stop | Self::Shutdown)
     }
-}
 
-fn admission_ensure(failure: &mut AdmissionFailure, error: String) -> String {
-    match failure {
-        AdmissionFailure::None => {
-            let message = bounded_recording_error(error);
-            *failure = AdmissionFailure::Pending(message.clone());
-            message
+    fn charges_payload_bytes(&self) -> bool {
+        matches!(self, Self::Batch(_) | Self::Piezo(_))
+    }
+
+    fn charges_raw_piezo_bytes(&self) -> bool {
+        matches!(self, Self::RawPiezo { .. })
+    }
+
+    fn configuration_bytes(&self) -> usize {
+        match self {
+            Self::Start(path, configuration) => recorder_start_retained_bytes(path, configuration),
+            Self::Batch(_)
+            | Self::Piezo(_)
+            | Self::RawPiezo { .. }
+            | Self::Stop
+            | Self::Abort(_)
+            | Self::Shutdown => 0,
         }
-        AdmissionFailure::Pending(message) | AdmissionFailure::Reported(message) => message.clone(),
+    }
+
+    fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Batch(batch) => batch
+                .retained_bytes()
+                .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD),
+            Self::Piezo(batch) | Self::RawPiezo { batch, .. } => batch
+                .retained_bytes()
+                .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD),
+            Self::Start(..) | Self::Stop | Self::Abort(_) | Self::Shutdown => 0,
+        }
+    }
+
+    fn abort(error: String) -> Self {
+        Self::Abort(error)
+    }
+
+    fn shutdown() -> Self {
+        Self::Shutdown
+    }
+
+    fn normalize(self) -> Self {
+        match self {
+            Self::Abort(error) => Self::Abort(bounded_recording_error(error)),
+            other => other,
+        }
     }
 }
 
 pub(super) struct RecorderQueueState {
-    pub(super) core: native_acquisition::RecordingQueueCore,
-    pub(super) items: VecDeque<RecorderInput>,
-    pub(super) queued_bytes: usize,
-    pub(super) raw_piezo_queued_bytes: usize,
-    pub(super) queued_configuration_bytes: usize,
-    pub(super) recording_start_reserved: bool,
-    pub(super) pending_control_operations: usize,
-    pub(super) admission_failure: AdmissionFailure,
+    pub(super) core: RecordingQueueCore<RecorderInput>,
     writer_status_pending: bool,
-    pub(super) lifecycle: QueueLifecycle,
 }
 
 pub(super) struct RecorderQueue {
@@ -107,151 +113,76 @@ pub(super) struct RecorderQueue {
 
 impl RecorderQueue {
     pub(super) fn new() -> Self {
-        let limits = native_acquisition::RecordingQueueLimits {
-            max_items: 0,
-            ..native_acquisition::RecordingQueueLimits::default_limits()
-        };
         Self {
             state: Mutex::new(RecorderQueueState {
-                core: native_acquisition::RecordingQueueCore::with_limits(limits),
-                items: VecDeque::with_capacity(RECORDER_QUEUE_CAPACITY),
-                queued_bytes: 0,
-                raw_piezo_queued_bytes: 0,
-                queued_configuration_bytes: 0,
-                recording_start_reserved: false,
-                pending_control_operations: 0,
-                admission_failure: AdmissionFailure::None,
+                core: RecordingQueueCore::<RecorderInput>::with_limits_for_entry(
+                    RecordingQueueLimits::default_limits(),
+                ),
                 writer_status_pending: false,
-                lifecycle: QueueLifecycle::Open,
             }),
             changed: Condvar::new(),
         }
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, RecorderQueueState> {
+        match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn finish_push(
+        &self,
+        state: &RecorderQueueState,
+        before: usize,
+        result: Result<(), QueueError>,
+    ) -> Result<(), String> {
+        if state.core.len() > before {
+            self.changed.notify_one();
+        }
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(error.message),
+        }
+    }
+
     pub(super) fn request_raw_fatal_failure(&self, message: String) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         state.core.request_raw_fatal_failure(message);
     }
 
     pub(super) fn take_raw_fatal_failure(&self) -> Option<String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         state.core.take_raw_fatal_failure()
     }
 
     pub(super) fn push_control(&self, input: RecorderInput) -> Result<(), String> {
-        let input = match input {
-            RecorderInput::Abort(error) => RecorderInput::Abort(bounded_recording_error(error)),
-            RecorderInput::Batch(_) | RecorderInput::Piezo(_) | RecorderInput::RawPiezo { .. } => {
-                return Err("recording batches require byte-accounted admission".into());
-            }
-            other => other,
-        };
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.lifecycle == QueueLifecycle::Closed {
-            return Err("recording queue is closed".into());
-        }
-        if matches!(&input, RecorderInput::Start(..))
-            && let Some(error) = admission_message(&state.admission_failure)
-        {
-            return Err(format!(
-                "recording start rejected after queue failure: {error}"
-            ));
-        }
-        if matches!(&input, RecorderInput::Start(..)) && state.recording_start_reserved {
-            return Err("a recording start is already pending or active".into());
-        }
-        let configuration_bytes = match &input {
-            RecorderInput::Start(path, configuration) => {
-                recorder_start_retained_bytes(path, configuration)
-            }
-            _ => 0,
-        };
-        let limits = state.core.limits();
-        if configuration_bytes
-            > limits
-                .start_configuration_bytes
-                .saturating_sub(state.queued_configuration_bytes)
-        {
-            return Err("recording start snapshots exceed the bounded queue budget".into());
-        }
-        let terminal_after_failure = admission_message(&state.admission_failure).is_some()
-            && matches!(&input, RecorderInput::Stop | RecorderInput::Shutdown)
-            && state.pending_control_operations < limits.control_limit + limits.failure_reserve;
-        if state.pending_control_operations >= limits.control_limit && !terminal_after_failure {
-            return Err("recording control queue is full".into());
-        }
-        if matches!(
-            &input,
-            RecorderInput::Start(..)
-                | RecorderInput::Stop
-                | RecorderInput::Abort(_)
-                | RecorderInput::Shutdown
-        ) {
-            state.pending_control_operations = state.pending_control_operations.saturating_add(1);
-        }
-        state.queued_configuration_bytes = state
-            .queued_configuration_bytes
-            .saturating_add(configuration_bytes);
-        if matches!(&input, RecorderInput::Start(..)) {
-            state.recording_start_reserved = true;
-        }
-        state.items.push_back(input);
-        self.changed.notify_one();
-        Ok(())
+        let mut state = self.lock_state();
+        let before = state.core.len();
+        let result = state.core.push_control(input);
+        self.finish_push(&state, before, result)
     }
 
-    fn push_accounted(&self, bytes: usize, input: RecorderInput) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.lifecycle == QueueLifecycle::Closed {
-            return Err("recording queue is closed".into());
-        }
-        if let Some(error) = admission_message(&state.admission_failure) {
-            return Err(error.to_owned());
-        }
-        let limits = state.core.limits();
-        if bytes > limits.pending_bytes
-            || state.queued_bytes.saturating_add(bytes) > limits.pending_bytes
-        {
-            let error = format!(
-                "lossless recording pending data exceeded its {}-byte budget",
-                limits.pending_bytes
-            );
-            state.admission_failure = AdmissionFailure::Pending(error.clone());
-            state.items.push_back(RecorderInput::Abort(error.clone()));
-            state.pending_control_operations = state.pending_control_operations.saturating_add(1);
-            self.changed.notify_one();
-            return Err(error);
-        }
-        state.queued_bytes = state.queued_bytes.saturating_add(bytes);
-        state.items.push_back(input);
-        self.changed.notify_one();
-        Ok(())
+    fn push_accounted(&self, input: RecorderInput) -> Result<(), String> {
+        let mut state = self.lock_state();
+        let before = state.core.len();
+        let result = state.core.push_accounted(input);
+        self.finish_push(&state, before, result)
     }
 
     pub(super) fn push_batch(&self, batch: Arc<NativeBatch>) -> Result<(), String> {
-        let bytes = batch
-            .retained_bytes()
-            .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
-        self.push_accounted(bytes, RecorderInput::Batch(batch))
+        self.push_accounted(RecorderInput::Batch(batch))
     }
 
     pub(super) fn push_piezo(&self, batch: Arc<PiezoBatch>) -> Result<(), String> {
-        let bytes = batch
-            .retained_bytes()
-            .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
-        self.push_accounted(bytes, RecorderInput::Piezo(batch))
+        self.push_accounted(RecorderInput::Piezo(batch))
+    }
+
+    fn push_raw(&self, input: RecorderInput) -> Result<(), String> {
+        let mut state = self.lock_state();
+        let before = state.core.len();
+        let result = state.core.push_raw(input);
+        self.finish_push(&state, before, result)
     }
 
     pub(super) fn push_raw_piezo(
@@ -259,201 +190,107 @@ impl RecorderQueue {
         epoch: NativeRawRecordingEpoch,
         batch: Arc<PiezoBatch>,
     ) -> Result<(), String> {
-        let bytes = batch
-            .retained_bytes()
-            .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.lifecycle == QueueLifecycle::Closed {
-            return Err("recording queue is closed".into());
-        }
-        let limits = state.core.limits();
-        if bytes > limits.raw_piezo_bytes
-            || state.raw_piezo_queued_bytes.saturating_add(bytes) > limits.raw_piezo_bytes
-        {
-            return Err(format!(
-                "raw piezo spool pending data exceeded its {}-byte budget",
-                limits.raw_piezo_bytes
-            ));
-        }
-        state.raw_piezo_queued_bytes = state.raw_piezo_queued_bytes.saturating_add(bytes);
-        state
-            .items
-            .push_back(RecorderInput::RawPiezo { epoch, batch });
-        self.changed.notify_one();
-        Ok(())
+        self.push_raw(RecorderInput::RawPiezo { epoch, batch })
     }
 
     pub(super) fn pending_bytes(&self) -> usize {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .queued_bytes
-            .saturating_add(state.raw_piezo_queued_bytes)
+        let state = self.lock_state();
+        state.core.pending_bytes()
     }
 
     pub(super) fn external_reserve_bytes(&self, info: &NativeDeviceInfo) -> usize {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let limits = state.core.limits();
-        limits
-            .pending_bytes
-            .saturating_add(limits.raw_piezo_bytes)
-            .saturating_add(state.queued_configuration_bytes)
-            .saturating_add(
-                state
-                    .items
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<RecorderInput>()),
-            )
-            .saturating_add(RECORDER_QUEUE_FIXED_RESERVE_BYTES)
-            .saturating_add(std::mem::size_of::<NativeDeviceInfo>())
-            .saturating_add(info.name.capacity())
-            .saturating_add(info.serial.capacity())
+        let state = self.lock_state();
+        state.core.external_reserve_bytes(info)
     }
 
     pub(super) fn complete_batch_operation(&self, bytes: usize) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+        let mut state = self.lock_state();
+        state.core.complete_batch_operation(bytes);
     }
 
     pub(super) fn complete_raw_piezo_operation(&self, bytes: usize) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.raw_piezo_queued_bytes = state.raw_piezo_queued_bytes.saturating_sub(bytes);
+        let mut state = self.lock_state();
+        state.core.complete_raw_piezo_operation(bytes);
     }
 
     pub(super) fn complete_start_operation(&self, started: bool) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.queued_configuration_bytes = 0;
-        state.recording_start_reserved = started;
-        state.pending_control_operations = state.pending_control_operations.saturating_sub(1);
+        let mut state = self.lock_state();
+        state.core.complete_start_operation(started);
         self.changed.notify_all();
     }
 
     pub(super) fn release_recording_start(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .recording_start_reserved = false;
+        let mut state = self.lock_state();
+        state.core.release_recording_start();
     }
 
     pub(super) fn notify_writer_status(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         state.writer_status_pending = true;
         self.changed.notify_one();
     }
 
     pub(super) fn has_pending_control_operations(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pending_control_operations
-            != 0
+        let state = self.lock_state();
+        state.core.has_pending_control_operations()
     }
 
     pub(super) fn complete_control_operation(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.pending_control_operations = state.pending_control_operations.saturating_sub(1);
+        let mut state = self.lock_state();
+        state.core.complete_control_operation();
         self.changed.notify_all();
     }
 
     pub(super) fn latch_failure(&self, error: String) -> (String, bool) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let result = admission_report(&mut state.admission_failure, error);
+        let mut state = self.lock_state();
+        let result = state.core.latch_failure(error);
         self.changed.notify_all();
         result
     }
 
     pub(super) fn take_unreported_failure(&self) -> Option<String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        admission_take_unreported(&mut state.admission_failure)
+        let mut state = self.lock_state();
+        state.core.take_unreported_failure()
     }
 
     pub(super) fn admission_failure(&self) -> Option<String> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        admission_message(&state.admission_failure).map(str::to_owned)
+        let state = self.lock_state();
+        state.core.admission_failure()
     }
 
     #[cfg(test)]
     pub(super) fn close(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.lifecycle = QueueLifecycle::Closed;
+        let mut state = self.lock_state();
+        state.core.close();
         self.changed.notify_all();
     }
 
     pub(super) fn close_for_shutdown(&self, error: Option<String>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.lifecycle == QueueLifecycle::Closed {
+        let mut state = self.lock_state();
+        if state.core.lifecycle() == QueueLifecycle::Closed {
             return;
         }
-        let terminal = match error {
-            Some(error) => {
-                RecorderInput::Abort(admission_ensure(&mut state.admission_failure, error))
-            }
-            None => RecorderInput::Shutdown,
-        };
-        state.items.push_back(terminal);
-        state.pending_control_operations = state.pending_control_operations.saturating_add(1);
-        state.lifecycle = QueueLifecycle::Closed;
+        state.core.close_for_shutdown(error);
         self.changed.notify_all();
     }
 
     pub(super) fn wait_pop(&self) -> Option<RecorderItem> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         loop {
             if state.writer_status_pending {
                 state.writer_status_pending = false;
                 return Some(RecorderItem::WriterStatus);
             }
-            if let Some(item) = state.items.pop_front() {
+            if let Some(item) = state.core.pop() {
                 return Some(RecorderItem::Input(item));
             }
-            if state.lifecycle == QueueLifecycle::Closed {
+            if state.core.lifecycle() == QueueLifecycle::Closed {
                 return None;
             }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = match self.changed.wait(state) {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
         }
     }
 }

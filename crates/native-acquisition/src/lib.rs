@@ -84,8 +84,8 @@ pub use queue::{
     RECORDER_QUEUE_CONTROL_LIMIT, RECORDER_QUEUE_FAILURE_RESERVE,
     RECORDER_QUEUE_FIXED_RESERVE_BYTES, RECORDER_START_CONFIGURATION_BYTES_LIMIT,
     RECORDING_BATCH_HANDOFF_OVERHEAD, RECORDING_PENDING_BYTES_LIMIT, RecordingQueueCore,
-    RecordingQueueEntry, RecordingQueueEntryKind, RecordingQueueLimits, RecordingQueueSnapshot,
-    bounded_recording_error, recorder_start_retained_bytes,
+    RecordingQueueEntry, RecordingQueueEntryKind, RecordingQueueItem, RecordingQueueLimits,
+    RecordingQueueSnapshot, bounded_recording_error, recorder_start_retained_bytes,
 };
 pub use recording::channel::{
     ChannelHealth, ChannelHealthState, ChannelId, ChannelRegistry, FailureRecord,
