@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     env,
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom},
 };
 
 use mcap::{
@@ -671,6 +671,5 @@ pub(crate) fn report_progress(stage: &str, completed_bytes: u64, total_bytes: u6
             "{}",
             child_progress::progress_line(stage, completed_bytes, total_bytes)
         );
-        let _ = io::stderr().flush();
     }
 }

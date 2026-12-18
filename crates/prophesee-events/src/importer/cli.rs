@@ -55,7 +55,14 @@ impl SourceReference {
 
 impl Drop for SourceReference {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Err(error) = fs::remove_file(&self.0)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "prophesee-events: cannot remove source reference {}: {error}",
+                self.0.display()
+            );
+        }
     }
 }
 
@@ -138,7 +145,7 @@ pub fn run_importer(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
                 | "--sequence"
                 | "--time",
             ) => {
-                let _ = args.next();
+                let _skipped_value = args.next();
             }
             Some("--static" | "--timeless") => {}
             _ => {

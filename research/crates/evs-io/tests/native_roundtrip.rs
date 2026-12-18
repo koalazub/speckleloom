@@ -18,9 +18,11 @@ use native_stream_types::{
 use std::sync::Arc;
 use std::time::Instant;
 
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
 #[test]
-fn native_writer_mcap_reads_through_research_reader() {
-    let directory = tempfile::tempdir().unwrap();
+fn native_writer_mcap_reads_through_research_reader() -> TestResult {
+    let directory = tempfile::tempdir()?;
     let path = directory.path().join("native-writer.mcap");
     let device = NativeDeviceInfo {
         name: "synthetic-labeled-fixture".into(),
@@ -53,8 +55,8 @@ fn native_writer_mcap_reads_through_research_reader() {
         rig_identity: ContextValue::Known("fixture-rig".into()),
         ..Default::default()
     };
-    configuration.set_recording_context(&context).unwrap();
-    let mut recorder = NativeRecorder::start(&path, &device, Some(&configuration)).unwrap();
+    configuration.set_recording_context(&context)?;
+    let mut recorder = NativeRecorder::start(&path, &device, Some(&configuration))?;
     let events = vec![
         NativeEvent {
             t_us: 100,
@@ -87,11 +89,10 @@ fn native_writer_mcap_reads_through_research_reader() {
             sensor_clock_us: 900,
             received_at: Instant::now(),
             health: None,
-        }))
-        .unwrap();
-    recorder.finish().unwrap();
+        }))?;
+    recorder.finish()?;
 
-    let trial = read_trial(&path).unwrap();
+    let trial = read_trial(&path)?;
     assert!(trial.meta.trial_id.starts_with("bench-"));
     assert!(!trial.meta.started_at_utc.is_empty());
     assert_eq!(trial.meta.loading_mode, Some(LoadingMode::Shear));
@@ -124,7 +125,11 @@ fn native_writer_mcap_reads_through_research_reader() {
             source_kind: "synthetic".into()
         }
     );
-    let sensor = trial.meta.sensor.as_ref().unwrap();
+    let sensor = trial
+        .meta
+        .sensor
+        .as_ref()
+        .ok_or("native trial sensor metadata is missing")?;
     assert_eq!(sensor.name.as_deref(), Some("synthetic-labeled-fixture"));
     assert_eq!(sensor.serial.as_deref(), Some("native-serial"));
     assert_eq!(
@@ -158,15 +163,19 @@ fn native_writer_mcap_reads_through_research_reader() {
             .collect::<Vec<_>>()
     );
     assert!(!trial.rates.is_empty());
-    let stats: serde_json::Value =
-        serde_json::from_str(trial.stats_json.as_deref().unwrap()).unwrap();
+    let stats_text = trial
+        .stats_json
+        .as_deref()
+        .ok_or("native trial stats JSON is missing")?;
+    let stats: serde_json::Value = serde_json::from_str(stats_text)?;
     assert_eq!(stats["events_total"], "3");
     assert_eq!(stats["triggers_total"], "1");
+    Ok(())
 }
 
 #[test]
-fn research_writer_mcap_reads_through_native_reader_and_back() {
-    let directory = tempfile::tempdir().unwrap();
+fn research_writer_mcap_reads_through_native_reader_and_back() -> TestResult {
+    let directory = tempfile::tempdir()?;
     let path = directory.path().join("research-writer.mcap");
     let mut meta = TrialMeta::new("research-native-roundtrip", "2026-12-16T00:00:00Z");
     meta.loading_mode = Some(LoadingMode::Pressure);
@@ -221,25 +230,24 @@ fn research_writer_mcap_reads_through_native_reader_and_back() {
         rgb8_row_major: (0..36).collect(),
     };
     {
-        let mut writer = TrialWriter::create(&path, &meta).unwrap();
-        writer.write_events(&events).unwrap();
-        writer.write_triggers(&triggers).unwrap();
-        writer.write_rates(&rates).unwrap();
-        writer.write_snapshot(&snapshot).unwrap();
-        writer.finish(r#"{"events_total":8}"#).unwrap();
+        let mut writer = TrialWriter::create(&path, &meta)?;
+        writer.write_events(&events)?;
+        writer.write_triggers(&triggers)?;
+        writer.write_rates(&rates)?;
+        writer.write_snapshot(&snapshot)?;
+        writer.finish(r#"{"events_total":8}"#)?;
     }
 
     let options = ReplayOptions {
         background_index: false,
         ..ReplayOptions::default()
     };
-    let mut reader =
-        NativeReplayReader::open_with_options(&path, options).expect("native replay open");
+    let mut reader = NativeReplayReader::open_with_options(&path, options)?;
     assert_eq!(reader.geometry().width(), 64);
     assert_eq!(reader.geometry().height(), 48);
     assert_eq!(reader.info().declared_event_count, Some(8));
     assert_eq!(reader.info().declared_trigger_count, Some(2));
-    reader.index_now().expect("native replay index");
+    reader.index_now()?;
     assert_eq!(reader.info().indexed_event_count, 8);
     assert_eq!(reader.info().indexed_trigger_count, 2);
     let mut batch = NativeBatch {
@@ -251,10 +259,7 @@ fn research_writer_mcap_reads_through_native_reader_and_back() {
     };
     let mut replay_events = Vec::new();
     let mut replay_triggers = Vec::new();
-    while reader
-        .read_batch_into(&mut batch)
-        .expect("native replay batch")
-    {
+    while reader.read_batch_into(&mut batch)? {
         replay_events.extend(batch.events.iter().map(|event| EventCd {
             t_sensor_us: event.t_us,
             x: event.x,
@@ -270,18 +275,21 @@ fn research_writer_mcap_reads_through_native_reader_and_back() {
     assert_eq!(replay_events, events);
     assert_eq!(replay_triggers, triggers);
 
-    let bytes = std::fs::read(&path).unwrap();
-    let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+    let bytes = std::fs::read(&path)?;
+    let summary = mcap::Summary::read(&bytes)?.ok_or("MCAP summary is missing")?;
     for channel in summary.channels.values() {
         let spec = match channel.topic.as_str() {
             topic if topic == EVENT_CHANNEL.topic => EVENT_CHANNEL,
             topic if topic == TRIGGER_CHANNEL.topic => TRIGGER_CHANNEL,
             topic if topic == RATE_CHANNEL.topic => RATE_CHANNEL,
             topic if topic == FRAME_CHANNEL.topic => FRAME_CHANNEL,
-            other => panic!("unexpected research channel {other}"),
+            other => return Err(format!("unexpected research channel {other}").into()),
         };
         assert_eq!(channel.message_encoding, MESSAGE_ENCODING);
-        let schema = channel.schema.as_ref().unwrap();
+        let schema = channel
+            .schema
+            .as_ref()
+            .ok_or("research channel schema is missing")?;
         assert_eq!(schema.name, spec.schema_name);
         assert_eq!(schema.encoding, MESSAGE_ENCODING);
         assert_eq!(schema.data.as_ref(), spec.schema);
@@ -302,7 +310,7 @@ fn research_writer_mcap_reads_through_native_reader_and_back() {
     assert!(attachment_names.contains(&"device.pcapmsg"));
     assert!(attachment_names.contains(&"completion.pcapmsg"));
 
-    let trial = read_trial(&path).unwrap();
+    let trial = read_trial(&path)?;
     assert_eq!(trial.meta.trial_id, meta.trial_id);
     assert_eq!(trial.meta.started_at_utc, meta.started_at_utc);
     assert_eq!(trial.meta.loading_mode, meta.loading_mode);
@@ -310,32 +318,35 @@ fn research_writer_mcap_reads_through_native_reader_and_back() {
     assert_eq!(trial.meta.reference_channel, meta.reference_channel);
     assert_eq!(trial.meta.contact_force_setting, meta.contact_force_setting);
     assert_eq!(trial.meta.source, meta.source);
-    let sensor = trial.meta.sensor.as_ref().unwrap();
-    assert_eq!(sensor.name, meta.sensor.as_ref().unwrap().name);
-    assert_eq!(sensor.serial, meta.sensor.as_ref().unwrap().serial);
-    assert_eq!(sensor.geometry, meta.sensor.as_ref().unwrap().geometry);
-    assert_eq!(sensor.evt_format, meta.sensor.as_ref().unwrap().evt_format);
+    let sensor = trial
+        .meta
+        .sensor
+        .as_ref()
+        .ok_or("research trial sensor metadata is missing")?;
+    let expected_sensor = meta
+        .sensor
+        .as_ref()
+        .ok_or("expected sensor metadata is missing")?;
+    assert_eq!(sensor.name, expected_sensor.name);
+    assert_eq!(sensor.serial, expected_sensor.serial);
+    assert_eq!(sensor.geometry, expected_sensor.geometry);
+    assert_eq!(sensor.evt_format, expected_sensor.evt_format);
     assert_eq!(
         sensor.contrast_threshold_setting_verbatim,
-        meta.sensor
-            .as_ref()
-            .unwrap()
-            .contrast_threshold_setting_verbatim
+        expected_sensor.contrast_threshold_setting_verbatim
     );
-    assert_eq!(
-        sensor.biases_verbatim,
-        meta.sensor.as_ref().unwrap().biases_verbatim
-    );
+    assert_eq!(sensor.biases_verbatim, expected_sensor.biases_verbatim);
     assert_eq!(trial.events, events);
     assert_eq!(trial.triggers, triggers);
     assert_eq!(trial.rates, rates);
     assert_eq!(trial.snapshots, vec![snapshot]);
     assert_eq!(trial.stats_json.as_deref(), Some(r#"{"events_total":8}"#));
+    Ok(())
 }
 
 #[test]
-fn legacy_recording_context_metadata_on_disk_contract_is_pinned() {
-    let directory = tempfile::tempdir().unwrap();
+fn legacy_recording_context_metadata_on_disk_contract_is_pinned() -> TestResult {
+    let directory = tempfile::tempdir()?;
     let path = directory.path().join("legacy-context.mcap");
     let mut meta = TrialMeta::new("legacy-context", "2026-12-16T00:00:00Z");
     meta.loading_mode = Some(LoadingMode::Pressure);
@@ -357,17 +368,17 @@ fn legacy_recording_context_metadata_on_disk_contract_is_pinned() {
         biases_verbatim: Some("biases-fixed".into()),
     });
     {
-        let writer = TrialWriter::create(&path, &meta).unwrap();
-        writer.finish("{}").unwrap();
+        let writer = TrialWriter::create(&path, &meta)?;
+        writer.finish("{}")?;
     }
-    let bytes = std::fs::read(&path).unwrap();
-    let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+    let bytes = std::fs::read(&path)?;
+    let summary = mcap::Summary::read(&bytes)?.ok_or("MCAP summary is missing")?;
     let context_index = summary
         .metadata_indexes
         .iter()
         .find(|index| index.name == "recording_context")
-        .expect("recording_context metadata index");
-    let context_record = mcap::read::metadata(&bytes, context_index).unwrap();
+        .ok_or("recording_context metadata index is missing")?;
+    let context_record = mcap::read::metadata(&bytes, context_index)?;
     assert_eq!(context_record.name, "recording_context");
     assert_eq!(
         context_record
@@ -408,8 +419,8 @@ fn legacy_recording_context_metadata_on_disk_contract_is_pinned() {
         .metadata_indexes
         .iter()
         .find(|index| index.name == "bench")
-        .expect("bench metadata index");
-    let bench = mcap::read::metadata(&bytes, bench_index).unwrap().metadata;
+        .ok_or("bench metadata index is missing")?;
+    let bench = mcap::read::metadata(&bytes, bench_index)?.metadata;
     for (key, value) in [
         ("drift_rate_setting", "0.5 mm/s"),
         ("contact_force_setting", "12 mN"),
@@ -419,7 +430,7 @@ fn legacy_recording_context_metadata_on_disk_contract_is_pinned() {
     ] {
         assert_eq!(bench.get(key).map(String::as_str), Some(value));
     }
-    let trial = read_trial(&path).unwrap();
+    let trial = read_trial(&path)?;
     assert_eq!(trial.meta.drift_rate_setting.as_deref(), Some("0.5 mm/s"));
     assert_eq!(trial.meta.contact_force_setting.as_deref(), Some("12 mN"));
     assert_eq!(trial.meta.contact_timing_setting.as_deref(), Some("20 ms"));
@@ -432,4 +443,5 @@ fn legacy_recording_context_metadata_on_disk_contract_is_pinned() {
             .map(String::as_str),
         Some("legacy-rig")
     );
+    Ok(())
 }

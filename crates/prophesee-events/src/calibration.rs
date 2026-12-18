@@ -178,6 +178,12 @@ pub enum CalibrationAnalysisError {
         candidate_limit: usize,
         limit: usize,
     },
+    #[error("calibration candidate slot index exceeds uint32 for {candidate_limit} candidates: {source}")]
+    CandidateSlotOverflow {
+        candidate_limit: usize,
+        #[source]
+        source: std::num::TryFromIntError,
+    },
     #[error("raw calibration block sequence {found} does not follow {expected}")]
     SequenceDiscontinuity { expected: u64, found: u64 },
     #[error("raw calibration block {sequence} summary disagrees with decoded records")]

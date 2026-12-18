@@ -146,9 +146,9 @@ fn retry_loading<T>(
 }
 
 fn local_endpoint(raw: &str) -> Result<Uri, ControlError> {
-    let uri = raw
-        .parse::<Uri>()
-        .map_err(|_| ControlError::InvalidEndpoint)?;
+    let Ok(uri) = raw.parse::<Uri>() else {
+        return Err(ControlError::InvalidEndpoint);
+    };
     let local = uri
         .host()
         .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
@@ -200,9 +200,10 @@ impl ViewerConnection {
             let recording =
                 source_recording(&state, &application_id).ok_or(ControlError::NotLoaded)?;
             let (start_ns, _) = sensor_timeline_range(recording).ok_or(ControlError::NotLoaded)?;
-            let first_start_us = u64::try_from(start_ns)
-                .map(|time| time / 1_000)
-                .map_err(|_| ControlError::InvalidTime)?;
+            let Ok(first_start_us) = u64::try_from(start_ns) else {
+                return Err(ControlError::InvalidTime);
+            };
+            let first_start_us = first_start_us / 1_000;
             let start_us = if requested_start_us == 0 {
                 first_start_us
             } else {
@@ -241,8 +242,10 @@ impl ViewerConnection {
         let sensor_time_ns = cursor
             .sensor_time_us
             .checked_mul(1000)
-            .and_then(|time| i64::try_from(time).ok())
             .ok_or(ControlError::InvalidTime)?;
+        let Ok(sensor_time_ns) = i64::try_from(sensor_time_ns) else {
+            return Err(ControlError::InvalidTime);
+        };
         let timeline = recording
             .timelines
             .iter()

@@ -57,13 +57,12 @@ impl EventVisualizer {
         clock: VisualClock,
         origin_us: Option<u64>,
     ) -> Result<Self, String> {
-        let pixels = usize::try_from(geometry.width)
-            .ok()
-            .and_then(|width| {
-                usize::try_from(geometry.height)
-                    .ok()
-                    .and_then(|height| width.checked_mul(height))
-            })
+        let width = usize::try_from(geometry.width)
+            .map_err(|error| format!("visualization pixel count overflows usize: {error}"))?;
+        let height = usize::try_from(geometry.height)
+            .map_err(|error| format!("visualization pixel count overflows usize: {error}"))?;
+        let pixels = width
+            .checked_mul(height)
             .ok_or_else(|| "visualization pixel count overflows usize".to_string())?;
         if plan.voxel_width != geometry.width.div_ceil(plan.voxel_cell_size.max(1))
             || plan.voxel_height != geometry.height.div_ceil(plan.voxel_cell_size.max(1))

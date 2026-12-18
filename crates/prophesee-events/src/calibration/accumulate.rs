@@ -105,9 +105,10 @@ pub(crate) fn pixel_count(width: u16, height: u16) -> usize {
 }
 
 pub(crate) fn workspace_bytes(pixels: usize, phases: usize) -> Option<u64> {
-    u64::try_from(pixels)
-        .ok()?
-        .checked_mul(u64::try_from(phases).ok()?)?
+    let pixels = u64::try_from(pixels).ok()?;
+    let phases = u64::try_from(phases).ok()?;
+    pixels
+        .checked_mul(phases)?
         .checked_mul(PHASE_PIXEL_BYTES)
 }
 
@@ -195,11 +196,12 @@ pub(crate) fn accumulate_intervals(
         .ok_or(CalibrationAnalysisError::IntervalOverflow)?;
     let mut slot_by_pixel = vec![u32::MAX; pixels];
     for (slot, pixel) in hot_pixels.iter().copied().enumerate() {
-        slot_by_pixel[pixel] =
-            u32::try_from(slot).map_err(|_| CalibrationAnalysisError::CandidateLimitTooLarge {
+        slot_by_pixel[pixel] = u32::try_from(slot).map_err(|source| {
+            CalibrationAnalysisError::CandidateSlotOverflow {
                 candidate_limit: hot_pixels.len(),
-                limit: super::classify::MAX_CALIBRATION_CANDIDATES,
-            })?;
+                source,
+            }
+        })?;
     }
     let mut intervals = vec![IntervalStats::default(); entries];
     let mut last = vec![None::<u64>; entries];

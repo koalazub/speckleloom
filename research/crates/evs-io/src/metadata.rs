@@ -45,10 +45,10 @@ pub(crate) struct DeviceIdentity {
 }
 
 pub(crate) fn trial_geometry(meta: &TrialMeta) -> SensorGeometry {
-    meta.sensor
-        .as_ref()
-        .and_then(|sensor| sensor.geometry)
-        .unwrap_or(SensorGeometry::EVK4)
+    match meta.sensor.as_ref().and_then(|sensor| sensor.geometry) {
+        Some(geometry) => geometry,
+        None => SensorGeometry::EVK4,
+    }
 }
 
 fn validate_bounded_metadata(
@@ -59,24 +59,27 @@ fn validate_bounded_metadata(
     max_bytes: usize,
 ) -> Result<(), TrialIoError> {
     if metadata.len() > max_fields {
-        return Err(TrialIoError::InvalidMeta(format!(
-            "{name} metadata has {} fields, maximum is {max_fields}",
-            metadata.len()
-        )));
+        return Err(TrialIoError::MetadataFieldLimit {
+            name: name.to_owned(),
+            count: metadata.len(),
+            limit: max_fields,
+        });
     }
     let mut total = name.len();
     for (key, value) in metadata {
         if key.is_empty() || key.len() > max_text_bytes || value.len() > max_text_bytes {
-            return Err(TrialIoError::InvalidMeta(format!(
-                "{name} metadata field exceeds {max_text_bytes} bytes or has an empty key"
-            )));
+            return Err(TrialIoError::MetadataFieldBounds {
+                name: name.to_owned(),
+                limit: max_text_bytes,
+            });
         }
         total = total.saturating_add(key.len()).saturating_add(value.len());
     }
     if total > max_bytes {
-        return Err(TrialIoError::InvalidMeta(format!(
-            "{name} metadata exceeds {max_bytes} bytes"
-        )));
+        return Err(TrialIoError::MetadataByteLimit {
+            name: name.to_owned(),
+            limit: max_bytes,
+        });
     }
     Ok(())
 }
@@ -204,9 +207,10 @@ pub(crate) fn recording_context_metadata(
     let loading_mode = match &meta.loading_mode {
         Some(LoadingMode::Pressure) => NativeLoadingMode::Pressure,
         Some(LoadingMode::Shear) => NativeLoadingMode::Shear,
-        Some(LoadingMode::Custom(value)) => {
-            NativeLoadingMode::parse(value).unwrap_or(NativeLoadingMode::Unknown)
-        }
+        Some(LoadingMode::Custom(value)) => match NativeLoadingMode::parse(value) {
+            Ok(mode) => mode,
+            Err(_) => NativeLoadingMode::Unknown,
+        },
         None => NativeLoadingMode::Unknown,
     };
     let skin_sample = match &meta.skin_sample {
@@ -235,7 +239,7 @@ pub(crate) fn recording_context_metadata(
     };
     context
         .metadata()
-        .map_err(|error| TrialIoError::InvalidMeta(error.to_string()))
+        .map_err(|source| TrialIoError::RecordingContext { source })
 }
 
 pub(crate) fn device_attachment_payload(
@@ -276,25 +280,27 @@ pub(crate) fn completion_attachment_payload(
 }
 
 pub(crate) fn parse_device_attachment(data: &[u8]) -> Result<DeviceIdentity, TrialIoError> {
-    let envelope = decode_envelope(data).map_err(|error| {
-        TrialIoError::Mcap(format!(
-            "invalid {DEVICE_ATTACHMENT_NAME} attachment: {error}"
-        ))
+    let envelope = decode_envelope(data).map_err(|source| {
+        TrialIoError::InvalidAttachmentEnvelope {
+            name: DEVICE_ATTACHMENT_NAME.to_owned(),
+            source,
+        }
     })?;
     if envelope.payload_type() != wire::Payload::SessionReady {
-        return Err(TrialIoError::Mcap(format!(
-            "MCAP {DEVICE_ATTACHMENT_NAME} payload is not SessionReady"
-        )));
+        return Err(TrialIoError::UnexpectedAttachmentPayload {
+            name: DEVICE_ATTACHMENT_NAME.to_owned(),
+            expected: "SessionReady",
+        });
     }
     let ready = envelope.payload_as_session_ready().ok_or_else(|| {
-        TrialIoError::Mcap(format!(
-            "MCAP {DEVICE_ATTACHMENT_NAME} SessionReady payload is missing"
-        ))
+        TrialIoError::MissingAttachmentPayload {
+            name: DEVICE_ATTACHMENT_NAME.to_owned(),
+            expected: "SessionReady",
+        }
     })?;
-    let device = ready.device().ok_or_else(|| {
-        TrialIoError::Mcap(format!(
-            "MCAP {DEVICE_ATTACHMENT_NAME} SessionReady has no device geometry"
-        ))
+    let device = ready.device().ok_or_else(|| TrialIoError::MissingAttachmentPayload {
+        name: DEVICE_ATTACHMENT_NAME.to_owned(),
+        expected: "SessionReady device geometry",
     })?;
     let descriptor = decode_device_descriptor(device);
     if descriptor.width == 0
@@ -302,15 +308,25 @@ pub(crate) fn parse_device_attachment(data: &[u8]) -> Result<DeviceIdentity, Tri
         || descriptor.width > u32::from(u16::MAX)
         || descriptor.height > u32::from(u16::MAX)
     {
-        return Err(TrialIoError::Mcap(format!(
-            "MCAP {DEVICE_ATTACHMENT_NAME} geometry {}x{} is outside uint16 bounds",
-            descriptor.width, descriptor.height
-        )));
+        return Err(TrialIoError::InvalidDeviceGeometry {
+            width: descriptor.width,
+            height: descriptor.height,
+        });
     }
-    let width = u16::try_from(descriptor.width)
-        .map_err(|_| TrialIoError::Mcap(format!("invalid sensor width {}", descriptor.width)))?;
-    let height = u16::try_from(descriptor.height)
-        .map_err(|_| TrialIoError::Mcap(format!("invalid sensor height {}", descriptor.height)))?;
+    let width = u16::try_from(descriptor.width).map_err(|source| {
+        TrialIoError::InvalidSensorDimension {
+            axis: "width",
+            value: descriptor.width,
+            source,
+        }
+    })?;
+    let height = u16::try_from(descriptor.height).map_err(|source| {
+        TrialIoError::InvalidSensorDimension {
+            axis: "height",
+            value: descriptor.height,
+            source,
+        }
+    })?;
     Ok(DeviceIdentity {
         name: descriptor.name,
         serial: descriptor.serial,
@@ -319,39 +335,42 @@ pub(crate) fn parse_device_attachment(data: &[u8]) -> Result<DeviceIdentity, Tri
 }
 
 pub(crate) fn parse_completion_attachment(data: &[u8]) -> Result<u64, TrialIoError> {
-    let envelope = decode_envelope(data).map_err(|error| {
-        TrialIoError::Mcap(format!(
-            "invalid {COMPLETION_ATTACHMENT_NAME} attachment: {error}"
-        ))
+    let envelope = decode_envelope(data).map_err(|source| {
+        TrialIoError::InvalidAttachmentEnvelope {
+            name: COMPLETION_ATTACHMENT_NAME.to_owned(),
+            source,
+        }
     })?;
     if envelope.payload_type() != wire::Payload::SessionFinished {
-        return Err(TrialIoError::Mcap(format!(
-            "MCAP {COMPLETION_ATTACHMENT_NAME} payload is not SessionFinished"
-        )));
+        return Err(TrialIoError::UnexpectedAttachmentPayload {
+            name: COMPLETION_ATTACHMENT_NAME.to_owned(),
+            expected: "SessionFinished",
+        });
     }
     let finished = envelope.payload_as_session_finished().ok_or_else(|| {
-        TrialIoError::Mcap(format!(
-            "MCAP {COMPLETION_ATTACHMENT_NAME} SessionFinished payload is missing"
-        ))
+        TrialIoError::MissingAttachmentPayload {
+            name: COMPLETION_ATTACHMENT_NAME.to_owned(),
+            expected: "SessionFinished",
+        }
     })?;
-    let error = finished.error().unwrap_or("");
+    let error = finished.error().map_or("", |value| value);
     if !error.is_empty() {
-        return Err(TrialIoError::Mcap(format!(
-            "MCAP {COMPLETION_ATTACHMENT_NAME} reports an incomplete recording: {error}"
-        )));
+        return Err(TrialIoError::IncompleteRecording {
+            error: error.to_owned(),
+        });
     }
     let elapsed = finished.elapsed_seconds();
     if !elapsed.is_finite() || elapsed < 0.0 {
-        return Err(TrialIoError::Mcap(format!(
-            "MCAP {COMPLETION_ATTACHMENT_NAME} elapsed_seconds must be finite and nonnegative"
-        )));
+        return Err(TrialIoError::InvalidCompletionElapsed);
     }
     Ok(finished.total_events())
 }
 
 pub(crate) fn validate_flatbuffer_attachment(name: &str, data: &[u8]) -> Result<(), TrialIoError> {
-    decode_envelope(data)
-        .map_err(|error| TrialIoError::Mcap(format!("invalid MCAP {name} attachment: {error}")))?;
+    decode_envelope(data).map_err(|source| TrialIoError::InvalidAttachmentEnvelope {
+        name: name.to_owned(),
+        source,
+    })?;
     Ok(())
 }
 
@@ -362,7 +381,10 @@ fn required_field<'a>(
 ) -> Result<&'a str, TrialIoError> {
     map.get(key)
         .map(String::as_str)
-        .ok_or_else(|| TrialIoError::InvalidMeta(format!("{name} metadata is missing {key}")))
+        .ok_or_else(|| TrialIoError::MissingMetadataField {
+            name: name.to_owned(),
+            key: key.to_owned(),
+        })
 }
 
 fn legacy_setting(map: &BTreeMap<String, String>, key: &str) -> Option<String> {
@@ -400,9 +422,9 @@ fn parse_evt_format(value: &str) -> Result<EvtFormat, TrialIoError> {
         "EVT2" => Ok(EvtFormat::Evt20),
         "EVT21" => Ok(EvtFormat::Evt21),
         "EVT3" => Ok(EvtFormat::Evt30),
-        other => Err(TrialIoError::InvalidMeta(format!(
-            "invalid evt_format metadata value {other:?}"
-        ))),
+        other => Err(TrialIoError::InvalidEvtFormat {
+            value: other.to_owned(),
+        }),
     }
 }
 
@@ -449,17 +471,24 @@ pub(crate) fn trial_meta_from_native(
     let started_at_utc = required_field(bench, BENCH_METADATA_NAME, "started_at_utc")?;
     let mut meta = TrialMeta::new(capture_id, started_at_utc);
     if let Some(version) = bench.get("schema_version") {
-        meta.schema_version = version.parse::<u32>().map_err(|_| {
-            TrialIoError::InvalidMeta(format!("invalid bench schema_version {version:?}"))
+        meta.schema_version = version.parse::<u32>().map_err(|source| {
+            TrialIoError::MetadataInvalidInteger {
+                name: BENCH_METADATA_NAME.to_owned(),
+                key: "schema_version".to_owned(),
+                value: version.clone(),
+                source,
+            }
         })?;
     } else {
         meta.schema_version = SCHEMA_VERSION;
     }
     if let Some(value) = bench.get(RESEARCH_DENSE_REFERENCE_KEY) {
-        meta.dense_reference = value.parse::<bool>().map_err(|_| {
-            TrialIoError::InvalidMeta(format!(
-                "invalid {RESEARCH_DENSE_REFERENCE_KEY} metadata value {value:?}"
-            ))
+        meta.dense_reference = value.parse::<bool>().map_err(|source| {
+            TrialIoError::MetadataInvalidBoolean {
+                key: RESEARCH_DENSE_REFERENCE_KEY,
+                value: value.clone(),
+                source,
+            }
         })?;
     }
     if let Some(value) = legacy_setting(bench, "skin_sample") {
@@ -495,8 +524,11 @@ pub(crate) fn trial_meta_from_native(
         "contact_timing_setting",
     );
     let mut rig = match bench.get(RESEARCH_RIG_KEY) {
-        Some(rig) => serde_json::from_str::<RigConfig>(rig).map_err(|error| {
-            TrialIoError::InvalidMeta(format!("invalid {RESEARCH_RIG_KEY} metadata: {error}"))
+        Some(rig) => serde_json::from_str::<RigConfig>(rig).map_err(|source| {
+            TrialIoError::MetadataInvalidJson {
+                name: RESEARCH_RIG_KEY,
+                source,
+            }
         })?,
         None => RigConfig::default(),
     };
@@ -511,14 +543,16 @@ pub(crate) fn trial_meta_from_native(
     }
     meta.rig = rig;
     if let Some(source) = bench.get(RESEARCH_SOURCE_KEY) {
-        meta.source = serde_json::from_str::<SourceKind>(source).map_err(|error| {
-            TrialIoError::InvalidMeta(format!("invalid {RESEARCH_SOURCE_KEY} metadata: {error}"))
+        meta.source = serde_json::from_str::<SourceKind>(source).map_err(|source| {
+            TrialIoError::MetadataInvalidJson {
+                name: RESEARCH_SOURCE_KEY,
+                source,
+            }
         })?;
     } else {
         let source_kind = bench
             .get("source_kind")
-            .map(String::as_str)
-            .unwrap_or("camera");
+            .map_or("camera", String::as_str);
         meta.source = match source_kind {
             "camera" => SourceKind::Camera {
                 device: if device.name.is_empty() {
@@ -548,8 +582,7 @@ pub(crate) fn trial_meta_from_native(
         contrast_threshold_setting_verbatim: legacy_setting(bench, "contrast_threshold_setting"),
         biases_verbatim: legacy_setting(bench, "biases"),
     });
-    meta.validate()
-        .map_err(|error| TrialIoError::InvalidMeta(error.to_string()))?;
+    meta.validate()?;
     Ok(meta)
 }
 
@@ -557,6 +590,9 @@ pub(crate) fn trial_meta_from_native(
 mod tests {
     use super::*;
     use native_stream_types::recording_context::ContextUnit;
+    use std::error::Error;
+
+    type TestResult = Result<(), Box<dyn Error>>;
 
     fn device() -> DeviceIdentity {
         DeviceIdentity {
@@ -569,11 +605,11 @@ mod tests {
         }
     }
 
-    fn bench_with_legacy_fields() -> BTreeMap<String, String> {
+    fn bench_with_legacy_fields() -> Result<BTreeMap<String, String>, serde_json::Error> {
         let mut rig = RigConfig::default();
         rig.set("rig_identity", "legacy-rig");
         rig.set("mount", "left");
-        BTreeMap::from([
+        Ok(BTreeMap::from([
             ("capture_id".into(), "fixture".into()),
             ("started_at_utc".into(), "2026-12-16T00:00:00Z".into()),
             ("source_kind".into(), "camera".into()),
@@ -582,13 +618,13 @@ mod tests {
             ("contact_timing_setting".into(), "legacy timing".into()),
             (
                 RESEARCH_RIG_KEY.into(),
-                serde_json::to_string(&rig).unwrap(),
+                serde_json::to_string(&rig)?,
             ),
-        ])
+        ]))
     }
 
     #[test]
-    fn typed_context_quantities_and_rig_identity_override_legacy_bench_fields() {
+    fn typed_context_quantities_and_rig_identity_override_legacy_bench_fields() -> TestResult {
         let context = RecordingContext {
             drift_rate: ContextValue::Known(ContextQuantity {
                 value: 1.5,
@@ -605,8 +641,7 @@ mod tests {
             rig_identity: ContextValue::Known("context-rig".into()),
             ..Default::default()
         };
-        let meta = trial_meta_from_native(&bench_with_legacy_fields(), Some(&context), &device())
-            .expect("typed context metadata");
+        let meta = trial_meta_from_native(&bench_with_legacy_fields()?, Some(&context), &device())?;
         assert_eq!(meta.drift_rate_setting.as_deref(), Some("1.5 mm/s"));
         assert_eq!(
             meta.contact_force_setting.as_deref(),
@@ -621,14 +656,15 @@ mod tests {
             meta.rig.fields.get("mount").map(String::as_str),
             Some("left")
         );
+        Ok(())
     }
 
     #[test]
-    fn unknown_context_fields_fall_back_to_legacy_bench_values() {
+    fn unknown_context_fields_fall_back_to_legacy_bench_values() -> TestResult {
         let default_context = RecordingContext::default();
+        let bench = bench_with_legacy_fields()?;
         for context in [None, Some(&default_context)] {
-            let meta = trial_meta_from_native(&bench_with_legacy_fields(), context, &device())
-                .expect("legacy bench metadata");
+            let meta = trial_meta_from_native(&bench, context, &device())?;
             assert_eq!(meta.drift_rate_setting.as_deref(), Some("legacy drift"));
             assert_eq!(meta.contact_force_setting.as_deref(), Some("legacy force"));
             assert_eq!(
@@ -644,10 +680,11 @@ mod tests {
                 Some("left")
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn not_applicable_context_fields_do_not_fall_back_to_legacy_bench_values() {
+    fn not_applicable_context_fields_do_not_fall_back_to_legacy_bench_values() -> TestResult {
         let context = RecordingContext {
             drift_rate: ContextValue::NotApplicable,
             contact_force: ContextValue::NotApplicable,
@@ -655,8 +692,7 @@ mod tests {
             rig_identity: ContextValue::NotApplicable,
             ..Default::default()
         };
-        let meta = trial_meta_from_native(&bench_with_legacy_fields(), Some(&context), &device())
-            .expect("not applicable context metadata");
+        let meta = trial_meta_from_native(&bench_with_legacy_fields()?, Some(&context), &device())?;
         assert_eq!(meta.drift_rate_setting, None);
         assert_eq!(meta.contact_force_setting, None);
         assert_eq!(meta.contact_timing_setting, None);
@@ -665,10 +701,11 @@ mod tests {
             meta.rig.fields.get("mount").map(String::as_str),
             Some("left")
         );
+        Ok(())
     }
 
     #[test]
-    fn context_quantity_formatting_matches_declared_setting_notation() {
+    fn context_quantity_formatting_matches_declared_setting_notation() -> TestResult {
         let context = RecordingContext {
             drift_rate: ContextValue::Known(ContextQuantity {
                 value: 12.0,
@@ -676,8 +713,97 @@ mod tests {
             }),
             ..Default::default()
         };
-        let meta = trial_meta_from_native(&bench_with_legacy_fields(), Some(&context), &device())
-            .expect("formatted quantity metadata");
+        let meta = trial_meta_from_native(&bench_with_legacy_fields()?, Some(&context), &device())?;
         assert_eq!(meta.drift_rate_setting.as_deref(), Some("12.0 um/s"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_context_metadata_preserves_typed_source() -> TestResult {
+        let mut fields = RecordingContext::default().metadata()?;
+        let removed = fields.pop_first();
+        assert!(removed.is_some());
+        let error = RecordingContext::from_metadata_checked(&fields)
+            .expect_err("truncated context field set must fail");
+        let trial_error = TrialIoError::RecordingContext { source: error };
+        assert!(matches!(&trial_error, TrialIoError::RecordingContext { .. }));
+        assert!(trial_error.source().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_and_bounds_failures_are_typed() -> TestResult {
+        let error = match parse_device_attachment(b"not-a-flatbuffer-envelope") {
+            Ok(_) => return Err("invalid device attachment must fail".into()),
+            Err(error) => error,
+        };
+        let TrialIoError::InvalidAttachmentEnvelope { name, .. } = &error else {
+            return Err(format!("unexpected attachment error: {error}").into());
+        };
+        assert_eq!(name.as_str(), DEVICE_ATTACHMENT_NAME);
+        assert!(error.source().is_some());
+
+        let error = parse_completion_attachment(b"not-a-flatbuffer-envelope")
+            .expect_err("invalid completion attachment must fail");
+        let TrialIoError::InvalidAttachmentEnvelope { name, .. } = &error else {
+            return Err(format!("unexpected attachment error: {error}").into());
+        };
+        assert_eq!(name.as_str(), COMPLETION_ATTACHMENT_NAME);
+        assert!(error.source().is_some());
+
+        let error = validate_flatbuffer_attachment("test.pcapmsg", b"not-flatbuffer")
+            .expect_err("invalid flatbuffer attachment must fail");
+        let TrialIoError::InvalidAttachmentEnvelope { name, .. } = &error else {
+            return Err(format!("unexpected attachment error: {error}").into());
+        };
+        assert_eq!(name.as_str(), "test.pcapmsg");
+        assert!(error.source().is_some());
+
+        let oversized: BTreeMap<String, String> = (0..65)
+            .map(|index| (format!("key_{index}"), "value".to_owned()))
+            .collect();
+        let error = validate_bench(&oversized).expect_err("oversized bench must fail");
+        let TrialIoError::MetadataFieldLimit {
+            name,
+            count,
+            limit,
+        } = &error
+        else {
+            return Err(format!("unexpected metadata error: {error}").into());
+        };
+        assert_eq!(name.as_str(), BENCH_METADATA_NAME);
+        assert_eq!((*count, *limit), (65, 64));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_bench_values_are_typed_with_sources() -> TestResult {
+        let mut bench = bench_with_legacy_fields()?;
+        bench.insert(RESEARCH_DENSE_REFERENCE_KEY.into(), "maybe".into());
+        let error = trial_meta_from_native(&bench, None, &device())
+            .expect_err("invalid boolean metadata must fail");
+        let TrialIoError::MetadataInvalidBoolean {
+            key,
+            value,
+            source,
+        } = &error
+        else {
+            return Err(format!("unexpected metadata error: {error}").into());
+        };
+        assert_eq!(*key, RESEARCH_DENSE_REFERENCE_KEY);
+        assert_eq!(value.as_str(), "maybe");
+        assert!(!source.to_string().is_empty());
+        assert!(error.source().is_some());
+
+        bench.insert(RESEARCH_DENSE_REFERENCE_KEY.into(), "false".into());
+        bench.insert(RESEARCH_SOURCE_KEY.into(), "{invalid".into());
+        let error = trial_meta_from_native(&bench, None, &device())
+            .expect_err("invalid JSON metadata must fail");
+        let TrialIoError::MetadataInvalidJson { name, .. } = &error else {
+            return Err(format!("unexpected metadata error: {error}").into());
+        };
+        assert_eq!(*name, RESEARCH_SOURCE_KEY);
+        assert!(error.source().is_some());
+        Ok(())
     }
 }

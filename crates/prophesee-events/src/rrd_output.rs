@@ -327,15 +327,35 @@ impl Drop for RrdOutput {
         if matches!(self.publication, Publication::Linked { .. }) {
             return;
         }
-        if self.marker_owned && self.require_owned_marker().is_ok() {
-            let _ = fs::remove_file(&self.marker);
+        if self.marker_owned {
+            match self.require_owned_marker() {
+                Ok(()) => report_cleanup_error(
+                    "remove incomplete marker",
+                    fs::remove_file(&self.marker),
+                ),
+                Err(error) => eprintln!(
+                    "prophesee-events: cannot verify incomplete marker {} before cleanup: {error}",
+                    self.marker.display()
+                ),
+            }
         }
-        let _ = fs::remove_file(&self.recovery);
-        let _ = fs::remove_file(&self.path);
-        let _ = fs::remove_dir(&self.staging);
+        report_cleanup_error("remove recovery record", fs::remove_file(&self.recovery));
+        report_cleanup_error("remove staged Rerun output", fs::remove_file(&self.path));
+        report_cleanup_error("remove staging directory", fs::remove_dir(&self.staging));
         if let Some(parent) = self.staging.parent() {
-            let _ = File::open(parent).and_then(|directory| directory.sync_all());
+            report_cleanup_error(
+                "sync staging directory",
+                File::open(parent).and_then(|directory| directory.sync_all()),
+            );
         }
+    }
+}
+
+fn report_cleanup_error(action: &str, result: io::Result<()>) {
+    if let Err(error) = result
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("prophesee-events: cannot {action}: {error}");
     }
 }
 

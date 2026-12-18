@@ -146,28 +146,196 @@ pub enum DerivationError {
     SensorWidthOverflow,
     #[error("raw EVT3 sensor height exceeds uint16")]
     SensorHeightOverflow,
-    #[error("{message}")]
-    Detail { message: String },
-}
-
-impl DerivationError {
-    fn detail(message: impl Into<String>) -> Self {
-        Self::Detail {
-            message: message.into(),
-        }
-    }
-}
-
-impl From<String> for DerivationError {
-    fn from(message: String) -> Self {
-        Self::detail(message)
-    }
-}
-
-impl From<&str> for DerivationError {
-    fn from(message: &str) -> Self {
-        Self::detail(message.to_owned())
-    }
+    #[error("raw EVT3 completion timestamp {completed_unix_ns} precedes container creation {created_unix_ns}")]
+    CompletionPrecedesCreation {
+        created_unix_ns: u64,
+        completed_unix_ns: u64,
+    },
+    #[error("raw EVT3 creation timestamp is invalid: {source}")]
+    InvalidCreationTimestamp {
+        #[source]
+        source: time::error::ComponentRange,
+    },
+    #[error("cannot format raw EVT3 creation timestamp: {source}")]
+    FormatCreationTimestamp {
+        #[source]
+        source: time::error::Format,
+    },
+    #[error("cannot synchronize derived MCAP output: {source}")]
+    SyncDerivedOutput {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot inspect derived checkpoint sidecar: {source}")]
+    InspectCheckpointSidecar {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot inspect derived MCAP output: {source}")]
+    InspectDerivedOutput {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot remove derived checkpoint sidecar {path}: {source}")]
+    RemoveCheckpointSidecar {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{primary}; checkpoint sidecar cleanup failed: {cleanup}")]
+    PublicationCleanupFailed {
+        #[source]
+        primary: Box<DerivationError>,
+        cleanup: Box<DerivationError>,
+    },
+    #[error("manifest EVT3 initial state timestamp {initial_state_us} disagrees with manifest sensor clock start {manifest_clock_us}")]
+    ManifestInitialStateMismatch {
+        manifest_clock_us: u64,
+        initial_state_us: u64,
+    },
+    #[error("EVT3 initial state sensor time {sensor_time_us} is outside the valid clock range")]
+    SensorClockInvalid { sensor_time_us: u64 },
+    #[error("raw EVT3 block sequence exceeds uint64")]
+    BlockSequenceOverflow,
+    #[error("raw EVT3 stream ended without a completion record")]
+    MissingCompletionRecord,
+    #[error("derived MCAP writer initialization failed: {source}")]
+    InitializeMcapWriter {
+        #[source]
+        source: mcap::McapError,
+    },
+    #[error("derived MCAP metadata write failed for {name}: {source}")]
+    WriteMcapMetadata {
+        name: String,
+        #[source]
+        source: mcap::McapError,
+    },
+    #[error("derived MCAP attachment write failed for {name}: {source}")]
+    WriteMcapAttachment {
+        name: String,
+        #[source]
+        source: mcap::McapError,
+    },
+    #[error("derived MCAP schema registration failed for {schema}: {source}")]
+    RegisterMcapSchema {
+        schema: &'static str,
+        #[source]
+        source: mcap::McapError,
+    },
+    #[error("derived MCAP channel registration failed for {topic}: {source}")]
+    RegisterMcapChannel {
+        topic: &'static str,
+        #[source]
+        source: mcap::McapError,
+    },
+    #[error("derived MCAP summary finalization failed: {source}")]
+    FinalizeMcapSummary {
+        #[source]
+        source: mcap::McapError,
+    },
+    #[error("derived MCAP message write failed: {source}")]
+    WriteMcapMessage {
+        #[source]
+        source: mcap::McapError,
+    },
+    #[error("cannot flush derived MCAP output: {source}")]
+    FlushDerivedOutput {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("derived {channel} channel was not registered")]
+    MissingDerivedChannel { channel: &'static str },
+    #[error("derived piezo channel was not registered")]
+    MissingPiezoChannel,
+    #[error("raw EVT3 bench metadata exceeds {limit} fields ({count} fields)")]
+    BenchFieldLimit { count: usize, limit: usize },
+    #[error("raw EVT3 recording configuration exceeds {limit} fields ({count} fields)")]
+    ConfigurationFieldLimit { count: usize, limit: usize },
+    #[error("raw EVT3 bench {key} value {value:?} is not an integer: {source}")]
+    InvalidBenchInteger {
+        key: &'static str,
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("raw EVT3 bench {key} {value} disagrees with container geometry {expected}")]
+    BenchGeometryMismatch {
+        key: &'static str,
+        value: u32,
+        expected: u32,
+    },
+    #[error("raw EVT3 bench {key} value {value:?} is not {expected:?}")]
+    BenchFieldMismatch {
+        key: &'static str,
+        value: String,
+        expected: &'static str,
+    },
+    #[error("invalid raw EVT3 recording context metadata: {source}")]
+    RecordingContext {
+        #[source]
+        source: native_stream_types::recording_context::RecordingContextError,
+    },
+    #[error("raw EVT3 recording provenance validation failed: {message}")]
+    ProvenanceValidation { message: String },
+    #[error("raw EVT3 provenance attachment is invalid: {message}")]
+    ProvenanceAttachment { message: String },
+    #[error("piezo spool {path} could not be opened: {source}")]
+    PiezoSpoolOpen {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("piezo spool {path} ends inside a record header")]
+    PiezoSpoolTruncatedHeader { path: PathBuf },
+    #[error("cannot read piezo spool {path}: {source}")]
+    PiezoSpoolRead {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("piezo spool {path} has invalid record length {length}")]
+    PiezoSpoolRecordLength { path: PathBuf, length: usize },
+    #[error("cannot read piezo spool {path} record: {source}")]
+    PiezoSpoolReadRecord {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("piezo spool {path} payload is invalid: {source}")]
+    PiezoSpoolPayload {
+        path: PathBuf,
+        #[source]
+        source: native_stream_types::PiezoCodecError,
+    },
+    #[error("piezo spool {path} timestamps regress")]
+    PiezoSpoolTimestampRegression { path: PathBuf },
+    #[error("derived event fragment count is invalid: {source}")]
+    EventFragmentCountInvalid {
+        #[source]
+        source: std::num::TryFromIntError,
+    },
+    #[error("derived event timestamp {timestamp_us} precedes fragment base {base_timestamp_us}")]
+    EventDeltaRegression {
+        base_timestamp_us: u64,
+        timestamp_us: u64,
+    },
+    #[error("derived event delta for timestamp {timestamp_us} exceeds EVB1 uint32")]
+    EventDeltaOverflow {
+        timestamp_us: u64,
+        #[source]
+        source: std::num::TryFromIntError,
+    },
+    #[error("derived trigger fragment count is invalid: {source}")]
+    TriggerFragmentCountInvalid {
+        #[source]
+        source: std::num::TryFromIntError,
+    },
+    #[error("derived MCAP message sequence exceeds uint32")]
+    MessageSequenceOverflow,
+    #[error("derived completion elapsed seconds {elapsed_seconds} must be finite and nonnegative")]
+    InvalidCompletionElapsed { elapsed_seconds: f64 },
+    #[error("derived completion attachment is {bytes} bytes; limit is {limit}")]
+    CompletionAttachmentTooLarge { bytes: usize, limit: usize },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -207,10 +375,11 @@ pub enum OutputReservationError {
         #[source]
         source: std::io::Error,
     },
-    #[error("cannot prepare derived-output incomplete marker {path}: {message}{cleanup}")]
+    #[error("cannot prepare derived-output incomplete marker {path}: {source}{cleanup}")]
     MarkerPreparation {
         path: PathBuf,
-        message: String,
+        #[source]
+        source: Box<OutputReservationError>,
         cleanup: String,
     },
 }
@@ -357,23 +526,26 @@ pub fn derive_raw_evt3_container_with_piezo(
     )?;
     committed_file
         .sync_all()
-        .map_err(|error| format!("cannot sync derived MCAP output: {error}"))?;
+        .map_err(|source| DerivationError::SyncDerivedOutput { source })?;
     drop(committed_file);
     write_checkpoint_sidecar(&sidecar, &report.checkpoint_index)?;
     if let Err(error) = guard.commit() {
-        let cleanup = remove_sidecar(&sidecar);
-        if !cleanup.is_empty() {
-            return Err(DerivationError::detail(format!("{error}{cleanup}")));
-        }
-        return Err(error.into());
+        let primary = DerivationError::Publication(error);
+        return Err(match remove_sidecar(&sidecar) {
+            Ok(()) => primary,
+            Err(cleanup) => DerivationError::PublicationCleanupFailed {
+                primary: Box::new(primary),
+                cleanup: Box::new(cleanup),
+            },
+        });
     }
     report.output = output.to_path_buf();
     report.checkpoint_sidecar = sidecar.clone();
     report.checkpoint_sidecar_bytes = fs::metadata(&sidecar)
-        .map_err(|error| format!("cannot inspect derived checkpoint sidecar: {error}"))?
+        .map_err(|source| DerivationError::InspectCheckpointSidecar { source })?
         .len();
     let output_bytes = fs::metadata(output)
-        .map_err(|error| format!("cannot inspect derived MCAP output: {error}"))?
+        .map_err(|source| DerivationError::InspectDerivedOutput { source })?
         .len();
     Ok(RawDerivationReport {
         output_bytes,
@@ -381,14 +553,14 @@ pub fn derive_raw_evt3_container_with_piezo(
     })
 }
 
-fn remove_sidecar(path: &Path) -> String {
+fn remove_sidecar(path: &Path) -> Result<(), DerivationError> {
     match fs::remove_file(path) {
-        Ok(()) => String::new(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => format!(
-            "; cannot remove checkpoint sidecar {}: {error}",
-            path.display()
-        ),
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(DerivationError::RemoveCheckpointSidecar {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -446,7 +618,7 @@ fn write_derivation(
         return Err(DerivationError::SensorHeightOverflow);
     };
     let mut writer = McapWriter::with_options(file, writer_options())
-        .map_err(|error| format!("cannot initialize derived MCAP writer: {error}"))?;
+        .map_err(|source| DerivationError::InitializeMcapWriter { source })?;
     let channels = write_initial_records(
         &mut writer,
         provenance,
@@ -457,10 +629,13 @@ fn write_derivation(
     let manifest_initial_state = stream.manifest().evt3_initial_state()?;
     let (mut decoder, mut time_basis) = match manifest_initial_state {
         Some(state) => {
-            if manifest_sensor_clock.is_some_and(|start| start.get() != state.sensor_time_us) {
-                return Err(DerivationError::detail(
-                    "manifest EVT3 initial state disagrees with its sensor clock start",
-                ));
+            if let Some(manifest_clock) = manifest_sensor_clock
+                && manifest_clock.get() != state.sensor_time_us
+            {
+                return Err(DerivationError::ManifestInitialStateMismatch {
+                    manifest_clock_us: manifest_clock.get(),
+                    initial_state_us: state.sensor_time_us,
+                });
             }
             let decoder = Evt3Decoder::with_initial_state(
                 width,
@@ -473,7 +648,9 @@ fn write_derivation(
             } else {
                 TimeBasis::Seeded(SensorClockSeed::Manifest(
                     native_raw_evt3::SensorClockStartMicros::new(state.sensor_time_us)
-                        .ok_or_else(|| "EVT3 initial state sensor time overflowed".to_string())?,
+                        .ok_or(DerivationError::SensorClockInvalid {
+                            sensor_time_us: state.sensor_time_us,
+                        })?,
                 ))
             };
             (decoder, seed)
@@ -525,13 +702,12 @@ fn write_derivation(
                         time_basis = TimeBasis::Seeded(
                             decoder
                                 .seed_from_first_block(&block.payload)?
-                                .map(SensorClockSeed::FirstBlock)
-                                .unwrap_or(SensorClockSeed::None),
+                                .map_or(SensorClockSeed::None, SensorClockSeed::FirstBlock),
                         );
                     }
                     expected_sequence = expected_sequence
                         .checked_add(1)
-                        .ok_or_else(|| "raw EVT3 block sequence exceeds uint64".to_string())?;
+                        .ok_or(DerivationError::BlockSequenceOverflow)?;
                     let summary = decoder.decode_block(&block, &mut events, &mut triggers)?;
                     if summary.events != events.len() || summary.triggers != triggers.len() {
                         return Err(DerivationError::BlockSummaryMismatch);
@@ -541,9 +717,7 @@ fn write_derivation(
                 }
                 Some(RawEvt3StreamItem::Complete(_)) => break stream.finish()?,
                 None => {
-                    return Err(DerivationError::detail(
-                        "raw EVT3 stream ended without a completion record",
-                    ));
+                    return Err(DerivationError::MissingCompletionRecord);
                 }
             }
         }
@@ -586,7 +760,10 @@ fn write_derivation(
             name: "run_stats".into(),
             metadata: run_stats,
         })
-        .map_err(|error| format!("cannot write derived run statistics: {error}"))?;
+        .map_err(|source| DerivationError::WriteMcapMetadata {
+            name: "run_stats".into(),
+            source,
+        })?;
     writer
         .write_metadata(&Metadata {
             name: "raw_derivation".into(),
@@ -600,7 +777,10 @@ fn write_derivation(
                 capture_elapsed_seconds,
             ),
         })
-        .map_err(|error| format!("cannot write raw derivation metadata: {error}"))?;
+        .map_err(|source| DerivationError::WriteMcapMetadata {
+            name: "raw_derivation".into(),
+            source,
+        })?;
     let completion_log_time = completion.completed_unix_ns.max(last_log_time);
     writer
         .attach(&Attachment {
@@ -613,15 +793,18 @@ fn write_derivation(
                 capture_elapsed_seconds,
             )?),
         })
-        .map_err(|error| format!("cannot write derived completion attachment: {error}"))?;
+        .map_err(|source| DerivationError::WriteMcapAttachment {
+            name: "completion.pcapmsg".into(),
+            source,
+        })?;
     writer
         .finish()
-        .map_err(|error| format!("cannot finalize derived MCAP summary: {error}"))?;
+        .map_err(|source| DerivationError::FinalizeMcapSummary { source })?;
     let mut file = writer.into_inner();
     file.flush()
-        .map_err(|error| format!("cannot flush derived MCAP output: {error}"))?;
+        .map_err(|source| DerivationError::FlushDerivedOutput { source })?;
     file.sync_all()
-        .map_err(|error| format!("cannot sync derived MCAP output: {error}"))?;
+        .map_err(|source| DerivationError::SyncDerivedOutput { source })?;
     let report = RawDerivationReport {
         output: PathBuf::new(),
         sensor_clock_seed_source: match time_basis {
@@ -695,11 +878,12 @@ fn bound_checkpoint_index(
 fn complete_context_fields(mut fields: BTreeMap<String, String>) -> BTreeMap<String, String> {
     for descriptor in CONTEXT_FIELD_SCHEMA {
         let state_key = descriptor.metadata_key(ContextMetadataPart::State);
-        let Some(state) = fields
-            .get(&state_key)
-            .and_then(|value| ContextValueState::parse(value).ok())
-        else {
-            continue;
+        let state = match fields.get(&state_key) {
+            Some(value) => match ContextValueState::parse(value) {
+                Ok(state) => state,
+                Err(_) => continue,
+            },
+            None => continue,
         };
         if !state.is_absent() {
             continue;
@@ -741,24 +925,35 @@ fn build_provenance(
         raw_manifest.insert(key.to_owned(), value);
     }
     if bench.len() > 32 {
-        return Err("raw EVT3 bench metadata exceeds 32 fields".into());
+        return Err(DerivationError::BenchFieldLimit {
+            count: bench.len(),
+            limit: 32,
+        });
     }
     if configuration.len() > 32 {
-        return Err("raw EVT3 recording configuration exceeds 32 fields".into());
+        return Err(DerivationError::ConfigurationFieldLimit {
+            count: configuration.len(),
+            limit: 32,
+        });
     }
     for (key, expected) in [
         ("sensor_width", header.geometry.width_px()),
         ("sensor_height", header.geometry.height_px()),
     ] {
         if let Some(value) = bench.get(key) {
-            let parsed = value
-                .parse::<u32>()
-                .map_err(|error| format!("raw EVT3 bench {key} is invalid: {error}"))?;
+            let parsed = value.parse::<u32>().map_err(|source| {
+                DerivationError::InvalidBenchInteger {
+                    key,
+                    value: value.clone(),
+                    source,
+                }
+            })?;
             if parsed != expected {
-                return Err(format!(
-                    "raw EVT3 bench {key} {parsed} disagrees with container geometry {expected}"
-                )
-                .into());
+                return Err(DerivationError::BenchGeometryMismatch {
+                    key,
+                    value: parsed,
+                    expected,
+                });
             }
         } else {
             bench.insert(key.to_owned(), expected.to_string());
@@ -772,7 +967,11 @@ fn build_provenance(
     ] {
         if let Some(value) = bench.get(key) {
             if value != expected {
-                return Err(format!("raw EVT3 bench {key} {value:?} is not {expected:?}").into());
+                return Err(DerivationError::BenchFieldMismatch {
+                    key,
+                    value: value.clone(),
+                    expected,
+                });
             }
         } else {
             bench.insert(key.to_owned(), expected.to_owned());
@@ -789,10 +988,11 @@ fn build_provenance(
     let context = if context_fields.is_empty() {
         None
     } else {
-        let context = RecordingContext::from_metadata(&context_fields)?;
+        let context = RecordingContext::from_metadata_checked(&context_fields)
+            .map_err(|source| DerivationError::RecordingContext { source })?;
         context
-            .validate()
-            .map_err(|error| DerivationError::detail(error.to_string()))?;
+            .validate_checked()
+            .map_err(|source| DerivationError::RecordingContext { source })?;
         mirror_context(&mut bench, &context);
         Some(context_fields)
     };
@@ -802,9 +1002,15 @@ fn build_provenance(
     bench
         .entry("contrast_threshold_setting".into())
         .or_insert_with(|| "unknown".into());
-    let acknowledged_declaration = configuration
+    let acknowledged_declaration = match configuration
         .get(RecordingProvenanceKey::ConfigurationAcknowledgedApplicationStatus.key())
-        .and_then(|value| ProvenanceStatus::parse_declared(value).ok());
+    {
+        Some(value) => match ProvenanceStatus::parse_declared(value) {
+            Ok(status) => Some(status),
+            Err(_) => None,
+        },
+        None => None,
+    };
     let declares_attachments = ContainerVersion::from_code(header.version)
         .is_some_and(ContainerVersion::supports_attachments);
     let mut attachments = Vec::new();
@@ -832,7 +1038,7 @@ fn build_provenance(
         )?;
         let configuration_state_available = configuration_state.evidence.is_some();
         let acknowledged = if configuration_state_available {
-            acknowledged_declaration.unwrap_or(ProvenanceStatus::Unavailable)
+            acknowledged_declaration.map_or(ProvenanceStatus::Unavailable, |status| status)
         } else {
             ProvenanceStatus::Unavailable
         };
@@ -853,7 +1059,10 @@ fn build_provenance(
             acknowledged.as_str().to_owned(),
         );
         if configuration.len() > 32 {
-            return Err("raw EVT3 recording configuration exceeds 32 fields".into());
+            return Err(DerivationError::ConfigurationFieldLimit {
+                count: configuration.len(),
+                limit: 32,
+            });
         }
         for attachment in [
             configuration_state.attachment,
@@ -890,7 +1099,8 @@ fn build_provenance(
         Some(&configuration),
         configuration_evidence.as_ref(),
         capabilities_evidence.as_ref(),
-    )?;
+    )
+    .map_err(|message| DerivationError::ProvenanceValidation { message })?;
     let device_attachment = encode_device_attachment(header)?;
     Ok(DerivedProvenance {
         bench,
@@ -931,8 +1141,8 @@ fn declared_attachment(
             expected: mcap_name,
         });
     }
-    let evidence =
-        crate::provenance_attachment(mcap_name, ATTACHMENT_MEDIA_TYPE, &attachment.payload)?;
+    let evidence = crate::provenance_attachment(mcap_name, ATTACHMENT_MEDIA_TYPE, &attachment.payload)
+        .map_err(|message| DerivationError::ProvenanceAttachment { message })?;
     let declarations = SnapshotMetadata::from_sha256(Some(evidence.sha256.clone()))
         .entries(snapshot_kind)
         .to_vec();
@@ -1007,23 +1217,25 @@ fn declared_quantity_setting(
     format!("{value} {}", quantity.unit.as_str())
 }
 
-fn format_started_at_utc(unix_ns: u64) -> Result<String, String> {
+fn format_started_at_utc(unix_ns: u64) -> Result<String, DerivationError> {
     let timestamp = i128::from(unix_ns);
-    OffsetDateTime::from_unix_timestamp_nanos(timestamp)
-        .map_err(|error| format!("raw EVT3 creation time is not a valid UNIX timestamp: {error}"))?
+    let timestamp = OffsetDateTime::from_unix_timestamp_nanos(timestamp)
+        .map_err(|source| DerivationError::InvalidCreationTimestamp { source })?;
+    timestamp
         .format(&Rfc3339)
-        .map_err(|error| format!("cannot format raw EVT3 creation time: {error}"))
+        .map_err(|source| DerivationError::FormatCreationTimestamp { source })
 }
 
 fn completion_elapsed_seconds(
     header: &ContainerHeader,
     completion: &CompletionMarker,
-) -> Result<f64, String> {
+) -> Result<f64, DerivationError> {
     let elapsed_ns = completion
         .completed_unix_ns
         .checked_sub(header.created_unix_ns)
-        .ok_or_else(|| {
-            "raw EVT3 completion timestamp precedes the container creation time".to_string()
+        .ok_or(DerivationError::CompletionPrecedesCreation {
+            created_unix_ns: header.created_unix_ns,
+            completed_unix_ns: completion.completed_unix_ns,
         })?;
     Ok(elapsed_ns as f64 / 1_000_000_000.0)
 }
@@ -1058,7 +1270,7 @@ fn write_initial_records(
     provenance: &DerivedProvenance,
     log_time: u64,
     include_piezo: bool,
-) -> Result<ChannelIds, String> {
+) -> Result<ChannelIds, DerivationError> {
     let schemas = [
         ("/events", EVENT_SCHEMA_NAME, EVENT_SCHEMA_DATA),
         ("/triggers", TRIGGER_SCHEMA_NAME, TRIGGER_SCHEMA_DATA),
@@ -1076,10 +1288,13 @@ fn write_initial_records(
         }
         let schema_id = writer
             .add_schema(schema_name, MESSAGE_ENCODING, schema_data)
-            .map_err(|error| error.to_string())?;
+            .map_err(|source| DerivationError::RegisterMcapSchema {
+                schema: schema_name,
+                source,
+            })?;
         let channel_id = writer
             .add_channel(schema_id, topic, MESSAGE_ENCODING, &BTreeMap::new())
-            .map_err(|error| error.to_string())?;
+            .map_err(|source| DerivationError::RegisterMcapChannel { topic, source })?;
         match topic {
             "/events" => events = Some(channel_id),
             "/triggers" => triggers = Some(channel_id),
@@ -1093,28 +1308,38 @@ fn write_initial_records(
             name: BENCH_METADATA_NAME.into(),
             metadata: provenance.bench.clone(),
         })
-        .map_err(|error| error.to_string())?;
+        .map_err(|source| DerivationError::WriteMcapMetadata {
+            name: BENCH_METADATA_NAME.to_owned(),
+            source,
+        })?;
     if let Some(context) = &provenance.context {
         writer
             .write_metadata(&Metadata {
                 name: CONTEXT_METADATA_NAME.into(),
                 metadata: context.clone(),
             })
-            .map_err(|error| error.to_string())?;
+            .map_err(|source| DerivationError::WriteMcapMetadata {
+                name: CONTEXT_METADATA_NAME.to_owned(),
+                source,
+            })?;
     }
     writer
         .write_metadata(&Metadata {
             name: RECORDING_CONFIGURATION_METADATA_NAME.into(),
             metadata: provenance.configuration.clone(),
         })
-        .map_err(|error| error.to_string())?;
+        .map_err(|source| DerivationError::WriteMcapMetadata {
+            name: RECORDING_CONFIGURATION_METADATA_NAME.to_owned(),
+            source,
+        })?;
     for (index, chunk) in raw_manifest_chunks(&provenance.raw_manifest).enumerate() {
+        let name = format!("raw_manifest_{index}");
         writer
             .write_metadata(&Metadata {
-                name: format!("raw_manifest_{index}"),
+                name: name.clone(),
                 metadata: chunk,
             })
-            .map_err(|error| error.to_string())?;
+            .map_err(|source| DerivationError::WriteMcapMetadata { name, source })?;
     }
     writer
         .attach(&Attachment {
@@ -1124,7 +1349,10 @@ fn write_initial_records(
             media_type: "application/x-flatbuffers".into(),
             data: Cow::Borrowed(provenance.device_attachment.as_slice()),
         })
-        .map_err(|error| error.to_string())?;
+        .map_err(|source| DerivationError::WriteMcapAttachment {
+            name: "device.pcapmsg".to_owned(),
+            source,
+        })?;
     for attachment in &provenance.attachments {
         writer
             .attach(&Attachment {
@@ -1134,13 +1362,21 @@ fn write_initial_records(
                 media_type: ATTACHMENT_MEDIA_TYPE.into(),
                 data: Cow::Borrowed(attachment.data.as_slice()),
             })
-            .map_err(|error| error.to_string())?;
+            .map_err(|source| DerivationError::WriteMcapAttachment {
+                name: attachment.name.to_owned(),
+                source,
+            })?;
     }
     Ok(ChannelIds {
-        events: events.ok_or_else(|| "derived /events channel was not registered".to_string())?,
-        triggers: triggers
-            .ok_or_else(|| "derived /triggers channel was not registered".to_string())?,
-        rates: rates.ok_or_else(|| "derived /dsp/rates channel was not registered".to_string())?,
+        events: events.ok_or(DerivationError::MissingDerivedChannel {
+            channel: "/events",
+        })?,
+        triggers: triggers.ok_or(DerivationError::MissingDerivedChannel {
+            channel: "/triggers",
+        })?,
+        rates: rates.ok_or(DerivationError::MissingDerivedChannel {
+            channel: "/dsp/rates",
+        })?,
         piezo,
     })
 }
@@ -1156,12 +1392,13 @@ fn write_piezo_spool(
         return Ok(0);
     };
     let Some(channel_id) = channel_id else {
-        return Err(DerivationError::detail(
-            "derived piezo channel was not registered",
-        ));
+        return Err(DerivationError::MissingPiezoChannel);
     };
-    let mut file = File::open(spool_path)
-        .map_err(|error| format!("cannot open piezo spool {}: {error}", spool_path.display()))?;
+    let spool_path = spool_path.to_path_buf();
+    let mut file = File::open(&spool_path).map_err(|source| DerivationError::PiezoSpoolOpen {
+        path: spool_path.clone(),
+        source,
+    })?;
     let mut header = [0_u8; 4];
     let mut last_device_us = None;
     let mut last_host_mono_ns = None;
@@ -1169,21 +1406,25 @@ fn write_piezo_spool(
     loop {
         let mut header_bytes = 0_usize;
         while header_bytes < header.len() {
-            match file.read(&mut header[header_bytes..]) {
+            let remaining = header.get_mut(header_bytes..).ok_or_else(|| {
+                DerivationError::PiezoSpoolTruncatedHeader {
+                    path: spool_path.clone(),
+                }
+            })?;
+            match file.read(remaining) {
                 Ok(0) if header_bytes == 0 => break,
                 Ok(0) => {
-                    return Err(DerivationError::detail(format!(
-                        "piezo spool {} ends inside a record header",
-                        spool_path.display()
-                    )));
+                    return Err(DerivationError::PiezoSpoolTruncatedHeader {
+                        path: spool_path.clone(),
+                    });
                 }
                 Ok(read) => header_bytes += read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    return Err(DerivationError::detail(format!(
-                        "cannot read piezo spool {}: {error}",
-                        spool_path.display()
-                    )));
+                Err(source) => {
+                    return Err(DerivationError::PiezoSpoolRead {
+                        path: spool_path.clone(),
+                        source,
+                    });
                 }
             }
         }
@@ -1192,32 +1433,30 @@ fn write_piezo_spool(
         }
         let length = u32::from_le_bytes(header) as usize;
         if length == 0 || length > MAX_PIEZO_SPOOL_RECORD_BYTES {
-            return Err(DerivationError::detail(format!(
-                "piezo spool {} has invalid record length {length}",
-                spool_path.display()
-            )));
+            return Err(DerivationError::PiezoSpoolRecordLength {
+                path: spool_path.clone(),
+                length,
+            });
         }
         let mut payload = vec![0_u8; length];
-        file.read_exact(&mut payload).map_err(|error| {
-            format!(
-                "cannot read piezo spool {} record: {error}",
-                spool_path.display()
-            )
-        })?;
-        let batch = decode_piezo_batch(&payload).map_err(|error| {
-            DerivationError::detail(format!(
-                "piezo spool {} payload is invalid: {error}",
-                spool_path.display()
-            ))
+        file.read_exact(&mut payload)
+            .map_err(|source| DerivationError::PiezoSpoolReadRecord {
+                path: spool_path.clone(),
+                source,
+            })?;
+        let batch = decode_piezo_batch(&payload).map_err(|source| {
+            DerivationError::PiezoSpoolPayload {
+                path: spool_path.clone(),
+                source,
+            }
         })?;
         for sample in &batch.samples {
             if last_device_us.is_some_and(|previous| sample.device_us < previous)
                 || last_host_mono_ns.is_some_and(|previous| sample.host_mono_ns < previous)
             {
-                return Err(DerivationError::detail(format!(
-                    "piezo spool {} timestamps regress",
-                    spool_path.display()
-                )));
+                return Err(DerivationError::PiezoSpoolTimestampRegression {
+                    path: spool_path.clone(),
+                });
             }
             last_device_us = Some(sample.device_us);
             last_host_mono_ns = Some(sample.host_mono_ns);
@@ -1258,23 +1497,30 @@ fn write_events(
     scratch: &mut Vec<u8>,
     sequence: &mut u32,
     log_time: u64,
-) -> Result<(), String> {
+) -> Result<(), DerivationError> {
     let mut start = 0;
-    while start < events.len() {
-        let base_timestamp = events[start].t_us;
-        let end = event_fragment_end(events, start);
-        let count = u32::try_from(end - start)
-            .map_err(|error| format!("derived event fragment count is invalid: {error}"))?;
+    while let Some(base) = events.get(start) {
+        let base_timestamp = base.t_us;
+        let end = event_fragment_end(events, start, base_timestamp);
+        let count = u32::try_from(end.saturating_sub(start))
+            .map_err(|source| DerivationError::EventFragmentCountInvalid { source })?;
         scratch.clear();
         scratch.extend_from_slice(b"EVB1");
         scratch.extend_from_slice(&count.to_le_bytes());
         scratch.extend_from_slice(&base_timestamp.to_le_bytes());
-        for event in &events[start..end] {
-            let delta = event
-                .t_us
-                .checked_sub(base_timestamp)
-                .and_then(|value| u32::try_from(value).ok())
-                .ok_or_else(|| "derived event delta exceeds EVB1 uint32".to_string())?;
+        for event in events.iter().skip(start).take(end.saturating_sub(start)) {
+            let delta_us = event.t_us.checked_sub(base_timestamp).ok_or(
+                DerivationError::EventDeltaRegression {
+                    base_timestamp_us: base_timestamp,
+                    timestamp_us: event.t_us,
+                },
+            )?;
+            let delta = u32::try_from(delta_us).map_err(|source| {
+                DerivationError::EventDeltaOverflow {
+                    timestamp_us: event.t_us,
+                    source,
+                }
+            })?;
             scratch.extend_from_slice(&delta.to_le_bytes());
             scratch.extend_from_slice(&event.x.to_le_bytes());
             scratch.extend_from_slice(&event.y.to_le_bytes());
@@ -1294,10 +1540,10 @@ fn write_triggers(
     scratch: &mut Vec<u8>,
     sequence: &mut u32,
     log_time: u64,
-) -> Result<(), String> {
+) -> Result<(), DerivationError> {
     for fragment in triggers.chunks(MAX_NATIVE_BATCH_EVENTS) {
         let count = u32::try_from(fragment.len())
-            .map_err(|error| format!("derived trigger fragment count is invalid: {error}"))?;
+            .map_err(|source| DerivationError::TriggerFragmentCountInvalid { source })?;
         scratch.clear();
         scratch.extend_from_slice(b"TRG1");
         scratch.extend_from_slice(&count.to_le_bytes());
@@ -1311,13 +1557,18 @@ fn write_triggers(
     Ok(())
 }
 
-fn event_fragment_end(events: &[NativeEvent], start: usize) -> usize {
-    let base_timestamp = events[start].t_us;
+fn event_fragment_end(events: &[NativeEvent], start: usize, base_timestamp: u64) -> usize {
     let max_end = start
         .saturating_add(MAX_NATIVE_BATCH_EVENTS)
         .min(events.len());
-    let mut end = start + 1;
-    while end < max_end && events[end].t_us.saturating_sub(base_timestamp) <= u64::from(u32::MAX) {
+    let mut end = start.saturating_add(1);
+    while end < max_end {
+        let Some(event) = events.get(end) else {
+            break;
+        };
+        if event.t_us.saturating_sub(base_timestamp) > u64::from(u32::MAX) {
+            break;
+        }
         end += 1;
     }
     end
@@ -1329,10 +1580,10 @@ fn write_message(
     data: &[u8],
     sequence: &mut u32,
     log_time: u64,
-) -> Result<(), String> {
+) -> Result<(), DerivationError> {
     let next_sequence = sequence
         .checked_add(1)
-        .ok_or_else(|| "derived MCAP message sequence exceeds uint32".to_string())?;
+        .ok_or(DerivationError::MessageSequenceOverflow)?;
     writer
         .write_to_known_channel(
             &MessageHeader {
@@ -1343,7 +1594,7 @@ fn write_message(
             },
             data,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|source| DerivationError::WriteMcapMessage { source })?;
     *sequence = next_sequence;
     Ok(())
 }
@@ -1469,7 +1720,7 @@ fn derivation_metadata(
     );
     metadata.insert(
         "derived_rate_error".into(),
-        rates.error().unwrap_or("").into(),
+        rates.error().map_or("", |error| error).into(),
     );
     metadata
 }
@@ -1515,9 +1766,12 @@ fn encode_device_attachment(header: &ContainerHeader) -> Result<Vec<u8>, Derivat
     Ok(builder.finished_data().to_vec())
 }
 
-fn encode_session_finished(total_events: u64, elapsed_seconds: f64) -> Result<Vec<u8>, String> {
+fn encode_session_finished(
+    total_events: u64,
+    elapsed_seconds: f64,
+) -> Result<Vec<u8>, DerivationError> {
     if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 {
-        return Err("derived completion elapsed seconds must be finite and nonnegative".into());
+        return Err(DerivationError::InvalidCompletionElapsed { elapsed_seconds });
     }
     let mut builder = FlatBufferBuilder::new();
     let finished = wire::SessionFinished::create(
@@ -1539,7 +1793,10 @@ fn encode_session_finished(total_events: u64, elapsed_seconds: f64) -> Result<Ve
     builder.finish_size_prefixed(envelope, Some("PCAP"));
     let packet = builder.finished_data().to_vec();
     if packet.len() > MAX_COMPLETION_PACKET_BYTES {
-        return Err("derived completion attachment exceeds its packet bound".into());
+        return Err(DerivationError::CompletionAttachmentTooLarge {
+            bytes: packet.len(),
+            limit: MAX_COMPLETION_PACKET_BYTES,
+        });
     }
     Ok(packet)
 }
@@ -1583,7 +1840,7 @@ impl OutputReservation {
             let cleanup = cleanup_marker(&marker);
             return Err(OutputReservationError::MarkerPreparation {
                 path: marker.clone(),
-                message: error.to_string(),
+                source: Box::new(error),
                 cleanup,
             });
         }
@@ -1598,7 +1855,7 @@ impl OutputReservation {
                 };
                 return Err(OutputReservationError::MarkerPreparation {
                     path: marker.clone(),
-                    message: error.to_string(),
+                    source: Box::new(error),
                     cleanup,
                 });
             }
@@ -1627,7 +1884,10 @@ impl OutputReservation {
 impl Drop for OutputReservation {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = cleanup_files(&self.path, &self.marker);
+            let cleanup = cleanup_files(&self.path, &self.marker);
+            if !cleanup.is_empty() {
+                eprintln!("prophesee-events: raw EVT3 derived-output cleanup{cleanup}");
+            }
         }
     }
 }
@@ -1702,6 +1962,7 @@ fn sync_parent(path: &Path) -> Result<(), OutputReservationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::{Context, Result, anyhow};
     use native_raw_evt3::{
         Evt3InitialState, HostReceipt, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec,
         RawEvt3Writer, SensorClockStartMicros, SensorGeometry, SourceIdentity, SourceModel,
@@ -1716,24 +1977,25 @@ mod tests {
         initial_state: Option<Evt3InitialState>,
         sensor_clock_start: Option<SensorClockStartMicros>,
         payload: &[u8],
-    ) {
+    ) -> Result<()> {
+        let source = SourceIdentity::new(
+            SourceKind::Synthetic,
+            SourceModel::Unknown,
+            "synthetic-zero-seed",
+            "zero-seed-test",
+        )
+        .context("synthetic source identity")?;
+        let geometry = SensorGeometry::new(32, 24).context("synthetic geometry")?;
         let spec = RawEvt3Spec::new(
-            SourceIdentity::new(
-                SourceKind::Synthetic,
-                SourceModel::Unknown,
-                "synthetic-zero-seed",
-                "zero-seed-test",
-            )
-            .unwrap(),
-            SensorGeometry::new(32, 24).unwrap(),
+            source,
+            geometry,
             1_700_000_000_000_000_000,
             [0xce; 16],
         )
         .with_sensor_clock_start(sensor_clock_start)
         .with_evt3_initial_state(initial_state);
-        let writer =
-            RawEvt3Writer::create(path, spec, RawEvt3PoolConfig::new(8, 64 * 1024).unwrap())
-                .unwrap();
+        let pool = RawEvt3PoolConfig::new(8, 64 * 1024).context("raw EVT3 pool config")?;
+        let writer = RawEvt3Writer::create(path, spec, pool).context("raw EVT3 writer")?;
         writer
             .admit_block(
                 HostReceipt {
@@ -1742,16 +2004,16 @@ mod tests {
                 },
                 payload,
             )
-            .unwrap();
-        assert!(matches!(
-            writer.finish().outcome,
-            RawEvt3Outcome::Complete(_)
-        ));
+            .context("admit raw EVT3 block")?;
+        if !matches!(writer.finish().outcome, RawEvt3Outcome::Complete(_)) {
+            return Err(anyhow!("raw EVT3 fixture did not complete"));
+        }
+        Ok(())
     }
 
     #[test]
-    fn zero_time_manifest_initial_state_preserves_manifest_seed_provenance() {
-        let directory = tempfile::tempdir().unwrap();
+    fn zero_time_manifest_initial_state_preserves_manifest_seed_provenance() -> Result<()> {
+        let directory = tempfile::tempdir()?;
         let raw_path = directory.path().join("zero-seed.evt3");
         let output_path = directory.path().join("zero-seed.mcap");
         let state = Evt3InitialState {
@@ -1763,35 +2025,36 @@ mod tests {
             y: 0,
             polarity_on: false,
         };
-        write_raw_container(&raw_path, Some(state), None, &words(&[0x0009, 0x2811]));
+        write_raw_container(&raw_path, Some(state), None, &words(&[0x0009, 0x2811]))?;
         let report =
-            derive_raw_evt3_container(&raw_path, &output_path, &DerivationOptions::default())
-                .unwrap();
+            derive_raw_evt3_container(&raw_path, &output_path, &DerivationOptions::default())?;
         assert_eq!(report.sensor_clock_seed_source, "manifest");
         assert_eq!(report.sensor_clock_seed_us, Some(0));
         assert_eq!(report.event_count, 1);
         assert_eq!(report.first_event_us, Some(0));
         assert_eq!(report.last_event_us, Some(0));
+        Ok(())
     }
 
     #[test]
-    fn unseeded_container_without_timestamp_remains_distinct_from_zero_manifest_seed() {
-        let directory = tempfile::tempdir().unwrap();
+    fn unseeded_container_without_timestamp_remains_distinct_from_zero_manifest_seed() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
         let raw_path = directory.path().join("unseeded.evt3");
         let output_path = directory.path().join("unseeded.mcap");
-        write_raw_container(&raw_path, None, None, &words(&[0x0009, 0x2811]));
+        write_raw_container(&raw_path, None, None, &words(&[0x0009, 0x2811]))?;
         let report =
-            derive_raw_evt3_container(&raw_path, &output_path, &DerivationOptions::default())
-                .unwrap();
+            derive_raw_evt3_container(&raw_path, &output_path, &DerivationOptions::default())?;
         assert_eq!(report.sensor_clock_seed_source, "none");
         assert_eq!(report.sensor_clock_seed_us, None);
         assert_eq!(report.event_count, 1);
         assert_eq!(report.first_event_us, Some(0));
+        Ok(())
     }
 
     #[test]
-    fn context_completion_uses_typed_schema_for_legacy_partial_manifest_fields() {
-        let expected = RecordingContext::default().metadata().unwrap();
+    fn context_completion_uses_typed_schema_for_legacy_partial_manifest_fields() -> Result<()> {
+        let expected = RecordingContext::default().metadata()?;
         let mut fields = expected.clone();
         for descriptor in CONTEXT_FIELD_SCHEMA {
             fields.remove(&descriptor.metadata_key(ContextMetadataPart::Value));
@@ -1810,11 +2073,15 @@ mod tests {
             complete_context_fields(invalid_state.clone()),
             invalid_state
         );
-        assert!(RecordingContext::from_metadata(&invalid_state).is_err());
+        let error = RecordingContext::from_metadata_checked(&invalid_state)
+            .expect_err("invalid typed context state must fail");
+        let error = DerivationError::RecordingContext { source: error };
+        assert!(std::error::Error::source(&error).is_some());
+        Ok(())
     }
 
     #[test]
-    fn mirror_context_uses_typed_intent_and_emits_stable_labels() {
+    fn mirror_context_uses_typed_intent_and_emits_stable_labels() -> Result<()> {
         let mut bench = BTreeMap::new();
         mirror_context(&mut bench, &RecordingContext::default());
         assert_eq!(
@@ -1841,6 +2108,7 @@ mod tests {
             research.get("research_trial").map(String::as_str),
             Some("True")
         );
+        Ok(())
     }
 
     #[test]
@@ -1869,5 +2137,80 @@ mod tests {
                 "stripped_legacy_v1",
             ]
         );
+    }
+
+    #[test]
+    fn derivation_error_paths_are_typed_and_preserve_sources() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("writer.mcap");
+        let file = File::create(&path)?;
+        let mut writer = McapWriter::with_options(file, writer_options())
+            .map_err(|source| DerivationError::InitializeMcapWriter { source })?;
+        let schema_id = writer
+            .add_schema(EVENT_SCHEMA_NAME, MESSAGE_ENCODING, EVENT_SCHEMA_DATA)
+            .map_err(|source| DerivationError::RegisterMcapSchema {
+                schema: EVENT_SCHEMA_NAME,
+                source,
+            })?;
+        let channel_id = writer
+            .add_channel(schema_id, "/events", MESSAGE_ENCODING, &BTreeMap::new())
+            .map_err(|source| DerivationError::RegisterMcapChannel {
+                topic: "/events",
+                source,
+            })?;
+        let mut sequence = u32::MAX;
+        let error = write_message(&mut writer, channel_id, b"x", &mut sequence, 0)
+            .expect_err("sequence overflow must fail");
+        assert!(matches!(error, DerivationError::MessageSequenceOverflow));
+
+        let mut sequence = 0;
+        let mut scratch = Vec::new();
+        let events = [
+            NativeEvent {
+                t_us: 100,
+                x: 0,
+                y: 0,
+                on: true,
+            },
+            NativeEvent {
+                t_us: 50,
+                x: 0,
+                y: 0,
+                on: false,
+            },
+        ];
+        let error = write_events(
+            &mut writer,
+            channel_id,
+            &events,
+            &mut scratch,
+            &mut sequence,
+            0,
+        )
+        .expect_err("regressing event delta must fail");
+        assert!(matches!(
+            error,
+            DerivationError::EventDeltaRegression {
+                base_timestamp_us: 100,
+                timestamp_us: 50
+            }
+        ));
+
+        let error = encode_session_finished(0, f64::NAN).expect_err("nonfinite elapsed must fail");
+        assert!(matches!(
+            error,
+            DerivationError::InvalidCompletionElapsed { .. }
+        ));
+
+        let missing = directory.path().join("missing.ckp");
+        remove_sidecar(&missing)?;
+        let error = remove_sidecar(directory.path()).expect_err("directory removal must fail");
+        assert!(matches!(
+            &error,
+            DerivationError::RemoveCheckpointSidecar { path, .. }
+                if path.as_path() == directory.path()
+        ));
+        assert!(std::error::Error::source(&error).is_some());
+        Ok(())
     }
 }

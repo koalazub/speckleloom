@@ -116,15 +116,21 @@ impl Accumulator {
             }
         }
         let mut checked = *self;
-        checked.visit(events, triggers, &mut |_| Ok::<(), RateError>(()))
+        match checked.visit(events, triggers, &mut |_| {
+            Ok::<(), std::convert::Infallible>(())
+        }) {
+            Ok(()) => Ok(()),
+            Err(VisitError::Rate(error)) => Err(error),
+            Err(VisitError::Emit(never)) => match never {},
+        }
     }
 
-    fn visit<E: From<RateError>>(
+    fn visit<E>(
         &mut self,
         events: &[NativeEvent],
         triggers: &[NativeTrigger],
         emit: &mut impl FnMut(Bin) -> Result<(), E>,
-    ) -> Result<(), E> {
+    ) -> Result<(), VisitError<E>> {
         let mut event_index = 0;
         let mut trigger_index = 0;
         while event_index < events.len() || trigger_index < triggers.len() {
@@ -157,13 +163,13 @@ impl Accumulator {
                 if pending.index == index {
                     counts = counts.plus(pending.counts);
                 } else {
-                    emit(pending)?;
+                    emit(pending).map_err(VisitError::Emit)?;
                     self.empty_windows_omitted += index - pending.index - 1;
                 }
             }
             self.pending = Some(Bin {
                 index,
-                counts: counts.bounded()?,
+                counts: counts.bounded().map_err(VisitError::Rate)?,
             });
         }
         if let Some(last) = events.last() {
@@ -174,6 +180,11 @@ impl Accumulator {
         }
         Ok(())
     }
+}
+
+enum VisitError<E> {
+    Rate(RateError),
+    Emit(E),
 }
 
 struct EncodedRates {
@@ -206,16 +217,19 @@ impl EncodedRates {
         self.counts = self.counts.plus(bin.counts);
     }
 
-    fn flush(
+    fn flush<E>(
         &mut self,
         payload: &mut Vec<u8>,
         published: &mut Counts,
-        publish: &mut impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+        publish: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.rows == 0 {
             return Ok(());
         }
-        payload[4..8].copy_from_slice(&(self.rows as u32).to_le_bytes());
+        let count = (self.rows as u32).to_le_bytes();
+        for (target, source) in payload.iter_mut().skip(4).take(4).zip(count) {
+            *target = source;
+        }
         publish(payload)?;
         *published = published.plus(self.counts);
         *self = Self::new(payload);
@@ -239,13 +253,13 @@ impl From<RateError> for String {
 }
 
 impl DerivedRates {
-    pub fn add(
+    pub fn add<E>(
         &mut self,
         events: &[NativeEvent],
         triggers: &[NativeTrigger],
         payload: &mut Vec<u8>,
-        mut publish: impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+        mut publish: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let on = events.iter().filter(|value| value.on).count() as u128;
         let counts = Counts {
             on,
@@ -262,21 +276,28 @@ impl DerivedRates {
             return Ok(());
         }
         let mut encoded = EncodedRates::new(payload);
-        self.accumulator.visit(events, triggers, &mut |bin| {
+        match self.accumulator.visit(events, triggers, &mut |bin| {
             encoded.append(bin, payload);
             if encoded.rows == RATE_MAX_ROWS {
                 encoded.flush(payload, &mut self.published, &mut publish)?;
             }
-            Ok::<(), String>(())
-        })?;
+            Ok(())
+        }) {
+            Ok(()) => {}
+            Err(VisitError::Emit(error)) => return Err(error),
+            Err(VisitError::Rate(error)) => {
+                self.error = Some(error);
+                return Ok(());
+            }
+        }
         encoded.flush(payload, &mut self.published, &mut publish)
     }
 
-    pub fn finish(
+    pub fn finish<E>(
         &mut self,
         payload: &mut Vec<u8>,
-        mut publish: impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+        mut publish: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.error.is_some() || self.accumulator.finished {
             return Ok(());
         }
@@ -326,6 +347,7 @@ impl DerivedRates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::{Context, Result, anyhow};
 
     fn event(t_us: u64, on: bool) -> NativeEvent {
         NativeEvent {
@@ -345,67 +367,93 @@ mod tests {
     }
 
     #[test]
-    fn rate_bins_match_the_established_window_and_row_layout() {
+    fn rate_bins_match_the_established_window_and_row_layout() -> Result<()> {
         let mut rates = DerivedRates::default();
         let mut payload = Vec::new();
         let mut published = Vec::new();
-        rates
-            .add(
-                &[event(0, true), event(9_999, false)],
-                &[trigger(5_000, true)],
-                &mut payload,
-                |message| {
-                    published.push(message.to_vec());
-                    Ok(())
-                },
-            )
-            .unwrap();
-        rates
-            .add(&[event(10_000, true)], &[], &mut payload, |message| {
+        rates.add::<String>(
+            &[event(0, true), event(9_999, false)],
+            &[trigger(5_000, true)],
+            &mut payload,
+            |message| {
                 published.push(message.to_vec());
                 Ok(())
-            })
-            .unwrap();
-        rates
-            .finish(&mut payload, |message| {
-                published.push(message.to_vec());
-                Ok(())
-            })
-            .unwrap();
+            },
+        )?;
+        rates.add::<String>(&[event(10_000, true)], &[], &mut payload, |message| {
+            published.push(message.to_vec());
+            Ok(())
+        })?;
+        rates.finish::<String>(&mut payload, |message| {
+            published.push(message.to_vec());
+            Ok(())
+        })?;
         assert_eq!(published.len(), 2);
-        assert_eq!(&published[0][..4], b"RTE1");
-        assert_eq!(
-            u32::from_le_bytes(published[0][4..8].try_into().unwrap()),
-            1
-        );
+        let first = published.first().context("first published rate payload")?;
+        assert_eq!(first.get(..4), Some(&b"RTE1"[..]));
+        let count_bytes = first
+            .get(4..8)
+            .and_then(|bytes| bytes.first_chunk::<4>())
+            .context("rate payload count bytes")?;
+        assert_eq!(u32::from_le_bytes(*count_bytes), 1);
         let mut metadata = BTreeMap::new();
         rates.append_metadata(&mut metadata);
-        assert_eq!(metadata["rate_window_us"], "10000");
-        assert_eq!(metadata["empty_rate_windows_omitted"], "0");
-        assert_eq!(metadata["derived_rate_error"], "");
-        assert_eq!(metadata["derived_rate_seen_events"], "3");
-        assert_eq!(metadata["derived_rate_published_events"], "3");
-        assert_eq!(metadata["derived_rate_published_rising_triggers"], "1");
+        assert_eq!(
+            metadata.get("rate_window_us").map(String::as_str),
+            Some("10000")
+        );
+        assert_eq!(
+            metadata.get("empty_rate_windows_omitted").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            metadata.get("derived_rate_error").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            metadata.get("derived_rate_seen_events").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            metadata.get("derived_rate_published_events").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            metadata
+                .get("derived_rate_published_rising_triggers")
+                .map(String::as_str),
+            Some("1")
+        );
+        Ok(())
     }
 
     #[test]
-    fn rate_regression_is_visible_and_does_not_block_the_primary_stream() {
+    fn rate_regression_is_visible_and_does_not_block_the_primary_stream() -> Result<()> {
         let mut rates = DerivedRates::default();
         let mut payload = Vec::new();
-        rates
-            .add(&[event(10, true)], &[], &mut payload, |_| Ok(()))
-            .unwrap();
-        rates
-            .add(&[event(5, false)], &[], &mut payload, |_| Ok(()))
-            .unwrap();
-        assert!(rates.error().is_some());
-        rates
-            .finish(&mut payload, |_| Ok(()))
-            .expect("rate failure does not fail the event stream");
+        rates.add::<String>(&[event(10, true)], &[], &mut payload, |_| Ok(()))?;
+        rates.add::<String>(&[event(5, false)], &[], &mut payload, |_| Ok(()))?;
+        let error = rates.error().ok_or_else(|| anyhow!("rate error missing"))?;
+        assert!(error.contains("regressed"));
+        rates.finish::<String>(&mut payload, |_| Ok(()))?;
         let mut metadata = BTreeMap::new();
         rates.append_metadata(&mut metadata);
-        assert!(metadata["derived_rate_error"].contains("regressed"));
-        assert_eq!(metadata["derived_rate_skipped_events"], "0");
-        assert_eq!(metadata["derived_rate_stranded_events"], "2");
+        let rate_error = metadata
+            .get("derived_rate_error")
+            .context("derived_rate_error metadata")?;
+        assert!(rate_error.contains("regressed"));
+        assert_eq!(
+            metadata
+                .get("derived_rate_skipped_events")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            metadata
+                .get("derived_rate_stranded_events")
+                .map(String::as_str),
+            Some("2")
+        );
+        Ok(())
     }
 }

@@ -68,8 +68,14 @@ impl ScratchDirectory {
 
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
-        if !self.retained {
-            let _ = fs::remove_dir_all(&self.path);
+        if !self.retained
+            && let Err(error) = fs::remove_dir_all(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "prophesee-events CLI test cleanup failed for {}: {error}",
+                self.path.display()
+            );
         }
     }
 }

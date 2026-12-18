@@ -75,6 +75,8 @@ pub enum BatchError {
         width: u16,
         height: u16,
     },
+    #[error("batch record length overflows usize")]
+    LengthOverflow,
 }
 
 const TRIGGERS_HEADER: usize = 4 + 4;
@@ -82,10 +84,21 @@ const RATES_HEADER: usize = 4 + 4;
 const SNAPSHOT_HEADER: usize = 4 + 8 + 2 + 2;
 
 fn le_u<const N: usize>(bytes: &[u8]) -> Result<[u8; N], BatchError> {
-    bytes.try_into().map_err(|_| BatchError::Truncated {
-        need: N,
-        got: bytes.len(),
-    })
+    if bytes.len() < N {
+        return Err(BatchError::Truncated {
+            need: N,
+            got: bytes.len(),
+        });
+    }
+    let mut output = [0_u8; N];
+    let Some(prefix) = bytes.get(..N) else {
+        return Err(BatchError::Truncated {
+            need: N,
+            got: bytes.len(),
+        });
+    };
+    output.copy_from_slice(prefix);
+    Ok(output)
 }
 
 fn le_u16(bytes: &[u8]) -> Result<u16, BatchError> {
@@ -100,6 +113,12 @@ fn le_u64(bytes: &[u8]) -> Result<u64, BatchError> {
     Ok(u64::from_le_bytes(le_u::<8>(bytes)?))
 }
 
+fn contract_magic(schema: &[u8]) -> Result<[u8; 4], BatchError> {
+    let bytes = schema.get(..4).ok_or(BatchError::BadMagic)?;
+    let magic = *bytes.first_chunk::<4>().ok_or(BatchError::BadMagic)?;
+    Ok(magic)
+}
+
 fn check_record_count(count: usize) -> Result<(), BatchError> {
     if count > MAX_NATIVE_BATCH_EVENTS {
         return Err(BatchError::TooManyRecords {
@@ -112,7 +131,7 @@ fn check_record_count(count: usize) -> Result<(), BatchError> {
 
 pub fn pack_events(events: &[EventCd]) -> Result<Vec<u8>, BatchError> {
     check_record_count(events.len())?;
-    let t_start = events.first().map(|e| e.t_sensor_us).unwrap_or(0);
+    let t_start = events.first().map_or(0, |event| event.t_sensor_us);
     ensure_ordered_batch(
         &[],
         events,
@@ -126,7 +145,7 @@ pub fn pack_events(events: &[EventCd]) -> Result<Vec<u8>, BatchError> {
         }
     }
     let mut b = Vec::with_capacity(EVENT_HEADER_BYTES + events.len() * EVENT_RECORD_BYTES);
-    b.extend_from_slice(&EVENT_CHANNEL.schema[..4]);
+    b.extend_from_slice(&contract_magic(EVENT_CHANNEL.schema)?);
     b.extend_from_slice(&(events.len() as u32).to_le_bytes());
     b.extend_from_slice(&t_start.to_le_bytes());
     for e in events {
@@ -141,25 +160,33 @@ pub fn pack_events(events: &[EventCd]) -> Result<Vec<u8>, BatchError> {
 }
 
 pub fn unpack_events(data: &[u8]) -> Result<Vec<EventCd>, BatchError> {
+    let magic = contract_magic(EVENT_CHANNEL.schema)?;
     let (body, n) = declared_records::<{ EVENT_HEADER_BYTES }, { EVENT_RECORD_BYTES }>(
         data,
-        &EVENT_CHANNEL.schema[..4],
+        magic.as_slice(),
     )?;
     check_record_count(n)?;
-    let t_start = le_u64(&data[8..16])?;
+    let t_start = data
+        .get(8..16)
+        .ok_or(BatchError::Truncated {
+            need: EVENT_HEADER_BYTES,
+            got: data.len(),
+        })
+        .and_then(le_u64)?;
     if n == 0 && t_start != 0 {
         return Err(BatchError::EmptyBatchBase);
     }
     let data = body;
     let mut out = Vec::with_capacity(n);
     for r in data.as_chunks::<{ EVENT_RECORD_BYTES }>().0.iter().take(n) {
-        if r[8] > 1 {
-            return Err(BatchError::InvalidBoolean(r[8]));
+        let [d0, d1, d2, d3, x0, x1, y0, y1, polarity, padding] = *r;
+        if polarity > 1 {
+            return Err(BatchError::InvalidBoolean(polarity));
         }
-        if r[9] != 0 {
+        if padding != 0 {
             return Err(BatchError::ReservedByte);
         }
-        let offset = u32::from_le_bytes(le_u::<4>(&r[0..4])?) as u64;
+        let offset = u64::from(u32::from_le_bytes([d0, d1, d2, d3]));
         let t_sensor_us = t_start
             .checked_add(offset)
             .ok_or(BatchError::TimestampOverflow)?;
@@ -171,9 +198,9 @@ pub fn unpack_events(data: &[u8]) -> Result<Vec<EventCd>, BatchError> {
         }
         out.push(EventCd {
             t_sensor_us,
-            x: u16::from_le_bytes(le_u::<2>(&r[4..6])?),
-            y: u16::from_le_bytes(le_u::<2>(&r[6..8])?),
-            polarity: r[8] != 0,
+            x: u16::from_le_bytes([x0, x1]),
+            y: u16::from_le_bytes([y0, y1]),
+            polarity: polarity != 0,
         });
     }
     Ok(out)
@@ -188,7 +215,7 @@ pub fn pack_triggers(triggers: &[TriggerEvent]) -> Result<Vec<u8>, BatchError> {
         BatchError::NonMonotonicTriggers,
     )?;
     let mut b = Vec::with_capacity(TRIGGERS_HEADER + triggers.len() * TRIGGER_RECORD_BYTES);
-    b.extend_from_slice(&TRIGGER_CHANNEL.schema[..4]);
+    b.extend_from_slice(&contract_magic(TRIGGER_CHANNEL.schema)?);
     b.extend_from_slice(&(triggers.len() as u32).to_le_bytes());
     for t in triggers {
         b.extend_from_slice(&t.t_sensor_us.to_le_bytes());
@@ -199,9 +226,10 @@ pub fn pack_triggers(triggers: &[TriggerEvent]) -> Result<Vec<u8>, BatchError> {
 }
 
 pub fn unpack_triggers(data: &[u8]) -> Result<Vec<TriggerEvent>, BatchError> {
+    let magic = contract_magic(TRIGGER_CHANNEL.schema)?;
     let (data, n) = declared_records::<TRIGGERS_HEADER, { TRIGGER_RECORD_BYTES }>(
         data,
-        &TRIGGER_CHANNEL.schema[..4],
+        magic.as_slice(),
     )?;
     check_record_count(n)?;
     let mut out = Vec::with_capacity(n);
@@ -211,10 +239,11 @@ pub fn unpack_triggers(data: &[u8]) -> Result<Vec<TriggerEvent>, BatchError> {
         .iter()
         .take(n)
     {
-        if r[9] > 1 {
-            return Err(BatchError::InvalidBoolean(r[9]));
+        let [t0, t1, t2, t3, t4, t5, t6, t7, id, rising] = *r;
+        if rising > 1 {
+            return Err(BatchError::InvalidBoolean(rising));
         }
-        let t_sensor_us = u64::from_le_bytes(le_u::<8>(&r[0..8])?);
+        let t_sensor_us = u64::from_le_bytes([t0, t1, t2, t3, t4, t5, t6, t7]);
         if out
             .last()
             .is_some_and(|previous: &TriggerEvent| previous.t_sensor_us > t_sensor_us)
@@ -223,8 +252,8 @@ pub fn unpack_triggers(data: &[u8]) -> Result<Vec<TriggerEvent>, BatchError> {
         }
         out.push(TriggerEvent {
             t_sensor_us,
-            id: r[8],
-            rising: r[9] != 0,
+            id,
+            rising: rising != 0,
         });
     }
     Ok(out)
@@ -259,7 +288,7 @@ pub fn pack_rates(samples: &[RateRecord]) -> Result<Vec<u8>, BatchError> {
         return Err(BatchError::InvalidRate);
     }
     let mut b = Vec::with_capacity(RATES_HEADER + samples.len() * RATE_RECORD_BYTES);
-    b.extend_from_slice(&RATE_CHANNEL.schema[..4]);
+    b.extend_from_slice(&contract_magic(RATE_CHANNEL.schema)?);
     b.extend_from_slice(&(samples.len() as u32).to_le_bytes());
     for s in samples {
         b.extend_from_slice(&s.window_center_sensor_us.to_le_bytes());
@@ -272,17 +301,46 @@ pub fn pack_rates(samples: &[RateRecord]) -> Result<Vec<u8>, BatchError> {
 }
 
 pub fn unpack_rates(data: &[u8]) -> Result<Vec<RateRecord>, BatchError> {
-    let (data, n) =
-        declared_records::<RATES_HEADER, { RATE_RECORD_BYTES }>(data, &RATE_CHANNEL.schema[..4])?;
+    let magic = contract_magic(RATE_CHANNEL.schema)?;
+    let (data, n) = declared_records::<RATES_HEADER, { RATE_RECORD_BYTES }>(
+        data,
+        magic.as_slice(),
+    )?;
     check_record_count(n)?;
     let mut out = Vec::with_capacity(n);
     for r in data.as_chunks::<{ RATE_RECORD_BYTES }>().0.iter().take(n) {
+        let record_bytes = r.as_slice();
         let record = RateRecord {
-            window_center_sensor_us: u64::from_le_bytes(le_u::<8>(&r[0..8])?),
-            total_hz: f32::from_le_bytes(le_u::<4>(&r[8..12])?),
-            on_hz: f32::from_le_bytes(le_u::<4>(&r[12..16])?),
-            off_hz: f32::from_le_bytes(le_u::<4>(&r[16..20])?),
-            trig_rising_hz: f32::from_le_bytes(le_u::<4>(&r[20..24])?),
+            window_center_sensor_us: u64::from_le_bytes(le_u::<8>(
+                record_bytes.get(0..8).ok_or(BatchError::Truncated {
+                    need: 8,
+                    got: record_bytes.len(),
+                })?,
+            )?),
+            total_hz: f32::from_le_bytes(le_u::<4>(
+                record_bytes.get(8..12).ok_or(BatchError::Truncated {
+                    need: 12,
+                    got: record_bytes.len(),
+                })?,
+            )?),
+            on_hz: f32::from_le_bytes(le_u::<4>(
+                record_bytes.get(12..16).ok_or(BatchError::Truncated {
+                    need: 16,
+                    got: record_bytes.len(),
+                })?,
+            )?),
+            off_hz: f32::from_le_bytes(le_u::<4>(
+                record_bytes.get(16..20).ok_or(BatchError::Truncated {
+                    need: 20,
+                    got: record_bytes.len(),
+                })?,
+            )?),
+            trig_rising_hz: f32::from_le_bytes(le_u::<4>(
+                record_bytes.get(20..24).ok_or(BatchError::Truncated {
+                    need: 24,
+                    got: record_bytes.len(),
+                })?,
+            )?),
         };
         if !record.is_valid() {
             return Err(BatchError::InvalidRate);
@@ -314,7 +372,7 @@ pub fn pack_snapshot(frame: &SnapshotFrame) -> Result<Vec<u8>, BatchError> {
         });
     }
     let mut b = Vec::with_capacity(SNAPSHOT_HEADER + expected);
-    b.extend_from_slice(&FRAME_CHANNEL.schema[..4]);
+    b.extend_from_slice(&contract_magic(FRAME_CHANNEL.schema)?);
     b.extend_from_slice(&frame.frame_center_sensor_us.to_le_bytes());
     b.extend_from_slice(&frame.width.to_le_bytes());
     b.extend_from_slice(&frame.height.to_le_bytes());
@@ -329,13 +387,26 @@ pub fn unpack_snapshot(data: &[u8]) -> Result<SnapshotFrame, BatchError> {
             got: data.len(),
         });
     }
-    if data[..4] != FRAME_CHANNEL.schema[..4] {
+    let magic = contract_magic(FRAME_CHANNEL.schema)?;
+    if data.get(..4) != Some(magic.as_slice()) {
         return Err(BatchError::BadMagic);
     }
-    let width = le_u16(&data[12..14])?;
-    let height = le_u16(&data[14..16])?;
+    let width = le_u16(data.get(12..14).ok_or(BatchError::Truncated {
+        need: SNAPSHOT_HEADER,
+        got: data.len(),
+    })?)?;
+    let height = le_u16(data.get(14..16).ok_or(BatchError::Truncated {
+        need: SNAPSHOT_HEADER,
+        got: data.len(),
+    })?)?;
     let expected = snapshot_rgb_len(width, height)?;
-    let rgb = data[SNAPSHOT_HEADER..].to_vec();
+    let rgb = data
+        .get(SNAPSHOT_HEADER..)
+        .ok_or(BatchError::Truncated {
+            need: SNAPSHOT_HEADER,
+            got: data.len(),
+        })?
+        .to_vec();
     if rgb.len() != expected {
         return Err(BatchError::CountMismatch {
             declared: expected,
@@ -343,7 +414,10 @@ pub fn unpack_snapshot(data: &[u8]) -> Result<SnapshotFrame, BatchError> {
         });
     }
     Ok(SnapshotFrame {
-        frame_center_sensor_us: le_u64(&data[4..12])?,
+        frame_center_sensor_us: le_u64(data.get(4..12).ok_or(BatchError::Truncated {
+            need: SNAPSHOT_HEADER,
+            got: data.len(),
+        })?)?,
         width,
         height,
         rgb8_row_major: rgb,
@@ -355,19 +429,183 @@ pub enum TrialIoError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("mcap: {0}")]
-    Mcap(String),
+    Mcap(#[from] mcap::McapError),
+    #[error("summary unreadable ({source}); file may be an unclosed recording")]
+    MalformedSummary {
+        #[source]
+        source: mcap::McapError,
+    },
+    #[error("file has no summary section (unclosed recording?)")]
+    MissingSummary,
     #[error("metadata serialization: {0}")]
     MetaJson(#[from] serde_json::Error),
     #[error("packed batch: {0}")]
     Batch(#[from] BatchError),
     #[error("invalid trial metadata: {0}")]
-    InvalidMeta(String),
+    InvalidMeta(#[from] evs_schema::MetaError),
     #[error("attachment protocol: {0}")]
     AttachmentProtocol(#[from] capture_protocol_core::ProtocolError),
-    #[error("output already exists: {0}")]
-    OutputExists(String),
-    #[error("output path aliases an input or profile file: {0}")]
-    OutputAliasesInput(String),
+    #[error("invalid {name} attachment envelope: {source}")]
+    AttachmentEnvelope {
+        name: String,
+        #[source]
+        source: capture_protocol_core::ProtocolError,
+    },
+    #[error("output already exists: {}", .path.display())]
+    OutputExists { path: std::path::PathBuf },
+    #[error("output path aliases an input or profile file: {}", .path.display())]
+    OutputAliasesInput { path: std::path::PathBuf },
+    #[error("event count overflows uint64")]
+    EventCountOverflow,
+    #[error("trigger count overflows uint64")]
+    TriggerCountOverflow,
+    #[error("MCAP message sequence overflows uint32")]
+    MessageSequenceOverflow,
+    #[error("clock time precedes UNIX epoch: {source}")]
+    Clock {
+        #[source]
+        source: std::time::SystemTimeError,
+    },
+    #[error("wall-clock nanoseconds exceed uint64: {nanos}")]
+    ClockOverflow {
+        nanos: u128,
+        #[source]
+        source: std::num::TryFromIntError,
+    },
+    #[error("MCAP is missing the required device.pcapmsg sensor geometry attachment")]
+    MissingDeviceAttachment,
+    #[error("MCAP configuration attachments have no recording_configuration metadata declaration")]
+    ConfigurationWithoutMetadata,
+    #[error("missing native bench metadata record")]
+    MissingBenchMetadata,
+    #[error("MCAP message references unknown channel {channel_id}")]
+    UnknownChannel { channel_id: u16 },
+    #[error("event coordinate ({x}, {y}) exceeds geometry {width}x{height}")]
+    EventCoordinateOutOfBounds {
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+    },
+    #[error(
+        "frame dimensions {width}x{height} exceed geometry {geometry_width}x{geometry_height}"
+    )]
+    FrameDimensionsOutOfBounds {
+        width: u16,
+        height: u16,
+        geometry_width: u16,
+        geometry_height: u16,
+    },
+    #[error("invalid piezo payload: {source}")]
+    PiezoPayload {
+        #[source]
+        source: native_stream_types::PiezoCodecError,
+    },
+    #[error("decoded event count {decoded} disagrees with run_stats {expected}")]
+    EventCountMismatch { decoded: u64, expected: u64 },
+    #[error("decoded trigger count {decoded} disagrees with run_stats {expected}")]
+    TriggerCountMismatch { decoded: u64, expected: u64 },
+    #[error("completion.pcapmsg declares {declared} events but decoded {decoded}")]
+    CompletionEventCountMismatch { declared: u64, decoded: u64 },
+    #[error("MCAP contains multiple {name} attachments")]
+    DuplicateAttachment { name: String },
+    #[error("MCAP {name} attachment has an unsupported media type")]
+    UnsupportedAttachmentMediaType { name: String },
+    #[error("MCAP contains duplicate {name} metadata")]
+    DuplicateMetadata { name: String },
+    #[error("MCAP summary statistics disagree with its indexes")]
+    SummaryStatisticsMismatch,
+    #[error("MCAP channel topic {topic} is not supported")]
+    UnsupportedChannel { topic: String },
+    #[error("MCAP has multiple channels named {topic}")]
+    DuplicateChannelTopic { topic: String },
+    #[error("channel {topic} uses message encoding {encoding}, expected speckle-bin-v1")]
+    UnsupportedChannelEncoding { topic: String, encoding: String },
+    #[error("channel {topic} has no schema")]
+    MissingChannelSchema { topic: String },
+    #[error("channel {topic} schema does not match {expected_schema}/speckle-bin-v1")]
+    ChannelSchemaMismatch {
+        topic: String,
+        expected_schema: &'static str,
+    },
+    #[error("missing MCAP channel {topic}")]
+    MissingChannel { topic: &'static str },
+    #[error("{name} metadata has {count} fields, maximum is {limit}")]
+    MetadataFieldLimit {
+        name: String,
+        count: usize,
+        limit: usize,
+    },
+    #[error("{name} metadata field exceeds {limit} bytes or has an empty key")]
+    MetadataFieldBounds { name: String, limit: usize },
+    #[error("{name} metadata exceeds {limit} bytes")]
+    MetadataByteLimit { name: String, limit: usize },
+    #[error("{name} metadata is missing {key}")]
+    MissingMetadataField { name: String, key: String },
+    #[error("{name} metadata {key} value {value:?} is not an integer: {source}")]
+    MetadataInvalidInteger {
+        name: String,
+        key: String,
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("bench metadata {key} value {value:?} is not a boolean: {source}")]
+    MetadataInvalidBoolean {
+        key: &'static str,
+        value: String,
+        #[source]
+        source: std::str::ParseBoolError,
+    },
+    #[error("{name} metadata is not valid JSON: {source}")]
+    MetadataInvalidJson {
+        name: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("{name} {key} {declared} disagrees with device attachment {expected}")]
+    MetadataGeometryMismatch {
+        name: String,
+        key: &'static str,
+        declared: u32,
+        expected: u32,
+    },
+    #[error("invalid evt_format metadata value {value:?}")]
+    InvalidEvtFormat { value: String },
+    #[error("invalid sensor {axis} {value}: {source}")]
+    InvalidSensorDimension {
+        axis: &'static str,
+        value: u32,
+        #[source]
+        source: std::num::TryFromIntError,
+    },
+    #[error("invalid {name} attachment: {source}")]
+    InvalidAttachmentEnvelope {
+        name: String,
+        #[source]
+        source: capture_protocol_core::ProtocolError,
+    },
+    #[error("MCAP {name} payload is not {expected}")]
+    UnexpectedAttachmentPayload {
+        name: String,
+        expected: &'static str,
+    },
+    #[error("MCAP {name} {expected} payload is missing")]
+    MissingAttachmentPayload {
+        name: String,
+        expected: &'static str,
+    },
+    #[error("MCAP device.pcapmsg geometry {width}x{height} is outside uint16 bounds")]
+    InvalidDeviceGeometry { width: u32, height: u32 },
+    #[error("MCAP completion.pcapmsg reports an incomplete recording: {error}")]
+    IncompleteRecording { error: String },
+    #[error("MCAP completion.pcapmsg elapsed_seconds must be finite and nonnegative")]
+    InvalidCompletionElapsed,
+    #[error("invalid recording_context metadata: {source}")]
+    RecordingContext {
+        #[source]
+        source: native_stream_types::recording_context::RecordingContextError,
+    },
 }
 
 pub struct TrialWriter<W: Write + Seek> {
@@ -397,8 +635,7 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
         meta: &TrialMeta,
         overwrite: bool,
     ) -> Result<Self, TrialIoError> {
-        meta.validate()
-            .map_err(|e| TrialIoError::InvalidMeta(e.to_string()))?;
+        meta.validate()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -411,7 +648,9 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
         }
         let file = options.open(path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
-                TrialIoError::OutputExists(path.display().to_string())
+                TrialIoError::OutputExists {
+                    path: path.to_path_buf(),
+                }
             } else {
                 TrialIoError::Io(error)
             }
@@ -426,8 +665,7 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
         let mut writer = mcap::Writer::with_options(
             sink,
             mcap::WriteOptions::new().library("Prophesee Capture"),
-        )
-        .map_err(|e| TrialIoError::Mcap(format!("open: {e}")))?;
+        )?;
         let events_ch = add_contract_channel(&mut writer, &EVENT_CHANNEL)?;
         let trig_ch = add_contract_channel(&mut writer, &TRIGGER_CHANNEL)?;
         let rates_ch = add_contract_channel(&mut writer, &RATE_CHANNEL)?;
@@ -443,17 +681,15 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
             CONTEXT_METADATA_NAME,
             recording_context_metadata(meta)?,
         )?;
-        let log_time = wall_clock_nanos();
+        let log_time = wall_clock_nanos()?;
         let device_payload = device_attachment_payload(meta, geometry)?;
-        writer
-            .attach(&mcap::Attachment {
-                log_time,
-                create_time: log_time,
-                name: DEVICE_ATTACHMENT_NAME.to_string(),
-                media_type: FLATBUFFERS_MEDIA_TYPE.to_string(),
-                data: std::borrow::Cow::Owned(device_payload),
-            })
-            .map_err(mcap_err)?;
+        writer.attach(&mcap::Attachment {
+            log_time,
+            create_time: log_time,
+            name: DEVICE_ATTACHMENT_NAME.to_string(),
+            media_type: FLATBUFFERS_MEDIA_TYPE.to_string(),
+            data: std::borrow::Cow::Owned(device_payload),
+        })?;
         Ok(TrialWriter {
             writer,
             events_ch,
@@ -474,20 +710,24 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
 
     pub fn attach_biases(&mut self, bytes: &[u8]) -> Result<(), TrialIoError> {
         let attachment = mcap::Attachment {
-            log_time: wall_clock_nanos(),
+            log_time: wall_clock_nanos()?,
             create_time: 0,
             name: "biases".to_string(),
             media_type: "application/octet-stream".to_string(),
             data: std::borrow::Cow::Borrowed(bytes),
         };
-        self.writer.attach(&attachment).map_err(mcap_err)
+        self.writer.attach(&attachment)?;
+        Ok(())
     }
 
     pub fn write_events(&mut self, events: &[EventCd]) -> Result<(), TrialIoError> {
         if events.is_empty() {
             return Ok(());
         }
-        let first = events[0].t_sensor_us;
+        let Some(first_event) = events.first() else {
+            return Ok(());
+        };
+        let first = first_event.t_sensor_us;
         if self.last_event_us.is_some_and(|previous| first < previous) {
             return Err(BatchError::NonMonotonicEvents.into());
         }
@@ -507,12 +747,12 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
             self.write_batch(self.events_ch, &pack_events(chunk)?)?;
             written = written
                 .checked_add(chunk.len() as u64)
-                .ok_or_else(|| TrialIoError::InvalidMeta("event count overflow".into()))?;
+                .ok_or(TrialIoError::EventCountOverflow)?;
         }
         self.events_total = self
             .events_total
             .checked_add(written)
-            .ok_or_else(|| TrialIoError::InvalidMeta("event count overflow".into()))?;
+            .ok_or(TrialIoError::EventCountOverflow)?;
         self.last_event_us = events.last().map(|event| event.t_sensor_us);
         Ok(())
     }
@@ -521,7 +761,10 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
         if triggers.is_empty() {
             return Ok(());
         }
-        let first = triggers[0].t_sensor_us;
+        let Some(first_trigger) = triggers.first() else {
+            return Ok(());
+        };
+        let first = first_trigger.t_sensor_us;
         if self
             .last_trigger_us
             .is_some_and(|previous| first < previous)
@@ -533,12 +776,12 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
             self.write_batch(self.trig_ch, &pack_triggers(chunk)?)?;
             written = written
                 .checked_add(chunk.len() as u64)
-                .ok_or_else(|| TrialIoError::InvalidMeta("trigger count overflow".into()))?;
+                .ok_or(TrialIoError::TriggerCountOverflow)?;
         }
         self.triggers_total = self
             .triggers_total
             .checked_add(written)
-            .ok_or_else(|| TrialIoError::InvalidMeta("trigger count overflow".into()))?;
+            .ok_or(TrialIoError::TriggerCountOverflow)?;
         self.last_trigger_us = triggers.last().map(|trigger| trigger.t_sensor_us);
         Ok(())
     }
@@ -547,7 +790,10 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
         if samples.is_empty() {
             return Ok(());
         }
-        let first = samples[0].window_center_sensor_us;
+        let Some(first_sample) = samples.first() else {
+            return Ok(());
+        };
+        let first = first_sample.window_center_sensor_us;
         if self.last_rate_us.is_some_and(|previous| first < previous) {
             return Err(BatchError::NonMonotonicRates.into());
         }
@@ -578,7 +824,7 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
     }
 
     fn write_batch(&mut self, channel_id: u16, batch: &[u8]) -> Result<(), TrialIoError> {
-        let now = wall_clock_nanos();
+        let now = wall_clock_nanos()?;
         let header = mcap::records::MessageHeader {
             channel_id,
             sequence: self.sequence,
@@ -588,10 +834,9 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
         self.sequence = self
             .sequence
             .checked_add(1)
-            .ok_or_else(|| TrialIoError::Mcap("message sequence overflow".into()))?;
-        self.writer
-            .write_to_known_channel(&header, batch)
-            .map_err(mcap_err)
+            .ok_or(TrialIoError::MessageSequenceOverflow)?;
+        self.writer.write_to_known_channel(&header, batch)?;
+        Ok(())
     }
 
     pub fn finish(mut self, stats_json: &str) -> Result<(), TrialIoError> {
@@ -604,17 +849,15 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
         write_named_metadata(&mut self.writer, RUN_STATS_METADATA_NAME, md)?;
         let completion =
             completion_attachment_payload(self.events_total, self.started.elapsed().as_secs_f64())?;
-        let log_time = wall_clock_nanos();
-        self.writer
-            .attach(&mcap::Attachment {
-                log_time,
-                create_time: log_time,
-                name: COMPLETION_ATTACHMENT_NAME.to_string(),
-                media_type: FLATBUFFERS_MEDIA_TYPE.to_string(),
-                data: std::borrow::Cow::Owned(completion),
-            })
-            .map_err(mcap_err)?;
-        self.writer.finish().map_err(mcap_err)?;
+        let log_time = wall_clock_nanos()?;
+        self.writer.attach(&mcap::Attachment {
+            log_time,
+            create_time: log_time,
+            name: COMPLETION_ATTACHMENT_NAME.to_string(),
+            media_type: FLATBUFFERS_MEDIA_TYPE.to_string(),
+            data: std::borrow::Cow::Owned(completion),
+        })?;
+        self.writer.finish()?;
         Ok(())
     }
 }
@@ -623,12 +866,8 @@ fn add_contract_channel<W: Write + Seek>(
     writer: &mut mcap::Writer<W>,
     spec: &ChannelSpec,
 ) -> Result<u16, TrialIoError> {
-    let schema = writer
-        .add_schema(spec.schema_name, MESSAGE_ENCODING, spec.schema)
-        .map_err(mcap_err)?;
-    writer
-        .add_channel(schema, spec.topic, MESSAGE_ENCODING, &BTreeMap::new())
-        .map_err(mcap_err)
+    let schema = writer.add_schema(spec.schema_name, MESSAGE_ENCODING, spec.schema)?;
+    Ok(writer.add_channel(schema, spec.topic, MESSAGE_ENCODING, &BTreeMap::new())?)
 }
 
 fn write_named_metadata<W: Write + Seek>(
@@ -640,18 +879,20 @@ fn write_named_metadata<W: Write + Seek>(
         name: name.to_string(),
         metadata: map,
     };
-    writer.write_metadata(&record).map_err(mcap_err)
+    writer.write_metadata(&record)?;
+    Ok(())
 }
 
-fn wall_clock_nanos() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
+fn wall_clock_nanos() -> Result<u64, TrialIoError> {
+    nanos_since_epoch(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
 }
 
-fn mcap_err(e: impl std::fmt::Display) -> TrialIoError {
-    TrialIoError::Mcap(e.to_string())
+fn nanos_since_epoch(
+    elapsed: Result<std::time::Duration, std::time::SystemTimeError>,
+) -> Result<u64, TrialIoError> {
+    let elapsed = elapsed.map_err(|source| TrialIoError::Clock { source })?;
+    let nanos = elapsed.as_nanos();
+    u64::try_from(nanos).map_err(|source| TrialIoError::ClockOverflow { nanos, source })
 }
 
 pub struct Trial {
@@ -710,25 +951,18 @@ pub fn read_trial_bytes(data: &[u8]) -> Result<Trial, TrialIoError> {
     let metadata = read_metadata_map(data, &summary)?;
     let context = parse_recording_context(&metadata)?;
     let attachments = read_attachments(data, &summary)?;
-    let device = attachments.device.ok_or_else(|| {
-        TrialIoError::Mcap(format!(
-            "MCAP is missing the required {DEVICE_ATTACHMENT_NAME} sensor geometry attachment"
-        ))
-    })?;
+    let device = attachments
+        .device
+        .ok_or(TrialIoError::MissingDeviceAttachment)?;
     if attachments.configuration_attached && !metadata.contains_key(CONFIGURATION_METADATA_NAME) {
-        return Err(TrialIoError::Mcap(
-            "MCAP configuration attachments have no recording_configuration metadata declaration"
-                .into(),
-        ));
+        return Err(TrialIoError::ConfigurationWithoutMetadata);
     }
     validate_geometry_metadata(&metadata, &device)?;
     validate_summary_statistics(&summary)?;
     let channel_topics = validate_channels(&summary, device.geometry)?;
-    let bench = metadata.get(BENCH_METADATA_NAME).ok_or_else(|| {
-        TrialIoError::InvalidMeta(format!(
-            "missing native {BENCH_METADATA_NAME} metadata record"
-        ))
-    })?;
+    let bench = metadata
+        .get(BENCH_METADATA_NAME)
+        .ok_or(TrialIoError::MissingBenchMetadata)?;
     let meta = trial_meta_from_native(bench, context.as_ref(), &device)?;
     let stats_json = match metadata.get(RUN_STATS_METADATA_NAME) {
         Some(stats) => Some(match stats.get("json") {
@@ -742,23 +976,22 @@ pub fn read_trial_bytes(data: &[u8]) -> Result<Trial, TrialIoError> {
     let mut triggers = vec![];
     let mut rates = vec![];
     let mut snapshots = vec![];
-    for msg in mcap::MessageStream::new(data).map_err(mcap_err)? {
-        let msg = msg.map_err(mcap_err)?;
-        let topic = channel_topics.get(&msg.channel.id).ok_or_else(|| {
-            TrialIoError::Mcap(format!(
-                "MCAP message references unknown channel {}",
-                msg.channel.id
-            ))
+    for msg in mcap::MessageStream::new(data)? {
+        let msg = msg?;
+        let topic = channel_topics.get(&msg.channel.id).ok_or(TrialIoError::UnknownChannel {
+            channel_id: msg.channel.id,
         })?;
         match topic {
             TrialTopic::Events => {
                 let batch = unpack_events(&msg.data)?;
                 for event in &batch {
                     if event.x >= device.geometry.width || event.y >= device.geometry.height {
-                        return Err(TrialIoError::Mcap(format!(
-                            "event coordinate ({}, {}) exceeds geometry {}x{}",
-                            event.x, event.y, device.geometry.width, device.geometry.height
-                        )));
+                        return Err(TrialIoError::EventCoordinateOutOfBounds {
+                            x: event.x,
+                            y: event.y,
+                            width: device.geometry.width,
+                            height: device.geometry.height,
+                        });
                     }
                 }
                 ensure_ordered_batch(
@@ -792,10 +1025,12 @@ pub fn read_trial_bytes(data: &[u8]) -> Result<Trial, TrialIoError> {
             TrialTopic::Frames => {
                 let frame = unpack_snapshot(&msg.data)?;
                 if frame.width > device.geometry.width || frame.height > device.geometry.height {
-                    return Err(TrialIoError::Mcap(format!(
-                        "frame dimensions {}x{} exceed geometry {}x{}",
-                        frame.width, frame.height, device.geometry.width, device.geometry.height
-                    )));
+                    return Err(TrialIoError::FrameDimensionsOutOfBounds {
+                        width: frame.width,
+                        height: frame.height,
+                        geometry_width: device.geometry.width,
+                        geometry_height: device.geometry.height,
+                    });
                 }
                 if snapshots.last().is_some_and(|previous: &SnapshotFrame| {
                     previous.frame_center_sensor_us > frame.frame_center_sensor_us
@@ -805,35 +1040,34 @@ pub fn read_trial_bytes(data: &[u8]) -> Result<Trial, TrialIoError> {
                 snapshots.push(frame);
             }
             TrialTopic::Piezo => {
-                native_stream_types::decode_piezo_batch(&msg.data).map_err(|error| {
-                    TrialIoError::Mcap(format!("invalid {} payload: {error}", PIEZO_CHANNEL.topic))
-                })?;
+                native_stream_types::decode_piezo_batch(&msg.data)
+                    .map_err(|source| TrialIoError::PiezoPayload { source })?;
             }
         }
     }
     if let Some(stats) = metadata.get(RUN_STATS_METADATA_NAME) {
         let expected_events = parse_required_metadata_u64(stats, "events_total")?;
         if expected_events != events.len() as u64 {
-            return Err(TrialIoError::Mcap(format!(
-                "decoded event count {} disagrees with run_stats {expected_events}",
-                events.len()
-            )));
+            return Err(TrialIoError::EventCountMismatch {
+                decoded: events.len() as u64,
+                expected: expected_events,
+            });
         }
         let expected_triggers = parse_required_metadata_u64(stats, "triggers_total")?;
         if expected_triggers != triggers.len() as u64 {
-            return Err(TrialIoError::Mcap(format!(
-                "decoded trigger count {} disagrees with run_stats {expected_triggers}",
-                triggers.len()
-            )));
+            return Err(TrialIoError::TriggerCountMismatch {
+                decoded: triggers.len() as u64,
+                expected: expected_triggers,
+            });
         }
     }
     if let Some(expected_events) = attachments.completion_events
         && expected_events != events.len() as u64
     {
-        return Err(TrialIoError::Mcap(format!(
-            "completion.pcapmsg declares {expected_events} events but decoded {}",
-            events.len()
-        )));
+        return Err(TrialIoError::CompletionEventCountMismatch {
+            declared: expected_events,
+            decoded: events.len() as u64,
+        });
     }
 
     Ok(Trial {
@@ -873,18 +1107,29 @@ fn declared_records<'a, const HEADER: usize, const RECORD: usize>(
             got: data.len(),
         });
     }
-    if &data[0..4] != magic {
+    let prefix = data.get(..4).ok_or(BatchError::Truncated {
+        need: HEADER,
+        got: data.len(),
+    })?;
+    if prefix != magic {
         return Err(BatchError::BadMagic);
     }
-    let n = le_u32(&data[4..8])? as usize;
-    let body = &data[HEADER..];
-    if body.len() < n * RECORD {
+    let count_bytes = data.get(4..8).ok_or(BatchError::Truncated {
+        need: HEADER,
+        got: data.len(),
+    })?;
+    let n = le_u32(count_bytes)? as usize;
+    let body = data.get(HEADER..).ok_or(BatchError::Truncated {
+        need: HEADER,
+        got: data.len(),
+    })?;
+    let expected_len = n.checked_mul(RECORD).ok_or(BatchError::LengthOverflow)?;
+    if body.len() < expected_len {
         return Err(BatchError::CountMismatch {
             declared: n,
             fits: body.len() / RECORD,
         });
     }
-    let expected_len = n * RECORD;
     if body.len() != expected_len {
         return Err(BatchError::TrailingData {
             expected: expected_len,
@@ -920,48 +1165,44 @@ fn read_attachments(
     let mut configuration_attached = false;
     let mut seen_names = BTreeSet::new();
     for index in &summary.attachment_indexes {
-        let attachment = mcap::read::attachment(data, index).map_err(mcap_err)?;
+        let attachment = mcap::read::attachment(data, index)?;
         match attachment.name.as_str() {
             DEVICE_ATTACHMENT_NAME => {
                 if !seen_names.insert(attachment.name.clone()) {
-                    return Err(TrialIoError::Mcap(format!(
-                        "MCAP contains multiple {} attachments",
-                        attachment.name
-                    )));
+                    return Err(TrialIoError::DuplicateAttachment {
+                        name: attachment.name.clone(),
+                    });
                 }
                 if attachment.media_type != FLATBUFFERS_MEDIA_TYPE {
-                    return Err(TrialIoError::Mcap(format!(
-                        "MCAP {DEVICE_ATTACHMENT_NAME} attachment has an unsupported media type"
-                    )));
+                    return Err(TrialIoError::UnsupportedAttachmentMediaType {
+                        name: attachment.name.clone(),
+                    });
                 }
                 device = Some(parse_device_attachment(&attachment.data)?);
             }
             COMPLETION_ATTACHMENT_NAME => {
                 if !seen_names.insert(attachment.name.clone()) {
-                    return Err(TrialIoError::Mcap(format!(
-                        "MCAP contains multiple {} attachments",
-                        attachment.name
-                    )));
+                    return Err(TrialIoError::DuplicateAttachment {
+                        name: attachment.name.clone(),
+                    });
                 }
                 if attachment.media_type != FLATBUFFERS_MEDIA_TYPE {
-                    return Err(TrialIoError::Mcap(format!(
-                        "MCAP {COMPLETION_ATTACHMENT_NAME} attachment has an unsupported media type"
-                    )));
+                    return Err(TrialIoError::UnsupportedAttachmentMediaType {
+                        name: attachment.name.clone(),
+                    });
                 }
                 completion_events = Some(parse_completion_attachment(&attachment.data)?);
             }
             CONFIGURATION_STATE_ATTACHMENT_NAME | DEVICE_CAPABILITIES_ATTACHMENT_NAME => {
                 if !seen_names.insert(attachment.name.clone()) {
-                    return Err(TrialIoError::Mcap(format!(
-                        "MCAP contains multiple {} attachments",
-                        attachment.name
-                    )));
+                    return Err(TrialIoError::DuplicateAttachment {
+                        name: attachment.name.clone(),
+                    });
                 }
                 if attachment.media_type != FLATBUFFERS_MEDIA_TYPE {
-                    return Err(TrialIoError::Mcap(format!(
-                        "MCAP {} attachment has an unsupported media type",
-                        attachment.name
-                    )));
+                    return Err(TrialIoError::UnsupportedAttachmentMediaType {
+                        name: attachment.name.clone(),
+                    });
                 }
                 validate_flatbuffer_attachment(&attachment.name, &attachment.data)?;
                 configuration_attached = true;
@@ -982,15 +1223,14 @@ fn read_metadata_map(
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>, TrialIoError> {
     let mut metadata = BTreeMap::new();
     for index in &summary.metadata_indexes {
-        let record = mcap::read::metadata(data, index).map_err(mcap_err)?;
+        let record = mcap::read::metadata(data, index)?;
         if metadata
             .insert(record.name.clone(), record.metadata)
             .is_some()
         {
-            return Err(TrialIoError::Mcap(format!(
-                "MCAP contains duplicate {} metadata",
-                record.name
-            )));
+            return Err(TrialIoError::DuplicateMetadata {
+                name: record.name,
+            });
         }
     }
     Ok(metadata)
@@ -1002,11 +1242,9 @@ fn parse_recording_context(
     let Some(fields) = metadata.get(CONTEXT_METADATA_NAME) else {
         return Ok(None);
     };
-    RecordingContext::from_metadata(fields)
+    RecordingContext::from_metadata_checked(fields)
         .map(Some)
-        .map_err(|error| {
-            TrialIoError::InvalidMeta(format!("invalid recording_context metadata: {error}"))
-        })
+        .map_err(|source| TrialIoError::RecordingContext { source })
 }
 
 fn validate_geometry_metadata(
@@ -1034,9 +1272,7 @@ fn validate_summary_statistics(summary: &mcap::Summary) -> Result<(), TrialIoErr
         || stats.schema_count as usize != summary.schemas.len()
         || stats.chunk_count as usize != summary.chunk_indexes.len()
     {
-        return Err(TrialIoError::Mcap(
-            "MCAP summary statistics disagree with its indexes".into(),
-        ));
+        return Err(TrialIoError::SummaryStatisticsMismatch);
     }
     Ok(())
 }
@@ -1053,19 +1289,28 @@ fn validate_metadata_geometry(
     ] {
         let Some(raw) = metadata.get(key) else {
             if required {
-                return Err(TrialIoError::InvalidMeta(format!(
-                    "{name} metadata is missing {key}"
-                )));
+                return Err(TrialIoError::MissingMetadataField {
+                    name: name.to_owned(),
+                    key: key.to_owned(),
+                });
             }
             continue;
         };
-        let parsed = raw.parse::<u32>().map_err(|error| {
-            TrialIoError::InvalidMeta(format!("{name} {key} is invalid: {error}"))
+        let parsed = raw.parse::<u32>().map_err(|source| {
+            TrialIoError::MetadataInvalidInteger {
+                name: name.to_owned(),
+                key: key.to_owned(),
+                value: raw.clone(),
+                source,
+            }
         })?;
         if parsed != expected {
-            return Err(TrialIoError::InvalidMeta(format!(
-                "{name} {key} {parsed} disagrees with device attachment {expected}"
-            )));
+            return Err(TrialIoError::MetadataGeometryMismatch {
+                name: name.to_owned(),
+                key,
+                declared: parsed,
+                expected,
+            });
         }
     }
     Ok(())
@@ -1075,13 +1320,19 @@ fn parse_required_metadata_u64(
     metadata: &BTreeMap<String, String>,
     key: &str,
 ) -> Result<u64, TrialIoError> {
-    let raw = metadata.get(key).ok_or_else(|| {
-        TrialIoError::InvalidMeta(format!(
-            "{RUN_STATS_METADATA_NAME} metadata is missing {key}"
-        ))
-    })?;
+    let raw = metadata
+        .get(key)
+        .ok_or_else(|| TrialIoError::MissingMetadataField {
+            name: RUN_STATS_METADATA_NAME.to_owned(),
+            key: key.to_owned(),
+        })?;
     raw.parse::<u64>()
-        .map_err(|error| TrialIoError::InvalidMeta(format!("{key} is invalid: {error}")))
+        .map_err(|source| TrialIoError::MetadataInvalidInteger {
+            name: RUN_STATS_METADATA_NAME.to_owned(),
+            key: key.to_owned(),
+            value: raw.clone(),
+            source,
+        })
 }
 
 fn validate_channels(
@@ -1093,51 +1344,55 @@ fn validate_channels(
     let mut by_id = HashMap::new();
     for channel in summary.channels.values() {
         let (topic, spec) = channel_spec(&channel.topic).ok_or_else(|| {
-            TrialIoError::Mcap(format!(
-                "MCAP channel topic {} is not supported",
-                channel.topic
-            ))
+            TrialIoError::UnsupportedChannel {
+                topic: channel.topic.clone(),
+            }
         })?;
         if !seen_topics.insert(channel.topic.clone()) {
-            return Err(TrialIoError::Mcap(format!(
-                "MCAP has multiple channels named {}",
-                channel.topic
-            )));
+            return Err(TrialIoError::DuplicateChannelTopic {
+                topic: channel.topic.clone(),
+            });
         }
         if channel.message_encoding != MESSAGE_ENCODING {
-            return Err(TrialIoError::Mcap(format!(
-                "channel {} uses message encoding {}, expected {MESSAGE_ENCODING}",
-                channel.topic, channel.message_encoding
-            )));
+            return Err(TrialIoError::UnsupportedChannelEncoding {
+                topic: channel.topic.clone(),
+                encoding: channel.message_encoding.clone(),
+            });
         }
         let schema = channel.schema.as_ref().ok_or_else(|| {
-            TrialIoError::Mcap(format!("channel {} has no schema", channel.topic))
+            TrialIoError::MissingChannelSchema {
+                topic: channel.topic.clone(),
+            }
         })?;
         if schema.name != spec.schema_name
             || schema.encoding != MESSAGE_ENCODING
             || schema.data.as_ref() != spec.schema
         {
-            return Err(TrialIoError::Mcap(format!(
-                "channel {} schema does not match {}/{MESSAGE_ENCODING}",
-                channel.topic, spec.schema_name
-            )));
+            return Err(TrialIoError::ChannelSchemaMismatch {
+                topic: channel.topic.clone(),
+                expected_schema: spec.schema_name,
+            });
         }
         for (key, expected) in [
             ("sensor_width", u32::from(geometry.width)),
             ("sensor_height", u32::from(geometry.height)),
         ] {
             if let Some(raw) = channel.metadata.get(key) {
-                let parsed = raw.parse::<u32>().map_err(|error| {
-                    TrialIoError::Mcap(format!(
-                        "channel {} {key} is invalid: {error}",
-                        channel.topic
-                    ))
+                let parsed = raw.parse::<u32>().map_err(|source| {
+                    TrialIoError::MetadataInvalidInteger {
+                        name: format!("channel {}", channel.topic),
+                        key: key.to_owned(),
+                        value: raw.clone(),
+                        source,
+                    }
                 })?;
                 if parsed != expected {
-                    return Err(TrialIoError::Mcap(format!(
-                        "channel {} {key} {parsed} disagrees with device attachment {expected}",
-                        channel.topic
-                    )));
+                    return Err(TrialIoError::MetadataGeometryMismatch {
+                        name: format!("channel {}", channel.topic),
+                        key,
+                        declared: parsed,
+                        expected,
+                    });
                 }
             }
         }
@@ -1151,10 +1406,9 @@ fn validate_channels(
         TrialTopic::Frames,
     ] {
         if !present_topics.contains(&required) {
-            return Err(TrialIoError::Mcap(format!(
-                "missing MCAP channel {}",
-                required.label()
-            )));
+            return Err(TrialIoError::MissingChannel {
+                topic: required.label(),
+            });
         }
     }
     Ok(by_id)
@@ -1163,23 +1417,22 @@ fn validate_channels(
 fn read_summary(data: &[u8]) -> Result<mcap::Summary, TrialIoError> {
     match mcap::Summary::read(data) {
         Ok(Some(summary)) => Ok(summary),
-        Ok(None) => Err(TrialIoError::Mcap(
-            "file has no summary section (unclosed recording?)".into(),
-        )),
-        Err(e) => Err(TrialIoError::Mcap(format!(
-            "summary unreadable ({e}); file may be an unclosed recording"
-        ))),
+        Ok(None) => Err(TrialIoError::MissingSummary),
+        Err(source) => Err(TrialIoError::MalformedSummary { source }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error;
 
-    fn tmp_path(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    fn tmp_path(name: &str) -> Result<(tempfile::TempDir, std::path::PathBuf), std::io::Error> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join(name);
-        (dir, path)
+        Ok((dir, path))
     }
 
     fn sample_meta() -> TrialMeta {
@@ -1201,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn pack_roundtrip_events_and_triggers() {
+    fn pack_roundtrip_events_and_triggers() -> TestResult {
         let evs: Vec<EventCd> = (0..5_u64)
             .map(|i| EventCd {
                 t_sensor_us: 1_000 + i * 37,
@@ -1210,8 +1463,8 @@ mod tests {
                 polarity: i % 2 == 0,
             })
             .collect();
-        let back = unpack_events(&pack_events(&evs).unwrap()).unwrap();
-        assert_eq!(back, evs);
+        let packed = pack_events(&evs)?;
+        assert_eq!(unpack_events(&packed)?, evs);
 
         let trg: Vec<TriggerEvent> = vec![
             TriggerEvent {
@@ -1225,11 +1478,13 @@ mod tests {
                 rising: false,
             },
         ];
-        assert_eq!(unpack_triggers(&pack_triggers(&trg).unwrap()).unwrap(), trg);
+        let packed = pack_triggers(&trg)?;
+        assert_eq!(unpack_triggers(&packed)?, trg);
+        Ok(())
     }
 
     #[test]
-    fn unpackers_reject_nonmonotonic_timestamps() {
+    fn unpackers_reject_nonmonotonic_timestamps() -> TestResult {
         let events = vec![
             EventCd {
                 t_sensor_us: 100,
@@ -1244,9 +1499,15 @@ mod tests {
                 polarity: false,
             },
         ];
-        let mut event_bytes = pack_events(&events).unwrap();
-        event_bytes[16..20].copy_from_slice(&10u32.to_le_bytes());
-        event_bytes[26..30].copy_from_slice(&0u32.to_le_bytes());
+        let mut event_bytes = pack_events(&events)?;
+        let offset_range = event_bytes
+            .get_mut(16..20)
+            .ok_or("event fixture offset range")?;
+        offset_range.copy_from_slice(&10_u32.to_le_bytes());
+        let second_offset = event_bytes
+            .get_mut(26..30)
+            .ok_or("event fixture second offset range")?;
+        second_offset.copy_from_slice(&0_u32.to_le_bytes());
         assert!(matches!(
             unpack_events(&event_bytes),
             Err(BatchError::NonMonotonicEvents)
@@ -1289,10 +1550,11 @@ mod tests {
             pack_rates(&rates),
             Err(BatchError::NonMonotonicRates)
         ));
+        Ok(())
     }
 
     #[test]
-    fn pack_rejects_garbage() {
+    fn pack_rejects_garbage() -> TestResult {
         assert!(matches!(
             unpack_events(b"nope"),
             Err(BatchError::Truncated { .. })
@@ -1309,10 +1571,11 @@ mod tests {
             unpack_snapshot(b"FRM1xxxx"),
             Err(BatchError::Truncated { .. })
         ));
+        Ok(())
     }
 
     #[test]
-    fn batch_bounds_match_native_record_limit() {
+    fn batch_bounds_match_native_record_limit() -> TestResult {
         let events: Vec<EventCd> = (0..=MAX_NATIVE_BATCH_EVENTS)
             .map(|i| EventCd {
                 t_sensor_us: i as u64,
@@ -1336,10 +1599,11 @@ mod tests {
             pack_rates(&[negative]),
             Err(BatchError::InvalidRate)
         ));
+        Ok(())
     }
 
     #[test]
-    fn rate_records_roundtrip() {
+    fn rate_records_roundtrip() -> TestResult {
         let samples = vec![
             RateRecord {
                 window_center_sensor_us: 5_000,
@@ -1356,63 +1620,68 @@ mod tests {
                 trig_rising_hz: 0.0,
             },
         ];
-        assert_eq!(
-            unpack_rates(&pack_rates(&samples).unwrap()).unwrap(),
-            samples
-        );
+        let packed = pack_rates(&samples)?;
+        assert_eq!(unpack_rates(&packed)?, samples);
+        Ok(())
     }
 
     #[test]
-    fn snapshot_frames_roundtrip_and_validate_size() {
+    fn snapshot_frames_roundtrip_and_validate_size() -> TestResult {
         let frame = SnapshotFrame {
             frame_center_sensor_us: 42_000,
             width: 4,
             height: 3,
             rgb8_row_major: vec![7; 4 * 3 * 3],
         };
-        let packed = pack_snapshot(&frame).unwrap();
-        assert_eq!(unpack_snapshot(&packed).unwrap(), frame);
+        let packed = pack_snapshot(&frame)?;
+        assert_eq!(unpack_snapshot(&packed)?, frame);
         let mut truncated = packed;
         truncated.pop();
-        assert!(unpack_snapshot(&truncated).is_err());
+        assert!(matches!(
+            unpack_snapshot(&truncated),
+            Err(BatchError::CountMismatch { .. })
+        ));
+        Ok(())
     }
 
     #[test]
-    fn trial_file_roundtrip_persists_derived_channels() {
-        let (dir, path) = tmp_path("derived.mcap");
+    fn trial_file_roundtrip_persists_derived_channels() -> TestResult {
+        let (dir, path) = tmp_path("derived.mcap")?;
         {
-            let mut w = TrialWriter::create(&path, &sample_meta()).unwrap();
+            let mut w = TrialWriter::create(&path, &sample_meta())?;
             w.write_rates(&[RateRecord {
                 window_center_sensor_us: 1_000,
                 total_hz: 100.0,
                 on_hz: 60.0,
                 off_hz: 40.0,
                 trig_rising_hz: 1.0,
-            }])
-            .unwrap();
+            }])?;
             w.write_snapshot(&SnapshotFrame {
                 frame_center_sensor_us: 1_000,
                 width: 2,
                 height: 2,
                 rgb8_row_major: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-            })
-            .unwrap();
-            w.finish("{}").unwrap();
+            })?;
+            w.finish("{}")?;
         }
-        let t = read_trial(&path).unwrap();
+        let t = read_trial(&path)?;
         assert_eq!(t.rates.len(), 1);
-        assert_eq!(t.rates[0].total_hz, 100.0);
+        assert_eq!(
+            t.rates.first().map(|rate| rate.total_hz),
+            Some(100.0)
+        );
         assert_eq!(t.snapshots.len(), 1);
-        assert_eq!(t.snapshots[0].width, 2);
+        assert_eq!(t.snapshots.first().map(|frame| frame.width), Some(2));
         drop(dir);
+        Ok(())
     }
 
     #[test]
-    fn trial_file_roundtrip_with_metadata() {
-        let (dir, path) = tmp_path("trial.mcap");
+    fn trial_file_roundtrip_with_metadata() -> TestResult {
+        let (dir, path) = tmp_path("trial.mcap")?;
         let meta = sample_meta();
         {
-            let mut w = TrialWriter::create(&path, &meta).unwrap();
+            let mut w = TrialWriter::create(&path, &meta)?;
             let evs: Vec<EventCd> = (0..3)
                 .map(|i| EventCd {
                     t_sensor_us: 500 + i,
@@ -1421,16 +1690,15 @@ mod tests {
                     polarity: true,
                 })
                 .collect();
-            w.write_events(&evs).unwrap();
+            w.write_events(&evs)?;
             w.write_triggers(&[TriggerEvent {
                 t_sensor_us: 501,
                 id: 0,
                 rising: true,
-            }])
-            .unwrap();
-            w.finish(r#"{"events_total":3}"#).unwrap();
+            }])?;
+            w.finish(r#"{"events_total":3}"#)?;
         }
-        let t = read_trial(&path).unwrap();
+        let t = read_trial(&path)?;
         assert_eq!(t.meta.trial_id, meta.trial_id);
         assert_eq!(t.meta.started_at_utc, meta.started_at_utc);
         assert_eq!(t.meta.source, meta.source);
@@ -1441,43 +1709,179 @@ mod tests {
             Some(SensorGeometry::EVK4)
         );
         assert_eq!(t.events.len(), 3);
-        assert_eq!(t.events[2].t_sensor_us, 502);
+        assert_eq!(t.events.get(2).map(|event| event.t_sensor_us), Some(502));
         assert_eq!(t.triggers.len(), 1);
         assert_eq!(t.stats_json.as_deref(), Some(r#"{"events_total":3}"#));
         drop(dir);
+        Ok(())
     }
 
     #[test]
-    fn crash_before_finish_still_yields_metadata_and_messages() {
-        let (dir, path) = tmp_path("partial.mcap");
+    fn crash_before_finish_still_yields_metadata_and_messages() -> TestResult {
+        let (dir, path) = tmp_path("partial.mcap")?;
         {
-            let mut w = TrialWriter::create(&path, &sample_meta()).unwrap();
+            let mut w = TrialWriter::create(&path, &sample_meta())?;
             w.write_events(&[EventCd {
                 t_sensor_us: 1,
                 x: 0,
                 y: 0,
                 polarity: true,
-            }])
-            .unwrap();
+            }])?;
         }
-        let t = read_trial(&path).unwrap();
+        let t = read_trial(&path)?;
         assert_eq!(t.meta.trial_id, "trial-x");
         assert_eq!(t.events.len(), 1);
         assert!(t.stats_json.is_none());
         drop(dir);
+        Ok(())
     }
 
     #[test]
-    fn truncated_file_reports_missing_summary() {
-        let (dir, path) = tmp_path("truncated.mcap");
-        std::fs::write(&path, b"\x89MCAP0\r\n\x1F").unwrap();
-        match read_trial(&path) {
-            Err(TrialIoError::Mcap(m)) => assert!(m.contains("summary")),
-            other => panic!(
-                "expected summary-missing error, got {:?}",
-                other.map(|t| t.events.len())
-            ),
-        }
+    fn truncated_file_reports_malformed_summary_with_source() -> TestResult {
+        let (dir, path) = tmp_path("truncated.mcap")?;
+        std::fs::write(&path, b"\x89MCAP0\r\n\x1F")?;
+        let error = match read_trial(&path) {
+            Ok(_) => return Err("truncated file must fail".into()),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("summary"));
+        assert!(matches!(&error, TrialIoError::MalformedSummary { .. }));
+        assert!(error.source().is_some());
         drop(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn output_and_metadata_failures_are_typed() -> TestResult {
+        let (dir, path) = tmp_path("existing.mcap")?;
+        std::fs::write(&path, b"existing")?;
+        let error = match TrialWriter::create(&path, &sample_meta()) {
+            Ok(_) => return Err("existing output must be rejected".into()),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            &error,
+            TrialIoError::OutputExists { path: existing } if existing == &path
+        ));
+
+        let invalid_meta = TrialMeta::new("", "2026-08-23T00:00:00Z");
+        let fresh = dir.path().join("invalid.mcap");
+        let error = match TrialWriter::create(&fresh, &invalid_meta) {
+            Ok(_) => return Err("invalid metadata must be rejected".into()),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            &error,
+            TrialIoError::InvalidMeta(evs_schema::MetaError::EmptyTrialId)
+        ));
+        assert!(error.source().is_some());
+
+        let bench = BTreeMap::from([
+            ("capture_id".into(), "fixture".into()),
+            ("started_at_utc".into(), "2026-08-23T00:00:00Z".into()),
+            ("schema_version".into(), "invalid".into()),
+        ]);
+        let device = super::metadata::DeviceIdentity {
+            name: "fixture".into(),
+            serial: "serial".into(),
+            geometry: SensorGeometry::EVK4,
+        };
+        let error = match super::metadata::trial_meta_from_native(&bench, None, &device) {
+            Ok(_) => return Err("invalid bench integer must fail".into()),
+            Err(error) => error,
+        };
+        let TrialIoError::MetadataInvalidInteger {
+            name,
+            key,
+            value,
+            source: parse_source,
+        } = &error
+        else {
+            return Err(format!("unexpected metadata error: {error}").into());
+        };
+        assert_eq!(name.as_str(), "bench");
+        assert_eq!(key.as_str(), "schema_version");
+        assert_eq!(value.as_str(), "invalid");
+        assert!(!parse_source.to_string().is_empty());
+        assert!(error.source().is_some());
+        drop(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn geometry_metadata_failures_are_typed() -> TestResult {
+        let missing = BTreeMap::new();
+        let error = validate_metadata_geometry(
+            &missing,
+            RUN_STATS_METADATA_NAME,
+            SensorGeometry::EVK4,
+            true,
+        )
+        .expect_err("required geometry metadata must fail");
+        let TrialIoError::MissingMetadataField { name, key } = &error else {
+            return Err(format!("unexpected geometry metadata error: {error}").into());
+        };
+        assert_eq!(name.as_str(), RUN_STATS_METADATA_NAME);
+        assert_eq!(key.as_str(), "sensor_width");
+
+        let mismatch = BTreeMap::from([
+            ("sensor_width".to_owned(), "10".to_owned()),
+            ("sensor_height".to_owned(), "720".to_owned()),
+        ]);
+        let error = validate_metadata_geometry(
+            &mismatch,
+            BENCH_METADATA_NAME,
+            SensorGeometry::EVK4,
+            false,
+        )
+        .expect_err("mismatched geometry metadata must fail");
+        let TrialIoError::MetadataGeometryMismatch {
+            name,
+            key,
+            declared,
+            expected,
+        } = &error
+        else {
+            return Err(format!("unexpected geometry metadata error: {error}").into());
+        };
+        assert_eq!(name.as_str(), BENCH_METADATA_NAME);
+        assert_eq!(*key, "sensor_width");
+        assert_eq!((*declared, *expected), (10, 1280));
+
+        let invalid = BTreeMap::from([
+            ("sensor_width".to_owned(), "wide".to_owned()),
+            ("sensor_height".to_owned(), "720".to_owned()),
+        ]);
+        let error = validate_metadata_geometry(
+            &invalid,
+            RUN_STATS_METADATA_NAME,
+            SensorGeometry::EVK4,
+            true,
+        )
+        .expect_err("invalid geometry metadata integer must fail");
+        let TrialIoError::MetadataInvalidInteger {
+            name,
+            key,
+            value,
+            ..
+        } = &error
+        else {
+            return Err(format!("unexpected geometry metadata error: {error}").into());
+        };
+        assert_eq!(name.as_str(), RUN_STATS_METADATA_NAME);
+        assert_eq!(key.as_str(), "sensor_width");
+        assert_eq!(value.as_str(), "wide");
+        assert!(error.source().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn clock_before_epoch_is_typed() -> TestResult {
+        let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        let elapsed = std::time::UNIX_EPOCH.duration_since(later);
+        let error = nanos_since_epoch(elapsed).expect_err("pre-epoch clock must fail");
+        assert!(matches!(&error, TrialIoError::Clock { .. }));
+        assert!(error.source().is_some());
+        Ok(())
     }
 }

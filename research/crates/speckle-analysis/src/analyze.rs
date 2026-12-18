@@ -205,7 +205,7 @@ pub struct AnalyzeOutput {
     pub svg_cusum_sweep: String,
 }
 
-pub fn run(args: &AnalyzeArgs) -> Result<()> {
+pub(crate) fn run(args: &AnalyzeArgs) -> Result<()> {
     let want_bundle = args.html.is_some();
     let out = analyze_capture(args, want_bundle)?;
     if let Some(html_path) = &args.html {
@@ -229,11 +229,11 @@ pub struct RrdTarget<'a> {
     pub prefix: &'a str,
 }
 
-pub fn analyze_capture(args: &AnalyzeArgs, build_in_memory: bool) -> Result<AnalyzeOutput> {
+pub(crate) fn analyze_capture(args: &AnalyzeArgs, build_in_memory: bool) -> Result<AnalyzeOutput> {
     analyze_capture_into(args, build_in_memory, None)
 }
 
-pub fn analyze_capture_into(
+pub(crate) fn analyze_capture_into(
     args: &AnalyzeArgs,
     build_in_memory: bool,
     rrd_target: Option<RrdTarget<'_>>,

@@ -357,8 +357,9 @@ impl Evt3Decoder {
         if sensor_time_us == 0 || sensor_time_us > MAX_EVT3_SENSOR_TIME_US {
             return Err(Evt3DecodeError::SensorClockOutOfRange { sensor_time_us });
         }
-        let overflows = u32::try_from(sensor_time_us >> 24)
-            .map_err(|_| Evt3DecodeError::SensorClockOutOfRange { sensor_time_us })?;
+        let Ok(overflows) = u32::try_from(sensor_time_us >> 24) else {
+            return Err(Evt3DecodeError::SensorClockOutOfRange { sensor_time_us });
+        };
         self.adapter = evt3::Adapter::from_dimensions_and_state(
             self.width,
             self.height,

@@ -46,7 +46,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn remove_if_temporary(input: &Path, output: &Path) {
-    if output != input {
-        let _ = fs::remove_file(output);
+    if output != input
+        && let Err(error) = fs::remove_file(output)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "cannot remove temporary replay index {}: {error}",
+            output.display()
+        );
     }
 }

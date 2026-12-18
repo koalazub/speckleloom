@@ -168,7 +168,7 @@ impl ObservationWriter {
                     }
                 } else {
                     if self.coverage.contains(event.t_us) {
-                        let _ = self.roi_session.receive_event(&self.rec, event)?;
+                        self.roi_session.receive_event(&self.rec, event)?;
                     }
                     if self.coverage.contains(event.t_us)
                         && index.is_multiple_of(self.coverage.stride)

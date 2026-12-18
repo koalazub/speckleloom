@@ -91,6 +91,8 @@ pub struct RateMeter {
 pub enum DspError {
     #[error("timestamp moved backwards from {last_us} to {next_us}")]
     BackwardsTimestamp { last_us: u64, next_us: u64 },
+    #[error("activity plane index {index} exceeds plane length {len}")]
+    PixelIndexOutOfRange { index: usize, len: usize },
 }
 
 const MAX_CATCHUP_WINDOWS: u32 = 10_000;
@@ -216,10 +218,20 @@ impl ActivityMapper {
         }
         let idx = e.y as usize * self.geometry.width as usize + e.x as usize;
         if e.polarity {
-            bump(&mut self.on_plane[idx]);
+            let len = self.on_plane.len();
+            let cell = self
+                .on_plane
+                .get_mut(idx)
+                .ok_or(DspError::PixelIndexOutOfRange { index: idx, len })?;
+            bump(cell);
             self.on_count += 1;
         } else {
-            bump(&mut self.off_plane[idx]);
+            let len = self.off_plane.len();
+            let cell = self
+                .off_plane
+                .get_mut(idx)
+                .ok_or(DspError::PixelIndexOutOfRange { index: idx, len })?;
+            bump(cell);
             self.off_count += 1;
         }
         Ok(())
@@ -263,12 +275,11 @@ impl ActivityMapper {
     fn take_frame(&mut self) -> ActivityFrame {
         let n = self.geometry.pixel_count();
         let mut rgb8_row_major = vec![0u8; n * 3];
-        for i in 0..n {
-            let r = self.on_plane[i];
-            let b = self.off_plane[i];
-            rgb8_row_major[i * 3] = r;
-            rgb8_row_major[i * 3 + 1] = r.min(b);
-            rgb8_row_major[i * 3 + 2] = b;
+        for (pixel, (&on, &off)) in rgb8_row_major
+            .chunks_exact_mut(3)
+            .zip(self.on_plane.iter().zip(self.off_plane.iter()))
+        {
+            pixel.copy_from_slice(&[on, on.min(off), off]);
         }
         let f = ActivityFrame {
             frame_center_sensor_us: self.clock.window_start_us() + self.frame_us / 2,
@@ -356,6 +367,8 @@ impl SpaceTimeWindow {
 mod tests {
     use super::*;
 
+    type TestResult = Result<(), DspError>;
+
     const GEO: SensorGeometry = SensorGeometry {
         width: 4,
         height: 4,
@@ -371,36 +384,48 @@ mod tests {
     }
 
     #[test]
-    fn rates_over_two_windows() {
+    fn rates_over_two_windows() -> TestResult {
         let mut m = RateMeter::new(1_000);
         for i in 0..10 {
-            m.push_event(&ev(i as u64 * 50, 0, 0, true)).unwrap();
+            m.push_event(&ev(i as u64 * 50, 0, 0, true))?;
         }
-        m.push_event(&ev(900, 0, 0, false)).unwrap();
-        let s1 = m.advance_to(999).unwrap();
+        m.push_event(&ev(900, 0, 0, false))?;
+        let s1 = m.advance_to(999)?;
         assert!(s1.is_empty(), "window not yet complete");
-        m.push_event(&ev(1000, 0, 0, false)).unwrap();
-        let samples = m.advance_to(1_500).unwrap();
+        m.push_event(&ev(1000, 0, 0, false))?;
+        let samples = m.advance_to(1_500)?;
         assert_eq!(samples.len(), 1);
-        assert!((samples[0].on_hz - 10_000.0).abs() < 1e-6);
-        assert!((samples[0].off_hz - 1_000.0).abs() < 1e-6);
-        assert_eq!(samples[0].window_center_sensor_us, 500);
+        let sample = samples.first().expect("rate sample");
+        assert!((sample.on_hz - 10_000.0).abs() < 1e-6);
+        assert!((sample.off_hz - 1_000.0).abs() < 1e-6);
+        assert_eq!(sample.window_center_sensor_us, 500);
+        Ok(())
     }
 
     #[test]
-    fn backwards_timestamp_is_rejected() {
+    fn backwards_timestamp_is_rejected() -> TestResult {
         let mut m = RateMeter::new(1_000);
-        m.push_event(&ev(100, 0, 0, true)).unwrap();
-        assert!(m.push_event(&ev(99, 0, 0, false)).is_err());
-        assert!(m.advance_to(100).is_ok());
+        m.push_event(&ev(100, 0, 0, true))?;
+        let error = m
+            .push_event(&ev(99, 0, 0, false))
+            .expect_err("backwards timestamp must fail");
+        assert!(matches!(
+            error,
+            DspError::BackwardsTimestamp {
+                last_us: 100,
+                next_us: 99
+            }
+        ));
+        m.advance_to(100)?;
+        Ok(())
     }
 
     #[test]
-    fn window_clock_starts_aligns_and_rejects_backwards_time() {
+    fn window_clock_starts_aligns_and_rejects_backwards_time() -> TestResult {
         let mut clock = WindowClock::Unstarted;
-        assert_eq!(clock.absorb(1_500, 1_000).unwrap(), AbsorbOutcome::Started);
+        assert_eq!(clock.absorb(1_500, 1_000)?, AbsorbOutcome::Started);
         assert_eq!(clock.window_start_us(), 1_000);
-        assert_eq!(clock.absorb(1_500, 1_000).unwrap(), AbsorbOutcome::Running);
+        assert_eq!(clock.absorb(1_500, 1_000)?, AbsorbOutcome::Running);
         assert!(matches!(
             clock.absorb(1_499, 1_000),
             Err(DspError::BackwardsTimestamp {
@@ -412,87 +437,88 @@ mod tests {
         assert_eq!(clock.window_start_us(), 2_000);
         clock.resync(5_750, 1_000);
         assert_eq!(clock.window_start_us(), 5_000);
+        Ok(())
     }
 
     #[test]
-    fn gap_zero_fills_then_resyncs() {
+    fn gap_zero_fills_then_resyncs() -> TestResult {
         let mut m = RateMeter::new(1_000);
-        m.push_event(&ev(0, 0, 0, true)).unwrap();
-        let s = m.advance_to(60_000_000).unwrap();
+        m.push_event(&ev(0, 0, 0, true))?;
+        let s = m.advance_to(60_000_000)?;
         assert!(s.is_empty(), "catch-up guard discards the stale backlog");
-        m.push_event(&ev(60_000_000 + 500, 1, 1, false)).unwrap();
-        let s2 = m.advance_to(60_001_000).unwrap();
+        m.push_event(&ev(60_000_000 + 500, 1, 1, false))?;
+        let s2 = m.advance_to(60_001_000)?;
         assert_eq!(s2.len(), 1);
-        assert!(s2[0].total_hz > 0.0);
+        let sample = s2.first().expect("rate sample after resync");
+        assert!(sample.total_hz > 0.0);
+        Ok(())
     }
 
     #[test]
-    fn activity_frame_pixel_colouring() {
+    fn activity_frame_pixel_colouring() -> TestResult {
         let mut a = ActivityMapper::new(GEO, 1_000);
-        a.push_event(&ev(0, 1, 2, true)).unwrap();
-        a.push_event(&ev(10, 1, 2, true)).unwrap();
-        a.push_event(&ev(20, 1, 2, false)).unwrap();
-        a.push_event(&ev(30, 3, 0, false)).unwrap();
-        let f = a.advance_to(1_000).unwrap();
+        a.push_event(&ev(0, 1, 2, true))?;
+        a.push_event(&ev(10, 1, 2, true))?;
+        a.push_event(&ev(20, 1, 2, false))?;
+        a.push_event(&ev(30, 3, 0, false))?;
+        let f = a.advance_to(1_000)?;
         assert_eq!(f.len(), 1);
-        let fr = &f[0];
+        let fr = f.first().expect("activity frame");
         assert_eq!(fr.on_count, 2);
         assert_eq!(fr.off_count, 2);
-        let idx = |x: usize, y: usize| (y * 4 + x) * 3;
-        assert_eq!(
-            (
-                fr.rgb8_row_major[idx(1, 2)],
-                fr.rgb8_row_major[idx(1, 2) + 1],
-                fr.rgb8_row_major[idx(1, 2) + 2]
-            ),
-            (2, 1, 1)
-        );
-        assert_eq!(
-            (
-                fr.rgb8_row_major[idx(3, 0)],
-                fr.rgb8_row_major[idx(3, 0) + 1],
-                fr.rgb8_row_major[idx(3, 0) + 2]
-            ),
-            (0, 0, 1)
-        );
-        assert_eq!(
-            (
-                fr.rgb8_row_major[idx(0, 0)],
-                fr.rgb8_row_major[idx(0, 0) + 1],
-                fr.rgb8_row_major[idx(0, 0) + 2]
-            ),
-            (0, 0, 0)
-        );
+        let pixel = |x: usize, y: usize| -> &[u8] {
+            let index = (y * 4 + x) * 3;
+            fr.rgb8_row_major
+                .get(index..index + 3)
+                .expect("pixel slice")
+        };
+        assert_eq!(pixel(1, 2), &[2_u8, 1, 1][..]);
+        assert_eq!(pixel(3, 0), &[0_u8, 0, 1][..]);
+        assert_eq!(pixel(0, 0), &[0_u8, 0, 0][..]);
+        Ok(())
     }
 
     #[test]
-    fn triggers_counted_in_rate() {
+    fn activity_plane_index_failure_is_typed() -> TestResult {
+        let mut mapper = ActivityMapper::new(GEO, 1_000);
+        mapper.on_plane.truncate(1);
+        let error = mapper
+            .push_event(&ev(0, 2, 0, true))
+            .expect_err("truncated activity plane must fail");
+        assert!(matches!(
+            error,
+            DspError::PixelIndexOutOfRange { index: 2, len: 1 }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn triggers_counted_in_rate() -> TestResult {
         let mut m = RateMeter::new(1_000_000);
         m.push_trigger(&TriggerEvent {
             t_sensor_us: 5,
             id: 0,
             rising: true,
-        })
-        .unwrap();
+        })?;
         m.push_trigger(&TriggerEvent {
             t_sensor_us: 9,
             id: 0,
             rising: false,
-        })
-        .unwrap();
+        })?;
         m.push_trigger(&TriggerEvent {
             t_sensor_us: 11,
             id: 0,
             rising: true,
-        })
-        .unwrap();
-        let s = m.advance_to(1_000_000).unwrap();
+        })?;
+        let s = m.advance_to(1_000_000)?;
         assert_eq!(s.len(), 1);
-        assert!((s[0].trig_rising_hz - 2.0).abs() < 1e-9);
+        let sample = s.first().expect("rate sample");
+        assert!((sample.trig_rising_hz - 2.0).abs() < 1e-9);
+        Ok(())
     }
 
     #[test]
-    fn space_time_window_expires_old_events_and_maps_axes() {
+    fn space_time_window_expires_old_events_and_maps_axes() -> TestResult {
         let mut w = SpaceTimeWindow::new(1_000_000, 100);
         w.push(&ev(0, 1, 1, true));
         w.push(&ev(500_000, 2, 2, false));
@@ -502,25 +528,27 @@ mod tests {
         assert_eq!(w.len(), 3, "only events older than the window expire");
         let pts = w.drain();
         assert_eq!(pts.len(), 3);
-        let newest = pts.last().unwrap();
+        let newest = pts.last().expect("newest window point");
         assert_eq!(newest.x_px, 4.0);
         assert!((newest.t_rel_ms - 700.0).abs() < 0.5);
-        let oldest = pts.first().unwrap();
+        let oldest = pts.first().expect("oldest window point");
         assert_eq!(oldest.x_px, 2.0);
         assert_eq!(oldest.t_rel_ms, 0.0);
-        assert!(pts[1].polarity);
+        assert!(pts.get(1).is_some_and(|point| point.polarity));
+        Ok(())
     }
 
     #[test]
-    fn space_time_window_capacity_drops_oldest() {
+    fn space_time_window_capacity_drops_oldest() -> TestResult {
         let mut w = SpaceTimeWindow::new(10_000_000, 3);
         for i in 0..6u64 {
             w.push(&ev(i * 100, i as u16, 0, true));
         }
         assert_eq!(w.len(), 3);
         let pts = w.drain();
-        assert_eq!(pts[0].x_px as u64, 3);
-        assert_eq!(pts[2].x_px as u64, 5);
+        assert_eq!(pts.first().map(|point| point.x_px as u64), Some(3));
+        assert_eq!(pts.get(2).map(|point| point.x_px as u64), Some(5));
+        Ok(())
     }
 
     #[test]

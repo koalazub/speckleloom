@@ -1,3 +1,5 @@
+#[macro_use]
+mod render;
 mod analyze;
 mod analyze_viz;
 mod cli;

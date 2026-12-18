@@ -48,17 +48,17 @@ impl VisualClock {
                 let relative = time_us.checked_sub(origin_us).ok_or_else(|| {
                     "visualization timestamp precedes the analysis origin".to_string()
                 })?;
-                let sequence = i64::try_from(relative).map_err(|_| {
+                let sequence = i64::try_from(relative).map_err(|error| {
                     format!(
-                        "visualization relative time {relative} µs exceeds the pinned Rerun sequence range"
+                        "visualization relative time {relative} µs exceeds the pinned Rerun sequence range: {error}"
                     )
                 })?;
                 rec.set_time_sequence(name, sequence);
             }
             Self::SensorMicros { sequence, duration } => {
-                let time = i64::try_from(time_us).map_err(|_| {
+                let time = i64::try_from(time_us).map_err(|error| {
                     format!(
-                        "visualization sensor time {time_us} µs exceeds the pinned Rerun sequence range"
+                        "visualization sensor time {time_us} µs exceeds the pinned Rerun sequence range: {error}"
                     )
                 })?;
                 rec.set_time_sequence(sequence, time);

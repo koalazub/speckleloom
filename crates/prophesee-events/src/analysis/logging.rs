@@ -45,8 +45,10 @@ pub(super) fn relative_time(origin_us: u64, sensor_time_us: u64) -> Result<i64, 
     let relative = sensor_time_us
         .checked_sub(origin_us)
         .ok_or_else(|| "sensor timestamp precedes the exact recording origin".to_string())?;
-    i64::try_from(relative).map_err(|_| {
-        format!("relative viewer time {relative} µs exceeds the pinned Rerun sequence range")
+    i64::try_from(relative).map_err(|error| {
+        format!(
+            "relative viewer time {relative} µs exceeds the pinned Rerun sequence range: {error}"
+        )
     })
 }
 

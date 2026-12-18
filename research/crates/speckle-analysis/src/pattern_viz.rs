@@ -258,7 +258,7 @@ pub fn build_pattern_bundle(input: &PatternVizInput<'_>) -> Option<PatternBundle
     })
 }
 
-pub fn write_pattern_svgs(out_dir: &Path, input: &PatternVizInput<'_>) -> Result<()> {
+pub(crate) fn write_pattern_svgs(out_dir: &Path, input: &PatternVizInput<'_>) -> Result<()> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("creating SVG directory {}", out_dir.display()))?;
     let Some(bundle) = build_pattern_bundle(input) else {

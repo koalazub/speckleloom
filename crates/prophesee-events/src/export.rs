@@ -42,8 +42,10 @@ impl OutputDirectory {
             Ok(())
         })();
         if let Err(error) = result {
-            let _ = fs::remove_dir_all(path);
-            return Err(error);
+            return Err(match fs::remove_dir_all(path) {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; cannot remove incomplete export directory: {cleanup}"),
+            });
         }
         Ok(Self {
             path: path.to_path_buf(),
@@ -68,8 +70,14 @@ impl OutputDirectory {
 
 impl Drop for OutputDirectory {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_dir_all(&self.path);
+        if !self.committed
+            && let Err(error) = fs::remove_dir_all(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "prophesee-events: cannot remove incomplete export directory {}: {error}",
+                self.path.display()
+            );
         }
     }
 }

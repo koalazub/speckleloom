@@ -193,7 +193,7 @@ pub struct SweepReport {
     pub tolerance_breakdown_ratio: Option<f64>,
 }
 
-pub fn run(args: &SweepArgs) -> Result<()> {
+pub(crate) fn run(args: &SweepArgs) -> Result<()> {
     if args.print_template {
         println!("{}", manifest_template_json());
         return Ok(());
@@ -289,7 +289,7 @@ pub fn run(args: &SweepArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn evaluate_manifest(
+pub(crate) fn evaluate_manifest(
     manifest: &SweepManifest,
     base_dir: &Path,
     snr_threshold: f64,

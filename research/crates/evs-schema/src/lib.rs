@@ -177,12 +177,10 @@ impl TrialMeta {
 
     pub fn validate(&self) -> Result<(), MetaError> {
         if self.trial_id.trim().is_empty() {
-            return Err(MetaError::Invalid("trial_id must be non-empty"));
+            return Err(MetaError::EmptyTrialId);
         }
         if !is_rfc3339ish(&self.started_at_utc) {
-            return Err(MetaError::Invalid(
-                "started_at_utc must look like RFC3339 UTC (e.g. 2026-08-23T14:15:30Z)",
-            ));
+            return Err(MetaError::InvalidStartedAtUtc);
         }
         if self.schema_version != SCHEMA_VERSION {
             return Err(MetaError::VersionMismatch {
@@ -196,30 +194,55 @@ impl TrialMeta {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MetaError {
-    #[error("invalid trial metadata: {0}")]
-    Invalid(&'static str),
+    #[error("invalid trial metadata: trial_id must be non-empty")]
+    EmptyTrialId,
+    #[error("invalid trial metadata: started_at_utc must look like RFC3339 UTC (e.g. 2026-08-23T14:15:30Z)")]
+    InvalidStartedAtUtc,
     #[error("schema version mismatch: found {found}, this build expects {expected}")]
     VersionMismatch { found: u32, expected: u32 },
 }
 
 fn is_rfc3339ish(s: &str) -> bool {
     let b = s.as_bytes();
-    if b.len() < 20 {
+    let [
+        y0,
+        y1,
+        y2,
+        y3,
+        dash1,
+        m0,
+        m1,
+        dash2,
+        d0,
+        d1,
+        t,
+        h0,
+        h1,
+        colon1,
+        mi0,
+        mi1,
+        colon2,
+        s0,
+        s1,
+        zone,
+        ..
+    ] = b
+    else {
         return false;
-    }
-    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
-    let dashes = [4, 7].iter().all(|&i| b[i] == b'-');
-    let colons = [13, 16].iter().all(|&i| b[i] == b':');
-    dashes
-        && colons
-        && b[10] == b'T'
-        && digits(0..4)
-        && digits(5..7)
-        && digits(8..10)
-        && digits(11..13)
-        && digits(14..16)
-        && digits(17..19)
-        && (b[19] == b'Z' || b[19] == b'.' || b[19] == b'+' || b[19] == b'-')
+    };
+    let digits = |bytes: &[u8]| bytes.iter().all(u8::is_ascii_digit);
+    *dash1 == b'-'
+        && *dash2 == b'-'
+        && *colon1 == b':'
+        && *colon2 == b':'
+        && *t == b'T'
+        && (*zone == b'Z' || *zone == b'.' || *zone == b'+' || *zone == b'-')
+        && digits(&[*y0, *y1, *y2, *y3])
+        && digits(&[*m0, *m1])
+        && digits(&[*d0, *d1])
+        && digits(&[*h0, *h1])
+        && digits(&[*mi0, *mi1])
+        && digits(&[*s0, *s1])
 }
 
 #[cfg(test)]
@@ -255,44 +278,57 @@ mod tests {
     }
 
     #[test]
-    fn validates_metadata_and_rejects_blank_trial_id() {
-        assert!(good_meta().validate().is_ok());
+    fn validates_metadata_and_rejects_blank_trial_id() -> Result<(), Box<dyn std::error::Error>> {
+        good_meta().validate()?;
         for trial_id in ["", "  \t"] {
             let mut meta = good_meta();
             meta.trial_id = trial_id.into();
-            assert!(matches!(
-                meta.validate(),
-                Err(MetaError::Invalid("trial_id must be non-empty"))
-            ));
+            assert!(matches!(meta.validate(), Err(MetaError::EmptyTrialId)));
         }
+        Ok(())
     }
 
     #[test]
-    fn rejects_bad_timestamp() {
+    fn rejects_bad_timestamp() -> Result<(), Box<dyn std::error::Error>> {
         let mut m = good_meta();
         m.started_at_utc = "yesterday-ish".into();
         assert!(matches!(
             m.validate(),
-            Err(MetaError::Invalid(
-                "started_at_utc must look like RFC3339 UTC (e.g. 2026-08-23T14:15:30Z)"
-            ))
+            Err(MetaError::InvalidStartedAtUtc)
         ));
+        Ok(())
     }
 
     #[test]
-    fn serde_wire_names_are_stable() {
+    fn rejects_schema_version_mismatch() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = good_meta();
+        m.schema_version = SCHEMA_VERSION + 1;
+        let error = m.validate().expect_err("version mismatch must fail");
+        assert!(matches!(
+            error,
+            MetaError::VersionMismatch {
+                found,
+                expected
+            } if found == SCHEMA_VERSION + 1 && expected == SCHEMA_VERSION
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn serde_wire_names_are_stable() -> Result<(), Box<dyn std::error::Error>> {
         for (reference, expected) in [
             (ReferenceChannel::ExternalTrigger, "\"external-trigger\""),
             (ReferenceChannel::CorrelationProxy, "\"correlation-proxy\""),
             (ReferenceChannel::DenseFrames, "\"dense-frames\""),
         ] {
-            assert_eq!(serde_json::to_string(&reference).unwrap(), expected);
+            assert_eq!(serde_json::to_string(&reference)?, expected);
         }
         for (mode, expected) in [
             (LoadingMode::Pressure, "\"pressure\""),
             (LoadingMode::Shear, "\"shear\""),
         ] {
-            assert_eq!(serde_json::to_string(&mode).unwrap(), expected);
+            assert_eq!(serde_json::to_string(&mode)?, expected);
         }
+        Ok(())
     }
 }

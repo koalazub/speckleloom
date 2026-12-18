@@ -49,7 +49,7 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub fn write_analysis_svgs(out_dir: &Path, input: &SvgBundleInput<'_>) -> Result<()> {
+pub(crate) fn write_analysis_svgs(out_dir: &Path, input: &SvgBundleInput<'_>) -> Result<()> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("creating SVG directory {}", out_dir.display()))?;
     fs::write(out_dir.join("speckle-g2.svg"), render_g2_svg(input))
@@ -1069,7 +1069,7 @@ pub struct AnalysisRrdInput<'a> {
     pub coinc_alarms: &'a [CusumAlarm],
 }
 
-pub fn write_analysis_rrd(rrd_path: &Path, input: AnalysisRrdInput<'_>) -> Result<()> {
+pub(crate) fn write_analysis_rrd(rrd_path: &Path, input: AnalysisRrdInput<'_>) -> Result<()> {
     if let Some(parent) = rrd_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1084,7 +1084,7 @@ pub fn write_analysis_rrd(rrd_path: &Path, input: AnalysisRrdInput<'_>) -> Resul
     Ok(())
 }
 
-pub fn write_analysis_rrd_into(
+pub(crate) fn write_analysis_rrd_into(
     rec: &RecordingStream,
     prefix: &str,
     input: AnalysisRrdInput<'_>,
@@ -1101,11 +1101,11 @@ pub fn write_analysis_rrd_into(
     let scale_px = 4usize;
     let img_w = (geometry.width as usize).div_ceil(scale_px);
     let img_h = (geometry.height as usize).div_ceil(scale_px);
-    let _ = rec.log_static(
+    rec.log_static(
         rrd_entity(prefix, "sensor/bounds"),
         &Boxes2D::from_mins_and_sizes([(0.0f32, 0.0f32)], [(img_w as f32, img_h as f32)])
             .with_colors([Color::from_rgb(148, 163, 184)]),
-    );
+    )?;
 
     let Some(first) = events.first() else {
         return Ok(());
@@ -1190,10 +1190,10 @@ pub fn write_analysis_rrd_into(
     for &anc in anchors_us {
         let rel_ns = (anc.saturating_sub(t0).saturating_mul(1_000)).min(i64::MAX as u64) as i64;
         rec.set_time("sensor_s", TimeCell::from_duration_nanos(rel_ns));
-        let _ = rec.log(
+        rec.log(
             rrd_entity(prefix, "triggers/anchor"),
             &Scalars::new([1.0f64]),
-        );
+        )?;
     }
 
     let manifold_cols = MANIFOLD_COLUMNS;
@@ -1218,7 +1218,7 @@ pub fn write_analysis_rrd_into(
             })
         })
         .collect::<Vec<_>>();
-    let _ = rec.log_static(
+    rec.log_static(
         rrd_entity(prefix, "manifold/reference"),
         &Mesh3D::new(reference_positions)
             .with_triangle_indices(manifold_triangles.iter().copied())
@@ -1226,13 +1226,13 @@ pub fn write_analysis_rrd_into(
                 Color::from_rgb(70, 80, 95),
                 manifold_cols * manifold_rows,
             )),
-    );
-    let _ = rec.log_static(
+    )?;
+    rec.log_static(
         rrd_entity(prefix, "manifold/info"),
         &TextLog::new(format!(
             "Descriptive Gaussian activity manifold over a {manifold_cols}×{manifold_rows} cell grid. Height is log-scaled Gaussian-smoothed event count in arbitrary units (a.u.); color is ON/OFF polarity balance (orange ON, cyan OFF). It is not calibrated force, displacement, contact or a tactile mechanism; the source MCAP remains authoritative."
         )),
-    );
+    )?;
 
     let mut ev_cursor = 0usize;
     let mut frame_on = vec![0u16; img_w * img_h];
@@ -1270,40 +1270,40 @@ pub fn write_analysis_rrd_into(
             ((bi as u64 * bin_us + bin_us / 2).saturating_mul(1_000)).min(i64::MAX as u64) as i64;
         rec.set_time("sensor_s", TimeCell::from_duration_nanos(rel_ns));
 
-        let _ = rec.log(
+        rec.log(
             rrd_entity(prefix, "rates/total_mevs"),
             &Scalars::new([f64::from(tot_cnt[bi]) * 1e-4]),
-        );
-        let _ = rec.log(
+        )?;
+        rec.log(
             rrd_entity(prefix, "rates/on_mevs"),
             &Scalars::new([f64::from(on_cnt[bi]) * 1e-4]),
-        );
-        let _ = rec.log(
+        )?;
+        rec.log(
             rrd_entity(prefix, "rates/off_mevs"),
             &Scalars::new([f64::from(off_cnt[bi]) * 1e-4]),
-        );
+        )?;
         let trans = u64::from(same_cnt[bi]) + u64::from(opp_cnt[bi]);
         let p_same = if trans >= 10 {
             f64::from(same_cnt[bi]) / trans as f64
         } else {
             0.0
         };
-        let _ = rec.log(
+        rec.log(
             rrd_entity(prefix, "rates/same_pol_frac"),
             &Scalars::new([p_same]),
-        );
-        let _ = rec.log(
+        )?;
+        rec.log(
             rrd_entity(prefix, "detectors/plain_cusum_per_10ms"),
             &Scalars::new([f64::from(plain_bins[bi])]),
-        );
-        let _ = rec.log(
+        )?;
+        rec.log(
             rrd_entity(prefix, "detectors/pol_ucb_per_10ms"),
             &Scalars::new([pol_pts[bi].len() as f64]),
-        );
-        let _ = rec.log(
+        )?;
+        rec.log(
             rrd_entity(prefix, "detectors/coincidence_per_10ms"),
             &Scalars::new([coinc_pts[bi].len() as f64]),
-        );
+        )?;
 
         let manifold = manifold_frame(
             &manifold_on,
@@ -1314,12 +1314,12 @@ pub fn write_analysis_rrd_into(
             manifold_cell_height,
             &manifold_kernel,
         );
-        let _ = rec.log(
+        rec.log(
             rrd_entity(prefix, "manifold/surface"),
             &Mesh3D::new(manifold.positions)
                 .with_triangle_indices(manifold.triangles)
                 .with_vertex_colors(manifold.colors),
-        );
+        )?;
         for (suffix, value) in [
             ("manifold/metrics/peak_au", f64::from(manifold.peak_au)),
             ("manifold/metrics/rms_au", f64::from(manifold.rms_au)),
@@ -1341,7 +1341,7 @@ pub fn write_analysis_rrd_into(
             ),
             ("manifold/metrics/balance", f64::from(manifold.balance)),
         ] {
-            let _ = rec.log(rrd_entity(prefix, suffix), &Scalars::new([value]));
+            rec.log(rrd_entity(prefix, suffix), &Scalars::new([value]))?;
         }
 
         {
@@ -1362,26 +1362,26 @@ pub fn write_analysis_rrd_into(
                     frame_rgb[i * 3 + 2] = ((238.0 * ow + 60.0 * fw) * g).min(255.0) as u8;
                 }
             }
-            let _ = rec.log(
+            rec.log(
                 rrd_entity(prefix, "sensor/activity"),
                 &Image::from_rgb24(frame_rgb.clone(), [img_w as u32, img_h as u32]),
-            );
+            )?;
             frame_on.fill(0);
             frame_off.fill(0);
         }
 
-        let _ = rec.log(
+        rec.log(
             rrd_entity(prefix, "sensor/pol_ucb_alarms"),
             &Points2D::new(pol_pts[bi].iter().copied())
                 .with_colors([Color::from_rgb(16, 185, 129)])
                 .with_radii([1.5]),
-        );
-        let _ = rec.log(
+        )?;
+        rec.log(
             rrd_entity(prefix, "sensor/coincidence_alarms"),
             &Points2D::new(coinc_pts[bi].iter().copied())
                 .with_colors([Color::from_rgb(250, 204, 21)])
                 .with_radii([1.2]),
-        );
+        )?;
     }
 
     Ok(())

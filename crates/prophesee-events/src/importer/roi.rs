@@ -581,7 +581,7 @@ impl RoiKymograph {
         triggers: &[NativeTrigger],
     ) -> Result<(), String> {
         let time_cols = u32::try_from(self.bins)
-            .map_err(|_| "ROI kymograph time bins exceed u32.".to_owned())?;
+            .map_err(|error| format!("ROI kymograph time bins exceed u32: {error}"))?;
         let x_rgb = Self::render_polarity_rgb(&self.x_on, &self.x_off);
         let y_rgb = Self::render_polarity_rgb(&self.y_on, &self.y_off);
         rec.log_static(
@@ -703,7 +703,7 @@ impl RoiRateAccumulator {
 
     fn publish(&self, rec: &RecordingStream, time_us: u64, closed: bool) -> Result<(), String> {
         let micros = i64::try_from(time_us)
-            .map_err(|_| "ROI rate time exceeds integer timeline.".to_owned())?;
+            .map_err(|error| format!("ROI rate time exceeds integer timeline: {error}"))?;
         micros
             .checked_mul(1000)
             .ok_or_else(|| "ROI rate time exceeds duration timeline.".to_owned())?;
@@ -1490,7 +1490,7 @@ impl RoiImpulseWriter {
             .primary
             .receive(rec, event, self.timing, interval_origin)?;
         if let Some(compare) = &mut self.compare {
-            let _ = compare.receive(rec, event, self.timing, interval_origin)?;
+            compare.receive(rec, event, self.timing, interval_origin)?;
         }
         Ok(primary_kept)
     }

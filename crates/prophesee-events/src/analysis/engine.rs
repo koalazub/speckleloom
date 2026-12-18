@@ -189,13 +189,12 @@ impl AnalysisEngine {
         let geometry = stats
             .geometry
             .ok_or_else(|| "MCAP sensor geometry is unavailable".to_string())?;
-        let pixels = usize::try_from(geometry.width)
-            .ok()
-            .and_then(|width| {
-                usize::try_from(geometry.height)
-                    .ok()
-                    .and_then(|height| width.checked_mul(height))
-            })
+        let width = usize::try_from(geometry.width)
+            .map_err(|error| format!("sensor geometry pixel count overflows usize: {error}"))?;
+        let height = usize::try_from(geometry.height)
+            .map_err(|error| format!("sensor geometry pixel count overflows usize: {error}"))?;
+        let pixels = width
+            .checked_mul(height)
             .ok_or_else(|| "sensor geometry pixel count overflows usize".to_string())?;
         if pixels == 0 || pixels > MAX_ANALYSIS_PIXELS {
             return Err(format!(
@@ -428,13 +427,12 @@ impl AnalysisEngine {
         let geometry = context
             .geometry
             .ok_or_else(|| "MCAP sensor geometry is unavailable".to_string())?;
-        let pixels = usize::try_from(geometry.width)
-            .ok()
-            .and_then(|width| {
-                usize::try_from(geometry.height)
-                    .ok()
-                    .and_then(|height| width.checked_mul(height))
-            })
+        let width = usize::try_from(geometry.width)
+            .map_err(|error| format!("sensor geometry pixel count overflows usize: {error}"))?;
+        let height = usize::try_from(geometry.height)
+            .map_err(|error| format!("sensor geometry pixel count overflows usize: {error}"))?;
+        let pixels = width
+            .checked_mul(height)
             .ok_or_else(|| "sensor geometry pixel count overflows usize".to_string())?;
         if pixels == 0 || pixels > MAX_ANALYSIS_PIXELS {
             return Err(format!(

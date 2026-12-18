@@ -123,9 +123,10 @@ impl CalibrationSchedule {
                 if declared_count.is_some() {
                     return Err(CalibrationMarkerError::DuplicatePhaseCount);
                 }
-                declared_count = Some(parse_decimal(value).map_err(|_| {
+                declared_count = Some(parse_decimal(value).map_err(|source| {
                     CalibrationMarkerError::InvalidPhaseCount {
                         value: value.to_owned(),
+                        source,
                     }
                 })?);
                 continue;
@@ -146,9 +147,10 @@ impl CalibrationSchedule {
                     key: key.to_owned(),
                 });
             }
-            let index = parse_index(index_text).ok_or_else(|| {
+            let index = parse_index(index_text).map_err(|source| {
                 CalibrationMarkerError::InvalidPhaseIndex {
                     value: index_text.to_owned(),
+                    source,
                 }
             })?;
             let field = PHASE_FIELDS
@@ -330,25 +332,36 @@ fn parse_phase_value(
     let value = fields
         .get(field)
         .ok_or(CalibrationMarkerError::MissingPhaseField { index, field })?;
-    parse_decimal(value).map_err(|_| CalibrationMarkerError::InvalidPhaseField {
+    parse_decimal(value).map_err(|source| CalibrationMarkerError::InvalidPhaseField {
         index,
         field,
         value: value.clone(),
+        source,
     })
 }
 
-fn parse_decimal(value: &str) -> Result<u64, ()> {
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(());
-    }
-    value.parse().map_err(|_| ())
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum CalibrationDecimalError {
+    #[error("value is not an unsigned decimal integer")]
+    NotUnsignedDecimal,
+    #[error("cannot parse unsigned decimal integer: {0}")]
+    Parse(#[from] std::num::ParseIntError),
 }
 
-fn parse_index(value: &str) -> Option<usize> {
+fn parse_decimal(value: &str) -> Result<u64, CalibrationDecimalError> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
+        return Err(CalibrationDecimalError::NotUnsignedDecimal);
     }
-    value.parse().ok()
+    value
+        .parse()
+        .map_err(CalibrationDecimalError::Parse)
+}
+
+fn parse_index(value: &str) -> Result<usize, CalibrationDecimalError> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CalibrationDecimalError::NotUnsignedDecimal);
+    }
+    value.parse().map_err(CalibrationDecimalError::Parse)
 }
 
 fn validate_phases(phases: &[CalibrationPhase]) -> Result<(), CalibrationMarkerError> {
@@ -379,12 +392,20 @@ pub enum CalibrationMarkerError {
     MissingPhaseCount,
     #[error("raw calibration manifest declares the phase count more than once")]
     DuplicatePhaseCount,
-    #[error("raw calibration phase count {value:?} is not a decimal integer")]
-    InvalidPhaseCount { value: String },
+    #[error("raw calibration phase count {value:?} is not a decimal integer: {source}")]
+    InvalidPhaseCount {
+        value: String,
+        #[source]
+        source: CalibrationDecimalError,
+    },
     #[error("raw calibration phase count {phase_count} is outside 1..={MAX_CALIBRATION_PHASES}")]
     PhaseCountOutOfBounds { phase_count: u64 },
-    #[error("raw calibration phase index {value:?} is not a decimal integer")]
-    InvalidPhaseIndex { value: String },
+    #[error("raw calibration phase index {value:?} is not a decimal integer: {source}")]
+    InvalidPhaseIndex {
+        value: String,
+        #[source]
+        source: CalibrationDecimalError,
+    },
     #[error("raw calibration phase index {index} is outside the declared {phase_count} phases")]
     PhaseIndexOutOfBounds { index: usize, phase_count: usize },
     #[error("raw calibration phase {index} is missing")]
@@ -395,11 +416,13 @@ pub enum CalibrationMarkerError {
     DuplicatePhaseField { index: usize, field: &'static str },
     #[error("raw calibration phase {index} has unknown field {field:?}")]
     UnknownPhaseField { index: usize, field: String },
-    #[error("raw calibration phase {index} field {field:?} is not decimal: {value:?}")]
+    #[error("raw calibration phase {index} field {field:?} is not decimal: {value:?}: {source}")]
     InvalidPhaseField {
         index: usize,
         field: &'static str,
         value: String,
+        #[source]
+        source: CalibrationDecimalError,
     },
     #[error("raw calibration phase {index} field {field:?} value {value} exceeds {maximum}")]
     ValueOutOfBounds {
@@ -744,5 +767,36 @@ mod tests {
             parse(&only_illuminated).unwrap_err(),
             CalibrationMarkerError::MissingDarkPhase
         ));
+    }
+
+    #[test]
+    fn decimal_parse_failures_preserve_typed_sources() -> anyhow::Result<()> {
+        let error = CalibrationSchedule::parse_entries([(CALIBRATION_PHASE_COUNT_KEY, "+1")])
+            .expect_err("signed phase count must fail");
+        assert!(matches!(
+            &error,
+            CalibrationMarkerError::InvalidPhaseCount {
+                source: CalibrationDecimalError::NotUnsignedDecimal,
+                ..
+            }
+        ));
+        assert!(std::error::Error::source(&error).is_some());
+
+        let error = parse_index("12x").expect_err("nondecimal index must fail");
+        assert!(matches!(error, CalibrationDecimalError::NotUnsignedDecimal));
+
+        let value = "99999999999999999999999999999".to_owned();
+        let fields = BTreeMap::from([(START_FIELD, value)]);
+        let error = parse_phase_value(0, START_FIELD, &fields)
+            .expect_err("overflowing phase value must fail");
+        assert!(matches!(
+            &error,
+            CalibrationMarkerError::InvalidPhaseField {
+                source: CalibrationDecimalError::Parse(_),
+                ..
+            }
+        ));
+        assert!(std::error::Error::source(&error).is_some());
+        Ok(())
     }
 }

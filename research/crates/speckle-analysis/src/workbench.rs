@@ -231,7 +231,7 @@ fn research_blueprint(captures: usize) -> Blueprint {
         .with_auto_views(false)
 }
 
-pub fn run(args: &WorkbenchArgs) -> Result<()> {
+pub(crate) fn run(args: &WorkbenchArgs) -> Result<()> {
     if args.inputs.is_empty() {
         bail!("pass at least one MCAP input (optional suffix: path.mcap@falling:+185)");
     }
@@ -328,7 +328,7 @@ fn parse_capture_spec(
     Ok((PathBuf::from(path_str), edge, offset_ms))
 }
 
-pub fn write_workbench_html(
+pub(crate) fn write_workbench_html(
     out_path: &Path,
     title: &str,
     subtitle: &str,

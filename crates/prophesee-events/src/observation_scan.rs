@@ -217,25 +217,32 @@ pub(crate) fn payload_may_intersect(
         if data.len() < header + 10 {
             return None;
         }
-        let count = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+        let count_bytes = data.get(4..8)?.first_chunk::<4>()?;
+        let count = u32::from_le_bytes(*count_bytes) as usize;
         if count.checked_mul(10)?.checked_add(header)? != data.len() {
             return None;
         }
         match kind {
             BatchKind::Events => {
-                let base = u64::from_le_bytes(data[8..16].try_into().ok()?);
-                let first = u32::from_le_bytes(data[16..20].try_into().ok()?);
-                let last =
-                    u32::from_le_bytes(data[data.len() - 10..data.len() - 6].try_into().ok()?);
+                let base = u64::from_le_bytes(*data.get(8..16)?.first_chunk::<8>()?);
+                let first = u32::from_le_bytes(*data.get(16..20)?.first_chunk::<4>()?);
+                let last_start = data.len().checked_sub(10)?;
+                let last = u32::from_le_bytes(
+                    *data.get(last_start..last_start + 4)?.first_chunk::<4>()?,
+                );
                 Some((
                     base.checked_add(first.into())?,
                     base.checked_add(last.into())?,
                 ))
             }
-            BatchKind::Triggers => Some((
-                u64::from_le_bytes(data[8..16].try_into().ok()?),
-                u64::from_le_bytes(data[data.len() - 10..data.len() - 2].try_into().ok()?),
-            )),
+            BatchKind::Triggers => {
+                let first = u64::from_le_bytes(*data.get(8..16)?.first_chunk::<8>()?);
+                let last_start = data.len().checked_sub(10)?;
+                let last = u64::from_le_bytes(
+                    *data.get(last_start..last_start + 8)?.first_chunk::<8>()?,
+                );
+                Some((first, last))
+            }
         }
     };
     bounds().is_none_or(|(first, last)| first > last || interval.intersects(first, last))

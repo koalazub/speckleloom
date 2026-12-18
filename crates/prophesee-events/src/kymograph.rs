@@ -31,15 +31,13 @@ impl KymographPlan {
             }
             other => other.to_string(),
         })?;
-        let Ok(width) = usize::try_from(sensor.width()) else {
-            return Err("kymograph width exceeds usize".to_string());
-        };
-        let Ok(height) = usize::try_from(sensor.height()) else {
-            return Err("kymograph height exceeds usize".to_string());
-        };
+        let width = usize::try_from(sensor.width())
+            .map_err(|error| format!("kymograph width exceeds usize: {error}"))?;
+        let height = usize::try_from(sensor.height())
+            .map_err(|error| format!("kymograph height exceeds usize: {error}"))?;
         let bin_us = duration_us.div_ceil(MAX_TIME_BINS as u64).max(MIN_BIN_US);
         let time_bins = usize::try_from(duration_us.div_ceil(bin_us))
-            .map_err(|_| "kymograph time-bin count overflows usize".to_string())?
+            .map_err(|error| format!("kymograph time-bin count overflows usize: {error}"))?
             .max(1);
         let retained = time_bins
             .checked_mul(width.saturating_add(height))
@@ -102,7 +100,7 @@ impl KymographAccumulator {
         }
         let time_bin =
             usize::try_from(event.t_us.saturating_sub(self.origin_us) / self.plan.bin_us)
-                .map_err(|_| "kymograph time bin overflows usize".to_string())?
+                .map_err(|error| format!("kymograph time bin overflows usize: {error}"))?
                 .min(self.plan.time_bins.saturating_sub(1));
         let x_index = time_bin
             .checked_mul(self.plan.width)
@@ -112,8 +110,16 @@ impl KymographAccumulator {
             .checked_mul(self.plan.height)
             .and_then(|base| base.checked_add(y))
             .ok_or_else(|| "kymograph y index overflows usize".to_string())?;
-        self.x_time[x_index] = self.x_time[x_index].saturating_add(1);
-        self.y_time[y_index] = self.y_time[y_index].saturating_add(1);
+        let x_cell = self
+            .x_time
+            .get_mut(x_index)
+            .ok_or_else(|| "kymograph x index exceeds retained buffer".to_string())?;
+        *x_cell = x_cell.saturating_add(1);
+        let y_cell = self
+            .y_time
+            .get_mut(y_index)
+            .ok_or_else(|| "kymograph y index exceeds retained buffer".to_string())?;
+        *y_cell = y_cell.saturating_add(1);
         self.event_count = self.event_count.saturating_add(1);
         Ok(())
     }
@@ -131,9 +137,9 @@ impl KymographAccumulator {
                 render_density(&self.x_time, self.plan.width, self.plan.time_bins),
                 [
                     u32::try_from(self.plan.width)
-                        .map_err(|_| "kymograph width exceeds u32".to_string())?,
+                        .map_err(|error| format!("kymograph width exceeds u32: {error}"))?,
                     u32::try_from(self.plan.time_bins)
-                        .map_err(|_| "kymograph time bins exceed u32".to_string())?,
+                        .map_err(|error| format!("kymograph time bins exceed u32: {error}"))?,
                 ],
             ),
         )
@@ -144,9 +150,9 @@ impl KymographAccumulator {
                 render_density(&self.y_time, self.plan.height, self.plan.time_bins),
                 [
                     u32::try_from(self.plan.height)
-                        .map_err(|_| "kymograph height exceeds u32".to_string())?,
+                        .map_err(|error| format!("kymograph height exceeds u32: {error}"))?,
                     u32::try_from(self.plan.time_bins)
-                        .map_err(|_| "kymograph time bins exceed u32".to_string())?,
+                        .map_err(|error| format!("kymograph time bins exceed u32: {error}"))?,
                 ],
             ),
         )

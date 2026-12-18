@@ -48,16 +48,38 @@ pub enum ProvenanceError {
         #[source]
         source: std::io::Error,
     },
-    #[error("{message}")]
+    #[error("Recording provenance input validation failed: {message}")]
+    InputValidation { message: String },
+    #[error("Recording provenance scan failed: {message}")]
     Scan { message: String },
-    #[error("{message}")]
-    Metadata { message: String },
-}
-
-impl From<String> for ProvenanceError {
-    fn from(message: String) -> Self {
-        Self::Scan { message }
-    }
+    #[error("invalid recording context metadata: {source}")]
+    RecordingContext {
+        #[source]
+        source: native_stream_types::recording_context::RecordingContextError,
+    },
+    #[error("MCAP {name} metadata exceeds its {limit}-byte limit ({bytes} bytes)")]
+    MetadataTooLarge {
+        name: &'static str,
+        bytes: usize,
+        limit: usize,
+    },
+    #[error("MCAP {name} metadata map length does not match its record")]
+    MetadataLengthMismatch { name: &'static str },
+    #[error("MCAP {name} metadata exceeds {limit} fields")]
+    MetadataFieldLimit { name: &'static str, limit: usize },
+    #[error("MCAP {name} metadata has duplicate field {key}")]
+    MetadataDuplicateField { name: &'static str, key: String },
+    #[error("truncated MCAP metadata length")]
+    MetadataTruncatedLength,
+    #[error("MCAP metadata text exceeds {limit} bytes")]
+    MetadataTextTooLong { limit: usize },
+    #[error("truncated MCAP metadata text")]
+    MetadataTruncatedText,
+    #[error("invalid MCAP metadata UTF-8: {source}")]
+    MetadataInvalidUtf8 {
+        #[source]
+        source: std::str::Utf8Error,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -179,7 +201,8 @@ fn inspect_with_checkpoint(
             .metadata()
             .map_err(|source| ProvenanceError::InspectSource { source })?,
     );
-    super::verify_input_unchanged(path, &file, &identity)?;
+    super::verify_input_unchanged(path, &file, &identity)
+        .map_err(|message| ProvenanceError::InputValidation { message })?;
     let canonical = path
         .canonicalize()
         .map_err(|source| ProvenanceError::ResolveSource { source })?;
@@ -198,21 +221,22 @@ fn inspect_with_checkpoint(
     ) {
         Ok(scan) => scan,
         Err(message) => {
-            return Err(visitor
-                .failure
-                .take()
-                .unwrap_or(ProvenanceError::Scan { message }));
+            return Err(match visitor.failure.take() {
+                Some(error) => error,
+                None => ProvenanceError::Scan { message },
+            });
         }
     };
     check_cancelled(cancelled)?;
-    super::verify_input_unchanged(path, &file, &identity)?;
+    super::verify_input_unchanged(path, &file, &identity)
+        .map_err(|message| ProvenanceError::InputValidation { message })?;
     let stored = scan.stats.stored_provenance;
     let recording_context = stored
         .context_metadata
         .as_ref()
-        .map(RecordingContext::from_metadata)
+        .map(RecordingContext::from_metadata_checked)
         .transpose()
-        .map_err(|message| ProvenanceError::Metadata { message })?;
+        .map_err(|source| ProvenanceError::RecordingContext { source })?;
     let completion = match &scan.stats.recording_completion {
         RecordingCompletion::Verified(_) => CompletionClassification::Verified,
         RecordingCompletion::LegacyUnknown => CompletionClassification::LegacyUnknown,
@@ -243,7 +267,8 @@ fn inspect_with_checkpoint(
         );
     }
     check_cancelled(cancelled)?;
-    super::verify_input_unchanged(path, &file, &identity)?;
+    super::verify_input_unchanged(path, &file, &identity)
+        .map_err(|message| ProvenanceError::InputValidation { message })?;
     Ok(RecordingInspection {
         path: canonical,
         recording_context,
@@ -319,29 +344,28 @@ pub(crate) fn bounded_metadata(
     let name = kind.name();
     let (max_fields, max_key, max_value, max_bytes) = kind.limits();
     if data.len() > max_bytes {
-        return Err(ProvenanceError::Metadata {
-            message: format!("MCAP {name} metadata exceeds its {max_bytes}-byte limit"),
+        return Err(ProvenanceError::MetadataTooLarge {
+            name,
+            bytes: data.len(),
+            limit: max_bytes,
         });
     }
     let length = take_u32(&mut remaining)? as usize;
     if length != remaining.len() {
-        return Err(ProvenanceError::Metadata {
-            message: format!("MCAP {name} metadata map length does not match its record"),
-        });
+        return Err(ProvenanceError::MetadataLengthMismatch { name });
     }
     let mut fields = BTreeMap::new();
     while !remaining.is_empty() {
         if fields.len() >= max_fields {
-            return Err(ProvenanceError::Metadata {
-                message: format!("MCAP {name} metadata exceeds {max_fields} fields"),
+            return Err(ProvenanceError::MetadataFieldLimit {
+                name,
+                limit: max_fields,
             });
         }
         let key = take_text(&mut remaining, max_key)?;
         let value = take_text(&mut remaining, max_value)?;
         if fields.insert(key.clone(), value).is_some() {
-            return Err(ProvenanceError::Metadata {
-                message: format!("MCAP {name} metadata has duplicate field {key}"),
-            });
+            return Err(ProvenanceError::MetadataDuplicateField { name, key });
         }
     }
     Ok(Some(Metadata {
@@ -351,34 +375,33 @@ pub(crate) fn bounded_metadata(
 }
 
 fn take_u32(data: &mut &[u8]) -> Result<u32, ProvenanceError> {
-    let bytes = data.get(..4).ok_or_else(|| ProvenanceError::Metadata {
-        message: "truncated MCAP metadata length".into(),
-    })?;
-    let value = u32::from_le_bytes(bytes.try_into().map_err(|_| ProvenanceError::Metadata {
-        message: "invalid MCAP metadata length width".into(),
-    })?);
-    *data = &data[4..];
+    let bytes = data
+        .get(..4)
+        .ok_or(ProvenanceError::MetadataTruncatedLength)?;
+    let array = *bytes
+        .first_chunk::<4>()
+        .ok_or(ProvenanceError::MetadataTruncatedLength)?;
+    let value = u32::from_le_bytes(array);
+    *data = data
+        .get(4..)
+        .ok_or(ProvenanceError::MetadataTruncatedLength)?;
     Ok(value)
 }
 
 fn take_text(data: &mut &[u8], limit: usize) -> Result<String, ProvenanceError> {
     let length = take_u32(data)? as usize;
     if length > limit {
-        return Err(ProvenanceError::Metadata {
-            message: format!("MCAP metadata text exceeds {limit} bytes"),
-        });
+        return Err(ProvenanceError::MetadataTextTooLong { limit });
     }
     let value = data
         .get(..length)
-        .ok_or_else(|| ProvenanceError::Metadata {
-            message: "truncated MCAP metadata text".into(),
-        })?;
+        .ok_or(ProvenanceError::MetadataTruncatedText)?;
     let value = std::str::from_utf8(value)
-        .map_err(|error| ProvenanceError::Metadata {
-            message: format!("invalid MCAP metadata UTF-8: {error}"),
-        })?
+        .map_err(|source| ProvenanceError::MetadataInvalidUtf8 { source })?
         .to_owned();
-    *data = &data[length..];
+    *data = data
+        .get(length..)
+        .ok_or(ProvenanceError::MetadataTruncatedText)?;
     Ok(value)
 }
 
@@ -502,7 +525,10 @@ mod tests {
                 }
             })
             .unwrap_err();
-            assert!(matches!(error, ProvenanceError::Scan { .. }), "{error}");
+            assert!(
+                matches!(error, ProvenanceError::InputValidation { .. }),
+                "{error}"
+            );
             assert_eq!(fs::read(&path).unwrap(), original);
         }
     }
@@ -531,5 +557,57 @@ mod tests {
             fs::remove_file(marker).unwrap();
         }
         assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    fn metadata_record(name: &str, fields: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for (key, value) in fields {
+            payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            payload.extend_from_slice((*key).as_bytes());
+            payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            payload.extend_from_slice(*value);
+        }
+        let mut record = Vec::new();
+        record.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        record.extend_from_slice(name.as_bytes());
+        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        record.extend_from_slice(&payload);
+        record
+    }
+
+    #[test]
+    fn provenance_metadata_failures_are_typed_and_preserve_sources() -> anyhow::Result<()> {
+        let error = bounded_metadata(
+            mcap::records::op::METADATA,
+            &metadata_record("bench", &[("k", &[0xff_u8][..])]),
+        )
+        .expect_err("invalid UTF-8 metadata must fail");
+        assert!(matches!(
+            &error,
+            ProvenanceError::MetadataInvalidUtf8 { .. }
+        ));
+        assert!(std::error::Error::source(&error).is_some());
+
+        let error = bounded_metadata(
+            mcap::records::op::METADATA,
+            &metadata_record("bench", &[("k", b"a".as_slice()), ("k", b"b".as_slice())]),
+        )
+        .expect_err("duplicate metadata field must fail");
+        let ProvenanceError::MetadataDuplicateField { name, key } = &error else {
+            return Err(anyhow::anyhow!("unexpected metadata error: {error}"));
+        };
+        assert_eq!(*name, "bench");
+        assert_eq!(key.as_str(), "k");
+
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&5_u32.to_le_bytes());
+        truncated.extend_from_slice(b"bench");
+        let error = bounded_metadata(mcap::records::op::METADATA, &truncated)
+            .expect_err("truncated metadata must fail");
+        assert!(matches!(
+            error,
+            ProvenanceError::MetadataTruncatedLength
+        ));
+        Ok(())
     }
 }

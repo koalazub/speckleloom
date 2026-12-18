@@ -241,8 +241,9 @@ impl DescriptiveViews {
         time_us: u64,
         closed: bool,
     ) -> Result<bool, String> {
-        let micros = i64::try_from(time_us)
-            .map_err(|_| "Display time exceeds the integer timeline.".to_owned())?;
+        let micros = i64::try_from(time_us).map_err(|error| {
+            format!("Display time exceeds the integer timeline: {error}")
+        })?;
         micros
             .checked_mul(1000)
             .ok_or_else(|| "Display time exceeds the duration timeline.".to_owned())?;

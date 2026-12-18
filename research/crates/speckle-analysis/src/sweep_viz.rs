@@ -33,7 +33,7 @@ fn freq_color(idx: usize) -> &'static str {
     }
 }
 
-pub fn write_sweep_svgs(out_dir: &Path, report: &SweepReport) -> Result<()> {
+pub(crate) fn write_sweep_svgs(out_dir: &Path, report: &SweepReport) -> Result<()> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("creating SVG directory {}", out_dir.display()))?;
     fs::write(
