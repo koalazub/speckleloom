@@ -731,21 +731,23 @@ mod event_tests {
     struct TestDirectory(PathBuf);
 
     impl TestDirectory {
-        fn new() -> Self {
+        fn new() -> std::io::Result<Self> {
             static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "ui-test-event-{}-{}",
                 std::process::id(),
                 NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
             ));
-            std::fs::create_dir_all(&path).expect("runtime probe watcher test operation");
-            Self(path)
+            std::fs::create_dir_all(&path)?;
+            Ok(Self(path))
         }
     }
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("could not remove runtime probe watcher test directory: {error}");
+            }
         }
     }
 
@@ -760,10 +762,13 @@ mod event_tests {
         }
 
         fn wake_by_ref(self: &Arc<Self>) {
-            *self
-                .notified
-                .lock()
-                .expect("runtime probe watcher test operation") = true;
+            {
+                let mut notified = match self.notified.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                *notified = true;
+            }
             self.changed.notify_one();
         }
     }
@@ -784,15 +789,15 @@ mod event_tests {
             if remaining.is_zero() {
                 return false;
             }
-            let mut notified = waiter
-                .notified
-                .lock()
-                .expect("runtime probe watcher test operation");
+            let mut notified = match waiter.notified.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             while !*notified {
-                let (next, result) = waiter
-                    .changed
-                    .wait_timeout(notified, remaining)
-                    .expect("runtime probe watcher test operation");
+                let (next, result) = match waiter.changed.wait_timeout(notified, remaining) {
+                    Ok(outcome) => outcome,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
                 notified = next;
                 if result.timed_out() && !*notified {
                     return false;
@@ -814,8 +819,8 @@ mod event_tests {
     fn await_signal_after(
         receiver: &mut EventReceiver,
         timeout: Duration,
-        action: impl FnOnce(),
-    ) -> bool {
+        action: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
         let waiter = Arc::new(ThreadWake {
             notified: Mutex::new(false),
             changed: Condvar::new(),
@@ -823,22 +828,22 @@ mod event_tests {
         let waker = Waker::from(Arc::clone(&waiter));
         let mut context = TestContext::from_waker(&waker);
         assert!(Pin::new(&mut *receiver).poll(&mut context).is_pending());
-        action();
-        wait_with_waker(receiver, &waiter, &waker, timeout)
+        action()?;
+        Ok(wait_with_waker(receiver, &waiter, &waker, timeout))
     }
 
-    fn replace_request(directory: &Path, id: u64) {
+    fn replace_request(directory: &Path, id: u64) -> std::io::Result<()> {
         let temporary = directory.join("request.tmp");
-        std::fs::write(&temporary, format!("{id}\tstatus\t\n"))
-            .expect("runtime probe watcher test operation");
-        std::fs::rename(temporary, directory.join("request.tsv"))
-            .expect("runtime probe watcher test operation");
+        std::fs::write(&temporary, format!("{id}\tstatus\t\n"))?;
+        std::fs::rename(temporary, directory.join("request.tsv"))?;
+        Ok(())
     }
 
     #[test]
-    fn existing_atomic_request_wakes_before_the_receiver_waits() {
-        let directory = TestDirectory::new();
-        replace_request(&directory.0, 7);
+    fn existing_atomic_request_wakes_before_the_receiver_waits(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        replace_request(&directory.0, 7)?;
         let (notifier, mut receiver) = event_channel();
         let watcher = RequestWatcher::start(&directory.0, notifier)
             .expect("runtime probe watcher test operation");
@@ -850,14 +855,16 @@ mod event_tests {
             7
         );
         drop(watcher);
+        Ok(())
     }
 
     #[test]
-    fn atomic_state_publication_wakes_before_the_receiver_waits() {
+    fn atomic_state_publication_wakes_before_the_receiver_waits(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let _serial = TEST_NOTIFIER_LOCK
             .lock()
             .expect("runtime probe watcher test operation");
-        let directory = TestDirectory::new();
+        let directory = TestDirectory::new()?;
         let (notifier, mut receiver) = event_channel();
         let notifier_id = activate_notifier(notifier);
         let evidence = "id=0\npid=42\nphase=Idle\n";
@@ -870,14 +877,16 @@ mod event_tests {
             evidence
         );
         clear_notifier(notifier_id);
+        Ok(())
     }
 
     #[test]
-    fn atomic_state_publication_wakes_a_registered_receiver() {
+    fn atomic_state_publication_wakes_a_registered_receiver(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let _serial = TEST_NOTIFIER_LOCK
             .lock()
             .expect("runtime probe watcher test operation");
-        let directory = TestDirectory::new();
+        let directory = TestDirectory::new()?;
         let (notifier, mut receiver) = event_channel();
         let notifier_id = activate_notifier(notifier);
         let evidence = "id=3\npid=42\nphase=Running\n";
@@ -885,22 +894,24 @@ mod event_tests {
             &mut receiver,
             Duration::from_secs(3),
             || {
-                write_evidence(&directory.0, evidence)
-                    .expect("runtime probe watcher test operation");
+                write_evidence(&directory.0, evidence)?;
                 notify();
+                Ok(())
             }
-        ));
+        )?);
         assert_eq!(
             std::fs::read_to_string(directory.0.join("evidence.txt"))
                 .expect("runtime probe watcher test operation"),
             evidence
         );
         clear_notifier(notifier_id);
+        Ok(())
     }
 
     #[test]
-    fn coalesced_atomic_requests_wake_a_registered_waiter_with_the_latest_id() {
-        let directory = TestDirectory::new();
+    fn coalesced_atomic_requests_wake_a_registered_waiter_with_the_latest_id(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
         let (notifier, mut receiver) = event_channel();
         let watcher = RequestWatcher::start(&directory.0, notifier)
             .expect("runtime probe watcher test operation");
@@ -908,10 +919,11 @@ mod event_tests {
             &mut receiver,
             Duration::from_secs(3),
             || {
-                replace_request(&directory.0, 1);
-                replace_request(&directory.0, 2);
+                replace_request(&directory.0, 1)?;
+                replace_request(&directory.0, 2)?;
+                Ok(())
             }
-        ));
+        )?);
         assert_eq!(
             next_request(&directory.0, 0)
                 .expect("runtime probe watcher test operation")
@@ -919,6 +931,7 @@ mod event_tests {
             2
         );
         drop(watcher);
+        Ok(())
     }
 
     #[test]

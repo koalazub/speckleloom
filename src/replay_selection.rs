@@ -88,7 +88,9 @@ mod tests {
 
     impl Drop for TemporaryDirectory {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if let Err(error) = fs::remove_dir_all(&self.0) {
+                eprintln!("could not remove replay selection test directory: {error}");
+            }
         }
     }
 
@@ -298,8 +300,12 @@ mod tests {
         fs::write(&marker, b"incomplete").expect("replay selection test operation");
         assert!(ReplayRequest::from_derived(derived.clone(), raw.clone()).is_err());
         fs::remove_file(&marker).expect("replay selection test operation");
-        let _ = fs::remove_file(&derived);
-        let _ = fs::remove_file(sidecar);
+        if let Err(error) = fs::remove_file(&derived) {
+            eprintln!("could not remove derived replay selection fixture: {error}");
+        }
+        if let Err(error) = fs::remove_file(sidecar) {
+            eprintln!("could not remove replay selection checkpoint fixture: {error}");
+        }
     }
 
     #[test]

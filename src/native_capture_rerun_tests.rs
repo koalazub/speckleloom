@@ -219,8 +219,10 @@ fn idle_disable_and_reenable_progress_only_from_lifecycle_notifications() {
     let bus = OutputBus::default();
     let (sender, receiver) = mpsc::sync_channel(16);
     let mut lifecycle = NativeRerunLifecycle::new(ViewerDeployment::Headless);
-    lifecycle.wake = Arc::new(move || {
-        let _ = sender.try_send(());
+    lifecycle.wake = Arc::new(move || match sender.try_send(()) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(())) => {}
+        Err(mpsc::TrySendError::Disconnected(())) => {}
     });
     handle_rerun_command(
         &mut lifecycle,

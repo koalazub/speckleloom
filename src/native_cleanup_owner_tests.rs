@@ -262,11 +262,18 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if !self.reaped {
-            let _ = crate::unix_lifecycle::signal_process(self.child.id(), Signal::User1);
-            let _ = self.child.wait();
+            if let Err(error) = crate::unix_lifecycle::signal_process(self.child.id(), Signal::User1)
+            {
+                eprintln!("cleanup fixture interrupt signal failed: {error}");
+            }
+            if let Err(error) = self.child.wait() {
+                eprintln!("cleanup fixture child wait failed: {error}");
+            }
         }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+        if let Some(reader) = self.reader.take()
+            && reader.join().is_err()
+        {
+            eprintln!("cleanup fixture stderr reader panicked");
         }
     }
 }

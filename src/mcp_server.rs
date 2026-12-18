@@ -688,9 +688,17 @@ mod tests {
         let Ok(header) = frame_header(bytes.len()) else {
             return;
         };
-        let _ = stream.write_all(&header);
-        let _ = stream.write_all(&bytes);
-        let _ = stream.flush();
+        if let Err(error) = stream.write_all(&header) {
+            eprintln!("closed bridge fake header write failed: {error}");
+            return;
+        }
+        if let Err(error) = stream.write_all(&bytes) {
+            eprintln!("closed bridge fake body write failed: {error}");
+            return;
+        }
+        if let Err(error) = stream.flush() {
+            eprintln!("closed bridge fake flush failed: {error}");
+        }
     }
 
     fn tool_result_value(result: &rmcp::model::CallToolResult) -> Value {
@@ -744,9 +752,17 @@ mod tests {
         let Ok(header) = frame_header(bytes.len()) else {
             return;
         };
-        let _ = stream.write_all(&header);
-        let _ = stream.write_all(&bytes);
-        let _ = stream.flush();
+        if let Err(error) = stream.write_all(&header) {
+            eprintln!("fake bridge header write failed: {error}");
+            return;
+        }
+        if let Err(error) = stream.write_all(&bytes) {
+            eprintln!("fake bridge body write failed: {error}");
+            return;
+        }
+        if let Err(error) = stream.flush() {
+            eprintln!("fake bridge flush failed: {error}");
+        }
     }
 
     #[test]
@@ -879,12 +895,16 @@ mod tests {
             rmcp::service::RunningService<rmcp::RoleServer, PropheseeMcpServer>,
         >,
     ) {
-        let _ = client.close().await;
+        if let Err(error) = client.close().await {
+            eprintln!("MCP test client close failed: {error:?}");
+        }
         let server = tokio::time::timeout(Duration::from_secs(5), server_handle)
             .await
             .expect("server task finishes")
             .expect("server task joins");
-        let _ = server.cancel().await;
+        if let Err(error) = server.cancel().await {
+            eprintln!("MCP test server cancel failed: {error:?}");
+        }
     }
 
     #[tokio::test]

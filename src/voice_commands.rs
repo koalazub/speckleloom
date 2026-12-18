@@ -193,6 +193,8 @@ mod tests {
         stored.save_to(&path).expect("voice command test operation");
         let loaded = Settings::load_from(&path).expect("persisted voice setting");
         assert!(!loaded.voice_commands());
-        let _ = std::fs::remove_file(path);
+        if let Err(error) = std::fs::remove_file(path) {
+            eprintln!("could not remove voice settings fixture: {error}");
+        }
     }
 }

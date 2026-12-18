@@ -156,7 +156,9 @@ mod tests {
 
     impl Drop for FixtureDirectory {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if let Err(error) = fs::remove_dir_all(&self.0) {
+                eprintln!("could not remove output folder fixture directory: {error}");
+            }
         }
     }
 

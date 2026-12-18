@@ -639,8 +639,10 @@ fn asynchronous_failure_and_completion_wake_an_idle_owner_without_sensor_batches
         8,
         8,
         prophesee_events::signals::SignalConfig::DEFAULT,
-        Arc::new(move || {
-            let _ = sender.try_send(());
+        Arc::new(move || match sender.try_send(()) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(())) => {}
+            Err(std::sync::mpsc::TrySendError::Disconnected(())) => {}
         }),
     )
     .expect("native rerun test operation");

@@ -683,7 +683,7 @@ mod tests {
         let error = parse_initialize_reply("not json").expect_err("malformed reply must fail");
         match &error {
             McpClientError::Parse { method, .. } => assert_eq!(*method, "initialize"),
-            other => panic!("expected parse error, got {other:?}"),
+            other => std::panic::panic_any(format!("expected parse error, got {other:?}")),
         }
         assert!(std::error::Error::source(&error).is_some());
         assert!(

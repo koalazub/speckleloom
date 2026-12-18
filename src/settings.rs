@@ -1965,7 +1965,9 @@ mod tests {
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if let Err(error) = fs::remove_dir_all(&self.0) {
+                eprintln!("could not remove settings test directory: {error}");
+            }
         }
     }
 
@@ -2174,7 +2176,9 @@ mod tests {
         };
         expected.save_to(&path).expect("settings test operation");
         assert_eq!(Settings::load_from(&path), Some(expected));
-        let _ = fs::remove_file(path);
+        if let Err(error) = fs::remove_file(path) {
+            eprintln!("could not remove settings fixture: {error}");
+        }
     }
 
     #[test]
@@ -2191,7 +2195,9 @@ mod tests {
         let loaded = Settings::load_from(&path).expect("settings test operation");
         assert_eq!(loaded.window_size, WindowSize::MatchDisplay);
         assert_eq!(loaded.theme, ThemeMode::Dark);
-        let _ = fs::remove_file(path);
+        if let Err(error) = fs::remove_file(path) {
+            eprintln!("could not remove settings fixture: {error}");
+        }
     }
 
     #[test]
@@ -2232,7 +2238,9 @@ mod tests {
             Settings::load_outcome_from(&path),
             Err(SettingsLoadError::Invalid { .. })
         ));
-        let _ = fs::remove_file(path);
+        if let Err(error) = fs::remove_file(path) {
+            eprintln!("could not remove settings fixture: {error}");
+        }
     }
 
     #[test]
@@ -2256,7 +2264,9 @@ mod tests {
             Settings::load_outcome_from(&path),
             Err(SettingsLoadError::Malformed { line: 4, .. })
         ));
-        let _ = fs::remove_file(path);
+        if let Err(error) = fs::remove_file(path) {
+            eprintln!("could not remove settings fixture: {error}");
+        }
     }
 
     #[test]
@@ -2274,7 +2284,9 @@ mod tests {
         ));
         assert!(Settings::default().save_to(&path).is_err());
         assert_eq!(fs::read(&path).expect("settings test operation"), original);
-        let _ = fs::remove_file(path);
+        if let Err(error) = fs::remove_file(path) {
+            eprintln!("could not remove settings fixture: {error}");
+        }
     }
 
     #[test]

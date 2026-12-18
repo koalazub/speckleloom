@@ -403,8 +403,10 @@ impl PreviewHarness {
         let stats = Arc::new(Mutex::new(crate::StreamStats::default()));
         let bus = Arc::new(crate::OutputBus::default());
         let (sender, wake) = mpsc::sync_channel(16);
-        bus.set_wake(Arc::new(move || {
-            let _ = sender.try_send(());
+        bus.set_wake(Arc::new(move || match sender.try_send(()) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(())) => {}
+            Err(std::sync::mpsc::TrySendError::Disconnected(())) => {}
         }));
         let worker = {
             let input = Arc::clone(&input);
@@ -577,7 +579,9 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
     .unwrap();
     let frozen = {
         let state = queue.state.lock().unwrap();
-        let crate::RecorderInput::Start(_, configuration) = state.core.front().unwrap() else {
+        let crate::RecorderInput::Start(_, configuration) =
+            state.core.front().expect("start snapshot")
+        else {
             panic!("start snapshot");
         };
         configuration.attachments[0].2.clone()
@@ -639,7 +643,9 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
             harness.wait_frame();
         }
         let queued = queue.state.lock().unwrap();
-        let crate::RecorderInput::Batch(queued_batch) = queued.core.back().unwrap() else {
+        let crate::RecorderInput::Batch(queued_batch) =
+            queued.core.back().expect("original queued batch")
+        else {
             panic!("original queued batch");
         };
         assert!(Arc::ptr_eq(queued_batch, batch));
@@ -879,12 +885,15 @@ fn native_display_monotonic_conversion_rejects_regression_and_overflow() {
     assert_eq!(monotonic_nanoseconds(Duration::from_nanos(42)), Some(42));
     assert_eq!(monotonic_nanoseconds(Duration::from_secs(u64::MAX)), None);
     let now = Instant::now();
-    let mut controller =
-        AutomaticDisplayController::new(settings(wire::DisplayPreset::Balanced, 50)).unwrap();
+    let mut controller = AutomaticDisplayController::new(settings(
+        wire::DisplayPreset::Balanced,
+        50,
+    ))
+    .expect("valid balanced display policy");
     assert_eq!(
         controller
             .observe(&batch(1_001, 0, 1_000), now)
-            .unwrap()
+            .expect("balanced display observation")
             .accumulation_ms,
         5
     );
@@ -897,7 +906,7 @@ fn native_display_monotonic_conversion_rejects_regression_and_overflow() {
     assert_eq!(
         controller
             .observe(&batch(2, 2_000, 1_000), now + UPDATE_SPAN)
-            .unwrap()
+            .expect("regressed host clock observation")
             .accumulation_ms,
         10
     );

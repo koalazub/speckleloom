@@ -109,13 +109,17 @@ struct JobCleanup(NativeEventJobManager);
 impl Drop for JobCleanup {
     fn drop(&mut self) {
         let mut subscription = self.0.subscribe();
-        let _ = self.0.cancel();
-        let _ = wait_for(
+        if let Err(error) = self.0.cancel() {
+            eprintln!("native event job cleanup cancellation failed: {error}");
+        }
+        if let Err(error) = wait_for(
             &self.0,
             &mut subscription,
             Duration::from_secs(4),
             |snapshot| !snapshot.status.is_active(),
-        );
+        ) {
+            eprintln!("native event job cleanup wait failed: {error}");
+        }
     }
 }
 

@@ -1519,7 +1519,7 @@ mod tests {
                     Some(&super::SlotError::ItemTooLarge { bytes, limit: 0 })
                 );
             }
-            other => panic!("expected failed preview state, got {other:?}"),
+            other => std::panic::panic_any(format!("expected failed preview state, got {other:?}")),
         }
         let transition = pipeline
             .update_settings(
@@ -1573,7 +1573,7 @@ mod tests {
                         .is_some()
                 );
             }
-            other => panic!("expected display policy failure, got {other:?}"),
+            other => std::panic::panic_any(format!("expected display policy failure, got {other:?}")),
         }
     }
 }

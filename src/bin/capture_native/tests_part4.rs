@@ -267,8 +267,10 @@ fn verify_camera_outcome_readback(path: &Path, expected_error: &str) {
 fn sigint_notifications_wake_an_idle_owner() {
     let interrupts = InterruptNotifications::new().unwrap();
     let (sender, receiver) = mpsc::sync_channel(1);
-    interrupts.set_wake(Arc::new(move || {
-        let _ = sender.try_send(());
+    interrupts.set_wake(Arc::new(move || match sender.try_send(()) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(())) => {}
+        Err(mpsc::TrySendError::Disconnected(())) => {}
     }));
     let worker = interrupts.worker_handle().unwrap();
     crate::unix_lifecycle::signals::signal_thread(
@@ -319,8 +321,10 @@ fn display_acknowledgement_waits_for_actual_preview_settings_application() {
     let stats = Arc::new(Mutex::new(StreamStats::default()));
     let bus = Arc::new(OutputBus::default());
     let (sender, receiver) = mpsc::sync_channel(8);
-    bus.set_wake(Arc::new(move || {
-        let _ = sender.try_send(());
+    bus.set_wake(Arc::new(move || match sender.try_send(()) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(())) => {}
+        Err(mpsc::TrySendError::Disconnected(())) => {}
     }));
     let mut previous = configuration_state_fixture();
     previous.visualization.accumulation_ms = 10;

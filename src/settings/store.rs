@@ -1242,7 +1242,7 @@ mod tests {
             let _guard = poison_target
                 .lock()
                 .expect("lock settings state for poison");
-            panic!("poison settings state");
+            std::panic::panic_any("poison settings state");
         })
         .join()
         .expect_err("poisoning thread must panic");

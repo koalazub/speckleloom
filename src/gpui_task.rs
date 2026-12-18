@@ -201,8 +201,9 @@ mod tests {
                 };
                 if let Ok(handle) = open_task.await
                     && !task_slot.borrow_mut().finish_opening(ticket, handle)
+                    && let Err(error) = handle.update(cx, |_, window, _| window.remove_window())
                 {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    eprintln!("could not remove stale window after slot close: {error}");
                 }
             })
             .detach();

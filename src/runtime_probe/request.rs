@@ -447,7 +447,7 @@ mod tests {
         assert!(std::error::Error::source(&resize).is_some());
         let settings = parse_command("settings_accumulation", "not-a-number");
         let ProbeCommand::ApplySettings(SettingsCommand::Invalid(error)) = settings else {
-            panic!("invalid accumulation must produce a typed settings error");
+            std::panic::panic_any("invalid accumulation must produce a typed settings error")
         };
         assert!(matches!(
             &error,

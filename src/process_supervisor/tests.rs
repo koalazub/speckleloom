@@ -2086,7 +2086,11 @@ fn recording_start_and_stop_are_independent_of_preview_and_session() {
 #[test]
 fn recording_failure_keeps_preview_running_until_source_exit() {
     let dir = std::env::temp_dir().join(format!("gpui-record-failure-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("could not remove stale process supervisor test directory: {error}"),
+    }
     let recording_directory = dir.join("active");
     let relocated_directory = dir.join("relocated");
     let output = recording_directory.join("failed.mcap");
@@ -2263,7 +2267,7 @@ fn synthetic_rate_is_published() {
 #[test]
 fn forced_timeout_kills_and_reaps() {
     let dir = std::env::temp_dir().join(format!("gpui-timeout-{}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create forced timeout process supervisor test directory");
     let out = dir.join("timeout.mcap");
     let encoded = frame_message(1, &[1, 2]);
     let s = Supervisor::new();

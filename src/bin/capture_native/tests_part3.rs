@@ -471,7 +471,7 @@ fn raw_admission_failure_is_visible_and_never_claims_completion() {
     }
     let queue = RecorderQueue::new();
     request_derived_recording_stop(Some(&message), &queue, &bus);
-    let mut queued = queue.state.lock().unwrap();
+    let mut queued = queue.state.lock().expect("recorder queue state lock");
     let popped = queued.core.pop();
     assert_eq!(queued.core.pending_control_operations(), 1);
     assert!(matches!(
@@ -981,7 +981,7 @@ fn real_writer_failure_latches_admission_and_reports_one_cause() {
     assert!(!report);
     let admission_error = queue
         .push_batch(oversized_for_queue_batch(1))
-        .unwrap_err();
+        .expect_err("reported admission failure rejects batch");
     assert!(matches!(
         &admission_error,
         native_acquisition::QueueError::ReportedFailure { message } if message == &failure
@@ -1036,7 +1036,7 @@ fn driver_call_returned_blocks_recording_until_a_fresh_applied_shadow_exists() {
         .unwrap_err()
         .contains("configured camera reopen")
     );
-    assert!(queue.state.lock().unwrap().core.is_empty());
+    assert!(queue.state.lock().expect("recorder queue state lock").core.is_empty());
     let mut reopened = returned.clone();
     reopened.session_generation += 1;
     reopened.request_id = 1;
@@ -1201,7 +1201,7 @@ fn output_error_unwinds_through_worker_cleanup_and_finalizes_an_incomplete_recor
             .any(|window| window == b"completion.pcapmsg")
     );
     assert_eq!(
-        queue.state.lock().unwrap().core.lifecycle(),
+        queue.state.lock().expect("recorder queue state lock").core.lifecycle(),
         QueueLifecycle::Closed
     );
 }
@@ -1405,7 +1405,7 @@ fn raw_finalize_failure_is_applied_before_derived_stop_is_queued() {
         recording.failure_scope(),
         Some(RecordingFailureScope::TrialCritical)
     );
-    let mut queued = queue.state.lock().unwrap();
+    let mut queued = queue.state.lock().expect("recorder queue state lock");
     let popped = queued.core.pop();
     assert_eq!(queued.core.pending_control_operations(), 1);
     assert!(matches!(

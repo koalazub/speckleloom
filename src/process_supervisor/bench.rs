@@ -1376,7 +1376,7 @@ struct BenchForwarderMonitor {
 
 #[cfg(test)]
 fn trigger_bench_start_panic(message: String) -> ! {
-    panic!("{message}");
+    std::panic::panic_any(message)
 }
 
 impl Default for BenchForwarderMonitor {

@@ -1442,9 +1442,9 @@ impl CalibratedRecordingHarness {
             .acknowledged_request_id;
         state.apply_status = ApplyStatus::Rejected;
         state.error = Some(error.into());
-        let _ = self
-            .supervisor
-            .accept_worker_configuration_state_for_test(state);
+        self.supervisor
+            .accept_worker_configuration_state_for_test(state)
+            .expect("camera configuration supervisor test operation");
     }
 
     fn acknowledge_reopen(&self) -> u64 {
@@ -5062,9 +5062,12 @@ fn prepared_recording_display_failure_aborts_before_wavegen_arming() {
         instrument_targets: native_instruments::BenchInstrumentTargets::Both,
         preset: native_instruments::BenchPreset::default(),
     };
-    let _ = harness
+    if let Err(error) = harness
         .supervisor
-        .start_prepared_recording(preparation_context(&harness, "disp-fail.mcap"), plan);
+        .start_prepared_recording(preparation_context(&harness, "disp-fail.mcap"), plan)
+    {
+        eprintln!("prepared recording display failure start result: {error}");
+    }
     let settled = wait_for_preparation_settled(&harness.supervisor);
     assert!(matches!(
         settled,
@@ -5104,9 +5107,12 @@ fn prepared_recording_scope_missing_with_both_aborts_without_activating_wavegen(
         instrument_targets: native_instruments::BenchInstrumentTargets::Both,
         preset: native_instruments::BenchPreset::default(),
     };
-    let _ = harness
+    if let Err(error) = harness
         .supervisor
-        .start_prepared_recording(preparation_context(&harness, "scope-miss.mcap"), plan);
+        .start_prepared_recording(preparation_context(&harness, "scope-miss.mcap"), plan)
+    {
+        eprintln!("prepared recording scope-missing start result: {error}");
+    }
     let settled = wait_for_preparation_settled(&harness.supervisor);
     assert!(matches!(
         settled,
@@ -5148,9 +5154,12 @@ fn prepared_recording_scope_readback_failure_with_both_aborts_without_activating
         instrument_targets: native_instruments::BenchInstrumentTargets::Both,
         preset: native_instruments::BenchPreset::default(),
     };
-    let _ = harness
+    if let Err(error) = harness
         .supervisor
-        .start_prepared_recording(preparation_context(&harness, "scope-bad.mcap"), plan);
+        .start_prepared_recording(preparation_context(&harness, "scope-bad.mcap"), plan)
+    {
+        eprintln!("prepared recording scope-readback start result: {error}");
+    }
     let settled = wait_for_preparation_settled(&harness.supervisor);
     assert!(matches!(
         settled,
@@ -5626,9 +5635,12 @@ fn prepared_recording_unreachable_displays_abort_before_wavegen_arming() {
         instrument_targets: native_instruments::BenchInstrumentTargets::Both,
         preset: native_instruments::BenchPreset::default(),
     };
-    let _ = harness
+    if let Err(error) = harness
         .supervisor
-        .start_prepared_recording(preparation_context(&harness, "unreach-disp.mcap"), plan);
+        .start_prepared_recording(preparation_context(&harness, "unreach-disp.mcap"), plan)
+    {
+        eprintln!("prepared recording unreachable-display start result: {error}");
+    }
     let settled = wait_for_preparation_settled(&harness.supervisor);
     assert!(matches!(
         settled,
