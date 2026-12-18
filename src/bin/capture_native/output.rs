@@ -16,7 +16,7 @@ pub(super) use native_acquisition::{
 use native_acquisition::{
     FailureCategory, MonoTime, OutputBusCore, OutputFailure as CoreOutputFailure, OutputLimits,
 };
-use native_stream_types::{NativeDeviceInfo, NativePreviewFrame};
+use native_stream_types::NativeDeviceInfo;
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -529,21 +529,6 @@ pub(super) fn finished_packet(
 ) -> Result<Vec<u8>, String> {
     capture_protocol_core::encode_session_finished(total_events, elapsed_seconds, error)
         .map_err(|error| error.to_string())
-}
-
-pub(super) fn frame_packet(frame: &NativePreviewFrame, sequence: u64) -> Result<Vec<u8>, String> {
-    capture_protocol_core::encode_frame_packet(&capture_protocol_core::FramePacket {
-        sequence,
-        width: frame.width,
-        height: frame.height,
-        sensor_width: frame.sensor_width,
-        sensor_height: frame.sensor_height,
-        sensor_clock_us: frame.sensor_clock_us,
-        pixels: &frame.pixels,
-    })
-    .map_err(|error| {
-        format!("preview produced a frame outside the capture protocol bounds: {error}")
-    })
 }
 
 pub(super) fn ready_packet(

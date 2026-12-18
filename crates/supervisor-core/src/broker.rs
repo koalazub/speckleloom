@@ -437,8 +437,7 @@ impl ControlFrameBuffer {
         if let Some(bytes) = self.buffer.get(..ENVELOPE_PREFIX_BYTES) {
             prefix.copy_from_slice(bytes);
         }
-        let declared =
-            declared_packet_length(prefix).map_err(BrokerControlError::InvalidLength)?;
+        let declared = declared_packet_length(prefix).map_err(BrokerControlError::InvalidLength)?;
         Ok(declared + ENVELOPE_PREFIX_BYTES)
     }
 
@@ -522,7 +521,13 @@ impl CleanupBrokerPolicy {
     }
 
     pub const fn production() -> Self {
-        Self::new(250_000_000, 4_000_000_000, 2_500_000_000, 3_000_000_000, 500_000_000)
+        Self::new(
+            250_000_000,
+            4_000_000_000,
+            2_500_000_000,
+            3_000_000_000,
+            500_000_000,
+        )
     }
 }
 
@@ -555,14 +560,18 @@ impl CleanupPhase {
 
     pub fn stop(&mut self, now_ns: u64) {
         *self = match *self {
-            Self::Running => Self::Stopping { started_at_ns: now_ns },
+            Self::Running => Self::Stopping {
+                started_at_ns: now_ns,
+            },
             Self::Stopping { started_at_ns } => Self::Stopping { started_at_ns },
             Self::Failed {
                 started_at_ns: Some(started_at_ns),
             } => Self::Failed {
                 started_at_ns: Some(started_at_ns),
             },
-            Self::Failed { started_at_ns: None } => Self::Failed {
+            Self::Failed {
+                started_at_ns: None,
+            } => Self::Failed {
                 started_at_ns: Some(now_ns),
             },
         };
@@ -625,14 +634,7 @@ impl OwnedProcessState {
     }
 
     pub const fn killed(self) -> bool {
-        matches!(
-            self,
-            Self::Killed
-                | Self::Exited {
-                    forced: true,
-                    ..
-                }
-        )
+        matches!(self, Self::Killed | Self::Exited { forced: true, .. })
     }
 
     pub const fn exited(self) -> bool {
@@ -831,8 +833,14 @@ impl ViewerLeaseCore {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrokerDiagnostic {
     UnknownOperation(u64),
-    ViewerReaped { pid: Pid, forced: bool },
-    ChildrenReaped { worker_status: ProcessExit, forced: bool },
+    ViewerReaped {
+        pid: Pid,
+        forced: bool,
+    },
+    ChildrenReaped {
+        worker_status: ProcessExit,
+        forced: bool,
+    },
     ControlDeliveryStalled,
     CleanupDeadlineExceeded,
     WatchdogEscalation,
@@ -949,7 +957,10 @@ pub struct ViewerOwnership {
 pub enum BrokerOwnerEvent<'a> {
     BrokerFrame([u8; BROKER_REQUEST_BYTES]),
     BrokerClosed,
-    ViewerSpawned { pid: Pid, port: u16 },
+    ViewerSpawned {
+        pid: Pid,
+        port: u16,
+    },
     ViewerSpawnFailed,
     ViewerExitObserved(ProcessExit),
     WorkerExitObserved(ProcessExit),
@@ -964,7 +975,9 @@ pub enum BrokerOwnerEvent<'a> {
         plan: ControlReadPlan,
     },
     ControlClosed,
-    ControlWritten { count: usize },
+    ControlWritten {
+        count: usize,
+    },
     OwnerError,
 }
 
@@ -1064,9 +1077,7 @@ impl BrokerOwner {
     }
 
     pub fn pending_control_deadline_ns(&self) -> Option<u64> {
-        self.pending
-            .as_ref()
-            .map(PendingControl::deadline_ns)
+        self.pending.as_ref().map(PendingControl::deadline_ns)
     }
 
     pub fn control_read_plan(&self) -> Result<Option<ControlReadPlan>, BrokerOwnerError> {
@@ -1257,16 +1268,12 @@ impl BrokerOwner {
                         Some(viewer) if viewer.process.exited() => ViewerStatusReply::Exited,
                         Some(_) => ViewerStatusReply::Running,
                     };
-                    effects.push(BrokerOwnerEffect::Reply(BrokerReply::ViewerStatus(
-                        reply,
-                    )));
+                    effects.push(BrokerOwnerEffect::Reply(BrokerReply::ViewerStatus(reply)));
                 }
                 Ok(BrokerRequest::StopViewer { token }) => {
                     {
-                        let Some(viewer) = self
-                            .viewer
-                            .as_mut()
-                            .filter(|viewer| viewer.token == token)
+                        let Some(viewer) =
+                            self.viewer.as_mut().filter(|viewer| viewer.token == token)
                         else {
                             effects.push(BrokerOwnerEffect::Reply(BrokerReply::StopViewer(
                                 StopViewerReply::Rejected,
@@ -1292,8 +1299,8 @@ impl BrokerOwner {
                     .next_token
                     .checked_add(1)
                     .ok_or(BrokerOwnerError::ViewerOwnershipGenerationExhausted)?;
-                let token =
-                    ViewerToken::new(self.next_token).ok_or(BrokerOwnerError::InvalidViewerToken)?;
+                let token = ViewerToken::new(self.next_token)
+                    .ok_or(BrokerOwnerError::InvalidViewerToken)?;
                 self.viewer = Some(ViewerOwnership {
                     pid,
                     token,
@@ -1457,7 +1464,11 @@ mod tests {
     fn start_viewer(owner: &mut BrokerOwner, pid: u32, port: u16, now_ns: u64) {
         assert_eq!(
             owner
-                .apply(BrokerOwnerEvent::BrokerFrame(BrokerRequest::StartViewer.encode()), now_ns, |_| false)
+                .apply(
+                    BrokerOwnerEvent::BrokerFrame(BrokerRequest::StartViewer.encode()),
+                    now_ns,
+                    |_| false
+                )
                 .unwrap(),
             vec![BrokerOwnerEffect::SpawnViewer]
         );
@@ -1499,13 +1510,28 @@ mod tests {
         assert_eq!(status.encode(), expected);
         assert_eq!(BrokerRequest::decode(&expected), Ok(status));
         let stop = BrokerRequest::StopViewer { token };
-        assert_eq!(StopViewerReply::decode(&stop.encode()), StopViewerReply::Stopped);
+        assert_eq!(
+            StopViewerReply::decode(&stop.encode()),
+            StopViewerReply::Stopped
+        );
         let rejected = BrokerWire::rejected().encode();
         assert!(BrokerWire::decode(&rejected).is_rejected());
-        assert_eq!(BeginCleanupReply::decode(&rejected), BeginCleanupReply::Rejected);
-        assert_eq!(StartViewerReply::decode(&rejected), Ok(StartViewerReply::Rejected));
-        assert_eq!(ViewerStatusReply::decode(&rejected), ViewerStatusReply::Rejected);
-        assert_eq!(StopViewerReply::decode(&rejected), StopViewerReply::Rejected);
+        assert_eq!(
+            BeginCleanupReply::decode(&rejected),
+            BeginCleanupReply::Rejected
+        );
+        assert_eq!(
+            StartViewerReply::decode(&rejected),
+            Ok(StartViewerReply::Rejected)
+        );
+        assert_eq!(
+            ViewerStatusReply::decode(&rejected),
+            ViewerStatusReply::Rejected
+        );
+        assert_eq!(
+            StopViewerReply::decode(&rejected),
+            StopViewerReply::Rejected
+        );
         let mut unknown = BrokerRequest::BeginCleanup.encode();
         unknown[..8].copy_from_slice(&17_u64.to_le_bytes());
         assert_eq!(
@@ -1549,9 +1575,8 @@ mod tests {
         assert_eq!(buffer.take().len(), 12);
         assert!(buffer.is_empty());
         buffer.append(&[1, 0, 0, 0]);
-        let invalid = BrokerControlError::InvalidLength(
-            capture_protocol_core::ProtocolError::InvalidLength,
-        );
+        let invalid =
+            BrokerControlError::InvalidLength(capture_protocol_core::ProtocolError::InvalidLength);
         assert_eq!(buffer.required_bytes(), Err(invalid.clone()));
         assert_eq!(
             invalid.to_string(),
@@ -1598,9 +1623,7 @@ mod tests {
             assert_eq!(
                 owner
                     .apply(
-                        BrokerOwnerEvent::BrokerFrame(
-                            BrokerRequest::StopViewer { token }.encode()
-                        ),
+                        BrokerOwnerEvent::BrokerFrame(BrokerRequest::StopViewer { token }.encode()),
                         31,
                         |_| false
                     )
@@ -1884,10 +1907,12 @@ mod tests {
                     |_| false
                 )
                 .unwrap(),
-            vec![BrokerOwnerEffect::Diagnostic(BrokerDiagnostic::ViewerReaped {
-                pid: Pid(300),
-                forced: true,
-            })]
+            vec![BrokerOwnerEffect::Diagnostic(
+                BrokerDiagnostic::ViewerReaped {
+                    pid: Pid(300),
+                    forced: true,
+                }
+            )]
         );
         assert_eq!(
             owner
@@ -1913,12 +1938,12 @@ mod tests {
         );
         let completion = owner.completion().unwrap();
         assert_eq!(completion.exit, BrokerExit::Forced);
-        assert_eq!(completion.forced, true);
+        assert!(completion.forced);
         assert_eq!(completion.worker_status, ProcessExit::Signal(9));
 
-        let mut watchdog = owner();
-        start_viewer(&mut watchdog, 300, 41000, 0);
-        let effects = watchdog
+        let mut watchdog_owner = self::owner();
+        start_viewer(&mut watchdog_owner, 300, 41000, 0);
+        let effects = watchdog_owner
             .apply(BrokerOwnerEvent::Signal(Signal::User1), 10, |_| false)
             .unwrap();
         assert_eq!(
@@ -1929,7 +1954,7 @@ mod tests {
                 BrokerOwnerEffect::Diagnostic(BrokerDiagnostic::WatchdogEscalation),
             ]
         );
-        assert!(watchdog.phase().failed());
+        assert!(watchdog_owner.phase().failed());
     }
 
     #[test]
@@ -2045,11 +2070,7 @@ mod tests {
             Some(frame.get(5..).unwrap())
         );
         owner
-            .apply(
-                BrokerOwnerEvent::ControlWritten { count: 7 },
-                3,
-                |_| false,
-            )
+            .apply(BrokerOwnerEvent::ControlWritten { count: 7 }, 3, |_| false)
             .unwrap();
         assert!(!owner.has_pending_control());
         assert_eq!(

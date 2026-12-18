@@ -14,6 +14,7 @@ mod diagnostic_category;
 mod native_cleanup_owner;
 #[path = "../native_configuration.rs"]
 mod native_configuration;
+#[cfg(test)]
 #[path = "../native_display_policy.rs"]
 mod native_display_policy;
 #[path = "../native_rerun.rs"]

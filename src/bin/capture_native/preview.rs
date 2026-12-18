@@ -246,14 +246,17 @@ impl NativePreviewBackend {
         geometry: SensorGeometry,
         accumulation_ms: u32,
     ) -> Result<Self, PreviewFailure> {
-        let preview =
-            NativePreview::new_full_resolution(geometry.width(), geometry.height(), accumulation_ms)
-                .map_err(|error| {
-                    PreviewFailure::new(
-                        PreviewFailureKind::Init,
-                        format!("native preview could not initialize: {error}"),
-                    )
-                })?;
+        let preview = NativePreview::new_full_resolution(
+            geometry.width(),
+            geometry.height(),
+            accumulation_ms,
+        )
+        .map_err(|error| {
+            PreviewFailure::new(
+                PreviewFailureKind::Init,
+                format!("native preview could not initialize: {error}"),
+            )
+        })?;
         Ok(Self {
             preview,
             frame_buffer: PreviewFrameBuffer::new(),
@@ -263,7 +266,8 @@ impl NativePreviewBackend {
 
 impl PreviewBackend for NativePreviewBackend {
     type Batch = NativeBatch;
-    type Frame<'a> = &'a NativePreviewFrame
+    type Frame<'a>
+        = &'a NativePreviewFrame
     where
         Self: 'a;
 

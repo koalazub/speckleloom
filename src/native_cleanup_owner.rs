@@ -11,9 +11,9 @@ use std::{
 };
 
 use supervisor_core::{
-    BeginCleanupReply, BROKER_REQUEST_BYTES, BrokerFrameReader, BrokerOwner, BrokerOwnerEffect,
+    BROKER_REQUEST_BYTES, BeginCleanupReply, BrokerFrameReader, BrokerOwner, BrokerOwnerEffect,
     BrokerOwnerError, BrokerOwnerEvent, BrokerRequest, CONTROL_READ_CHUNK_BYTES, LeasePresence,
-    Pid, ProcessExit, PRODUCTION_BROKER_POLICY, Signal as CoreSignal, StartViewerReply,
+    PRODUCTION_BROKER_POLICY, Pid, ProcessExit, Signal as CoreSignal, StartViewerReply,
     StopViewerReply, ViewerLeaseCore, ViewerLeaseError, ViewerStatusReply,
 };
 
@@ -162,11 +162,11 @@ impl OwnedProcess {
             )
         })?;
         if let Err(error) = signal_process_group(group, signal) {
-            if error.raw_os_error() == Some(libc::EPERM) {
-                if let Some(status) = self.child.try_wait()? {
-                    self.reaped = true;
-                    return Ok(SignalDelivery::Exited(status));
-                }
+            if error.raw_os_error() == Some(libc::EPERM)
+                && let Some(status) = self.child.try_wait()?
+            {
+                self.reaped = true;
+                return Ok(SignalDelivery::Exited(status));
             }
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(io::Error::new(
@@ -348,22 +348,14 @@ impl Owner {
             BrokerOwnerEffect::SpawnViewer => Err(io::Error::other(
                 "cleanup broker viewer spawn requires a request context",
             )),
-            BrokerOwnerEffect::SignalViewer(signal) => {
-                self.deliver_viewer_signal(signal, now_ns)
-            }
+            BrokerOwnerEffect::SignalViewer(signal) => self.deliver_viewer_signal(signal, now_ns),
             BrokerOwnerEffect::KillViewer => self.deliver_viewer_kill(now_ns),
-            BrokerOwnerEffect::SignalWorker(signal) => {
-                self.deliver_worker_signal(signal, now_ns)
-            }
+            BrokerOwnerEffect::SignalWorker(signal) => self.deliver_worker_signal(signal, now_ns),
             BrokerOwnerEffect::KillWorker => self.deliver_worker_kill(now_ns),
         }
     }
 
-    fn execute_effects(
-        &mut self,
-        effects: Vec<BrokerOwnerEffect>,
-        now_ns: u64,
-    ) -> io::Result<()> {
+    fn execute_effects(&mut self, effects: Vec<BrokerOwnerEffect>, now_ns: u64) -> io::Result<()> {
         let mut deferred_error = None;
         for effect in effects {
             let is_kill = matches!(
@@ -472,19 +464,22 @@ impl Owner {
         };
         if let Ok(request) = BrokerRequest::decode(&frame)
             && self.core.viewer_request_requires_probe(request)
+            && let Some(status) = self.probe_viewer_exit()?
         {
-            if let Some(status) = self.probe_viewer_exit()? {
-                let now_ns = self.now_ns();
-                self.apply_event(
-                    BrokerOwnerEvent::ViewerExitObserved(process_exit(status)),
-                    now_ns,
-                )?;
-            }
+            let now_ns = self.now_ns();
+            self.apply_event(
+                BrokerOwnerEvent::ViewerExitObserved(process_exit(status)),
+                now_ns,
+            )?;
         }
         let now_ns = self.now_ns();
         let effects = self
             .core
-            .apply(BrokerOwnerEvent::BrokerFrame(frame), now_ns, self.is_shutdown)
+            .apply(
+                BrokerOwnerEvent::BrokerFrame(frame),
+                now_ns,
+                self.is_shutdown,
+            )
             .map_err(owner_error)?;
         self.sync_control_handle();
         for effect in effects {
@@ -510,11 +505,7 @@ impl Owner {
     }
 
     fn forward_input(&mut self) -> io::Result<()> {
-        let Some(plan) = self
-            .core
-            .control_read_plan()
-            .map_err(owner_error)?
-        else {
+        let Some(plan) = self.core.control_read_plan().map_err(owner_error)? else {
             return Ok(());
         };
         let mut buffer = [0_u8; CONTROL_READ_CHUNK_BYTES];
@@ -582,7 +573,10 @@ impl Owner {
     fn abandon_on_error(&mut self) {
         let now_ns = self.now_ns();
         let is_shutdown = self.is_shutdown;
-        if let Ok(effects) = self.core.apply(BrokerOwnerEvent::OwnerError, now_ns, is_shutdown) {
+        if let Ok(effects) = self
+            .core
+            .apply(BrokerOwnerEvent::OwnerError, now_ns, is_shutdown)
+        {
             self.sync_control_handle();
             let _ = self.execute_effects(effects, now_ns);
         }
@@ -754,9 +748,7 @@ fn rejected_error() -> String {
     ViewerLeaseError::Rejected.to_string()
 }
 
-fn exchange(
-    frame: [u8; BROKER_REQUEST_BYTES],
-) -> Result<[u8; BROKER_REQUEST_BYTES], String> {
+fn exchange(frame: [u8; BROKER_REQUEST_BYTES]) -> Result<[u8; BROKER_REQUEST_BYTES], String> {
     let mut stream = client()?
         .lock()
         .map_err(|_| "native cleanup broker poisoned")?;

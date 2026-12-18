@@ -575,7 +575,8 @@ pub trait PreviewBackend {
 
 impl<R: PreviewRenderer> PreviewBackend for R {
     type Batch = CapturedBatch;
-    type Frame<'a> = FrameImage
+    type Frame<'a>
+        = FrameImage
     where
         Self: 'a;
 
@@ -825,11 +826,7 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
         })
     }
 
-    pub fn submit_batch(
-        &mut self,
-        batch: Arc<R::Batch>,
-        _now: MonoTime,
-    ) -> PreviewSubmitOutcome {
+    pub fn submit_batch(&mut self, batch: Arc<R::Batch>, _now: MonoTime) -> PreviewSubmitOutcome {
         let Some(settings) = self.state.settings().cloned() else {
             return PreviewSubmitOutcome::SkippedFailed;
         };
@@ -954,7 +951,8 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
                 self.dirty = false;
                 self.worker_generation = Some(work.settings.generation);
                 self.display_controller = Some(controller);
-                self.cadence.set_target_fps(work.settings.target_fps, clock());
+                self.cadence
+                    .set_target_fps(work.settings.target_fps, clock());
                 self.stats.accumulation_ms = applied.accumulation_ms;
                 self.stats.display_policy = Some(applied);
             }
@@ -1021,11 +1019,7 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
                 Err(failure) => return self.fail_and_return(failure),
             };
             let immediate = self.stats.sequence == 0;
-            let interval_ns = self
-                .cadence
-                .interval()
-                .as_nanos()
-                .min(u128::from(u64::MAX)) as u64;
+            let interval_ns = self.cadence.interval().as_nanos().min(u128::from(u64::MAX)) as u64;
             let published_at = clock();
             let fps = self.cadence.published(published_at);
             self.processing = self
@@ -1071,8 +1065,8 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
         let sensor_height = frame.sensor_height();
         let sensor_clock_us = frame.sensor_clock_us();
         let pixel_bytes = frame.pixels().len();
-        let packet = capture_protocol_core::encode_frame_packet(
-            &capture_protocol_core::FramePacket {
+        let packet =
+            capture_protocol_core::encode_frame_packet(&capture_protocol_core::FramePacket {
                 sequence,
                 width,
                 height,
@@ -1080,9 +1074,8 @@ impl<R: PreviewBackend> PreviewPipeline<R> {
                 sensor_height,
                 sensor_clock_us,
                 pixels: frame.pixels(),
-            },
-        )
-        .map_err(|error| R::frame_packet_failure(&error.to_string()))?;
+            })
+            .map_err(|error| R::frame_packet_failure(&error.to_string()))?;
         Ok(RenderedFrameParts {
             packet,
             width,

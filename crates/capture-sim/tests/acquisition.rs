@@ -797,18 +797,16 @@ fn supervisor_process_scenario_covers_every_fault_with_deterministic_reports() {
         if fault == SupervisorFault::CleanupBrokerForced {
             assert!(output.contains("viewer_interrupt_ignored"));
             assert!(output.contains("reply:stop_viewer:rejected"));
-            assert!(
-                output.contains(
-                    "diagnostic:owned viewer reaped; pid=300; forced=true"
-                )
-            );
+            assert!(output.contains("diagnostic:owned viewer reaped; pid=300; forced=true"));
         }
         if fault == SupervisorFault::CleanupBrokerWatchdog {
             assert!(output.contains("diagnostic:watchdog requested cleanup escalation"));
             assert!(!output.contains("diagnostic:cleanup deadline exceeded"));
         }
         if fault == SupervisorFault::CleanupBrokerControlStall {
-            assert!(output.contains("diagnostic:capture control delivery stalled; cleanup requested"));
+            assert!(
+                output.contains("diagnostic:capture control delivery stalled; cleanup requested")
+            );
             assert!(output.contains("diagnostic:cleanup deadline exceeded"));
         }
         if fault == SupervisorFault::CleanupBrokerRepeatedDeadline {

@@ -484,7 +484,10 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
                             ),
                             "{case}"
                         );
-                        assert!(effects.contains("diagnostic:cleanup deadline exceeded"), "{case}");
+                        assert!(
+                            effects.contains("diagnostic:cleanup deadline exceeded"),
+                            "{case}"
+                        );
                     }
                     SupervisorFault::CleanupBrokerRepeatedDeadline => {
                         assert!(effects.contains("signal_viewer:SIGINT"), "{case}");
@@ -492,7 +495,10 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
                         assert!(effects.contains("kill_worker"), "{case}");
                     }
                     SupervisorFault::CleanupBrokerGraceful => {
-                        assert!(effects.contains("reply:start_viewer:started:token=1:"), "{case}");
+                        assert!(
+                            effects.contains("reply:start_viewer:started:token=1:"),
+                            "{case}"
+                        );
                         assert!(effects.contains("reply:start_viewer:rejected"), "{case}");
                         assert!(effects.contains("reply:viewer_status:rejected"), "{case}");
                         assert!(effects.contains("reply:stop_viewer:rejected"), "{case}");

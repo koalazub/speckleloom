@@ -6,11 +6,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use supervisor_core::{
     BeginCleanupReply, BrokerCompletion, BrokerDiagnostic, BrokerExit, BrokerFrameReader,
-    BrokerOwner, BrokerOwnerEffect, BrokerOwnerError, BrokerOwnerEvent, BrokerReply,
-    BrokerRequest, CleanupEffect, CleanupEvent, CleanupOwner, CleanupPolicy, CleanupStage,
-    ControlPipeCore,
-    ControlWriteFault, ExitStatus, FrameDecoder, Pid, ProcessEvent, ProcessPhase, ProcessTable,
-    ProcessExit, PRODUCTION_BROKER_POLICY, Signal, StartViewerReply, StopViewerReply,
+    BrokerOwner, BrokerOwnerEffect, BrokerOwnerError, BrokerOwnerEvent, BrokerReply, BrokerRequest,
+    CleanupEffect, CleanupEvent, CleanupOwner, CleanupPolicy, CleanupStage, ControlPipeCore,
+    ControlWriteFault, ExitStatus, FrameDecoder, PRODUCTION_BROKER_POLICY, Pid, ProcessEvent,
+    ProcessExit, ProcessPhase, ProcessTable, Signal, StartViewerReply, StopViewerReply,
     SupervisorWake, ViewerStatusReply, ViewerToken, WakeSet, WriteProgress,
 };
 
@@ -1505,13 +1504,13 @@ impl SupervisorReport {
 
 pub(crate) enum SupervisorRuntime {
     Process(Box<SupervisorMachine>),
-    Broker(BrokerCleanupMachine),
+    Broker(Box<BrokerCleanupMachine>),
 }
 
 impl SupervisorRuntime {
     pub(crate) fn prepare(spec: SupervisorSpec) -> Result<Self, SupervisorOracleError> {
         if spec.fault.is_cleanup_broker() {
-            BrokerCleanupMachine::prepare(spec).map(Self::Broker)
+            BrokerCleanupMachine::prepare(spec).map(|machine| Self::Broker(Box::new(machine)))
         } else {
             SupervisorMachine::prepare(spec).map(|machine| Self::Process(Box::new(machine)))
         }
@@ -1688,10 +1687,7 @@ fn broker_scenario(fault: SupervisorFault) -> Result<BrokerScenarioPlan, Supervi
                 .map_or_else(Vec::new, |bytes| bytes.to_vec());
             plan.worker_exit_after_cleanup = true;
             plan.script = vec![
-                broker_step(
-                    broker_ms(5),
-                    BrokerScriptAction::RawBytes(unknown.to_vec()),
-                ),
+                broker_step(broker_ms(5), BrokerScriptAction::RawBytes(unknown.to_vec())),
                 broker_step(broker_ms(10), BrokerScriptAction::RawBytes(first)),
                 broker_step(broker_ms(11), BrokerScriptAction::RawBytes(rest)),
                 broker_step(
@@ -1831,10 +1827,7 @@ fn broker_scenario(fault: SupervisorFault) -> Result<BrokerScenarioPlan, Supervi
                     broker_ms(40),
                     BrokerScriptAction::Request(BrokerRequest::BeginCleanup),
                 ),
-                broker_step(
-                    broker_ms(120),
-                    BrokerScriptAction::Signal(Signal::User1),
-                ),
+                broker_step(broker_ms(120), BrokerScriptAction::Signal(Signal::User1)),
             ];
         }
         SupervisorFault::CleanupBrokerControlStall => {
@@ -2140,8 +2133,11 @@ impl BrokerCleanupMachine {
             let _ = self.kernel.cancel(previous);
         }
         let deadline = self.now_ns().saturating_add(delay_ns);
-        let wake_id =
-            self.schedule_at(BROKER_ACTOR_VIEWER, deadline, BrokerSimEvent::ViewerExit(status))?;
+        let wake_id = self.schedule_at(
+            BROKER_ACTOR_VIEWER,
+            deadline,
+            BrokerSimEvent::ViewerExit(status),
+        )?;
         self.viewer_exit_wake = Some(wake_id);
         Ok(())
     }
@@ -2155,8 +2151,11 @@ impl BrokerCleanupMachine {
             let _ = self.kernel.cancel(previous);
         }
         let deadline = self.now_ns().saturating_add(delay_ns);
-        let wake_id =
-            self.schedule_at(BROKER_ACTOR_WORKER, deadline, BrokerSimEvent::WorkerExit(status))?;
+        let wake_id = self.schedule_at(
+            BROKER_ACTOR_WORKER,
+            deadline,
+            BrokerSimEvent::WorkerExit(status),
+        )?;
         self.worker_exit_wake = Some(wake_id);
         Ok(())
     }
@@ -2188,9 +2187,7 @@ impl BrokerCleanupMachine {
             BrokerOwnerEffect::Reply(reply) => {
                 let bytes = reply.encode();
                 let codec_valid = match reply {
-                    BrokerReply::BeginCleanup(inner) => {
-                        BeginCleanupReply::decode(&bytes) == inner
-                    }
+                    BrokerReply::BeginCleanup(inner) => BeginCleanupReply::decode(&bytes) == inner,
                     BrokerReply::StartViewer(inner) => {
                         matches!(StartViewerReply::decode(&bytes), Ok(decoded) if decoded == inner)
                     }
@@ -2312,8 +2309,11 @@ impl BrokerCleanupMachine {
             BrokerScriptAction::WorkerExit(status) => {
                 if !self.core.worker_is_exited() && self.worker_exit_wake.is_none() {
                     let now_ns = self.now_ns();
-                    let wake_id =
-                        self.schedule_at(BROKER_ACTOR_WORKER, now_ns, BrokerSimEvent::WorkerExit(status))?;
+                    let wake_id = self.schedule_at(
+                        BROKER_ACTOR_WORKER,
+                        now_ns,
+                        BrokerSimEvent::WorkerExit(status),
+                    )?;
                     self.worker_exit_wake = Some(wake_id);
                 }
             }
@@ -2972,10 +2972,26 @@ mod tests {
     #[test]
     fn cleanup_broker_fault_matrix_replays_exact_hashes_and_bounds() {
         let cases = [
-            (SupervisorFault::CleanupBrokerGraceful, SupervisorOutcome::Completed, 0_u32),
-            (SupervisorFault::CleanupBrokerForced, SupervisorOutcome::Escalated, 1),
-            (SupervisorFault::CleanupBrokerWatchdog, SupervisorOutcome::Escalated, 2),
-            (SupervisorFault::CleanupBrokerControlStall, SupervisorOutcome::Escalated, 2),
+            (
+                SupervisorFault::CleanupBrokerGraceful,
+                SupervisorOutcome::Completed,
+                0_u32,
+            ),
+            (
+                SupervisorFault::CleanupBrokerForced,
+                SupervisorOutcome::Escalated,
+                1,
+            ),
+            (
+                SupervisorFault::CleanupBrokerWatchdog,
+                SupervisorOutcome::Escalated,
+                2,
+            ),
+            (
+                SupervisorFault::CleanupBrokerControlStall,
+                SupervisorOutcome::Escalated,
+                2,
+            ),
             (
                 SupervisorFault::CleanupBrokerRepeatedDeadline,
                 SupervisorOutcome::Escalated,
@@ -3020,7 +3036,10 @@ mod tests {
                 first.verify().unwrap();
                 hashes.insert(first.trace_hash.clone());
             }
-            assert!(hashes.len() > 1, "{fault:?} produced one trace hash across seeds");
+            assert!(
+                hashes.len() > 1,
+                "{fault:?} produced one trace hash across seeds"
+            );
         }
     }
 
@@ -3050,22 +3069,67 @@ mod tests {
         assert!(!started_one.ends_with("port=0"));
         assert!(!started_two.ends_with("port=0"));
         assert_ne!(started_one, started_two);
-        assert_eq!(broker_effect_count(&report, "reply:start_viewer:rejected"), 3);
-        assert_eq!(broker_effect_count(&report, "reply:viewer_status:running"), 2);
-        assert_eq!(broker_effect_count(&report, "reply:viewer_status:exited"), 1);
-        assert_eq!(broker_effect_count(&report, "reply:viewer_status:rejected"), 4);
+        assert_eq!(
+            broker_effect_count(&report, "reply:start_viewer:rejected"),
+            3
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:viewer_status:running"),
+            2
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:viewer_status:exited"),
+            1
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:viewer_status:rejected"),
+            4
+        );
         assert_eq!(broker_effect_count(&report, "reply:stop_viewer:stopped"), 3);
-        assert_eq!(broker_effect_count(&report, "reply:stop_viewer:rejected"), 2);
-        assert_eq!(broker_effect_count(&report, "reply:begin_cleanup:accepted"), 2);
+        assert_eq!(
+            broker_effect_count(&report, "reply:stop_viewer:rejected"),
+            2
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:begin_cleanup:accepted"),
+            2
+        );
         assert_eq!(broker_effect_count(&report, "signal_viewer:SIGINT"), 2);
         assert_eq!(broker_effect_count(&report, "kill_viewer"), 0);
         assert_eq!(broker_effect_count(&report, "kill_worker"), 0);
-        assert!(report.cleanup_effects.contains(&"diagnostic:unknown cleanup broker operation: 17".to_owned()));
-        assert!(report.cleanup_effects.contains(&"diagnostic:owned viewer reaped; pid=300; forced=false".to_owned()));
-        assert!(report.cleanup_effects.contains(&"diagnostic:owned viewer reaped; pid=301; forced=false".to_owned()));
-        assert!(report.trace.iter().any(|entry| entry.contains("|broker_read|7bytes:")));
-        assert!(report.trace.iter().any(|entry| entry.contains("|broker_read|9bytes:")));
-        assert!(report.trace.iter().any(|entry| entry.contains("|broker_frame|")));
+        assert!(
+            report
+                .cleanup_effects
+                .contains(&"diagnostic:unknown cleanup broker operation: 17".to_owned())
+        );
+        assert!(
+            report
+                .cleanup_effects
+                .contains(&"diagnostic:owned viewer reaped; pid=300; forced=false".to_owned())
+        );
+        assert!(
+            report
+                .cleanup_effects
+                .contains(&"diagnostic:owned viewer reaped; pid=301; forced=false".to_owned())
+        );
+        assert!(
+            report
+                .trace
+                .iter()
+                .any(|entry| entry.contains("|broker_read|7bytes:"))
+        );
+        assert!(
+            report
+                .trace
+                .iter()
+                .any(|entry| entry.contains("|broker_read|9bytes:"))
+        );
+        assert!(
+            report
+                .trace
+                .iter()
+                .any(|entry| entry.contains("|broker_frame|"))
+        );
         report.verify().unwrap();
     }
 
@@ -3087,12 +3151,31 @@ mod tests {
         );
         assert_eq!(broker_effect_count(&report, "kill_viewer"), 1);
         assert_eq!(broker_effect_count(&report, "kill_worker"), 0);
-        assert_eq!(broker_effect_count(&report, "reply:stop_viewer:rejected"), 3);
-        assert_eq!(broker_effect_count(&report, "reply:viewer_status:running"), 2);
-        assert_eq!(broker_effect_count(&report, "reply:viewer_status:exited"), 1);
-        assert_eq!(broker_effect_count(&report, "reply:start_viewer:rejected"), 3);
-        assert_eq!(broker_effect_count(&report, "reply:begin_cleanup:accepted"), 1);
-        assert!(report.cleanup_effects.contains(&"diagnostic:owned viewer reaped; pid=300; forced=true".to_owned()));
+        assert_eq!(
+            broker_effect_count(&report, "reply:stop_viewer:rejected"),
+            3
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:viewer_status:running"),
+            2
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:viewer_status:exited"),
+            1
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:start_viewer:rejected"),
+            3
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:begin_cleanup:accepted"),
+            1
+        );
+        assert!(
+            report
+                .cleanup_effects
+                .contains(&"diagnostic:owned viewer reaped; pid=300; forced=true".to_owned())
+        );
         let running_index = report
             .cleanup_effects
             .iter()
@@ -3107,10 +3190,12 @@ mod tests {
         let kill_time = broker_trace_time(&report, "|kill_viewer|");
         let worker_exit_time = broker_trace_time(&report, "|worker_exit|");
         assert!(kill_time < worker_exit_time);
-        assert!(!report
-            .cleanup_effects
-            .iter()
-            .any(|effect| effect.contains("cleanup deadline exceeded")));
+        assert!(
+            !report
+                .cleanup_effects
+                .iter()
+                .any(|effect| effect.contains("cleanup deadline exceeded"))
+        );
         assert!(report.virtual_time_ns >= 620_000_000);
         assert!(report.virtual_time_ns < 1_000_000_000);
         report.verify().unwrap();
@@ -3126,18 +3211,22 @@ mod tests {
         assert_eq!(report.outcome, SupervisorOutcome::Escalated);
         assert_eq!(report.cleanup_escalations, 2);
         assert!(
-            report
+            report.cleanup_effects.iter().any(
+                |effect| effect.starts_with("diagnostic:watchdog requested cleanup escalation")
+            )
+        );
+        assert!(
+            !report
                 .cleanup_effects
                 .iter()
-                .any(|effect| effect.starts_with("diagnostic:watchdog requested cleanup escalation"))
+                .any(|effect| effect.contains("cleanup deadline exceeded"))
         );
-        assert!(!report
-            .cleanup_effects
-            .iter()
-            .any(|effect| effect.contains("cleanup deadline exceeded")));
         assert_eq!(broker_effect_count(&report, "kill_viewer"), 1);
         assert_eq!(broker_effect_count(&report, "kill_worker"), 1);
-        assert_eq!(broker_effect_count(&report, "reply:stop_viewer:rejected"), 1);
+        assert_eq!(
+            broker_effect_count(&report, "reply:stop_viewer:rejected"),
+            1
+        );
         assert!(
             report
                 .cleanup_effects
@@ -3162,15 +3251,27 @@ mod tests {
         assert_eq!(broker_effect_count(&report, "signal_viewer:SIGINT"), 1);
         assert_eq!(broker_effect_count(&report, "kill_viewer"), 1);
         assert_eq!(broker_effect_count(&report, "kill_worker"), 1);
-        assert_eq!(broker_effect_count(&report, "reply:begin_cleanup:accepted"), 1);
-        assert_eq!(broker_effect_count(&report, "reply:viewer_status:running"), 1);
-        assert_eq!(broker_effect_count(&report, "reply:start_viewer:rejected"), 1);
+        assert_eq!(
+            broker_effect_count(&report, "reply:begin_cleanup:accepted"),
+            1
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:viewer_status:running"),
+            1
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:start_viewer:rejected"),
+            1
+        );
         let stall_time = broker_trace_time(&report, "|diagnostic|capture control delivery stalled");
         let viewer_interrupt_time = broker_trace_time(&report, "|signal_viewer|SIGINT");
         let viewer_kill_time = broker_trace_time(&report, "|kill_viewer|");
         let deadline_time = broker_trace_time(&report, "|diagnostic|cleanup deadline exceeded");
         let worker_kill_time = broker_trace_time(&report, "|kill_worker|");
-        assert_eq!(viewer_interrupt_time.saturating_sub(stall_time), 2_500_000_000);
+        assert_eq!(
+            viewer_interrupt_time.saturating_sub(stall_time),
+            2_500_000_000
+        );
         assert_eq!(viewer_kill_time.saturating_sub(stall_time), 3_000_000_000);
         assert_eq!(deadline_time.saturating_sub(stall_time), 4_000_000_000);
         assert_eq!(worker_kill_time, deadline_time);
@@ -3188,13 +3289,25 @@ mod tests {
         .unwrap();
         assert_eq!(report.outcome, SupervisorOutcome::Escalated);
         assert_eq!(report.cleanup_escalations, 2);
-        assert_eq!(broker_effect_count(&report, "reply:begin_cleanup:accepted"), 3);
+        assert_eq!(
+            broker_effect_count(&report, "reply:begin_cleanup:accepted"),
+            3
+        );
         assert_eq!(broker_effect_count(&report, "signal_viewer:SIGINT"), 1);
         assert_eq!(broker_effect_count(&report, "kill_viewer"), 1);
         assert_eq!(broker_effect_count(&report, "kill_worker"), 1);
-        assert_eq!(broker_effect_count(&report, "reply:viewer_status:exited"), 1);
-        assert_eq!(broker_effect_count(&report, "reply:viewer_status:rejected"), 1);
-        assert_eq!(broker_effect_count(&report, "reply:stop_viewer:rejected"), 2);
+        assert_eq!(
+            broker_effect_count(&report, "reply:viewer_status:exited"),
+            1
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:viewer_status:rejected"),
+            1
+        );
+        assert_eq!(
+            broker_effect_count(&report, "reply:stop_viewer:rejected"),
+            2
+        );
         assert!(
             report
                 .cleanup_effects
