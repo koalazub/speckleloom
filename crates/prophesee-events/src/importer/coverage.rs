@@ -197,7 +197,10 @@ pub(super) fn source_statistics(input: &Path) -> Option<SourceStatistics> {
             let mut record = vec![0_u8; length];
             file.read_exact(&mut record).ok()?;
             let (opcode, body) = record.split_first()?;
-            match parse_record(*opcode, body.get(8..)?).ok()? {
+            let Ok(parsed) = parse_record(*opcode, body.get(8..)?) else {
+                return None;
+            };
+            match parsed {
                 Record::Metadata(metadata) => Some(metadata.metadata),
                 _ => None,
             }

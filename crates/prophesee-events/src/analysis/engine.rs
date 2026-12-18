@@ -189,10 +189,22 @@ impl AnalysisEngine {
         let geometry = stats
             .geometry
             .ok_or_else(|| "MCAP sensor geometry is unavailable".to_string())?;
-        let width = usize::try_from(geometry.width)
-            .map_err(|error| format!("sensor geometry pixel count overflows usize: {error}"))?;
-        let height = usize::try_from(geometry.height)
-            .map_err(|error| format!("sensor geometry pixel count overflows usize: {error}"))?;
+        let width = match usize::try_from(geometry.width) {
+            Ok(width) => width,
+            Err(error) => {
+                return Err(format!(
+                    "sensor geometry pixel count overflows usize: {error}"
+                ));
+            }
+        };
+        let height = match usize::try_from(geometry.height) {
+            Ok(height) => height,
+            Err(error) => {
+                return Err(format!(
+                    "sensor geometry pixel count overflows usize: {error}"
+                ));
+            }
+        };
         let pixels = width
             .checked_mul(height)
             .ok_or_else(|| "sensor geometry pixel count overflows usize".to_string())?;
@@ -427,10 +439,22 @@ impl AnalysisEngine {
         let geometry = context
             .geometry
             .ok_or_else(|| "MCAP sensor geometry is unavailable".to_string())?;
-        let width = usize::try_from(geometry.width)
-            .map_err(|error| format!("sensor geometry pixel count overflows usize: {error}"))?;
-        let height = usize::try_from(geometry.height)
-            .map_err(|error| format!("sensor geometry pixel count overflows usize: {error}"))?;
+        let width = match usize::try_from(geometry.width) {
+            Ok(width) => width,
+            Err(error) => {
+                return Err(format!(
+                    "sensor geometry pixel count overflows usize: {error}"
+                ));
+            }
+        };
+        let height = match usize::try_from(geometry.height) {
+            Ok(height) => height,
+            Err(error) => {
+                return Err(format!(
+                    "sensor geometry pixel count overflows usize: {error}"
+                ));
+            }
+        };
         let pixels = width
             .checked_mul(height)
             .ok_or_else(|| "sensor geometry pixel count overflows usize".to_string())?;

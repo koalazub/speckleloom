@@ -2558,8 +2558,12 @@ fn log_scalar_column(
 }
 
 fn set_sensor_time(rec: &RecordingStream, time_us: u64) -> Result<(), String> {
-    let micros = i64::try_from(time_us)
-        .map_err(|error| format!("Kinematics timestamp exceeds i64: {error}"))?;
+    let micros = match i64::try_from(time_us) {
+        Ok(micros) => micros,
+        Err(error) => {
+            return Err(format!("Kinematics timestamp exceeds i64: {error}"));
+        }
+    };
     micros
         .checked_mul(1_000)
         .ok_or_else(|| "Kinematics timestamp exceeds duration timeline.".to_owned())?;

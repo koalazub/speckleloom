@@ -31,14 +31,23 @@ impl KymographPlan {
             }
             other => other.to_string(),
         })?;
-        let width = usize::try_from(sensor.width())
-            .map_err(|error| format!("kymograph width exceeds usize: {error}"))?;
-        let height = usize::try_from(sensor.height())
-            .map_err(|error| format!("kymograph height exceeds usize: {error}"))?;
+        let width = match usize::try_from(sensor.width()) {
+            Ok(width) => width,
+            Err(error) => return Err(format!("kymograph width exceeds usize: {error}")),
+        };
+        let height = match usize::try_from(sensor.height()) {
+            Ok(height) => height,
+            Err(error) => return Err(format!("kymograph height exceeds usize: {error}")),
+        };
         let bin_us = duration_us.div_ceil(MAX_TIME_BINS as u64).max(MIN_BIN_US);
-        let time_bins = usize::try_from(duration_us.div_ceil(bin_us))
-            .map_err(|error| format!("kymograph time-bin count overflows usize: {error}"))?
-            .max(1);
+        let time_bins = match usize::try_from(duration_us.div_ceil(bin_us)) {
+            Ok(time_bins) => time_bins.max(1),
+            Err(error) => {
+                return Err(format!(
+                    "kymograph time-bin count overflows usize: {error}"
+                ));
+            }
+        };
         let retained = time_bins
             .checked_mul(width.saturating_add(height))
             .and_then(|cells| cells.checked_mul(size_of::<u32>()))
@@ -98,10 +107,14 @@ impl KymographAccumulator {
         if x >= self.plan.width || y >= self.plan.height {
             return Err("decoded event coordinate exceeds kymograph geometry".into());
         }
-        let time_bin =
-            usize::try_from(event.t_us.saturating_sub(self.origin_us) / self.plan.bin_us)
-                .map_err(|error| format!("kymograph time bin overflows usize: {error}"))?
-                .min(self.plan.time_bins.saturating_sub(1));
+        let time_bin = match usize::try_from(
+            event.t_us.saturating_sub(self.origin_us) / self.plan.bin_us,
+        ) {
+            Ok(time_bin) => time_bin.min(self.plan.time_bins.saturating_sub(1)),
+            Err(error) => {
+                return Err(format!("kymograph time bin overflows usize: {error}"));
+            }
+        };
         let x_index = time_bin
             .checked_mul(self.plan.width)
             .and_then(|base| base.checked_add(x))
@@ -131,32 +144,48 @@ impl KymographAccumulator {
         time_us: i64,
     ) -> Result<(), String> {
         rec.set_time_sequence(timeline, time_us);
-        rec.log_static(
-            X_ENTITY,
-            &Image::from_rgb24(
-                render_density(&self.x_time, self.plan.width, self.plan.time_bins),
-                [
-                    u32::try_from(self.plan.width)
-                        .map_err(|error| format!("kymograph width exceeds u32: {error}"))?,
-                    u32::try_from(self.plan.time_bins)
-                        .map_err(|error| format!("kymograph time bins exceed u32: {error}"))?,
-                ],
-            ),
-        )
-        .map_err(|error| format!("cannot log kymograph x-time image: {error}"))?;
-        rec.log_static(
-            Y_ENTITY,
-            &Image::from_rgb24(
-                render_density(&self.y_time, self.plan.height, self.plan.time_bins),
-                [
-                    u32::try_from(self.plan.height)
-                        .map_err(|error| format!("kymograph height exceeds u32: {error}"))?,
-                    u32::try_from(self.plan.time_bins)
-                        .map_err(|error| format!("kymograph time bins exceed u32: {error}"))?,
-                ],
-            ),
-        )
-        .map_err(|error| format!("cannot log kymograph y-time image: {error}"))?;
+        let x_resolution = [
+            match u32::try_from(self.plan.width) {
+                Ok(width) => width,
+                Err(error) => {
+                    return Err(format!("kymograph width exceeds u32: {error}"));
+                }
+            },
+            match u32::try_from(self.plan.time_bins) {
+                Ok(time_bins) => time_bins,
+                Err(error) => {
+                    return Err(format!("kymograph time bins exceed u32: {error}"));
+                }
+            },
+        ];
+        let x_image = Image::from_rgb24(
+            render_density(&self.x_time, self.plan.width, self.plan.time_bins),
+            x_resolution,
+        );
+        if let Err(error) = rec.log_static(X_ENTITY, &x_image) {
+            return Err(format!("cannot log kymograph x-time image: {error}"));
+        }
+        let y_resolution = [
+            match u32::try_from(self.plan.height) {
+                Ok(height) => height,
+                Err(error) => {
+                    return Err(format!("kymograph height exceeds u32: {error}"));
+                }
+            },
+            match u32::try_from(self.plan.time_bins) {
+                Ok(time_bins) => time_bins,
+                Err(error) => {
+                    return Err(format!("kymograph time bins exceed u32: {error}"));
+                }
+            },
+        ];
+        let y_image = Image::from_rgb24(
+            render_density(&self.y_time, self.plan.height, self.plan.time_bins),
+            y_resolution,
+        );
+        if let Err(error) = rec.log_static(Y_ENTITY, &y_image) {
+            return Err(format!("cannot log kymograph y-time image: {error}"));
+        }
         rec.log_static(
             STATUS_ENTITY,
             &TextLog::new(format!(

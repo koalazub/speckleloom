@@ -81,8 +81,10 @@ where
         .get(4..8)
         .and_then(|bytes| bytes.first_chunk::<4>())
         .ok_or_else(|| "invalid EVB1 event count width".to_string())?;
-    let count = usize::try_from(u32::from_le_bytes(*count_bytes))
-        .map_err(|error| format!("event count is invalid: {error}"))?;
+    let count = match usize::try_from(u32::from_le_bytes(*count_bytes)) {
+        Ok(count) => count,
+        Err(error) => return Err(format!("event count is invalid: {error}")),
+    };
     if count > MAX_NATIVE_BATCH_EVENTS {
         return Err(format!(
             "EVB1 event batch has {count} records; limit is {MAX_NATIVE_BATCH_EVENTS}"
@@ -159,8 +161,10 @@ where
         .get(4..8)
         .and_then(|bytes| bytes.first_chunk::<4>())
         .ok_or_else(|| "invalid TRG1 trigger count width".to_string())?;
-    let count = usize::try_from(u32::from_le_bytes(*count_bytes))
-        .map_err(|error| format!("trigger count is invalid: {error}"))?;
+    let count = match usize::try_from(u32::from_le_bytes(*count_bytes)) {
+        Ok(count) => count,
+        Err(error) => return Err(format!("trigger count is invalid: {error}")),
+    };
     if count > MAX_NATIVE_BATCH_EVENTS {
         return Err(format!(
             "TRG1 trigger batch has {count} records; limit is {MAX_NATIVE_BATCH_EVENTS}"
