@@ -6,5 +6,5 @@ commit_date = "2026-12-17T14:53:31Z"
 resolved_at = "2026-12-17T15:03:31Z"
 license = "MIT"
 patches = []
-snapshot_package = "rune-ui"
-snapshot_version = ""
+snapshot_package = "rune"
+snapshot_version = "0.0.1"

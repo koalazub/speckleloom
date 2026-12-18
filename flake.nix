@@ -165,6 +165,7 @@
         inherit (cargoProject) version;
         src = source;
         inherit cargoDeps;
+        RUNE_REQUIRE_PRECOMPILED_SHADERS = "1";
         preBuild = ''
           export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=${rustSource}=/source"
           export RUNE_REQUIRE_PRECOMPILED_SHADERS=1
@@ -253,13 +254,49 @@
       runeSmokeCheck =
         pkgs.runCommand "prophesee-rune-smoke-check"
           {
-            nativeBuildInputs = [ pkgs.nushell ];
+            nativeBuildInputs = [
+              pkgs.coreutils
+              pkgs.jq
+            ];
           }
           ''
+            work="$NIX_BUILD_TOP/rune-smoke"
+            mkdir -p "$work"
             test -x ${nativeBinaries}/bin/rune-smoke
             test -x ${nativeBinaries}/bin/rune-gpu-smoke
-            RUNE_SMOKE_SELF_CHECK=1 ${nativeBinaries}/bin/rune-smoke
-            RUNE_SMOKE_SELF_CHECK=1 ${nativeBinaries}/bin/rune-gpu-smoke
+            RUNE_SMOKE_SELF_CHECK=1 RUNE_REQUIRE_PRECOMPILED_SHADERS=1 ${nativeBinaries}/bin/rune-smoke
+            RUNE_SMOKE_SELF_CHECK=1 RUNE_REQUIRE_PRECOMPILED_SHADERS=1 ${nativeBinaries}/bin/rune-gpu-smoke
+            RUNE_REQUIRE_PRECOMPILED_SHADERS=1 ${nativeBinaries}/bin/rune-smoke \
+              --snap "$work/rune-smoke.png" --tree "$work/rune-smoke.json" --scene on --settle
+            RUNE_REQUIRE_PRECOMPILED_SHADERS=1 ${nativeBinaries}/bin/rune-gpu-smoke \
+              --snap "$work/rune-gpu-smoke.png" --tree "$work/rune-gpu-smoke.json" --scene on --settle
+            png_dimensions() {
+              file="$1"
+              test -s "$file"
+              test "$(od -An -tx1 -N8 "$file" | tr -d ' \n')" = "89504e470d0a1a0a"
+              read w1 w2 w3 w4 h1 h2 h3 h4 < <(od -An -tu1 -j16 -N8 "$file")
+              printf '%s %s\n' \
+                "$((w1 * 16777216 + w2 * 65536 + w3 * 256 + w4))" \
+                "$((h1 * 16777216 + h2 * 65536 + h3 * 256 + h4))"
+            }
+            test "$(png_dimensions "$work/rune-smoke.png")" = "640 400"
+            test "$(png_dimensions "$work/rune-gpu-smoke.png")" = "800 600"
+            test "$(wc -c < "$work/rune-smoke.png" | tr -d ' ')" -gt 512
+            test "$(wc -c < "$work/rune-gpu-smoke.png" | tr -d ' ')" -gt 512
+            jq -e '
+              (.elements | type) == "array"
+              and (.elements | length) > 0
+              and (.elements | any(.key == "switch" and .role == "switch" and .label == "Rune Smoke"))
+              and (.elements | any((.text // "") == "Rune smoke on"))
+              and (.viewport[0] == 320 and .viewport[1] == 200)
+            ' "$work/rune-smoke.json" > /dev/null
+            jq -e '
+              (.elements | type) == "array"
+              and (.elements | length) > 0
+              and (.elements | any(.key == "pattern" and .rect[2] > 0 and .rect[3] > 0))
+              and (.elements | any((.text // "") == "Rune GPU smoke"))
+              and (.viewport[0] == 400 and .viewport[1] == 300)
+            ' "$work/rune-gpu-smoke.json" > /dev/null
             touch $out
           '';
       delivery = import ./nix/application.nix {
