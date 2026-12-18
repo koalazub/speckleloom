@@ -2581,11 +2581,11 @@ mod tests {
         }
     }
 
-    fn byte_slice(
-        bytes: &[u8],
+    fn byte_slice<'a>(
+        bytes: &'a [u8],
         range: std::ops::Range<usize>,
         context: &str,
-    ) -> Result<&[u8], Box<dyn std::error::Error>> {
+    ) -> Result<&'a [u8], Box<dyn std::error::Error>> {
         bytes
             .get(range)
             .ok_or_else(|| test_error(format!("missing {context} bytes")))
@@ -3594,7 +3594,7 @@ mod tests {
         let cleanup = collect_cleanup_results(
             Err(io::Error::other("flush failure")),
             Err(io::Error::other("sync failure")),
-            Err("stats failure".into()),
+            Err(io::Error::other("stats failure")),
         );
         assert_eq!(cleanup.flush_error.as_deref(), Some("flush failure"));
         assert_eq!(cleanup.sync_error.as_deref(), Some("sync failure"));

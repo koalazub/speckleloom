@@ -1329,6 +1329,7 @@ mod tests {
     use crate::ports::CapturedBatch;
     use crate::preview::PreviewSettings;
     use crate::queue::QueueError;
+    use crate::recording::RecordEpoch;
     use crate::recording::RecordingRuntimeCore;
     use crate::recording::channel::ChannelId;
     use crate::recording::mcap::DerivedOutputFailure;
