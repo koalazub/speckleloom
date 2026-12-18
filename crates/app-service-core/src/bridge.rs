@@ -847,10 +847,9 @@ mod tests {
 
     #[test]
     fn voice_agent_and_bridge_catalog_share_commands() {
-        assert_eq!(
-            VoiceIntent::ALL.map(|intent| intent.bridge_command()),
-            ServiceCommand::ALL
-        );
+        let mut voice_commands = VoiceIntent::ALL.map(|intent| intent.bridge_command());
+        voice_commands.sort_by_key(|command| command.code());
+        assert_eq!(voice_commands, ServiceCommand::ALL);
         for intent in VoiceIntent::ALL {
             let command = intent.bridge_command();
             assert_eq!(

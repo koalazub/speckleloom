@@ -142,6 +142,7 @@ fn acquisition_adapter_matches_core_routing_counters_and_clock_fence() {
         core.diagnostics_requested()
     );
     assert!(Arc::ptr_eq(&pop_production_batch(&queue), &first));
+    assert!(preview_slot.take().is_some());
 
     let second = Arc::new(native_routing_batch(100_100, 2));
     assert_eq!(

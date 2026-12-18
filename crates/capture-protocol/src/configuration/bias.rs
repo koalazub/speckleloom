@@ -836,3 +836,13 @@ pub fn decode_biases(table: wire::Biases<'_>) -> Biases {
     }
     biases
 }
+
+impl Biases {
+    pub fn native_evk4_default() -> Self {
+        let mut biases = Self::default();
+        for field in BiasField::ALL {
+            field.set(&mut biases, field.native_evk4_default());
+        }
+        biases
+    }
+}

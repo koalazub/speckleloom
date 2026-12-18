@@ -158,11 +158,11 @@ pub fn validate_visualization_settings(
 }
 
 pub fn evk4_capabilities() -> Result<configuration::Evk4DeviceCapabilities, ConfigurationError> {
-    let defaults = DeviceSensorConfiguration::default();
+    let defaults = configuration::Biases::native_evk4_default();
     let capabilities = configuration::evk4_device_capabilities_with_bias_defaults(
         NATIVE_DRIVER_PROFILE.version,
         None,
-        &defaults.biases,
+        &defaults,
     )
     .map_err(ConfigurationError::Evk4Capabilities)?;
     if capabilities.model != wire::DeviceModel::PropheseeEvk4

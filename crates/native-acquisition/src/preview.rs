@@ -914,24 +914,10 @@ pub fn validate_frame_contract(
     pixels: &[u8],
     sensor: SensorGeometry,
 ) -> Result<(), PreviewFailure> {
-    let geometry =
-        native_stream_types::FrameGeometry::new(width, height, sensor_width, sensor_height)
-            .map_err(|error| {
-                PreviewFailure::new(
-                    PreviewFailureKind::Frame,
-                    format!("preview frame geometry is invalid: {error}"),
-                )
-            })?;
-    geometry.validate_pixels(pixels.len()).map_err(|error| {
+    let frame = native_stream_types::SensorGeometry::new(width, height).map_err(|error| {
         PreviewFailure::new(
             PreviewFailureKind::Frame,
-            format!("preview frame pixel count is invalid: {error}"),
-        )
-    })?;
-    capture_protocol_core::validate_frame_pixels(pixels).map_err(|error| {
-        PreviewFailure::new(
-            PreviewFailureKind::Frame,
-            format!("preview frame pixels are invalid: {error}"),
+            format!("preview frame geometry is invalid: {error}"),
         )
     })?;
     if width > sensor.width()
@@ -944,6 +930,27 @@ pub fn validate_frame_contract(
             "preview frame exceeds the sensor geometry",
         ));
     }
+    let expected = frame.pixel_count_usize().map_err(|error| {
+        PreviewFailure::new(
+            PreviewFailureKind::Frame,
+            format!("preview frame pixel count is invalid: {error}"),
+        )
+    })?;
+    if pixels.len() != expected {
+        return Err(PreviewFailure::new(
+            PreviewFailureKind::Frame,
+            format!(
+                "preview frame pixel count is invalid: expected {expected} pixels, received {}",
+                pixels.len()
+            ),
+        ));
+    }
+    capture_protocol_core::validate_frame_pixels(pixels).map_err(|error| {
+        PreviewFailure::new(
+            PreviewFailureKind::Frame,
+            format!("preview frame pixels are invalid: {error}"),
+        )
+    })?;
     Ok(())
 }
 

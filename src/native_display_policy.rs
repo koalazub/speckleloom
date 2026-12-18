@@ -11,7 +11,7 @@ pub(super) use native_acquisition::AppliedDisplay;
 
 pub struct AutomaticDisplayController {
     core: CoreAutomaticDisplayController,
-    origin: Instant,
+    origin: Option<Instant>,
 }
 
 impl AutomaticDisplayController {
@@ -21,19 +21,17 @@ impl AutomaticDisplayController {
 
     pub fn try_new(settings: VisualizationSettings) -> Result<Self, DisplayPolicyError> {
         let core = CoreAutomaticDisplayController::try_new(settings)?;
-        Ok(Self {
-            core,
-            origin: Instant::now(),
-        })
+        Ok(Self { core, origin: None })
     }
 
     pub fn applied(&self) -> AppliedDisplay {
         self.core.applied()
     }
 
-    fn monotonic_at(&self, now: Instant) -> MonoTime {
+    fn monotonic_at(&mut self, now: Instant) -> MonoTime {
+        let origin = *self.origin.get_or_insert(now);
         let nanos = now
-            .checked_duration_since(self.origin)
+            .checked_duration_since(origin)
             .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
             .unwrap_or(0);
         MonoTime::from_nanoseconds(nanos)
