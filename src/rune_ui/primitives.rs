@@ -1,22 +1,37 @@
-use rune::{Cx, El, Tx, col, el, text};
+pub use crate::rune_ui::charts::*;
+pub use crate::rune_ui::controls::*;
+pub use crate::rune_ui::feedback::*;
+pub use crate::rune_ui::scroll::*;
+pub use crate::rune_ui::shapes::*;
+pub use crate::rune_ui::surfaces::*;
 
-use crate::rune_ui::palette::Palette;
-use crate::rune_ui::tokens::rem_size_for_width;
+use rune::{Cx, El, Tx, col};
+
+use crate::rune_ui::palette::ButtonTone;
+use crate::rune_ui::style::body_text;
+use crate::rune_ui::tokens::{
+    DEFAULT_WIDTH, PLACEHOLDER_PADDING_REM, SPACE_3_REM, UiThemeMode, ui_style,
+};
 
 pub fn pane(key: impl Into<String>, label: impl Into<String>, dark: bool) -> El {
-    let palette = Palette::for_dark(dark);
-    col()
-        .key(key.into())
-        .role("group")
-        .label(label)
-        .fill(Palette::color(palette.surface))
-        .border(1.0, Palette::color(palette.border))
-        .radius(8.0)
+    let ui = ui_style(DEFAULT_WIDTH, dark, UiThemeMode::System);
+    pane_styled(&ui, key, "group", label)
 }
 
-pub fn placeholder_view<S: 'static>(title: &'static str, key: &'static str, cx: &mut Cx<S>) -> El {
-    let _ = rem_size_for_width(cx.window_width());
-    col().key(key).px(32.0).child(text(title))
+pub fn placeholder_view<S: 'static>(
+    title: &'static str,
+    key: &'static str,
+    cx: &mut Cx<S>,
+) -> El {
+    let ui = ui_style(cx.window_width(), cx.system_dark(), UiThemeMode::System);
+    let palette = ui.palette;
+    col()
+        .key(key)
+        .role("group")
+        .label(title)
+        .px(ui.rem(PLACEHOLDER_PADDING_REM))
+        .py(ui.rem(SPACE_3_REM))
+        .child(body_text(&ui, title, ui.color(palette.text)))
 }
 
 pub fn action_button<S: 'static>(
@@ -25,20 +40,6 @@ pub fn action_button<S: 'static>(
     enabled: bool,
     on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
-    let label = label.into();
-    let mut button = el()
-        .key(key.into())
-        .role("button")
-        .label(label.clone())
-        .disabled(!enabled)
-        .on_press(move |state: &mut S, tx: &mut Tx| {
-            if enabled {
-                on_press(state, tx);
-            }
-        })
-        .child(text(label));
-    if enabled {
-        button = button.focusable(true);
-    }
-    button
+    let ui = ui_style(DEFAULT_WIDTH, true, UiThemeMode::System);
+    button_with_action(&ui, key, label, ButtonTone::Secondary, enabled, on_press)
 }

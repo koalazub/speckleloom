@@ -125,3 +125,80 @@ pub fn pan_for_cursor(
         pan_y,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_is_centered_and_preserves_aspect() -> Result<(), String> {
+        let fit = aspect_fit(16, 9, 900.0, 600.0).ok_or_else(|| "valid 16:9 aspect fit".to_owned())?;
+        assert!((fit.x - 0.0).abs() < 0.01);
+        assert!((fit.y - 46.875).abs() < 0.01);
+        assert!((fit.width - 900.0).abs() < 0.01);
+        assert!((fit.height - 506.25).abs() < 0.01);
+        assert!(aspect_fit(0, 1, 1.0, 1.0).is_none());
+        assert!(aspect_fit(1, 1, 0.0, 1.0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_keeps_the_cursor_anchor_and_clamps_pan_inside_the_image() -> Result<(), String> {
+        let base = aspect_fit(100, 50, 1000.0, 1000.0)
+            .ok_or_else(|| "valid 2:1 aspect fit".to_owned())?;
+        let centered = navigated_rect(base, 1000.0, 1000.0, 2.0, 0.0, 0.0);
+        assert!((centered.width - 2000.0).abs() < 0.01);
+        assert!((centered.height - 1000.0).abs() < 0.01);
+        assert!((centered.x + 500.0).abs() < 0.01);
+        assert!((centered.y).abs() < 0.01);
+
+        let cursor = (100.0, 500.0);
+        let (pan_x, pan_y) = pan_for_cursor(
+            base,
+            Viewport {
+                width: 1000.0,
+                height: 1000.0,
+            },
+            1.0,
+            (0.0, 0.0),
+            2.0,
+            cursor,
+        );
+        let anchored = navigated_rect(base, 1000.0, 1000.0, 2.0, pan_x, pan_y);
+        let u = (cursor.0 - anchored.x) / anchored.width;
+        let v = (cursor.1 - anchored.y) / anchored.height;
+        assert!((u - 0.1).abs() < 0.001, "{u}");
+        assert!((v - 0.5).abs() < 0.001, "{v}");
+
+        let clamped = navigated_rect(base, 1000.0, 1000.0, 2.0, 10_000.0, -10_000.0);
+        assert!(clamped.x.abs() < 0.01);
+        assert!(clamped.y.abs() < 0.01);
+
+        let bounded = navigated_rect(base, 1000.0, 1000.0, 100.0, 0.0, 0.0);
+        assert!((bounded.width - 16000.0).abs() < 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn fit_mode_stretches_to_bounds_and_zoom_stays_centered_at_one() -> Result<(), String> {
+        let stretched =
+            base_rect(100, 50, 400.0, 800.0, false).ok_or_else(|| "valid aspect rect".to_owned())?;
+        assert_eq!(
+            stretched,
+            FitRect {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 800.0
+            }
+        );
+        let one = navigated_rect(stretched, 400.0, 800.0, 1.0, 100.0, -100.0);
+        assert_eq!(one, stretched);
+        assert_eq!(
+            clamp_pan(stretched, 400.0, 800.0, 1.0, 10.0, 10.0),
+            (0.0, 0.0)
+        );
+        assert!(base_rect(0, 50, 400.0, 800.0, false).is_none());
+        Ok(())
+    }
+}

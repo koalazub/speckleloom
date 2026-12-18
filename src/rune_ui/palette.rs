@@ -1,10 +1,13 @@
 use rune::Color;
 
+use crate::rune_ui::tokens::UiThemeMode;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonTone {
     Primary,
     Secondary,
     Danger,
+    Ghost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +88,100 @@ impl Palette {
         if dark { Self::DARK } else { Self::LIGHT }
     }
 
+    pub fn for_mode(system_dark: bool, mode: UiThemeMode) -> Self {
+        Self::for_dark(mode.resolve_dark(system_dark))
+    }
+
     pub fn color(value: u32) -> Color {
         Color::srgb(value)
+    }
+
+    pub fn color_with_alpha(value: u32, opacity: f32) -> Color {
+        Color::srgb(value).alpha(opacity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(color: u32) -> f64 {
+        let channel = |shift: u32| {
+            let value = ((color >> shift) & 255u32) as f64 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let a = luminance(a);
+        let b = luminance(b);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn themes_map_to_the_correct_palette() {
+        assert_ne!(Palette::LIGHT, Palette::DARK);
+        assert_eq!(Palette::for_mode(false, UiThemeMode::Dark), Palette::DARK);
+        assert_eq!(Palette::for_mode(true, UiThemeMode::Light), Palette::LIGHT);
+        assert_eq!(Palette::for_mode(true, UiThemeMode::System), Palette::DARK);
+        assert_eq!(Palette::for_mode(false, UiThemeMode::System), Palette::LIGHT);
+        assert!(luminance(Palette::LIGHT.background) > luminance(Palette::DARK.background));
+    }
+
+    #[test]
+    fn all_text_roles_have_readable_contrast_in_both_themes() {
+        for palette in [Palette::LIGHT, Palette::DARK] {
+            for background in [palette.background, palette.surface, palette.inset] {
+                for foreground in [
+                    palette.text,
+                    palette.secondary,
+                    palette.accent,
+                    palette.danger,
+                    palette.warning,
+                    palette.success,
+                ] {
+                    assert!(
+                        contrast(foreground, background) >= 4.5,
+                        "text contrast {foreground:06x} on {background:06x}"
+                    );
+                }
+            }
+            assert!(contrast(palette.on_accent, palette.accent) >= 4.5);
+            assert!(contrast(palette.on_danger, palette.danger) >= 4.5);
+            assert!(contrast(palette.on_warning, palette.warning) >= 4.5);
+            assert!(contrast(palette.disabled_text, palette.disabled) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn enabled_control_boundaries_have_non_text_contrast_in_both_themes() {
+        for palette in [Palette::LIGHT, Palette::DARK] {
+            for background in [palette.background, palette.surface, palette.inset] {
+                let ratio = contrast(palette.control_border, background);
+                assert!(ratio >= 3.0, "control-boundary contrast is {ratio:.3}:1");
+            }
+            assert!(contrast(palette.on_accent, palette.accent) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn polarity_and_overlay_roles_have_non_text_contrast_in_both_themes() {
+        for palette in [Palette::LIGHT, Palette::DARK] {
+            for background in [palette.background, palette.surface, palette.inset] {
+                for (role, foreground) in [
+                    ("event_on", palette.event_on),
+                    ("event_off", palette.event_off),
+                    ("overlay", palette.overlay),
+                ] {
+                    let ratio = contrast(foreground, background);
+                    assert!(ratio >= 3.0, "{role} contrast is {ratio:.3}:1");
+                }
+            }
+        }
     }
 }
