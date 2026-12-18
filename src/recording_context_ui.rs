@@ -343,7 +343,7 @@ impl RecordingContextWindow {
         }
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            match weak.update(cx, |this, cx| {
+            weak.update(cx, |this, cx| {
                 if !this.draft_differs(cx) {
                     return true;
                 }
@@ -354,10 +354,8 @@ impl RecordingContextWindow {
                 window.focus(&this.keep_editing_focus, cx);
                 cx.notify();
                 false
-            }) {
-                Ok(should_close) => should_close,
-                Err(_) => true,
-            }
+            })
+            .unwrap_or(true)
         });
         Self {
             mode,

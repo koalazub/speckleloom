@@ -464,14 +464,11 @@ fn derive_raw_evt3(raw: PathBuf) -> Result<ReplayRequest, ReplaySelectionError> 
             },
         )
     })?;
-    let stem = match raw
+    let stem = raw
         .file_stem()
         .and_then(|stem| stem.to_str())
         .filter(|stem| !stem.is_empty())
-    {
-        Some(stem) => stem,
-        None => "recording",
-    };
+        .unwrap_or("recording");
     let final_path = hash_directory.join(format!("{stem}.mcap"));
     if let Ok(request) = ReplayRequest::from_derived(final_path.clone(), raw.clone()) {
         return Ok(request);

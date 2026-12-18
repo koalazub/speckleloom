@@ -1186,10 +1186,10 @@ impl ReplayAnalysisPanel {
             Ok(value) => value,
             Err(_) => return None,
         };
-        match SpatialRoi::new(x_min, y_min, x_max_exclusive, y_max_exclusive) {
-            Ok(roi) => Some(roi),
-            Err(_) => None,
-        }
+        let Ok(roi) = SpatialRoi::new(x_min, y_min, x_max_exclusive, y_max_exclusive) else {
+            return None;
+        };
+        Some(roi)
     }
 
     pub(crate) fn set_spatial_roi(&mut self, roi: SpatialROIFilter, cx: &mut Context<'_, Self>) {
@@ -1798,10 +1798,7 @@ impl ReplayAnalysisPanel {
 
     fn committed_range(&self) -> Option<SensorTimeRange> {
         let snapshot = self.controller.snapshot()?;
-        match snapshot.timeline.selection() {
-            Ok(selection) => selection,
-            Err(_) => None,
-        }
+        snapshot.timeline.selection().unwrap_or_default()
     }
 
     fn range_position_at_x(&self, x: f32) -> Option<(u64, SensorTimeBounds, f32)> {
@@ -1976,14 +1973,12 @@ impl ReplayAnalysisPanel {
             PlaybackAction::SpeedDown | PlaybackAction::SpeedUp => match timeline {
                 Some((_, rate)) => {
                     let up = action == PlaybackAction::SpeedUp;
-                    ReplayRate::step(rate, up).map_or_else(
-                        || {
-                            Err(ReplayControllerError::InvalidParameters(if up {
-                                ReplayParameterError::FastestPlaybackSpeed
-                            } else {
-                                ReplayParameterError::SlowestPlaybackSpeed
-                            }))
-                        },
+                    ReplayRate::step(rate, up).map_or(
+                        Err(ReplayControllerError::InvalidParameters(if up {
+                            ReplayParameterError::FastestPlaybackSpeed
+                        } else {
+                            ReplayParameterError::SlowestPlaybackSpeed
+                        })),
                         |rate| self.controller.request_rate(rate.value()).map(|_| ()),
                     )
                 }

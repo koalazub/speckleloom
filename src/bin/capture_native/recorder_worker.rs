@@ -126,10 +126,10 @@ pub(super) fn finish_recording(
         bus.force_diagnostics();
         return;
     }
-    if let Some(path) = completed_path {
-        if let Err(error) = remove_piezo_spool(Path::new(&path)) {
-            publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
-        }
+    if let Some(path) = completed_path
+        && let Err(error) = remove_piezo_spool(Path::new(&path))
+    {
+        publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
     }
 }
 
@@ -151,10 +151,10 @@ fn cleanup_irrecoverable_piezo_spool(stats: &Arc<Mutex<StreamStats>>, bus: &Outp
         bus.force_diagnostics();
         return;
     }
-    if let Some(path) = path {
-        if let Err(error) = remove_piezo_spool(Path::new(&path)) {
-            publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
-        }
+    if let Some(path) = path
+        && let Err(error) = remove_piezo_spool(Path::new(&path))
+    {
+        publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
     }
 }
 
@@ -433,14 +433,14 @@ pub(super) fn recorder_worker(
                         if raw_active {
                             derived_suspended = true;
                         } else {
-                            if let Some(spool) = piezo_spool.take() {
-                                if let Err(cleanup_error) = spool.discard() {
-                                    publish_recording_failure(
-                                        &bus,
-                                        DiagnosticCategory::PiezoSpool,
-                                        &cleanup_error,
-                                    );
-                                }
+                            if let Some(spool) = piezo_spool.take()
+                                && let Err(cleanup_error) = spool.discard()
+                            {
+                                publish_recording_failure(
+                                    &bus,
+                                    DiagnosticCategory::PiezoSpool,
+                                    &cleanup_error,
+                                );
                             }
                             if report {
                                 publish_recording_failure(&bus, failure.category(), &message);

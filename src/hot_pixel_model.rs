@@ -378,10 +378,8 @@ fn hot_pixel_degenerate_baseline_reason(
             report.sensor_height
         ));
     }
-    let candidate_limit_u32 = match u32::try_from(profile.detection.candidate_limit) {
-        Ok(limit) => limit,
-        Err(_) => u32::MAX,
-    };
+    let candidate_limit_u32 =
+        u32::try_from(profile.detection.candidate_limit).unwrap_or(u32::MAX);
     if report.overflow_count > candidate_limit_u32 {
         let qualifying = u64::from(report.candidate_count) + u64::from(report.overflow_count);
         return Some(format!(
@@ -654,10 +652,7 @@ pub(super) fn hot_pixel_summary_text(
         ),
     ];
     if let Some(dominant) = report.candidates.first() {
-        let share = match hot_pixel_dominant_share(report) {
-            Some(share) => share,
-            None => 0.0,
-        } * 100.0;
+        let share = hot_pixel_dominant_share(report).unwrap_or_default() * 100.0;
         let multiple = if report.median_rate_hz > 0.0 {
             dominant.rate_hz / report.median_rate_hz
         } else {
@@ -961,15 +956,12 @@ impl HotPixelBaselineWorkflow {
                 }
             },
         };
-        let report_generation = match snapshot
+        let report_generation = snapshot
             .hot_pixel
             .latest_report
             .as_ref()
             .map(|report| report.generation)
-        {
-            Some(generation) => generation,
-            None => 0,
-        };
+            .unwrap_or_default();
         if report_generation != self.selection_generation {
             self.selection_generation = report_generation;
             self.selection.clear();

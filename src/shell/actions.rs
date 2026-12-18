@@ -384,27 +384,25 @@ impl CaptureWindow {
                     if this.provenance.generation != generation
                         || this.close_state.borrow().blocks_actions()
                     {
-                        if let Ok(handle) = &opened {
-                            if let Err(error) =
+                        if let Ok(handle) = &opened
+                            && let Err(error) =
                                 handle.update(cx, |_, window, _| window.remove_window())
-                            {
-                                report_detached_ui_update("stale provenance window removal", error);
-                            }
+                        {
+                            report_detached_ui_update("stale provenance window removal", error);
                         }
                         return;
                     }
                     this.provenance.finish_inspection();
                     match &opened {
                         Ok(handle) => {
-                            if let Some(previous) = this.provenance.open(*handle) {
-                                if let Err(error) =
+                            if let Some(previous) = this.provenance.open(*handle)
+                                && let Err(error) =
                                     previous.update(cx, |_, window, _| window.remove_window())
-                                {
-                                    report_detached_ui_update(
-                                        "replaced provenance window removal",
-                                        error,
-                                    );
-                                }
+                            {
+                                report_detached_ui_update(
+                                    "replaced provenance window removal",
+                                    error,
+                                );
                             }
                             this.status = "Recording details loaded.".into();
                         }
@@ -1272,11 +1270,11 @@ impl CaptureWindow {
                 cx.set_window_appearance(theme.appearance());
                 this.set_centre_view(centre_view);
                 this.sync_agent_bridge();
-                if event.bench_changed {
-                    if let Err(error) = this.sync_bench_setup() {
-                        this.status = error.to_string();
-                        cx.notify();
-                    }
+                if event.bench_changed
+                    && let Err(error) = this.sync_bench_setup()
+                {
+                    this.status = error.to_string();
+                    cx.notify();
                 }
                 match this.sync_voice_listener(VoiceListenerTrigger::Explicit) {
                     Ok(_) => {}
@@ -1346,14 +1344,14 @@ impl CaptureWindow {
             }
             Err(error) => report_detached_ui_update("settings observer read", error),
         }
-        if let Some(group) = self.pending_settings_highlight.take() {
-            if let Err(error) = handle.update(cx, |shell, _, cx| {
+        if let Some(group) = self.pending_settings_highlight.take()
+            && let Err(error) = handle.update(cx, |shell, _, cx| {
                 shell
                     .settings
                     .update(cx, |settings, cx| settings.highlight_group(group, cx));
-            }) {
-                report_detached_ui_update("settings highlight update", error);
-            }
+            })
+        {
+            report_detached_ui_update("settings highlight update", error);
         }
         if runtime_probe::enabled() {
             runtime_probe::notify();
@@ -1446,14 +1444,13 @@ impl CaptureWindow {
             let result = open_task.await;
             let handled = this.update(cx, |this, cx| match &result {
                 Ok(handle) => {
-                    if !this.camera_controls_handle.finish_opening(ticket, *handle) {
-                        if let Err(error) = handle.update(cx, |_, window, _| window.remove_window())
-                        {
-                            report_detached_ui_update(
-                                "stale camera controls window removal",
-                                error,
-                            );
-                        }
+                    if !this.camera_controls_handle.finish_opening(ticket, *handle)
+                        && let Err(error) = handle.update(cx, |_, window, _| window.remove_window())
+                    {
+                        report_detached_ui_update(
+                            "stale camera controls window removal",
+                            error,
+                        );
                     }
                 }
                 Err(error) => {
@@ -2457,7 +2454,7 @@ impl CaptureWindow {
             | VoiceListenerLifecycle::Stopping { generation, .. } => generation.saturating_add(1),
         };
         let mut changed = false;
-        let next = (|| match lifecycle {
+        let next = match lifecycle {
             VoiceListenerLifecycle::Stopped { next_generation } => {
                 if enabled && trigger == VoiceListenerTrigger::Explicit {
                     changed = true;
@@ -2526,7 +2523,7 @@ impl CaptureWindow {
                     })
                 }
             }
-        })();
+        };
         match next {
             Ok(next) => {
                 self.voice_listener = next;

@@ -557,21 +557,21 @@ impl CaptureWorkers {
         self.preview_input.close();
         self.recording_input.close_for_shutdown(error);
         let mut failures = Vec::new();
-        if let Some(worker) = self.preview.take() {
-            if worker.join().is_err() {
-                failures.push(CaptureWorkersError::new(
-                    CaptureWorkersPhase::JoinPreview,
-                    CaptureWorkersCause::WorkerPanicked,
-                ));
-            }
+        if let Some(worker) = self.preview.take()
+            && worker.join().is_err()
+        {
+            failures.push(CaptureWorkersError::new(
+                CaptureWorkersPhase::JoinPreview,
+                CaptureWorkersCause::WorkerPanicked,
+            ));
         }
-        if let Some(worker) = self.recording.take() {
-            if worker.join().is_err() {
-                failures.push(CaptureWorkersError::new(
-                    CaptureWorkersPhase::JoinRecording,
-                    CaptureWorkersCause::WorkerPanicked,
-                ));
-            }
+        if let Some(worker) = self.recording.take()
+            && worker.join().is_err()
+        {
+            failures.push(CaptureWorkersError::new(
+                CaptureWorkersPhase::JoinRecording,
+                CaptureWorkersCause::WorkerPanicked,
+            ));
         }
         let selected = failures
             .iter()

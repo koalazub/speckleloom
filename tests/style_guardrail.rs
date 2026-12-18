@@ -73,10 +73,7 @@ fn numeric_token_value(literal: &str) -> f64 {
         .take_while(|character| character.is_ascii_digit() || matches!(character, '.' | '_'))
         .filter(|character| *character != '_')
         .collect::<String>();
-    match token.parse::<f64>() {
-        Ok(value) => value,
-        Err(_) => f64::NAN,
-    }
+    token.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 fn numeric_px_violation(line: &str) -> Option<String> {

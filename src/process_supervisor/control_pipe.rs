@@ -95,10 +95,9 @@ fn control_fault_error(fault: ControlWriteFault) -> io::Error {
 fn wait_writable(fd: RawFd, core: &mut ControlPipeCore, origin: Instant) -> io::Result<()> {
     let now = elapsed_ns(origin, Instant::now());
     let timeout_ms = match core.deadline_ns() {
-        Some(deadline) => match i32::try_from(deadline.saturating_sub(now).div_ceil(1_000_000)) {
-            Ok(millis) => millis,
-            Err(_) => i32::MAX,
-        },
+        Some(deadline) => {
+            i32::try_from(deadline.saturating_sub(now).div_ceil(1_000_000)).unwrap_or(i32::MAX)
+        }
         None => -1,
     };
     let mut poll = libc::pollfd {

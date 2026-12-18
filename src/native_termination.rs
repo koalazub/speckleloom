@@ -1056,10 +1056,7 @@ fn reply_to_appkit(terminal: bool) -> Result<(), ShutdownDiagnostic> {
 }
 
 fn schedule_appkit_wake(delay: Duration) -> Result<(), ShutdownDiagnostic> {
-    let millis = match u64::try_from(delay.as_millis()) {
-        Ok(millis) => millis,
-        Err(_) => u64::MAX,
-    };
+    let millis = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
     let status = unsafe { prophesee_appkit_schedule_termination_wake(millis) };
     if status == appkit_contract::WAKE_SCHEDULED {
         Ok(())
@@ -1152,7 +1149,7 @@ impl Hook {
         match phase {
             ShutdownPhase::Approved { .. } => return TerminationDecision::Approve,
             ShutdownPhase::Waiting { deadline, .. } if now >= deadline => {
-                drop(self.cleanup.expire(now));
+                let _settlement = self.cleanup.expire(now);
                 let coordinator = self.cleanup.coordinator().borrow();
                 let pending = coordinator.appkit_reply_pending();
                 let sink = coordinator.diagnostics_sink();
@@ -1228,7 +1225,7 @@ impl Hook {
             .coordinator()
             .borrow()
             .appkit_reply_generation()?;
-        drop(self.cleanup.settle(generation, Instant::now()));
+        let _settlement = self.cleanup.settle(generation, Instant::now());
         let mut coordinator = self.cleanup.coordinator().borrow_mut();
         if let Some(terminal) = coordinator.take_appkit_terminal(generation) {
             return Some(terminal);

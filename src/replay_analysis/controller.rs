@@ -1476,13 +1476,11 @@ impl ReplayAnalysisController {
             self.seek_settle_target_us = target;
             return Ok(request_id);
         }
-        let target = target.ok_or_else(|| {
-            ReplayControllerError::InvalidRange(if forward {
-                ReplayRangeError::NoLaterEvent
-            } else {
-                ReplayRangeError::NoEarlierEvent
-            })
-        })?;
+        let target = target.ok_or(ReplayControllerError::InvalidRange(if forward {
+            ReplayRangeError::NoLaterEvent
+        } else {
+            ReplayRangeError::NoEarlierEvent
+        }))?;
         let operation = if forward {
             ReplayOperation::StepForward {
                 from_sensor_time_us: current,

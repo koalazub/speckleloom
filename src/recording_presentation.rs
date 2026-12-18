@@ -265,10 +265,10 @@ impl RecordingClock {
     }
 
     pub fn elapsed(&self, now: Instant, sensor_clock_us: Option<u64>) -> Option<Duration> {
-        match self.elapsed_result(now, sensor_clock_us) {
-            Ok(duration) => Some(duration),
-            Err(_) => None,
-        }
+        let Ok(duration) = self.elapsed_result(now, sensor_clock_us) else {
+            return None;
+        };
+        Some(duration)
     }
 
     pub fn elapsed_result(

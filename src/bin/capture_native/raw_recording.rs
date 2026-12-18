@@ -228,10 +228,9 @@ fn raw_session_id(raw_path: &Path, created_unix_ns: u64, info: &NativeDeviceInfo
     for (slot, byte) in session.iter_mut().zip(digest.as_slice().iter().take(16)) {
         *slot = *byte;
     }
-    if session.iter().all(|byte| *byte == 0) {
-        if let Some(first) = session.first_mut() {
-            *first = 1;
-        }
+    let all_zero = session.iter().all(|byte| *byte == 0);
+    if all_zero && let Some(first) = session.first_mut() {
+        *first = 1;
     }
     session
 }
@@ -497,10 +496,10 @@ impl RawRecordingPreparation {
 
 impl Drop for RawRecordingPreparation {
     fn drop(&mut self) {
-        if let Some(spool) = self.spool.take() {
-            if let Err(error) = spool.discard() {
-                eprintln!("raw EVT3 preparation spool cleanup failed: {error}");
-            }
+        if let Some(spool) = self.spool.take()
+            && let Err(error) = spool.discard()
+        {
+            eprintln!("raw EVT3 preparation spool cleanup failed: {error}");
         }
     }
 }
@@ -842,9 +841,7 @@ pub(super) fn fail_raw_finalization_panic(
         publish_lock_poison(bus, &poison);
     }
     bus.force_diagnostics();
-    let Some(failure) = failure else {
-        return None;
-    };
+    let failure = failure?;
     if let Err(error) = queue.push_control(RecorderInput::Abort(failure.message().to_owned())) {
         publish_error(
             bus,
@@ -938,10 +935,7 @@ pub(super) fn recover_derived_mcap(
             "cannot derive the event MCAP from raw EVT3 evidence: {error}"
         ))
     })?;
-    let elapsed_ms = match u64::try_from(derivation_started.elapsed().as_millis()) {
-        Ok(elapsed_ms) => elapsed_ms,
-        Err(_) => u64::MAX,
-    };
+    let elapsed_ms = u64::try_from(derivation_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     super::state::update_recording_stats(stats, bus, |recording| {
         recording.derived.derivation_elapsed_ms = elapsed_ms;
     });
@@ -977,10 +971,10 @@ pub(super) fn complete_derived_recovery(stats: &Arc<Mutex<StreamStats>>, bus: &A
                 recording.derived.derivation_complete(&report);
                 recording.clear_failure();
             });
-            if let Some(mcap_path) = mcap_path {
-                if let Err(error) = remove_piezo_spool(Path::new(&mcap_path)) {
-                    publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
-                }
+            if let Some(mcap_path) = mcap_path
+                && let Err(error) = remove_piezo_spool(Path::new(&mcap_path))
+            {
+                publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
             }
         }
         Err(failure) => {

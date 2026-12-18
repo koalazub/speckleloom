@@ -97,16 +97,10 @@ impl RangeDrag {
         {
             return None;
         }
-        match SensorTimeRange::new(start as u64, (end_inclusive + 1).min(last + 1)) {
-            Ok(range) => Some(range),
-            Err(
-                event_filters::PlaybackSelectionError::EmptyRange { .. }
-                | event_filters::PlaybackSelectionError::EndExceedsSensorBoundary { .. }
-                | event_filters::PlaybackSelectionError::UnorderedBounds { .. }
-                | event_filters::PlaybackSelectionError::SelectionOutsideBounds
-                | event_filters::PlaybackSelectionError::NonFiniteFraction,
-            ) => None,
-        }
+        let Ok(range) = SensorTimeRange::new(start as u64, (end_inclusive + 1).min(last + 1)) else {
+            return None;
+        };
+        Some(range)
     }
 }
 

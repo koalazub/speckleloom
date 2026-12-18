@@ -362,13 +362,12 @@ pub fn resolve_motion(
                 Err(_) => return MotionResolution::Failed,
             };
             let stale = now_unix_ms.saturating_sub(*measured_unix_ms) > STALE_READING_MS;
-            let peak_to_peak_mm = match peak_to_peak_voltage_v {
-                Some(value) => match calibration.peak_to_peak_mm(*value) {
-                    Ok(peak_to_peak_mm) => Some(peak_to_peak_mm),
-                    Err(_) => None,
-                },
-                None => None,
-            };
+            let peak_to_peak_mm = peak_to_peak_voltage_v.as_ref().and_then(|value| {
+                let Ok(peak_to_peak_mm) = calibration.peak_to_peak_mm(*value) else {
+                    return None;
+                };
+                Some(peak_to_peak_mm)
+            });
             let amplitude_mm = if stale {
                 0.0
             } else {

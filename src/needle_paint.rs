@@ -504,10 +504,12 @@ pub(crate) fn paint_combined_plot(
     }
     if let Some(voltage) = state.motion.raw_mean_voltage_v() {
         let current_value = match state.calibration.as_ref() {
-            Some(calibration) => match calibration.displacement_mm(voltage) {
-                Ok(value) => Some(value),
-                Err(_) => None,
-            },
+            Some(calibration) => {
+                let Ok(value) = calibration.displacement_mm(voltage) else {
+                    return;
+                };
+                Some(value)
+            }
             None => Some(voltage),
         };
         if let Some(value) = current_value

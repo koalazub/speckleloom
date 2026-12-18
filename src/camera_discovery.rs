@@ -227,10 +227,10 @@ impl CameraDiscoveryState {
             Self::Detected(cameras) => {
                 let supported = self.supported_cameras();
                 let mut details = if supported.is_empty() {
-                    match cameras.first().map(camera_identity_detail) {
-                        Some(detail) => detail,
-                        None => String::new(),
-                    }
+                    cameras
+                        .first()
+                        .map(camera_identity_detail)
+                        .unwrap_or_default()
                 } else {
                     supported
                         .iter()
@@ -727,10 +727,7 @@ impl CameraDiscovery {
 
     fn mono_time(&self, now: Instant) -> MonoTime {
         let nanos = now.saturating_duration_since(self.epoch).as_nanos();
-        let nanos = match u64::try_from(nanos) {
-            Ok(nanos) => nanos,
-            Err(_) => u64::MAX,
-        };
+        let nanos = u64::try_from(nanos).unwrap_or(u64::MAX);
         MonoTime::from_nanoseconds(nanos)
     }
 

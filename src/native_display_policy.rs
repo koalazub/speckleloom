@@ -10,10 +10,10 @@ use native_acquisition::{
 pub(super) use native_acquisition::AppliedDisplay;
 
 fn monotonic_nanoseconds(duration: Duration) -> Option<u64> {
-    match u64::try_from(duration.as_nanos()) {
-        Ok(nanoseconds) => Some(nanoseconds),
-        Err(_overflow) => None,
-    }
+    let Ok(nanoseconds) = u64::try_from(duration.as_nanos()) else {
+        return None;
+    };
+    Some(nanoseconds)
 }
 
 pub struct AutomaticDisplayController {

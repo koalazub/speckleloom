@@ -129,8 +129,8 @@ impl BridgeCommandQueue {
                 }
             }
         };
-        if let Some((rejected, command, message)) = rejected {
-            if rejected
+        if let Some((rejected, command, message)) = rejected
+            && rejected
                 .responder
                 .send(BridgeCommandOutcome {
                     command,
@@ -138,9 +138,8 @@ impl BridgeCommandQueue {
                     message,
                 })
                 .is_err()
-            {
-                eprintln!("agent bridge rejected-command receiver was dropped");
-            }
+        {
+            eprintln!("agent bridge rejected-command receiver was dropped");
         }
         for waker in wakers {
             waker.wake();

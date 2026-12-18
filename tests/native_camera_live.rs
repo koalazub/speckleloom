@@ -115,10 +115,7 @@ impl CameraSession {
     }
 
     fn command(&mut self, kind: CommandKind, path: Option<&str>) -> TestResult<()> {
-        let path = match path {
-            Some(path) => path,
-            None => "",
-        };
+        let path = path.unwrap_or("");
         let packet = capture_protocol_core::encode_command(kind, path, 20)?;
         let Some(input) = self.input.as_mut() else {
             return Err("native camera worker stdin pipe is unavailable".into());

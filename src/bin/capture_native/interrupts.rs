@@ -166,10 +166,10 @@ impl Drop for InterruptNotifications {
                 eprintln!("native interrupt notification worker panicked: {detail}");
             }
         }
-        if let Some(previous) = self.previous_mask.take() {
-            if let Err(error) = previous.restore() {
-                eprintln!("native interrupt signal mask restore failed: {error}");
-            }
+        if let Some(previous) = self.previous_mask.take()
+            && let Err(error) = previous.restore()
+        {
+            eprintln!("native interrupt signal mask restore failed: {error}");
         }
     }
 }

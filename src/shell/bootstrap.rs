@@ -48,12 +48,11 @@ pub(crate) fn run() {
         let closed_capture = global_capture.clone();
         let closed_cleanup = global_cleanup.clone();
         cx.on_window_closed(move |cx, closed_id| {
-            if let Some(handle) = closed_capture.borrow().open_handle() {
-                if let Err(error) =
+            if let Some(handle) = closed_capture.borrow().open_handle()
+                && let Err(error) =
                     handle.update(cx, |this, _, _| this.handle_window_closed(closed_id))
-                {
-                    report_detached_ui_update("window close notification", error);
-                }
+            {
+                report_detached_ui_update("window close notification", error);
             }
             if !closed_capture.borrow_mut().mark_closed(closed_id) {
                 return;
@@ -75,12 +74,10 @@ pub(crate) fn run() {
         .detach();
         let capture = action_capture.clone();
         cx.on_action(move |_: &app_menu::OpenSettings, cx| {
-            if let Some(handle) = capture.borrow().open_handle() {
-                if let Err(error) =
-                    handle.update(cx, |this, _, cx| this.show_settings(cx))
-                {
-                    report_detached_ui_update("open settings menu action", error);
-                }
+            if let Some(handle) = capture.borrow().open_handle()
+                && let Err(error) = handle.update(cx, |this, _, cx| this.show_settings(cx))
+            {
+                report_detached_ui_update("open settings menu action", error);
             }
         });
         let capture = action_capture.clone();
