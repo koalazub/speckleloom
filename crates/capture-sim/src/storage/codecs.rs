@@ -127,8 +127,17 @@ pub fn encode_raw_header(
     .map_err(|source| ArtifactViolation::RawHeaderSourceIdentity {
         source: RawEvt3SourceError::new(source),
     })?;
-    let geometry = SensorGeometry::new(width, height)
-        .map_err(|source| ArtifactViolation::RawHeaderGeometry { source })?;
+    let geometry = match SensorGeometry::new(width, height) {
+        Ok(geometry) => geometry,
+        Err(native_raw_evt3::RawEvt3Error::InvalidGeometry { source, .. }) => {
+            return Err(ArtifactViolation::RawHeaderGeometry { source });
+        }
+        Err(error) => {
+            return Err(ArtifactViolation::RawHeaderEncoding {
+                source: RawEvt3SourceError::new(error),
+            });
+        }
+    };
     let spec = RawEvt3Spec::new(source, geometry, created_unix_ns, session_id);
     encode_evidence_preamble(&spec).map_err(|source| ArtifactViolation::RawHeaderEncoding {
         source: RawEvt3SourceError::new(source),

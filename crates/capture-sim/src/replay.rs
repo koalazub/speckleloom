@@ -8,9 +8,10 @@ use native_replay::ReplayStepTargets;
 use native_replay::replay_core::{
     OutputError, OutputLimits, OutputPacketKind, OutputQueue, ReplayBatch, ReplayBatchStep,
     ReplayControlAction, ReplayControlEvent, ReplayCore, ReplayCoreInit, ReplayError,
-    ReplayExportCompletion, ReplayExportLifecycle, ReplayExportRequest, ReplayFrame,
-    ReplayIndexPoll, ReplayPacingDecision, ReplayPort, ReplayPreviewStats, ReplayRelocationProbe,
-    ReplayTime, ReplayWaitKind, ReplayWaitPlan,
+    ReplayExportChildError, ReplayExportCompletion, ReplayExportLifecycle, ReplayExportRequest,
+    ReplayFrame,
+    ReplayIndexPoll, ReplayPacingDecision, ReplayPort, ReplayPortCause, ReplayPortError,
+    ReplayPreviewStats, ReplayRelocationProbe, ReplayTime, ReplayWaitKind, ReplayWaitPlan,
 };
 use native_replay::replay_protocol::{
     self as protocol, DiagnosticCategory, ReplayCommand, ReplayOperation, VisualizationSettings,
@@ -302,9 +303,9 @@ impl ReplayPort for SimPort {
         PathBuf::from(path)
     }
 
-    fn read_batch(&mut self, batch: &mut ReplayBatch) -> Result<bool, String> {
+    fn read_batch(&mut self, batch: &mut ReplayBatch) -> Result<bool, ReplayPortError> {
         if let Some(error) = self.source_read_error.take() {
-            return Err(error);
+            return Err(ReplayPortError::ReadBatch(ReplayPortCause::message(error)));
         }
         let index = self.source.next_batch;
         let Some(source_batch) = self.source.batches.get(index) else {
@@ -332,14 +333,14 @@ impl ReplayPort for SimPort {
         }
     }
 
-    fn index_now(&mut self) -> Result<(), String> {
+    fn index_now(&mut self) -> Result<(), ReplayPortError> {
         if let Some(error) = self.index_failure.take() {
-            return Err(error);
+            return Err(ReplayPortError::Index(ReplayPortCause::message(error)));
         }
         Ok(())
     }
 
-    fn seek(&mut self, target_us: u64) -> Result<(), String> {
+    fn seek(&mut self, target_us: u64) -> Result<(), ReplayPortError> {
         self.source.next_batch = self
             .source
             .batches
@@ -357,9 +358,14 @@ impl ReplayPort for SimPort {
         (&self.source.activity_on, &self.source.activity_off)
     }
 
-    fn probe_relocation(&mut self, requested_path: &str) -> Result<ReplayRelocationProbe, String> {
+    fn probe_relocation(
+        &mut self,
+        requested_path: &str,
+    ) -> Result<ReplayRelocationProbe, ReplayPortError> {
         if requested_path.contains("missing") {
-            return Err("No such file or directory (os error 2)".to_owned());
+            return Err(ReplayPortError::ProbeRelocation(ReplayPortCause::message(
+                "No such file or directory (os error 2)",
+            )));
         }
         let mismatch =
             self.relocation_override.take().unwrap_or(false) || requested_path.contains("mismatch");
@@ -386,21 +392,27 @@ impl ReplayPort for SimPort {
         Ok(probes)
     }
 
-    fn seek_relocation(&mut self, token: u64, _cursor_us: u64) -> Result<(), String> {
+    fn seek_relocation(&mut self, token: u64, _cursor_us: u64) -> Result<(), ReplayPortError> {
         match self.relocation.as_ref() {
             Some(relocation) if relocation.token == token => Ok(()),
-            _ => Err("relocation probe is missing".to_owned()),
+            _ => Err(ReplayPortError::SeekRelocation(ReplayPortCause::message(
+                "relocation probe is missing",
+            ))),
         }
     }
 
-    fn commit_relocation(&mut self, token: u64) -> Result<(), String> {
+    fn commit_relocation(&mut self, token: u64) -> Result<(), ReplayPortError> {
         let Some(relocation) = self.relocation.as_ref() else {
-            return Err("relocation probe is missing".to_owned());
+            return Err(ReplayPortError::CommitRelocation(
+                ReplayPortCause::message("relocation probe is missing"),
+            ));
         };
         let relocation_token = relocation.token;
         let matches = relocation.matches;
         if relocation_token != token || !matches {
-            return Err("relocation probe is invalid".to_owned());
+            return Err(ReplayPortError::CommitRelocation(
+                ReplayPortCause::message("relocation probe is invalid"),
+            ));
         }
         self.relocation = None;
         self.source.next_batch = 0;
@@ -417,10 +429,12 @@ impl ReplayPort for SimPort {
         }
     }
 
-    fn preview_update(&mut self, batch: &mut ReplayBatch) -> Result<(), String> {
+    fn preview_update(&mut self, batch: &mut ReplayBatch) -> Result<(), ReplayPortError> {
         if self.preview_update_failure {
             self.preview_update_failure = false;
-            return Err("synthetic preview update failure".to_owned());
+            return Err(ReplayPortError::PreviewUpdate(ReplayPortCause::message(
+                "synthetic preview update failure",
+            )));
         }
         self.preview.batches_processed = self.preview.batches_processed.saturating_add(1);
         self.preview.events_processed = self
@@ -431,7 +445,7 @@ impl ReplayPort for SimPort {
         Ok(())
     }
 
-    fn preview_frame(&mut self) -> Result<ReplayFrame, String> {
+    fn preview_frame(&mut self) -> Result<ReplayFrame, ReplayPortError> {
         self.preview.frames_built = self.preview.frames_built.saturating_add(1);
         let sensor_clock_us = self.preview.sensor_clock_us.unwrap_or(self.source.start_us);
         self.last_frame_clock_us = sensor_clock_us;
@@ -457,11 +471,11 @@ impl ReplayPort for SimPort {
         self.preview_stats_value()
     }
 
-    fn validate_preview_reset(&self) -> Result<(), String> {
+    fn validate_preview_reset(&self) -> Result<(), ReplayPortError> {
         Ok(())
     }
 
-    fn reset_preview(&mut self) -> Result<(), String> {
+    fn reset_preview(&mut self) -> Result<(), ReplayPortError> {
         self.preview.sensor_clock_us = None;
         self.preview.batches_processed = 0;
         self.preview.events_processed = 0;
@@ -470,7 +484,7 @@ impl ReplayPort for SimPort {
         Ok(())
     }
 
-    fn set_preview_accumulation_ms(&mut self, accumulation_ms: u32) -> Result<(), String> {
+    fn set_preview_accumulation_ms(&mut self, accumulation_ms: u32) -> Result<(), ReplayPortError> {
         self.preview.accumulation_ms = accumulation_ms;
         Ok(())
     }
@@ -479,9 +493,11 @@ impl ReplayPort for SimPort {
         0
     }
 
-    fn start_export(&mut self, request: ReplayExportRequest) -> Result<(), String> {
+    fn start_export(&mut self, request: ReplayExportRequest) -> Result<(), ReplayPortError> {
         if let Some(error) = self.export_spawn_error.take() {
-            return Err(error);
+            return Err(ReplayPortError::ExportStart(ReplayPortCause::message(
+                error,
+            )));
         }
         self.pending_export = Some(request.clone());
         self.spawned_export = Some(request);
@@ -498,26 +514,30 @@ impl ReplayPort for SimPort {
             .map(|request| request.request_id);
     }
 
-    fn join_export(&mut self) -> Result<(), String> {
+    fn join_export(&mut self) -> Result<(), ReplayPortError> {
         self.pending_export = None;
         self.export_cancelled = false;
         self.cancelled_request_id = None;
         if let Some(error) = self.export_close_error.take() {
-            Err(error)
+            Err(ReplayPortError::ExportJoin(ReplayPortCause::message(
+                error,
+            )))
         } else {
             Ok(())
         }
     }
 
-    fn poll_export(&mut self) -> Result<Option<ReplayExportCompletion>, String> {
+    fn poll_export(&mut self) -> Result<Option<ReplayExportCompletion>, ReplayPortError> {
         Ok(None)
     }
 
-    fn send_control(&mut self, packet: Vec<u8>) -> Result<(), String> {
+    fn send_control(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError> {
         if self.force_queue_full_once {
             self.force_queue_full_once = false;
             self.push_output_failure(ReplayOutputFailureKind::QueueFull);
-            return Err("protocol control output queue is full".to_owned());
+            return Err(ReplayPortError::SendControl(ReplayPortCause::message(
+                "protocol control output queue is full",
+            )));
         }
         let decoded = protocol::decode_worker_message(&packet).ok();
         let bytes = packet.len() as u64;
@@ -536,12 +556,12 @@ impl ReplayPort for SimPort {
             Err(error) => {
                 let kind = Self::output_failure_kind(&error);
                 self.push_output_failure(kind);
-                Err(error.to_string())
+                Err(ReplayPortError::SendControl(ReplayPortCause::new(error)))
             }
         }
     }
 
-    fn send_frame(&mut self, packet: Vec<u8>) -> Result<(), String> {
+    fn send_frame(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError> {
         let bytes = packet.len() as u64;
         match self.output.offer_frame(packet) {
             Ok(()) => {
@@ -551,12 +571,12 @@ impl ReplayPort for SimPort {
             Err(error) => {
                 let kind = Self::output_failure_kind(&error);
                 self.push_output_failure(kind);
-                Err(error.to_string())
+                Err(ReplayPortError::SendFrame(ReplayPortCause::new(error)))
             }
         }
     }
 
-    fn send_piezo(&mut self, packet: Vec<u8>) -> Result<(), String> {
+    fn send_piezo(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError> {
         let bytes = packet.len() as u64;
         match self.output.offer_piezo(packet) {
             Ok(()) => {
@@ -566,7 +586,7 @@ impl ReplayPort for SimPort {
             Err(error) => {
                 let kind = Self::output_failure_kind(&error);
                 self.push_output_failure(kind);
-                Err(error.to_string())
+                Err(ReplayPortError::SendPiezo(ReplayPortCause::new(error)))
             }
         }
     }
@@ -646,6 +666,16 @@ enum PendingDispatch {
 enum SessionError {
     Simulation(SimulationError),
     Fatal(String),
+}
+
+impl SessionError {
+    fn from_replay(error: ReplayError) -> Self {
+        Self::Fatal(error.to_string())
+    }
+
+    fn from_protocol(error: protocol::ReplayProtocolError) -> Self {
+        Self::Fatal(error.to_string())
+    }
 }
 
 impl From<SimulationError> for SessionError {
@@ -1073,6 +1103,10 @@ fn session_b_script() -> VecDeque<ScriptStep> {
     steps.into_iter().collect()
 }
 
+fn replay_protocol_message(error: protocol::ReplayProtocolError) -> String {
+    error.to_string()
+}
+
 fn malformed_packet(kind: ReplayDecodeFaultKind) -> Result<Vec<u8>, String> {
     match kind {
         ReplayDecodeFaultKind::Malformed => {
@@ -1090,7 +1124,9 @@ fn malformed_packet(kind: ReplayDecodeFaultKind) -> Result<Vec<u8>, String> {
             bytes.extend_from_slice(&[0_u8; 8]);
             Ok(bytes)
         }
-        ReplayDecodeFaultKind::UnknownEnum => protocol::encode_command(wire::CommandKind(250)),
+        ReplayDecodeFaultKind::UnknownEnum => {
+            protocol::encode_command(wire::CommandKind(250)).map_err(replay_protocol_message)
+        }
         ReplayDecodeFaultKind::UnsupportedPayload => {
             let mut bytes = 16_u32.to_le_bytes().to_vec();
             bytes.extend_from_slice(b"PCAP");
@@ -1366,7 +1402,7 @@ impl ReplaySession {
                 )?;
             }
         }
-        result.map_err(|error| SessionError::Fatal(error.to_string()))
+        result.map_err(SessionError::from_replay)
     }
 
     fn emit_frame(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SessionError> {
@@ -1707,7 +1743,7 @@ impl ReplaySession {
                 wire::ReplayAnalysisOutcomeKind::ExportFailed,
                 Some("clip export timed out"),
                 None,
-                Err("clip export timed out".to_owned()),
+                Err(ReplayExportChildError::new("clip export timed out")),
             )
         } else if fault == Some(ReplayFault::DiskFailure) || output_path.contains("disk-failure") {
             (
@@ -1735,14 +1771,16 @@ impl ReplaySession {
             message,
             receipt.as_ref(),
         )
-        .map_err(SessionError::Fatal)?;
+        .map_err(SessionError::from_protocol)?;
         let publish = self.port.send_control(packet);
         self.flush_port_events(context)?;
         let completion = match publish {
             Ok(()) => ReplayExportCompletion { request_id, result },
             Err(error) => ReplayExportCompletion {
                 request_id,
-                result: Err(format!("cannot publish clip export result: {error}")),
+                result: Err(ReplayExportChildError::new(format!(
+                    "cannot publish clip export result: {error}"
+                ))),
             },
         };
         let delivery = ExportDelivery { completion, phase };
@@ -1831,7 +1869,7 @@ impl ReplaySession {
         ) {
             Ok(packet) => Some(packet),
             Err(error) => {
-                self.final_error = Some(error);
+                self.final_error = Some(error.to_string());
                 None
             }
         };
@@ -1840,7 +1878,7 @@ impl ReplaySession {
         if let Some(Err(error)) = publish
             && self.final_error.is_none()
         {
-            self.final_error = Some(error);
+            self.final_error = Some(error.to_string());
         }
         let now = now_replay(context);
         self.port.output.close(now);

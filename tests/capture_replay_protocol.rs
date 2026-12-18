@@ -2086,7 +2086,7 @@ mod preview_fault_protocol {
 
     use event_filters::FilterSpec;
     use native_preview::{MetalError, PreviewError};
-    use native_replay::replay_core::ReplayError;
+    use native_replay::replay_core::{ReplayError, ReplayPortCause, ReplayPortError};
 
     use super::{
         decode_worker_packet, fixtures,
@@ -2367,7 +2367,9 @@ mod preview_fault_protocol {
     }
 
     fn preview_reset_error() -> ReplayError {
-        ReplayError::PreviewReset(PreviewError::Metal(MetalError::ClearFailed).to_string())
+        ReplayError::PreviewReset(ReplayPortError::ResetPreview(
+            ReplayPortCause::new(PreviewError::Metal(MetalError::ClearFailed)),
+        ))
     }
 
     fn run_faulted_operation(
@@ -2445,12 +2447,11 @@ mod preview_fault_protocol {
                 );
             }
         }
-        let expected = ReplayError::PreviewSettings(
-            PreviewError::AccumulationOutOfRange {
+        let expected = ReplayError::PreviewSettings(ReplayPortError::PreviewSettings(
+            ReplayPortCause::new(PreviewError::AccumulationOutOfRange {
                 accumulation_ms: 80,
-            }
-            .to_string(),
-        );
+            }),
+        ));
         assert_terminal_preview_error(&messages, exit_code, &expected, &stderr)
     }
 }

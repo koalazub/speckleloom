@@ -3342,7 +3342,7 @@ impl AcquisitionSimulation {
                 )
             }
             PreviewWorkerOutput::Failed(failure) => {
-                let message = failure.message.clone();
+                let message = failure.message().to_owned();
                 let _category = failure.category();
                 if let Some(core) = self.core.as_mut() {
                     core.note_preview_failure(message);
@@ -4628,15 +4628,33 @@ impl AcquisitionSimulation {
             let Some(core) = self.core.as_mut() else {
                 return Err(SimulationError::Invariant { code: 20 });
             };
-            core.complete_raw_recording(RawRecordingCompletion {
-                epoch,
-                complete: raw_complete_receipt,
-                blocks_admitted: raw_blocks_admitted_receipt,
-                blocks_written: raw_blocks_written_receipt,
-                bytes_written: raw_bytes_written_receipt,
-                failure: raw_failure.as_deref(),
-                now,
-            });
+            let completion = if raw_complete_receipt {
+                RawRecordingCompletion::complete(
+                    epoch,
+                    raw_blocks_admitted_receipt,
+                    raw_blocks_written_receipt,
+                    raw_bytes_written_receipt,
+                    now,
+                )
+            } else if let Some(reason) = raw_failure.as_deref() {
+                RawRecordingCompletion::failed(
+                    epoch,
+                    raw_blocks_admitted_receipt,
+                    raw_blocks_written_receipt,
+                    raw_bytes_written_receipt,
+                    reason,
+                    now,
+                )
+            } else {
+                RawRecordingCompletion::incomplete(
+                    epoch,
+                    raw_blocks_admitted_receipt,
+                    raw_blocks_written_receipt,
+                    raw_bytes_written_receipt,
+                    now,
+                )
+            };
+            core.complete_raw_recording(completion);
         }
         if !raw_complete_receipt {
             if !self.raw_failed {

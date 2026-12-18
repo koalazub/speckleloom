@@ -2011,7 +2011,7 @@ impl BrokerCleanupMachine {
     }
 
     fn reaped_count(&self) -> usize {
-        let worker = if self.worker_reaped { 1 } else { 0 };
+        let worker: usize = if self.worker_reaped { 1 } else { 0 };
         worker.saturating_add(self.viewer_reaped_count)
     }
 

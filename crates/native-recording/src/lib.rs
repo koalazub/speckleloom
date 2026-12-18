@@ -222,12 +222,6 @@ impl NativeRecordingError {
         }
     }
 
-    fn writer(message: impl Into<String>) -> Self {
-        Self::Writer {
-            message: message.into(),
-        }
-    }
-
     fn startup(message: impl Into<String>) -> Self {
         Self::Startup {
             message: message.into(),

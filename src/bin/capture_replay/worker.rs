@@ -8,8 +8,8 @@ use native_replay::NativeReplayReader;
 use native_replay::replay_core::{
     ReplayBatch, ReplayBatchStep, ReplayControlAction, ReplayControlEvent, ReplayCore,
     ReplayCoreInit, ReplayError, ReplayExportCompletion, ReplayExportRequest, ReplayFrame,
-    ReplayIndexPoll, ReplayPacingDecision, ReplayPort, ReplayPreviewStats, ReplayRelocationProbe,
-    ReplayTime, ReplayWaitPlan,
+    ReplayIndexPoll, ReplayPacingDecision, ReplayPort, ReplayPortCause, ReplayPortError,
+    ReplayPreviewStats, ReplayRelocationProbe, ReplayTime, ReplayWaitPlan,
 };
 use native_replay::replay_protocol::{
     self as protocol, DeviceInfo, DiagnosticCategory, VisualizationSettings,
@@ -110,11 +110,11 @@ impl ReplayPort for WorkerPorts<'_> {
         }
     }
 
-    fn read_batch(&mut self, batch: &mut ReplayBatch) -> Result<bool, String> {
+    fn read_batch(&mut self, batch: &mut ReplayBatch) -> Result<bool, ReplayPortError> {
         let has_batch = self
             .reader
             .read_batch_into(self.read_buffer)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ReplayPortError::ReadBatch(ReplayPortCause::new(error)))?;
         batch.events.clear();
         batch.triggers.clear();
         if has_batch {
@@ -136,18 +136,18 @@ impl ReplayPort for WorkerPorts<'_> {
         }
     }
 
-    fn index_now(&mut self) -> Result<(), String> {
+    fn index_now(&mut self) -> Result<(), ReplayPortError> {
         self.reader
             .index_now()
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| ReplayPortError::Index(ReplayPortCause::new(error)))
     }
 
-    fn seek(&mut self, target_us: u64) -> Result<(), String> {
+    fn seek(&mut self, target_us: u64) -> Result<(), ReplayPortError> {
         self.reader
             .seek(target_us)
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| ReplayPortError::Seek(ReplayPortCause::new(error)))
     }
 
     fn step_targets(&self, cursor_us: u64) -> native_replay::ReplayStepTargets {
@@ -159,9 +159,12 @@ impl ReplayPort for WorkerPorts<'_> {
         (&info.activity_on, &info.activity_off)
     }
 
-    fn probe_relocation(&mut self, requested_path: &str) -> Result<ReplayRelocationProbe, String> {
+    fn probe_relocation(
+        &mut self,
+        requested_path: &str,
+    ) -> Result<ReplayRelocationProbe, ReplayPortError> {
         let reader = NativeReplayReader::open(Path::new(requested_path))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ReplayPortError::ProbeRelocation(ReplayPortCause::new(error)))?;
         let info = reader.info();
         let source_path = match std::fs::canonicalize(&info.path) {
             Ok(path) => path,
@@ -190,27 +193,35 @@ impl ReplayPort for WorkerPorts<'_> {
         Ok(probe)
     }
 
-    fn seek_relocation(&mut self, token: u64, cursor_us: u64) -> Result<(), String> {
+    fn seek_relocation(&mut self, token: u64, cursor_us: u64) -> Result<(), ReplayPortError> {
         let Some(pending) = self.pending_relocation.as_mut() else {
-            return Err("relocation probe is missing".to_owned());
+            return Err(ReplayPortError::SeekRelocation(
+                ReplayPortCause::message("relocation probe is missing"),
+            ));
         };
         if pending.token != token {
-            return Err("relocation probe token is stale".to_owned());
+            return Err(ReplayPortError::SeekRelocation(
+                ReplayPortCause::message("relocation probe token is stale"),
+            ));
         }
         pending
             .reader
             .seek(cursor_us)
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| ReplayPortError::SeekRelocation(ReplayPortCause::new(error)))
     }
 
-    fn commit_relocation(&mut self, token: u64) -> Result<(), String> {
+    fn commit_relocation(&mut self, token: u64) -> Result<(), ReplayPortError> {
         let Some(pending) = self.pending_relocation.take() else {
-            return Err("relocation probe is missing".to_owned());
+            return Err(ReplayPortError::CommitRelocation(
+                ReplayPortCause::message("relocation probe is missing"),
+            ));
         };
         if pending.token != token {
             *self.pending_relocation = Some(pending);
-            return Err("relocation probe token is stale".to_owned());
+            return Err(ReplayPortError::CommitRelocation(
+                ReplayPortCause::message("relocation probe token is stale"),
+            ));
         }
         *self.reader = pending.reader;
         Ok(())
@@ -226,7 +237,7 @@ impl ReplayPort for WorkerPorts<'_> {
         }
     }
 
-    fn preview_update(&mut self, batch: &mut ReplayBatch) -> Result<(), String> {
+    fn preview_update(&mut self, batch: &mut ReplayBatch) -> Result<(), ReplayPortError> {
         std::mem::swap(&mut self.preview_buffer.events, &mut batch.events);
         std::mem::swap(&mut self.preview_buffer.triggers, &mut batch.triggers);
         self.preview_buffer.sensor_clock_us = batch.sensor_clock_us;
@@ -234,12 +245,15 @@ impl ReplayPort for WorkerPorts<'_> {
         let result = self.preview.update(&*self.preview_buffer);
         std::mem::swap(&mut self.preview_buffer.events, &mut batch.events);
         std::mem::swap(&mut self.preview_buffer.triggers, &mut batch.triggers);
-        result.map_err(|error| error.to_string())
+        result.map_err(|error| ReplayPortError::PreviewUpdate(ReplayPortCause::new(error)))
     }
 
-    fn preview_frame(&mut self) -> Result<ReplayFrame, String> {
+    fn preview_frame(&mut self) -> Result<ReplayFrame, ReplayPortError> {
         let started = Instant::now();
-        let frame = self.preview.frame().map_err(|error| error.to_string())?;
+        let frame = self
+            .preview
+            .frame()
+            .map_err(|error| ReplayPortError::PreviewFrame(ReplayPortCause::new(error)))?;
         let build_time = started.elapsed();
         Ok(ReplayFrame {
             sequence: frame.sequence,
@@ -267,52 +281,66 @@ impl ReplayPort for WorkerPorts<'_> {
         }
     }
 
-    fn validate_preview_reset(&self) -> Result<(), String> {
+    fn validate_preview_reset(&self) -> Result<(), ReplayPortError> {
         self.preview
             .validate_reset()
-            .map_err(|error| error.to_string())
+            .map_err(|error| ReplayPortError::ValidatePreviewReset(ReplayPortCause::new(error)))
     }
 
-    fn reset_preview(&mut self) -> Result<(), String> {
-        self.preview.reset().map_err(|error| error.to_string())
+    fn reset_preview(&mut self) -> Result<(), ReplayPortError> {
+        self.preview
+            .reset()
+            .map_err(|error| ReplayPortError::ResetPreview(ReplayPortCause::new(error)))
     }
 
-    fn set_preview_accumulation_ms(&mut self, accumulation_ms: u32) -> Result<(), String> {
+    fn set_preview_accumulation_ms(&mut self, accumulation_ms: u32) -> Result<(), ReplayPortError> {
         self.preview
             .set_accumulation_ms(accumulation_ms)
-            .map_err(|error| error.to_string())
+            .map_err(|error| ReplayPortError::PreviewSettings(ReplayPortCause::new(error)))
     }
 
     fn preview_retained_bytes(&self) -> usize {
         self.preview.retained_bytes()
     }
 
-    fn start_export(&mut self, request: ReplayExportRequest) -> Result<(), String> {
-        self.export.start_export(request, self.output)
+    fn start_export(&mut self, request: ReplayExportRequest) -> Result<(), ReplayPortError> {
+        self.export
+            .start_export(request, self.output)
+            .map_err(|error| ReplayPortError::ExportStart(ReplayPortCause::message(error)))
     }
 
     fn cancel_export(&mut self) {
         self.export.cancel_export();
     }
 
-    fn join_export(&mut self) -> Result<(), String> {
-        self.export.close_export()
+    fn join_export(&mut self) -> Result<(), ReplayPortError> {
+        self.export
+            .close_export()
+            .map_err(|error| ReplayPortError::ExportJoin(ReplayPortCause::message(error)))
     }
 
-    fn poll_export(&mut self) -> Result<Option<ReplayExportCompletion>, String> {
-        self.export.poll_export()
+    fn poll_export(&mut self) -> Result<Option<ReplayExportCompletion>, ReplayPortError> {
+        self.export
+            .poll_export()
+            .map_err(|error| ReplayPortError::ExportPoll(ReplayPortCause::message(error)))
     }
 
-    fn send_control(&mut self, packet: Vec<u8>) -> Result<(), String> {
-        self.output.send_control(packet)
+    fn send_control(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError> {
+        self.output
+            .send_control(packet)
+            .map_err(|error| ReplayPortError::SendControl(ReplayPortCause::message(error)))
     }
 
-    fn send_frame(&mut self, packet: Vec<u8>) -> Result<(), String> {
-        self.output.send_frame(packet)
+    fn send_frame(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError> {
+        self.output
+            .send_frame(packet)
+            .map_err(|error| ReplayPortError::SendFrame(ReplayPortCause::message(error)))
     }
 
-    fn send_piezo(&mut self, packet: Vec<u8>) -> Result<(), String> {
-        self.output.send_piezo(packet)
+    fn send_piezo(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError> {
+        self.output
+            .send_piezo(packet)
+            .map_err(|error| ReplayPortError::SendPiezo(ReplayPortCause::message(error)))
     }
 
     fn discard_frame(&mut self) {
@@ -778,9 +806,10 @@ mod tests {
     }
 
     fn assert_preview_reset_failure(error: &str) {
-        let expected =
-            ReplayError::PreviewReset(PreviewError::Metal(MetalError::ClearFailed).to_string())
-                .to_string();
+        let expected = ReplayError::PreviewReset(ReplayPortError::ResetPreview(
+            ReplayPortCause::new(PreviewError::Metal(MetalError::ClearFailed)),
+        ))
+        .to_string();
         assert_eq!(error, expected);
     }
 
@@ -893,12 +922,11 @@ mod tests {
             .expect_err("preview settings failure must terminate");
         assert_eq!(
             error,
-            ReplayError::PreviewSettings(
-                PreviewError::AccumulationOutOfRange {
-                    accumulation_ms: 80
-                }
-                .to_string(),
-            )
+            ReplayError::PreviewSettings(ReplayPortError::PreviewSettings(
+                ReplayPortCause::new(PreviewError::AccumulationOutOfRange {
+                    accumulation_ms: 80,
+                }),
+            ))
             .to_string()
         );
         assert_eq!(test.worker.core.visualization, visualization_before);
