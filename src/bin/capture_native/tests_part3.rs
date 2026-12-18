@@ -1307,6 +1307,7 @@ fn recording_lifecycle_errors_map_to_explicit_categories_and_scopes() {
 
     let disk_full_error = NativeRecordingFinalizeError::Failed {
         message: "disk full".into(),
+        source: None,
     };
     let disk_full = DerivedOutputFailure::from_finalize_error(&disk_full_error, "disk full");
     assert_eq!(disk_full.category(), DiagnosticCategory::RecordingFinish);
