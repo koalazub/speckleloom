@@ -55,6 +55,16 @@ Style metrics are dynamic, never hard-coded pixels. Sizes, padding, gaps and bor
 
 Group diagnostics by device identity, acquisition health, recording, preview and visualization. Preserve units in field names. Unknown hardware status remains unknown, not a fabricated zero. Source and lifecycle variants are enums, not scattered string comparisons.
 
+## Error handling
+
+Run compiler-backed clippy, lint and ast-grep error-guardrail checks before any semantic error-handling audit, and resolve those findings first; manual review only covers what the compiler and rules cannot see.
+
+Non-test production code must not use `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`, `unreachable!` or unchecked indexing and slicing. Use typed errors, `?`, checked getters, pattern matching and total conversions. FFI, driver callbacks, background tasks and `Drop` implementations are panic-free: failures latch typed errors and propagate to visible lifecycle state, and fallible cleanup never unwraps or discards its error.
+
+Never swallow or erase failures. Do not drop or ignore must-use `Result`s, call `.ok()` on meaningful failures, use `unwrap_or_default`/`unwrap_or_else` to mask errors, or round-trip through `Option` with `.ok().ok_or(...)`. Preserve error chains: no stringified `map_err`, no `map_err(|_| ...)`, and no `format!` interpolation replacing a source. Library and internal boundaries expose typed `thiserror` error enums with concrete variants and no catch-all `Other`/`Unknown` string variants; wrapping variants preserve `#[source]` and add operational context. Application and process boundaries use `anyhow` with lazy `.with_context(|| ...)` and avoid redundant formatting of an inner error that the source chain already renders. Error models are type-driven and preserve retryability across conversions and lifecycle transitions, never collapsing transient failures into permanent ones or inspecting strings for class and retryability. Redact credentials, secrets and sensitive operator data from error display, logs and diagnostics. Error types crossing task, channel, worker and service boundaries satisfy `Send + Sync + 'static`.
+
+Root and research workspaces declare `[workspace.lints.clippy]` with `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `map_err_ignore` and `let_underscore_must_use` set to `deny`; the root package and every member of both workspaces inherit them with `[lints] workspace = true`. Never add blanket `allow(clippy::all)` or crate/module-level suppressions; a suppression is scoped to one exact lint and site with justification recorded on the owning bead. Every refactored error path has a regression test that triggers the failure and asserts the typed variant, preserved source chain and operational context; tests propagate `Result` with `?` or use contextual assertions and assert typed failures rather than bare unwraps, `is_err()`-only checks or vacuous branches.
+
 ## Acquisition and research records
 
 Open one camera connection. Preview must not require recording or create a file. Recording start/stop, preview pause/resume and Rerun connection are independent operations on that stream.
