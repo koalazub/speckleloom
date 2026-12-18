@@ -509,10 +509,10 @@ fn broker_request_and_reply_codecs_round_trip_exhaustively() {
         Ok(StartViewerReply::Rejected)
     );
     let invalid_port = BrokerWire::accepted(5, u64::from(u16::MAX) + 1).encode();
-    assert_eq!(
+    assert!(matches!(
         StartViewerReply::decode(&invalid_port),
-        Err(BrokerReplyError::InvalidPort)
-    );
+        Err(BrokerReplyError::InvalidPort { .. })
+    ));
     for reply in [
         ViewerStatusReply::Running,
         ViewerStatusReply::Exited,
