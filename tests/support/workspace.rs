@@ -10,23 +10,22 @@ pub struct TempWorkspace {
 }
 
 impl TempWorkspace {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let directory = tempfile::Builder::new()
             .prefix("prophesee-test-")
-            .tempdir()
-            .expect("temporary test workspace");
+            .tempdir()?;
         let home = directory.path().join("home");
         let cache = directory.path().join("cache");
         let temporary = directory.path().join("tmp");
         for path in [&home, &cache, &temporary] {
-            fs::create_dir_all(path).expect("create isolated test directory");
+            fs::create_dir_all(path)?;
         }
-        Self {
+        Ok(Self {
             directory,
             home,
             cache,
             temporary,
-        }
+        })
     }
 
     pub fn path(&self, name: &str) -> PathBuf {

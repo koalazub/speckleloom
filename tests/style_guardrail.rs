@@ -1,26 +1,29 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
 const LEGACY_ALLOWLIST: &[(&str, &str)] = &[];
 
-fn rust_sources(root: &Path) -> Vec<PathBuf> {
-    fn visit(directory: &Path, sources: &mut Vec<PathBuf>) {
-        let mut entries = fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect::<Vec<_>>();
+fn rust_sources(root: &Path) -> TestResult<Vec<PathBuf>> {
+    fn visit(directory: &Path, sources: &mut Vec<PathBuf>) -> TestResult<()> {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            entries.push(entry?.path());
+        }
         entries.sort();
         for path in entries {
             if path.is_dir() {
-                visit(&path, sources);
+                visit(&path, sources)?;
             } else if path.extension().is_some_and(|extension| extension == "rs") {
                 sources.push(path);
             }
         }
+        Ok(())
     }
     let mut sources = Vec::new();
-    visit(root, &mut sources);
-    sources
+    visit(root, &mut sources)?;
+    Ok(sources)
 }
 
 fn is_test_source(relative: &Path) -> bool {
@@ -28,10 +31,10 @@ fn is_test_source(relative: &Path) -> bool {
         .components()
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>();
-    let name = relative
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let name = match relative.file_name() {
+        Some(name) => name.to_string_lossy().to_string(),
+        None => String::new(),
+    };
     components.iter().any(|component| component == "tests")
         || components.iter().any(|component| component == "bin")
         || name == "tests.rs"
@@ -42,12 +45,13 @@ fn is_test_source(relative: &Path) -> bool {
 fn production_lines(source: &str) -> Vec<(usize, &str)> {
     let lines = source.lines().collect::<Vec<_>>();
     let mut end = lines.len();
-    for index in 0..lines.len() {
-        if lines[index].trim() != "#[cfg(test)]" {
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim() != "#[cfg(test)]" {
             continue;
         }
-        let next = lines[index + 1..]
+        let next = lines
             .iter()
+            .skip(index + 1)
             .find(|line| !line.trim().is_empty())
             .map(|line| line.trim());
         if next.is_some_and(|line| line.starts_with("mod ")) {
@@ -55,53 +59,69 @@ fn production_lines(source: &str) -> Vec<(usize, &str)> {
             break;
         }
     }
-    lines[..end]
-        .iter()
+    lines
+        .into_iter()
+        .take(end)
         .enumerate()
-        .map(|(index, line)| (index + 1, *line))
+        .map(|(index, line)| (index + 1, line))
         .collect()
 }
 
 fn numeric_token_value(literal: &str) -> f64 {
-    literal
+    let token = literal
         .chars()
         .take_while(|character| character.is_ascii_digit() || matches!(character, '.' | '_'))
         .filter(|character| *character != '_')
-        .collect::<String>()
-        .parse::<f64>()
-        .unwrap_or(f64::NAN)
+        .collect::<String>();
+    match token.parse::<f64>() {
+        Ok(value) => value,
+        Err(_) => f64::NAN,
+    }
 }
 
 fn numeric_px_violation(line: &str) -> Option<String> {
-    let bytes = line.as_bytes();
+    let byte_length = line.len();
     let mut start = 0;
-    while let Some(offset) = line[start..].find("px(") {
+    while start < byte_length {
+        let tail = line.get(start..)?;
+        let offset = tail.find("px(")?;
         let index = start + offset;
-        let preceding = line[..index].chars().next_back();
-        let function_call = preceding.is_none_or(|character| {
-            !character.is_ascii_alphanumeric() && character != '_' && character != '.'
-        });
+        let preceding = line
+            .get(..index)
+            .and_then(|prefix| prefix.chars().next_back());
+        let function_call = match preceding {
+            Some(character) => {
+                !character.is_ascii_alphanumeric() && character != '_' && character != '.'
+            }
+            None => true,
+        };
         let argument_start = index + 3;
         if function_call {
-            let argument = line[argument_start..].trim_start();
+            let argument = line.get(argument_start..)?.trim_start();
             let negative = argument.starts_with('-');
-            let literal = if negative { &argument[1..] } else { argument };
+            let literal = if negative {
+                match argument.strip_prefix('-') {
+                    Some(value) => value,
+                    None => argument,
+                }
+            } else {
+                argument
+            };
             if literal
                 .chars()
                 .next()
                 .is_some_and(|character| character.is_ascii_digit())
                 && numeric_token_value(literal) != 0.0
             {
-                let snippet = line[index..]
-                    .split(')')
-                    .next()
-                    .map(|inner| format!("{inner})"))
-                    .unwrap_or_else(|| "px(".to_owned());
+                let snippet = match line.get(index..).and_then(|slice| slice.split(')').next()) {
+                    Some(inner) => format!("{inner})"),
+                    None => "px(".to_owned(),
+                };
                 return Some(snippet);
             }
         }
         start = argument_start;
-        if start >= bytes.len() {
+        if start >= byte_length {
             break;
         }
     }
@@ -109,34 +129,48 @@ fn numeric_px_violation(line: &str) -> Option<String> {
 }
 
 fn literal_rem_rems_violation(line: &str) -> Option<String> {
+    let byte_length = line.len();
     let mut start = 0;
-    while let Some(offset) = line[start..].find("rems(") {
+    while start < byte_length {
+        let tail = line.get(start..)?;
+        let offset = tail.find("rems(")?;
         let index = start + offset;
-        let preceding = line[..index].chars().next_back();
-        let function_call = preceding.is_none_or(|character| {
-            !character.is_ascii_alphanumeric() && character != '_' && character != '.'
-        });
+        let preceding = line
+            .get(..index)
+            .and_then(|prefix| prefix.chars().next_back());
+        let function_call = match preceding {
+            Some(character) => {
+                !character.is_ascii_alphanumeric() && character != '_' && character != '.'
+            }
+            None => true,
+        };
         let argument_start = index + 5;
         if function_call {
-            let argument = line[argument_start..].trim_start();
+            let argument = line.get(argument_start..)?.trim_start();
             let negative = argument.starts_with('-');
-            let literal = if negative { &argument[1..] } else { argument };
+            let literal = if negative {
+                match argument.strip_prefix('-') {
+                    Some(value) => value,
+                    None => argument,
+                }
+            } else {
+                argument
+            };
             if literal
                 .chars()
                 .next()
                 .is_some_and(|character| character.is_ascii_digit())
                 && numeric_token_value(literal) != 0.0
             {
-                let snippet = line[index..]
-                    .split(')')
-                    .next()
-                    .map(|inner| format!("{inner})"))
-                    .unwrap_or_else(|| "rems(".to_owned());
+                let snippet = match line.get(index..).and_then(|slice| slice.split(')').next()) {
+                    Some(inner) => format!("{inner})"),
+                    None => "rems(".to_owned(),
+                };
                 return Some(snippet);
             }
         }
         start = argument_start;
-        if start >= line.len() {
+        if start >= byte_length {
             break;
         }
     }
@@ -144,37 +178,52 @@ fn literal_rem_rems_violation(line: &str) -> Option<String> {
 }
 
 fn literal_rem_multiplier_violation(line: &str) -> Option<String> {
+    let byte_length = line.len();
     let mut search = 0;
-    while let Some(offset) = line[search..].find("rem") {
+    while search < byte_length {
+        let tail = line.get(search..)?;
+        let offset = tail.find("rem")?;
         let index = search + offset;
-        let preceding = line[..index].chars().next_back();
-        let following = line[index + 3..].chars().next();
+        let preceding = line
+            .get(..index)
+            .and_then(|prefix| prefix.chars().next_back());
+        let following = line
+            .get(index + 3..)
+            .and_then(|suffix| suffix.chars().next());
         let standalone = preceding
             .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_')
             && following
                 .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_');
         if standalone {
-            let rest = line[index + 3..].trim_start();
+            let rest = line.get(index + 3..)?.trim_start();
             if let Some(after_star) = rest.strip_prefix('*') {
                 let argument = after_star.trim_start();
                 let negative = argument.starts_with('-');
-                let literal = if negative { &argument[1..] } else { argument };
+                let literal = if negative {
+                    match argument.strip_prefix('-') {
+                        Some(value) => value,
+                        None => argument,
+                    }
+                } else {
+                    argument
+                };
                 if literal
                     .chars()
                     .next()
                     .is_some_and(|character| character.is_ascii_digit())
                     && numeric_token_value(literal) != 0.0
                 {
-                    let end = line[index..]
-                        .find([',', ';'])
-                        .map(|offset| index + offset + 1)
-                        .unwrap_or(line.len());
-                    return Some(line[index..end].trim().to_owned());
+                    let end = match line.get(index..).and_then(|slice| slice.find([',', ';'])) {
+                        Some(offset) => index + offset + 1,
+                        None => line.len(),
+                    };
+                    let snippet = line.get(index..end)?.trim().to_owned();
+                    return Some(snippet);
                 }
             }
         }
         search = index + 3;
-        if search >= line.len() {
+        if search >= byte_length {
             break;
         }
     }
@@ -189,34 +238,39 @@ fn literal_color_violation(line: &str) -> Option<String> {
     let byte_length = line.len();
     let mut start = 0;
     while start < byte_length {
-        let Some(offset) = line[start..].find("rgb") else {
-            break;
-        };
+        let tail = line.get(start..)?;
+        let offset = tail.find("rgb")?;
         let index = start + offset;
-        let preceded_by_identifier = line[..index]
-            .chars()
-            .next_back()
+        let preceded_by_identifier = line
+            .get(..index)
+            .and_then(|prefix| prefix.chars().next_back())
             .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
         if !preceded_by_identifier {
             for prefix in ["rgb(", "rgba("] {
-                if line[index..].starts_with(prefix) {
-                    let argument = line[index + prefix.len()..].trim_start();
+                if let Some(after_prefix) = line
+                    .get(index..)
+                    .and_then(|slice| slice.strip_prefix(prefix))
+                {
+                    let argument = after_prefix.trim_start();
                     if argument
                         .chars()
                         .next()
                         .is_some_and(|character| character.is_ascii_digit())
                     {
-                        let snippet = line[index..]
-                            .split(')')
-                            .next()
-                            .map(|inner| format!("{inner})"))
-                            .unwrap_or_else(|| prefix.to_owned());
+                        let snippet =
+                            match line.get(index..).and_then(|slice| slice.split(')').next()) {
+                                Some(inner) => format!("{inner})"),
+                                None => prefix.to_owned(),
+                            };
                         return Some(snippet);
                     }
                 }
             }
         }
         start = index + 3;
+        if start >= byte_length {
+            break;
+        }
     }
     None
 }
@@ -224,21 +278,29 @@ fn literal_color_violation(line: &str) -> Option<String> {
 fn named_color_violation(line: &str) -> Option<String> {
     for constructor in ["white(", "black(", "hsla(", "hsl("] {
         let mut start = 0;
-        while let Some(offset) = line[start..].find(constructor) {
+        while start < line.len() {
+            let Some(tail) = line.get(start..) else {
+                break;
+            };
+            let Some(offset) = tail.find(constructor) else {
+                break;
+            };
             let index = start + offset;
-            let preceded_by_identifier = line[..index]
-                .chars()
-                .next_back()
+            let preceded_by_identifier = line
+                .get(..index)
+                .and_then(|prefix| prefix.chars().next_back())
                 .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
             if !preceded_by_identifier {
-                let snippet = line[index..]
-                    .split(')')
-                    .next()
-                    .map(|inner| format!("{inner})"))
-                    .unwrap_or_else(|| constructor.to_owned());
+                let snippet = match line.get(index..).and_then(|slice| slice.split(')').next()) {
+                    Some(inner) => format!("{inner})"),
+                    None => constructor.to_owned(),
+                };
                 return Some(snippet);
             }
             start = index + constructor.len();
+            if start >= line.len() {
+                break;
+            }
         }
     }
     None
@@ -246,27 +308,27 @@ fn named_color_violation(line: &str) -> Option<String> {
 
 fn literal_font_violation(line: &str) -> Option<String> {
     let offset = line.find("font_family(")?;
-    let argument = line[offset + "font_family(".len()..].trim_start();
+    let argument = line.get(offset + "font_family(".len()..)?.trim_start();
     if argument.starts_with('"') || argument.starts_with('\'') {
-        Some(line[offset..].to_owned())
+        line.get(offset..).map(str::to_owned)
     } else {
         None
     }
 }
 
 #[test]
-fn app_ui_styles_use_rem_tokens_palette_and_font_tokens() {
+fn app_ui_styles_use_rem_tokens_palette_and_font_tokens() -> TestResult<()> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let src = manifest.join("src");
     let mut allowlist_used = vec![false; LEGACY_ALLOWLIST.len()];
     let mut violations = Vec::new();
-    for path in rust_sources(&src) {
-        let relative = path.strip_prefix(manifest).unwrap();
+    for path in rust_sources(&src)? {
+        let relative = path.strip_prefix(manifest)?;
         if is_test_source(relative) {
             continue;
         }
         let relative_text = relative.to_string_lossy().replace('\\', "/");
-        let source = fs::read_to_string(&path).unwrap();
+        let source = fs::read_to_string(&path)?;
         for (line_number, line) in production_lines(&source) {
             for rule in [
                 numeric_px_violation(line),
@@ -281,10 +343,15 @@ fn app_ui_styles_use_rem_tokens_palette_and_font_tokens() {
                 let allowed_index = LEGACY_ALLOWLIST.iter().position(|(allowed_path, snippet)| {
                     *allowed_path == relative_text && line.contains(snippet)
                 });
-                if let Some(index) = allowed_index {
-                    allowlist_used[index] = true;
-                } else {
-                    violations.push(format!("{relative_text}:{line_number}: {rule}"));
+                match allowed_index {
+                    Some(index) => {
+                        if let Some(used) = allowlist_used.get_mut(index) {
+                            *used = true;
+                        }
+                    }
+                    None => {
+                        violations.push(format!("{relative_text}:{line_number}: {rule}"));
+                    }
                 }
             }
         }
@@ -294,13 +361,13 @@ fn app_ui_styles_use_rem_tokens_palette_and_font_tokens() {
         "style guardrail violations (use rem tokens, palette roles and font tokens):\n{}",
         violations.join("\n")
     );
-    for (index, used) in allowlist_used.into_iter().enumerate() {
+    for (entry, used) in LEGACY_ALLOWLIST.iter().zip(allowlist_used) {
         assert!(
             used,
-            "stale style guardrail allowlist entry: {:?}",
-            LEGACY_ALLOWLIST[index]
+            "stale style guardrail allowlist entry: {entry:?}"
         );
     }
+    Ok(())
 }
 
 #[test]

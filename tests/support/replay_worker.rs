@@ -4,7 +4,7 @@ use std::{
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
@@ -13,11 +13,13 @@ use std::{
 };
 
 use super::{
+    TestResult, panic_payload_message,
     protocol::{
         self, DecodedDiagnostics, DecodedExportReceipt, DecodedReplaySnapshot, ReplayCommand,
         ReplayOperation, WorkerMessage,
         wire::{self, CommandKind},
     },
+    with_context,
     workspace::TempWorkspace,
 };
 
@@ -56,7 +58,7 @@ pub struct WorkerShutdown {
     pub success: bool,
     pub exit_code: i32,
     pub clean_exit: bool,
-    pub finished_at: Option<Instant>,
+    pub finished_at: Instant,
     pub exit_at: Instant,
     pub peak_rss_kib: u64,
     pub metrics: Option<ReplayMetrics>,
@@ -68,6 +70,7 @@ pub struct ReplayWorker {
     messages: Receiver<TimedMessage>,
     deferred: VecDeque<TimedMessage>,
     reader: Option<thread::JoinHandle<()>>,
+    reader_failure: Arc<Mutex<Option<String>>>,
     stderr: Option<thread::JoinHandle<Vec<String>>>,
     rss: Option<RssSampler>,
     spawn_at: Instant,
@@ -79,14 +82,35 @@ pub struct ReplayWorker {
     reaped: bool,
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+pub fn decode_worker_packet(bytes: &[u8]) -> TestResult<WorkerMessage> {
+    match protocol::decode_worker_message(bytes) {
+        Ok(message) => Ok(message),
+        Err(error) => Err(format!(
+            "decode worker packet ({} bytes) failed: category={:?} fatal={} message={}",
+            bytes.len(),
+            error.category,
+            error.fatal,
+            error.message
+        )
+        .into()),
+    }
+}
+
 impl ReplayWorker {
-    pub fn spawn_replay(path: &Path, fps: f64) -> Self {
-        let mut command = replay_command_line(path, fps);
+    pub fn spawn_replay(path: &Path, fps: f64) -> TestResult<Self> {
+        let mut command = replay_command_line(path, fps)?;
         command.env_remove("CAPTURE_REPLAY_METRICS");
         Self::spawn_command(command, false)
     }
 
-    pub fn spawn_synthetic(fps: f64) -> Self {
+    pub fn spawn_synthetic(fps: f64) -> TestResult<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_capture_replay"));
         command
             .args([
@@ -102,8 +126,8 @@ impl ReplayWorker {
         Self::spawn_command(command, false)
     }
 
-    pub fn spawn_benchmark_replay(path: &Path, fps: f64, metrics: bool) -> Self {
-        let mut command = replay_command_line(path, fps);
+    pub fn spawn_benchmark_replay(path: &Path, fps: f64, metrics: bool) -> TestResult<Self> {
+        let mut command = replay_command_line(path, fps)?;
         if metrics {
             command.env("CAPTURE_REPLAY_METRICS", "1");
         } else {
@@ -112,46 +136,80 @@ impl ReplayWorker {
         Self::spawn_command(command, metrics)
     }
 
-    fn spawn_command(mut command: Command, sample_rss: bool) -> Self {
-        let environment = TempWorkspace::new();
+    fn spawn_command(mut command: Command, sample_rss: bool) -> TestResult<Self> {
+        let environment = TempWorkspace::new()?;
         environment.apply_environment(&mut command);
         let spawn_at = Instant::now();
-        let mut child = command.spawn().expect("spawn capture_replay");
+        let mut child = command.spawn()?;
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("worker stdout");
-        let stderr = child.stderr.take().expect("worker stderr");
+        let Some(stdout) = child.stdout.take() else {
+            return Err("spawned replay worker has no piped stdout".into());
+        };
+        let Some(stderr) = child.stderr.take() else {
+            return Err("spawned replay worker has no piped stderr".into());
+        };
         let pid = child.id();
         let rss = sample_rss.then(|| RssSampler::start(pid));
         let (sender, messages) = mpsc::channel();
+        let reader_failure = Arc::new(Mutex::new(None));
+        let reader_failure_thread = Arc::clone(&reader_failure);
         let reader = thread::spawn(move || {
             let mut stdout = BufReader::new(stdout);
             loop {
                 match protocol::read_packet(&mut stdout) {
                     Ok(Some(bytes)) => {
                         let at = Instant::now();
-                        let message =
-                            protocol::decode_worker_message(&bytes).expect("worker packet");
-                        if sender.send(TimedMessage { message, at }).is_err() {
-                            return;
+                        match protocol::decode_worker_message(&bytes) {
+                            Ok(message) => {
+                                if let Err(send_error) =
+                                    sender.send(TimedMessage { message, at })
+                                {
+                                    eprintln!("replay worker message channel closed: {send_error}");
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                let failure = format!(
+                                    "decode replay packet ({} bytes) failed: category={:?} fatal={} message={}",
+                                    bytes.len(),
+                                    error.category,
+                                    error.fatal,
+                                    error.message
+                                );
+                                *lock_unpoisoned(&reader_failure_thread) = Some(failure);
+                                return;
+                            }
                         }
                     }
                     Ok(None) => return,
-                    Err(error) => panic!("worker output failed: {error}"),
+                    Err(error) => {
+                        *lock_unpoisoned(&reader_failure_thread) =
+                            Some(format!("replay worker output read failed: {error}"));
+                        return;
+                    }
                 }
             }
         });
         let stderr = thread::spawn(move || {
-            BufReader::new(stderr)
-                .lines()
-                .map_while(Result::ok)
-                .collect::<Vec<_>>()
+            let mut lines = Vec::new();
+            for line in BufReader::new(stderr).lines() {
+                match line {
+                    Ok(line) => lines.push(line),
+                    Err(error) => {
+                        lines.push(format!("replay worker stderr read failed: {error}"));
+                        break;
+                    }
+                }
+            }
+            lines
         });
-        Self {
+        Ok(Self {
             child,
             stdin,
             messages,
             deferred: VecDeque::new(),
             reader: Some(reader),
+            reader_failure,
             stderr: Some(stderr),
             rss,
             spawn_at,
@@ -161,7 +219,15 @@ impl ReplayWorker {
             _environment: environment,
             message_timeout: DEFAULT_MESSAGE_TIMEOUT,
             reaped: false,
-        }
+        })
+    }
+
+    fn state_summary(&self) -> String {
+        let reader_failure = lock_unpoisoned(&self.reader_failure).clone();
+        format!(
+            "frames_received={} last_frame_sequence={} last_diagnostics={:?} reader_failure={reader_failure:?}",
+            self.frames_received, self.last_frame_sequence, self.last_diagnostics
+        )
     }
 
     pub fn spawn_at(&self) -> Instant {
@@ -180,21 +246,28 @@ impl ReplayWorker {
         self.last_diagnostics.as_ref()
     }
 
-    pub fn send(&mut self, packet: &[u8]) {
-        let stdin = self.stdin.as_mut().expect("worker stdin");
-        stdin.write_all(packet).expect("write control packet");
-        stdin.flush().expect("flush control packet");
+    pub fn send(&mut self, packet: &[u8]) -> TestResult<()> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("replay worker stdin is closed".into());
+        };
+        stdin.write_all(packet)?;
+        stdin.flush()?;
+        Ok(())
     }
 
-    pub fn send_command(&mut self, kind: CommandKind) {
-        self.send(&protocol::encode_command(kind).expect("command packet"));
+    pub fn send_command(&mut self, kind: CommandKind) -> TestResult<()> {
+        let packet = protocol::encode_command(kind)?;
+        self.send(&packet)
     }
 
-    pub fn send_command_with_path(&mut self, kind: CommandKind, path: &str, accumulation_ms: u32) {
-        self.send(
-            &protocol::encode_command_with_path(kind, path, accumulation_ms)
-                .expect("command packet"),
-        );
+    pub fn send_command_with_path(
+        &mut self,
+        kind: CommandKind,
+        path: &str,
+        accumulation_ms: u32,
+    ) -> TestResult<()> {
+        let packet = protocol::encode_command_with_path(kind, path, accumulation_ms)?;
+        self.send(&packet)
     }
 
     pub fn send_replay_command(
@@ -203,35 +276,38 @@ impl ReplayWorker {
         request_id: u64,
         canonical: &Path,
         operation: ReplayOperation,
-    ) -> ReplayReply {
-        let command = replay_command(generation, request_id, canonical, operation);
-        self.send(&protocol::encode_replay_command(&command).expect("replay command packet"));
+    ) -> TestResult<ReplayReply> {
+        let command = replay_command(generation, request_id, canonical, operation)?;
+        let packet = protocol::encode_replay_command(&command)?;
+        self.send(&packet)?;
         let result = self.wait_for(|message| {
             matches!(
                 message,
                 WorkerMessage::ReplayResult { request_id: id, .. } if *id == request_id
             )
-        });
-        let WorkerMessage::ReplayResult {
-            generation,
-            request_id,
-            outcome,
-            temporal_state_reset,
-            message,
-            snapshot,
-            receipt,
-        } = result.message
-        else {
-            unreachable!()
-        };
-        ReplayReply {
-            generation,
-            request_id,
-            outcome,
-            temporal_state_reset,
-            message,
-            snapshot,
-            receipt,
+        })?;
+        match result.message {
+            WorkerMessage::ReplayResult {
+                generation,
+                request_id,
+                outcome,
+                temporal_state_reset,
+                message,
+                snapshot,
+                receipt,
+            } => Ok(ReplayReply {
+                generation,
+                request_id,
+                outcome,
+                temporal_state_reset,
+                message,
+                snapshot,
+                receipt,
+            }),
+            other => Err(format!(
+                "expected ReplayResult for request {request_id}, got {other:?}"
+            )
+            .into()),
         }
     }
 
@@ -244,21 +320,29 @@ impl ReplayWorker {
         Ok(timed)
     }
 
-    pub fn next_message(&mut self) -> TimedMessage {
+    pub fn next_message(&mut self) -> TestResult<TimedMessage> {
         match self.next_timeout(self.message_timeout) {
-            Ok(message) => message,
-            Err(RecvTimeoutError::Timeout) => {
-                panic!("worker message timeout after {:?}", self.message_timeout)
-            }
-            Err(RecvTimeoutError::Disconnected) => panic!("worker output closed before message"),
+            Ok(message) => Ok(message),
+            Err(RecvTimeoutError::Timeout) => Err(format!(
+                "worker message timeout after {:?}; {}",
+                self.message_timeout,
+                self.state_summary()
+            )
+            .into()),
+            Err(RecvTimeoutError::Disconnected) => Err(format!(
+                "worker output closed before message; {}",
+                self.state_summary()
+            )
+            .into()),
         }
     }
 
-    pub fn next(&mut self) -> WorkerMessage {
-        self.next_message().message
+    pub fn next(&mut self) -> TestResult<WorkerMessage> {
+        let message = self.next_message()?;
+        Ok(message.message)
     }
 
-    pub fn wait_for(&mut self, predicate: impl Fn(&WorkerMessage) -> bool) -> TimedMessage {
+    pub fn wait_for(&mut self, predicate: impl Fn(&WorkerMessage) -> bool) -> TestResult<TimedMessage> {
         let started = Instant::now();
         let mut deferred = VecDeque::new();
         let mut found = None;
@@ -271,20 +355,34 @@ impl ReplayWorker {
         }
         if found.is_none() {
             loop {
-                let remaining = self
-                    .message_timeout
-                    .checked_sub(started.elapsed())
-                    .unwrap_or_default();
+                let remaining = match self.message_timeout.checked_sub(started.elapsed()) {
+                    Some(remaining) => remaining,
+                    None => Duration::ZERO,
+                };
                 if remaining.is_zero() {
-                    panic!("worker message timeout after {:?}", self.message_timeout);
+                    return Err(format!(
+                        "worker message timeout after {:?}; {}",
+                        self.message_timeout,
+                        self.state_summary()
+                    )
+                    .into());
                 }
                 let message = match self.messages.recv_timeout(remaining) {
                     Ok(message) => message,
                     Err(RecvTimeoutError::Timeout) => {
-                        panic!("worker message timeout after {:?}", self.message_timeout)
+                        return Err(format!(
+                            "worker message timeout after {:?}; {}",
+                            self.message_timeout,
+                            self.state_summary()
+                        )
+                        .into());
                     }
                     Err(RecvTimeoutError::Disconnected) => {
-                        panic!("worker output closed before matching message")
+                        return Err(format!(
+                            "worker output closed before matching message; {}",
+                            self.state_summary()
+                        )
+                        .into());
                     }
                 };
                 self.note_message(&message);
@@ -298,79 +396,118 @@ impl ReplayWorker {
         while let Some(message) = deferred.pop_back() {
             self.deferred.push_front(message);
         }
-        found.expect("matching worker message")
+        match found {
+            Some(message) => Ok(message),
+            None => Err(format!(
+                "matching worker message was not found; {}",
+                self.state_summary()
+            )
+            .into()),
+        }
     }
 
     pub fn wait_for_message(
         &mut self,
         predicate: impl Fn(&WorkerMessage) -> bool,
-    ) -> WorkerMessage {
-        self.wait_for(predicate).message
+    ) -> TestResult<WorkerMessage> {
+        let message = self.wait_for(predicate)?;
+        Ok(message.message)
     }
 
-    pub fn drain_quiet(&mut self, quiet: Duration, poll: Duration) {
+    pub fn drain_quiet(&mut self, quiet: Duration, poll: Duration) -> TestResult<()> {
         let mut deadline = Instant::now() + quiet;
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return;
+                return Ok(());
             }
             let timeout = deadline.saturating_duration_since(now).min(poll);
             match self.next_timeout(timeout) {
                 Ok(_) => deadline = Instant::now() + quiet,
-                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(format!(
+                        "worker output closed during quiet drain; {}",
+                        self.state_summary()
+                    )
+                    .into());
+                }
             }
         }
     }
 
-    pub fn shutdown(mut self) -> WorkerShutdown {
-        let packet = protocol::encode_command(CommandKind::Shutdown).expect("command packet");
-        self.send(&packet);
+    pub fn shutdown(mut self) -> TestResult<WorkerShutdown> {
+        let packet = protocol::encode_command(CommandKind::Shutdown)?;
+        self.send(&packet)?;
         self.finish_after_finished()
     }
 
-    pub fn close_stdin_and_wait(mut self) -> WorkerShutdown {
+    pub fn close_stdin_and_wait(mut self) -> TestResult<WorkerShutdown> {
         drop(self.stdin.take());
         self.finish_after_finished()
     }
 
-    fn finish_after_finished(mut self) -> WorkerShutdown {
-        let finished = self.wait_for(|message| matches!(message, WorkerMessage::Finished { .. }));
+    fn finish_after_finished(mut self) -> TestResult<WorkerShutdown> {
+        let finished =
+            self.wait_for(|message| matches!(message, WorkerMessage::Finished { .. }))?;
         let finished_at = finished.at;
-        let WorkerMessage::Finished {
-            total_events,
-            error,
-            ..
-        } = finished.message
-        else {
-            unreachable!()
+        let (total_events, error) = match finished.message {
+            WorkerMessage::Finished {
+                total_events,
+                error,
+                ..
+            } => (total_events, error),
+            other => return Err(format!("expected Finished message, got {other:?}").into()),
         };
         drop(self.stdin.take());
-        let status = self.child.wait().expect("wait for replay worker");
+        let status = self.child.wait()?;
         self.reaped = true;
         let exit_at = Instant::now();
         if let Some(reader) = self.reader.take() {
-            reader.join().expect("worker reader thread");
+            match reader.join() {
+                Ok(()) => {}
+                Err(payload) => {
+                    return Err(format!(
+                        "worker reader thread panicked: {}",
+                        panic_payload_message(payload.as_ref())
+                    )
+                    .into());
+                }
+            }
         }
-        let stderr = self
-            .stderr
-            .take()
-            .map(|handle| handle.join().expect("worker stderr thread"))
-            .unwrap_or_default();
-        let metrics = parse_metrics(&stderr);
-        let peak_rss_kib = self.rss.take().map_or(0, RssSampler::finish);
+        let stderr = match self.stderr.take() {
+            Some(handle) => match handle.join() {
+                Ok(lines) => lines,
+                Err(payload) => {
+                    return Err(format!(
+                        "worker stderr thread panicked: {}",
+                        panic_payload_message(payload.as_ref())
+                    )
+                    .into());
+                }
+            },
+            None => Vec::new(),
+        };
+        let metrics = parse_metrics(&stderr)?;
+        let peak_rss_kib = match self.rss.take() {
+            Some(sampler) => sampler.finish(),
+            None => 0,
+        };
+        let exit_code = status
+            .code()
+            .ok_or_else(|| format!("replay worker terminated without an exit code: {status:?}"))?;
         let clean_exit = status.success() && error.is_none();
-        WorkerShutdown {
+        Ok(WorkerShutdown {
             total_events,
             error,
             success: status.success(),
-            exit_code: status.code().unwrap_or(-1),
+            exit_code,
             clean_exit,
-            finished_at: Some(finished_at),
+            finished_at,
             exit_at,
             peak_rss_kib,
             metrics,
-        }
+        })
     }
 
     fn note_message(&mut self, timed: &TimedMessage) {
@@ -391,19 +528,41 @@ impl Drop for ReplayWorker {
     fn drop(&mut self) {
         drop(self.stdin.take());
         if !self.reaped {
-            if matches!(self.child.try_wait(), Ok(None)) {
-                let _ = self.child.kill();
+            match self.child.try_wait() {
+                Ok(None) => {
+                    if let Err(error) = self.child.kill()
+                        && error.kind() != std::io::ErrorKind::InvalidInput
+                    {
+                        eprintln!("replay worker kill failed during cleanup: {error}");
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(error) => eprintln!("replay worker try_wait failed during cleanup: {error}"),
             }
-            let _ = self.child.wait();
+            if let Err(error) = self.child.wait() {
+                eprintln!("replay worker wait failed during cleanup: {error}");
+            }
         }
         if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+            match reader.join() {
+                Ok(()) => {}
+                Err(payload) => eprintln!(
+                    "replay worker reader thread panicked during cleanup: {}",
+                    panic_payload_message(payload.as_ref())
+                ),
+            }
         }
         if let Some(stderr) = self.stderr.take() {
-            let _ = stderr.join();
+            match stderr.join() {
+                Ok(lines) => drop(lines),
+                Err(payload) => eprintln!(
+                    "replay worker stderr thread panicked during cleanup: {}",
+                    panic_payload_message(payload.as_ref())
+                ),
+            }
         }
         if let Some(rss) = self.rss.take() {
-            let _ = rss.finish();
+            rss.finish();
         }
     }
 }
@@ -413,23 +572,30 @@ pub fn replay_command(
     request_id: u64,
     canonical: &Path,
     operation: ReplayOperation,
-) -> ReplayCommand {
-    ReplayCommand {
+) -> TestResult<ReplayCommand> {
+    let input_path = canonical
+        .to_str()
+        .ok_or_else(|| format!("replay input path is not valid UTF-8: {}", canonical.display()))?
+        .to_owned();
+    Ok(ReplayCommand {
         generation,
         request_id,
         source_generation: generation,
-        input_path: Some(canonical.to_str().expect("utf8 path").to_owned()),
+        input_path: Some(input_path),
         operation,
-    }
+    })
 }
 
-fn replay_command_line(path: &Path, fps: f64) -> Command {
+fn replay_command_line(path: &Path, fps: f64) -> TestResult<Command> {
+    let input = path
+        .to_str()
+        .ok_or_else(|| format!("replay input path is not valid UTF-8: {}", path.display()))?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_capture_replay"));
     command
         .args([
             "replay",
             "--input",
-            path.to_str().expect("utf8 path"),
+            input,
             "--accumulation-ms",
             "50",
             "--preview-fps",
@@ -438,34 +604,39 @@ fn replay_command_line(path: &Path, fps: f64) -> Command {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command
+    Ok(command)
 }
 
-fn parse_metrics(lines: &[String]) -> Option<ReplayMetrics> {
-    let line = lines
+fn parse_metrics(lines: &[String]) -> TestResult<Option<ReplayMetrics>> {
+    let Some(line) = lines
         .iter()
-        .find(|line| line.starts_with("CAPTURE_REPLAY_METRICS "))?;
+        .find(|line| line.starts_with("CAPTURE_REPLAY_METRICS "))
+    else {
+        return Ok(None);
+    };
     let mut metrics = ReplayMetrics::default();
     for field in line
         .trim_start_matches("CAPTURE_REPLAY_METRICS ")
         .split_ascii_whitespace()
     {
         let Some((key, value)) = field.split_once('=') else {
-            continue;
+            return Err(format!("malformed replay metrics field {field:?}").into());
         };
-        let value = value.parse::<u64>().ok();
+        let parsed = with_context(value.parse::<u64>(), || {
+            format!("parse replay metric {key}={value:?}")
+        })?;
         match key {
-            "dropped_frames" => metrics.dropped_frames = value,
-            "reader_peak_retained_bytes" => metrics.reader_peak_retained_bytes = value,
-            "preview_retained_bytes" => metrics.preview_retained_bytes = value,
-            "diagnostics_requested" => metrics.diagnostics_requested = value,
-            "diagnostics_published" => metrics.diagnostics_published = value,
-            "diagnostics_coalesced" => metrics.diagnostics_coalesced = value,
-            "diagnostics_forced" => metrics.diagnostics_forced = value,
+            "dropped_frames" => metrics.dropped_frames = Some(parsed),
+            "reader_peak_retained_bytes" => metrics.reader_peak_retained_bytes = Some(parsed),
+            "preview_retained_bytes" => metrics.preview_retained_bytes = Some(parsed),
+            "diagnostics_requested" => metrics.diagnostics_requested = Some(parsed),
+            "diagnostics_published" => metrics.diagnostics_published = Some(parsed),
+            "diagnostics_coalesced" => metrics.diagnostics_coalesced = Some(parsed),
+            "diagnostics_forced" => metrics.diagnostics_forced = Some(parsed),
             _ => {}
         }
     }
-    Some(metrics)
+    Ok(Some(metrics))
 }
 
 struct RssSampler {
@@ -491,10 +662,15 @@ impl RssSampler {
                     thread_peak.fetch_max(rss, Ordering::AcqRel);
                 }
                 let (lock, condvar) = &*thread_stop;
-                let guard = lock.lock().expect("rss sampler lock");
-                let (guard, _) = condvar
-                    .wait_timeout_while(guard, Duration::from_millis(50), |stop| !*stop)
-                    .expect("rss sampler wait");
+                let guard = lock_unpoisoned(lock);
+                let (guard, _) = match condvar.wait_timeout_while(
+                    guard,
+                    Duration::from_millis(50),
+                    |stop| !*stop,
+                ) {
+                    Ok(result) => result,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
                 if *guard {
                     break;
                 }
@@ -509,10 +685,19 @@ impl RssSampler {
 
     fn finish(mut self) -> u64 {
         let (lock, condvar) = &*self.stop;
-        *lock.lock().expect("rss sampler lock") = true;
+        {
+            let mut stop = lock_unpoisoned(lock);
+            *stop = true;
+        }
         condvar.notify_all();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            match thread.join() {
+                Ok(()) => {}
+                Err(payload) => eprintln!(
+                    "rss sampler thread panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                ),
+            }
         }
         self.peak.load(Ordering::Acquire)
     }

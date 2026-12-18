@@ -4,16 +4,15 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-fn main() {
-    let name = env::args()
-        .next()
-        .and_then(|value| {
-            Path::new(&value)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
-        .unwrap_or_default();
-    match name.as_str() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(invoked) = env::args_os().next() else {
+        return Err("test child requires argv[0]".into());
+    };
+    let name = match Path::new(&invoked).file_name().and_then(|name| name.to_str()) {
+        Some(name) => name,
+        None => "",
+    };
+    match name {
         "failing-event-cli" => {
             eprintln!("prophesee-events: fixture MCAP failure");
             std::process::exit(1);
@@ -33,7 +32,7 @@ fn main() {
                 libc::signal(libc::SIGINT, libc::SIG_IGN);
             }
             println!("CLOSE_JOB_PID={}", std::process::id());
-            io::stdout().flush().expect("flush test child pid");
+            io::stdout().flush()?;
             loop {
                 thread::sleep(Duration::from_secs(1));
             }
@@ -43,10 +42,9 @@ fn main() {
         },
         "voice-hex-fixture" => {
             println!("start recording");
-            io::stdout()
-                .flush()
-                .expect("flush voice hex fixture output");
+            io::stdout().flush()?;
         }
         _ => {}
     }
+    Ok(())
 }

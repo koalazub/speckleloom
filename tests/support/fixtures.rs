@@ -7,7 +7,10 @@ use mcap::{
 use native_replay::fixture::{FixtureConfig, FixtureReport, write_fixture};
 use native_stream_types::mcap_contract::{EVENT_CHANNEL, MESSAGE_ENCODING, TRIGGER_CHANNEL};
 
-use super::protocol::{self, DeviceInfo};
+use super::{
+    TestResult,
+    protocol::{self, DeviceInfo},
+};
 
 pub const FIXTURE_WIDTH: u32 = 320;
 pub const FIXTURE_HEIGHT: u32 = 240;
@@ -33,10 +36,10 @@ pub fn device_info(serial: &str) -> DeviceInfo {
     }
 }
 
-pub fn device_attachment(serial: &str) -> (DeviceInfo, Vec<u8>) {
+pub fn device_attachment(serial: &str) -> TestResult<(DeviceInfo, Vec<u8>)> {
     let device = device_info(serial);
-    let attachment = protocol::session_ready(Some(&device), 0).expect("device attachment");
-    (device, attachment)
+    let attachment = protocol::session_ready(Some(&device), 0)?;
+    Ok((device, attachment))
 }
 
 pub fn standard_fixture_config(
@@ -59,36 +62,42 @@ pub fn standard_fixture_config(
     }
 }
 
-pub fn fixture(path: &Path, events: u64, indexed: bool) -> FixtureReport {
-    write_fixture(path, &standard_fixture_config(events, 5_000, indexed, None)).expect("fixture")
+pub fn fixture(path: &Path, events: u64, indexed: bool) -> TestResult<FixtureReport> {
+    let report = write_fixture(
+        path,
+        &standard_fixture_config(events, 5_000, indexed, None),
+    )?;
+    Ok(report)
 }
 
 pub fn clip_fixture(
     path: &Path,
     events: u64,
     trigger_interval_us: u64,
-) -> (DeviceInfo, FixtureReport) {
-    let (device, attachment) = device_attachment("clip-fixture");
+) -> TestResult<(DeviceInfo, FixtureReport)> {
+    let (device, attachment) = device_attachment("clip-fixture")?;
     let report = write_fixture(
         path,
         &standard_fixture_config(events, trigger_interval_us, true, Some(attachment)),
-    )
-    .expect("clip fixture");
-    (device, report)
+    )?;
+    Ok((device, report))
 }
 
-pub fn device_fixture(path: &Path, events: u64, serial: &str) -> (DeviceInfo, FixtureReport) {
-    let (device, attachment) = device_attachment(serial);
+pub fn device_fixture(
+    path: &Path,
+    events: u64,
+    serial: &str,
+) -> TestResult<(DeviceInfo, FixtureReport)> {
+    let (device, attachment) = device_attachment(serial)?;
     let report = write_fixture(
         path,
         &standard_fixture_config(events, 5_000, true, Some(attachment)),
-    )
-    .expect("device fixture");
-    (device, report)
+    )?;
+    Ok((device, report))
 }
 
-pub fn benchmark_fixture(path: &Path, events: u64) -> FixtureReport {
-    write_fixture(
+pub fn benchmark_fixture(path: &Path, events: u64) -> TestResult<FixtureReport> {
+    let report = write_fixture(
         path,
         &FixtureConfig {
             events,
@@ -102,16 +111,19 @@ pub fn benchmark_fixture(path: &Path, events: u64) -> FixtureReport {
             message_indexes: true,
             device_attachment: None,
         },
-    )
-    .expect("benchmark fixture")
+    )?;
+    Ok(report)
 }
 
-pub fn write_clip_source_variant(path: &Path, variant: ClipSourceVariant) -> FixtureReport {
+pub fn write_clip_source_variant(
+    path: &Path,
+    variant: ClipSourceVariant,
+) -> TestResult<FixtureReport> {
     let events = 10_000_u64;
     let trigger_interval_us = 150_u64;
     let indexed = variant != ClipSourceVariant::MissingSummary;
     let mut writer = Writer::with_options(
-        BufWriter::new(File::create(path).expect("create clip source variant")),
+        BufWriter::new(File::create(path)?),
         WriteOptions::new()
             .profile("")
             .library("Prophesee Capture test fixture")
@@ -130,52 +142,41 @@ pub fn write_clip_source_variant(path: &Path, variant: ClipSourceVariant) -> Fix
             .calculate_chunk_crcs(true)
             .calculate_data_section_crc(true)
             .calculate_summary_section_crc(indexed),
-    )
-    .expect("clip variant writer");
-    let event_schema = writer
-        .add_schema(
-            EVENT_CHANNEL.schema_name,
-            MESSAGE_ENCODING,
-            EVENT_CHANNEL.schema,
-        )
-        .expect("event schema");
-    let trigger_schema = writer
-        .add_schema(
-            TRIGGER_CHANNEL.schema_name,
-            MESSAGE_ENCODING,
-            TRIGGER_CHANNEL.schema,
-        )
-        .expect("trigger schema");
-    let event_channel = writer
-        .add_channel(
-            event_schema,
-            EVENT_CHANNEL.topic,
-            MESSAGE_ENCODING,
-            &BTreeMap::new(),
-        )
-        .expect("event channel");
-    let trigger_channel = writer
-        .add_channel(
-            trigger_schema,
-            TRIGGER_CHANNEL.topic,
-            MESSAGE_ENCODING,
-            &BTreeMap::new(),
-        )
-        .expect("trigger channel");
+    )?;
+    let event_schema = writer.add_schema(
+        EVENT_CHANNEL.schema_name,
+        MESSAGE_ENCODING,
+        EVENT_CHANNEL.schema,
+    )?;
+    let trigger_schema = writer.add_schema(
+        TRIGGER_CHANNEL.schema_name,
+        MESSAGE_ENCODING,
+        TRIGGER_CHANNEL.schema,
+    )?;
+    let event_channel = writer.add_channel(
+        event_schema,
+        EVENT_CHANNEL.topic,
+        MESSAGE_ENCODING,
+        &BTreeMap::new(),
+    )?;
+    let trigger_channel = writer.add_channel(
+        trigger_schema,
+        TRIGGER_CHANNEL.topic,
+        MESSAGE_ENCODING,
+        &BTreeMap::new(),
+    )?;
     if variant != ClipSourceVariant::MissingBenchMetadata {
-        writer
-            .write_metadata(&Metadata {
-                name: "bench".into(),
-                metadata: BTreeMap::from([
-                    ("schema_version".into(), "1".into()),
-                    ("source_kind".into(), "synthetic".into()),
-                    ("sensor_width".into(), FIXTURE_WIDTH.to_string()),
-                    ("sensor_height".into(), FIXTURE_HEIGHT.to_string()),
-                    ("sensor_time_unit".into(), "microseconds".into()),
-                    ("sensor_time_domain".into(), "sensor_clock".into()),
-                ]),
-            })
-            .expect("bench metadata");
+        writer.write_metadata(&Metadata {
+            name: "bench".into(),
+            metadata: BTreeMap::from([
+                ("schema_version".into(), "1".into()),
+                ("source_kind".into(), "synthetic".into()),
+                ("sensor_width".into(), FIXTURE_WIDTH.to_string()),
+                ("sensor_height".into(), FIXTURE_HEIGHT.to_string()),
+                ("sensor_time_unit".into(), "microseconds".into()),
+                ("sensor_time_domain".into(), "sensor_clock".into()),
+            ]),
+        })?;
     }
     let attachment = match variant {
         ClipSourceVariant::MissingDeviceAttachment => None,
@@ -184,18 +185,16 @@ pub fn write_clip_source_variant(path: &Path, variant: ClipSourceVariant) -> Fix
         }
         ClipSourceVariant::MissingBenchMetadata
         | ClipSourceVariant::MissingRunStatsMetadata
-        | ClipSourceVariant::MissingSummary => Some(device_attachment("variant-fixture").1),
+        | ClipSourceVariant::MissingSummary => Some(device_attachment("variant-fixture")?.1),
     };
     if let Some(bytes) = attachment {
-        writer
-            .attach(&Attachment {
-                log_time: LOG_TIME_BASE_NS,
-                create_time: LOG_TIME_BASE_NS,
-                name: "device.pcapmsg".into(),
-                media_type: "application/x-flatbuffers".into(),
-                data: Cow::Owned(bytes),
-            })
-            .expect("device attachment");
+        writer.attach(&Attachment {
+            log_time: LOG_TIME_BASE_NS,
+            create_time: LOG_TIME_BASE_NS,
+            name: "device.pcapmsg".into(),
+            media_type: "application/x-flatbuffers".into(),
+            data: Cow::Owned(bytes),
+        })?;
     }
     let mut event_sequence = 0_u32;
     let mut trigger_sequence = 0_u32;
@@ -220,11 +219,11 @@ pub fn write_clip_source_variant(path: &Path, variant: ClipSourceVariant) -> Fix
                 &mut trigger_sequence,
                 next_trigger_us,
                 &payload,
-            );
+            )?;
             triggers_written += 1;
             next_trigger_us = next_trigger_us
                 .checked_add(trigger_interval_us)
-                .expect("trigger schedule");
+                .ok_or_else(|| format!("trigger schedule overflow at {next_trigger_us} + {trigger_interval_us}"))?;
         }
         let mut payload = Vec::with_capacity(16 + count * 10);
         payload.extend_from_slice(b"EVB1");
@@ -248,36 +247,32 @@ pub fn write_clip_source_variant(path: &Path, variant: ClipSourceVariant) -> Fix
             &mut event_sequence,
             batch_start_us,
             &payload,
-        );
+        )?;
         events_written += count as u64;
         batch_start_us = batch_end_us + 1;
     }
     if variant != ClipSourceVariant::MissingRunStatsMetadata {
-        writer
-            .write_metadata(&Metadata {
-                name: "run_stats".into(),
-                metadata: BTreeMap::from([
-                    ("events_total".into(), events_written.to_string()),
-                    ("triggers_total".into(), triggers_written.to_string()),
-                    ("sensor_width".into(), FIXTURE_WIDTH.to_string()),
-                    ("sensor_height".into(), FIXTURE_HEIGHT.to_string()),
-                ]),
-            })
-            .expect("run_stats metadata");
+        writer.write_metadata(&Metadata {
+            name: "run_stats".into(),
+            metadata: BTreeMap::from([
+                ("events_total".into(), events_written.to_string()),
+                ("triggers_total".into(), triggers_written.to_string()),
+                ("sensor_width".into(), FIXTURE_WIDTH.to_string()),
+                ("sensor_height".into(), FIXTURE_HEIGHT.to_string()),
+            ]),
+        })?;
     }
-    writer.finish().expect("finish clip source variant");
+    let _summary = writer.finish()?;
     let mut inner = writer.into_inner();
-    std::io::Write::flush(&mut inner).expect("flush clip source variant");
-    FixtureReport {
+    std::io::Write::flush(&mut inner)?;
+    Ok(FixtureReport {
         events: events_written,
         triggers: triggers_written,
         event_messages: events_written / DEFAULT_EVENTS_PER_MESSAGE as u64,
         trigger_messages: triggers_written,
         piezo_messages: 0,
-        bytes: std::fs::metadata(path)
-            .expect("clip source variant size")
-            .len(),
-    }
+        bytes: std::fs::metadata(path)?.len(),
+    })
 }
 
 fn write_message(
@@ -286,20 +281,20 @@ fn write_message(
     sequence: &mut u32,
     sensor_us: u64,
     payload: &[u8],
-) {
-    let log_time = LOG_TIME_BASE_NS
-        .checked_add(sensor_us.checked_mul(1_000).expect("log time"))
-        .expect("log time");
-    writer
-        .write_to_known_channel(
-            &MessageHeader {
-                channel_id,
-                sequence: *sequence,
-                log_time,
-                publish_time: log_time,
-            },
-            payload,
-        )
-        .expect("write fixture message");
+) -> TestResult<()> {
+    let log_time = sensor_us
+        .checked_mul(1_000)
+        .and_then(|delta| LOG_TIME_BASE_NS.checked_add(delta))
+        .ok_or_else(|| format!("fixture log time overflow for sensor_us={sensor_us}"))?;
+    writer.write_to_known_channel(
+        &MessageHeader {
+            channel_id,
+            sequence: *sequence,
+            log_time,
+            publish_time: log_time,
+        },
+        payload,
+    )?;
     *sequence = sequence.wrapping_add(1);
+    Ok(())
 }

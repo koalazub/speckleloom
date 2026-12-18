@@ -22,3 +22,20 @@ pub const RELOCATED_SOURCE_MISMATCH: &str =
     "relocated recording does not match the active replay source";
 pub const RELOCATE_SOURCE_FAILED_PREFIX: &str = "replay source relocation failed:";
 pub const CLIP_SOURCE_INCOMPLETE: &str = "incomplete";
+pub const FILTER_DUPLICATE_KIND: &str = "a filter type may appear only once in the pipeline";
+pub const FILTER_ZERO_REFRACTORY: &str = "refractory_us must be positive";
+pub const FILTER_SET_REQUIRES_ORIGINAL: &str =
+    "replay filters cannot replace original source events";
+pub const FILTER_BYPASS_REQUIRES_ORIGINAL: &str =
+    "filter bypass cannot replace original source events";
+pub const FILTER_RESET_REQUIRES_ORIGINAL: &str =
+    "filter reset cannot replace original source events";
+pub const INVALID_REPLAY_SOURCE_PREFIX: &str = "invalid replay source:";
+pub const INVALID_REPLAY_OPTION_PREFIX: &str = "invalid replay option:";
+pub const PROTOCOL_INVALID_LENGTH: &str =
+    "The capture protocol message has an invalid length. Restart capture and retry.";
+pub const PROTOCOL_TOO_LARGE: &str =
+    "The capture protocol message exceeds the 4 MiB limit. Restart capture and retry.";
+pub const PROTOCOL_INVALID_PAYLOAD: &str =
+    "The capture protocol message payload is invalid. Restart capture and retry.";
+pub const CONTROL_INPUT_TOO_LARGE: &str = "control input failed: packet length is outside protocol bounds: The capture protocol message exceeds the 4 MiB limit. Restart capture and retry.";

@@ -2,6 +2,7 @@ mod support;
 pub use support::protocol;
 
 use std::{
+    path::Path,
     sync::mpsc::RecvTimeoutError,
     time::{Duration, Instant},
 };
@@ -9,8 +10,10 @@ use std::{
 use native_replay::{NativeReplayInfo, NativeReplayReader, fixture::FixtureReport};
 use protocol::{DecodedReplaySnapshot, ReplayOperation, WorkerMessage};
 use support::{
+    TestResult,
     fixtures,
     replay_worker::{ReplayMetrics, ReplayWorker, TimedMessage, replay_command},
+    with_context,
     workspace::TempWorkspace,
 };
 
@@ -22,53 +25,50 @@ const DEFAULT_FPS: f64 = 120.0;
 
 #[test]
 #[ignore = "protocol benchmark harness; run with just replay-protocol-benchmark"]
-fn capture_replay_protocol_benchmark() {
-    let events = environment_u64("REPLAY_BENCH_EVENTS", DEFAULT_EVENTS);
-    let seeks = environment_usize("REPLAY_BENCH_SEEKS", DEFAULT_SEEKS).max(50);
-    let steps = environment_usize("REPLAY_BENCH_STEPS", DEFAULT_STEPS).max(1);
-    let window_ms = environment_u64("REPLAY_BENCH_WINDOW_MS", DEFAULT_WINDOW_MS).max(250);
-    let fps = environment_f64("REPLAY_BENCH_FPS", DEFAULT_FPS).clamp(1.0, 240.0);
-    let workspace = TempWorkspace::new();
+fn capture_replay_protocol_benchmark() -> TestResult<()> {
+    let events = environment_u64("REPLAY_BENCH_EVENTS", DEFAULT_EVENTS)?;
+    let seeks = environment_usize("REPLAY_BENCH_SEEKS", DEFAULT_SEEKS)?.max(50);
+    let steps = environment_usize("REPLAY_BENCH_STEPS", DEFAULT_STEPS)?.max(1);
+    let window_ms = environment_u64("REPLAY_BENCH_WINDOW_MS", DEFAULT_WINDOW_MS)?.max(250);
+    let fps = environment_f64("REPLAY_BENCH_FPS", DEFAULT_FPS)?.clamp(1.0, 240.0);
+    let workspace = TempWorkspace::new()?;
     let path = workspace.path(&format!("replay-protocol-bench-{events}.mcap"));
 
     let fixture_started = Instant::now();
-    let report = fixtures::benchmark_fixture(&path, events);
+    let report = fixtures::benchmark_fixture(&path, events)?;
     let fixture_generation = fixture_started.elapsed();
 
     let setup_started = Instant::now();
-    let info = NativeReplayReader::open(&path)
-        .expect("fixture reader")
-        .info()
-        .clone();
+    let info = NativeReplayReader::open(&path)?.info().clone();
     assert_eq!(info.declared_event_count, Some(report.events));
     let setup = setup_started.elapsed();
 
-    warmup(&path, fps);
+    warmup(&path, fps)?;
 
-    let mut worker = ReplayWorker::spawn_benchmark_replay(&path, fps, true);
+    let mut worker = ReplayWorker::spawn_benchmark_replay(&path, fps, true)?;
     let spawn_at = worker.spawn_at();
-    let ready = worker.wait_for(|message| matches!(message, WorkerMessage::Ready { .. }));
+    let ready = worker.wait_for(|message| matches!(message, WorkerMessage::Ready { .. }))?;
     let spawn_to_ready = ready.at.duration_since(spawn_at);
     let replay_ready =
-        worker.wait_for(|message| matches!(message, WorkerMessage::ReplayReady { .. }));
+        worker.wait_for(|message| matches!(message, WorkerMessage::ReplayReady { .. }))?;
     let generation = match replay_ready.message {
         WorkerMessage::ReplayReady { generation, .. } => generation,
-        _ => unreachable!(),
+        other => return Err(format!("expected ReplayReady, got {other:?}").into()),
     };
     let _configuration =
-        worker.wait_for(|message| matches!(message, WorkerMessage::Configuration { .. }));
+        worker.wait_for(|message| matches!(message, WorkerMessage::Configuration { .. }))?;
     let _initial_diagnostics =
-        worker.wait_for(|message| matches!(message, WorkerMessage::Diagnostics(_)));
-    let first_frame = worker.wait_for(|message| matches!(message, WorkerMessage::Frame { .. }));
+        worker.wait_for(|message| matches!(message, WorkerMessage::Diagnostics(_)))?;
+    let first_frame = worker.wait_for(|message| matches!(message, WorkerMessage::Frame { .. }))?;
     let first_frame_latency = first_frame.at.duration_since(spawn_at);
     let ready_to_first_frame = first_frame.at.duration_since(ready.at);
 
     let (sequential_frames, sequential_intervals, sequential_window, sequential_fps) =
-        collect_sequential(&mut worker, first_frame.at, window_ms, info.sensor_end_us);
+        collect_sequential(&mut worker, first_frame.at, window_ms, info.sensor_end_us)?;
     let sequential_events = worker
         .last_diagnostics()
         .and_then(|diagnostics| diagnostics.total_events)
-        .unwrap_or(0);
+        .ok_or("missing sequential diagnostics total_events")?;
 
     let mut request_id = 1_u64;
     let pause_started = Instant::now();
@@ -77,7 +77,7 @@ fn capture_replay_protocol_benchmark() {
         request_id,
         &path,
         ReplayOperation::SetPlayback { playing: false },
-    ));
+    )?)?;
     let pause_result = worker.wait_for(|message| {
         matches!(
             message,
@@ -86,11 +86,11 @@ fn capture_replay_protocol_benchmark() {
                 ..
             } if *matched == request_id
         )
-    });
+    })?;
     let initial_pause_ack = pause_started.elapsed();
-    let _ = applied_snapshot(&pause_result);
+    let _pause_snapshot = applied_snapshot(&pause_result)?;
     request_id += 1;
-    worker.drain_quiet(Duration::from_millis(100), Duration::from_millis(10));
+    worker.drain_quiet(Duration::from_millis(100), Duration::from_millis(10))?;
 
     let mut seek_latencies = Vec::with_capacity(seeks);
     for index in 0..seeks {
@@ -108,7 +108,7 @@ fn capture_replay_protocol_benchmark() {
             ReplayOperation::Seek {
                 sensor_time_us: target,
             },
-        ));
+        )?)?;
         let result = worker.wait_for(|message| {
             matches!(
                 message,
@@ -117,22 +117,22 @@ fn capture_replay_protocol_benchmark() {
                     ..
                 } if *matched == request_id
             )
-        });
-        let _ = applied_snapshot(&result);
+        })?;
+        let _seek_snapshot = applied_snapshot(&result)?;
         let frame = worker.wait_for(|message| {
             matches!(
                 message,
                 WorkerMessage::Frame { sequence, .. } if *sequence > baseline
             )
-        });
-        let frame_clock = frame_clock(&frame);
+        })?;
+        let frame_clock = frame_clock(&frame)?;
         assert!(
             frame_clock >= target,
             "seek target {target} produced frame clock {frame_clock}"
         );
         seek_latencies.push(sent.elapsed().as_secs_f64() * 1_000.0);
         request_id += 1;
-        worker.drain_quiet(Duration::from_millis(10), Duration::from_millis(5));
+        worker.drain_quiet(Duration::from_millis(10), Duration::from_millis(5))?;
     }
 
     let step_start = info
@@ -146,7 +146,7 @@ fn capture_replay_protocol_benchmark() {
         ReplayOperation::Seek {
             sensor_time_us: step_start,
         },
-    ));
+    )?)?;
     let result = worker.wait_for(|message| {
         matches!(
             message,
@@ -155,16 +155,16 @@ fn capture_replay_protocol_benchmark() {
                 ..
             } if *matched == request_id
         )
-    });
-    let mut step_snapshot = applied_snapshot(&result);
-    let _ = worker.wait_for(|message| {
+    })?;
+    let mut step_snapshot = applied_snapshot(&result)?;
+    worker.wait_for(|message| {
         matches!(
             message,
             WorkerMessage::Frame { sequence, .. } if *sequence > baseline
         )
-    });
+    })?;
     request_id += 1;
-    worker.drain_quiet(Duration::from_millis(10), Duration::from_millis(5));
+    worker.drain_quiet(Duration::from_millis(10), Duration::from_millis(5))?;
 
     let mut forward_steps = Vec::new();
     let mut backward_steps = Vec::new();
@@ -182,7 +182,7 @@ fn capture_replay_protocol_benchmark() {
                 from_sensor_time_us: step_snapshot.cursor_us,
                 to_sensor_time_us: target,
             },
-        ));
+        )?)?;
         let result = worker.wait_for(|message| {
             matches!(
                 message,
@@ -191,18 +191,21 @@ fn capture_replay_protocol_benchmark() {
                     ..
                 } if *matched == request_id
             )
-        });
-        step_snapshot = applied_snapshot(&result);
+        })?;
+        step_snapshot = applied_snapshot(&result)?;
         let frame = worker.wait_for(|message| {
             matches!(
                 message,
                 WorkerMessage::Frame { sequence, .. } if *sequence > baseline
             )
-        });
-        assert!(frame_clock(&frame) >= target);
+        })?;
+        assert!(
+            frame_clock(&frame)? >= target,
+            "forward step produced frame clock below target {target}"
+        );
         forward_steps.push(sent.elapsed().as_secs_f64() * 1_000.0);
         request_id += 1;
-        worker.drain_quiet(Duration::from_millis(10), Duration::from_millis(5));
+        worker.drain_quiet(Duration::from_millis(10), Duration::from_millis(5))?;
     }
     for _ in 0..steps {
         let Some(target) = step_snapshot.previous_step_target_us else {
@@ -218,7 +221,7 @@ fn capture_replay_protocol_benchmark() {
                 from_sensor_time_us: step_snapshot.cursor_us,
                 to_sensor_time_us: target,
             },
-        ));
+        )?)?;
         let result = worker.wait_for(|message| {
             matches!(
                 message,
@@ -227,18 +230,21 @@ fn capture_replay_protocol_benchmark() {
                     ..
                 } if *matched == request_id
             )
-        });
-        step_snapshot = applied_snapshot(&result);
+        })?;
+        step_snapshot = applied_snapshot(&result)?;
         let frame = worker.wait_for(|message| {
             matches!(
                 message,
                 WorkerMessage::Frame { sequence, .. } if *sequence > baseline
             )
-        });
-        assert!(frame_clock(&frame) >= target);
+        })?;
+        assert!(
+            frame_clock(&frame)? >= target,
+            "backward step produced frame clock below target {target}"
+        );
         backward_steps.push(sent.elapsed().as_secs_f64() * 1_000.0);
         request_id += 1;
-        worker.drain_quiet(Duration::from_millis(10), Duration::from_millis(5));
+        worker.drain_quiet(Duration::from_millis(10), Duration::from_millis(5))?;
     }
 
     let mut pause_acks = vec![initial_pause_ack.as_secs_f64() * 1_000.0];
@@ -250,7 +256,7 @@ fn capture_replay_protocol_benchmark() {
             request_id,
             &path,
             ReplayOperation::SetPlayback { playing: true },
-        ));
+        )?)?;
         let result = worker.wait_for(|message| {
             matches!(
                 message,
@@ -259,8 +265,8 @@ fn capture_replay_protocol_benchmark() {
                     ..
                 } if *matched == request_id
             )
-        });
-        let _ = applied_snapshot(&result);
+        })?;
+        let _resume_snapshot = applied_snapshot(&result)?;
         resume_acks.push(sent.elapsed().as_secs_f64() * 1_000.0);
         request_id += 1;
         let sent = Instant::now();
@@ -269,7 +275,7 @@ fn capture_replay_protocol_benchmark() {
             request_id,
             &path,
             ReplayOperation::SetPlayback { playing: false },
-        ));
+        )?)?;
         let result = worker.wait_for(|message| {
             matches!(
                 message,
@@ -278,18 +284,20 @@ fn capture_replay_protocol_benchmark() {
                     ..
                 } if *matched == request_id
             )
-        });
-        let _ = applied_snapshot(&result);
+        })?;
+        let _pause_snapshot = applied_snapshot(&result)?;
         pause_acks.push(sent.elapsed().as_secs_f64() * 1_000.0);
         request_id += 1;
-        worker.drain_quiet(Duration::from_millis(20), Duration::from_millis(5));
+        worker.drain_quiet(Duration::from_millis(20), Duration::from_millis(5))?;
     }
     let frames_received = worker.frames_received();
     let shutdown_sent = Instant::now();
-    let outcome = worker.shutdown();
-    let shutdown_latency = outcome.finished_at.map_or(0.0, |finished| {
-        finished.duration_since(shutdown_sent).as_secs_f64() * 1_000.0
-    });
+    let outcome = worker.shutdown()?;
+    let shutdown_latency = outcome
+        .finished_at
+        .duration_since(shutdown_sent)
+        .as_secs_f64()
+        * 1_000.0;
     let total_elapsed = outcome.exit_at.duration_since(spawn_at);
 
     print_json(&Benchmark {
@@ -318,14 +326,24 @@ fn capture_replay_protocol_benchmark() {
         clean_exit: outcome.clean_exit,
         peak_rss_kib: outcome.peak_rss_kib,
         metrics: outcome.metrics,
-    });
+    })?;
+    Ok(())
 }
 
-fn warmup(path: &std::path::Path, fps: f64) {
-    let mut worker = ReplayWorker::spawn_replay(path, fps);
-    let _ = worker.wait_for(|message| matches!(message, WorkerMessage::Ready { .. }));
-    let _ = worker.wait_for(|message| matches!(message, WorkerMessage::Frame { .. }));
-    let _ = worker.shutdown();
+fn warmup(path: &Path, fps: f64) -> TestResult<()> {
+    let mut worker = ReplayWorker::spawn_replay(path, fps)?;
+    worker.wait_for(|message| matches!(message, WorkerMessage::Ready { .. }))?;
+    worker.wait_for(|message| matches!(message, WorkerMessage::Frame { .. }))?;
+    let outcome = worker.shutdown()?;
+    if let Some(error) = &outcome.error {
+        return Err(format!("warmup replay shutdown error: {error}").into());
+    }
+    assert!(
+        outcome.success,
+        "warmup replay worker exited with code {}",
+        outcome.exit_code
+    );
+    Ok(())
 }
 
 fn collect_sequential(
@@ -333,13 +351,13 @@ fn collect_sequential(
     first_frame_at: Instant,
     window_ms: u64,
     sensor_end_us: u64,
-) -> (u64, Vec<f64>, Duration, f64) {
+) -> TestResult<(u64, Vec<f64>, Duration, f64)> {
     let deadline = first_frame_at + Duration::from_millis(window_ms);
     let mut frame_times = vec![first_frame_at];
     let mut sensor_clock = worker
         .last_diagnostics()
         .and_then(|diagnostics| diagnostics.sensor_clock_us)
-        .unwrap_or(0);
+        .ok_or("missing sensor clock diagnostics before sequential frame sampling")?;
     let mut done = sensor_clock >= sensor_end_us;
     while !done {
         let now = Instant::now();
@@ -374,56 +392,69 @@ fn collect_sequential(
                 _ => {}
             },
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("worker output closed during sequential frame sampling".into());
+            }
         }
     }
     let end = if done {
-        *frame_times.last().expect("frame")
+        *frame_times
+            .last()
+            .ok_or("sequential frame timestamps are empty")?
     } else {
         Instant::now().min(deadline)
     };
     let window = end.saturating_duration_since(first_frame_at);
     let intervals = frame_times
-        .windows(2)
-        .map(|pair| duration_ms(pair[1].duration_since(pair[0])))
+        .iter()
+        .copied()
+        .zip(frame_times.iter().copied().skip(1))
+        .map(|(first, second)| duration_ms(second.duration_since(first)))
         .collect::<Vec<_>>();
     let fps = if window.as_secs_f64() > 0.0 {
         frame_times.len() as f64 / window.as_secs_f64()
     } else {
         0.0
     };
-    (frame_times.len() as u64, intervals, window, fps)
+    Ok((frame_times.len() as u64, intervals, window, fps))
 }
 
 fn command_packet(
     generation: u64,
     request_id: u64,
-    path: &std::path::Path,
+    path: &Path,
     operation: ReplayOperation,
-) -> Vec<u8> {
-    protocol::encode_replay_command(&replay_command(generation, request_id, path, operation))
-        .expect("replay command packet")
+) -> TestResult<Vec<u8>> {
+    let command = replay_command(generation, request_id, path, operation)?;
+    let packet = protocol::encode_replay_command(&command)?;
+    Ok(packet)
 }
 
-fn applied_snapshot(message: &TimedMessage) -> DecodedReplaySnapshot {
-    let WorkerMessage::ReplayResult {
-        outcome,
-        snapshot: Some(snapshot),
-        ..
-    } = &message.message
-    else {
-        panic!("expected applied replay result, got {:?}", message.message)
-    };
-    assert_eq!(*outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
-    snapshot.clone()
+fn applied_snapshot(message: &TimedMessage) -> TestResult<DecodedReplaySnapshot> {
+    match &message.message {
+        WorkerMessage::ReplayResult {
+            outcome,
+            snapshot: Some(snapshot),
+            ..
+        } => {
+            assert_eq!(
+                *outcome,
+                protocol::wire::ReplayAnalysisOutcomeKind::Applied,
+                "unexpected replay result outcome at {:?}",
+                message.at
+            );
+            Ok(snapshot.clone())
+        }
+        other => Err(format!("expected applied replay result, got {other:?}").into()),
+    }
 }
 
-fn frame_clock(message: &TimedMessage) -> u64 {
+fn frame_clock(message: &TimedMessage) -> TestResult<u64> {
     match &message.message {
         WorkerMessage::Frame {
             sensor_clock_us, ..
-        } => *sensor_clock_us,
-        other => panic!("expected frame, got {other:?}"),
+        } => Ok(*sensor_clock_us),
+        other => Err(format!("expected frame, got {other:?}").into()),
     }
 }
 
@@ -456,13 +487,13 @@ struct Benchmark<'a> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn print_json(value: &Benchmark<'_>) {
-    let intervals = stats(value.sequential_intervals);
-    let seeks = stats(value.seek_latencies);
-    let forward = stats(value.forward_step_latencies);
-    let backward = stats(value.backward_step_latencies);
-    let pause = stats(value.pause_acks);
-    let resume = stats(value.resume_acks);
+fn print_json(value: &Benchmark<'_>) -> TestResult<()> {
+    let intervals = stats(value.sequential_intervals)?;
+    let seeks = stats(value.seek_latencies)?;
+    let forward = stats(value.forward_step_latencies)?;
+    let backward = stats(value.backward_step_latencies)?;
+    let pause = stats(value.pause_acks)?;
+    let resume = stats(value.resume_acks)?;
     println!("{{");
     println!("  \"fixture_path\": \"{}\",", value.info.path.display());
     println!("  \"fixture_bytes\": {},", value.report.bytes);
@@ -539,19 +570,11 @@ fn print_json(value: &Benchmark<'_>) {
     );
     println!(
         "  \"reader_peak_retained_bytes\": {},",
-        json_optional(
-            value
-                .metrics
-                .and_then(|metrics| metrics.reader_peak_retained_bytes)
-        )
+        json_optional(value.metrics.and_then(|metrics| metrics.reader_peak_retained_bytes))
     );
     println!(
         "  \"preview_retained_bytes\": {},",
-        json_optional(
-            value
-                .metrics
-                .and_then(|metrics| metrics.preview_retained_bytes)
-        )
+        json_optional(value.metrics.and_then(|metrics| metrics.preview_retained_bytes))
     );
     println!("  \"peak_rss_kib\": {},", value.peak_rss_kib);
     println!(
@@ -562,6 +585,7 @@ fn print_json(value: &Benchmark<'_>) {
     println!("  \"exit_code\": {},", value.exit_code);
     println!("  \"clean_exit\": {}", value.clean_exit);
     println!("}}");
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -571,25 +595,35 @@ struct Stats {
     max: f64,
 }
 
-fn stats(values: &[f64]) -> Stats {
+fn stats(values: &[f64]) -> TestResult<Stats> {
     if values.is_empty() {
-        return Stats::default();
+        return Ok(Stats::default());
     }
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
-    Stats {
-        p50: percentile(&sorted, 50.0),
-        p95: percentile(&sorted, 95.0),
-        max: *sorted.last().expect("nonempty"),
-    }
+    let max = sorted
+        .last()
+        .copied()
+        .ok_or("statistics sample set became empty")?;
+    Ok(Stats {
+        p50: percentile(&sorted, 50.0)?,
+        p95: percentile(&sorted, 95.0)?,
+        max,
+    })
 }
 
-fn percentile(values: &[f64], percentile: f64) -> f64 {
+fn percentile(values: &[f64], percentile: f64) -> TestResult<f64> {
     if values.is_empty() {
-        return 0.0;
+        return Ok(0.0);
     }
     let rank = ((percentile / 100.0) * values.len() as f64).ceil() as usize;
-    values[rank.saturating_sub(1).min(values.len() - 1)]
+    let index = rank.saturating_sub(1).min(values.len() - 1);
+    let value = values
+        .iter()
+        .copied()
+        .nth(index)
+        .ok_or_else(|| format!("percentile index {index} outside {} samples", values.len()))?;
+    Ok(value)
 }
 
 fn duration_ms(duration: Duration) -> f64 {
@@ -597,26 +631,46 @@ fn duration_ms(duration: Duration) -> f64 {
 }
 
 fn json_optional(value: Option<u64>) -> String {
-    value.map_or_else(|| "null".to_owned(), |value| value.to_string())
+    match value {
+        Some(value) => value.to_string(),
+        None => "null".to_owned(),
+    }
 }
 
-fn environment_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
+fn environment_value(name: &str) -> TestResult<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(value)) => Err(format!(
+            "environment variable {name} is not valid UTF-8: {value:?}"
+        )
+        .into()),
+    }
 }
 
-fn environment_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
+fn environment_u64(name: &str, default: u64) -> TestResult<u64> {
+    match environment_value(name)? {
+        Some(value) => with_context(value.parse::<u64>(), || {
+            format!("parse environment variable {name}={value:?}")
+        }),
+        None => Ok(default),
+    }
 }
 
-fn environment_f64(name: &str, default: f64) -> f64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
+fn environment_usize(name: &str, default: usize) -> TestResult<usize> {
+    match environment_value(name)? {
+        Some(value) => with_context(value.parse::<usize>(), || {
+            format!("parse environment variable {name}={value:?}")
+        }),
+        None => Ok(default),
+    }
+}
+
+fn environment_f64(name: &str, default: f64) -> TestResult<f64> {
+    match environment_value(name)? {
+        Some(value) => with_context(value.parse::<f64>(), || {
+            format!("parse environment variable {name}={value:?}")
+        }),
+        None => Ok(default),
+    }
 }
