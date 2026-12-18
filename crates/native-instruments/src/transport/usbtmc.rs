@@ -45,6 +45,10 @@ fn scpi_command_payload(command: &str) -> Vec<u8> {
     payload
 }
 
+fn bulk_out_failure_context(message_id: u8, endpoint: u8) -> String {
+    format!("USBTMC bulk-out transfer failed (message id {message_id}, endpoint {endpoint:#04x})")
+}
+
 struct DevDepMsgInHeader {
     transfer_size: usize,
     eom: bool,
@@ -137,17 +141,11 @@ impl UsbtmcLink {
                 .write_bulk(self.bulk_out, remaining)
                 .map_err(|error| match error {
                     InstrumentError::BulkOut { source, .. } => InstrumentError::BulkOut {
-                        context: format!(
-                            "USBTMC bulk-out transfer failed (message id {message_id}, endpoint {:#04x})",
-                            self.bulk_out
-                        ),
+                        context: bulk_out_failure_context(message_id, self.bulk_out),
                         source,
                     },
                     InstrumentError::UsbBulkOut { source, .. } => InstrumentError::UsbBulkOut {
-                        context: format!(
-                            "USBTMC bulk-out transfer failed (message id {message_id}, endpoint {:#04x})",
-                            self.bulk_out
-                        ),
+                        context: bulk_out_failure_context(message_id, self.bulk_out),
                         source,
                     },
                     other => other,

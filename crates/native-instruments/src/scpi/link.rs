@@ -13,14 +13,17 @@ pub fn verify_link_identity(
     kind: InstrumentKind,
 ) -> Result<InstrumentIdentity, InstrumentError> {
     let raw = link.query("*IDN?")?;
-    verify_identity_response(kind, &raw).map_err(|message| {
-        InstrumentError::Discovery(DiscoveryFailure::IdentityMismatch {
-            bus: 0,
-            address: 0,
-            expected: format!("{} {}", kind.model(), kind.serial()),
-            got: format!("{} ({message})", bounded_snippet(&raw)),
-        })
-    })
+    match verify_identity_response(kind, &raw) {
+        Ok(identity) => Ok(identity),
+        Err(message) => Err(InstrumentError::Discovery(
+            DiscoveryFailure::IdentityMismatch {
+                bus: 0,
+                address: 0,
+                expected: format!("{} {}", kind.model(), kind.serial()),
+                got: format!("{} ({message})", bounded_snippet(&raw)),
+            },
+        )),
+    }
 }
 
 pub fn blanket_snapshot(
@@ -29,28 +32,34 @@ pub fn blanket_snapshot(
 ) -> Result<InstrumentSnapshot, InstrumentError> {
     let mut snapshot = InstrumentSnapshot::new();
     for definition in registry_for(kind) {
-        let raw = link
-            .query(definition.query)
-            .map_err(|error| InstrumentError::BulkIn {
-                context: format!(
-                    "cannot query {} {} on {}",
-                    definition.label,
-                    definition.query,
-                    kind.name()
-                ),
-                source: error.to_string(),
-            })?;
-        let value = parse_attribute_value(definition, &raw).map_err(|message| {
-            InstrumentError::InvalidResponse {
-                context: format!(
-                    "cannot parse {} {} on {}",
-                    definition.label,
-                    definition.query,
-                    kind.name()
-                ),
-                source: message,
+        let raw = match link.query(definition.query) {
+            Ok(raw) => raw,
+            Err(error) => {
+                return Err(InstrumentError::BulkIn {
+                    context: format!(
+                        "cannot query {} {} on {}",
+                        definition.label,
+                        definition.query,
+                        kind.name()
+                    ),
+                    source: error.to_string(),
+                });
             }
-        })?;
+        };
+        let value = match parse_attribute_value(definition, &raw) {
+            Ok(value) => value,
+            Err(message) => {
+                return Err(InstrumentError::InvalidResponse {
+                    context: format!(
+                        "cannot parse {} {} on {}",
+                        definition.label,
+                        definition.query,
+                        kind.name()
+                    ),
+                    source: message,
+                });
+            }
+        };
         snapshot.insert(definition.id, value);
     }
     Ok(snapshot)

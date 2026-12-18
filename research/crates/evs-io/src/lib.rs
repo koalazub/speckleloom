@@ -1378,14 +1378,17 @@ fn validate_channels(
             ("sensor_height", u32::from(geometry.height)),
         ] {
             if let Some(raw) = channel.metadata.get(key) {
-                let parsed = raw.parse::<u32>().map_err(|source| {
-                    TrialIoError::MetadataInvalidInteger {
-                        name: format!("channel {}", channel.topic),
-                        key: key.to_owned(),
-                        value: raw.clone(),
-                        source,
+                let parsed = match raw.parse::<u32>() {
+                    Ok(parsed) => parsed,
+                    Err(source) => {
+                        return Err(TrialIoError::MetadataInvalidInteger {
+                            name: format!("channel {}", channel.topic),
+                            key: key.to_owned(),
+                            value: raw.clone(),
+                            source,
+                        });
                     }
-                })?;
+                };
                 if parsed != expected {
                     return Err(TrialIoError::MetadataGeometryMismatch {
                         name: format!("channel {}", channel.topic),

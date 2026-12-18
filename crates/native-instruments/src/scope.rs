@@ -208,9 +208,14 @@ pub(crate) fn apply_scope_displays(
 pub(crate) fn parse_measurement_voltage(label: &str, raw: &str) -> Result<f64, String> {
     let trimmed = raw.trim();
     let numeric = trimmed.strip_prefix('+').unwrap_or(trimmed);
-    let value = numeric
-        .parse::<f64>()
-        .map_err(|error| format!("invalid {label} measurement response {raw:?}: {error}"))?;
+    let value = match numeric.parse::<f64>() {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(format!(
+                "invalid {label} measurement response {raw:?}: {error}"
+            ));
+        }
+    };
     if !value.is_finite() || value.abs() > 1e30 {
         return Err(format!("{label} measurement is unavailable ({raw:?})"));
     }
@@ -263,26 +268,31 @@ pub(crate) fn measure_scope_lvdt(
 ) -> Result<(f64, Option<f64>), LvdtMeasurementError> {
     let number = channel.number();
     let label = channel.label();
-    verify_link_identity(link, InstrumentKind::Oscilloscope).map_err(|error| {
-        LvdtMeasurementError::link_failed(BenchFailure::for_instrument(
-            InstrumentKind::Oscilloscope,
-            "measure LVDT",
-            "The oscilloscope could not be identified before reading the LVDT.",
-            "Reconnect the oscilloscope and choose Recheck USB, then retry the reading.",
-            error.to_string(),
-        ))
-    })?;
-    let display_command = format!(":CHANnel{number}:DISPlay?");
-    let display = link.query(&display_command).map_err(|error| {
-        LvdtMeasurementError::link_failed(lvdt_failure(
-            channel,
-            "measure LVDT",
-            format!(
-                "The oscilloscope did not respond while checking {label} for the LVDT reading."
+    if let Err(error) = verify_link_identity(link, InstrumentKind::Oscilloscope) {
+        return Err(LvdtMeasurementError::link_failed(
+            BenchFailure::for_instrument(
+                InstrumentKind::Oscilloscope,
+                "measure LVDT",
+                "The oscilloscope could not be identified before reading the LVDT.",
+                "Reconnect the oscilloscope and choose Recheck USB, then retry the reading.",
+                error.to_string(),
             ),
-            format!("query {display_command} failed: {error}"),
-        ))
-    })?;
+        ));
+    }
+    let display_command = format!(":CHANnel{number}:DISPlay?");
+    let display = match link.query(&display_command) {
+        Ok(display) => display,
+        Err(error) => {
+            return Err(LvdtMeasurementError::link_failed(lvdt_failure(
+                channel,
+                "measure LVDT",
+                format!(
+                    "The oscilloscope did not respond while checking {label} for the LVDT reading."
+                ),
+                format!("query {display_command} failed: {error}"),
+            )));
+        }
+    };
     if matches!(display.trim().to_ascii_uppercase().as_str(), "0" | "OFF") {
         return Err(LvdtMeasurementError::rejected(lvdt_failure(
             channel,
@@ -294,16 +304,19 @@ pub(crate) fn measure_scope_lvdt(
         )));
     }
     let coupling_command = format!(":CHANnel{number}:COUPling?");
-    let coupling = link.query(&coupling_command).map_err(|error| {
-        LvdtMeasurementError::link_failed(lvdt_failure(
-            channel,
-            "measure LVDT",
-            format!(
-                "The oscilloscope did not respond while checking {label} coupling for the LVDT reading."
-            ),
-            format!("query {coupling_command} failed: {error}"),
-        ))
-    })?;
+    let coupling = match link.query(&coupling_command) {
+        Ok(coupling) => coupling,
+        Err(error) => {
+            return Err(LvdtMeasurementError::link_failed(lvdt_failure(
+                channel,
+                "measure LVDT",
+                format!(
+                    "The oscilloscope did not respond while checking {label} coupling for the LVDT reading."
+                ),
+                format!("query {coupling_command} failed: {error}"),
+            )));
+        }
+    };
     if !coupling.trim().eq_ignore_ascii_case("DC") {
         return Err(LvdtMeasurementError::rejected(lvdt_failure(
             channel,
@@ -320,40 +333,46 @@ pub(crate) fn measure_scope_lvdt(
         .and_then(|raw| raw.trim().trim_start_matches('+').parse::<u64>().ok())
         .map(|condition| condition & 0x08 != 0);
     let paused_for_measurement = if running == Some(true) {
-        link.write(":STOP").map_err(|error| {
-            LvdtMeasurementError::link_failed(lvdt_failure(
+        if let Err(error) = link.write(":STOP") {
+            return Err(LvdtMeasurementError::link_failed(lvdt_failure(
                 channel,
                 "measure LVDT",
                 "The oscilloscope could not pause acquisition for the LVDT reading.".to_owned(),
                 format!("write :STOP failed: {error}"),
-            ))
-        })?;
+            )));
+        }
         true
     } else {
         false
     };
     let measurement = (|| {
         let mean_command = format!(":MEASure:VAVerage? CHANnel{number}");
-        let mean_raw = link.query(&mean_command).map_err(|error| {
-            LvdtMeasurementError::link_failed(lvdt_failure(
-                channel,
-                "measure LVDT",
-                format!("The oscilloscope did not return an LVDT average voltage from {label}."),
-                format!("query {mean_command} failed: {error}"),
-            ))
-        })?;
-        let mean_voltage_v = parse_measurement_voltage("LVDT average voltage", &mean_raw).map_err(
-            |technical_detail| {
-                LvdtMeasurementError::link_failed(lvdt_failure(
+        let mean_raw = match link.query(&mean_command) {
+            Ok(mean_raw) => mean_raw,
+            Err(error) => {
+                return Err(LvdtMeasurementError::link_failed(lvdt_failure(
+                    channel,
+                    "measure LVDT",
+                    format!(
+                        "The oscilloscope did not return an LVDT average voltage from {label}."
+                    ),
+                    format!("query {mean_command} failed: {error}"),
+                )));
+            }
+        };
+        let mean_voltage_v = match parse_measurement_voltage("LVDT average voltage", &mean_raw) {
+            Ok(voltage) => voltage,
+            Err(technical_detail) => {
+                return Err(LvdtMeasurementError::link_failed(lvdt_failure(
                     channel,
                     "measure LVDT",
                     format!(
                         "The oscilloscope returned an invalid LVDT average voltage from {label}."
                     ),
                     technical_detail,
-                ))
-            },
-        )?;
+                )));
+            }
+        };
         let peak_command = format!(":MEASure:VPP? CHANnel{number}");
         let peak_to_peak_voltage_v = link
             .query(&peak_command)

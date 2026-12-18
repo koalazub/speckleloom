@@ -275,9 +275,12 @@ fn parse_u64(raw: &str) -> Result<InstrumentValue, String> {
     if let Ok(value) = trimmed.parse::<u64>() {
         return Ok(InstrumentValue::U64(value));
     }
-    let value = trimmed
-        .parse::<f64>()
-        .map_err(|error| format!("invalid unsigned integer response {raw:?}: {error}"))?;
+    let value = match trimmed.parse::<f64>() {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(format!("invalid unsigned integer response {raw:?}: {error}"));
+        }
+    };
     if value < 0.0 || value.fract() != 0.0 || value > u64::MAX as f64 {
         return Err(format!("invalid unsigned integer response {raw:?}"));
     }
@@ -289,9 +292,12 @@ fn parse_i64(raw: &str) -> Result<InstrumentValue, String> {
     if let Ok(value) = trimmed.parse::<i64>() {
         return Ok(InstrumentValue::I64(value));
     }
-    let value = trimmed
-        .parse::<f64>()
-        .map_err(|error| format!("invalid integer response {raw:?}: {error}"))?;
+    let value = match trimmed.parse::<f64>() {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(format!("invalid integer response {raw:?}: {error}"));
+        }
+    };
     if value.fract() != 0.0 || value < i64::MIN as f64 || value > i64::MAX as f64 {
         return Err(format!("invalid integer response {raw:?}"));
     }
@@ -306,19 +312,19 @@ pub fn parse_attribute_value(
         AttributeValueKind::Bool => parse_bool(raw),
         AttributeValueKind::U64 => parse_u64(raw),
         AttributeValueKind::I64 => parse_i64(raw),
-        AttributeValueKind::F64 => raw
-            .trim()
-            .parse::<f64>()
-            .map(InstrumentValue::F64)
-            .map_err(|error| format!("invalid numeric response {raw:?}: {error}")),
+        AttributeValueKind::F64 => match raw.trim().parse::<f64>() {
+            Ok(value) => Ok(InstrumentValue::F64(value)),
+            Err(error) => Err(format!("invalid numeric response {raw:?}: {error}")),
+        },
         AttributeValueKind::Text => Ok(InstrumentValue::Text(raw.trim().to_string())),
     };
-    value.map_err(|message| {
-        format!(
+    match value {
+        Ok(value) => Ok(value),
+        Err(message) => Err(format!(
             "cannot parse {} response {raw:?}: {message}",
             definition.label
-        )
-    })
+        )),
+    }
 }
 
 pub fn format_attribute_value(value: &InstrumentValue) -> String {
