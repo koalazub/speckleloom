@@ -1,10 +1,10 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use capture_protocol_core::wire;
+use native_acquisition::McapStorageReceipt;
 use native_recording::{NativeRecordingPhase, NativeRecordingStats};
 #[cfg(test)]
 use native_stream_types::NativeBatch;
-use prophesee_events::raw_evt3::RawDerivationReport;
 
 use crate::diagnostic_category::DiagnosticCategory;
 
@@ -240,12 +240,12 @@ impl DerivedMcapStats {
         self.queue_bytes = 0;
     }
 
-    pub(super) fn derivation_complete(&mut self, report: &RawDerivationReport) {
+    pub(super) fn derivation_complete(&mut self, receipt: &McapStorageReceipt) {
         self.phase = DerivedMcapPhase::Complete;
-        self.events_written = report.event_count;
-        self.triggers_written = report.trigger_count;
-        self.bytes_written = report.output_bytes;
-        self.piezo_samples_written = report.piezo_sample_count;
+        self.events_written = receipt.events_written;
+        self.triggers_written = receipt.triggers_written;
+        self.bytes_written = receipt.bytes_written;
+        self.piezo_samples_written = receipt.piezo_samples_written;
         self.queue_bytes = 0;
         self.failure = None;
     }

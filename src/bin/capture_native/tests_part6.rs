@@ -886,6 +886,367 @@ fn preview_slot_adapter_matches_core_replace_latest_slot(
 }
 
 #[test]
+fn production_recording_storage_adapter_records_raw_and_live_mcap(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use native_stream_types::NativeTrigger;
+
+    let scratch = ScratchDirectory::new();
+    let destination = scratch.path().join("adapter-live.mcap");
+    let raw_path = raw_evidence_path(&destination).map_err(io::Error::other)?;
+    let request = native_acquisition::RecordingStorageRequest {
+        recording_path: destination.to_string_lossy().into_owned(),
+        raw_path: raw_path.to_string_lossy().into_owned(),
+        info: raw_test_info(),
+        model: native_acquisition::CameraModelId::new("prophesee_evk4"),
+        configuration: raw_test_configuration(),
+    };
+    let mut storage = ProductionRecordingStorage::new();
+    let handle = storage.create_recording(&request)?;
+    storage.open_piezo_spool(handle)?;
+    let piezo = piezo_batch_fixture();
+    storage.append_piezo_spool(handle, &piezo)?;
+    storage.admit_raw_block(
+        handle,
+        native_acquisition::RawBlockReceipt {
+            unix_ns: 1_000,
+            monotonic_ns: 2_000,
+        },
+        &[0x11, 0x22, 0x33, 0x44],
+    )?;
+    let batch = native_acquisition::CapturedBatch {
+        events: vec![
+            NativeEvent {
+                t_us: 100,
+                x: 10,
+                y: 20,
+                on: true,
+            },
+            NativeEvent {
+                t_us: 101,
+                x: 11,
+                y: 21,
+                on: false,
+            },
+        ],
+        triggers: vec![NativeTrigger {
+            t_us: 102,
+            id: 3,
+            rising: true,
+        }],
+        sensor_clock_us: 102,
+        received_monotonic_ns: 1_000,
+        health: None,
+    };
+    storage.submit_mcap_batch(handle, &batch, 1_000)?;
+    storage.submit_mcap_piezo(handle, &piezo, 1_000)?;
+    let raw_receipt = storage.finish_raw(handle, None, 2_500);
+    assert!(raw_receipt.complete);
+    assert!(raw_receipt.failure.is_none());
+    assert_eq!(raw_receipt.blocks_admitted, 1);
+    assert_eq!(raw_receipt.blocks_written, 1);
+    storage.finish_piezo_spool(handle)?;
+    let mcap_receipt = storage.finish_mcap(handle, 2_500)?;
+    assert_eq!(mcap_receipt.events_written, 2);
+    assert_eq!(mcap_receipt.triggers_written, 1);
+    assert_eq!(mcap_receipt.piezo_samples_written, 2);
+    assert!(mcap_receipt.bytes_written > 0);
+    let artifact = storage
+        .artifact_bytes(handle)
+        .ok_or_else(|| io::Error::other("missing recorded artifact bytes"))?;
+    assert_eq!(artifact.len() as u64, mcap_receipt.bytes_written);
+    assert_eq!(
+        std::fs::metadata(&destination)?.len(),
+        mcap_receipt.bytes_written
+    );
+    let recovered = native_raw_evt3::RecoveredRecording::read(&raw_path)?;
+    assert!(matches!(
+        recovered.outcome,
+        native_raw_evt3::RecoveryOutcome::Complete(_)
+    ));
+    assert_eq!(recovered.blocks.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn production_recording_storage_adapter_derives_and_propagates_typed_errors(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new();
+    let destination = scratch.path().join("adapter-derived.mcap");
+    let raw_path = raw_evidence_path(&destination).map_err(io::Error::other)?;
+    let request = native_acquisition::RecordingStorageRequest {
+        recording_path: destination.to_string_lossy().into_owned(),
+        raw_path: raw_path.to_string_lossy().into_owned(),
+        info: raw_test_info(),
+        model: native_acquisition::CameraModelId::new("prophesee_evk4"),
+        configuration: raw_test_configuration(),
+    };
+    let mut storage = ProductionRecordingStorage::new();
+    let handle = storage.create_recording(&request)?;
+    let missing = match storage.mark_mcap_incomplete(
+        native_acquisition::RecordingStorageHandle::new(999),
+        "missing",
+    ) {
+        Ok(()) => return Err(io::Error::other("unknown handle was accepted").into()),
+        Err(error) => error,
+    };
+    assert_eq!(
+        missing.operation(),
+        native_acquisition::RecordingStorageOperation::MarkMcapIncomplete
+    );
+    assert!(matches!(
+        missing.failure(),
+        native_acquisition::RecordingStorageFailure::UnknownHandle { .. }
+    ));
+    storage.open_piezo_spool(handle)?;
+    let piezo = piezo_batch_fixture();
+    storage.append_piezo_spool(handle, &piezo)?;
+    storage.finish_piezo_spool(handle)?;
+    let payload: Vec<u8> = [0x6005u16, 0x0009, 0x2811, 0x2012, 0xA301, 0xA500]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    storage.admit_raw_block(
+        handle,
+        native_acquisition::RawBlockReceipt {
+            unix_ns: 1_000,
+            monotonic_ns: 2_000,
+        },
+        &payload,
+    )?;
+    let raw_receipt = storage.finish_raw(handle, None, 2_000);
+    assert!(raw_receipt.complete);
+    let repeated = storage.finish_raw(handle, None, 2_000);
+    assert!(!repeated.complete);
+    assert!(matches!(
+        repeated.failure.as_ref().map(|error| error.failure()),
+        Some(native_acquisition::RecordingStorageFailure::RawRecordingFinalized)
+    ));
+    let zero = match storage.derive_mcap_from_raw(handle, 0) {
+        Ok(_) => return Err(io::Error::other("zero completion timestamp derived").into()),
+        Err(error) => error,
+    };
+    assert_eq!(
+        zero.operation(),
+        native_acquisition::RecordingStorageOperation::DeriveMcapFromRaw
+    );
+    assert!(matches!(
+        zero.failure(),
+        native_acquisition::RecordingStorageFailure::RawDerivation {
+            source: native_acquisition::RawEvidenceDerivationError::CompletionTimestampZero
+        }
+    ));
+    storage.mark_mcap_incomplete(handle, "derived MCAP failed")?;
+    let marked = match storage.finish_mcap(handle, 2_000) {
+        Ok(_) => return Err(io::Error::other("marked MCAP finalized").into()),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        marked.failure(),
+        native_acquisition::RecordingStorageFailure::McapMarkedIncomplete { reason }
+            if reason.as_str() == "derived MCAP failed"
+    ));
+    storage.abandon_mcap(handle, "derived MCAP failed")?;
+    assert!(!destination.exists());
+    let derived = storage.derive_mcap_from_raw(handle, 2_000)?;
+    assert_eq!(derived.events_written, 2);
+    assert_eq!(derived.triggers_written, 2);
+    assert_eq!(derived.piezo_samples_written, 2);
+    assert_eq!(
+        std::fs::metadata(&destination)?.len(),
+        derived.bytes_written
+    );
+    let invalid_path = match storage.remove_piezo_spool("../escape.mcap") {
+        Ok(()) => return Err(io::Error::other("parent path accepted").into()),
+        Err(error) => error,
+    };
+    assert_eq!(
+        invalid_path.operation(),
+        native_acquisition::RecordingStorageOperation::RemovePiezoSpool
+    );
+    assert!(matches!(
+        invalid_path.failure(),
+        native_acquisition::RecordingStorageFailure::InvalidPath { path, .. }
+            if path.as_str() == "../escape.mcap"
+    ));
+    assert_eq!(
+        invalid_path.downcast_source::<crate::recording_storage::StoragePathError>(),
+        Some(&crate::recording_storage::StoragePathError::ParentComponent)
+    );
+    let abort_destination = scratch.path().join("adapter-abort.mcap");
+    let abort_raw = raw_evidence_path(&abort_destination).map_err(io::Error::other)?;
+    let abort_request = native_acquisition::RecordingStorageRequest {
+        recording_path: abort_destination.to_string_lossy().into_owned(),
+        raw_path: abort_raw.to_string_lossy().into_owned(),
+        info: raw_test_info(),
+        model: native_acquisition::CameraModelId::new("prophesee_evk4"),
+        configuration: raw_test_configuration(),
+    };
+    let abort_handle = storage.create_recording(&abort_request)?;
+    let aborted = storage.finish_raw(
+        abort_handle,
+        Some(native_acquisition::RawStorageAbort::Operator),
+        3_000,
+    );
+    assert!(!aborted.complete);
+    assert!(matches!(
+        aborted.failure.as_ref().map(|error| error.failure()),
+        Some(native_acquisition::RecordingStorageFailure::RawRecordingAborted {
+            abort: native_acquisition::RawStorageAbort::Operator
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn production_recording_storage_adapter_isolates_handles_and_cleanup(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new();
+    let first_destination = scratch.path().join("adapter-first.mcap");
+    let second_destination = scratch.path().join("adapter-second.mcap");
+    let request = |destination: &Path, raw: &Path| {
+        native_acquisition::RecordingStorageRequest {
+            recording_path: destination.to_string_lossy().into_owned(),
+            raw_path: raw.to_string_lossy().into_owned(),
+            info: raw_test_info(),
+            model: native_acquisition::CameraModelId::new("prophesee_evk4"),
+            configuration: raw_test_configuration(),
+        }
+    };
+    let first_raw = raw_evidence_path(&first_destination).map_err(io::Error::other)?;
+    let second_raw = raw_evidence_path(&second_destination).map_err(io::Error::other)?;
+    let mut storage = ProductionRecordingStorage::new();
+    let first = storage.create_recording(&request(&first_destination, &first_raw))?;
+    let second = storage.create_recording(&request(&second_destination, &second_raw))?;
+    storage.open_piezo_spool(first)?;
+    storage.append_piezo_spool(first, &piezo_batch_fixture())?;
+    storage.open_piezo_spool(second)?;
+    storage.append_piezo_spool(second, &later_piezo_batch(1))?;
+    storage.discard_piezo_spool(first)?;
+    assert!(!piezo_spool_path(&first_destination).exists());
+    storage.finish_piezo_spool(second)?;
+    assert!(piezo_spool_path(&second_destination).exists());
+    storage.admit_raw_block(
+        second,
+        native_acquisition::RawBlockReceipt {
+            unix_ns: 1_000,
+            monotonic_ns: 2_000,
+        },
+        &[0x11, 0x22, 0x33, 0x44],
+    )?;
+    let first_raw_receipt = storage.finish_raw(first, None, 2_000);
+    assert!(first_raw_receipt.complete);
+    let second_raw_receipt = storage.finish_raw(second, None, 2_000);
+    assert!(second_raw_receipt.complete);
+    storage.finish_mcap(first)?;
+    storage.finish_mcap(second)?;
+    assert!(first_destination.exists());
+    assert!(second_destination.exists());
+    storage.remove_piezo_spool(&second_destination.to_string_lossy().as_ref())?;
+    assert!(!piezo_spool_path(&second_destination).exists());
+    assert!(first_destination.exists());
+    Ok(())
+}
+
+#[test]
+fn production_recording_storage_adapter_recovery_preserves_typed_derivation_failure(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new();
+    let destination = scratch.path().join("adapter-recovery-failure.mcap");
+    let (raw_path, receipt) = write_complete_raw_fixture(&destination);
+    assert!(matches!(receipt.outcome, RawEvt3Outcome::Complete(_)));
+    let raw_before = std::fs::read(&raw_path)?;
+    std::fs::write(piezo_spool_path(&destination), [1_u8, 2, 3])?;
+    let error = match crate::recording_storage::recover_derived_mcap_paths(
+        &destination,
+        &raw_path,
+    ) {
+        Ok(_) => return Err(io::Error::other("corrupt spool recovery succeeded").into()),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.operation(),
+        native_acquisition::RecordingStorageOperation::DeriveMcapFromRaw
+    );
+    assert!(matches!(
+        error.failure(),
+        native_acquisition::RecordingStorageFailure::Finalization { .. }
+    ));
+    assert!(
+        error
+            .downcast_source::<prophesee_events::raw_evt3::DerivationError>()
+            .is_some()
+    );
+    assert_eq!(std::fs::read(&raw_path)?, raw_before);
+    assert!(piezo_spool_path(&destination).exists());
+    assert!(!destination.exists());
+    Ok(())
+}
+
+#[test]
+fn production_recording_storage_adapter_matches_native_raw_receipts_and_derivation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new();
+    let destination = scratch.path().join("adapter-parity.mcap");
+    let raw_path = raw_evidence_path(&destination).map_err(io::Error::other)?;
+    let request = native_acquisition::RecordingStorageRequest {
+        recording_path: destination.to_string_lossy().into_owned(),
+        raw_path: raw_path.to_string_lossy().into_owned(),
+        info: raw_test_info(),
+        model: native_acquisition::CameraModelId::new("prophesee_evk4"),
+        configuration: raw_test_configuration(),
+    };
+    let payload: Vec<u8> = [0x6005u16, 0x0009, 0x2811, 0x2012, 0xA301, 0xA500]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let (reference_raw_path, reference_spec) = raw_evt3_spec(RawEvidenceInput {
+        recording_path: &scratch.path().join("reference.mcap"),
+        info: &raw_test_info(),
+        model: &CameraModelId::new("prophesee_evk4"),
+        configuration: &raw_test_configuration(),
+        evt3_state: None,
+    })?;
+    let reference_writer =
+        RawEvt3Writer::create(&reference_raw_path, reference_spec, RawEvt3PoolConfig::default())
+            .map_err(io::Error::other)?;
+    reference_writer
+        .admit_block(
+            native_raw_evt3::HostReceipt {
+                unix_ns: 1_000,
+                monotonic_ns: 2_000,
+            },
+            &payload,
+        )
+        .map_err(io::Error::other)?;
+    let reference_receipt = reference_writer.finish();
+    let mut storage = ProductionRecordingStorage::new();
+    let handle = storage.create_recording(&request)?;
+    storage.admit_raw_block(
+        handle,
+        native_acquisition::RawBlockReceipt {
+            unix_ns: 1_000,
+            monotonic_ns: 2_000,
+        },
+        &payload,
+    )?;
+    let receipt = storage.finish_raw(handle, None, 2_000);
+    assert!(receipt.complete);
+    assert_eq!(receipt.blocks_admitted, 1);
+    assert_eq!(receipt.blocks_written, reference_receipt.blocks_written);
+    assert_eq!(receipt.bytes_written, reference_receipt.payload_bytes_written);
+    let reference_recovered = native_raw_evt3::RecoveredRecording::read(&reference_raw_path)?;
+    let recovered = native_raw_evt3::RecoveredRecording::read(&raw_path)?;
+    assert_eq!(recovered.blocks, reference_recovered.blocks);
+    assert_eq!(
+        recovered.manifest.entries().count(),
+        reference_recovered.manifest.entries().count()
+    );
+    let zero_derived = storage.remove_piezo_spool("../bad.mcap");
+    assert!(zero_derived.is_err());
+    Ok(())
+}
+
+#[test]
 fn piezo_spool_adapter_matches_native_piezo_seam_and_cleanup(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let scratch = ScratchDirectory::new();

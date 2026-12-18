@@ -30,6 +30,7 @@ use crate::{
         RecordingFailureScope, RecordingLifecycleError, RecordingStartFailure,
         RecordingStartFailureCause, RecordingStartFailureKind,
     },
+    recording_storage::ProductionRecordingStorage,
     rerun::*,
     runtime::RecordingRuntime,
     session::SessionStatus,

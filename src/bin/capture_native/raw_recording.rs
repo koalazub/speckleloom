@@ -3,28 +3,23 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::wire;
+use native_acquisition::{McapStorageReceipt, RecordingStorageError};
 use native_camera::{
     CameraModelId, NativeEvt3State, NativeRawAdmissionFailure, NativeRawAdmissionFailureKind,
     NativeRawBlockReceipt, NativeRawBlockSink, NativeRawSinkTelemetry,
 };
 use native_raw_evt3::{
-    AdmissionError, AttachmentKind, Evt3InitialState, HostReceipt, IncompleteReason, ManifestEntry,
-    RawEvt3Attachment, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Receipt, RawEvt3Spec,
-    RawEvt3Writer, SensorClockStartMicros, SensorGeometry, SinkError, SourceIdentity, SourceKind,
-    SourceModel,
+    AdmissionError, HostReceipt, IncompleteReason, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Receipt,
+    RawEvt3Spec, RawEvt3Writer, SinkError,
 };
 use native_recording::NativeRecordingConfiguration;
 use native_stream_types::{NativeDeviceInfo, PiezoBatch};
-use prophesee_events::raw_evt3::{checkpoint_sidecar_path, derive_raw_evt3_container_with_piezo};
-use sha2::{Digest, Sha256};
 
 use super::{
     mutex_poison::{MutexScope, lock_recovering},
@@ -33,46 +28,21 @@ use super::{
     recording_error::{
         DerivedOutputFailure, RawFinalizeFailure, RawFinalizeFailureKind, RecordingLifecycleError,
     },
+    recording_storage::{
+        RawSpecRequest, build_raw_evt3_spec, recover_derived_mcap_paths,
+        remove_piezo_spool_path, validate_raw_destination, validate_recording_destination,
+    },
     state::{RawTrialState, StreamStats, lock_stream_stats_observable, publish_lock_poison},
 };
 
-pub(super) fn raw_evidence_path(recording_path: &Path) -> Result<PathBuf, String> {
-    if recording_path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("evt3"))
-    {
-        return Err(
-            "the recording destination already uses the raw EVT3 evidence extension; choose an MCAP destination"
-                .into(),
-        );
-    }
-    let raw_path = recording_path.with_extension("evt3");
-    if raw_path == recording_path {
-        return Err("the raw EVT3 evidence path collides with the recording destination".into());
-    }
-    Ok(raw_path)
-}
+pub(super) use super::recording_storage::raw_evidence_path;
 
 pub(super) fn piezo_spool_path(recording_path: &Path) -> PathBuf {
     native_piezo::spool_path(recording_path)
 }
 
-fn try_remove_piezo_spool(recording_path: &Path) -> Result<(), String> {
-    let path = piezo_spool_path(recording_path);
-    match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "cannot inspect piezo spool {}: {error}",
-            path.display()
-        )),
-        Ok(_) => native_piezo::PiezoSpoolWriter::open(recording_path)
-            .and_then(|writer| writer.discard())
-            .map_err(|error| error.to_string()),
-    }
-}
-
-pub(super) fn remove_piezo_spool(recording_path: &Path) -> Result<(), String> {
-    try_remove_piezo_spool(recording_path)
+pub(super) fn remove_piezo_spool(recording_path: &Path) -> Result<(), RecordingStorageError> {
+    remove_piezo_spool_path(recording_path)
 }
 
 pub(super) struct PiezoSpoolWriter {
@@ -149,161 +119,17 @@ impl PiezoSpoolWriter {
 }
 
 pub(super) fn raw_destination_available(raw_path: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(raw_path) {
-        Ok(_) => Err(format!(
-            "raw EVT3 evidence already exists and will not be overwritten: {}",
-            raw_path.display()
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "could not inspect the raw EVT3 evidence destination {}: {error}",
-            raw_path.display()
-        )),
+    match validate_raw_destination(raw_path) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(error.to_string()),
     }
 }
 
 pub(super) fn recording_destination_available(recording_path: &Path) -> Result<(), String> {
-    if !recording_path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("mcap"))
-    {
-        return Err("the recording destination must use the .mcap extension".into());
+    match validate_recording_destination(recording_path) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(error.to_string()),
     }
-    match std::fs::symlink_metadata(recording_path) {
-        Ok(_) => Err(format!(
-            "recording destination already exists and will not be overwritten: {}",
-            recording_path.display()
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "could not inspect the recording destination {}: {error}",
-            recording_path.display()
-        )),
-    }
-}
-
-fn unix_time_ns() -> Result<u64, String> {
-    let duration = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration,
-        Err(error) => {
-            return Err(format!(
-                "system clock is before the UNIX epoch; raw evidence timestamps are unavailable: {error}"
-            ));
-        }
-    };
-    let timestamp = match u64::try_from(duration.as_nanos()) {
-        Ok(timestamp) => timestamp,
-        Err(_) => {
-            return Err(
-                "system clock exceeds the raw evidence timestamp range; raw evidence timestamps are unavailable"
-                    .to_owned(),
-            );
-        }
-    };
-    if timestamp == 0 {
-        return Err(
-            "system clock returned the UNIX epoch; raw evidence timestamps are unavailable"
-                .to_owned(),
-        );
-    }
-    Ok(timestamp)
-}
-
-fn raw_session_id(raw_path: &Path, created_unix_ns: u64, info: &NativeDeviceInfo) -> [u8; 16] {
-    static RAW_SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-    let sequence = RAW_SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let mut digest = Sha256::new();
-    digest.update(b"prophesee-capture-raw-evt3-session-v1");
-    digest.update(info.name.as_bytes());
-    digest.update([0]);
-    digest.update(info.serial.as_bytes());
-    digest.update([0]);
-    digest.update(raw_path.as_os_str().as_encoded_bytes());
-    digest.update(created_unix_ns.to_le_bytes());
-    digest.update(std::process::id().to_le_bytes());
-    digest.update(sequence.to_le_bytes());
-    let digest = digest.finalize();
-    let mut session = [0_u8; 16];
-    for (slot, byte) in session.iter_mut().zip(digest.as_slice().iter().take(16)) {
-        *slot = *byte;
-    }
-    let all_zero = session.iter().all(|byte| *byte == 0);
-    if all_zero && let Some(first) = session.first_mut() {
-        *first = 1;
-    }
-    session
-}
-
-fn raw_source_model(model: &CameraModelId) -> SourceModel {
-    match model.as_str() {
-        "prophesee_evk4" => SourceModel::PropheseeEvk4,
-        "prophesee_evk3_hd" => SourceModel::PropheseeEvk3Hd,
-        _ => SourceModel::Unknown,
-    }
-}
-
-fn raw_manifest_entries(
-    configuration: &NativeRecordingConfiguration,
-) -> Result<Vec<ManifestEntry>, String> {
-    let mut entries = Vec::with_capacity(configuration.metadata.len());
-    for (key, value) in &configuration.metadata {
-        let value = if value.is_empty() {
-            if key.starts_with(native_stream_types::recording_context::CONTEXT_METADATA_PREFIX) {
-                native_raw_evt3::EMPTY_MANIFEST_VALUE.to_owned()
-            } else {
-                continue;
-            }
-        } else {
-            value.clone()
-        };
-        if value.len() > 4096 {
-            return Err(format!(
-                "recording configuration metadata {key:?} exceeds the raw EVT3 manifest value bound"
-            ));
-        }
-        entries.push(ManifestEntry::new(key.clone(), value));
-    }
-    Ok(entries)
-}
-
-fn raw_attachments(
-    configuration: &NativeRecordingConfiguration,
-) -> Result<Vec<RawEvt3Attachment>, String> {
-    let mut attachments = Vec::with_capacity(configuration.attachments.len());
-    for (name, _media_type, payload) in &configuration.attachments {
-        let kind = match name.as_str() {
-            "configuration-state.pcapmsg" => AttachmentKind::ConfigurationState,
-            "device-capabilities.pcapmsg" => AttachmentKind::DeviceCapabilities,
-            other => {
-                return Err(format!(
-                    "recording configuration attachment {other:?} has no raw EVT3 evidence kind"
-                ));
-            }
-        };
-        attachments.push(RawEvt3Attachment::new(kind, name.clone(), payload.clone()));
-    }
-    Ok(attachments)
-}
-
-fn raw_evt3_initial_state(
-    state: Option<NativeEvt3State>,
-) -> (Option<SensorClockStartMicros>, Option<Evt3InitialState>) {
-    let Some(state) = state else {
-        return (None, None);
-    };
-    (
-        SensorClockStartMicros::new(state.sensor_time_us),
-        Some(Evt3InitialState {
-            sensor_time_us: state.sensor_time_us,
-            overflows: state.overflows,
-            previous_msb_t: state.previous_msb_t,
-            previous_lsb_t: state.previous_lsb_t,
-            x: state.x,
-            y: state.y,
-            polarity_on: state.polarity_on,
-        }),
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -327,29 +153,16 @@ fn raw_evt3_spec_for(
     request: RawRecordingRequest<'_>,
     evt3_state: Option<NativeEvt3State>,
 ) -> Result<(PathBuf, RawEvt3Spec), String> {
-    let raw_path = raw_evidence_path(request.recording_path)?;
-    let created_unix_ns = unix_time_ns()?;
-    let source = SourceIdentity::new(
-        SourceKind::Camera,
-        raw_source_model(request.model),
-        request.info.name.clone(),
-        request.info.serial.clone(),
-    )
-    .map_err(|error| error.to_string())?;
-    let geometry = SensorGeometry::new(request.info.width, request.info.height)
-        .map_err(|error| error.to_string())?;
-    let (sensor_clock_start, evt3_initial_state) = raw_evt3_initial_state(evt3_state);
-    let spec = RawEvt3Spec::new(
-        source,
-        geometry,
-        created_unix_ns,
-        raw_session_id(&raw_path, created_unix_ns, request.info),
-    )
-    .with_sensor_clock_start(sensor_clock_start)
-    .with_evt3_initial_state(evt3_initial_state)
-    .with_manifest_entries(raw_manifest_entries(request.configuration)?)
-    .with_attachments(raw_attachments(request.configuration)?);
-    Ok((raw_path, spec))
+    match build_raw_evt3_spec(RawSpecRequest {
+        recording_path: request.recording_path,
+        info: request.info,
+        model: request.model.as_str(),
+        configuration: request.configuration,
+        evt3_state,
+    }) {
+        Ok(result) => Ok(result),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -855,7 +668,7 @@ pub(super) fn fail_raw_finalization_panic(
 pub(super) fn recover_derived_mcap(
     stats: &Arc<Mutex<StreamStats>>,
     bus: &Arc<OutputBus>,
-) -> Result<prophesee_events::raw_evt3::RawDerivationReport, DerivedOutputFailure> {
+) -> Result<McapStorageReceipt, DerivedOutputFailure> {
     let (paths, poison) = {
         let (stats, poison) = lock_stream_stats_observable(stats, MutexScope::RecordingStats);
         let recording = &stats.recording;
@@ -906,40 +719,20 @@ pub(super) fn recover_derived_mcap(
             )));
         }
     }
-    native_recording::discard_incomplete_output(&mcap_path).map_err(|error| {
-        DerivedOutputFailure::recovery(format!(
-            "cannot discard the incomplete derived MCAP: {error}"
-        ))
-    })?;
-    let sidecar = checkpoint_sidecar_path(&mcap_path);
-    match std::fs::remove_file(&sidecar) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+    let derivation_started = std::time::Instant::now();
+    let receipt = match recover_derived_mcap_paths(&mcap_path, &raw_path) {
+        Ok(receipt) => receipt,
         Err(error) => {
             return Err(DerivedOutputFailure::recovery(format!(
-                "cannot discard the derived MCAP checkpoint sidecar {}: {error}",
-                sidecar.display()
+                "cannot derive the event MCAP from raw EVT3 evidence: {error}"
             )));
         }
-    }
-    let derivation_started = std::time::Instant::now();
-    let spool_path = piezo_spool_path(&mcap_path);
-    let report = derive_raw_evt3_container_with_piezo(
-        &raw_path,
-        &mcap_path,
-        &prophesee_events::raw_evt3::DerivationOptions::default(),
-        Some(&spool_path),
-    )
-    .map_err(|error| {
-        DerivedOutputFailure::recovery(format!(
-            "cannot derive the event MCAP from raw EVT3 evidence: {error}"
-        ))
-    })?;
+    };
     let elapsed_ms = u64::try_from(derivation_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     super::state::update_recording_stats(stats, bus, |recording| {
         recording.derived.derivation_elapsed_ms = elapsed_ms;
     });
-    Ok(report)
+    Ok(receipt)
 }
 
 pub(super) fn complete_derived_recovery(stats: &Arc<Mutex<StreamStats>>, bus: &Arc<OutputBus>) {
@@ -956,7 +749,7 @@ pub(super) fn complete_derived_recovery(stats: &Arc<Mutex<StreamStats>>, bus: &A
         return;
     }
     match recover_derived_mcap(stats, bus) {
-        Ok(report) => {
+        Ok(receipt) => {
             let (mcap_path, poison) = {
                 let (stats, poison) =
                     lock_stream_stats_observable(stats, MutexScope::RecordingStats);
@@ -968,13 +761,14 @@ pub(super) fn complete_derived_recovery(stats: &Arc<Mutex<StreamStats>>, bus: &A
                 return;
             }
             super::state::update_recording_stats(stats, bus, |recording| {
-                recording.derived.derivation_complete(&report);
+                recording.derived.derivation_complete(&receipt);
                 recording.clear_failure();
             });
             if let Some(mcap_path) = mcap_path
                 && let Err(error) = remove_piezo_spool(Path::new(&mcap_path))
             {
-                publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
+                let message = error.to_string();
+                publish_error(bus, DiagnosticCategory::PiezoSpool, &message);
             }
         }
         Err(failure) => {

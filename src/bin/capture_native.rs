@@ -55,6 +55,8 @@ mod recorder_queue;
 mod recorder_worker;
 #[path = "capture_native/recording_error.rs"]
 mod recording_error;
+#[path = "capture_native/recording_storage.rs"]
+mod recording_storage;
 #[path = "capture_native/rerun.rs"]
 mod rerun;
 #[path = "capture_native/runtime.rs"]

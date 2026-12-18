@@ -160,7 +160,8 @@ pub(super) fn finish_recording(
     if let Some(path) = completed_path
         && let Err(error) = remove_piezo_spool(Path::new(&path))
     {
-        publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
+        let message = error.to_string();
+        publish_error(bus, DiagnosticCategory::PiezoSpool, &message);
     }
 }
 
@@ -185,7 +186,8 @@ fn cleanup_irrecoverable_piezo_spool(stats: &Arc<Mutex<StreamStats>>, bus: &Outp
     if let Some(path) = path
         && let Err(error) = remove_piezo_spool(Path::new(&path))
     {
-        publish_error(bus, DiagnosticCategory::PiezoSpool, &error);
+        let message = error.to_string();
+        publish_error(bus, DiagnosticCategory::PiezoSpool, &message);
     }
 }
 
@@ -396,7 +398,8 @@ pub(super) fn recorder_worker(
                             spool_failure = Some(failure);
                             queue.request_raw_fatal_failure(error);
                             if let Err(cleanup_error) = remove_piezo_spool(&path) {
-                                publish_error(&bus, DiagnosticCategory::PiezoSpool, &cleanup_error);
+                                let message = cleanup_error.to_string();
+                                publish_error(&bus, DiagnosticCategory::PiezoSpool, &message);
                             }
                             drop(configuration);
                             drop(path);
@@ -979,7 +982,8 @@ impl RecordingStart<'_> {
                 Err(error) => {
                     drop(reservation);
                     if let Err(cleanup_error) = remove_piezo_spool(path) {
-                        publish_error(self.bus, DiagnosticCategory::PiezoSpool, &cleanup_error);
+                        let message = cleanup_error.to_string();
+                        publish_error(self.bus, DiagnosticCategory::PiezoSpool, &message);
                     }
                     return Err(RecordingStartFailure::new(
                         RecordingStartFailureKind::RawEvidence,
@@ -1001,7 +1005,8 @@ impl RecordingStart<'_> {
                     let report = stop.finish();
                     apply_raw_stop(&report, self.stats, self.bus);
                     if let Err(cleanup_error) = remove_piezo_spool(path) {
-                        publish_error(self.bus, DiagnosticCategory::PiezoSpool, &cleanup_error);
+                        let message = cleanup_error.to_string();
+                        publish_error(self.bus, DiagnosticCategory::PiezoSpool, &message);
                     }
                     return Err(RecordingStartFailure::new(
                         RecordingStartFailureKind::RawEvidence,
@@ -1020,7 +1025,8 @@ impl RecordingStart<'_> {
                 let report = stop.finish();
                 apply_raw_stop(&report, self.stats, self.bus);
                 if let Err(cleanup_error) = remove_piezo_spool(path) {
-                    publish_error(self.bus, DiagnosticCategory::PiezoSpool, &cleanup_error);
+                    let message = cleanup_error.to_string();
+                    publish_error(self.bus, DiagnosticCategory::PiezoSpool, &message);
                 }
                 return Err(RecordingStartFailure::new(
                     RecordingStartFailureKind::RawEvidence,
@@ -1051,7 +1057,8 @@ impl RecordingStart<'_> {
                 let report = stop.finish();
                 apply_raw_stop(&report, self.stats, self.bus);
                 if let Err(cleanup_error) = remove_piezo_spool(path) {
-                    publish_error(self.bus, DiagnosticCategory::PiezoSpool, &cleanup_error);
+                    let message = cleanup_error.to_string();
+                    publish_error(self.bus, DiagnosticCategory::PiezoSpool, &message);
                 }
                 return Err(RecordingStartFailure::new(
                     RecordingStartFailureKind::DerivedStart,
