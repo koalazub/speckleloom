@@ -61,10 +61,7 @@ impl ValidatedRecordingConfiguration {
         configuration: Option<&NativeRecordingConfiguration>,
     ) -> Result<Self, NativeRecordingConfigurationError> {
         let empty = NativeRecordingConfiguration::default();
-        let configuration = match configuration {
-            Some(configuration) => configuration,
-            None => &empty,
-        };
+        let configuration = configuration.unwrap_or(&empty);
         let source = parse_source(&configuration.metadata)?;
         if configuration.metadata.len()
             > MAX_METADATA_FIELDS + native_stream_types::recording_context::MAX_CONTEXT_FIELDS

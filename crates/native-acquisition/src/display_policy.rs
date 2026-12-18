@@ -319,11 +319,7 @@ impl AppliedDisplay {
                 }
                 PolicyProvenance::ManualRequest => wire::DisplayAdjustmentProvenance::ManualRequest,
             },
-            observed_batches: if let Ok(batches) = u32::try_from(self.observed_batches()) {
-                Some(batches)
-            } else {
-                None
-            },
+            observed_batches: observed_batches_option(self.observed_batches()),
             median_events_per_us: self.median_events_per_us(),
         }
     }
@@ -344,6 +340,14 @@ impl Deref for AppliedDisplay {
 struct DesiredWindow {
     accumulation_ms: u32,
     reason: AdjustmentReason,
+}
+
+fn observed_batches_option(observed_batches: usize) -> Option<u32> {
+    let batches = match u32::try_from(observed_batches) {
+        Ok(batches) => batches,
+        Err(_) => return None,
+    };
+    Some(batches)
 }
 
 fn median_rate(rates: &mut [f64]) -> Option<f64> {

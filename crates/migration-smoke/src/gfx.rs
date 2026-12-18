@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::smoke::{PresentationFailure, SmokeProbe};
+use migration_smoke::smoke::{PresentationFailure, SmokeProbe};
 use rune::compose::{Compositor, DeviceKey, Frame, GpuHandle};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -397,13 +397,15 @@ impl Compositor<crate::State> for Pattern {
         };
         self.time += f.dt as f32;
         let mut params = [0u8; 16];
-        let mut size_chunks = bytemuck::cast_slice::<u32, u8>(&SIZE).chunks_exact(4);
-        let mut target_chunks = params.chunks_exact_mut(4);
-        for (target, source) in target_chunks.by_ref().take(2).zip(&mut size_chunks) {
-            target.copy_from_slice(source);
-        }
-        if let Some(time_target) = target_chunks.next() {
-            time_target.copy_from_slice(&self.time.to_le_bytes());
+        {
+            let (size_chunks, _) = bytemuck::cast_slice::<u32, u8>(&SIZE).as_chunks::<4>();
+            let (target_chunks, _) = params.as_chunks_mut::<4>();
+            for (target, source) in target_chunks.iter_mut().take(2).zip(size_chunks.iter()) {
+                *target = *source;
+            }
+            if let Some(time_target) = target_chunks.get_mut(2) {
+                *time_target = self.time.to_le_bytes();
+            }
         }
         f.write_buffer(&engine.params, 0, &params);
         {

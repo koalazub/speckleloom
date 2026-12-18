@@ -29,6 +29,10 @@ use crate::{
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+type ErrorPredicate = fn(&RawEvt3Error) -> bool;
+type InitialStateCase = (&'static str, ErrorPredicate);
+type AdmissionCase = (&'static str, Vec<u8>, IncompleteReason, HostReceipt);
+
 struct TestDirectory {
     path: PathBuf,
 }
@@ -152,11 +156,11 @@ fn byte_range(
     Ok(slice)
 }
 
-fn byte_range_mut<'a>(
-    bytes: &'a mut [u8],
+fn byte_range_mut(
+    bytes: &mut [u8],
     start: usize,
     length: usize,
-) -> Result<&'a mut [u8], Box<dyn std::error::Error>> {
+) -> Result<&mut [u8], Box<dyn std::error::Error>> {
     let end = start
         .checked_add(length)
         .ok_or_else(|| io::Error::other("byte range overflow"))?;
@@ -485,7 +489,7 @@ fn initial_evt3_state_validation_accepts_zero_and_exact_implied_minimum()
 #[test]
 fn initial_state_decode_rejects_malformed_and_inconsistent_encodings()
 -> Result<(), Box<dyn std::error::Error>> {
-    let cases: [(&str, fn(&RawEvt3Error) -> bool); 11] = [
+    let cases: [InitialStateCase; 11] = [
         ("v1,0,0,0,1,0,0,0", |error| {
             matches!(
                 error,
@@ -896,7 +900,7 @@ fn invalid_pool_is_rejected_before_file_creation() -> Result<(), Box<dyn std::er
 #[test]
 fn empty_oversized_unaligned_and_unknown_receipts_latch_incomplete()
 -> Result<(), Box<dyn std::error::Error>> {
-    let cases: [(&str, Vec<u8>, IncompleteReason, HostReceipt); 4] = [
+    let cases: [AdmissionCase; 4] = [
         (
             "empty",
             Vec::new(),

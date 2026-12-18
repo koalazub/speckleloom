@@ -9,19 +9,19 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PresentationTarget {
+pub enum PresentationTarget {
     Switch,
     EffectSlot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PresentationSubject {
+pub enum PresentationSubject {
     RuneWindow,
     GpuPattern,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PresentationFailure {
+pub enum PresentationFailure {
     MissingLayoutTarget(PresentationTarget),
     FrameNotPresented {
         subject: PresentationSubject,
@@ -96,7 +96,7 @@ impl Display for PresentationFailure {
 impl Error for PresentationFailure {}
 
 #[derive(Debug)]
-pub(super) enum QuitDelayError {
+pub enum QuitDelayError {
     EnvironmentNotUnicode {
         name: &'static str,
         source: VarError,
@@ -132,7 +132,7 @@ impl Error for QuitDelayError {
     }
 }
 
-pub(super) fn native_window_quit_delay_ms() -> Result<Option<u64>, QuitDelayError> {
+pub fn native_window_quit_delay_ms() -> Result<Option<u64>, QuitDelayError> {
     match std::env::var("RUNE_SMOKE_NATIVE_WINDOW") {
         Ok(value) if value == "1" => {}
         Ok(_) | Err(VarError::NotPresent) => return Ok(None),
@@ -168,14 +168,14 @@ struct SmokeProbeState {
     failure: Option<PresentationFailure>,
 }
 
-pub(crate) struct SmokeProbe {
+pub struct SmokeProbe {
     subject: PresentationSubject,
     state: Mutex<SmokeProbeState>,
     changed: Condvar,
 }
 
 impl SmokeProbe {
-    pub(crate) fn new(subject: PresentationSubject) -> Self {
+    pub fn new(subject: PresentationSubject) -> Self {
         Self {
             subject,
             state: Mutex::new(SmokeProbeState::default()),
@@ -190,7 +190,7 @@ impl SmokeProbe {
         }
     }
 
-    pub(crate) fn built(&self) {
+    pub fn built(&self) {
         match self.lock() {
             Ok(mut state) => {
                 state.built = true;
@@ -200,7 +200,7 @@ impl SmokeProbe {
         }
     }
 
-    pub(crate) fn presented(&self) {
+    pub fn presented(&self) {
         match self.lock() {
             Ok(mut state) => {
                 state.presented = true;
@@ -210,7 +210,7 @@ impl SmokeProbe {
         }
     }
 
-    pub(crate) fn fail(&self, failure: PresentationFailure) {
+    pub fn fail(&self, failure: PresentationFailure) {
         match self.lock() {
             Ok(mut state) => {
                 if state.failure.is_none() {
@@ -222,7 +222,7 @@ impl SmokeProbe {
         }
     }
 
-    pub(crate) fn result(&self) -> Result<(), PresentationFailure> {
+    pub fn result(&self) -> Result<(), PresentationFailure> {
         let state = self.lock()?;
         if let Some(failure) = state.failure {
             return Err(failure);
@@ -265,7 +265,7 @@ impl SmokeProbe {
     }
 }
 
-pub(super) fn schedule_auto_quit_verified<S: 'static>(
+pub fn schedule_auto_quit_verified<S: 'static>(
     handle: AppHandle<S>,
     delay_ms: u64,
     probe: Arc<SmokeProbe>,

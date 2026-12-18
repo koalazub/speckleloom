@@ -357,17 +357,17 @@ impl device::Usb for Device {
         CHIP_BIAS_ADCREFLOW.set(&handle, 1 | (7 << 6))?;
         CHIP_BIAS_ADCTESTVOLTAGE.set(&handle, 21 | (7 << 6))?;
 
-        update_configuration(
-            &handle,
-            None,
-            &configuration,
+        update_configuration(ConfigurationUpdate {
+            handle: &handle,
+            previous_configuration: None,
+            configuration: &configuration,
             has_pixel_filter,
             has_activity_filter,
             has_roi_filter,
             has_skip_filter,
             has_polarity_filter,
             adc_clock,
-        )?;
+        })?;
 
         CHIP_BIAS_SSP.set(&handle, (1 << 4) | (33 << 10))?;
         CHIP_BIAS_SSN.set(&handle, (1 << 4) | (33 << 10))?;
@@ -461,17 +461,17 @@ impl device::Usb for Device {
                     adc_clock,
                 },
                 |context, previous_configuration, configuration| {
-                    match update_configuration(
-                        &context.handle,
-                        Some(previous_configuration),
+                    match update_configuration(ConfigurationUpdate {
+                        handle: context.handle.as_ref(),
+                        previous_configuration: Some(previous_configuration),
                         configuration,
-                        context.has_pixel_filter,
-                        context.has_activity_filter,
-                        context.has_roi_filter,
-                        context.has_skip_filter,
-                        context.has_polarity_filter,
-                        context.adc_clock,
-                    ) {
+                        has_pixel_filter: context.has_pixel_filter,
+                        has_activity_filter: context.has_activity_filter,
+                        has_roi_filter: context.has_roi_filter,
+                        has_skip_filter: context.has_skip_filter,
+                        has_polarity_filter: context.has_polarity_filter,
+                        adc_clock: context.adc_clock,
+                    }) {
                         Ok(()) => Ok(context),
                         Err(error) => {
                             context.flag.store_error_if_not_set(error.clone());
@@ -605,18 +605,30 @@ macro_rules! update_bias {
     };
 }
 
-fn update_configuration(
-    handle: &rusb::DeviceHandle<rusb::Context>,
-    previous_configuration: Option<&Configuration>,
-    configuration: &Configuration,
+struct ConfigurationUpdate<'a> {
+    handle: &'a rusb::DeviceHandle<rusb::Context>,
+    previous_configuration: Option<&'a Configuration>,
+    configuration: &'a Configuration,
     has_pixel_filter: bool,
     has_activity_filter: bool,
     has_roi_filter: bool,
     has_skip_filter: bool,
     has_polarity_filter: bool,
     adc_clock: f64,
-) -> Result<(), Error> {
-    
+}
+
+fn update_configuration(update: ConfigurationUpdate<'_>) -> Result<(), Error> {
+    let ConfigurationUpdate {
+        handle,
+        previous_configuration,
+        configuration,
+        has_pixel_filter,
+        has_activity_filter,
+        has_roi_filter,
+        has_skip_filter,
+        has_polarity_filter,
+        adc_clock,
+    } = update;
     let previous_biases = previous_configuration.map(|configuration| &configuration.biases);
     update_bias!(
         localbufbn,
@@ -787,157 +799,133 @@ fn update_configuration(
         configuration.biases
     );
 
-    if has_pixel_filter {
-        if match previous_configuration {
-            Some(previous_configuration) => {
-                previous_configuration.pixel_mask != configuration.pixel_mask
-            }
-            None => true,
-        } {
-            for (index, code) in configuration.pixel_mask.iter().enumerate() {
-                let (x_value, y_value) = if *code == 0 {
-                    (PROPERTIES.width as u32, PROPERTIES.height as u32)
-                } else {
-                    (
-                        (code - 1) % PROPERTIES.width as u32,
-                        (code - 1) / PROPERTIES.width as u32,
-                    )
-                };
-                SpiRegister::new(ModuleAddress::Dvs, (11 + 2 * index) as u16)
-                    .set(handle, y_value)?;
-                SpiRegister::new(ModuleAddress::Dvs, (12 + 2 * index) as u16)
-                    .set(handle, x_value)?;
-            }
+    if has_pixel_filter
+        && previous_configuration
+            .is_none_or(|previous| previous.pixel_mask != configuration.pixel_mask)
+    {
+        for (index, code) in configuration.pixel_mask.iter().enumerate() {
+            let (x_value, y_value) = if *code == 0 {
+                (PROPERTIES.width as u32, PROPERTIES.height as u32)
+            } else {
+                (
+                    (code - 1) % PROPERTIES.width as u32,
+                    (code - 1) / PROPERTIES.width as u32,
+                )
+            };
+            SpiRegister::new(ModuleAddress::Dvs, (11 + 2 * index) as u16).set(handle, y_value)?;
+            SpiRegister::new(ModuleAddress::Dvs, (12 + 2 * index) as u16).set(handle, x_value)?;
         }
     }
 
-    if has_activity_filter {
-        if match previous_configuration {
-            Some(previous_configuration) => {
-                previous_configuration.activity_filter != configuration.activity_filter
-            }
-            None => true,
-        } {
-            DVS_FILTER_BACKGROUND_ACTIVITY.set(
-                handle,
-                configuration.activity_filter.mask_isolated_enable as u32,
-            )?;
-            DVS_FILTER_BACKGROUND_ACTIVITY_TIME
-                .set(handle, configuration.activity_filter.mask_isolated_tau)?;
-            DVS_FILTER_REFRACTORY_PERIOD.set(
-                handle,
-                configuration.activity_filter.refractory_period_enable as u32,
-            )?;
-            DVS_FILTER_REFRACTORY_PERIOD_TIME
-                .set(handle, configuration.activity_filter.refractory_period_tau)?;
-        }
+    if has_activity_filter
+        && previous_configuration.is_none_or(|previous| {
+            previous.activity_filter != configuration.activity_filter
+        })
+    {
+        DVS_FILTER_BACKGROUND_ACTIVITY.set(
+            handle,
+            configuration.activity_filter.mask_isolated_enable as u32,
+        )?;
+        DVS_FILTER_BACKGROUND_ACTIVITY_TIME
+            .set(handle, configuration.activity_filter.mask_isolated_tau)?;
+        DVS_FILTER_REFRACTORY_PERIOD.set(
+            handle,
+            configuration.activity_filter.refractory_period_enable as u32,
+        )?;
+        DVS_FILTER_REFRACTORY_PERIOD_TIME
+            .set(handle, configuration.activity_filter.refractory_period_tau)?;
     }
 
-    if has_roi_filter {
-        if match previous_configuration {
-            Some(previous_configuration) => {
-                previous_configuration.region_of_interest != configuration.region_of_interest
-            }
-            None => true,
-        } {
-            DVS_FILTER_ROI_START_COLUMN
-                .set(handle, configuration.region_of_interest.left as u32)?;
-            DVS_FILTER_ROI_START_ROW.set(handle, configuration.region_of_interest.top as u32)?;
-            DVS_FILTER_ROI_END_COLUMN.set(
-                handle,
-                (configuration.region_of_interest.left + configuration.region_of_interest.width)
-                    .min(PROPERTIES.width - 1) as u32,
-            )?;
-            DVS_FILTER_ROI_END_ROW.set(
-                handle,
-                (configuration.region_of_interest.top + configuration.region_of_interest.height)
-                    .min(PROPERTIES.height - 1) as u32,
-            )?;
-        }
+    if has_roi_filter
+        && previous_configuration.is_none_or(|previous| {
+            previous.region_of_interest != configuration.region_of_interest
+        })
+    {
+        DVS_FILTER_ROI_START_COLUMN.set(handle, configuration.region_of_interest.left as u32)?;
+        DVS_FILTER_ROI_START_ROW.set(handle, configuration.region_of_interest.top as u32)?;
+        DVS_FILTER_ROI_END_COLUMN.set(
+            handle,
+            (configuration.region_of_interest.left + configuration.region_of_interest.width)
+                .min(PROPERTIES.width - 1) as u32,
+        )?;
+        DVS_FILTER_ROI_END_ROW.set(
+            handle,
+            (configuration.region_of_interest.top + configuration.region_of_interest.height)
+                .min(PROPERTIES.height - 1) as u32,
+        )?;
     }
 
-    if has_skip_filter {
-        if match previous_configuration {
-            Some(previous_configuration) => {
-                previous_configuration.skip_events_every != configuration.skip_events_every
-            }
-            None => true,
-        } {
-            DVS_FILTER_SKIP_EVENTS.set(handle, (configuration.skip_events_every > 0) as u32)?;
-            DVS_FILTER_SKIP_EVENTS_EVERY.set(handle, configuration.skip_events_every)?;
-        }
+    if has_skip_filter
+        && previous_configuration
+            .is_none_or(|previous| previous.skip_events_every != configuration.skip_events_every)
+    {
+        DVS_FILTER_SKIP_EVENTS.set(handle, (configuration.skip_events_every > 0) as u32)?;
+        DVS_FILTER_SKIP_EVENTS_EVERY.set(handle, configuration.skip_events_every)?;
     }
 
-    if has_polarity_filter {
-        if match previous_configuration {
-            Some(previous_configuration) => {
-                previous_configuration.polarity_filter != configuration.polarity_filter
-            }
-            None => true,
-        } {
-            DVS_FILTER_POLARITY_FLATTEN.set(
-                handle,
-                match configuration.polarity_filter {
-                    PolarityFilter::Flatten | PolarityFilter::MaskOffFlatten => 1,
-                    _ => 0,
-                },
-            )?;
-            DVS_FILTER_POLARITY_SUPPRESS.set(
-                handle,
-                match configuration.polarity_filter {
-                    PolarityFilter::MaskOn
-                    | PolarityFilter::MaskOff
-                    | PolarityFilter::MaskOffFlatten => 1,
-                    _ => 0,
-                },
-            )?;
-            DVS_FILTER_POLARITY_SUPPRESS_TYPE.set(
-                handle,
-                match configuration.polarity_filter {
-                    PolarityFilter::MaskOn => 1,
-                    _ => 0,
-                },
-            )?;
-        }
+    if has_polarity_filter
+        && previous_configuration
+            .is_none_or(|previous| previous.polarity_filter != configuration.polarity_filter)
+    {
+        DVS_FILTER_POLARITY_FLATTEN.set(
+            handle,
+            match configuration.polarity_filter {
+                PolarityFilter::Flatten | PolarityFilter::MaskOffFlatten => 1,
+                _ => 0,
+            },
+        )?;
+        DVS_FILTER_POLARITY_SUPPRESS.set(
+            handle,
+            match configuration.polarity_filter {
+                PolarityFilter::MaskOn | PolarityFilter::MaskOff | PolarityFilter::MaskOffFlatten => {
+                    1
+                }
+                _ => 0,
+            },
+        )?;
+        DVS_FILTER_POLARITY_SUPPRESS_TYPE.set(
+            handle,
+            match configuration.polarity_filter {
+                PolarityFilter::MaskOn => 1,
+                _ => 0,
+            },
+        )?;
     }
 
-    if has_roi_filter {
-        if match previous_configuration {
-            Some(previous_configuration) => {
-                previous_configuration.region_of_interest != configuration.region_of_interest
-            }
-            None => true,
-        } {
-            set_many(
-                handle,
-                &[
-                    (&APS_RUN, 0),
-                    (
-                        &APS_START_COLUMN_0,
-                        configuration.region_of_interest.left as u32,
-                    ),
-                    (
-                        &APS_START_ROW_0,
-                        configuration.region_of_interest.top as u32,
-                    ),
-                    (
-                        &APS_END_COLUMN_0,
-                        (configuration.region_of_interest.left
-                            + configuration.region_of_interest.width
-                            - 1)
-                        .min(345) as u32,
-                    ),
-                    (
-                        &APS_END_ROW_0,
-                        (configuration.region_of_interest.top
-                            + configuration.region_of_interest.height
-                            - 1)
-                        .min(259) as u32,
-                    ),
-                    (&APS_RUN, 0),
-                ],
-            )?;
-        }
+    if has_roi_filter
+        && previous_configuration.is_none_or(|previous| {
+            previous.region_of_interest != configuration.region_of_interest
+        })
+    {
+        set_many(
+            handle,
+            &[
+                (&APS_RUN, 0),
+                (
+                    &APS_START_COLUMN_0,
+                    configuration.region_of_interest.left as u32,
+                ),
+                (
+                    &APS_START_ROW_0,
+                    configuration.region_of_interest.top as u32,
+                ),
+                (
+                    &APS_END_COLUMN_0,
+                    (configuration.region_of_interest.left
+                        + configuration.region_of_interest.width
+                        - 1)
+                    .min(345) as u32,
+                ),
+                (
+                    &APS_END_ROW_0,
+                    (configuration.region_of_interest.top
+                        + configuration.region_of_interest.height
+                        - 1)
+                    .min(259) as u32,
+                ),
+                (&APS_RUN, 0),
+            ],
+        )?;
     }
 
     if match previous_configuration {

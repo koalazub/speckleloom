@@ -201,11 +201,8 @@ impl Adapter {
         HandleImuEvent: FnMut(ImuEvent),
         HandleTriggerEvent: FnMut(neuromorphic_types::TriggerEvent<u64, u8>),
     {
-        for chunk in slice.chunks_exact(2) {
-            let Ok(bytes) = <[u8; 2]>::try_from(chunk) else {
-                continue;
-            };
-            let word = u16::from_le_bytes(bytes);
+        for bytes in slice.as_chunks::<2>().0 {
+            let word = u16::from_le_bytes(*bytes);
             if (word >> 15) & 1 == 1 {
                 self.state.t = self
                     .state

@@ -23,7 +23,7 @@ fn append_hashed(scratch: &mut Vec<u8>, crc: &mut Crc32, bytes: &[u8]) {
     scratch.extend_from_slice(bytes);
 }
 
-fn overwrite_crc_field(scratch: &mut Vec<u8>, crc: u32) {
+fn overwrite_crc_field(scratch: &mut [u8], crc: u32) {
     for (target, byte) in scratch.iter_mut().skip(12).zip(crc.to_le_bytes()) {
         *target = byte;
     }

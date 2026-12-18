@@ -21,6 +21,9 @@ use native_stream_types::{
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
+type EventRecord = (u64, u16, u16, bool);
+type TriggerRecord = (u64, u8, bool);
+
 fn invalid_data(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
 }
@@ -41,7 +44,7 @@ fn payload_header<'a>(
 
 fn parse_events_payload(
     data: &[u8],
-) -> Result<Vec<(u64, u16, u16, bool)>, Box<dyn std::error::Error>> {
+) -> Result<Vec<EventRecord>, Box<dyn std::error::Error>> {
     let (count, body) = payload_header(data, b"EVB1")?;
     let Some((base_bytes, records_data)) = body.split_first_chunk::<8>() else {
         return Err(invalid_data("event payload is missing its eight-byte base timestamp").into());
@@ -72,7 +75,7 @@ fn parse_events_payload(
     Ok(events)
 }
 
-fn parse_triggers_payload(data: &[u8]) -> Result<Vec<(u64, u8, bool)>, Box<dyn std::error::Error>> {
+fn parse_triggers_payload(data: &[u8]) -> Result<Vec<TriggerRecord>, Box<dyn std::error::Error>> {
     let (count, body) = payload_header(data, b"TRG1")?;
     let (records, remainder) = body.as_chunks::<10>();
     if !remainder.is_empty() || records.len() != count {

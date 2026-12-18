@@ -1011,11 +1011,11 @@ fn build_provenance(
     let acknowledged_declaration = configuration
         .get(RecordingProvenanceKey::ConfigurationAcknowledgedApplicationStatus.key())
         .and_then(|value| {
-            if let Ok(status) = ProvenanceStatus::parse_declared(value) {
-                Some(status)
-            } else {
-                None
-            }
+            let status = match ProvenanceStatus::parse_declared(value) {
+                Ok(status) => status,
+                Err(_) => return None,
+            };
+            Some(status)
         });
     let declares_attachments = ContainerVersion::from_code(header.version)
         .is_some_and(ContainerVersion::supports_attachments);

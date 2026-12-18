@@ -221,10 +221,12 @@ fn inspect_with_checkpoint(
     ) {
         Ok(scan) => scan,
         Err(message) => {
-            return Err(match visitor.failure.take() {
-                Some(error) => error,
-                None => ProvenanceError::Scan { message },
-            });
+            return Err(
+                visitor
+                    .failure
+                    .take()
+                    .unwrap_or(ProvenanceError::Scan { message }),
+            );
         }
     };
     check_cancelled(cancelled)?;
@@ -563,9 +565,9 @@ mod tests {
         let mut payload = Vec::new();
         for (key, value) in fields {
             payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
-            payload.extend_from_slice((*key).as_bytes());
+            payload.extend_from_slice(key.as_bytes());
             payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
-            payload.extend_from_slice(*value);
+            payload.extend_from_slice(value);
         }
         let mut record = Vec::new();
         record.extend_from_slice(&(name.len() as u32).to_le_bytes());

@@ -69,11 +69,8 @@ impl Adapter {
         let mut x = self.state.x;
         let mut y = self.state.y;
         let mut polarity = self.state.polarity;
-        for chunk in slice.chunks_exact(2) {
-            let Ok(bytes) = <[u8; 2]>::try_from(chunk) else {
-                continue;
-            };
-            let word = u16::from_le_bytes(bytes);
+        for bytes in slice.as_chunks::<2>().0 {
+            let word = u16::from_le_bytes(*bytes);
             match word >> 12 {
                 0b0000 => {
                     y = word & 0b11111111111;
@@ -159,11 +156,8 @@ impl Adapter {
     ) -> (EventsLengths, usize) {
         let mut lengths = EventsLengths::default();
         let mut consumed = 0usize;
-        for chunk in slice.chunks_exact(2) {
-            let Ok(bytes) = <[u8; 2]>::try_from(chunk) else {
-                continue;
-            };
-            let word = u16::from_le_bytes(bytes);
+        for bytes in slice.as_chunks::<2>().0 {
+            let word = u16::from_le_bytes(*bytes);
             consumed += 1;
             match word >> 12 {
                 0b0000 => {
@@ -301,11 +295,8 @@ impl Adapter {
         HandlePolarityEvent: FnMut(neuromorphic_types::PolarityEvent<u64, u16, u16>),
         HandleTriggerEvent: FnMut(neuromorphic_types::TriggerEvent<u64, u8>),
     {
-        for chunk in slice.chunks_exact(2) {
-            let Ok(bytes) = <[u8; 2]>::try_from(chunk) else {
-                continue;
-            };
-            let word = u16::from_le_bytes(bytes);
+        for bytes in slice.as_chunks::<2>().0 {
+            let word = u16::from_le_bytes(*bytes);
             match word >> 12 {
                 0b0000 => {
                     self.state.y = word & 0b11111111111;

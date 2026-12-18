@@ -146,10 +146,7 @@ impl State {
     }
 
     pub(super) fn completion_marker(&self) -> CompletionMarker {
-        let completed_unix_ns = match self.completion_unix_ns {
-            Some(completed_unix_ns) => completed_unix_ns,
-            None => 0,
-        };
+        let completed_unix_ns = self.completion_unix_ns.unwrap_or_default();
         CompletionMarker {
             block_count: self.written_blocks,
             payload_bytes: self.payload_bytes_written,

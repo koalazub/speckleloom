@@ -437,10 +437,7 @@ impl RawEvt3Writer {
         prepared.spec.evt3_initial_state = evt3_initial_state;
         let preamble = worker::encode_preamble(&prepared.spec, &prepared.attachment_record)?;
         {
-            let mut state = match lock_state(&self.shared) {
-                Ok(state) => state,
-                Err(error) => return Err(error),
-            };
+            let mut state = lock_state(&self.shared)?;
             state.preamble = Some(preamble);
             state.phase = RawEvt3WriterPhase::Accepting;
         }
@@ -453,10 +450,7 @@ impl RawEvt3Writer {
     pub fn ready_waiter(&self) -> Box<dyn FnOnce() -> Result<(), RawEvt3Error> + Send + 'static> {
         let shared = Arc::clone(&self.shared);
         Box::new(move || {
-            let mut state = match lock_state(&shared) {
-                Ok(state) => state,
-                Err(error) => return Err(error),
-            };
+            let mut state = lock_state(&shared)?;
             if state.phase == RawEvt3WriterPhase::Preparing {
                 return Err(RawEvt3Error::InvalidConfiguration(
                     "raw EVT3 writer has not been started".into(),
@@ -469,10 +463,7 @@ impl RawEvt3Writer {
                         return Err(RawEvt3Error::Io(io::Error::new(*kind, message.clone())));
                     }
                     StartupState::Pending => {
-                        state = match wait_state(&shared, state) {
-                            Ok(state) => state,
-                            Err(error) => return Err(error),
-                        };
+                        state = wait_state(&shared, state)?;
                     }
                 }
             }
@@ -574,10 +565,7 @@ impl RawEvt3Writer {
     }
 
     pub fn stats(&self) -> Result<RawEvt3WriterStats, RawEvt3Error> {
-        let state = match lock_state(&self.shared) {
-            Ok(state) => state,
-            Err(error) => return Err(error),
-        };
+        let state = lock_state(&self.shared)?;
         Ok(state.stats(&self.pool))
     }
 
@@ -687,10 +675,10 @@ impl Drop for RawEvt3Writer {
 }
 
 fn receipt_or_from_state(state: &State) -> RawEvt3Receipt {
-    match &state.receipt {
-        Some(receipt) => receipt.clone(),
-        None => state.receipt_from_state(),
-    }
+    state
+        .receipt
+        .clone()
+        .unwrap_or_else(|| state.receipt_from_state())
 }
 
 fn poisoned_receipt(pool: RawEvt3PoolConfig) -> RawEvt3Receipt {

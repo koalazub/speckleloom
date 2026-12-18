@@ -278,7 +278,8 @@ impl<Configuration> Updater<Configuration> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(thread) = thread {
-            if thread.join().is_err() {
+            let panicked = thread.join().is_err();
+            if panicked {
                 self.thread_panicked
                     .store(true, std::sync::atomic::Ordering::Release);
                 let (_, condvar) = &*self.flagged_configuration_and_condition;

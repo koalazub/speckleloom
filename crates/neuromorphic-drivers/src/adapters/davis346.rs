@@ -294,11 +294,8 @@ impl Adapter {
         HandleTriggerEvent: FnMut(neuromorphic_types::TriggerEvent<u64, u8>),
         HandleFrameEvent: FnMut(FrameEvent<'_>),
     {
-        for chunk in slice.chunks_exact(2) {
-            let Ok(bytes) = <[u8; 2]>::try_from(chunk) else {
-                continue;
-            };
-            let word = u16::from_le_bytes(bytes);
+        for bytes in slice.as_chunks::<2>().0 {
+            let word = u16::from_le_bytes(*bytes);
             if (word >> 15) & 1 == 1 {
                 self.state.t = self
                     .state
@@ -660,14 +657,7 @@ impl Adapter {
                         }
                         _ => {}
                     },
-                    6 => {
-                        match (word & 0x0C00) >> 10 {
-                            0 => {
-                                
-                            }
-                            _ => {}
-                        }
-                    }
+                    6 => {}
                     7 => {
                         self.state.t_offset += 0x8000;
                         self.state.t = self.state.t.max(self.state.t_offset);

@@ -371,7 +371,8 @@ impl Drop for EventLoop {
             .store(false, std::sync::atomic::Ordering::Release);
         self.context.interrupt_handle_events();
         if let Some(thread) = self.thread.take() {
-            if thread.join().is_err() {
+            let panicked = thread.join().is_err();
+            if panicked {
                 (self.thread_error_reporter)(Error::EventLoopPanicked);
             }
         }
@@ -1500,7 +1501,8 @@ impl Drop for Ring {
                                 .map(|slot| slot.deallocate().is_ok())
                                 .unwrap_or(false);
                             if transitioned {
-                                if let Some(transfer) = self.transfers.get_mut(index) {
+                                let transfer = self.transfers.get_mut(index);
+                                if let Some(transfer) = transfer {
                                     unsafe {
                                         let user_data =
                                             transfer.as_mut().user_data as *mut TransferContext;

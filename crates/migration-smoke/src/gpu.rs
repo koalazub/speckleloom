@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod gfx;
-mod smoke;
 
+use migration_smoke::smoke::{self, PresentationFailure, PresentationSubject, PresentationTarget, SmokeProbe};
 use rune::tok::{self, type_};
 use rune::{App, AppSpec, Cx, El, Runtime, col, text};
-use smoke::{PresentationFailure, PresentationSubject, PresentationTarget, SmokeProbe};
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;

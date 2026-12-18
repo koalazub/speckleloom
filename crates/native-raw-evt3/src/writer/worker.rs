@@ -136,11 +136,8 @@ pub(super) fn run_writer(
         Err(error) => Err(("write_preamble", error)),
     };
     if let Err((operation, error)) = startup_result {
-        match lock_state(&shared) {
-            Ok(mut state) => {
-                state.fail_startup(operation, &error);
-            }
-            Err(_) => {}
+        if let Ok(mut state) = lock_state(&shared) {
+            state.fail_startup(operation, &error);
         }
         shared.wake.notify_all();
         return;

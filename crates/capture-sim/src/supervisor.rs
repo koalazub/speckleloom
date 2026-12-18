@@ -299,7 +299,9 @@ impl BoundedByteQueue {
     }
 
     fn drain(&mut self) -> Vec<u8> {
-        self.bytes.drain(..).collect()
+        let drained = self.bytes.iter().copied().collect();
+        self.bytes.clear();
+        drained
     }
 }
 
@@ -3393,7 +3395,7 @@ mod tests {
             SupervisorFault::CleanupBrokerGraceful,
         ))?;
         machine.script.clear();
-        let wakes: Vec<WakeId> = machine.scheduled_wakes.drain(..).collect();
+        let wakes: Vec<WakeId> = std::mem::take(&mut machine.scheduled_wakes);
         for wake in wakes {
             assert!(machine.kernel.cancel(wake).is_some());
         }

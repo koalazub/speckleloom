@@ -50,11 +50,11 @@ impl CommandKind {
     }
 
     pub fn from_wire(kind: wire::CommandKind) -> Option<Self> {
-        if let Ok(kind) = Self::try_from(kind) {
-            Some(kind)
-        } else {
-            None
-        }
+        let command = match Self::try_from(kind) {
+            Ok(command) => command,
+            Err(_) => return None,
+        };
+        Some(command)
     }
 
     pub fn label(self) -> &'static str {

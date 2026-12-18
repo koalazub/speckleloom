@@ -17,10 +17,11 @@ use super::{RecoveredBlock, RecoveryIssue};
 fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
     let end = offset.checked_add(N)?;
     let slice = bytes.get(offset..end)?;
-    match <[u8; N]>::try_from(slice) {
-        Ok(array) => Some(array),
-        Err(_) => None,
-    }
+    let array = match <[u8; N]>::try_from(slice) {
+        Ok(array) => array,
+        Err(_) => return None,
+    };
+    Some(array)
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
