@@ -72,9 +72,10 @@ pub use ports::{
     AcquisitionFailure, AcquisitionFailureKind, CameraBlock, CameraConfigurationResult,
     CameraDecoder, CameraOpenErrorKind, CameraOpenFailure, CameraRuntime, CameraRuntimeEvent,
     CapturedBatch, DEFAULT_CAMERA_READ_TIMEOUT, Evt3StateSnapshot, McapStorageReceipt,
-    RawBlockReceipt, RawStorageAbort, RawStorageReceipt, RecordedStorageBatch, RecordingStorage,
-    RecordingStorageError, RecordingStorageHandle, RecordingStorageRequest, StorageAbort,
-    io_timeout,
+    RawBlockReceipt, RawEvidenceDerivationError, RawStorageAbort, RawStorageReceipt,
+    RecordedStorageBatch, RecordingStorage, RecordingStorageError, RecordingStorageFailure,
+    RecordingStorageHandle, RecordingStorageOperation, RecordingStorageRequest,
+    RecordingStorageSourceError, StorageAbort, io_timeout,
 };
 pub use preview::{
     DisplayCadenceCore, FrameImage, FramePacketInfo, MAX_ACCUMULATION_MS, PREVIEW_SLOT_BYTES_LIMIT,

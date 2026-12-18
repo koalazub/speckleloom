@@ -18,11 +18,13 @@ use native_acquisition::{
     LedgerSummary, McapStorageReceipt, MonoTime, PREVIEW_SLOT_BYTES_LIMIT, PiezoDrainOutcome,
     PiezoLink, PiezoMachine, PiezoPhase, PiezoStepOutput, PreviewPipeline, PreviewRenderer,
     PreviewSettings, PreviewWorkerOutput, RECORDING_BATCH_HANDOFF_OVERHEAD,
-    RERUN_QUEUE_BYTES_LIMIT, RawBlockReceipt, RawRecordingCompletion, RawStorageAbort,
-    RawStorageReceipt, RawTrialPhase, ReaderClock, ReaderWaiter, ReconcileGeneration, RecordEpoch,
-    RecordingQueueCore, RecordingQueueEntry, RecordingQueueLimits, RecordingStartFailureKind,
-    RecordingStorage, RecordingStorageError, RecordingStorageHandle, RecordingStorageRequest,
-    ReplaceLatestSlot, RerunCommand, RerunLifecycle, default_evk4_capabilities,
+    RERUN_QUEUE_BYTES_LIMIT, RawBlockReceipt, RawEvidenceDerivationError,
+    RawRecordingCompletion, RawStorageAbort, RawStorageReceipt, RawTrialPhase, ReaderClock,
+    ReaderWaiter, ReconcileGeneration, RecordEpoch, RecordingQueueCore, RecordingQueueEntry,
+    RecordingQueueLimits, RecordingStartFailureKind, RecordingStorage, RecordingStorageError,
+    RecordingStorageFailure, RecordingStorageHandle, RecordingStorageOperation,
+    RecordingStorageRequest, RecordingStorageSourceError, ReplaceLatestSlot, RerunCommand,
+    RerunLifecycle, default_evk4_capabilities,
     hot_pixel_report_packet, initial_state_from_sensor, recording_start_configuration,
     reopened_state_from_sensor,
 };
@@ -45,9 +47,9 @@ use crate::storage::{
     PiezoSample as StoragePiezoSample, PiezoSpoolWriter, RAW_BLOCK_BODY_BYTES, RAW_BLOCK_MAGIC,
     RAW_COMPLETION_RECORD_BYTES, RAW_FILE_HEADER_BYTES, RAW_FILE_MAGIC, RAW_RECORD_HEADER_BYTES,
     RAW_RECORD_TRAILER_BYTES, RAW_RECORD_TRAILER_MAGIC, RawEvt3Recording, RecordingMarker,
-    StorageLimits, StorageLimitsError, Vfs, VfsOperation, VfsPath, encode_mcap_footer,
-    encode_mcap_header, encode_mcap_record, piezo_spool_path, validate_mcap_path,
-    validate_raw_path,
+    StorageError, StorageLimits, StorageLimitsError, Vfs, VfsOperation, VfsPath,
+    encode_mcap_footer, encode_mcap_header, encode_mcap_record, piezo_spool_path,
+    validate_mcap_path, validate_raw_path,
 };
 use crate::trace::{
     AcquisitionBatchOutcome, AcquisitionCameraAction, AcquisitionChannel, AcquisitionChannelHealth,
@@ -835,40 +837,67 @@ struct VfsRecordingStorage {
     next_handle: u64,
     recordings: BTreeMap<u64, StoredRecording>,
     spool_samples: u64,
-    cleanup_failure: Option<RecordingStorageError>,
 }
 
-fn storage_failure(operation: &'static str, error: FinalizationError) -> RecordingStorageError {
-    RecordingStorageError::new(operation, error.to_string())
+fn storage_failure(
+    operation: RecordingStorageOperation,
+    error: FinalizationError,
+) -> RecordingStorageError {
+    RecordingStorageError::new(
+        operation,
+        RecordingStorageFailure::Finalization {
+            source: RecordingStorageSourceError::new(error),
+        },
+    )
+}
+
+fn storage_engine_failure(
+    operation: RecordingStorageOperation,
+    error: StorageError,
+) -> RecordingStorageError {
+    RecordingStorageError::new(
+        operation,
+        RecordingStorageFailure::Storage {
+            source: RecordingStorageSourceError::new(error),
+        },
+    )
 }
 
 fn recording_storage_cleanup_failure(
     primary: RecordingStorageError,
     cleanup: FinalizationError,
 ) -> RecordingStorageError {
-    RecordingStorageError::new(
-        primary.operation,
-        format!("{}; cleanup failed: {cleanup}", primary.message),
-    )
+    let operation = primary.operation();
+    let cleanup = storage_failure(operation, cleanup);
+    RecordingStorageError::cleanup_failed(primary, cleanup)
 }
 
-fn parse_vfs_path(value: &str, operation: &'static str) -> Result<VfsPath, RecordingStorageError> {
+fn parse_vfs_path(
+    value: &str,
+    operation: RecordingStorageOperation,
+) -> Result<VfsPath, RecordingStorageError> {
     match VfsPath::parse(value) {
         Ok(path) => Ok(path),
-        Err(error) => Err(RecordingStorageError::new(operation, error.to_string())),
+        Err(error) => Err(RecordingStorageError::new(
+            operation,
+            RecordingStorageFailure::InvalidPath {
+                path: value.to_owned(),
+                source: RecordingStorageSourceError::new(error),
+            },
+        )),
     }
 }
 
 fn stored_recording_mut<'a>(
     recordings: &'a mut BTreeMap<u64, StoredRecording>,
     handle: RecordingStorageHandle,
-    operation: &'static str,
+    operation: RecordingStorageOperation,
 ) -> Result<&'a mut StoredRecording, RecordingStorageError> {
     match recordings.get_mut(&handle.raw()) {
         Some(record) => Ok(record),
         None => Err(RecordingStorageError::new(
             operation,
-            "unknown recording storage handle",
+            RecordingStorageFailure::UnknownHandle { handle },
         )),
     }
 }
@@ -902,8 +931,11 @@ fn encode_native_triggers(triggers: &[NativeTrigger]) -> Vec<u8> {
     payload
 }
 
-fn raw_derivation_error(message: &'static str) -> RecordingStorageError {
-    RecordingStorageError::new("derive_mcap_from_raw", message)
+fn raw_derivation_error(error: RawEvidenceDerivationError) -> RecordingStorageError {
+    RecordingStorageError::new(
+        RecordingStorageOperation::DeriveMcapFromRaw,
+        RecordingStorageFailure::RawDerivation { source: error },
+    )
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -1042,18 +1074,20 @@ fn decode_raw_block_payload(payload: &[u8]) -> Result<DecodedRawBatch, Recording
         Some(value) => value,
         None => {
             return Err(raw_derivation_error(
-                "raw block payload header is truncated",
+                RawEvidenceDerivationError::RawBlockHeaderTruncated,
             ));
         }
     };
     if magic != &RAW_BATCH_MAGIC[..] {
-        return Err(raw_derivation_error("raw block payload magic mismatch"));
+        return Err(raw_derivation_error(
+            RawEvidenceDerivationError::RawBlockMagicMismatch,
+        ));
     }
     let sensor_clock_us = match cursor.read_u64() {
         Some(value) => value,
         None => {
             return Err(raw_derivation_error(
-                "raw block payload sensor clock is missing",
+                RawEvidenceDerivationError::RawBlockSensorClockMissing,
             ));
         }
     };
@@ -1061,7 +1095,7 @@ fn decode_raw_block_payload(payload: &[u8]) -> Result<DecodedRawBatch, Recording
         Some(value) => value as usize,
         None => {
             return Err(raw_derivation_error(
-                "raw block payload event count is missing",
+                RawEvidenceDerivationError::RawBlockEventCountMissing,
             ));
         }
     };
@@ -1069,7 +1103,7 @@ fn decode_raw_block_payload(payload: &[u8]) -> Result<DecodedRawBatch, Recording
         Some(value) => value as usize,
         None => {
             return Err(raw_derivation_error(
-                "raw block payload trigger count is missing",
+                RawEvidenceDerivationError::RawBlockTriggerCountMissing,
             ));
         }
     };
@@ -1082,33 +1116,55 @@ fn decode_raw_block_payload(payload: &[u8]) -> Result<DecodedRawBatch, Recording
         });
     if required != Some(cursor.remaining()) {
         return Err(raw_derivation_error(
-            "raw block payload length does not match counts",
+            RawEvidenceDerivationError::RawBlockLengthMismatch,
         ));
     }
     let mut events = Vec::with_capacity(event_count);
     for _ in 0..event_count {
         let t_us = match cursor.read_u64() {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw event timestamp is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawEventTimestampTruncated,
+                ));
+            }
         };
         let x = match cursor.read_u16() {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw event x coordinate is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawEventXTruncated,
+                ));
+            }
         };
         let y = match cursor.read_u16() {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw event y coordinate is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawEventYTruncated,
+                ));
+            }
         };
         let polarity = match cursor.read_u8() {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw event polarity is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawEventPolarityTruncated,
+                ));
+            }
         };
         let padding = match cursor.read_u8() {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw event padding is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawEventPaddingTruncated,
+                ));
+            }
         };
         if polarity > 1 || padding != 0 {
-            return Err(raw_derivation_error("raw event record is invalid"));
+            return Err(raw_derivation_error(
+                RawEvidenceDerivationError::RawEventRecordInvalid,
+            ));
         }
         events.push(NativeEvent {
             t_us,
@@ -1121,18 +1177,32 @@ fn decode_raw_block_payload(payload: &[u8]) -> Result<DecodedRawBatch, Recording
     for _ in 0..trigger_count {
         let t_us = match cursor.read_u64() {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw trigger timestamp is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawTriggerTimestampTruncated,
+                ));
+            }
         };
         let id = match cursor.read_u8() {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw trigger id is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawTriggerIdTruncated,
+                ));
+            }
         };
         let rising = match cursor.read_u8() {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw trigger polarity is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawTriggerPolarityTruncated,
+                ));
+            }
         };
         if rising > 1 {
-            return Err(raw_derivation_error("raw trigger record is invalid"));
+            return Err(raw_derivation_error(
+                RawEvidenceDerivationError::RawTriggerRecordInvalid,
+            ));
         }
         triggers.push(NativeTrigger {
             t_us,
@@ -1141,7 +1211,9 @@ fn decode_raw_block_payload(payload: &[u8]) -> Result<DecodedRawBatch, Recording
         });
     }
     if cursor.remaining() != 0 {
-        return Err(raw_derivation_error("raw block payload has trailing bytes"));
+        return Err(raw_derivation_error(
+            RawEvidenceDerivationError::RawBlockTrailingBytes,
+        ));
     }
     Ok(DecodedRawBatch {
         sensor_clock_us,
@@ -1152,20 +1224,28 @@ fn decode_raw_block_payload(payload: &[u8]) -> Result<DecodedRawBatch, Recording
 
 fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingStorageError> {
     if bytes.len() < RAW_FILE_HEADER_BYTES {
-        return Err(raw_derivation_error("raw evidence header is truncated"));
+        return Err(raw_derivation_error(
+            RawEvidenceDerivationError::RawEvidenceHeaderTruncated,
+        ));
     }
     let magic = match bytes.get(0..8) {
         Some(value) => value,
-        None => return Err(raw_derivation_error("raw evidence magic is missing")),
+        None => {
+            return Err(raw_derivation_error(
+                RawEvidenceDerivationError::RawEvidenceMagicMissing,
+            ));
+        }
     };
     if magic != &RAW_FILE_MAGIC[..] {
-        return Err(raw_derivation_error("raw evidence magic mismatch"));
+        return Err(raw_derivation_error(
+            RawEvidenceDerivationError::RawEvidenceMagicMismatch,
+        ));
     }
     let name_len = match read_u16_le(bytes, 52) {
         Some(value) => value as usize,
         None => {
             return Err(raw_derivation_error(
-                "raw evidence source name length is missing",
+                RawEvidenceDerivationError::RawEvidenceSourceNameLengthMissing,
             ));
         }
     };
@@ -1173,7 +1253,7 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
         Some(value) => value as usize,
         None => {
             return Err(raw_derivation_error(
-                "raw evidence source serial length is missing",
+                RawEvidenceDerivationError::RawEvidenceSourceSerialLengthMissing,
             ));
         }
     };
@@ -1181,7 +1261,7 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
         Some(value) => value as usize,
         None => {
             return Err(raw_derivation_error(
-                "raw evidence manifest length is missing",
+                RawEvidenceDerivationError::RawEvidenceManifestLengthMissing,
             ));
         }
     };
@@ -1189,14 +1269,18 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
         .checked_add(name_len)
         .and_then(|length| length.checked_add(serial_len))
         .and_then(|length| length.checked_add(manifest_len))
-        .ok_or_else(|| raw_derivation_error("raw evidence header length overflows"))?;
+        .ok_or_else(|| {
+            raw_derivation_error(RawEvidenceDerivationError::RawEvidenceHeaderLengthOverflow)
+        })?;
     let end = bytes
         .len()
         .checked_sub(RAW_COMPLETION_RECORD_BYTES)
-        .ok_or_else(|| raw_derivation_error("raw evidence completion record is missing"))?;
+        .ok_or_else(|| {
+            raw_derivation_error(RawEvidenceDerivationError::RawEvidenceCompletionMissing)
+        })?;
     if header_len > end {
         return Err(raw_derivation_error(
-            "raw evidence header exceeds block section",
+            RawEvidenceDerivationError::RawEvidenceHeaderExceedsBlocks,
         ));
     }
     let mut offset = header_len;
@@ -1207,17 +1291,19 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
     while offset < end {
         let header_end = offset
             .checked_add(RAW_RECORD_HEADER_BYTES)
-            .ok_or_else(|| raw_derivation_error("raw evidence record offset overflows"))?;
+            .ok_or_else(|| {
+                raw_derivation_error(RawEvidenceDerivationError::RawEvidenceRecordOffsetOverflow)
+            })?;
         if header_end > end {
             return Err(raw_derivation_error(
-                "raw evidence record header is truncated",
+                RawEvidenceDerivationError::RawEvidenceRecordHeaderTruncated,
             ));
         }
         let record_header = match bytes.get(offset..header_end) {
             Some(value) => value,
             None => {
                 return Err(raw_derivation_error(
-                    "raw evidence record header is missing",
+                    RawEvidenceDerivationError::RawEvidenceRecordHeaderMissing,
                 ));
             }
         };
@@ -1225,7 +1311,7 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
             Some(value) => value,
             None => {
                 return Err(raw_derivation_error(
-                    "raw evidence record header is truncated",
+                    RawEvidenceDerivationError::RawEvidenceRecordHeaderTruncated,
                 ));
             }
         };
@@ -1233,7 +1319,7 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
             Some(value) => value,
             None => {
                 return Err(raw_derivation_error(
-                    "raw evidence record header is truncated",
+                    RawEvidenceDerivationError::RawEvidenceRecordHeaderTruncated,
                 ));
             }
         };
@@ -1241,20 +1327,20 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
             Some(value) => value,
             None => {
                 return Err(raw_derivation_error(
-                    "raw evidence record header is truncated",
+                    RawEvidenceDerivationError::RawEvidenceRecordHeaderTruncated,
                 ));
             }
         };
         if flags != 0 {
             return Err(raw_derivation_error(
-                "raw evidence record flags are nonzero",
+                RawEvidenceDerivationError::RawEvidenceRecordFlagsNonzero,
             ));
         }
         let body_len = match read_u32_le(record_header, 8) {
             Some(value) => value as usize,
             None => {
                 return Err(raw_derivation_error(
-                    "raw evidence record header is truncated",
+                    RawEvidenceDerivationError::RawEvidenceRecordHeaderTruncated,
                 ));
             }
         };
@@ -1262,89 +1348,135 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
             Some(value) => value,
             None => {
                 return Err(raw_derivation_error(
-                    "raw evidence record header is truncated",
+                    RawEvidenceDerivationError::RawEvidenceRecordHeaderTruncated,
                 ));
             }
         };
         let body_start = header_end;
-        let body_end = body_start
-            .checked_add(body_len)
-            .ok_or_else(|| raw_derivation_error("raw evidence record body length overflows"))?;
+        let body_end = body_start.checked_add(body_len).ok_or_else(|| {
+            raw_derivation_error(RawEvidenceDerivationError::RawEvidenceBodyLengthOverflow)
+        })?;
         let trailer_end = body_end
             .checked_add(RAW_RECORD_TRAILER_BYTES)
-            .ok_or_else(|| raw_derivation_error("raw evidence record trailer length overflows"))?;
+            .ok_or_else(|| {
+                raw_derivation_error(RawEvidenceDerivationError::RawEvidenceTrailerLengthOverflow)
+            })?;
         if trailer_end > end {
             return Err(raw_derivation_error(
-                "raw evidence record body is truncated",
+                RawEvidenceDerivationError::RawEvidenceRecordBodyTruncated,
             ));
         }
         let body = match bytes.get(body_start..body_end) {
             Some(value) => value,
-            None => return Err(raw_derivation_error("raw evidence record body is missing")),
+            None => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawEvidenceRecordBodyMissing,
+                ));
+            }
         };
         let trailer = match bytes.get(body_end..trailer_end) {
             Some(value) => value,
             None => {
                 return Err(raw_derivation_error(
-                    "raw evidence record trailer is missing",
+                    RawEvidenceDerivationError::RawEvidenceRecordTrailerMissing,
                 ));
             }
         };
         if trailer != &RAW_RECORD_TRAILER_MAGIC[..] {
-            return Err(raw_derivation_error("raw evidence record trailer mismatch"));
+            return Err(raw_derivation_error(
+                RawEvidenceDerivationError::RawEvidenceRecordTrailerMismatch,
+            ));
         }
         if record_magic == &RAW_BLOCK_MAGIC[..] && kind == RAW_RECORD_KIND_BLOCK {
             if body.len() < RAW_BLOCK_BODY_BYTES {
-                return Err(raw_derivation_error("raw block body is truncated"));
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawBlockBodyTruncated,
+                ));
             }
             let mut crc = Crc32::new();
             crc.update(body);
             if crc.finish() != stored_crc {
-                return Err(raw_derivation_error("raw block checksum mismatch"));
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawBlockChecksumMismatch,
+                ));
             }
             let sequence = match read_u64_le(body, 0) {
                 Some(value) => value,
-                None => return Err(raw_derivation_error("raw block sequence is missing")),
+                None => {
+                    return Err(raw_derivation_error(
+                        RawEvidenceDerivationError::RawBlockSequenceMissing,
+                    ));
+                }
             };
             let receipt_unix_ns = match read_u64_le(body, 8) {
                 Some(value) => value,
-                None => return Err(raw_derivation_error("raw block receipt time is missing")),
+                None => {
+                    return Err(raw_derivation_error(
+                        RawEvidenceDerivationError::RawBlockReceiptTimeMissing,
+                    ));
+                }
             };
             let receipt_monotonic_ns = match read_u64_le(body, 16) {
                 Some(value) => value,
-                None => return Err(raw_derivation_error("raw block monotonic time is missing")),
+                None => {
+                    return Err(raw_derivation_error(
+                        RawEvidenceDerivationError::RawBlockMonotonicTimeMissing,
+                    ));
+                }
             };
             let payload_len = match read_u32_le(body, 24) {
                 Some(value) => value as usize,
-                None => return Err(raw_derivation_error("raw block payload length is missing")),
+                None => {
+                    return Err(raw_derivation_error(
+                        RawEvidenceDerivationError::RawBlockPayloadLengthMissing,
+                    ));
+                }
             };
             let reserved = match read_u32_le(body, 28) {
                 Some(value) => value,
-                None => return Err(raw_derivation_error("raw block reserved field is missing")),
+                None => {
+                    return Err(raw_derivation_error(
+                        RawEvidenceDerivationError::RawBlockReservedMissing,
+                    ));
+                }
             };
             if reserved != 0 || payload_len != body.len().saturating_sub(RAW_BLOCK_BODY_BYTES) {
-                return Err(raw_derivation_error("raw block metadata is invalid"));
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawBlockMetadataInvalid,
+                ));
             }
             if sequence != expected_sequence {
-                return Err(raw_derivation_error("raw block sequence mismatch"));
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawBlockSequenceMismatch,
+                ));
             }
             if receipt_unix_ns == 0 {
-                return Err(raw_derivation_error("raw block receipt time is zero"));
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawBlockReceiptTimeZero,
+                ));
             }
             if let Some(previous) = last_monotonic_ns
                 && receipt_monotonic_ns < previous
             {
-                return Err(raw_derivation_error("raw block receipt time regressed"));
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawBlockReceiptTimeRegressed,
+                ));
             }
             let payload = match body.get(RAW_BLOCK_BODY_BYTES..) {
                 Some(value) => value,
-                None => return Err(raw_derivation_error("raw block payload is missing")),
+                None => {
+                    return Err(raw_derivation_error(
+                        RawEvidenceDerivationError::RawBlockPayloadMissing,
+                    ));
+                }
             };
             let decoded = decode_raw_block_payload(payload)?;
             if let Some(previous) = last_sensor_clock_us
                 && decoded.sensor_clock_us < previous
             {
-                return Err(raw_derivation_error("raw block sensor clock regressed"));
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawBlockSensorClockRegressed,
+                ));
             }
             last_monotonic_ns = Some(receipt_monotonic_ns);
             last_sensor_clock_us = Some(decoded.sensor_clock_us);
@@ -1360,18 +1492,20 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
             let mut crc = Crc32::new();
             crc.update(body);
             if crc.finish() != stored_crc {
-                return Err(raw_derivation_error("raw attachment checksum mismatch"));
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::RawAttachmentChecksumMismatch,
+                ));
             }
         } else {
             return Err(raw_derivation_error(
-                "raw evidence record kind is unsupported",
+                RawEvidenceDerivationError::RawRecordKindUnsupported,
             ));
         }
         offset = trailer_end;
     }
     if offset != end {
         return Err(raw_derivation_error(
-            "raw evidence block section has trailing bytes",
+            RawEvidenceDerivationError::RawEvidenceBlockTrailingBytes,
         ));
     }
     Ok(blocks)
@@ -1387,23 +1521,31 @@ fn parse_piezo_spool_for_derivation(
             Some(value) => value as usize,
             None => {
                 return Err(raw_derivation_error(
-                    "piezo spool record header is truncated",
+                    RawEvidenceDerivationError::PiezoSpoolHeaderTruncated,
                 ));
             }
         };
-        let payload_start = offset
-            .checked_add(4)
-            .ok_or_else(|| raw_derivation_error("piezo spool offset overflows"))?;
-        let payload_end = payload_start
-            .checked_add(length)
-            .ok_or_else(|| raw_derivation_error("piezo spool payload length overflows"))?;
+        let payload_start = offset.checked_add(4).ok_or_else(|| {
+            raw_derivation_error(RawEvidenceDerivationError::PiezoSpoolOffsetOverflow)
+        })?;
+        let payload_end = payload_start.checked_add(length).ok_or_else(|| {
+            raw_derivation_error(RawEvidenceDerivationError::PiezoSpoolPayloadLengthOverflow)
+        })?;
         let payload = match bytes.get(payload_start..payload_end) {
             Some(value) => value,
-            None => return Err(raw_derivation_error("piezo spool payload is truncated")),
+            None => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::PiezoSpoolPayloadTruncated,
+                ));
+            }
         };
         let batch = match decode_piezo_batch(payload) {
             Ok(value) => value,
-            Err(_) => return Err(raw_derivation_error("piezo spool payload is invalid")),
+            Err(_) => {
+                return Err(raw_derivation_error(
+                    RawEvidenceDerivationError::PiezoSpoolPayloadInvalid,
+                ));
+            }
         };
         let samples = batch.samples.len() as u64;
         let log_time_unix_ns = EPOCH_UNIX_BASE_NS.saturating_add(
@@ -1438,7 +1580,7 @@ fn build_derived_mcap(
                     Ok(record) => record,
                     Err(_) => {
                         return Err(raw_derivation_error(
-                            "derived MCAP event record could not be encoded",
+                            RawEvidenceDerivationError::DerivedMcapEventEncode,
                         ));
                     }
                 };
@@ -1452,7 +1594,7 @@ fn build_derived_mcap(
                     Ok(record) => record,
                     Err(_) => {
                         return Err(raw_derivation_error(
-                            "derived MCAP trigger record could not be encoded",
+                            RawEvidenceDerivationError::DerivedMcapTriggerEncode,
                         ));
                     }
                 };
@@ -1472,7 +1614,7 @@ fn build_derived_mcap(
             Ok(value) => value,
             Err(_) => {
                 return Err(raw_derivation_error(
-                    "derived MCAP piezo record could not be encoded",
+                    RawEvidenceDerivationError::DerivedMcapPiezoEncode,
                 ));
             }
         };
@@ -1499,7 +1641,12 @@ fn write_derived_mcap(
 ) -> Result<(), RecordingStorageError> {
     let (mut reservation, handle) = match DerivedMcapReservation::reserve(vfs, destination) {
         Ok(value) => value,
-        Err(error) => return Err(storage_failure("derive_mcap_from_raw", error)),
+        Err(error) => {
+            return Err(storage_failure(
+                RecordingStorageOperation::DeriveMcapFromRaw,
+                error,
+            ));
+        }
     };
     let write_result = vfs.write_all(handle, bytes);
     let flush_result = if write_result.is_ok() {
@@ -1524,28 +1671,31 @@ fn write_derived_mcap(
         },
     };
     if let Some(error) = first_error {
-        let primary = RecordingStorageError::new("derive_mcap_from_raw", error.to_string());
+        let primary = storage_engine_failure(RecordingStorageOperation::DeriveMcapFromRaw, error);
         return match reservation.release(vfs) {
             Ok(()) => Err(primary),
             Err(cleanup_error) => Err(recording_storage_cleanup_failure(primary, cleanup_error)),
         };
     }
     if let Err(error) = validate_mcap_path(vfs, destination) {
-        let primary = storage_failure("derive_mcap_from_raw", error);
+        let primary = storage_failure(RecordingStorageOperation::DeriveMcapFromRaw, error);
         return match reservation.release(vfs) {
             Ok(()) => Err(primary),
             Err(cleanup_error) => Err(recording_storage_cleanup_failure(primary, cleanup_error)),
         };
     }
     if let Err(error) = reservation.commit(vfs) {
-        let primary = storage_failure("derive_mcap_from_raw", error);
+        let primary = storage_failure(RecordingStorageOperation::DeriveMcapFromRaw, error);
         return match reservation.release(vfs) {
             Ok(()) => Err(primary),
             Err(cleanup_error) => Err(recording_storage_cleanup_failure(primary, cleanup_error)),
         };
     }
     if let Err(error) = reservation.release(vfs) {
-        return Err(storage_failure("derive_mcap_from_raw", error));
+        return Err(storage_failure(
+            RecordingStorageOperation::DeriveMcapFromRaw,
+            error,
+        ));
     }
     Ok(())
 }
@@ -1558,14 +1708,7 @@ impl VfsRecordingStorage {
             next_handle: 1,
             recordings: BTreeMap::new(),
             spool_samples: 0,
-            cleanup_failure: None,
         })
-    }
-
-    fn latch_cleanup_failure(&mut self, error: RecordingStorageError) {
-        if self.cleanup_failure.is_none() {
-            self.cleanup_failure = Some(error);
-        }
     }
 
     fn inject_vfs_fault(
@@ -1617,12 +1760,6 @@ impl VfsRecordingStorage {
                 code: 251,
                 source: SimulationCause::StorageInvariant(source),
             })?;
-        if let Some(error) = &self.cleanup_failure {
-            return Err(SimulationError::InvariantSource {
-                code: 254,
-                source: SimulationCause::RecordingStorage(error.clone()),
-            });
-        }
         let Some((_, record)) = self.recordings.iter().next() else {
             return Ok(());
         };
@@ -1671,43 +1808,56 @@ impl VfsRecordingStorage {
     ) -> Result<McapStorageReceipt, RecordingStorageError> {
         if completed_unix_ns == 0 {
             return Err(raw_derivation_error(
-                "derived MCAP completion timestamp is zero",
+                RawEvidenceDerivationError::CompletionTimestampZero,
             ));
         }
         let (recording_path, raw_path) = match self.recordings.get(&handle.raw()) {
             Some(record) => {
                 if record.mcap.is_some() {
                     return Err(raw_derivation_error(
-                        "derived MCAP was still open before raw derivation",
+                        RawEvidenceDerivationError::McapStillOpen,
                     ));
                 }
                 (record.recording_path.clone(), record.raw_path.clone())
             }
-            None => return Err(raw_derivation_error("unknown recording storage handle")),
+            None => {
+                return Err(RecordingStorageError::new(
+                    RecordingStorageOperation::DeriveMcapFromRaw,
+                    RecordingStorageFailure::UnknownHandle { handle },
+                ));
+            }
         };
         if let Err(error) = validate_raw_path(&self.vfs, &raw_path) {
-            return Err(storage_failure("derive_mcap_from_raw", error));
+            return Err(storage_failure(
+                RecordingStorageOperation::DeriveMcapFromRaw,
+                error,
+            ));
         }
         let raw_bytes = match self.vfs.file_bytes(&raw_path) {
             Ok(bytes) => bytes.to_vec(),
             Err(error) => {
-                return Err(RecordingStorageError::new(
-                    "derive_mcap_from_raw",
-                    error.to_string(),
+                return Err(storage_engine_failure(
+                    RecordingStorageOperation::DeriveMcapFromRaw,
+                    error,
                 ));
             }
         };
         let blocks = parse_raw_evidence(&raw_bytes)?;
         let piezo_path = match piezo_spool_path(&recording_path) {
             Ok(path) => path,
-            Err(error) => return Err(storage_failure("derive_mcap_from_raw", error)),
+            Err(error) => {
+                return Err(storage_failure(
+                    RecordingStorageOperation::DeriveMcapFromRaw,
+                    error,
+                ));
+            }
         };
         let piezo_bytes = match self.vfs.file_bytes(&piezo_path) {
             Ok(bytes) => bytes.to_vec(),
             Err(error) => {
-                return Err(RecordingStorageError::new(
-                    "derive_mcap_from_raw",
-                    error.to_string(),
+                return Err(storage_engine_failure(
+                    RecordingStorageOperation::DeriveMcapFromRaw,
+                    error,
                 ));
             }
         };
@@ -1721,7 +1871,12 @@ impl VfsRecordingStorage {
                 record.mcap_piezo = receipt.piezo_samples_written;
                 record.marked_incomplete = None;
             }
-            None => return Err(raw_derivation_error("unknown recording storage handle")),
+            None => {
+                return Err(RecordingStorageError::new(
+                    RecordingStorageOperation::DeriveMcapFromRaw,
+                    RecordingStorageFailure::UnknownHandle { handle },
+                ));
+            }
         }
         Ok(receipt)
     }
@@ -1732,15 +1887,26 @@ impl RecordingStorage for VfsRecordingStorage {
         &mut self,
         request: &RecordingStorageRequest,
     ) -> Result<RecordingStorageHandle, RecordingStorageError> {
-        let recording_path = parse_vfs_path(&request.recording_path, "create_recording")?;
+        let recording_path = parse_vfs_path(
+            &request.recording_path,
+            RecordingStorageOperation::CreateRecording,
+        )?;
         let raw_path = match crate::storage::raw_evidence_path(&recording_path) {
             Ok(path) => path,
-            Err(error) => return Err(storage_failure("create_recording", error)),
+            Err(error) => {
+                return Err(storage_failure(
+                    RecordingStorageOperation::CreateRecording,
+                    error,
+                ));
+            }
         };
         if request.raw_path != raw_path.as_str() {
             return Err(RecordingStorageError::new(
-                "create_recording",
-                "raw path does not match recording destination",
+                RecordingStorageOperation::CreateRecording,
+                RecordingStorageFailure::RawPathMismatch {
+                    expected: raw_path.as_str().to_owned(),
+                    actual: request.raw_path.clone(),
+                },
             ));
         }
         let raw = match RawEvt3Recording::create(
@@ -1751,12 +1917,18 @@ impl RecordingStorage for VfsRecordingStorage {
             request.info.height,
         ) {
             Ok(raw) => raw,
-            Err(error) => return Err(storage_failure("create_recording", error)),
+            Err(error) => {
+                return Err(storage_failure(
+                    RecordingStorageOperation::CreateRecording,
+                    error,
+                ));
+            }
         };
         let mcap = match McapRecording::create(&mut self.vfs, &recording_path) {
             Ok(mcap) => mcap,
             Err(error) => {
-                let primary = storage_failure("create_recording", error);
+                let primary =
+                    storage_failure(RecordingStorageOperation::CreateRecording, error);
                 return match raw.finish(&mut self.vfs, 0) {
                     Ok(_) => Err(primary),
                     Err(cleanup_error)
@@ -1802,11 +1974,15 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = stored_recording_mut(recordings, handle, "admit_raw_block")?;
+        let record = stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::AdmitRawBlock,
+        )?;
         let Some(raw) = record.raw.as_mut() else {
             return Err(RecordingStorageError::new(
-                "admit_raw_block",
-                "raw recording was already finalized",
+                RecordingStorageOperation::AdmitRawBlock,
+                RecordingStorageFailure::RawRecordingFinalized,
             ));
         };
         let result = raw.admit_block(vfs, receipt.unix_ns, receipt.monotonic_ns, bytes);
@@ -1818,7 +1994,10 @@ impl RecordingStorage for VfsRecordingStorage {
                     record.raw_bytes_written.saturating_add(bytes.len() as u64);
                 Ok(())
             }
-            Err(error) => Err(storage_failure("admit_raw_block", error)),
+            Err(error) => Err(storage_failure(
+                RecordingStorageOperation::AdmitRawBlock,
+                error,
+            )),
         }
     }
 
@@ -1831,7 +2010,11 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = match stored_recording_mut(recordings, handle, "finish_raw") {
+        let record = match stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::FinishRaw,
+        ) {
             Ok(record) => record,
             Err(error) => {
                 return RawStorageReceipt {
@@ -1839,7 +2022,7 @@ impl RecordingStorage for VfsRecordingStorage {
                     blocks_admitted: 0,
                     blocks_written: 0,
                     bytes_written: 0,
-                    failure: Some(error.to_string()),
+                    failure: Some(error),
                 };
             }
         };
@@ -1849,14 +2032,22 @@ impl RecordingStorage for VfsRecordingStorage {
                 blocks_admitted: record.raw_blocks_admitted,
                 blocks_written: record.raw_blocks_written,
                 bytes_written: record.raw_bytes_written,
-                failure: Some("raw recording was already finalized".to_owned()),
+                failure: Some(RecordingStorageError::new(
+                    RecordingStorageOperation::FinishRaw,
+                    RecordingStorageFailure::RawRecordingFinalized,
+                )),
             };
         };
         let result = raw.finish(vfs, completed_unix_ns);
-        if abort.is_some() {
+        if let Some(abort_reason) = abort {
             let failure = match result {
-                Ok(_) => "raw recording aborted".to_owned(),
-                Err(error) => error.to_string(),
+                Ok(_) => RecordingStorageError::new(
+                    RecordingStorageOperation::FinishRaw,
+                    RecordingStorageFailure::RawRecordingAborted {
+                        abort: abort_reason,
+                    },
+                ),
+                Err(error) => storage_failure(RecordingStorageOperation::FinishRaw, error),
             };
             return RawStorageReceipt {
                 complete: false,
@@ -1883,7 +2074,10 @@ impl RecordingStorage for VfsRecordingStorage {
                 blocks_admitted: record.raw_blocks_admitted,
                 blocks_written: record.raw_blocks_written,
                 bytes_written: record.raw_bytes_written,
-                failure: Some(error.to_string()),
+                failure: Some(storage_failure(
+                    RecordingStorageOperation::FinishRaw,
+                    error,
+                )),
             },
         }
     }
@@ -1897,7 +2091,11 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = stored_recording_mut(recordings, handle, "submit_mcap_batch")?;
+        let record = stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::SubmitMcapBatch,
+        )?;
         if !batch.events.is_empty() {
             let payload = encode_native_events(&batch.events);
             let append = match record.mcap.as_mut() {
@@ -1906,8 +2104,8 @@ impl RecordingStorage for VfsRecordingStorage {
                 }
                 None => {
                     return Err(RecordingStorageError::new(
-                        "submit_mcap_batch",
-                        "derived MCAP was not opened",
+                        RecordingStorageOperation::SubmitMcapBatch,
+                        RecordingStorageFailure::McapNotOpen,
                     ));
                 }
             };
@@ -1916,7 +2114,12 @@ impl RecordingStorage for VfsRecordingStorage {
                     record.mcap_events =
                         record.mcap_events.saturating_add(batch.events.len() as u64);
                 }
-                Err(error) => return Err(storage_failure("submit_mcap_batch", error)),
+                Err(error) => {
+                    return Err(storage_failure(
+                        RecordingStorageOperation::SubmitMcapBatch,
+                        error,
+                    ));
+                }
             }
         }
         if !batch.triggers.is_empty() {
@@ -1927,8 +2130,8 @@ impl RecordingStorage for VfsRecordingStorage {
                 }
                 None => {
                     return Err(RecordingStorageError::new(
-                        "submit_mcap_batch",
-                        "derived MCAP was not opened",
+                        RecordingStorageOperation::SubmitMcapBatch,
+                        RecordingStorageFailure::McapNotOpen,
                     ));
                 }
             };
@@ -1938,7 +2141,12 @@ impl RecordingStorage for VfsRecordingStorage {
                         .mcap_triggers
                         .saturating_add(batch.triggers.len() as u64);
                 }
-                Err(error) => return Err(storage_failure("submit_mcap_batch", error)),
+                Err(error) => {
+                    return Err(storage_failure(
+                        RecordingStorageOperation::SubmitMcapBatch,
+                        error,
+                    ));
+                }
             }
         }
         Ok(())
@@ -1957,21 +2165,25 @@ impl RecordingStorage for VfsRecordingStorage {
             Ok(payload) => payload,
             Err(error) => {
                 return Err(RecordingStorageError::new(
-                    "submit_mcap_piezo",
-                    error.to_string(),
+                    RecordingStorageOperation::SubmitMcapPiezo,
+                    RecordingStorageFailure::PiezoEncoding { source: error },
                 ));
             }
         };
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = stored_recording_mut(recordings, handle, "submit_mcap_piezo")?;
+        let record = stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::SubmitMcapPiezo,
+        )?;
         let append = match record.mcap.as_mut() {
             Some(mcap) => mcap.append_record(vfs, McapChannel::Piezo, log_time_unix_ns, &payload),
             None => {
                 return Err(RecordingStorageError::new(
-                    "submit_mcap_piezo",
-                    "derived MCAP was not opened",
+                    RecordingStorageOperation::SubmitMcapPiezo,
+                    RecordingStorageFailure::McapNotOpen,
                 ));
             }
         };
@@ -1980,14 +2192,25 @@ impl RecordingStorage for VfsRecordingStorage {
                 record.mcap_piezo = record.mcap_piezo.saturating_add(batch.samples.len() as u64);
                 Ok(())
             }
-            Err(error) => Err(storage_failure("submit_mcap_piezo", error)),
+            Err(error) => Err(storage_failure(
+                RecordingStorageOperation::SubmitMcapPiezo,
+                error,
+            )),
         }
     }
 
-    fn mark_mcap_incomplete(&mut self, handle: RecordingStorageHandle, reason: &str) {
-        if let Some(record) = self.recordings.get_mut(&handle.raw()) {
-            record.marked_incomplete = Some(reason.to_owned());
-        }
+    fn mark_mcap_incomplete(
+        &mut self,
+        handle: RecordingStorageHandle,
+        reason: &str,
+    ) -> Result<(), RecordingStorageError> {
+        let record = stored_recording_mut(
+            &mut self.recordings,
+            handle,
+            RecordingStorageOperation::MarkMcapIncomplete,
+        )?;
+        record.marked_incomplete = Some(reason.to_owned());
+        Ok(())
     }
 
     fn abandon_mcap(
@@ -1998,13 +2221,20 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = stored_recording_mut(recordings, handle, "abandon_mcap")?;
+        let record = stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::AbandonMcap,
+        )?;
         let Some(mcap) = record.mcap.take() else {
             return Ok(());
         };
         match mcap.discard(vfs) {
             Ok(()) => Ok(()),
-            Err(error) => Err(storage_failure("abandon_mcap", error)),
+            Err(error) => Err(storage_failure(
+                RecordingStorageOperation::AbandonMcap,
+                error,
+            )),
         }
     }
 
@@ -2016,19 +2246,23 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = stored_recording_mut(recordings, handle, "finish_mcap")?;
-        if record.marked_incomplete.is_some() {
+        let record = stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::FinishMcap,
+        )?;
+        if let Some(reason) = record.marked_incomplete.clone() {
             return Err(RecordingStorageError::new(
-                "finish_mcap",
-                "derived MCAP was marked incomplete",
+                RecordingStorageOperation::FinishMcap,
+                RecordingStorageFailure::McapMarkedIncomplete { reason },
             ));
         }
         let result = match record.mcap.as_mut() {
             Some(mcap) => mcap.finalize(vfs, completed_unix_ns),
             None => {
                 return Err(RecordingStorageError::new(
-                    "finish_mcap",
-                    "derived MCAP was not opened",
+                    RecordingStorageOperation::FinishMcap,
+                    RecordingStorageFailure::McapNotOpen,
                 ));
             }
         };
@@ -2039,7 +2273,10 @@ impl RecordingStorage for VfsRecordingStorage {
                 piezo_samples_written: record.mcap_piezo,
                 bytes_written: receipt.bytes_written,
             }),
-            Err(error) => Err(storage_failure("finish_mcap", error)),
+            Err(error) => Err(storage_failure(
+                RecordingStorageOperation::FinishMcap,
+                error,
+            )),
         }
     }
 
@@ -2050,13 +2287,22 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = stored_recording_mut(recordings, handle, "open_piezo_spool")?;
+        let record = stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::OpenPiezoSpool,
+        )?;
         if record.piezo.is_some() {
             return Ok(());
         }
         let writer = match PiezoSpoolWriter::create_new(vfs, &record.recording_path) {
             Ok(writer) => writer,
-            Err(error) => return Err(storage_failure("open_piezo_spool", error)),
+            Err(error) => {
+                return Err(storage_failure(
+                    RecordingStorageOperation::OpenPiezoSpool,
+                    error,
+                ));
+            }
         };
         record.piezo = Some(writer);
         Ok(())
@@ -2082,13 +2328,17 @@ impl RecordingStorage for VfsRecordingStorage {
             spool_samples,
             ..
         } = self;
-        let record = stored_recording_mut(recordings, handle, "append_piezo_spool")?;
+        let record = stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::AppendPiezoSpool,
+        )?;
         let append = match record.piezo.as_mut() {
             Some(writer) => writer.append_batch(vfs, &samples),
             None => {
                 return Err(RecordingStorageError::new(
-                    "append_piezo_spool",
-                    "piezo spool was not opened",
+                    RecordingStorageOperation::AppendPiezoSpool,
+                    RecordingStorageFailure::PiezoSpoolNotOpen,
                 ));
             }
         };
@@ -2097,7 +2347,10 @@ impl RecordingStorage for VfsRecordingStorage {
                 *spool_samples = (*spool_samples).saturating_add(batch.samples.len() as u64);
                 Ok(())
             }
-            Err(error) => Err(storage_failure("append_piezo_spool", error)),
+            Err(error) => Err(storage_failure(
+                RecordingStorageOperation::AppendPiezoSpool,
+                error,
+            )),
         }
     }
 
@@ -2108,62 +2361,63 @@ impl RecordingStorage for VfsRecordingStorage {
         let Self {
             vfs, recordings, ..
         } = self;
-        let record = stored_recording_mut(recordings, handle, "finish_piezo_spool")?;
+        let record = stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::FinishPiezoSpool,
+        )?;
         let Some(writer) = record.piezo.take() else {
             return Err(RecordingStorageError::new(
-                "finish_piezo_spool",
-                "piezo spool was not opened",
+                RecordingStorageOperation::FinishPiezoSpool,
+                RecordingStorageFailure::PiezoSpoolNotOpen,
             ));
         };
         match writer.finish(vfs) {
             Ok(_) => Ok(()),
-            Err(error) => Err(storage_failure("finish_piezo_spool", error)),
+            Err(error) => Err(storage_failure(
+                RecordingStorageOperation::FinishPiezoSpool,
+                error,
+            )),
         }
     }
 
-    fn preserve_piezo_spool(&mut self, handle: RecordingStorageHandle) {
+    fn preserve_piezo_spool(
+        &mut self,
+        handle: RecordingStorageHandle,
+    ) -> Result<(), RecordingStorageError> {
         let Self {
-            vfs,
-            recordings,
-            cleanup_failure,
-            ..
+            vfs, recordings, ..
         } = self;
-        let result = match stored_recording_mut(recordings, handle, "preserve_piezo_spool") {
-            Ok(record) => match record.piezo.take() {
-                Some(writer) => writer
-                    .preserve(vfs)
-                    .map_err(|error| storage_failure("preserve_piezo_spool", error)),
-                None => Ok(()),
-            },
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result
-            && cleanup_failure.is_none()
-        {
-            *cleanup_failure = Some(error);
+        let record = stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::PreservePiezoSpool,
+        )?;
+        match record.piezo.take() {
+            Some(writer) => writer.preserve(vfs).map_err(|error| {
+                storage_failure(RecordingStorageOperation::PreservePiezoSpool, error)
+            }),
+            None => Ok(()),
         }
     }
 
-    fn discard_piezo_spool(&mut self, handle: RecordingStorageHandle) {
+    fn discard_piezo_spool(
+        &mut self,
+        handle: RecordingStorageHandle,
+    ) -> Result<(), RecordingStorageError> {
         let Self {
-            vfs,
-            recordings,
-            cleanup_failure,
-            ..
+            vfs, recordings, ..
         } = self;
-        let result = match stored_recording_mut(recordings, handle, "discard_piezo_spool") {
-            Ok(record) => match record.piezo.take() {
-                Some(writer) => writer
-                    .discard(vfs)
-                    .map_err(|error| storage_failure("discard_piezo_spool", error)),
-                None => Ok(()),
-            },
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result
-            && cleanup_failure.is_none()
-        {
-            *cleanup_failure = Some(error);
+        let record = stored_recording_mut(
+            recordings,
+            handle,
+            RecordingStorageOperation::DiscardPiezoSpool,
+        )?;
+        match record.piezo.take() {
+            Some(writer) => writer.discard(vfs).map_err(|error| {
+                storage_failure(RecordingStorageOperation::DiscardPiezoSpool, error)
+            }),
+            None => Ok(()),
         }
     }
 
@@ -2175,25 +2429,30 @@ impl RecordingStorage for VfsRecordingStorage {
         self.derive_from_raw_artifacts(handle, completed_unix_ns)
     }
 
-    fn remove_piezo_spool(&mut self, recording_path: &str) {
-        let result = match parse_vfs_path(recording_path, "remove_piezo_spool") {
-            Ok(path) => crate::storage::remove_piezo_spool(&mut self.vfs, &path)
-                .map_err(|error| storage_failure("remove_piezo_spool", error)),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            self.latch_cleanup_failure(error);
-        }
+    fn remove_piezo_spool(&mut self, recording_path: &str) -> Result<(), RecordingStorageError> {
+        let path = parse_vfs_path(
+            recording_path,
+            RecordingStorageOperation::RemovePiezoSpool,
+        )?;
+        crate::storage::remove_piezo_spool(&mut self.vfs, &path).map_err(|error| {
+            storage_failure(RecordingStorageOperation::RemovePiezoSpool, error)
+        })
     }
 
     fn discard_incomplete_output(
         &mut self,
         recording_path: &str,
     ) -> Result<(), RecordingStorageError> {
-        let path = parse_vfs_path(recording_path, "discard_incomplete_output")?;
+        let path = parse_vfs_path(
+            recording_path,
+            RecordingStorageOperation::DiscardIncompleteOutput,
+        )?;
         match RecordingMarker::discard_incomplete_output(&mut self.vfs, &path) {
             Ok(()) => Ok(()),
-            Err(error) => Err(storage_failure("discard_incomplete_output", error)),
+            Err(error) => Err(storage_failure(
+                RecordingStorageOperation::DiscardIncompleteOutput,
+                error,
+            )),
         }
     }
 
@@ -4648,6 +4907,32 @@ impl AcquisitionSimulation {
         Ok(())
     }
 
+    fn note_storage_cleanup_failure(
+        &mut self,
+        context: &mut ScenarioContext<'_>,
+        channel: ChannelId,
+        category: FailureCategory,
+        error: &RecordingStorageError,
+    ) -> Result<(), SimulationError> {
+        let publish = {
+            let Some(core) = self.core.as_mut() else {
+                return Err(SimulationError::Invariant { code: 20 });
+            };
+            core.note_storage_cleanup_failure(channel, category, error)
+                .publish
+        };
+        if publish {
+            emit(
+                context,
+                AcquisitionTraceEvent::Channel {
+                    channel: channel_trace(channel),
+                    health: AcquisitionChannelHealth::Failed,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     fn step_finalize(
         &mut self,
         context: &mut ScenarioContext<'_>,
@@ -4669,8 +4954,18 @@ impl AcquisitionSimulation {
         )?;
         self.drain_recording(context, now_ns)?;
         let spool_finish = if self.piezo_spool_failed {
-            let storage = self.storage_mut()?;
-            storage.preserve_piezo_spool(handle);
+            let result = {
+                let storage = self.storage_mut()?;
+                storage.preserve_piezo_spool(handle)
+            };
+            if let Err(error) = result {
+                self.note_storage_cleanup_failure(
+                    context,
+                    ChannelId::PiezoSpool,
+                    FailureCategory::PiezoSpool,
+                    &error,
+                )?;
+            }
             Ok(())
         } else {
             let storage = self.storage_mut()?;
@@ -4717,7 +5012,7 @@ impl AcquisitionSimulation {
         let raw_blocks_admitted_receipt = raw_receipt.blocks_admitted;
         let raw_blocks_written_receipt = raw_receipt.blocks_written;
         let raw_bytes_written_receipt = raw_receipt.bytes_written;
-        let raw_failure = raw_receipt.failure.clone();
+        let raw_failure_message = raw_receipt.failure.as_ref().map(ToString::to_string);
         self.raw_blocks_final_written = raw_blocks_written_receipt;
         self.raw_bytes_final_written = raw_bytes_written_receipt;
         let now = MonoTime::from_nanoseconds(now_ns);
@@ -4733,7 +5028,7 @@ impl AcquisitionSimulation {
                     raw_bytes_written_receipt,
                     now,
                 )
-            } else if let Some(reason) = raw_failure.as_deref() {
+            } else if let Some(reason) = raw_failure_message.as_deref() {
                 RawRecordingCompletion::failed(
                     epoch,
                     raw_blocks_admitted_receipt,
@@ -4776,15 +5071,26 @@ impl AcquisitionSimulation {
         if derived_unavailable {
             self.derived_failed = true;
             let message = "derived MCAP unavailable";
+            let mut cleanup_errors = Vec::new();
             {
                 let storage = self.storage_mut()?;
-                storage.mark_mcap_incomplete(handle, message);
-                storage.abandon_mcap(handle, message).map_err(|source| {
-                    SimulationError::InvariantSource {
-                        code: 230,
-                        source: SimulationCause::RecordingStorage(source),
-                    }
-                })?;
+                if let Err(error) = storage.mark_mcap_incomplete(handle, message) {
+                    cleanup_errors.push((
+                        ChannelId::DerivedMcap,
+                        FailureCategory::RecordingDerivedOutput,
+                        error,
+                    ));
+                }
+                if let Err(error) = storage.abandon_mcap(handle, message) {
+                    cleanup_errors.push((
+                        ChannelId::DerivedMcap,
+                        FailureCategory::RecordingDerivedOutput,
+                        error,
+                    ));
+                }
+            }
+            for (channel, category, error) in cleanup_errors {
+                self.note_storage_cleanup_failure(context, channel, category, &error)?;
             }
             if raw_complete_receipt {
                 self.recover_derived_from_raw(context, epoch, handle, completed_unix_ns)?;
@@ -4838,15 +5144,28 @@ impl AcquisitionSimulation {
                             health: AcquisitionChannelHealth::Failed,
                         },
                     )?;
+                    let mut cleanup_errors = Vec::new();
                     {
                         let storage = self.storage_mut()?;
-                        storage.mark_mcap_incomplete(handle, &message);
-                        storage
-                            .abandon_mcap(handle, "derived MCAP finalization failed")
-                            .map_err(|source| SimulationError::InvariantSource {
-                                code: 231,
-                                source: SimulationCause::RecordingStorage(source),
-                            })?;
+                        if let Err(error) = storage.mark_mcap_incomplete(handle, &message) {
+                            cleanup_errors.push((
+                                ChannelId::DerivedMcap,
+                                FailureCategory::RecordingDerivedOutput,
+                                error,
+                            ));
+                        }
+                        if let Err(error) =
+                            storage.abandon_mcap(handle, "derived MCAP finalization failed")
+                        {
+                            cleanup_errors.push((
+                                ChannelId::DerivedMcap,
+                                FailureCategory::RecordingDerivedOutput,
+                                error,
+                            ));
+                        }
+                    }
+                    for (channel, category, error) in cleanup_errors {
+                        self.note_storage_cleanup_failure(context, channel, category, &error)?;
                     }
                     if raw_complete_receipt {
                         if fault == Some(AcquisitionFault::StorageMcapFinishFailure) {
@@ -5470,5 +5789,375 @@ impl Simulation for AcquisitionSimulation {
             });
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EPOCH_UNIX_BASE_NS, PIEZO_SPOOL_PATH, RAW_PATH, RECORDING_PATH, VfsRecordingStorage,
+        device_info, recording_storage_cleanup_failure, storage_failure,
+    };
+    use crate::storage::{
+        FaultOutcome, FinalizationError, FinalizationErrorKind, FinalizationStage, IoErrorClass,
+        PathError, StorageError, VfsOperation, VfsPath,
+    };
+    use native_acquisition::{
+        CameraModelId, RawEvidenceDerivationError, RawStorageAbort, RecordingStorage,
+        RecordingStorageError, RecordingStorageFailure, RecordingStorageHandle,
+        RecordingStorageOperation, RecordingStorageRequest,
+    };
+    use native_stream_types::NativeRecordingConfiguration;
+
+    fn storage_request(recording_path: &str, raw_path: &str) -> RecordingStorageRequest {
+        RecordingStorageRequest {
+            recording_path: recording_path.to_owned(),
+            raw_path: raw_path.to_owned(),
+            info: device_info(),
+            model: CameraModelId::new("prophesee_evk4"),
+            configuration: NativeRecordingConfiguration::default(),
+        }
+    }
+
+    fn finalization_source(
+        error: &RecordingStorageError,
+    ) -> Result<&FinalizationError, Box<dyn std::error::Error>> {
+        let source = error
+            .downcast_source::<FinalizationError>()
+            .ok_or_else(|| std::io::Error::other(format!("missing finalization source: {error}")))?;
+        Ok(source)
+    }
+
+    #[test]
+    fn recording_storage_reports_typed_cleanup_failures_and_source_chains()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut storage = VfsRecordingStorage::new()?;
+        let handle = storage.create_recording(&storage_request(RECORDING_PATH, RAW_PATH))?;
+
+        let invalid_path = storage
+            .remove_piezo_spool("a/../trial.mcap")
+            .expect_err("invalid spool path must fail");
+        assert_eq!(
+            invalid_path.operation(),
+            RecordingStorageOperation::RemovePiezoSpool
+        );
+        let RecordingStorageFailure::InvalidPath { path, source } = invalid_path.failure() else {
+            return Err(std::io::Error::other("expected typed invalid path failure").into());
+        };
+        assert_eq!(path, "a/../trial.mcap");
+        assert_eq!(source.downcast_ref::<PathError>(), Some(&PathError::ParentComponent));
+
+        let unknown_handle_error = storage
+            .mark_mcap_incomplete(RecordingStorageHandle::new(999), "missing")
+            .expect_err("unknown handle must fail");
+        assert_eq!(
+            unknown_handle_error.operation(),
+            RecordingStorageOperation::MarkMcapIncomplete
+        );
+        assert!(matches!(
+            unknown_handle_error.failure(),
+            RecordingStorageFailure::UnknownHandle { handle: missing }
+                if missing.raw() == 999
+        ));
+
+        storage.inject_vfs_fault(
+            VfsOperation::RemoveFile,
+            Some(PIEZO_SPOOL_PATH),
+            1,
+            FaultOutcome::IoError {
+                class: IoErrorClass::PermissionDenied,
+            },
+        )?;
+        let remove_error = storage
+            .remove_piezo_spool(RECORDING_PATH)
+            .expect_err("spool removal fault must be returned");
+        storage.clear_vfs_faults();
+        assert_eq!(
+            remove_error.operation(),
+            RecordingStorageOperation::RemovePiezoSpool
+        );
+        assert!(matches!(
+            remove_error.failure(),
+            RecordingStorageFailure::Finalization { .. }
+        ));
+        let finalization = finalization_source(&remove_error)?;
+        assert_eq!(finalization.stage, FinalizationStage::Cleanup);
+        assert!(matches!(
+            &finalization.cause,
+            Some(StorageError::Io {
+                operation: VfsOperation::RemoveFile,
+                class: IoErrorClass::PermissionDenied,
+                ..
+            })
+        ));
+
+        storage.mark_mcap_incomplete(handle, "derived MCAP failed")?;
+        let finish_error = storage
+            .finish_mcap(handle, EPOCH_UNIX_BASE_NS)
+            .expect_err("marked incomplete MCAP must fail");
+        assert_eq!(finish_error.operation(), RecordingStorageOperation::FinishMcap);
+        assert!(matches!(
+            finish_error.failure(),
+            RecordingStorageFailure::McapMarkedIncomplete { reason }
+                if reason == "derived MCAP failed"
+        ));
+
+        let derivation_error = storage
+            .derive_mcap_from_raw(handle, 0)
+            .expect_err("zero completion timestamp must fail");
+        assert_eq!(
+            derivation_error.operation(),
+            RecordingStorageOperation::DeriveMcapFromRaw
+        );
+        assert!(matches!(
+            derivation_error.failure(),
+            RecordingStorageFailure::RawDerivation {
+                source: RawEvidenceDerivationError::CompletionTimestampZero
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn piezo_spool_cleanup_methods_return_typed_failures_without_dropping_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut preserve_storage = VfsRecordingStorage::new()?;
+        let preserve_handle =
+            preserve_storage.create_recording(&storage_request(RECORDING_PATH, RAW_PATH))?;
+        preserve_storage.open_piezo_spool(preserve_handle)?;
+        preserve_storage.inject_vfs_fault(
+            VfsOperation::SyncFile,
+            Some(PIEZO_SPOOL_PATH),
+            1,
+            FaultOutcome::IoError {
+                class: IoErrorClass::PermissionDenied,
+            },
+        )?;
+        let preserve_error = preserve_storage
+            .preserve_piezo_spool(preserve_handle)
+            .expect_err("preserve sync fault must be returned");
+        preserve_storage.clear_vfs_faults();
+        assert_eq!(
+            preserve_error.operation(),
+            RecordingStorageOperation::PreservePiezoSpool
+        );
+        let preserve_finalization = finalization_source(&preserve_error)?;
+        assert_eq!(
+            preserve_finalization.stage,
+            FinalizationStage::SyncArtifact
+        );
+        assert!(matches!(
+            &preserve_finalization.cause,
+            Some(StorageError::Io {
+                operation: VfsOperation::SyncFile,
+                class: IoErrorClass::PermissionDenied,
+                ..
+            })
+        ));
+
+        let mut discard_storage = VfsRecordingStorage::new()?;
+        let discard_handle =
+            discard_storage.create_recording(&storage_request(RECORDING_PATH, RAW_PATH))?;
+        discard_storage.open_piezo_spool(discard_handle)?;
+        discard_storage.inject_vfs_fault(
+            VfsOperation::RemoveFile,
+            Some(PIEZO_SPOOL_PATH),
+            1,
+            FaultOutcome::IoError {
+                class: IoErrorClass::PermissionDenied,
+            },
+        )?;
+        let discard_error = discard_storage
+            .discard_piezo_spool(discard_handle)
+            .expect_err("discard removal fault must be returned");
+        discard_storage.clear_vfs_faults();
+        assert_eq!(
+            discard_error.operation(),
+            RecordingStorageOperation::DiscardPiezoSpool
+        );
+        let discard_finalization = finalization_source(&discard_error)?;
+        assert_eq!(discard_finalization.stage, FinalizationStage::Cleanup);
+        assert!(matches!(
+            &discard_finalization.cause,
+            Some(StorageError::Io {
+                operation: VfsOperation::RemoveFile,
+                class: IoErrorClass::PermissionDenied,
+                ..
+            })
+        ));
+        discard_storage.discard_piezo_spool(discard_handle)?;
+        let unknown_discard = discard_storage
+            .discard_piezo_spool(RecordingStorageHandle::new(404))
+            .expect_err("unknown handle must fail");
+        assert_eq!(
+            unknown_discard.operation(),
+            RecordingStorageOperation::DiscardPiezoSpool
+        );
+        assert!(matches!(
+            unknown_discard.failure(),
+            RecordingStorageFailure::UnknownHandle { handle: missing }
+                if missing.raw() == 404
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_failure_preserves_primary_and_cleanup_typed_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recording_path = VfsPath::parse(RECORDING_PATH)?;
+        let spool_path = VfsPath::parse(PIEZO_SPOOL_PATH)?;
+        let primary = storage_failure(
+            RecordingStorageOperation::DeriveMcapFromRaw,
+            FinalizationError::failure(
+                FinalizationStage::WriteArtifact,
+                FinalizationErrorKind::PreconditionFailed,
+            )
+            .with_destination(&recording_path),
+        );
+        let cleanup_error = FinalizationError::storage(
+            FinalizationStage::Cleanup,
+            StorageError::Io {
+                operation: VfsOperation::RemoveFile,
+                path: Some(spool_path),
+                class: IoErrorClass::PermissionDenied,
+            },
+        )
+        .with_destination(&recording_path);
+        let combined = recording_storage_cleanup_failure(primary, cleanup_error);
+        assert_eq!(
+            combined.operation(),
+            RecordingStorageOperation::DeriveMcapFromRaw
+        );
+        let RecordingStorageFailure::CleanupFailed {
+            primary,
+            cleanup,
+            cleanup_operation,
+        } = combined.failure()
+        else {
+            return Err(std::io::Error::other("expected cleanup failure").into());
+        };
+        assert_eq!(
+            *cleanup_operation,
+            RecordingStorageOperation::DeriveMcapFromRaw
+        );
+        let primary_finalization = match primary.as_ref() {
+            RecordingStorageFailure::Finalization { source } => source
+                .downcast_ref::<FinalizationError>()
+                .ok_or_else(|| std::io::Error::other("missing primary source"))?,
+            _ => return Err(std::io::Error::other("expected primary finalization").into()),
+        };
+        assert_eq!(primary_finalization.stage, FinalizationStage::WriteArtifact);
+        assert_eq!(
+            primary_finalization.kind,
+            FinalizationErrorKind::PreconditionFailed
+        );
+        let cleanup_finalization = match cleanup.as_ref() {
+            RecordingStorageFailure::Finalization { source } => source
+                .downcast_ref::<FinalizationError>()
+                .ok_or_else(|| std::io::Error::other("missing cleanup source"))?,
+            _ => return Err(std::io::Error::other("expected cleanup finalization").into()),
+        };
+        assert_eq!(cleanup_finalization.stage, FinalizationStage::Cleanup);
+        assert!(matches!(
+            &cleanup_finalization.cause,
+            Some(StorageError::Io {
+                operation: VfsOperation::RemoveFile,
+                class: IoErrorClass::PermissionDenied,
+                ..
+            })
+        ));
+        let text = combined.to_string();
+        assert!(text.contains("write_artifact"));
+        assert!(text.contains("cleanup failed"));
+        assert!(text.contains("remove_file"));
+        assert_eq!(
+            combined
+                .downcast_source::<FinalizationError>()
+                .map(|error| error.stage),
+            Some(FinalizationStage::WriteArtifact)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn raw_storage_receipts_return_typed_failures_and_preserve_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut storage = VfsRecordingStorage::new()?;
+        let missing = storage.finish_raw(
+            RecordingStorageHandle::new(555),
+            None,
+            EPOCH_UNIX_BASE_NS,
+        );
+        assert!(!missing.complete);
+        let missing_failure = missing
+            .failure
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("missing unknown-handle failure"))?;
+        assert_eq!(missing_failure.operation(), RecordingStorageOperation::FinishRaw);
+        assert!(matches!(
+            missing_failure.failure(),
+            RecordingStorageFailure::UnknownHandle { handle: missing }
+                if missing.raw() == 555
+        ));
+
+        let handle = storage.create_recording(&storage_request(RECORDING_PATH, RAW_PATH))?;
+        storage.inject_vfs_fault(
+            VfsOperation::SyncFile,
+            Some(RAW_PATH),
+            1,
+            FaultOutcome::IoError {
+                class: IoErrorClass::Uncategorized,
+            },
+        )?;
+        let failed = storage.finish_raw(handle, None, EPOCH_UNIX_BASE_NS);
+        storage.clear_vfs_faults();
+        assert!(!failed.complete);
+        let failure = failed
+            .failure
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("missing raw finalization failure"))?;
+        assert_eq!(failure.operation(), RecordingStorageOperation::FinishRaw);
+        let finalization = finalization_source(failure)?;
+        assert_eq!(finalization.stage, FinalizationStage::SyncArtifact);
+        assert!(matches!(
+            &finalization.cause,
+            Some(StorageError::Io {
+                operation: VfsOperation::SyncFile,
+                ..
+            })
+        ));
+        let repeated = storage.finish_raw(handle, None, EPOCH_UNIX_BASE_NS);
+        assert!(matches!(
+            repeated
+                .failure
+                .as_ref()
+                .map(|error| error.failure()),
+            Some(RecordingStorageFailure::RawRecordingFinalized)
+        ));
+
+        let mut abort_storage = VfsRecordingStorage::new()?;
+        let abort_handle =
+            abort_storage.create_recording(&storage_request(RECORDING_PATH, RAW_PATH))?;
+        let aborted = abort_storage.finish_raw(
+            abort_handle,
+            Some(RawStorageAbort::Operator),
+            EPOCH_UNIX_BASE_NS,
+        );
+        assert!(!aborted.complete);
+        let abort_failure = aborted
+            .failure
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("missing abort failure"))?;
+        assert_eq!(
+            abort_failure.operation(),
+            RecordingStorageOperation::FinishRaw
+        );
+        assert!(matches!(
+            abort_failure.failure(),
+            RecordingStorageFailure::RawRecordingAborted {
+                abort: RawStorageAbort::Operator
+            }
+        ));
+        Ok(())
     }
 }

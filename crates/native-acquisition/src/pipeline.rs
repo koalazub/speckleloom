@@ -7,7 +7,7 @@ use native_stream_types::{NativeBatch, NativeDriverHealth, NativeEvent, PiezoBat
 use crate::category::FailureCategory;
 use crate::hot_pixel::HotPixelRuntime;
 use crate::piezo::PiezoPhase;
-use crate::ports::CapturedBatch;
+use crate::ports::{CapturedBatch, RecordingStorageError};
 use crate::preview::{PreviewSettings, ReplaceLatestSlot};
 use crate::queue::{QueueError, RecordingQueueCore};
 use crate::recording::channel::{ChannelHealth, ChannelHealthState, ChannelId, ChannelRegistry};
@@ -1063,6 +1063,37 @@ impl AcquisitionCore {
         self.stats.note_derived_failure(failure);
     }
 
+    pub fn note_storage_cleanup_failure(
+        &mut self,
+        channel: ChannelId,
+        category: FailureCategory,
+        error: &RecordingStorageError,
+    ) -> ChannelFailureTransition {
+        let message = error.to_string();
+        let publish = !self.channels.is_failed(channel);
+        if publish {
+            self.channels
+                .latch_failure(channel, category, message.clone());
+            if self.stats.failure.is_none() {
+                self.stats.failure = Some(message.clone());
+            }
+            if channel == ChannelId::DerivedMcap
+                && self.stats.derived.failure.is_none()
+                && !self.stats.derived.is_complete()
+            {
+                self.stats
+                    .derived
+                    .live_unavailable(DerivedOutputFailure::recovery(message.clone()));
+            }
+        }
+        ChannelFailureTransition {
+            channel,
+            category,
+            message,
+            publish,
+        }
+    }
+
     pub fn note_preview_failure(&mut self, message: impl Into<String>) {
         self.channels
             .latch_failure(ChannelId::Preview, FailureCategory::PreviewUpdate, message);
@@ -1325,8 +1356,12 @@ mod tests {
         RecordingAdmissionError, RecordingBatchRoute, RecordingBatchSink, RecordingMembership,
         RerunActor, RerunCommand, RerunLifecycle, route_piezo_batch, route_recording_batch,
     };
+    use crate::FailureCategory;
     use crate::hot_pixel::HotPixelRuntime;
-    use crate::ports::CapturedBatch;
+    use crate::ports::{
+        CapturedBatch, RecordingStorageError, RecordingStorageFailure, RecordingStorageHandle,
+        RecordingStorageOperation, RecordingStorageSourceError,
+    };
     use crate::preview::PreviewSettings;
     use crate::queue::QueueError;
     use crate::recording::RecordEpoch;
@@ -1334,7 +1369,7 @@ mod tests {
     use crate::recording::channel::ChannelId;
     use crate::recording::mcap::DerivedOutputFailure;
     use crate::recording::mcap::DerivedOutputFailureKind;
-    use crate::recording::raw::RawFinalizeFailureKind;
+    use crate::recording::raw::{RawFinalizeFailureKind, RawTrialPhase};
     use crate::time::MonoTime;
     use native_stream_types::{
         EVK4_HOT_PIXEL_PROFILE, NativeEvent, NativeTrigger, PiezoBatch, PiezoSample,
@@ -1706,6 +1741,84 @@ mod tests {
         let raw_failure = core.stats().raw.failure().expect("raw failure recorded");
         assert_eq!(raw_failure.kind, RawFinalizeFailureKind::IncompleteEvidence);
         assert_eq!(raw_failure.message(), "raw EVT3 evidence is incomplete");
+    }
+
+    #[test]
+    fn storage_cleanup_failures_latch_independently_without_erasing_primary_or_raw() {
+        let runtime = HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Active(
+            EVK4_HOT_PIXEL_PROFILE,
+        ))
+        .expect("hot pixel runtime");
+        let mut core = AcquisitionCore::new(runtime, PreviewSettings::default());
+        let epoch = core
+            .begin_raw_recording("trial.mcap", "trial.evt3")
+            .expect("recording start");
+        core.note_derived_failure(DerivedOutputFailure::finish(
+            "primary mcap finish failed",
+        ));
+        assert!(core.runtime().is_requested());
+        assert!(core.runtime().raw_is_active());
+
+        let derived_cleanup = RecordingStorageError::new(
+            RecordingStorageOperation::MarkMcapIncomplete,
+            RecordingStorageFailure::UnknownHandle {
+                handle: RecordingStorageHandle::new(77),
+            },
+        );
+        let transition = core.note_storage_cleanup_failure(
+            ChannelId::DerivedMcap,
+            FailureCategory::RecordingDerivedOutput,
+            &derived_cleanup,
+        );
+        assert!(!transition.publish);
+        assert_eq!(
+            core.channels()
+                .failure(ChannelId::DerivedMcap)
+                .map(|failure| failure.message.as_str()),
+            Some("primary mcap finish failed")
+        );
+        assert_eq!(
+            core.stats().failure.as_deref(),
+            Some("primary mcap finish failed")
+        );
+
+        let piezo_cleanup = RecordingStorageError::new(
+            RecordingStorageOperation::PreservePiezoSpool,
+            RecordingStorageFailure::Finalization {
+                source: RecordingStorageSourceError::new(std::io::Error::other(
+                    "preserve cleanup failed",
+                )),
+            },
+        );
+        let piezo_message = piezo_cleanup.to_string();
+        let transition = core.note_storage_cleanup_failure(
+            ChannelId::PiezoSpool,
+            FailureCategory::PiezoSpool,
+            &piezo_cleanup,
+        );
+        assert!(transition.publish);
+        assert_eq!(
+            core.channels()
+                .failure(ChannelId::PiezoSpool)
+                .map(|failure| failure.message.as_str()),
+            Some(piezo_message.as_str())
+        );
+        assert_eq!(
+            core.channels()
+                .failure(ChannelId::PiezoSpool)
+                .map(|failure| failure.category),
+            Some(FailureCategory::PiezoSpool)
+        );
+        assert!(!core.channels().is_failed(ChannelId::RawEvidence));
+        assert_eq!(
+            core.channels()
+                .failure(ChannelId::DerivedMcap)
+                .map(|failure| failure.message.as_str()),
+            Some("primary mcap finish failed")
+        );
+        assert_eq!(core.stats().raw.phase(), RawTrialPhase::Active);
+        assert_eq!(core.runtime().active_raw_epoch(), Some(epoch));
+        assert!(core.runtime().is_requested());
     }
 
     #[test]
