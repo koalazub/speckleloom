@@ -646,6 +646,7 @@ pub(super) fn copy_recording_progress(
     recording.derived.live_progress(snapshot);
 }
 
+#[cfg(test)]
 pub(super) fn record_batch_stats(stats: &mut StreamStats, batch: &NativeBatch) {
     let event_count = batch.events.len() as u64;
     let mut positive = 0u64;
