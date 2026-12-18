@@ -418,8 +418,7 @@ fn correlate_configuration_snapshot<C: Clone + PartialEq>(
             && observation.acknowledged_request_id <= observation.request_id
             && match observation.kind {
                 CorrelationKind::Sensor => {
-                    session.request() == Some(observation.identity)
-                        || session.request().is_none()
+                    session.request() == Some(observation.identity) || session.request().is_none()
                 }
                 CorrelationKind::Display => session.pending() == Some(observation.identity),
             };
@@ -548,9 +547,9 @@ impl<C: Clone + PartialEq> ConfigurationControls<C> {
 
     pub fn pending_for_ui(&self, observation: &DeviceObservation) -> Option<ConfigurationRequest> {
         self.session.pending().or_else(|| {
-            observation
-                .pending_configuration_request
-                .map(|pending| ConfigurationRequest::new(pending.session_generation, pending.request_id))
+            observation.pending_configuration_request.map(|pending| {
+                ConfigurationRequest::new(pending.session_generation, pending.request_id)
+            })
         })
     }
 
@@ -584,13 +583,16 @@ impl<C: Clone + PartialEq> ConfigurationControls<C> {
         let Some(request) = self.session.submitted() else {
             return true;
         };
-        observation.configuration_state.as_ref().is_some_and(|state| {
-            state.session_generation == request.session_generation
-                && state.request_id == request.request_id
-                && state.request_id != 0
-                && state.acknowledged_request_id <= state.request_id
-                && result_returned(state)
-        })
+        observation
+            .configuration_state
+            .as_ref()
+            .is_some_and(|state| {
+                state.session_generation == request.session_generation
+                    && state.request_id == request.request_id
+                    && state.request_id != 0
+                    && state.acknowledged_request_id <= state.request_id
+                    && result_returned(state)
+            })
     }
 }
 
@@ -860,9 +862,7 @@ impl SensorConfigurationController {
                 .unwrap_or_else(|| "Camera disconnected before the configuration submission was confirmed. The last acknowledged configuration is retained.".into()),
             "Camera session ended while a submitted configuration remained unverified. The last acknowledged configuration is retained.".into(),
         );
-        if !interrupted
-            && let Some(error) = observation.configuration_error.as_ref()
-        {
+        if !interrupted && let Some(error) = observation.configuration_error.as_ref() {
             self.controls.session.set_error(error.clone());
         }
     }
@@ -1178,14 +1178,21 @@ impl SensorConfigurationController {
         })
     }
 
-    pub fn set_mask(&mut self, target: super::observation::EditTarget, text: &str) -> Result<(), DeviceControlsError> {
-        let mask = target.mask_kind().ok_or(DeviceControlsError::NotMaskField)?;
+    pub fn set_mask(
+        &mut self,
+        target: super::observation::EditTarget,
+        text: &str,
+    ) -> Result<(), DeviceControlsError> {
+        let mask = target
+            .mask_kind()
+            .ok_or(DeviceControlsError::NotMaskField)?;
         let mut candidate = self
             .controls
             .configuration()
             .cloned()
             .ok_or(DeviceControlsError::CameraConfigurationNotAvailable)?;
-        let words = super::observation::parse_mask_text(text, super::observation::mask_length(target))?;
+        let words =
+            super::observation::parse_mask_text(text, super::observation::mask_length(target))?;
         match mask {
             MaskKind::X => candidate.x_mask = words,
             MaskKind::Y => candidate.y_mask = words,
@@ -1362,8 +1369,7 @@ impl SensorConfigurationController {
         if let WriteAccess::Locked(reason) = observation.write_access() {
             return Err(DeviceControlsError::CameraSensorWritesUnavailable { reason });
         }
-        if self.controls.submitted_request().is_some()
-            && !self.may_submit_after_result(observation)
+        if self.controls.submitted_request().is_some() && !self.may_submit_after_result(observation)
         {
             return Err(DeviceControlsError::DriverCallReturnRequiredBeforeSubmit);
         }
@@ -1459,8 +1465,7 @@ impl SensorConfigurationController {
         if observation.pending_camera_reopen || self.pending_for_ui(observation).is_some() {
             return Err(DeviceControlsError::OutstandingConfigurationOperationBeforeReconnect);
         }
-        if self.controls.submitted_request().is_some()
-            && !self.may_submit_after_result(observation)
+        if self.controls.submitted_request().is_some() && !self.may_submit_after_result(observation)
         {
             return Err(DeviceControlsError::DriverCallReturnRequiredBeforeReconnect);
         }
@@ -1610,9 +1615,7 @@ impl DisplayControlsController {
                     .unwrap_or_else(|| "Capture session ended before the display request status was confirmed.".into()),
                 "Capture session ended while a submitted display request remained unverified. The last acknowledged settings are retained.".into(),
             );
-            if !interrupted
-                && let Some(error) = observation.configuration_error.as_ref()
-            {
+            if !interrupted && let Some(error) = observation.configuration_error.as_ref() {
                 self.controls.session.set_error(error.clone());
             }
             return;
@@ -1663,9 +1666,10 @@ impl DisplayControlsController {
     }
 
     pub fn may_submit_after_result(&self, observation: &DeviceObservation) -> bool {
-        self.controls.submitted_result_matches(observation, |state| {
-            state.apply_status == wire::ApplyStatus::DriverCallReturned
-        })
+        self.controls
+            .submitted_result_matches(observation, |state| {
+                state.apply_status == wire::ApplyStatus::DriverCallReturned
+            })
     }
 
     pub fn stage(
@@ -1692,8 +1696,7 @@ impl DisplayControlsController {
         {
             return Err(DeviceControlsError::DisplayRequiresActiveSource);
         }
-        if self.controls.submitted_request().is_some()
-            && !self.may_submit_after_result(observation)
+        if self.controls.submitted_request().is_some() && !self.may_submit_after_result(observation)
         {
             return Err(DeviceControlsError::DisplayDriverCallReturnRequired);
         }

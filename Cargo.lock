@@ -5597,6 +5597,7 @@ dependencies = [
  "sha2 0.11.3",
  "supervisor-core",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "unicode-segmentation",
 ]

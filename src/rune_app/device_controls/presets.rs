@@ -34,11 +34,15 @@ pub enum PresetIoOperation {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PresetError {
-    #[error("Preset name must be 1–128 UTF-8 bytes with no control characters or surrounding whitespace.")]
+    #[error(
+        "Preset name must be 1–128 UTF-8 bytes with no control characters or surrounding whitespace."
+    )]
     InvalidName,
     #[error("{0}")]
     Configuration(#[from] configuration::ConfigurationError),
-    #[error("Preset bias registers must fit unsigned 8-bit codes. This is not a sensor-safe range.")]
+    #[error(
+        "Preset bias registers must fit unsigned 8-bit codes. This is not a sensor-safe range."
+    )]
     BiasRegisterOutOfRange,
     #[error("Invalid preset clock.")]
     UnsupportedClock,
@@ -85,7 +89,9 @@ pub enum PresetError {
     MissingUtf8Filename,
     #[error("Sensor preset must be a regular file of at most 16 KiB.")]
     NotRegularFile,
-    #[error("A file already has that name. Choose a new filename; existing presets are never replaced.")]
+    #[error(
+        "A file already has that name. Choose a new filename; existing presets are never replaced."
+    )]
     AlreadyExists,
     #[error("Cannot allocate a temporary preset file.")]
     TemporaryFileUnavailable,

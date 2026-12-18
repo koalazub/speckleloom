@@ -10,7 +10,7 @@ use capture_protocol_core::{
     wire,
 };
 use native_stream_types::{
-    EVK4_HOT_PIXEL_DETECTION_PROFILE, PixelMaskEncoding, PixelMaskProfile, HotPixelProfile,
+    EVK4_HOT_PIXEL_DETECTION_PROFILE, HotPixelProfile, PixelMaskEncoding, PixelMaskProfile,
 };
 
 use super::error::DeviceControlsError;
@@ -95,9 +95,10 @@ impl HotPixelBaselineLifecycle {
     pub fn awaiting_generation(&self) -> Option<u64> {
         match self {
             Self::Running { generation, .. } => Some(*generation),
-            Self::Idle | Self::Completed { .. } | Self::Cancelled { .. } | Self::Rejected { .. } => {
-                None
-            }
+            Self::Idle
+            | Self::Completed { .. }
+            | Self::Cancelled { .. }
+            | Self::Rejected { .. } => None,
         }
     }
 
@@ -106,7 +107,13 @@ impl HotPixelBaselineLifecycle {
     }
 
     pub fn stop_requested(&self) -> bool {
-        matches!(self, Self::Running { stop_requested: true, .. })
+        matches!(
+            self,
+            Self::Running {
+                stop_requested: true,
+                ..
+            }
+        )
     }
 
     pub fn cancellation(&self) -> Option<HotPixelCancellation> {
@@ -320,7 +327,7 @@ pub fn source_write_policy(
 }
 
 pub fn writes_allowed(observation: &DeviceObservation) -> bool {
-    if observation.hot_pixel.is_running() {
+    if observation.hot_pixel.is_running() || observation.pending_camera_reopen {
         return false;
     }
     source_write_policy(
@@ -332,12 +339,13 @@ pub fn writes_allowed(observation: &DeviceObservation) -> bool {
 }
 
 pub fn hot_pixel_idle(observation: &DeviceObservation) -> bool {
-    source_write_policy(
-        observation.source,
-        observation.phase,
-        observation.camera_ready,
-        observation.recording_phase_for_writes(),
-    )
+    !observation.pending_camera_reopen
+        && source_write_policy(
+            observation.source,
+            observation.phase,
+            observation.camera_ready,
+            observation.recording_phase_for_writes(),
+        )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -427,7 +435,7 @@ impl EditTarget {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Bias(field) => field.label(),
             Self::XMask => "X mask",
@@ -627,10 +635,7 @@ pub fn descriptor_live_writable(descriptor: &AttributeCapabilityDescriptor) -> b
     descriptor.writable && descriptor.change_mode == wire::ChangeMode::LiveUpdate
 }
 
-pub fn bias_bounds(
-    capabilities: &Evk4DeviceCapabilities,
-    field: BiasField,
-) -> Option<BiasBounds> {
+pub fn bias_bounds(capabilities: &Evk4DeviceCapabilities, field: BiasField) -> Option<BiasBounds> {
     if !field.writability().is_writable() {
         return None;
     }
@@ -874,10 +879,8 @@ pub fn bias_control_status(
         return "Device-reported safe bounds unknown. Read-only.".into();
     }
     if descriptor.bounds.provenance != wire::ConstraintProvenance::DriverDocumentation
-        || descriptor.bounds.minimum_provenance
-            != wire::ConstraintProvenance::DriverDocumentation
-        || descriptor.bounds.maximum_provenance
-            != wire::ConstraintProvenance::DriverDocumentation
+        || descriptor.bounds.minimum_provenance != wire::ConstraintProvenance::DriverDocumentation
+        || descriptor.bounds.maximum_provenance != wire::ConstraintProvenance::DriverDocumentation
     {
         return "No verified native-driver safe bounds. Read-only.".into();
     }
@@ -928,7 +931,10 @@ pub fn join_mask_words(words: &[u64]) -> String {
         .join(", ")
 }
 
-pub fn parse_mask_text(text: &str, expected_length: usize) -> Result<Vec<u64>, DeviceControlsError> {
+pub fn parse_mask_text(
+    text: &str,
+    expected_length: usize,
+) -> Result<Vec<u64>, DeviceControlsError> {
     if text.len() > 512 {
         return Err(DeviceControlsError::MaskEditorTooLong);
     }

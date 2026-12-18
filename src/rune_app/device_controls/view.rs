@@ -7,18 +7,17 @@ use capture_protocol_core::{
 use rune::{Cx, El, Tx, col, el, row, text, text_input, tok::type_};
 
 use crate::rune_app::device_controls::{
-    DeviceControlsError, DeviceControlsState, EditTarget, MaskKind,
-    bias_control_status, bias_bounds, default_configuration_from_descriptors,
-    descriptor_control_status, descriptor_live_writable, display_preset_label,
-    display_preset_policy_copy, format_bias_draft, format_descriptor_default,
-    hot_pixel_assessment_copy, hot_pixel_profile_summary, join_mask_words, mask_length,
-    mask_words, native_reopen_descriptor, native_reopen_profile_available,
-    raw_threshold_descriptor, readback_mode_label, device_model_label,
+    DeviceControlsError, DeviceControlsState, EditTarget, MaskKind, bias_bounds,
+    bias_control_status, default_configuration_from_descriptors, descriptor_control_status,
+    descriptor_live_writable, device_model_label, display_preset_label, display_preset_policy_copy,
+    format_bias_draft, format_descriptor_default, hot_pixel_assessment_copy,
+    hot_pixel_profile_summary, join_mask_words, mask_length, mask_words, native_reopen_descriptor,
+    native_reopen_profile_available, raw_threshold_descriptor, readback_mode_label,
 };
 use crate::rune_app::state::AppState;
+use crate::rune_ui::Palette;
 use crate::rune_ui::primitives::{action_button, pane};
 use crate::rune_ui::tokens::{rem, rem_size_for_width};
-use crate::rune_ui::Palette;
 
 fn action<T>(
     app: &mut AppState,
@@ -42,23 +41,15 @@ fn body(content: impl Into<String>, palette: Palette) -> El {
 
 fn status(key: &str, content: impl Into<String>, palette: Palette) -> El {
     let value = content.into();
-    el()
-        .key(key)
+    el().key(key)
         .role("status")
         .label(value.clone())
         .child(text(value).color(Palette::color(palette.secondary)))
 }
 
-fn value_box(
-    key: &str,
-    label: &str,
-    value: &str,
-    palette: Palette,
-    rem_size: f32,
-) -> El {
+fn value_box(key: &str, label: &str, value: &str, palette: Palette, rem_size: f32) -> El {
     let value = value.to_owned();
-    el()
-        .key(key)
+    el().key(key)
         .role("textbox")
         .label(format!("{label} value"))
         .a11y_value(value.clone())
@@ -180,16 +171,12 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
             palette,
         ));
 
-    let status_card = pane(
-        "dc-status-card",
-        "Apply status",
-        true,
-    )
-    .gap(rem(0.25, rem_size))
-    .py(rem(0.5, rem_size))
-    .px(rem(0.75, rem_size))
-    .child(status("dc-status", state.status_copy(), palette))
-    .child(status("dc-footer-state", state.footer_state(), palette));
+    let status_card = pane("dc-status-card", "Apply status", true)
+        .gap(rem(0.25, rem_size))
+        .py(rem(0.5, rem_size))
+        .px(rem(0.75, rem_size))
+        .child(status("dc-status", state.status_copy(), palette))
+        .child(status("dc-footer-state", state.footer_state(), palette));
 
     let mut root = pane("device-controls-root", "Camera Controls", true)
         .w_full()
@@ -257,8 +244,8 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
                 .find(|attribute| attribute.id == field.id())
         });
         let bounds = capabilities.and_then(|caps| bias_bounds(caps, field));
-        let raw_available = capabilities
-            .is_some_and(|caps| raw_threshold_descriptor(caps, field).is_some());
+        let raw_available =
+            capabilities.is_some_and(|caps| raw_threshold_descriptor(caps, field).is_some());
         let raw_edit = state.expert_raw_thresholds && raw_available && bounds.is_none();
         let current = configuration.map(|value| field.value(&value.biases));
         let shown = format_bias_draft(current);
@@ -297,7 +284,11 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
                 format!(
                     "Edit {} {}",
                     field.label(),
-                    if raw_edit { "expert raw register code" } else { "raw bias register" }
+                    if raw_edit {
+                        "expert raw register code"
+                    } else {
+                        "raw bias register"
+                    }
                 ),
                 can_edit && !editing,
                 move |app: &mut AppState, _tx: &mut Tx| {
@@ -389,9 +380,8 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
                 .map(|values| join_mask_words(values))
                 .unwrap_or_else(|| "Unavailable".into()),
         };
-        let can_edit = writable
-            && descriptor.is_some_and(descriptor_live_writable)
-            && words.is_some();
+        let can_edit =
+            writable && descriptor.is_some_and(descriptor_live_writable) && words.is_some();
         let control_status = if words.is_some() {
             descriptor_control_status(descriptor, writable)
         } else {
@@ -455,7 +445,8 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         && !observation.pending_camera_reopen
         && state.configuration.may_submit_after_result(observation)
         && capabilities.is_some_and(native_reopen_profile_available);
-    let reopen_availability: Option<String> = if !capabilities.is_some_and(native_reopen_profile_available)
+    let reopen_availability: Option<String> = if !capabilities
+        .is_some_and(native_reopen_profile_available)
     {
         Some(format!(
             "Open-time editors require the native EVK4 driver {} descriptor set.",
@@ -473,15 +464,19 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         None
     };
 
-    let mut open_time = pane("dc-group-open-time", "Open-time settings and reconnect", true)
-        .gap(rem(0.25, rem_size))
-        .py(rem(0.5, rem_size))
-        .px(rem(0.75, rem_size))
-        .child(body("Open-time settings and reconnect", palette))
-        .child(caption(
-            "Reconnect applies these settings to the same camera. Recording must be stopped.",
-            palette,
-        ));
+    let mut open_time = pane(
+        "dc-group-open-time",
+        "Open-time settings and reconnect",
+        true,
+    )
+    .gap(rem(0.25, rem_size))
+    .py(rem(0.5, rem_size))
+    .px(rem(0.75, rem_size))
+    .child(body("Open-time settings and reconnect", palette))
+    .child(caption(
+        "Reconnect applies these settings to the same camera. Recording must be stopped.",
+        palette,
+    ));
     if let Some(message) = reopen_availability.as_ref() {
         open_time = open_time.child(status(
             "dc-open-time-reason",
@@ -1065,7 +1060,9 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         ));
     }
     if let Some(report) = report {
-        let mut candidates = col().key("dc-hot-pixel-candidates").gap(rem(0.125, rem_size));
+        let mut candidates = col()
+            .key("dc-hot-pixel-candidates")
+            .gap(rem(0.125, rem_size));
         for (index, candidate) in report.candidates.iter().enumerate() {
             let selected = state
                 .hot_pixel
@@ -1223,10 +1220,9 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
                     },
                 )),
         );
-    let footer = if let (Some(apply_reason), Some(revert_reason)) = (
-        apply_availability.reason(),
-        revert_availability.reason(),
-    ) && apply_reason == revert_reason
+    let footer = if let (Some(apply_reason), Some(revert_reason)) =
+        (apply_availability.reason(), revert_availability.reason())
+        && apply_reason == revert_reason
     {
         footer.child(status(
             "dc-actions-reason",

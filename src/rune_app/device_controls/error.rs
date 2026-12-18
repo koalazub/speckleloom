@@ -7,15 +7,18 @@ use super::presets::PresetError;
 
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum HotPixelProfileBlocker {
-    #[error("camera descriptors with a hot-pixel profile are unavailable. Geometry cannot be inferred")]
+    #[error(
+        "camera descriptors with a hot-pixel profile are unavailable. Geometry cannot be inferred"
+    )]
     CapabilitiesUnavailable,
-    #[error("the camera did not report a hot-pixel mask profile. Legacy descriptors cannot be used to infer a sensor.")]
+    #[error(
+        "the camera did not report a hot-pixel mask profile; legacy descriptors cannot be used to infer a sensor"
+    )]
     Legacy,
-    #[error("this camera reports that pixel masks are unsupported ({width} × {height} geometry reported)")]
-    Unsupported {
-        width: u32,
-        height: u32,
-    },
+    #[error(
+        "this camera reports that pixel masks are unsupported ({width} × {height} geometry reported)"
+    )]
+    Unsupported { width: u32, height: u32 },
     #[error("hot-pixel mask profile is invalid: {source}")]
     InvalidMaskProfile {
         #[source]
@@ -26,14 +29,18 @@ pub enum HotPixelProfileBlocker {
         #[source]
         source: HotPixelDetectionProfileError,
     },
-    #[error("the report geometry {report_width} × {report_height} does not match its mask profile {profile_width} × {profile_height}")]
+    #[error(
+        "the report geometry {report_width} × {report_height} does not match its mask profile {profile_width} × {profile_height}"
+    )]
     GeometryMismatch {
         report_width: u32,
         report_height: u32,
         profile_width: u32,
         profile_height: u32,
     },
-    #[error("the report carries {report_words} mask words. The active profile requires {profile_words}")]
+    #[error(
+        "the report carries {report_words} mask words. The active profile requires {profile_words}"
+    )]
     WordCountMismatch {
         report_words: usize,
         profile_words: usize,
@@ -79,10 +86,7 @@ pub enum DeviceControlsError {
         source: std::num::ParseIntError,
     },
     #[error("Mask requires exactly {expected} words. Received {received}.")]
-    MaskWordCountMismatch {
-        expected: usize,
-        received: usize,
-    },
+    MaskWordCountMismatch { expected: usize, received: usize },
     #[error("Mask editor is limited to 512 bytes.")]
     MaskEditorTooLong,
     #[error("Not a mask field.")]
@@ -102,19 +106,15 @@ pub enum DeviceControlsError {
     #[error("Camera draft is unavailable.")]
     CameraDraftUnavailable,
     #[error("{field} is omitted until its applicability to the detected sensor is verified.")]
-    BiasUnqualified {
-        field: BiasField,
-    },
+    BiasUnqualified { field: BiasField },
     #[error("{field} is a shared threshold reference and stays read-only in this control surface.")]
-    BiasSharedReference {
-        field: BiasField,
-    },
+    BiasSharedReference { field: BiasField },
     #[error("Raw driver bias registers are unsigned 8-bit values. Enter 0–255.")]
     RawBiasRegisterOutOfBounds,
-    #[error("This bias is read-only until matching native-driver documentation supplies safe bounds.")]
-    BiasBoundsUnavailable {
-        field: BiasField,
-    },
+    #[error(
+        "This bias is read-only until matching native-driver documentation supplies safe bounds."
+    )]
+    BiasBoundsUnavailable { field: BiasField },
     #[error("Value must be within the reported range {minimum}–{maximum} (received {actual}).")]
     BiasValueOutOfRange {
         field: BiasField,
@@ -134,10 +134,10 @@ pub enum DeviceControlsError {
     ExpertRawThresholdFieldOnly,
     #[error("Enable Expert Raw Entry before editing raw threshold codes.")]
     ExpertRawEntryRequired,
-    #[error("The native driver has not published a separate raw-register representation bound for this threshold.")]
-    RawThresholdDescriptorUnavailable {
-        field: BiasField,
-    },
+    #[error(
+        "The native driver has not published a separate raw-register representation bound for this threshold."
+    )]
+    RawThresholdDescriptorUnavailable { field: BiasField },
     #[error("Enter an unsigned 8-bit raw register code from 0 to 255.")]
     RawThresholdRegisterOutOfRange,
     #[error("Camera configuration generation is stale. Wait for the fresh session state.")]
@@ -152,7 +152,9 @@ pub enum DeviceControlsError {
     },
     #[error("There is no outstanding configuration request.")]
     NoActiveConfigurationRequest,
-    #[error("Configuration response for request {received_request_id} does not match active request {active_request_id}.")]
+    #[error(
+        "Configuration response for request {received_request_id} does not match active request {active_request_id}."
+    )]
     StaleConfigurationRequest {
         active_request_id: u64,
         received_request_id: u64,
@@ -175,64 +177,56 @@ pub enum DeviceControlsError {
     WaitingForOutstandingConfigurationSubmission,
     #[error("There are no camera-control changes to apply.")]
     NoCameraControlChangesToApply,
-    #[error("Open-time changes require Reconnect Camera. There are no live sensor changes to apply.")]
+    #[error(
+        "Open-time changes require Reconnect Camera. There are no live sensor changes to apply."
+    )]
     OpenTimeChangesRequireReconnect,
     #[error("Sensor writes are locked: {reason}")]
-    SensorWritesLocked {
-        reason: WriteLockReason,
-    },
+    SensorWritesLocked { reason: WriteLockReason },
     #[error("Camera sensor writes are unavailable: {reason}")]
-    CameraSensorWritesUnavailable {
-        reason: WriteLockReason,
-    },
+    CameraSensorWritesUnavailable { reason: WriteLockReason },
     #[error("Camera reopen is unavailable: {reason}")]
-    CameraReopenUnavailable {
-        reason: WriteLockReason,
-    },
+    CameraReopenUnavailable { reason: WriteLockReason },
     #[error("No confirmed configuration is available to revert to.")]
     NoConfirmedConfigurationToRevert,
-    #[error("Driver defaults can only be staged for a ready camera while recording is confirmed idle: {reason}")]
-    DriverDefaultsRequireIdleCamera {
-        reason: WriteLockReason,
-    },
-    #[error("No supported descriptor defaults are available. Unqualified biases and open-time settings are excluded.")]
+    #[error(
+        "Driver defaults can only be staged for a ready camera while recording is confirmed idle: {reason}"
+    )]
+    DriverDefaultsRequireIdleCamera { reason: WriteLockReason },
+    #[error(
+        "No supported descriptor defaults are available. Unqualified biases and open-time settings are excluded."
+    )]
     NoSupportedDescriptorDefaults,
     #[error("Open-time controls require native EVK4 driver {driver_version} descriptors.")]
-    NativeReopenDescriptorsUnavailable {
-        driver_version: &'static str,
-    },
+    NativeReopenDescriptorsUnavailable { driver_version: &'static str },
     #[error("Apply live sensor changes first. The open-time draft remains staged for reconnect.")]
     ApplyLiveSensorChangesFirst,
     #[error("Camera reopen requires a reopen request.")]
     CameraReopenRequestRequired,
     #[error("Preset save/load requires a ready camera with recording confirmed idle: {reason}")]
-    PresetWritesUnavailable {
-        reason: WriteLockReason,
-    },
+    PresetWritesUnavailable { reason: WriteLockReason },
     #[error("Wait for the pending camera operation before saving or loading a preset.")]
     PresetOperationPending,
-    #[error("The camera session or draft changed while loading. Load the preset again to review it against the current draft.")]
+    #[error(
+        "The camera session or draft changed while loading. Load the preset again to review it against the current draft."
+    )]
     PresetSessionChanged,
     #[error("Preset driver identity does not match the current camera.")]
     PresetDriverIdentityMismatch,
     #[error("Preset changes read-only bias {field}.")]
-    PresetReadOnlyBias {
-        field: BiasField,
-    },
+    PresetReadOnlyBias { field: BiasField },
     #[error("Preset {field} is outside the documented range {minimum}–{maximum}.")]
     PresetBiasOutOfRange {
         field: BiasField,
         minimum: i16,
         maximum: i16,
     },
-    #[error("Preset changes {field} without documented safe bounds. ON/OFF raw codes require explicit expert entry opt-in before loading.")]
-    PresetUndocumentedBias {
-        field: BiasField,
-    },
+    #[error(
+        "Preset changes {field} without documented safe bounds. ON/OFF raw codes require explicit expert entry opt-in before loading."
+    )]
+    PresetUndocumentedBias { field: BiasField },
     #[error("Preset changes unavailable or read-only field {field}.")]
-    PresetUnavailableField {
-        field: &'static str,
-    },
+    PresetUnavailableField { field: &'static str },
     #[error("Finish the active editor or file operation before saving or loading a preset.")]
     EditorOrPresetOperationActive,
     #[error("Reference period must be 1–200 microseconds.")]
@@ -277,24 +271,13 @@ pub enum DeviceControlsError {
     #[error("hot-pixel baseline generation is exhausted")]
     HotPixelGenerationExhausted,
     #[error("selected pixel ({x}, {y}) is not present in the completed baseline report")]
-    HotPixelCandidateUnknown {
-        x: u16,
-        y: u16,
-    },
+    HotPixelCandidateUnknown { x: u16, y: u16 },
     #[error("The {limit}-slot mask cannot hold another selected pixel.")]
-    HotPixelSelectionLimit {
-        limit: usize,
-    },
+    HotPixelSelectionLimit { limit: usize },
     #[error("The {limit}-slot mask cannot hold {selected} selected pixels.")]
-    HotPixelSelectionOverflow {
-        limit: usize,
-        selected: usize,
-    },
+    HotPixelSelectionOverflow { limit: usize, selected: usize },
     #[error("Candidate ({x}, {y}) is selected more than once.")]
-    HotPixelDuplicateCandidate {
-        x: u16,
-        y: u16,
-    },
+    HotPixelDuplicateCandidate { x: u16, y: u16 },
     #[error("Candidate ({x}, {y}) cannot be packed into the mask profile: {source}")]
     HotPixelMaskPacking {
         x: u16,
@@ -303,10 +286,7 @@ pub enum DeviceControlsError {
         source: PixelMaskProfileError,
     },
     #[error("The hot-pixel mask must contain exactly {expected} words. Packed {actual}.")]
-    HotPixelMaskWordCount {
-        expected: usize,
-        actual: usize,
-    },
+    HotPixelMaskWordCount { expected: usize, actual: usize },
     #[error("Run Check Hot Pixels before copying a detection summary.")]
     HotPixelSummaryUnavailable,
     #[error("Calibrate and Record is already running.")]
@@ -316,9 +296,7 @@ pub enum DeviceControlsError {
     #[error("Calibrate and Record requires a destination filename.")]
     CalibratedDestinationEmpty,
     #[error("The camera source is not ready for Calibrate and Record: {reason}")]
-    CalibratedSourceUnavailable {
-        reason: WriteLockReason,
-    },
+    CalibratedSourceUnavailable { reason: WriteLockReason },
     #[error("Mask copy is unavailable because no configuration is loaded.")]
     MaskUnavailable,
 }

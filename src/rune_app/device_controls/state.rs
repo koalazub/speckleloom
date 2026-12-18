@@ -1,7 +1,4 @@
-use std::{
-    collections::VecDeque,
-    path::Path,
-};
+use std::{collections::VecDeque, path::Path};
 
 use capture_protocol_core::{
     configuration::{self, BiasField, ConfigurationState, DeviceSensorConfiguration},
@@ -23,9 +20,9 @@ use super::{
     },
     observation::{
         ConfigurationRequest, DeviceObservation, EditMode, EditTarget, MaskKind, RunPhase,
-        WriteAccess, bias_bounds, descriptor_live_writable, join_mask_words,
-        mask_words, native_reopen_descriptor, native_reopen_profile_available,
-        raw_threshold_descriptor, transport_value, writes_allowed,
+        WriteAccess, bias_bounds, descriptor_live_writable, join_mask_words, mask_words,
+        native_reopen_descriptor, native_reopen_profile_available, raw_threshold_descriptor,
+        transport_value, writes_allowed,
     },
     presets::{self as preset_io, PresetDriver, SensorPreset},
 };
@@ -48,20 +45,11 @@ pub struct ConfigurationSubmission {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeviceControlsCommand {
     SubmitConfiguration(ConfigurationSubmission),
-    StartHotPixelBaseline {
-        generation: u64,
-    },
-    StopHotPixelBaseline {
-        generation: u64,
-    },
-    StartCalibratedRecording {
-        plan: CalibratedRecordingPlan,
-    },
+    StartHotPixelBaseline { generation: u64 },
+    StopHotPixelBaseline { generation: u64 },
+    StartCalibratedRecording { plan: CalibratedRecordingPlan },
     CancelCalibratedRecording,
-    CopyText {
-        label: String,
-        text: String,
-    },
+    CopyText { label: String, text: String },
 }
 
 #[derive(Clone, Debug)]
@@ -188,7 +176,9 @@ impl DeviceControlsState {
         {
             if self.editor.is_open() {
                 self.editor.close();
-                self.message = "The camera session changed. The uncommitted editor value was discarded.".into();
+                self.message =
+                    "The camera session changed. The uncommitted editor value was discarded."
+                        .into();
             }
         }
         self.observation = observation;
@@ -215,10 +205,7 @@ impl DeviceControlsState {
     }
 
     pub fn hot_pixel_start_blocker(&self) -> Option<HotPixelStartBlocker> {
-        hot_pixel_start_blocker(
-            &self.observation,
-            self.calibrated_recording.is_active(),
-        )
+        hot_pixel_start_blocker(&self.observation, self.calibrated_recording.is_active())
     }
 
     pub fn hot_pixel_apply_blocker(&self) -> Option<HotPixelApplyBlocker> {
@@ -237,7 +224,11 @@ impl DeviceControlsState {
         if let Some(error) = self.observation.configuration_error.as_ref() {
             return error.clone();
         }
-        if self.configuration.pending_for_ui(&self.observation).is_some() {
+        if self
+            .configuration
+            .pending_for_ui(&self.observation)
+            .is_some()
+        {
             return "Waiting for the camera to confirm the last change.".into();
         }
         if self.configuration.submitted_request().is_some() {
@@ -247,7 +238,11 @@ impl DeviceControlsState {
     }
 
     pub fn footer_state(&self) -> &'static str {
-        if self.configuration.pending_for_ui(&self.observation).is_some() {
+        if self
+            .configuration
+            .pending_for_ui(&self.observation)
+            .is_some()
+        {
             "Waiting for camera confirmation."
         } else if self.configuration.submitted_request().is_some() {
             "Submitted. Unverified."
@@ -420,7 +415,8 @@ impl DeviceControlsState {
         if self.hot_pixel.is_awaiting(&self.observation) {
             return None;
         }
-        self.hot_pixel_start_blocker().map(|blocker| blocker.to_string())
+        self.hot_pixel_start_blocker()
+            .map(|blocker| blocker.to_string())
     }
 
     pub fn hot_pixel_apply_reason(&self) -> Option<String> {
@@ -448,7 +444,10 @@ impl DeviceControlsState {
             return Err(DeviceControlsError::SensorWritesLocked { reason });
         }
         if self.observation.pending_camera_reopen
-            || self.configuration.pending_for_ui(&self.observation).is_some()
+            || self
+                .configuration
+                .pending_for_ui(&self.observation)
+                .is_some()
         {
             return Err(DeviceControlsError::OutstandingConfigurationOperationEditing);
         }
@@ -517,8 +516,7 @@ impl DeviceControlsState {
                 }
                 let bounds = bias_bounds(capabilities, field);
                 let raw_available = raw_threshold_descriptor(capabilities, field).is_some();
-                let raw_edit =
-                    self.expert_raw_thresholds && raw_available && bounds.is_none();
+                let raw_edit = self.expert_raw_thresholds && raw_available && bounds.is_none();
                 if bounds.is_none() && !raw_edit {
                     return Err(DeviceControlsError::BiasBoundsUnavailable { field });
                 }
@@ -594,9 +592,7 @@ impl DeviceControlsState {
         let raw_threshold = self.editor.is_expert_raw_threshold();
         let buffer = self.editor.text.text.clone();
         let result = match target {
-            EditTarget::Bias(field) if raw_threshold => {
-                self.edit_raw_threshold(field, &buffer)
-            }
+            EditTarget::Bias(field) if raw_threshold => self.edit_raw_threshold(field, &buffer),
             EditTarget::Bias(field) => self.edit_bias(field, &buffer),
             EditTarget::XMask => self.edit_mask(MaskKind::X, &buffer),
             EditTarget::YMask => self.edit_mask(MaskKind::Y, &buffer),
@@ -693,17 +689,15 @@ impl DeviceControlsState {
         self.expert_raw_thresholds = enabled;
         if !enabled && self.editor.is_expert_raw_threshold() {
             self.editor.close();
-            self.message = "Expert raw threshold editor closed. The uncommitted value was discarded.".into();
+            self.message =
+                "Expert raw threshold editor closed. The uncommitted value was discarded.".into();
         }
     }
 
     pub fn toggle_mask_intersection_only(&mut self) -> Result<(), DeviceControlsError> {
-        self.toggle_live_flag(
-            wire::AttributeId::MaskIntersectionOnly,
-            |configuration| {
-                configuration.mask_intersection_only = !configuration.mask_intersection_only
-            },
-        )
+        self.toggle_live_flag(wire::AttributeId::MaskIntersectionOnly, |configuration| {
+            configuration.mask_intersection_only = !configuration.mask_intersection_only
+        })
     }
 
     pub fn toggle_enable_output(&mut self) -> Result<(), DeviceControlsError> {
@@ -831,9 +825,14 @@ impl DeviceControlsState {
         }
         if let Some(state) = self.observation.configuration_state.as_ref() {
             for id in super::observation::TRANSPORT_FIELDS {
-                let value = transport_value(&state.transport, id)
-                    .unwrap_or_else(|| "Unavailable".into());
-                lines.push(format!("transport id={} path={} host_shadow={}", id.raw_value(), id.name(), value));
+                let value =
+                    transport_value(&state.transport, id).unwrap_or_else(|| "Unavailable".into());
+                lines.push(format!(
+                    "transport id={} path={} host_shadow={}",
+                    id.raw_value(),
+                    id.name(),
+                    value
+                ));
             }
         }
         self.record_copy(
@@ -847,10 +846,11 @@ impl DeviceControlsState {
     fn record_copy(&mut self, label: &str, text: String, message: &str) {
         self.last_copied = Some(text.clone());
         self.copy_label = Some(label.to_owned());
-        self.pending_commands.push_back(DeviceControlsCommand::CopyText {
-            label: label.to_owned(),
-            text,
-        });
+        self.pending_commands
+            .push_back(DeviceControlsCommand::CopyText {
+                label: label.to_owned(),
+                text,
+            });
         self.message = message.into();
     }
 
@@ -938,11 +938,17 @@ impl DeviceControlsState {
         if let WriteAccess::Locked(reason) = self.observation.write_access() {
             return Err(DeviceControlsError::SensorWritesLocked { reason });
         }
-        if self.configuration.pending_for_ui(&self.observation).is_some() {
+        if self
+            .configuration
+            .pending_for_ui(&self.observation)
+            .is_some()
+        {
             return Err(DeviceControlsError::WaitingForOutstandingConfigurationSubmission);
         }
         self.configuration.revert()?;
-        self.message = "Draft restored from the last confirmed settings. Device values stay unverified.".into();
+        self.message =
+            "Draft restored from the last confirmed settings. Device values stay unverified."
+                .into();
         Ok(())
     }
 
@@ -1247,11 +1253,8 @@ impl DeviceControlsState {
         } else {
             self.observation.hot_pixel.requested_generation
         };
-        let text = super::hot_pixel::hot_pixel_summary_text(
-            report,
-            requested,
-            &self.hot_pixel.selection,
-        );
+        let text =
+            super::hot_pixel::hot_pixel_summary_text(report, requested, &self.hot_pixel.selection);
         self.record_copy(
             "Hot-pixel detection summary",
             text,
@@ -1324,8 +1327,7 @@ impl DeviceControlsState {
         if destination.trim().is_empty() {
             return Err(DeviceControlsError::CalibratedDestinationEmpty);
         }
-        if self.hot_pixel.is_awaiting(&self.observation)
-            || self.observation.hot_pixel.is_running()
+        if self.hot_pixel.is_awaiting(&self.observation) || self.observation.hot_pixel.is_running()
         {
             return Err(DeviceControlsError::HotPixelStartBlocked {
                 blocker: HotPixelStartBlocker::ActiveBaseline,
@@ -1365,9 +1367,7 @@ impl DeviceControlsState {
         self.calibrated_recording.begin(plan.clone());
         self.message = self.calibrated_recording.message.clone();
         self.pending_commands
-            .push_back(DeviceControlsCommand::StartCalibratedRecording {
-                plan: plan.clone(),
-            });
+            .push_back(DeviceControlsCommand::StartCalibratedRecording { plan: plan.clone() });
         Ok(plan)
     }
 

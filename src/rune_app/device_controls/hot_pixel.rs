@@ -66,11 +66,15 @@ pub enum HotPixelStartBlocker {
     },
     #[error("Wait for the camera reconnect before starting a baseline.")]
     Reconnecting,
-    #[error("Wait for the pending camera configuration request before starting a baseline. The sensor must stay fixed while measuring.")]
+    #[error(
+        "Wait for the pending camera configuration request before starting a baseline. The sensor must stay fixed while measuring."
+    )]
     PendingConfiguration,
     #[error("Wait for recording to start or be rejected before checking hot pixels.")]
     RecordingStarting,
-    #[error("Stop recording before checking hot pixels. A baseline must run while recording is idle.")]
+    #[error(
+        "Stop recording before checking hot pixels. A baseline must run while recording is idle."
+    )]
     RecordingActive,
     #[error("Wait for the recording to finish saving before checking hot pixels.")]
     RecordingFlushing,
@@ -88,7 +92,9 @@ pub enum HotPixelApplyBlocker {
     NoBaseline,
     #[error("Wait for the bounded baseline window to finish before applying a mask.")]
     Measuring,
-    #[error("The report is stale (generation {report_generation}, requested {requested_generation}). Run Check Hot Pixels again.")]
+    #[error(
+        "The report is stale (generation {report_generation}, requested {requested_generation}). Run Check Hot Pixels again."
+    )]
     Stale {
         report_generation: u64,
         requested_generation: u64,
@@ -103,7 +109,9 @@ pub enum HotPixelApplyBlocker {
     NoCandidates,
     #[error("Select at least one candidate pixel. No slots are selected by default.")]
     NoSelection,
-    #[error("Confirm that you reviewed the selected slots and verified the active slot convention with a known pixel.")]
+    #[error(
+        "Confirm that you reviewed the selected slots and verified the active slot convention with a known pixel."
+    )]
     ReviewRequired,
     #[error("Sensor writes are locked: {0}")]
     SensorWritesLocked(WriteLockReason),
@@ -117,7 +125,9 @@ pub enum HotPixelApplyBlocker {
     ConfigurationUnavailable,
     #[error("Wait for the camera's current configuration to be acknowledged.")]
     AcknowledgedConfigurationUnavailable,
-    #[error("Apply or revert other staged sensor changes before applying a hot-pixel mask. This apply submits the complete configuration.")]
+    #[error(
+        "Apply or revert other staged sensor changes before applying a hot-pixel mask. This apply submits the complete configuration."
+    )]
     OtherSensorChangesStaged,
     #[error("Camera descriptors are unavailable for a pixel-mask update.")]
     CapabilitiesUnavailable,
@@ -125,7 +135,9 @@ pub enum HotPixelApplyBlocker {
     PixelMaskDescriptorUnavailable,
     #[error("The pixel mask is not live-writable for this camera.")]
     PixelMaskNotLiveWritable,
-    #[error("Calibrate and Record owns the camera configuration request. Apply Selected Mask stays unavailable.")]
+    #[error(
+        "Calibrate and Record owns the camera configuration request. Apply Selected Mask stays unavailable."
+    )]
     CalibratedRecordingActive,
 }
 
@@ -172,10 +184,12 @@ impl HotPixelReportAssessment {
                 report_generation: *report_generation,
                 requested_generation: *requested_generation,
             }),
-            Self::Cancelled { generation } => {
-                Some(HotPixelApplyBlocker::Cancelled { generation: *generation })
+            Self::Cancelled { generation } => Some(HotPixelApplyBlocker::Cancelled {
+                generation: *generation,
+            }),
+            Self::Rejected { status, .. } => {
+                Some(HotPixelApplyBlocker::Rejected { status: *status })
             }
-            Self::Rejected { status, .. } => Some(HotPixelApplyBlocker::Rejected { status: *status }),
             Self::Blocked { reason, .. } => Some(HotPixelApplyBlocker::Blocked {
                 reason: reason.clone(),
             }),
@@ -233,12 +247,12 @@ pub fn hot_pixel_profile_for_report(
             Ok(profile)
         }
         HotPixelProfileState::Legacy => Err(HotPixelProfileBlocker::Legacy),
-        HotPixelProfileState::Unsupported { mask, .. } => Err(
-            HotPixelProfileBlocker::Unsupported {
+        HotPixelProfileState::Unsupported { mask, .. } => {
+            Err(HotPixelProfileBlocker::Unsupported {
                 width: mask.sensor_width,
                 height: mask.sensor_height,
-            },
-        ),
+            })
+        }
     }
 }
 
@@ -261,12 +275,12 @@ pub fn hot_pixel_capability_profile(
             Ok(profile)
         }
         HotPixelProfileState::Legacy => Err(HotPixelProfileBlocker::Legacy),
-        HotPixelProfileState::Unsupported { mask, .. } => Err(
-            HotPixelProfileBlocker::Unsupported {
+        HotPixelProfileState::Unsupported { mask, .. } => {
+            Err(HotPixelProfileBlocker::Unsupported {
                 width: mask.sensor_width,
                 height: mask.sensor_height,
-            },
-        ),
+            })
+        }
     }
 }
 
@@ -558,8 +572,7 @@ pub fn hot_pixel_apply_blocker(
     if controller.pending_for_ui(observation).is_some() {
         return Some(HotPixelApplyBlocker::ConfigurationPending);
     }
-    if controller.submitted_request().is_some()
-        && !controller.may_submit_after_result(observation)
+    if controller.submitted_request().is_some() && !controller.may_submit_after_result(observation)
     {
         return Some(HotPixelApplyBlocker::DriverCallReturnRequired);
     }
@@ -862,14 +875,15 @@ impl HotPixelWorkflow {
             self.awaiting_generation = Some(generation);
             self.stop_requested = observation.hot_pixel.stop_requested();
         } else if let Some(awaiting) = self.awaiting_generation {
-            let report_terminal = observation
-                .hot_pixel
-                .latest_report
-                .as_ref()
-                .is_some_and(|report| {
-                    report.generation >= awaiting
-                        && report.status != wire::HotPixelBaselineStatus::Running
-                });
+            let report_terminal =
+                observation
+                    .hot_pixel
+                    .latest_report
+                    .as_ref()
+                    .is_some_and(|report| {
+                        report.generation >= awaiting
+                            && report.status != wire::HotPixelBaselineStatus::Running
+                    });
             let cancelled = observation
                 .hot_pixel
                 .cancellation()
@@ -957,7 +971,10 @@ impl HotPixelWorkflow {
         self.message = "Cleared all hot-pixel slot selections.".into();
     }
 
-    pub fn toggle_review(&mut self, observation: &DeviceObservation) -> Result<(), DeviceControlsError> {
+    pub fn toggle_review(
+        &mut self,
+        observation: &DeviceObservation,
+    ) -> Result<(), DeviceControlsError> {
         let assessment = self.assessment(observation);
         if !assessment.is_selectable() {
             return Err(DeviceControlsError::HotPixelApplyBlocked {
@@ -986,13 +1003,11 @@ impl HotPixelWorkflow {
         {
             return Err(DeviceControlsError::HotPixelApplyBlocked { blocker });
         }
-        let report = observation
-            .hot_pixel
-            .latest_report
-            .as_ref()
-            .ok_or(DeviceControlsError::HotPixelApplyBlocked {
+        let report = observation.hot_pixel.latest_report.as_ref().ok_or(
+            DeviceControlsError::HotPixelApplyBlocked {
                 blocker: HotPixelApplyBlocker::NoBaseline,
-            })?;
+            },
+        )?;
         let profile = hot_pixel_profile_for_report(report)?;
         let selected = self.selected_candidates(report);
         let words = hot_pixel_mask_words(&selected, profile)?;
@@ -1065,11 +1080,7 @@ impl CalibratedRecordingStage {
     pub const fn is_active(self) -> bool {
         matches!(
             self,
-            Self::Baseline
-                | Self::Apply
-                | Self::Reopen
-                | Self::Verification
-                | Self::RecordingStart
+            Self::Baseline | Self::Apply | Self::Reopen | Self::Verification | Self::RecordingStart
         )
     }
 }
@@ -1191,8 +1202,7 @@ impl CalibratedRecordingFlow {
 
     pub fn cancel(&mut self, reason: &str) {
         self.stage = CalibratedRecordingStage::Cancelled;
-        self.message = format!(
-            "Calibrate and Record cancelled because {reason}. Recording was not started."
-        );
+        self.message =
+            format!("Calibrate and Record cancelled because {reason}. Recording was not started.");
     }
 }

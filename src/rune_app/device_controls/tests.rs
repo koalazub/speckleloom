@@ -35,7 +35,9 @@ fn expect_error<T>(
 }
 
 fn capabilities() -> TestResult<Evk4DeviceCapabilities> {
-    Ok(protocol_configuration::evk4_device_capabilities("0.17.0", None)?)
+    Ok(protocol_configuration::evk4_device_capabilities(
+        "0.17.0", None,
+    )?)
 }
 
 fn documented_capabilities() -> TestResult<Evk4DeviceCapabilities> {
@@ -86,7 +88,12 @@ fn shadow_state(
     apply_status: wire::ApplyStatus,
     configuration: &DeviceSensorConfiguration,
 ) -> ConfigurationState {
-    let mut state = configuration_state(generation, request_id, acknowledged_request_id, apply_status);
+    let mut state = configuration_state(
+        generation,
+        request_id,
+        acknowledged_request_id,
+        apply_status,
+    );
     state.requested = configuration.clone();
     state.current = Some(configuration.clone());
     state.current_origin = wire::ValueOrigin::ApplicationShadow;
@@ -113,13 +120,7 @@ fn live_observation(
 
 fn prepared_state() -> TestResult<DeviceControlsState> {
     let original = DeviceSensorConfiguration::default();
-    let state = shadow_state(
-        10,
-        1,
-        1,
-        wire::ApplyStatus::AppliedUnverified,
-        &original,
-    );
+    let state = shadow_state(10, 1, 1, wire::ApplyStatus::AppliedUnverified, &original);
     let mut observation = live_observation(state, Some(capabilities()?));
     observation.acknowledged_configuration = Some(original);
     let mut controls = DeviceControlsState::default();
@@ -173,13 +174,7 @@ fn hot_pixel_observation(
     requested_generation: u64,
 ) -> TestResult<DeviceObservation> {
     let original = DeviceSensorConfiguration::default();
-    let state = shadow_state(
-        51,
-        1,
-        1,
-        wire::ApplyStatus::AppliedUnverified,
-        &original,
-    );
+    let state = shadow_state(51, 1, 1, wire::ApplyStatus::AppliedUnverified, &original);
     let mut observation = live_observation(state, Some(capabilities()?));
     observation.acknowledged_configuration = Some(original);
     observation.hot_pixel.latest_report = Some(report.clone());
@@ -191,13 +186,7 @@ fn hot_pixel_observation(
 #[test]
 fn bias_validation_threshold_raw_and_capability_locks() -> TestResult<()> {
     let original = DeviceSensorConfiguration::default();
-    let state = shadow_state(
-        7,
-        1,
-        1,
-        wire::ApplyStatus::AppliedUnverified,
-        &original,
-    );
+    let state = shadow_state(7, 1, 1, wire::ApplyStatus::AppliedUnverified, &original);
     let observation = live_observation(state, Some(documented_capabilities()?));
     let mut controls = DeviceControlsState::default();
     controls.observe(observation);
@@ -279,10 +268,7 @@ fn bias_validation_threshold_raw_and_capability_locks() -> TestResult<()> {
     raw_controls.set_expert_raw_thresholds(true);
     raw_controls.edit_raw_threshold(BiasField::DiffOn, "0")?;
     raw_controls.edit_raw_threshold(BiasField::DiffOff, "255")?;
-    let draft = required(
-        raw_controls.configuration.configuration(),
-        "draft",
-    )?;
+    let draft = required(raw_controls.configuration.configuration(), "draft")?;
     assert_eq!(draft.biases.diff_on, 0);
     assert_eq!(draft.biases.diff_off, 255);
 
@@ -494,13 +480,7 @@ fn write_gating_and_recording_locks_are_typed() -> TestResult<()> {
 #[test]
 fn apply_request_generation_fencing_and_provenance() -> TestResult<()> {
     let original = DeviceSensorConfiguration::default();
-    let shadow = shadow_state(
-        10,
-        1,
-        1,
-        wire::ApplyStatus::AppliedUnverified,
-        &original,
-    );
+    let shadow = shadow_state(10, 1, 1, wire::ApplyStatus::AppliedUnverified, &original);
     let mut observation = live_observation(shadow, Some(capabilities()?));
     observation.acknowledged_configuration = Some(original.clone());
     let mut controls = DeviceControlsState::default();
@@ -520,7 +500,10 @@ fn apply_request_generation_fencing_and_provenance() -> TestResult<()> {
 
     let expected = controls.apply()?;
     assert_eq!(expected, ConfigurationRequest::new(10, 2));
-    let command = required(controls.take_pending_commands().into_iter().next(), "apply command")?;
+    let command = required(
+        controls.take_pending_commands().into_iter().next(),
+        "apply command",
+    )?;
     let DeviceControlsCommand::SubmitConfiguration(submission) = command else {
         return Err("expected configuration submission".into());
     };
@@ -536,13 +519,7 @@ fn apply_request_generation_fencing_and_provenance() -> TestResult<()> {
     );
 
     let mut stale_generation = observation.clone();
-    let mut stale_state = shadow_state(
-        9,
-        5,
-        5,
-        wire::ApplyStatus::AppliedUnverified,
-        &original,
-    );
+    let mut stale_state = shadow_state(9, 5, 5, wire::ApplyStatus::AppliedUnverified, &original);
     stale_state.requested.mask_intersection_only = true;
     stale_generation.configuration_state = Some(stale_state);
     controls.observe(stale_generation);
@@ -582,12 +559,7 @@ fn apply_request_generation_fencing_and_provenance() -> TestResult<()> {
 
     let mut returned_config = original.clone();
     returned_config.biases.diff_on = 77;
-    let mut returned_state = configuration_state(
-        10,
-        2,
-        1,
-        wire::ApplyStatus::DriverCallReturned,
-    );
+    let mut returned_state = configuration_state(10, 2, 1, wire::ApplyStatus::DriverCallReturned);
     returned_state.requested = returned_config.clone();
     returned_state.current = Some(original.clone());
     returned_state.current_origin = wire::ValueOrigin::ApplicationShadow;
@@ -603,7 +575,10 @@ fn apply_request_generation_fencing_and_provenance() -> TestResult<()> {
     );
     assert_eq!(controls.configuration.applied(), Some(&original));
     let returned_provenance = controls.configuration.provenance();
-    assert_eq!(returned_provenance.driver_returned, Some(returned_config.clone()));
+    assert_eq!(
+        returned_provenance.driver_returned,
+        Some(returned_config.clone())
+    );
     assert_eq!(returned_provenance.readback, None);
     assert_eq!(
         returned_provenance.provenance(),
@@ -667,12 +642,7 @@ fn failure_interrupts_retry_and_revert_preserve_acknowledged_baseline() -> TestR
     let expected = controls.apply()?;
     assert_eq!(expected, ConfigurationRequest::new(10, 2));
 
-    let mut failed_state = configuration_state(
-        10,
-        2,
-        1,
-        wire::ApplyStatus::Rejected,
-    );
+    let mut failed_state = configuration_state(10, 2, 1, wire::ApplyStatus::Rejected);
     failed_state.requested.biases.diff_on = 77;
     failed_state.error = Some("driver rejected request".into());
     let mut failed_observation = live_observation(failed_state, Some(capabilities()?));
@@ -697,10 +667,7 @@ fn failure_interrupts_retry_and_revert_preserve_acknowledged_baseline() -> TestR
     controls.edit_raw_threshold(BiasField::DiffOn, "77")?;
     let retry = controls.apply()?;
     assert_eq!(retry, ConfigurationRequest::new(10, 3));
-    controls.expire_configuration_request(
-        ConfigurationRequest::new(10, 3),
-        "deadline".into(),
-    )?;
+    controls.expire_configuration_request(ConfigurationRequest::new(10, 3), "deadline".into())?;
     assert_eq!(
         controls.configuration.failed_request(),
         Some(ConfigurationRequest::new(10, 3))
@@ -752,7 +719,10 @@ fn failure_interrupts_retry_and_revert_preserve_acknowledged_baseline() -> TestR
     assert_eq!(pending.configuration.pending_request(), None);
     assert_eq!(pending.configuration.submitted_request(), None);
     assert!(pending.configuration.error().is_some());
-    assert_eq!(pending.configuration.applied(), Some(&DeviceSensorConfiguration::default()));
+    assert_eq!(
+        pending.configuration.applied(),
+        Some(&DeviceSensorConfiguration::default())
+    );
     Ok(())
 }
 
@@ -765,10 +735,8 @@ fn explicit_ack_reject_and_stale_response_actions_are_typed() -> TestResult<()> 
     let request = controls.apply()?;
     assert_eq!(request, ConfigurationRequest::new(10, 2));
     let stale = expect_error(
-        controls.acknowledge_configuration_request(
-            ConfigurationRequest::new(10, 99),
-            original.clone(),
-        ),
+        controls
+            .acknowledge_configuration_request(ConfigurationRequest::new(10, 99), original.clone()),
         "stale ack",
     )?;
     assert!(matches!(
@@ -779,10 +747,8 @@ fn explicit_ack_reject_and_stale_response_actions_are_typed() -> TestResult<()> 
         }
     ));
     let stale_generation = expect_error(
-        controls.fail_configuration_request(
-            ConfigurationRequest::new(9, 2),
-            "stale generation".into(),
-        ),
+        controls
+            .fail_configuration_request(ConfigurationRequest::new(9, 2), "stale generation".into()),
         "stale generation fail",
     )?;
     assert!(matches!(
@@ -830,18 +796,15 @@ fn explicit_ack_reject_and_stale_response_actions_are_typed() -> TestResult<()> 
         "The camera rejected the configuration request."
     );
     let mut late = rejected.observation.clone();
-    let mut late_state = shadow_state(
-        10,
-        2,
-        2,
-        wire::ApplyStatus::AppliedUnverified,
-        &original,
-    );
+    let mut late_state = shadow_state(10, 2, 2, wire::ApplyStatus::AppliedUnverified, &original);
     late_state.requested.biases.diff_on = 88;
     late.configuration_state = Some(late_state);
     late.acknowledged_configuration = Some(original);
     rejected.observe(late);
-    assert_eq!(rejected.configuration.applied(), Some(&DeviceSensorConfiguration::default()));
+    assert_eq!(
+        rejected.configuration.applied(),
+        Some(&DeviceSensorConfiguration::default())
+    );
     Ok(())
 }
 
@@ -908,7 +871,10 @@ fn open_time_settings_validation_apply_and_reconnect() -> TestResult<()> {
     ));
     let request = live_change.apply()?;
     assert_eq!(request, ConfigurationRequest::new(10, 2));
-    let command = required(live_change.take_pending_commands().into_iter().next(), "live command")?;
+    let command = required(
+        live_change.take_pending_commands().into_iter().next(),
+        "live command",
+    )?;
     let DeviceControlsCommand::SubmitConfiguration(submission) = command else {
         return Err("expected configuration submission".into());
     };
@@ -917,20 +883,17 @@ fn open_time_settings_validation_apply_and_reconnect() -> TestResult<()> {
     assert!(submission.state.requested.enable_external_trigger);
 
     let applied = submission.state.requested.clone();
-    let mut applied_state = shadow_state(
-        10,
-        2,
-        2,
-        wire::ApplyStatus::AppliedUnverified,
-        &applied,
-    );
+    let mut applied_state = shadow_state(10, 2, 2, wire::ApplyStatus::AppliedUnverified, &applied);
     applied_state.requested = applied.clone();
     let mut observation = live_observation(applied_state, Some(capabilities()?));
     observation.acknowledged_configuration = Some(applied);
     live_change.observe(observation);
     let reopen = live_change.apply_reopen()?;
     assert_eq!(reopen, ConfigurationRequest::new(10, 3));
-    let command = required(live_change.take_pending_commands().into_iter().next(), "reopen command")?;
+    let command = required(
+        live_change.take_pending_commands().into_iter().next(),
+        "reopen command",
+    )?;
     let DeviceControlsCommand::SubmitConfiguration(submission) = command else {
         return Err("expected configuration submission".into());
     };
@@ -943,20 +906,17 @@ fn open_time_settings_validation_apply_and_reconnect() -> TestResult<()> {
 #[test]
 fn display_mode_presets_apply_revert_and_provenance() -> TestResult<()> {
     let original = DeviceSensorConfiguration::default();
-    let mut state = shadow_state(
-        41,
-        1,
-        1,
-        wire::ApplyStatus::AppliedUnverified,
-        &original,
-    );
+    let mut state = shadow_state(41, 1, 1, wire::ApplyStatus::AppliedUnverified, &original);
     state.visualization = VisualizationSettings::default();
     let mut observation = live_observation(state, Some(capabilities()?));
     observation.acknowledged_configuration = Some(original);
     let mut controls = DeviceControlsState::default();
     controls.observe(observation.clone());
     assert_eq!(
-        controls.display.configuration().map(|settings| settings.display_mode),
+        controls
+            .display
+            .configuration()
+            .map(|settings| settings.display_mode),
         Some(wire::DisplayMode::Manual)
     );
     assert!(matches!(
@@ -972,12 +932,18 @@ fn display_mode_presets_apply_revert_and_provenance() -> TestResult<()> {
     assert_eq!(draft.accumulation_ms, 25);
     let expected = controls.apply_display()?;
     assert_eq!(expected, ConfigurationRequest::new(41, 2));
-    let command = required(controls.take_pending_commands().into_iter().next(), "display command")?;
+    let command = required(
+        controls.take_pending_commands().into_iter().next(),
+        "display command",
+    )?;
     let DeviceControlsCommand::SubmitConfiguration(submission) = command else {
         return Err("expected configuration submission".into());
     };
     assert_eq!(submission.kind, ConfigurationSubmissionKind::Display);
-    assert_eq!(submission.state.visualization.display_preset, wire::DisplayPreset::Detail);
+    assert_eq!(
+        submission.state.visualization.display_preset,
+        wire::DisplayPreset::Detail
+    );
     assert!(matches!(
         expect_error(controls.revert_display(), "pending display")?,
         DeviceControlsError::DisplaySubmissionPending
@@ -989,9 +955,15 @@ fn display_mode_presets_apply_revert_and_provenance() -> TestResult<()> {
     returned_state.apply_status = wire::ApplyStatus::DriverCallReturned;
     observation.configuration_state = Some(returned_state);
     controls.observe(observation.clone());
-    assert_eq!(controls.display.submitted_request(), Some(ConfigurationRequest::new(41, 2)));
     assert_eq!(
-        controls.display.applied().map(|settings| settings.display_preset),
+        controls.display.submitted_request(),
+        Some(ConfigurationRequest::new(41, 2))
+    );
+    assert_eq!(
+        controls
+            .display
+            .applied()
+            .map(|settings| settings.display_preset),
         Some(wire::DisplayPreset::Balanced)
     );
 
@@ -1001,7 +973,10 @@ fn display_mode_presets_apply_revert_and_provenance() -> TestResult<()> {
     observation.configuration_state = Some(completed_state);
     controls.observe(observation);
     assert_eq!(
-        controls.display.applied().map(|settings| settings.display_preset),
+        controls
+            .display
+            .applied()
+            .map(|settings| settings.display_preset),
         Some(wire::DisplayPreset::Detail)
     );
     assert!(!controls.display.dirty());
@@ -1009,7 +984,10 @@ fn display_mode_presets_apply_revert_and_provenance() -> TestResult<()> {
     controls.stage_display_mode(wire::DisplayMode::Manual)?;
     controls.revert_display()?;
     assert_eq!(
-        controls.display.configuration().map(|settings| settings.display_mode),
+        controls
+            .display
+            .configuration()
+            .map(|settings| settings.display_mode),
         Some(wire::DisplayMode::Automatic)
     );
     let mut no_source = live_observation(
@@ -1021,7 +999,10 @@ fn display_mode_presets_apply_revert_and_provenance() -> TestResult<()> {
     let mut controls = DeviceControlsState::default();
     controls.observe(no_source);
     assert!(matches!(
-        expect_error(controls.stage_display_mode(wire::DisplayMode::Automatic), "no source")?,
+        expect_error(
+            controls.stage_display_mode(wire::DisplayMode::Automatic),
+            "no source"
+        )?,
         DeviceControlsError::DisplayRequiresActiveSource
     ));
     Ok(())
@@ -1068,7 +1049,10 @@ fn hot_pixel_check_selection_review_and_apply_gating() -> TestResult<()> {
     let request = controls.apply_hot_pixel_mask()?;
     assert_eq!(request, ConfigurationRequest::new(51, 2));
     assert_eq!(controls.hot_pixel.review, HotPixelReview::Pending);
-    let command = required(controls.take_pending_commands().into_iter().next(), "mask command")?;
+    let command = required(
+        controls.take_pending_commands().into_iter().next(),
+        "mask command",
+    )?;
     let DeviceControlsCommand::SubmitConfiguration(submission) = command else {
         return Err("expected configuration submission".into());
     };
@@ -1308,7 +1292,10 @@ fn hot_pixel_start_stop_copy_and_calibrated_flow() -> TestResult<()> {
     assert_eq!(plan.selection, HotPixelMaskSelection::Detected);
     assert!(plan.verify_post_mask);
     assert!(plan.start_recording);
-    assert_eq!(controls.calibrated_recording.stage, CalibratedRecordingStage::Baseline);
+    assert_eq!(
+        controls.calibrated_recording.stage,
+        CalibratedRecordingStage::Baseline
+    );
     assert!(matches!(
         controls.queued_commands().back(),
         Some(DeviceControlsCommand::StartCalibratedRecording { .. })
@@ -1328,16 +1315,16 @@ fn hot_pixel_start_stop_copy_and_calibrated_flow() -> TestResult<()> {
         controls.hot_pixel_apply_blocker(),
         Some(HotPixelApplyBlocker::CalibratedRecordingActive)
     ));
-    controls.advance_calibrated_recording(
-        CalibratedRecordingStage::Apply,
-        None,
-    )?;
-    assert_eq!(controls.calibrated_recording.stage, CalibratedRecordingStage::Apply);
-    controls.advance_calibrated_recording(
-        CalibratedRecordingStage::Completed,
-        None,
-    )?;
-    assert_eq!(controls.calibrated_recording.stage, CalibratedRecordingStage::Completed);
+    controls.advance_calibrated_recording(CalibratedRecordingStage::Apply, None)?;
+    assert_eq!(
+        controls.calibrated_recording.stage,
+        CalibratedRecordingStage::Apply
+    );
+    controls.advance_calibrated_recording(CalibratedRecordingStage::Completed, None)?;
+    assert_eq!(
+        controls.calibrated_recording.stage,
+        CalibratedRecordingStage::Completed
+    );
     assert!(!controls.calibrated_recording.is_active());
     assert!(matches!(
         expect_error(controls.cancel_calibrated_recording(), "not active")?,
@@ -1347,7 +1334,10 @@ fn hot_pixel_start_stop_copy_and_calibrated_flow() -> TestResult<()> {
     let mut controls = prepared_state()?;
     controls.calibrate_and_record("capture.mcap".into(), 50)?;
     controls.cancel_calibrated_recording()?;
-    assert_eq!(controls.calibrated_recording.stage, CalibratedRecordingStage::Cancelled);
+    assert_eq!(
+        controls.calibrated_recording.stage,
+        CalibratedRecordingStage::Cancelled
+    );
     assert!(matches!(
         controls.queued_commands().back(),
         Some(DeviceControlsCommand::CancelCalibratedRecording)
@@ -1379,7 +1369,10 @@ fn preset_schema_is_strict_bounded_and_never_overwrites() -> TestResult<()> {
     let text = std::str::from_utf8(&bytes)?;
     let lines = text.lines().collect::<Vec<_>>();
     assert_eq!(lines.len(), 31);
-    assert_eq!(lines.first().copied(), Some("format=prophesee-sensor-preset"));
+    assert_eq!(
+        lines.first().copied(),
+        Some("format=prophesee-sensor-preset")
+    );
     assert_eq!(lines.get(1).copied(), Some("schema_version=1"));
     assert_eq!(lines.get(2).copied(), Some("name=Bench thresholds"));
     assert!(text.contains("value_origin=operator-draft\n"));
@@ -1390,7 +1383,8 @@ fn preset_schema_is_strict_bounded_and_never_overwrites() -> TestResult<()> {
     assert_eq!(decoded.configuration(), &configuration);
 
     let schema_error = match SensorPreset::decode(
-        text.replace("schema_version=1", "schema_version=2").as_bytes(),
+        text.replace("schema_version=1", "schema_version=2")
+            .as_bytes(),
         &driver,
     ) {
         Ok(_) => return Err("schema version 2 must fail".into()),
@@ -1405,32 +1399,51 @@ fn preset_schema_is_strict_bounded_and_never_overwrites() -> TestResult<()> {
     ));
     assert!(matches!(
         SensorPreset::decode(
-            text.replace("biases.diff_on=42", "biases.diff_on=256").as_bytes(),
+            text.replace("biases.diff_on=42", "biases.diff_on=256")
+                .as_bytes(),
             &driver
         ),
         Err(PresetError::BiasRegisterOutOfRange)
     ));
     assert!(matches!(
         SensorPreset::decode(
-            text.replace("biases.diff_on=42", "biases.diff_on=+42").as_bytes(),
+            text.replace("biases.diff_on=42", "biases.diff_on=+42")
+                .as_bytes(),
             &driver
         ),
-        Err(PresetError::InvalidDecimal(PresetField::Bias(BiasField::DiffOn)))
+        Err(PresetError::InvalidDecimal(PresetField::Bias(
+            BiasField::DiffOn
+        )))
     ));
     assert!(matches!(
-        SensorPreset::decode(text.replace("driver.version=0.17.0", "driver.version=0.18.2").as_bytes(), &driver),
+        SensorPreset::decode(
+            text.replace("driver.version=0.17.0", "driver.version=0.18.2")
+                .as_bytes(),
+            &driver
+        ),
         Err(PresetError::DriverProfileMismatch)
     ));
     assert!(matches!(
-        SensorPreset::decode(text.replace("enable_output=true", "enable_output=1").as_bytes(), &driver),
+        SensorPreset::decode(
+            text.replace("enable_output=true", "enable_output=1")
+                .as_bytes(),
+            &driver
+        ),
         Err(PresetError::InvalidBoolean(PresetField::EnableOutput))
     ));
     assert!(matches!(
-        SensorPreset::decode(text.replace("clock=internal-with-output", "clock=unknown").as_bytes(), &driver),
+        SensorPreset::decode(
+            text.replace("clock=internal-with-output", "clock=unknown")
+                .as_bytes(),
+            &driver
+        ),
         Err(PresetError::UnsupportedClock)
     ));
     assert!(matches!(
-        SensorPreset::decode(text.replace("name=Bench thresholds", "name= ").as_bytes(), &driver),
+        SensorPreset::decode(
+            text.replace("name=Bench thresholds", "name= ").as_bytes(),
+            &driver
+        ),
         Err(PresetError::InvalidName)
     ));
     assert!(matches!(
@@ -1483,9 +1496,10 @@ fn preset_load_stages_only_draft_and_respects_expert_opt_in() -> TestResult<()> 
     let mut controls = prepared_state()?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("Open time.sensor-preset");
-    let driver = PresetDriver::from_capabilities(
-        required(controls.observation.device_capabilities.as_ref(), "caps")?,
-    )?;
+    let driver = PresetDriver::from_capabilities(required(
+        controls.observation.device_capabilities.as_ref(),
+        "caps",
+    )?)?;
     let mut configuration = DeviceSensorConfiguration::default();
     configuration.biases.diff_on = 77;
     configuration.enable_output = false;
@@ -1503,15 +1517,15 @@ fn preset_load_stages_only_draft_and_respects_expert_opt_in() -> TestResult<()> 
     controls.set_expert_raw_thresholds(true);
     let loaded = controls.load_preset(&path)?;
     assert_eq!(loaded.name(), "Open time");
-    let draft = required(
-        controls.configuration.configuration(),
-        "preset draft",
-    )?;
+    let draft = required(controls.configuration.configuration(), "preset draft")?;
     assert_eq!(draft.biases.diff_on, 77);
     assert!(!draft.enable_output);
     assert_eq!(draft.x_mask[0], 1);
     assert_eq!(draft.clock, wire::ClockValue::External);
-    assert_eq!(controls.configuration.applied(), Some(&DeviceSensorConfiguration::default()));
+    assert_eq!(
+        controls.configuration.applied(),
+        Some(&DeviceSensorConfiguration::default())
+    );
     assert!(controls.configuration.dirty());
     assert!(controls.preset_status.contains("Loaded preset Open time"));
 
@@ -1534,7 +1548,10 @@ fn preset_load_stages_only_draft_and_respects_expert_opt_in() -> TestResult<()> 
     assert_eq!(reopen.clock, wire::ClockValue::External);
 
     controls.revert()?;
-    assert_eq!(controls.configuration.configuration(), Some(&DeviceSensorConfiguration::default()));
+    assert_eq!(
+        controls.configuration.configuration(),
+        Some(&DeviceSensorConfiguration::default())
+    );
 
     let preserve_path = directory.path().join("Preserve.sensor-preset");
     save_new_preset(&preserve_path, driver.clone(), configuration.clone())?;
@@ -1593,7 +1610,11 @@ fn view_renders_stable_keys_roles_labels_and_operates_headlessly() -> TestResult
     );
     runtime.frame(0.0);
     let elements = runtime.elements();
-    let has_key = |key: &str| elements.iter().any(|element| element.key.as_deref() == Some(key));
+    let has_key = |key: &str| {
+        elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some(key))
+    };
     assert!(has_key("device-controls-root"));
     assert!(has_key("dc-status"));
     assert!(has_key("dc-write-state"));
@@ -1672,7 +1693,12 @@ fn view_renders_stable_keys_roles_labels_and_operates_headlessly() -> TestResult
         "root element",
     )?;
     assert_eq!(root.role, "group");
-    assert!(root.accessible_name.as_deref().is_some_and(|name| name.contains("Camera Controls")) || root.label.as_deref() == Some("Camera Controls"));
+    assert!(
+        root.accessible_name
+            .as_deref()
+            .is_some_and(|name| name.contains("Camera Controls"))
+            || root.label.as_deref() == Some("Camera Controls")
+    );
     let value = required(
         elements
             .iter()
@@ -1680,10 +1706,12 @@ fn view_renders_stable_keys_roles_labels_and_operates_headlessly() -> TestResult
         "bias value element",
     )?;
     assert_eq!(value.role, "textbox");
-    assert!(value
-        .label
-        .as_deref()
-        .is_some_and(|label| label.contains("ON threshold bias")));
+    assert!(
+        value
+            .label
+            .as_deref()
+            .is_some_and(|label| label.contains("ON threshold bias"))
+    );
     let apply = required(
         elements
             .iter()
@@ -1713,9 +1741,11 @@ fn view_renders_stable_keys_roles_labels_and_operates_headlessly() -> TestResult
     });
     runtime.frame(0.0);
     let elements = runtime.elements();
-    assert!(elements
-        .iter()
-        .any(|element| element.key.as_deref() == Some("dc-editor")));
+    assert!(
+        elements
+            .iter()
+            .any(|element| element.key.as_deref() == Some("dc-editor"))
+    );
     runtime.update(|app, _tx| {
         if let Err(error) = app.device_controls.set_editor_text("77") {
             app.device_controls.message = error.to_string();
@@ -1752,15 +1782,27 @@ fn view_renders_stable_keys_roles_labels_and_operates_headlessly() -> TestResult
         "readback provenance",
     )?;
     assert_eq!(readback.role, "textbox");
-    assert!(elements
-        .iter()
-        .any(|element| element.text.as_deref() == Some("Unavailable")));
+    assert!(
+        elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Unavailable"))
+    );
     assert_eq!(
-        empty_runtime.state.device_controls.configuration.provenance().readback,
+        empty_runtime
+            .state
+            .device_controls
+            .configuration
+            .provenance()
+            .readback,
         None
     );
     assert_eq!(
-        empty_runtime.state.device_controls.configuration.provenance().provenance(),
+        empty_runtime
+            .state
+            .device_controls
+            .configuration
+            .provenance()
+            .provenance(),
         ReadbackProvenance::Unavailable
     );
     Ok(())
@@ -1777,13 +1819,7 @@ fn provenance_view_reports_unavailable_and_never_fabricates_zero() -> TestResult
     assert_eq!(empty.readback_label(), "Unavailable");
 
     let original = DeviceSensorConfiguration::default();
-    let mut state = shadow_state(
-        21,
-        3,
-        2,
-        wire::ApplyStatus::VerifiedReadback,
-        &original,
-    );
+    let mut state = shadow_state(21, 3, 2, wire::ApplyStatus::VerifiedReadback, &original);
     state.applied_origin = wire::ValueOrigin::ApplicationShadow;
     state.current_origin = wire::ValueOrigin::ApplicationShadow;
     state.readback_mode = wire::ReadbackMode::DeviceReadback;
