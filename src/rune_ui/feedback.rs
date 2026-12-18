@@ -391,11 +391,16 @@ pub fn status_droplet_popover(
     let palette = ui.palette;
     let tone = status.tone.color(palette);
     let color = ui.color(tone);
+    let hint = action_hint.filter(|hint| !hint.is_empty());
+    let description = match hint {
+        Some(hint) => format!("{} {hint}", status.description()),
+        None => status.description(),
+    };
     let mut popover = col()
         .key(format!("{}-popover", status.key))
         .role("tooltip")
         .label(format!("{} details", status.name))
-        .description(status.description())
+        .description(description)
         .w(ui.rem(STATUS_DROPLET_POPOVER_WIDTH_REM))
         .max_w(ui.rem(STATUS_DROPLET_POPOVER_MAX_WIDTH_REM))
         .min_w(ui.rem(0.0))
@@ -423,7 +428,7 @@ pub fn status_droplet_popover(
                 .min_w(ui.rem(0.0)),
         );
     }
-    if let Some(hint) = action_hint.filter(|hint| !hint.is_empty()) {
+    if let Some(hint) = hint {
         popover = popover.child(
             caption_medium(ui, hint, ui.color(palette.accent))
                 .wrap()

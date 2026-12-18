@@ -219,9 +219,7 @@ fn apply_recording_context_scene(state: &mut AppState) {
     state
         .recording_context
         .set_intent(RecordingIntent::ResearchDeclared);
-    state
-        .recording_context
-        .set_loading(LoadingMode::Pressure);
+    state.recording_context.set_loading(LoadingMode::Pressure);
     let field = ContextField::Text(TextField::SkinSample);
     state
         .recording_context

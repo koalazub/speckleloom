@@ -605,7 +605,7 @@ impl Compositor<AppState> for PreviewCompositor {
             self.built = Arc::new(Mutex::new(None));
             shared.update_gpu_bytes(0);
             match gpu_handle {
-                Some(gpu) if !rune::is_headless() => {
+                Some(gpu) if !crate::rune_app::state::headless_runtime_active() => {
                     let built = Arc::clone(&self.built);
                     let shared_worker = Arc::clone(&shared);
                     let wake = self.wake.clone();

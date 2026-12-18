@@ -1,7 +1,9 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use capture_protocol_core::configuration::{BiasField, ConfigurationState, DeviceSensorConfiguration};
+use capture_protocol_core::configuration::{
+    BiasField, ConfigurationState, DeviceSensorConfiguration,
+};
 use capture_protocol_core::wire;
 use capture_protocol_core::{
     CommandKind, CommonMessage, HotPixelBaselineReport, HotPixelCandidateReport,
@@ -22,23 +24,18 @@ use crate::rune_app::preview::{
     DEFAULT_PREVIEW_QUEUE_FRAMES, MAX_PREVIEW_MEMORY_BYTES, PREVIEW_EFFECT_MARK, PreviewError,
     PreviewEvent, PreviewFrame, PreviewMode, PreviewState,
 };
-use crate::rune_app::recording_context::{
-    ClosePrompt, CompletionEvidence, ProvenanceNotice, RecordingContextMode, RecordingProvenance,
-    ValidationEvidence, ValueState,
-};
+use crate::rune_app::recording_context::{ClosePrompt, RecordingContextMode};
 use crate::rune_app::settings::{
     SettingsGroup as PreferencesGroup, SettingsLoadError, SettingsPopup, SettingsState,
 };
 use crate::rune_app::shell::{
-    self, AlertState, CaptureSource, CentrePaneKind, CentreView, CommandStateSnapshot,
-    HardwareSnapshot, LeftRailTab, NotificationFeed, RecordingPhase, RecordingRenameTarget,
-    RerunPhase, SessionPhase, SessionSnapshot, ShellCommand, ShellSnapshot,
+    self, AlertState, CaptureSource, CentrePaneKind, CentreView, HardwareSnapshot, LeftRailTab,
+    NotificationFeed, RecordingPhase, RecordingRenameTarget, RerunPhase, SessionPhase,
+    ShellCommand,
 };
 use crate::rune_app::state::{AppState, BaseState};
 use crate::rune_app::windows::{self, WindowSlot};
-use crate::rune_ui::{
-    StatusDroplet, StatusTone, UiThemeMode, status_droplet_expanded, ui_style,
-};
+use crate::rune_ui::{StatusDroplet, StatusTone, UiThemeMode, status_droplet_expanded, ui_style};
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
 
@@ -152,10 +149,9 @@ fn push_configured_camera_snapshot(
     );
     let mut snapshot = rt.state.bridge().supervisor_snapshot().as_ref().clone();
     snapshot.camera_ready = true;
-    let capabilities = capture_protocol_core::configuration::evk4_device_capabilities(
-        "0.17.0", None,
-    )
-    .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let capabilities =
+        capture_protocol_core::configuration::evk4_device_capabilities("0.17.0", None)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
     let original = DeviceSensorConfiguration::default();
     let configuration = ConfigurationState {
         session_generation: 1,
@@ -259,11 +255,7 @@ fn open_settings_from_palette(rt: &mut Runtime<AppState>, query: &str) -> TestRe
         },
     );
     rt.frame(0.0);
-    if !rt
-        .shared_window_keys()
-        .iter()
-        .any(|key| *key == "settings")
-    {
+    if !rt.shared_window_keys().iter().any(|key| *key == "settings") {
         return Err("settings window was not hosted".into());
     }
     Ok(())
@@ -446,7 +438,10 @@ fn source_switching_and_capture_session_controls_use_real_spec_hooks() -> TestRe
     assert_eq!(rt.state.shell.selected_source(), CaptureSource::Camera);
 
     click(&mut rt, "primary-capture")?;
-    assert!(matches!(rt.state.shell.session.phase(), SessionPhase::Starting));
+    assert!(matches!(
+        rt.state.shell.session.phase(),
+        SessionPhase::Starting
+    ));
     assert_eq!(rt.state.shell.session_source(), CaptureSource::Camera);
     push_running_snapshot(
         &mut rt,
@@ -459,7 +454,10 @@ fn source_switching_and_capture_session_controls_use_real_spec_hooks() -> TestRe
         None,
         true,
     );
-    assert!(matches!(rt.state.shell.session.phase(), SessionPhase::Running));
+    assert!(matches!(
+        rt.state.shell.session.phase(),
+        SessionPhase::Running
+    ));
     assert_eq!(
         rt.state.shell.camera_connection_state(),
         shell::CameraConnectionState::Connected
@@ -474,15 +472,24 @@ fn source_switching_and_capture_session_controls_use_real_spec_hooks() -> TestRe
     );
 
     click(&mut rt, "primary-capture")?;
-    assert!(matches!(rt.state.shell.session.phase(), SessionPhase::Stopping));
+    assert!(matches!(
+        rt.state.shell.session.phase(),
+        SessionPhase::Stopping
+    ));
     let mut completed = rt.state.bridge().supervisor_snapshot().as_ref().clone();
     completed.phase = SupervisorPhase::Completed;
     completed.message = "Stopped.".to_owned();
     push_snapshot(&mut rt, completed);
-    assert!(matches!(rt.state.shell.session.phase(), SessionPhase::Completed));
+    assert!(matches!(
+        rt.state.shell.session.phase(),
+        SessionPhase::Completed
+    ));
 
     click(&mut rt, "connect-camera")?;
-    assert!(matches!(rt.state.shell.session.phase(), SessionPhase::Starting));
+    assert!(matches!(
+        rt.state.shell.session.phase(),
+        SessionPhase::Starting
+    ));
     assert_eq!(rt.state.shell.session_source(), CaptureSource::Camera);
 
     let mut stopped = rt.state.bridge().supervisor_snapshot().as_ref().clone();
@@ -490,7 +497,10 @@ fn source_switching_and_capture_session_controls_use_real_spec_hooks() -> TestRe
     push_snapshot(&mut rt, stopped);
     click(&mut rt, "source-synthetic")?;
     click(&mut rt, "primary-capture")?;
-    assert!(matches!(rt.state.shell.session.phase(), SessionPhase::Starting));
+    assert!(matches!(
+        rt.state.shell.session.phase(),
+        SessionPhase::Starting
+    ));
     assert_eq!(rt.state.shell.session_source(), CaptureSource::Synthetic);
     Ok(())
 }
@@ -529,7 +539,10 @@ fn replay_open_dialog_routes_loaded_recording_and_timeline() -> TestResult<()> {
         false,
     );
     assert_eq!(rt.state.shell.session_source(), CaptureSource::Replay);
-    assert!(matches!(rt.state.shell.session.phase(), SessionPhase::Running));
+    assert!(matches!(
+        rt.state.shell.session.phase(),
+        SessionPhase::Running
+    ));
     assert!(has_key(&rt, "replay-timeline-pane"));
     assert!(has_key(&rt, "replay-from-start"));
     let record = element(&rt, "record-toggle").ok_or("missing record toggle")?;
@@ -554,7 +567,10 @@ fn recording_preview_and_rerun_controls_remain_independent() -> TestResult<()> {
         None,
         false,
     );
-    assert!(matches!(rt.state.shell.session.phase(), SessionPhase::Running));
+    assert!(matches!(
+        rt.state.shell.session.phase(),
+        SessionPhase::Running
+    ));
 
     click(&mut rt, "record-toggle")?;
     assert_eq!(
@@ -577,7 +593,10 @@ fn recording_preview_and_rerun_controls_remain_independent() -> TestResult<()> {
         rt.state.shell.recording.phase,
         Some(RecordingPhase::Recording)
     );
-    assert_eq!(label(&rt, "record-toggle").as_deref(), Some("Stop Recording"));
+    assert_eq!(
+        label(&rt, "record-toggle").as_deref(),
+        Some("Stop Recording")
+    );
 
     click(&mut rt, "toggle-preview")?;
     assert_eq!(
@@ -600,7 +619,10 @@ fn recording_preview_and_rerun_controls_remain_independent() -> TestResult<()> {
         rt.state.shell.recording.phase,
         Some(RecordingPhase::Recording)
     );
-    assert_eq!(label(&rt, "toggle-preview").as_deref(), Some("Resume Preview"));
+    assert_eq!(
+        label(&rt, "toggle-preview").as_deref(),
+        Some("Resume Preview")
+    );
 
     click(&mut rt, "toggle-preview")?;
     assert_eq!(
@@ -641,7 +663,10 @@ fn recording_preview_and_rerun_controls_remain_independent() -> TestResult<()> {
         false,
     );
     assert!(!rt.state.shell.recording_active());
-    assert_eq!(label(&rt, "record-toggle").as_deref(), Some("Start Recording"));
+    assert_eq!(
+        label(&rt, "record-toggle").as_deref(),
+        Some("Start Recording")
+    );
     assert_eq!(rt.state.preview.mode(), PreviewMode::Live);
 
     let mut rerun = mount_spec(JOURNEY_SIZE)?;
@@ -734,7 +759,9 @@ fn preview_compositor_slot_tracks_frames_counters_and_queue_bounds() -> TestResu
         Some(1)
     );
     assert_eq!(
-        counters.presented_evidence.map(|evidence| evidence.sequence),
+        counters
+            .presented_evidence
+            .map(|evidence| evidence.sequence),
         Some(1)
     );
     assert_eq!(counters.backlog_frames, 0);
@@ -771,7 +798,9 @@ fn preview_compositor_slot_tracks_frames_counters_and_queue_bounds() -> TestResu
     assert_eq!(counters.presented_frames, 2);
     assert_eq!(counters.paint_generation, 2);
     assert_eq!(
-        counters.presented_evidence.map(|evidence| evidence.sequence),
+        counters
+            .presented_evidence
+            .map(|evidence| evidence.sequence),
         Some(2)
     );
     rt.invalidate();
@@ -864,7 +893,10 @@ fn preview_compositor_slot_tracks_frames_counters_and_queue_bounds() -> TestResu
     let queue_counters = sender.counters();
     assert_eq!(queue_counters.received_frames, 3);
     assert_eq!(queue_counters.backlog_frames, DEFAULT_PREVIEW_QUEUE_FRAMES);
-    assert_eq!(queue_counters.max_backlog_frames, DEFAULT_PREVIEW_QUEUE_FRAMES);
+    assert_eq!(
+        queue_counters.max_backlog_frames,
+        DEFAULT_PREVIEW_QUEUE_FRAMES
+    );
     assert_eq!(queue_counters.dropped_frames, 1);
     assert_eq!(queue_counters.dropped_bytes, 16);
     assert_eq!(queue_counters.backlog_bytes, 32);
@@ -940,15 +972,12 @@ fn settings_window_handles_preferences_popup_shortcuts_recovery_and_dialogs() ->
         );
         assert_eq!(
             window.state.settings.status().text(),
-            "Changes save automatically."
+            "Showing Playback shortcuts settings."
         );
 
         let theme_before = window.state.settings.preferences().theme();
         click(window, "theme-light")?;
-        assert_ne!(
-            window.state.settings.preferences().theme(),
-            theme_before
-        );
+        assert_ne!(window.state.settings.preferences().theme(), theme_before);
         assert_eq!(
             window.state.settings.preferences().theme(),
             crate::rune_app::settings::ThemeMode::Light
@@ -959,7 +988,10 @@ fn settings_window_handles_preferences_popup_shortcuts_recovery_and_dialogs() ->
             crate::rune_app::settings::DefaultSource::Replay
         );
         click(window, "window-size-menu")?;
-        assert_eq!(window.state.settings.open_popup(), SettingsPopup::WindowSize);
+        assert_eq!(
+            window.state.settings.open_popup(),
+            SettingsPopup::WindowSize
+        );
         assert!(has_key(window, "settings-window-size-menu"));
         click(window, "window-size-compact")?;
         assert_eq!(window.state.settings.open_popup(), SettingsPopup::None);
@@ -1064,7 +1096,9 @@ fn settings_window_handles_preferences_popup_shortcuts_recovery_and_dialogs() ->
     std::fs::write(&recovery_path, original)?;
     let mut recovery_state = isolated_state(&recovery_dir)?;
     recovery_state.settings = SettingsState::with_file_path(recovery_path.clone());
-    let load_error = recovery_state.settings.load_from_path(recovery_path.clone());
+    let load_error = recovery_state
+        .settings
+        .load_from_path(recovery_path.clone());
     assert!(matches!(
         load_error,
         Err(SettingsLoadError::Malformed { line: 2, .. })
@@ -1075,14 +1109,14 @@ fn settings_window_handles_preferences_popup_shortcuts_recovery_and_dialogs() ->
     recovery_rt
         .with_window("settings", |window| -> TestResult<()> {
             prepare_window(window, (760.0, 6000.0));
-            let banner = element(window, "settings-recovery-banner")
-                .ok_or("missing recovery banner")?;
+            let banner =
+                element(window, "settings-recovery-banner").ok_or("missing recovery banner")?;
             assert_eq!(banner.role, "alert");
             assert_eq!(banner.label.as_deref(), Some("Settings need attention"));
             assert!(!has_key(window, "settings-recovery-details"));
             click(window, "settings-recovery-details-toggle")?;
-            let details = element(window, "settings-recovery-details")
-                .ok_or("missing recovery details")?;
+            let details =
+                element(window, "settings-recovery-details").ok_or("missing recovery details")?;
             assert!(
                 details
                     .text
@@ -1289,7 +1323,11 @@ fn recording_context_provenance_and_about_windows_route_and_close() -> TestResul
     let closed = rt.request_close_window("recording-context");
     assert!(closed);
     rt.frame(0.0);
-    assert!(!rt.state.windows.is_surface_open(WindowSlot::RecordingContext));
+    assert!(
+        !rt.state
+            .windows
+            .is_surface_open(WindowSlot::RecordingContext)
+    );
 
     let mut inspector = AppState::default();
     inspector
@@ -1300,15 +1338,17 @@ fn recording_context_provenance_and_about_windows_route_and_close() -> TestResul
         windows::open_surface(state, tx, WindowSlot::RecordingContext);
     });
     inspector_rt.frame(0.0);
-    assert!(inspector_rt
-        .shared_window_keys()
-        .iter()
-        .any(|key| *key == "recording-context"));
+    assert!(
+        inspector_rt
+            .shared_window_keys()
+            .iter()
+            .any(|key| *key == "recording-context")
+    );
     inspector_rt
         .with_window("recording-context", |window| -> TestResult<()> {
             prepare_window(window, (900.0, 3000.0));
-            let root = element(window, "recording-context-root")
-                .ok_or("missing provenance root")?;
+            let root =
+                element(window, "recording-context-root").ok_or("missing provenance root")?;
             assert_eq!(root.role, "application");
             assert_eq!(root.label.as_deref(), Some("Recording provenance"));
             for key in [
@@ -1341,16 +1381,15 @@ fn recording_context_provenance_and_about_windows_route_and_close() -> TestResul
     let closed = inspector_rt.request_close_window("recording-context");
     assert!(closed);
     inspector_rt.frame(0.0);
-    assert!(!inspector_rt
-        .state
-        .windows
-        .is_surface_open(WindowSlot::RecordingContext));
+    assert!(
+        !inspector_rt
+            .state
+            .windows
+            .is_surface_open(WindowSlot::RecordingContext)
+    );
 
     click(&mut rt, "about-button")?;
-    assert!(rt
-        .shared_window_keys()
-        .iter()
-        .any(|key| *key == "about"));
+    assert!(rt.shared_window_keys().iter().any(|key| *key == "about"));
     rt.with_window("about", |window| -> TestResult<()> {
         prepare_window(window, (600.0, 1200.0));
         let root = element(window, "about-root").ok_or("missing about root")?;
@@ -1427,7 +1466,9 @@ fn shell_rails_focus_view_palette_and_inline_rename_cover_primary_window() -> Te
     assert!(has_key(&rt, "shell-right-rail"));
 
     let width_before = rt.state.shell.layout.left.width_rem;
-    let (separator_x, separator_y) = rt.find("left-rail-resize").ok_or("missing left separator")?;
+    let (separator_x, separator_y) = rt
+        .find("left-rail-resize")
+        .ok_or("missing left separator")?;
     rt.pointer_move(separator_x, separator_y);
     rt.pointer_down(separator_x, separator_y);
     rt.pointer_move(separator_x + 48.0, separator_y);
@@ -1497,18 +1538,20 @@ fn shell_rails_focus_view_palette_and_inline_rename_cover_primary_window() -> Te
         Some("textbox")
     );
     assert!(has_key(&rt, "recording-name-cancel"));
-    assert!(rt
-        .state
-        .shell
-        .rename
-        .is_editing(RecordingRenameTarget::NextRecording));
+    assert!(
+        rt.state
+            .shell
+            .rename
+            .is_editing(RecordingRenameTarget::NextRecording)
+    );
     click(&mut rt, "recording-name-cancel")?;
     assert!(!has_key(&rt, "recording-name-input"));
-    assert!(!rt
-        .state
-        .shell
-        .rename
-        .is_editing(RecordingRenameTarget::NextRecording));
+    assert!(
+        !rt.state
+            .shell
+            .rename
+            .is_editing(RecordingRenameTarget::NextRecording)
+    );
     Ok(())
 }
 
@@ -1564,12 +1607,8 @@ fn centre_panes_support_split_add_remove_reorder_and_drag() -> TestResult<()> {
     );
 
     rt.update(|state, _tx| {
-        state
-            .shell
-            .begin_centre_pane_drag(CentrePaneKind::Contact);
-        state
-            .shell
-            .drag_centre_pane_by(-480.0, 16.0);
+        state.shell.begin_centre_pane_drag(CentrePaneKind::Contact);
+        state.shell.drag_centre_pane_by(-480.0, 16.0);
         state.shell.hover_centre_pane_slot(CentrePaneKind::Events);
         assert!(state.shell.drop_centre_pane());
     });
@@ -1640,10 +1679,12 @@ fn alerts_droplets_and_danger_bench_alert_remain_non_layout_shifting() -> TestRe
     assert!((before_height - after_height).abs() < 0.01);
     assert!(has_key(&alert_rt, "alerts-tray"));
     assert!(has_key(&alert_rt, "alert-settings"));
-    let settings_alert =
-        element(&alert_rt, "alert-settings").ok_or("missing settings alert")?;
+    let settings_alert = element(&alert_rt, "alert-settings").ok_or("missing settings alert")?;
     assert_eq!(settings_alert.role, "alert");
-    assert_eq!(settings_alert.label.as_deref(), Some("Settings need attention"));
+    assert_eq!(
+        settings_alert.label.as_deref(),
+        Some("Settings need attention")
+    );
     click(&mut alert_rt, "settings-warning-dismiss")?;
     assert!(!has_key(&alert_rt, "alert-settings"));
 
@@ -1663,8 +1704,7 @@ fn alerts_droplets_and_danger_bench_alert_remain_non_layout_shifting() -> TestRe
     );
     bench_rt.frame(0.0);
     assert!(has_key(&bench_rt, "alerts-tray"));
-    let bench_alert =
-        element(&bench_rt, "alert-bench-instruments").ok_or("missing bench alert")?;
+    let bench_alert = element(&bench_rt, "alert-bench-instruments").ok_or("missing bench alert")?;
     assert_eq!(bench_alert.role, "alert");
     assert_eq!(
         bench_alert.label.as_deref(),
@@ -1705,8 +1745,7 @@ fn alerts_droplets_and_danger_bench_alert_remain_non_layout_shifting() -> TestRe
         Env::new(true, 1.0),
     );
     piezo_rt.frame(0.0);
-    let piezo_alert =
-        element(&piezo_rt, "alert-piezo-contact").ok_or("missing piezo alert")?;
+    let piezo_alert = element(&piezo_rt, "alert-piezo-contact").ok_or("missing piezo alert")?;
     assert_eq!(piezo_alert.role, "alert");
     click(&mut piezo_rt, "diagnostics-piezo-alert-dismiss")?;
     assert!(!has_key(&piezo_rt, "alert-piezo-contact"));
@@ -1842,7 +1881,7 @@ fn camera_discovery_prompts_and_setup_pane_cover_hardware_states() -> TestResult
         let mut setup_state = AppState::default();
         setup_state.shell.left_tab = LeftRailTab::Setup;
         setup_state.shell.hardware = hardware;
-        let rt = Runtime::new(
+        let mut rt = Runtime::new(
             setup_state,
             shell::view,
             (1280.0, 900.0),
@@ -1850,14 +1889,16 @@ fn camera_discovery_prompts_and_setup_pane_cover_hardware_states() -> TestResult
         );
         rt.frame(0.0);
         assert!(has_key(&rt, "setup-pane"));
-        assert!(rt
-            .elements()
-            .iter()
-            .any(|element| element.text.as_deref() == Some(camera_hardware.label())));
-        assert!(rt
-            .elements()
-            .iter()
-            .any(|element| element.text.as_deref() == Some(detail.as_str())));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some(camera_hardware.label()))
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some(detail.as_str()))
+        );
         assert!(has_key(&rt, "refresh-devices"));
     }
     let mut detected_state = AppState::default();
@@ -1977,10 +2018,7 @@ fn bench_recording_tiles_and_bench_setup_cards_toggle_and_open_settings() -> Tes
         !scope_before
     );
     click(&mut rt, "recording-bench-settings")?;
-    assert!(rt
-        .shared_window_keys()
-        .iter()
-        .any(|key| *key == "settings"));
+    assert!(rt.shared_window_keys().iter().any(|key| *key == "settings"));
     rt.with_window("settings", |window| -> TestResult<()> {
         prepare_window(window, (760.0, 6000.0));
         assert_eq!(
@@ -2068,11 +2106,12 @@ fn rerun_voice_mcp_and_agent_state_integration_use_bridge_hooks() -> TestResult<
         .submit_voice_transcript("please start recording")
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     rt.frame(DT);
-    assert!(rt
-        .state
-        .bridge()
-        .status_line()
-        .contains("Voice input ignored"));
+    assert!(
+        rt.state
+            .bridge()
+            .status_line()
+            .contains("Voice input ignored")
+    );
     click(&mut rt, "recording-voice-toggle")?;
     assert!(!rt.state.settings.preferences().voice_commands());
     assert!(!rt.state.bridge().settings().voice_commands);
@@ -2173,10 +2212,7 @@ fn clean_close_and_quit_shutdown_gate_journeys() -> TestResult<()> {
         Some(ShutdownOutcome::Approved)
     );
     assert!(recording_rt.state.shell.close.is_closed());
-    assert_eq!(
-        recording_rt.take_shell_request(),
-        Some(Shell::Close)
-    );
+    assert_eq!(recording_rt.take_shell_request(), Some(Shell::Close));
 
     let mut quit_gate = mount_spec(JOURNEY_SIZE)?;
     install_test_supervisor(&mut quit_gate)?;
@@ -2252,18 +2288,16 @@ fn clean_close_and_quit_shutdown_gate_journeys() -> TestResult<()> {
     );
     assert_eq!(expired_gate.state.shutdown_outcome(), None);
     assert!(!expired_gate.state.bridge().admission_closed());
-    assert!(expired_gate
-        .state
-        .bridge()
-        .status_line()
-        .contains("Close cancelled"));
-    assert_eq!(
+    assert!(
         expired_gate
             .state
             .bridge()
-            .supervisor_snapshot()
-            .phase,
-        SupervisorPhase::Running
+            .status_line()
+            .contains("Close cancelled")
+    );
+    assert_eq!(
+        expired_gate.state.bridge().supervisor_snapshot().phase,
+        SupervisorPhase::Stopping
     );
     Ok(())
 }

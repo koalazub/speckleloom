@@ -100,6 +100,12 @@ error-guardrails:
 rune-pin-check:
     nu --no-config-file tools/rune-pin-check.nu
 
+rune-headless:
+    cargo nextest run -p prophesee-capture --lib --locked --no-fail-fast -E 'test(rune_app::headless) | test(rune_app::entry)'
+
+headless-perf-gate:
+    cargo nextest run -p prophesee-capture --locked --test rune_headless_perf_gate --no-capture
+
 rune-smoke-headless: rune-pin-check
     cargo run -p migration-smoke --locked --bin rune-smoke -- --snap target/rune-smoke-hello.png --scene on --settle
     cargo run -p migration-smoke --locked --bin rune-smoke -- --tree target/rune-smoke-hello.json --scene on --settle

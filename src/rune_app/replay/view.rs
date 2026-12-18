@@ -1257,7 +1257,8 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("replay-analysis-root")
         .role("group")
         .label("Replay timeline, filters and Rerun actions")
-        .size(viewport_width, viewport_height)
+        .w_full()
+        .min_w(0.0)
         .gap(0.0)
         .on_key(
             |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
@@ -1270,7 +1271,7 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
                 .role("group")
                 .label("Replay timeline, filters and Rerun actions")
                 .w_full()
-                .h_full()
+                .min_w(0.0)
                 .gap(gap)
                 .px(padding)
                 .py(padding)

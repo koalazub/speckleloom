@@ -45,6 +45,10 @@ impl BaseState {
     }
 }
 
+pub(crate) fn headless_runtime_active() -> bool {
+    rune::credentials::headless_runtime_noted() || rune::is_headless()
+}
+
 #[derive(Default)]
 pub struct AppState {
     pub base: BaseState,
@@ -69,7 +73,7 @@ impl AppState {
         self.base.setup(waker);
         self.windows.primary_ready = true;
         if !cfg!(test)
-            && !rune::is_headless()
+            && !headless_runtime_active()
             && let Err(error) = self.base.bridge.start_camera_discovery()
         {
             self.shell

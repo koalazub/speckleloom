@@ -369,7 +369,7 @@ impl AppState {
     }
 
     fn sync_voice_runtime(&mut self) -> bool {
-        if cfg!(test) || rune::is_headless() {
+        if cfg!(test) || crate::rune_app::state::headless_runtime_active() {
             return false;
         }
         let enabled = self.settings.preferences().voice_commands();

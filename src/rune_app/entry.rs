@@ -128,7 +128,7 @@ pub fn run() {
 fn app_setup(state: &mut AppState, waker: Waker) {
     AppState::setup(state, waker);
     state.windows.on_setup();
-    if !rune::is_headless() {
+    if !crate::rune_app::state::headless_runtime_active() {
         let usb_handle = state.windows.app_handle_for_platform();
         if let Some(handle) = usb_handle {
             let install_result = crate::native_usb::install(move |event| {

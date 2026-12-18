@@ -120,6 +120,7 @@ pub struct ServiceBridge {
     last_replay_events_dropped: u64,
     last_paint_sequence: Option<u64>,
     last_paint: Option<AgentPaintEvidence>,
+    last_agent_publication_revision: Option<u64>,
     agent_discovery: Option<AgentCachedDiscovery>,
     hardware_observation: HardwareObservation,
     last_service_state: ServiceStateView,
@@ -184,6 +185,7 @@ impl ServiceBridge {
             last_replay_events_dropped: 0,
             last_paint_sequence: None,
             last_paint: None,
+            last_agent_publication_revision: None,
             agent_discovery: None,
             hardware_observation: HardwareObservation::default(),
             last_service_state,
@@ -1349,8 +1351,13 @@ impl ServiceBridge {
     }
 
     fn refresh_agent_publication(&mut self) {
+        let revision = self.supervisor.revision();
+        if self.last_agent_publication_revision == Some(revision) {
+            return;
+        }
         let snapshot = self.supervisor.snapshot();
         self.publish_agent_for_snapshot(&snapshot);
+        self.last_agent_publication_revision = Some(revision);
     }
 
     fn publish_agent_for_snapshot(&mut self, snapshot: &SupervisorSnapshot) {
@@ -1695,9 +1702,10 @@ impl ServiceBridge {
 
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
         self.clock = clock;
-        if let Some((snapshot, _revision)) = self.supervisor.refresh() {
+        if let Some((snapshot, revision)) = self.supervisor.refresh() {
             self.reconcile_snapshot(&snapshot);
             self.publish_agent_for_snapshot(&snapshot);
+            self.last_agent_publication_revision = Some(revision);
             self.mark_visible();
         }
         for event in self.supervisor.take_replay_events() {
@@ -1815,6 +1823,7 @@ impl ServiceBridge {
     pub(crate) fn test_install_supervisor(&mut self) {
         self.supervisor = SupervisorController::test_handle(Arc::clone(&self.wake));
         self.last_session_generation = 0;
+        self.last_agent_publication_revision = None;
     }
 
     #[cfg(test)]
