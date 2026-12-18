@@ -291,7 +291,7 @@
             jq -e '
               (.elements | type) == "array"
               and (.elements | length) > 0
-              and (.elements | any(.key == "switch" and .role == "switch" and .label == "Rune Smoke"))
+              and (.elements | any(.key == "switch" and .role == "switch" and .label == "Rune smoke"))
               and (.elements | any((.text // "") == "Rune smoke on"))
               and (.viewport[0] == 320 and .viewport[1] == 200)
             ' "$work/rune-smoke.json" > /dev/null
