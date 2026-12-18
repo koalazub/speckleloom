@@ -63,10 +63,17 @@ impl SpatialCells {
         } else {
             &mut self.off
         };
-        counts[index] = counts[index].checked_add(1).ok_or_else(|| {
+        let count = counts
+            .get_mut(index)
+            .ok_or_else(|| "Event coordinates exceed the recorded display cells.".to_owned())?;
+        *count = count.checked_add(1).ok_or_else(|| {
             "Display-cell event count overflowed; inspection is incomplete.".to_owned()
         })?;
-        self.last_us[index] = Some(event.t_us);
+        let last_us = self
+            .last_us
+            .get_mut(index)
+            .ok_or_else(|| "Event coordinates exceed the recorded display cells.".to_owned())?;
+        *last_us = Some(event.t_us);
         Ok(())
     }
 

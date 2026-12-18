@@ -148,8 +148,12 @@ impl ObservationWriter {
                 }
                 self.origin_us.get_or_insert(event.t_us);
                 let polarity = usize::from(event.on);
-                let index = self.polarity_seen[polarity];
-                self.polarity_seen[polarity] += 1;
+                let seen = self
+                    .polarity_seen
+                    .get_mut(polarity)
+                    .ok_or_else(|| "Recorded event polarity counter is unavailable.".to_owned())?;
+                let index = *seen;
+                *seen += 1;
                 self.seen += 1;
                 if self.roi_session.filters_primary_raw_stream() {
                     if self.coverage.contains(event.t_us)
@@ -157,7 +161,10 @@ impl ObservationWriter {
                     {
                         let first_buffered =
                             *self.first_buffered_event_us.get_or_insert(event.t_us);
-                        self.polarity_buffered[polarity] += 1;
+                        let buffered_slot = self.polarity_buffered.get_mut(polarity).ok_or_else(
+                            || "Recorded event polarity counter is unavailable.".to_owned(),
+                        )?;
+                        *buffered_slot += 1;
                         self.events.push(event);
                         if self.events.len() >= BATCH_ROWS
                             || (!self.first_flushed
@@ -173,7 +180,21 @@ impl ObservationWriter {
                     if self.coverage.contains(event.t_us)
                         && index.is_multiple_of(self.coverage.stride)
                     {
-                        if self.polarity_displayed[polarity] + self.polarity_buffered[polarity]
+                        let displayed_count = self
+                            .polarity_displayed
+                            .get(polarity)
+                            .copied()
+                            .ok_or_else(|| {
+                                "Recorded event polarity counter is unavailable.".to_owned()
+                            })?;
+                        let buffered_count = self
+                            .polarity_buffered
+                            .get(polarity)
+                            .copied()
+                            .ok_or_else(|| {
+                                "Recorded event polarity counter is unavailable.".to_owned()
+                            })?;
+                        if displayed_count + buffered_count
                             >= MAX_DISPLAYED_EVENTS_PER_POLARITY
                         {
                             return Err(format!(
@@ -183,7 +204,10 @@ impl ObservationWriter {
                         }
                         let first_buffered =
                             *self.first_buffered_event_us.get_or_insert(event.t_us);
-                        self.polarity_buffered[polarity] += 1;
+                        let buffered_slot = self.polarity_buffered.get_mut(polarity).ok_or_else(
+                            || "Recorded event polarity counter is unavailable.".to_owned(),
+                        )?;
+                        *buffered_slot += 1;
                         self.events.push(event);
                         if self.events.len() >= BATCH_ROWS
                             || (!self.first_flushed
@@ -365,7 +389,11 @@ impl ObservationWriter {
                     space_time,
                 )
                 .map_err(|error| format!("Cannot stream spatiotemporal events: {error}"))?;
-            self.polarity_displayed[usize::from(on)] += count as u64;
+            let displayed_counter = self
+                .polarity_displayed
+                .get_mut(usize::from(on))
+                .ok_or_else(|| "Recorded event polarity counter is unavailable.".to_owned())?;
+            *displayed_counter += count as u64;
         }
         log_space_time_transforms(
             &self.rec,

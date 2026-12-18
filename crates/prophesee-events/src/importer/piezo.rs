@@ -11,38 +11,48 @@ pub(super) fn piezo_onset_device_us(samples: &[PiezoSample]) -> Vec<u64> {
         .iter()
         .map(|sample| f64::from(sample.raw) / 65_535.0 * 3_300.0)
         .collect();
-    let median = |input: &[f64]| -> f64 {
+    let median = |input: &[f64]| -> Option<f64> {
         let mut sorted = input.to_vec();
         sorted.sort_by(|left, right| left.total_cmp(right));
         let middle = sorted.len() / 2;
         if sorted.len().is_multiple_of(2) {
-            (sorted[middle - 1] + sorted[middle]) / 2.0
+            let lower = *sorted.get(middle.checked_sub(1)?)?;
+            let upper = *sorted.get(middle)?;
+            Some((lower + upper) / 2.0)
         } else {
-            sorted[middle]
+            sorted.get(middle).copied()
         }
     };
-    let center = median(&values);
+    let Some(center) = median(&values) else {
+        return Vec::new();
+    };
     let deviations: Vec<f64> = values.iter().map(|value| (value - center).abs()).collect();
-    let threshold = 6.0 * 1.4826 * median(&deviations);
+    let Some(median_deviation) = median(&deviations) else {
+        return Vec::new();
+    };
+    let threshold = 6.0 * 1.4826 * median_deviation;
     if threshold <= 0.0 {
         return Vec::new();
     }
-    let rearm_threshold = 2.0 * 1.4826 * median(&deviations);
+    let rearm_threshold = 2.0 * 1.4826 * median_deviation;
     let first_us = samples.first().map_or(0, |sample| sample.device_us);
     let mut onsets = Vec::new();
     let mut run_start: Option<usize> = None;
     let mut armed = true;
-    for (index, sample) in samples.iter().enumerate() {
+    for (index, (sample, value)) in samples.iter().zip(values.iter().copied()).enumerate() {
         if sample.device_us.saturating_sub(first_us) < 200_000 {
             run_start = None;
             continue;
         }
-        let deviation = (values[index] - center).abs();
+        let deviation = (value - center).abs();
         if deviation > threshold {
             if armed {
                 let start = *run_start.get_or_insert(index);
                 if index - start + 1 >= 3 {
-                    onsets.push(samples[start].device_us);
+                    let Some(started) = samples.get(start) else {
+                        return Vec::new();
+                    };
+                    onsets.push(started.device_us);
                     run_start = None;
                     armed = false;
                 }

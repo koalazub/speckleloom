@@ -62,20 +62,20 @@ impl SpatialRoi {
 
     pub fn parse(raw: &str) -> Result<Self, String> {
         let parts = raw.split(',').map(str::trim).collect::<Vec<_>>();
-        if parts.len() != 4 {
+        let [x_min, y_min, x_max, y_max] = parts.as_slice() else {
             return Err(format!(
                 "Spatial ROI must have four comma-separated pixel bounds x_min,y_min,x_max,y_max (got {raw:?})."
             ));
-        }
+        };
         let parse_coord = |text: &str, label: &str| {
             text.parse::<u16>()
                 .map_err(|error| format!("Invalid ROI {label} coordinate {text:?}: {error}"))
         };
         Self::new(
-            parse_coord(parts[0], "x_min")?,
-            parse_coord(parts[1], "y_min")?,
-            parse_coord(parts[2], "x_max")?,
-            parse_coord(parts[3], "y_max")?,
+            parse_coord(x_min, "x_min")?,
+            parse_coord(y_min, "y_min")?,
+            parse_coord(x_max, "x_max")?,
+            parse_coord(y_max, "y_max")?,
         )
     }
 
@@ -523,22 +523,41 @@ impl RoiKymograph {
         })
     }
 
-    fn push(&mut self, event: NativeEvent, fallback_origin_us: u64) {
+    fn push(&mut self, event: NativeEvent, fallback_origin_us: u64) -> Result<(), String> {
         let origin = *self.origin_us.get_or_insert(fallback_origin_us);
         let col = usize::try_from(event.t_us.saturating_sub(origin) / self.bin_us)
             .unwrap_or(self.bins.saturating_sub(1))
             .min(self.bins.saturating_sub(1));
         let rx = usize::from(event.x - self.roi.x_min);
         let ry = usize::from(event.y - self.roi.y_min);
-        let x_idx = rx * self.bins + col;
-        let y_idx = ry * self.bins + col;
+        let x_idx = rx
+            .checked_mul(self.bins)
+            .and_then(|row| row.checked_add(col))
+            .ok_or_else(|| "ROI kymograph x index overflows time-bin storage.".to_owned())?;
+        let y_idx = ry
+            .checked_mul(self.bins)
+            .and_then(|row| row.checked_add(col))
+            .ok_or_else(|| "ROI kymograph y index overflows time-bin storage.".to_owned())?;
         if event.on {
-            self.x_on[x_idx] = self.x_on[x_idx].saturating_add(1);
-            self.y_on[y_idx] = self.y_on[y_idx].saturating_add(1);
+            let x = self.x_on.get_mut(x_idx).ok_or_else(|| {
+                "ROI kymograph x index exceeds time-bin storage.".to_owned()
+            })?;
+            *x = x.saturating_add(1);
+            let y = self.y_on.get_mut(y_idx).ok_or_else(|| {
+                "ROI kymograph y index exceeds time-bin storage.".to_owned()
+            })?;
+            *y = y.saturating_add(1);
         } else {
-            self.x_off[x_idx] = self.x_off[x_idx].saturating_add(1);
-            self.y_off[y_idx] = self.y_off[y_idx].saturating_add(1);
+            let x = self.x_off.get_mut(x_idx).ok_or_else(|| {
+                "ROI kymograph x index exceeds time-bin storage.".to_owned()
+            })?;
+            *x = x.saturating_add(1);
+            let y = self.y_off.get_mut(y_idx).ok_or_else(|| {
+                "ROI kymograph y index exceeds time-bin storage.".to_owned()
+            })?;
+            *y = y.saturating_add(1);
         }
+        Ok(())
     }
 
     fn render_polarity_rgb(on: &[u32], off: &[u32]) -> Vec<u8> {
@@ -829,23 +848,39 @@ impl RoiChannel {
         }
         self.rates.receive(rec, event)?;
         if let Some(kymograph) = &mut self.kymograph {
-            kymograph.push(event, kymograph_origin_us);
+            kymograph.push(event, kymograph_origin_us)?;
         }
         let polarity = usize::from(event.on);
-        let index = self.polarity_seen[polarity];
-        self.polarity_seen[polarity] += 1;
+        let seen = self
+            .polarity_seen
+            .get_mut(polarity)
+            .ok_or_else(|| "ROI event polarity counter is unavailable.".to_owned())?;
+        let index = *seen;
+        *seen += 1;
         self.seen += 1;
         if index.is_multiple_of(self.stride) {
-            if self.polarity_displayed[polarity] + self.polarity_buffered[polarity]
-                >= MAX_DISPLAYED_EVENTS_PER_POLARITY
-            {
+            let displayed_count = self
+                .polarity_displayed
+                .get(polarity)
+                .copied()
+                .ok_or_else(|| "ROI event polarity counter is unavailable.".to_owned())?;
+            let buffered_count = self
+                .polarity_buffered
+                .get(polarity)
+                .copied()
+                .ok_or_else(|| "ROI event polarity counter is unavailable.".to_owned())?;
+            if displayed_count + buffered_count >= MAX_DISPLAYED_EVENTS_PER_POLARITY {
                 return Err(format!(
                     "{} coverage exceeds the {MAX_DISPLAYED_EVENTS_PER_POLARITY}-event capacity per polarity at stride {}. Narrow the ROI, narrow the impulse interval, or increase the stride; the original MCAP is unchanged.",
                     self.role.label(),
                     self.stride
                 ));
             }
-            self.polarity_buffered[polarity] += 1;
+            let buffered_slot = self
+                .polarity_buffered
+                .get_mut(polarity)
+                .ok_or_else(|| "ROI event polarity counter is unavailable.".to_owned())?;
+            *buffered_slot += 1;
             self.buffered_events.push(event);
             if self.raster_events.len() < MAX_RASTER_EVENTS {
                 self.raster_events.push(event);
@@ -915,7 +950,11 @@ impl RoiChannel {
                 cube,
             )
             .map_err(|error| format!("Cannot stream ROI 3D cube events: {error}"))?;
-            self.polarity_displayed[usize::from(on)] += count as u64;
+            let displayed_slot = self
+                .polarity_displayed
+                .get_mut(usize::from(on))
+                .ok_or_else(|| "ROI event polarity counter is unavailable.".to_owned())?;
+            *displayed_slot += count as u64;
         }
         self.displayed += self.buffered_events.len() as u64;
         self.polarity_buffered = [0; 2];
@@ -1352,16 +1391,24 @@ impl ContextMinimap {
         })
     }
 
-    fn push(&mut self, event: NativeEvent) {
+    fn push(&mut self, event: NativeEvent) -> Result<(), String> {
         if !self.geometry.contains(event.x, event.y) {
-            return;
+            return Ok(());
         }
-        let idx = (u32::from(event.y) * self.geometry.width() + u32::from(event.x)) as usize;
-        if event.on {
-            self.on[idx] = self.on[idx].saturating_add(1);
+        let idx = usize::from(event.y)
+            .checked_mul(self.geometry.width() as usize)
+            .and_then(|row| row.checked_add(usize::from(event.x)))
+            .ok_or_else(|| "Context minimap coordinate overflows pixel storage.".to_owned())?;
+        let counts = if event.on {
+            &mut self.on
         } else {
-            self.off[idx] = self.off[idx].saturating_add(1);
-        }
+            &mut self.off
+        };
+        let count = counts.get_mut(idx).ok_or_else(|| {
+            "Context minimap coordinate exceeds pixel storage.".to_owned()
+        })?;
+        *count = count.saturating_add(1);
+        Ok(())
     }
 
     fn log(
@@ -1484,7 +1531,7 @@ impl RoiImpulseWriter {
                 .map_or(event.t_us, |prev| prev.max(event.t_us)),
         );
         if let Some(minimap) = &mut self.minimap {
-            minimap.push(event);
+            minimap.push(event)?;
         }
         let primary_kept = self
             .primary

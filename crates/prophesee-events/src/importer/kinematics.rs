@@ -190,16 +190,24 @@ impl FrameAccumulator {
         }
     }
 
-    fn push(&mut self, rx: usize, ry: usize, on: bool, t_us: u64) {
+    fn push(&mut self, rx: usize, ry: usize, on: bool, t_us: u64) -> Result<(), String> {
         if self.next_emit_us.is_none() {
             self.next_emit_us = Some(t_us.saturating_add(self.window_us));
         }
-        let idx = ry * self.width + rx;
-        if on {
-            self.on_counts[idx] = self.on_counts[idx].saturating_add(1);
+        let idx = ry
+            .checked_mul(self.width)
+            .and_then(|row| row.checked_add(rx))
+            .ok_or_else(|| "Patch coordinate overflows frame accumulator storage.".to_owned())?;
+        let counts = if on {
+            &mut self.on_counts
         } else {
-            self.off_counts[idx] = self.off_counts[idx].saturating_add(1);
-        }
+            &mut self.off_counts
+        };
+        let count = counts
+            .get_mut(idx)
+            .ok_or_else(|| "Patch coordinate exceeds frame accumulator storage.".to_owned())?;
+        *count = count.saturating_add(1);
+        Ok(())
     }
 
     fn maybe_flush(
@@ -590,10 +598,19 @@ impl KinematicsEngine {
         )?;
 
         let w = self.geometry.width() as usize;
-        let pix_idx = y as usize * w + x as usize;
+        let pix_idx = usize::from(event.y)
+            .checked_mul(w)
+            .and_then(|row| row.checked_add(usize::from(event.x)))
+            .ok_or_else(|| "Event coordinate overflows kinematics pixel storage.".to_owned())?;
         let pol_code = if event.on { 2_u8 } else { 1_u8 };
-        let prev_pol = self.last_pol[pix_idx];
-        let prev_t = self.last_t_any[pix_idx];
+        let prev_pol = *self
+            .last_pol
+            .get(pix_idx)
+            .ok_or_else(|| "Event coordinate exceeds kinematics pixel storage.".to_owned())?;
+        let prev_t = *self
+            .last_t_any
+            .get(pix_idx)
+            .ok_or_else(|| "Event coordinate exceeds kinematics pixel storage.".to_owned())?;
         let mut is_same_pol = false;
         let mut is_opp_pol = false;
         if prev_pol != 0 && event.t_us.saturating_sub(prev_t) <= SAME_POL_MAX_GAP_US {
@@ -606,13 +623,27 @@ impl KinematicsEngine {
                 self.total_opp_pol += 1;
             }
         }
-        self.last_pol[pix_idx] = pol_code;
-        self.last_t_any[pix_idx] = event.t_us;
+        let last_pol = self
+            .last_pol
+            .get_mut(pix_idx)
+            .ok_or_else(|| "Event coordinate exceeds kinematics pixel storage.".to_owned())?;
+        *last_pol = pol_code;
+        let last_t_any = self
+            .last_t_any
+            .get_mut(pix_idx)
+            .ok_or_else(|| "Event coordinate exceeds kinematics pixel storage.".to_owned())?;
+        *last_t_any = event.t_us;
         let stamp_t = event.t_us.max(1);
         if event.on {
-            self.last_t_on[pix_idx] = stamp_t;
+            let last_t = self.last_t_on.get_mut(pix_idx).ok_or_else(|| {
+                "Event coordinate exceeds kinematics timestamp storage.".to_owned()
+            })?;
+            *last_t = stamp_t;
         } else {
-            self.last_t_off[pix_idx] = stamp_t;
+            let last_t = self.last_t_off.get_mut(pix_idx).ok_or_else(|| {
+                "Event coordinate exceeds kinematics timestamp storage.".to_owned()
+            })?;
+            *last_t = stamp_t;
         }
         self.current_bin_total += 1;
         self.total_events_in_region += 1;
@@ -621,22 +652,43 @@ impl KinematicsEngine {
         let rel_y = usize::from(event.y - self.analysis_region.y_min);
         let sx = (rel_x / self.surface_scale as usize).min(self.surface_w - 1);
         let sy = (rel_y / self.surface_scale as usize).min(self.surface_h - 1);
-        let sidx = sy * self.surface_w + sx;
+        let sidx = sy
+            .checked_mul(self.surface_w)
+            .and_then(|row| row.checked_add(sx))
+            .ok_or_else(|| "Event coordinate overflows kinematics surface storage.".to_owned())?;
         if event.on {
-            self.surface_last_on[sidx] = stamp_t;
+            let surface = self.surface_last_on.get_mut(sidx).ok_or_else(|| {
+                "Event coordinate exceeds kinematics surface timestamp storage.".to_owned()
+            })?;
+            *surface = stamp_t;
         } else {
-            self.surface_last_off[sidx] = stamp_t;
+            let surface = self.surface_last_off.get_mut(sidx).ok_or_else(|| {
+                "Event coordinate exceeds kinematics surface timestamp storage.".to_owned()
+            })?;
+            *surface = stamp_t;
         }
-        self.surface_total[sidx] = self.surface_total[sidx].saturating_add(1);
+        let surface_total = self.surface_total.get_mut(sidx).ok_or_else(|| {
+            "Event coordinate exceeds kinematics surface count storage.".to_owned()
+        })?;
+        *surface_total = surface_total.saturating_add(1);
         if is_same_pol {
-            self.surface_same[sidx] = self.surface_same[sidx].saturating_add(1);
+            let surface_same = self.surface_same.get_mut(sidx).ok_or_else(|| {
+                "Event coordinate exceeds kinematics surface count storage.".to_owned()
+            })?;
+            *surface_same = surface_same.saturating_add(1);
         } else if is_opp_pol {
-            self.surface_opp[sidx] = self.surface_opp[sidx].saturating_add(1);
+            let surface_opp = self.surface_opp.get_mut(sidx).ok_or_else(|| {
+                "Event coordinate exceeds kinematics surface count storage.".to_owned()
+            })?;
+            *surface_opp = surface_opp.saturating_add(1);
         }
 
         let tx = ((rel_x as f64 / self.tile_w_px) as usize).min(self.tile_cols - 1);
         let ty = ((rel_y as f64 / self.tile_h_px) as usize).min(self.tile_rows - 1);
-        let tidx = ty * self.tile_cols + tx;
+        let tidx = ty
+            .checked_mul(self.tile_cols)
+            .and_then(|row| row.checked_add(tx))
+            .ok_or_else(|| "Event coordinate overflows kinematics tile storage.".to_owned())?;
 
         self.sae_event_counter += 1;
         if self
@@ -657,7 +709,13 @@ impl KinematicsEngine {
                 stamp_t,
             ) {
                 let speed = vx.hypot(vy);
-                for tile in [&mut self.current_tiles[tidx], &mut self.frame_tiles[tidx]] {
+                let current_tile = self.current_tiles.get_mut(tidx).ok_or_else(|| {
+                    "Event coordinate exceeds kinematics tile storage.".to_owned()
+                })?;
+                let frame_tile = self.frame_tiles.get_mut(tidx).ok_or_else(|| {
+                    "Event coordinate exceeds kinematics tile storage.".to_owned()
+                })?;
+                for tile in [current_tile, frame_tile] {
                     tile.vx_sum += vx;
                     tile.vy_sum += vy;
                     tile.speed_sum += speed;
@@ -670,11 +728,17 @@ impl KinematicsEngine {
             let px = usize::from(event.x - self.patch_roi.x_min);
             let py = usize::from(event.y - self.patch_roi.y_min);
             let pw = self.patch_roi.width_px() as usize;
-            let pidx = py * pw + px;
+            let pidx = py
+                .checked_mul(pw)
+                .and_then(|row| row.checked_add(px))
+                .ok_or_else(|| "Patch coordinate overflows kinematics patch storage.".to_owned())?;
             let delta = if event.on { 1_i16 } else { -1_i16 };
-            self.patch_bin_signed[pidx] = self.patch_bin_signed[pidx].saturating_add(delta);
-            self.frame_30fps.push(px, py, event.on, event.t_us);
-            self.frame_100fps.push(px, py, event.on, event.t_us);
+            let patch = self.patch_bin_signed.get_mut(pidx).ok_or_else(|| {
+                "Patch coordinate exceeds kinematics patch storage.".to_owned()
+            })?;
+            *patch = patch.saturating_add(delta);
+            self.frame_30fps.push(px, py, event.on, event.t_us)?;
+            self.frame_100fps.push(px, py, event.on, event.t_us)?;
         }
 
         Ok(())
@@ -730,7 +794,7 @@ impl KinematicsEngine {
         }
         self.patch_bin_signed.fill(0);
 
-        let mut tile_vectors = vec![TileVector::default(); self.tile_cols * self.tile_rows];
+        let mut tile_vectors = Vec::with_capacity(self.tile_cols * self.tile_rows);
         let mut sum_vx = 0.0;
         let mut sum_vy = 0.0;
         let mut sum_speed = 0.0;
@@ -739,16 +803,11 @@ impl KinematicsEngine {
         let mut tile_vec_sum_y = 0.0;
         let mut tile_mag_sum = 0.0;
 
-        for (idx, tile) in self.current_tiles.iter_mut().enumerate() {
-            if tile.flow_count > 0 {
+        for tile in &mut self.current_tiles {
+            let vector = if tile.flow_count > 0 {
                 let n = f64::from(tile.flow_count);
                 let vx = tile.vx_sum / n;
                 let vy = tile.vy_sum / n;
-                tile_vectors[idx] = TileVector {
-                    vx,
-                    vy,
-                    count: tile.flow_count,
-                };
                 sum_vx += tile.vx_sum;
                 sum_vy += tile.vy_sum;
                 sum_speed += tile.speed_sum;
@@ -756,7 +815,15 @@ impl KinematicsEngine {
                 tile_vec_sum_x += vx;
                 tile_vec_sum_y += vy;
                 tile_mag_sum += vx.hypot(vy);
-            }
+                TileVector {
+                    vx,
+                    vy,
+                    count: tile.flow_count,
+                }
+            } else {
+                TileVector::default()
+            };
+            tile_vectors.push(vector);
             *tile = TileAccum::default();
         }
 
@@ -829,7 +896,15 @@ impl KinematicsEngine {
 
         for row in 0..self.tile_rows {
             for col in 0..self.tile_cols {
-                let tile = &mut self.frame_tiles[row * self.tile_cols + col];
+                let tile_index = row
+                    .checked_mul(self.tile_cols)
+                    .and_then(|base| base.checked_add(col))
+                    .ok_or_else(|| {
+                        "Flow tile coordinate overflows kinematics tile storage.".to_owned()
+                    })?;
+                let tile = self.frame_tiles.get_mut(tile_index).ok_or_else(|| {
+                    "Flow tile coordinate exceeds kinematics tile storage.".to_owned()
+                })?;
                 if tile.flow_count >= 3 {
                     let n = f64::from(tile.flow_count);
                     let vx = (tile.vx_sum / n) as f32;
@@ -883,10 +958,30 @@ impl KinematicsEngine {
             let sy = usize::from(self.patch_roi.y_min) + py;
             for px in 0..pw {
                 let sx = usize::from(self.patch_roi.x_min) + px;
-                let gidx = sy * w + sx;
-                let pidx = py * pw + px;
-                patch_on[pidx] = self.last_t_on[gidx];
-                patch_off[pidx] = self.last_t_off[gidx];
+                let gidx = sy
+                    .checked_mul(w)
+                    .and_then(|row| row.checked_add(sx))
+                    .ok_or_else(|| {
+                        "Patch pixel overflows kinematics timestamp storage.".to_owned()
+                    })?;
+                let pidx = py
+                    .checked_mul(pw)
+                    .and_then(|row| row.checked_add(px))
+                    .ok_or_else(|| "Patch pixel overflows patch frame storage.".to_owned())?;
+                let t_on = *self.last_t_on.get(gidx).ok_or_else(|| {
+                    "Patch pixel exceeds kinematics timestamp storage.".to_owned()
+                })?;
+                let t_off = *self.last_t_off.get(gidx).ok_or_else(|| {
+                    "Patch pixel exceeds kinematics timestamp storage.".to_owned()
+                })?;
+                let on_slot = patch_on.get_mut(pidx).ok_or_else(|| {
+                    "Patch pixel exceeds patch frame storage.".to_owned()
+                })?;
+                *on_slot = t_on;
+                let off_slot = patch_off.get_mut(pidx).ok_or_else(|| {
+                    "Patch pixel exceeds patch frame storage.".to_owned()
+                })?;
+                *off_slot = t_off;
             }
         }
         let patch_rgb = render_time_surface_rgb(&patch_on, &patch_off, time_us, 4_000.0);
@@ -913,9 +1008,18 @@ impl KinematicsEngine {
                     let sy = usize::from(self.patch_roi.y_min) + pr * cell + dy;
                     for dx in 0..cell {
                         let sx = usize::from(self.patch_roi.x_min) + pc * cell + dx;
-                        let gidx = sy * w + sx;
-                        let t_on = self.last_t_on[gidx];
-                        let t_off = self.last_t_off[gidx];
+                        let gidx = sy
+                            .checked_mul(w)
+                            .and_then(|row| row.checked_add(sx))
+                            .ok_or_else(|| {
+                                "Patch cell overflows kinematics timestamp storage.".to_owned()
+                            })?;
+                        let t_on = *self.last_t_on.get(gidx).ok_or_else(|| {
+                            "Patch cell exceeds kinematics timestamp storage.".to_owned()
+                        })?;
+                        let t_off = *self.last_t_off.get(gidx).ok_or_else(|| {
+                            "Patch cell exceeds kinematics timestamp storage.".to_owned()
+                        })?;
                         let (sae, stamp) = if t_on >= t_off {
                             (&self.last_t_on, t_on)
                         } else {
@@ -1261,11 +1365,22 @@ impl KinematicsEngine {
 
         for y in 0..self.surface_h {
             for x in 0..self.surface_w {
-                let idx = y * self.surface_w + x;
-                let same = self.surface_same[idx];
-                let opp = self.surface_opp[idx];
+                let idx = y
+                    .checked_mul(self.surface_w)
+                    .and_then(|row| row.checked_add(x))
+                    .ok_or_else(|| {
+                        "Spatial cell overflows kinematics surface storage.".to_owned()
+                    })?;
+                let same = *self.surface_same.get(idx).ok_or_else(|| {
+                    "Spatial cell exceeds kinematics surface storage.".to_owned()
+                })?;
+                let opp = *self.surface_opp.get(idx).ok_or_else(|| {
+                    "Spatial cell exceeds kinematics surface storage.".to_owned()
+                })?;
                 let trans = u64::from(same) + u64::from(opp);
-                let total = self.surface_total[idx];
+                let total = *self.surface_total.get(idx).ok_or_else(|| {
+                    "Spatial cell exceeds kinematics surface storage.".to_owned()
+                })?;
                 if total == 0 {
                     rgb.extend_from_slice(&[12, 16, 24]);
                     continue;
@@ -1507,13 +1622,21 @@ impl KinematicsEngine {
             })
             .collect::<Vec<_>>();
 
-        let unsigned_stft = compute_stft(unsigned_series, &col_centers, n_fft, fs_hz);
-        let signed_stft = compute_stft(signed_series, &col_centers, n_fft, fs_hz);
+        let unsigned_stft = compute_stft(unsigned_series, &col_centers, n_fft, fs_hz)?;
+        let signed_stft = compute_stft(signed_series, &col_centers, n_fft, fs_hz)?;
 
+        let last_bin = bin_times.len().saturating_sub(1);
         let col_times = col_centers
             .iter()
-            .map(|&center| bin_times[center.min(bin_times.len() - 1)])
-            .collect::<Vec<_>>();
+            .map(|&center| {
+                bin_times
+                    .get(center.min(last_bin))
+                    .copied()
+                    .ok_or_else(|| {
+                        "Spectrogram column center exceeds kinematic bin storage.".to_owned()
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         log_spectrogram_entity(
             rec,
@@ -1815,7 +1938,7 @@ fn estimate_sae_local_flow(
         let row = ny * width;
         for dx in -1_isize..=1 {
             let nx = (x as isize + dx) as usize;
-            let stamp = sae[row + nx];
+            let stamp = *sae.get(row + nx)?;
             if stamp == 0 || stamp > t_us {
                 continue;
             }
@@ -1823,28 +1946,26 @@ fn estimate_sae_local_flow(
             if age > SAE_MAX_AGE_US {
                 continue;
             }
-            samples[count] = (age, dx as f64, dy as f64);
+            let slot = samples.get_mut(count)?;
+            *slot = (age, dx as f64, dy as f64);
             count += 1;
         }
     }
     if count < SAE_MIN_NEIGHBORS {
         return None;
     }
-    let full = fit_sae_plane(&samples[..count], SAE_MIN_R2);
+    let sample_slice = samples.get(..count)?;
+    let full = fit_sae_plane(sample_slice, SAE_MIN_R2);
     if let Some((vx, vy, r2)) = full
         && (r2 >= 0.80 || count <= SAE_TRIMMED_NEIGHBORS)
     {
         return Some((vx, vy));
     }
     if count > SAE_TRIMMED_NEIGHBORS {
-        for i in 1..count {
-            let mut j = i;
-            while j > 0 && samples[j - 1].0 > samples[j].0 {
-                samples.swap(j - 1, j);
-                j -= 1;
-            }
-        }
-        let trimmed = fit_sae_plane(&samples[..SAE_TRIMMED_NEIGHBORS], SAE_TRIMMED_MIN_R2);
+        let sort_slice = samples.get_mut(..count)?;
+        sort_slice.sort_by_key(|sample| sample.0);
+        let trimmed_slice = samples.get(..SAE_TRIMMED_NEIGHBORS)?;
+        let trimmed = fit_sae_plane(trimmed_slice, SAE_TRIMMED_MIN_R2);
         return match (full, trimmed) {
             (Some((fvx, fvy, fr2)), Some((tvx, tvy, tr2))) => {
                 if tr2 > fr2 {
@@ -1922,8 +2043,8 @@ fn compute_patch_zncc(
                 let py = y * width;
                 let cy = (y as i32 + dy) as usize * width;
                 for x in x0..x1 {
-                    let va = i64::from(prev[py + x]);
-                    let vb = i64::from(curr[cy + (x as i32 + dx) as usize]);
+                    let va = i64::from(*prev.get(py + x)?);
+                    let vb = i64::from(*curr.get(cy + (x as i32 + dx) as usize)?);
                     sum_a += va;
                     sum_b += vb;
                     sum_aa += va * va;
@@ -1973,10 +2094,14 @@ fn compute_field_div_curl(
     let inv_2dy = 0.5 / tile_h_px.max(1.0);
     for r in 1..(rows - 1) {
         for c in 1..(cols - 1) {
-            let left = tiles[r * cols + (c - 1)];
-            let right = tiles[r * cols + (c + 1)];
-            let up = tiles[(r - 1) * cols + c];
-            let down = tiles[(r + 1) * cols + c];
+            let (Some(left), Some(right), Some(up), Some(down)) = (
+                tiles.get(r * cols + (c - 1)),
+                tiles.get(r * cols + (c + 1)),
+                tiles.get((r - 1) * cols + c),
+                tiles.get((r + 1) * cols + c),
+            ) else {
+                continue;
+            };
             if left.count > 0 && right.count > 0 && up.count > 0 && down.count > 0 {
                 let dvx_dx = (right.vx - left.vx) * inv_2dx;
                 let dvy_dy = (down.vy - up.vy) * inv_2dy;
@@ -2018,27 +2143,74 @@ fn savitzky_golay_derivative(series: &[f64], dt_ms: f64) -> Vec<f64> {
         return out;
     }
     if n < 5 {
-        for i in 0..n {
-            let prev = series[i.saturating_sub(1)];
-            let next = series[(i + 1).min(n - 1)];
+        let Some(&first) = series.first() else {
+            return Vec::new();
+        };
+        let Some(&last) = series.last() else {
+            return Vec::new();
+        };
+        let previous_values = std::iter::once(first).chain(series.iter().copied().take(n - 1));
+        let next_values = series.iter().copied().skip(1).chain(std::iter::once(last));
+        for (i, (slot, (previous, next))) in out
+            .iter_mut()
+            .zip(previous_values.zip(next_values))
+            .enumerate()
+        {
             let span = if i == 0 || i + 1 == n {
                 dt_ms
             } else {
                 2.0 * dt_ms
             };
-            out[i] = (next - prev) / span;
+            *slot = (next - previous) / span;
         }
         return out;
     }
     let scale = 1.0 / (10.0 * dt_ms);
-    out[0] = (series[1] - series[0]) / dt_ms;
-    out[1] = (series[2] - series[0]) / (2.0 * dt_ms);
-    for i in 2..(n - 2) {
-        out[i] =
-            (-2.0 * series[i - 2] - series[i - 1] + series[i + 1] + 2.0 * series[i + 2]) * scale;
+    let Some(&first) = series.first() else {
+        return Vec::new();
+    };
+    let Some(&second) = series.get(1) else {
+        return Vec::new();
+    };
+    let Some(&third) = series.get(2) else {
+        return Vec::new();
+    };
+    let Some(first_out) = out.first_mut() else {
+        return Vec::new();
+    };
+    *first_out = (second - first) / dt_ms;
+    let Some(second_out) = out.get_mut(1) else {
+        return Vec::new();
+    };
+    *second_out = (third - first) / (2.0 * dt_ms);
+    for (window, slot) in series.windows(5).zip(out.iter_mut().skip(2).take(n - 4)) {
+        let (Some(&s0), Some(&s1), Some(&s3), Some(&s4)) = (
+            window.first(),
+            window.get(1),
+            window.get(3),
+            window.get(4),
+        ) else {
+            return Vec::new();
+        };
+        *slot = (-2.0 * s0 - s1 + s3 + 2.0 * s4) * scale;
     }
-    out[n - 2] = (series[n - 1] - series[n - 3]) / (2.0 * dt_ms);
-    out[n - 1] = (series[n - 1] - series[n - 2]) / dt_ms;
+    let Some(&last) = series.get(n - 1) else {
+        return Vec::new();
+    };
+    let Some(&before_last) = series.get(n - 2) else {
+        return Vec::new();
+    };
+    let Some(&third_last) = series.get(n - 3) else {
+        return Vec::new();
+    };
+    let Some(second_last_out) = out.get_mut(n - 2) else {
+        return Vec::new();
+    };
+    *second_last_out = (last - third_last) / (2.0 * dt_ms);
+    let Some(last_out) = out.get_mut(n - 1) else {
+        return Vec::new();
+    };
+    *last_out = (last - before_last) / dt_ms;
     out
 }
 
@@ -2073,18 +2245,19 @@ fn fft_radix2(buf: &mut [(f64, f64)]) {
         let half = len >> 1;
         let angle = -2.0 * PI / len as f64;
         let wlen = (angle.cos(), angle.sin());
-        let mut start = 0_usize;
-        while start < n {
+        for block in buf.chunks_exact_mut(len) {
+            let Some((left, right)) = block.split_at_mut_checked(half) else {
+                return;
+            };
             let mut w = (1.0_f64, 0.0_f64);
-            for k in 0..half {
-                let u = buf[start + k];
-                let t = buf[start + k + half];
+            for (u_slot, t_slot) in left.iter_mut().zip(right.iter_mut()) {
+                let u = *u_slot;
+                let t = *t_slot;
                 let v = (t.0 * w.0 - t.1 * w.1, t.0 * w.1 + t.1 * w.0);
-                buf[start + k] = (u.0 + v.0, u.1 + v.1);
-                buf[start + k + half] = (u.0 - v.0, u.1 - v.1);
+                *u_slot = (u.0 + v.0, u.1 + v.1);
+                *t_slot = (u.0 - v.0, u.1 - v.1);
                 w = (w.0 * wlen.0 - w.1 * wlen.1, w.0 * wlen.1 + w.1 * wlen.0);
             }
-            start += len;
         }
         len <<= 1;
     }
@@ -2096,7 +2269,12 @@ struct StftOutput {
     vibration_ratio: Vec<f64>,
 }
 
-fn compute_stft(series: &[f64], col_centers: &[usize], n_fft: usize, fs_hz: f64) -> StftOutput {
+fn compute_stft(
+    series: &[f64],
+    col_centers: &[usize],
+    n_fft: usize,
+    fs_hz: f64,
+) -> Result<StftOutput, String> {
     let freq_bins = n_fft / 2;
     let cols = col_centers.len();
     let half = (n_fft / 2) as isize;
@@ -2112,16 +2290,27 @@ fn compute_stft(series: &[f64], col_centers: &[usize], n_fft: usize, fs_hz: f64)
     for (col, &center) in col_centers.iter().enumerate() {
         let lo = center.saturating_sub(n_fft / 2);
         let hi = (center + n_fft / 2).min(series.len());
-        let valid = &series[lo..hi];
-        let mean = valid.iter().sum::<f64>() / valid.len().max(1) as f64;
+        let slice_len = hi.saturating_sub(lo);
+        let mean = series
+            .iter()
+            .skip(lo)
+            .take(slice_len)
+            .sum::<f64>()
+            / slice_len.max(1) as f64;
         for (k, slot) in buf.iter_mut().enumerate() {
             let idx = center as isize + k as isize - half;
-            let sample = if idx >= 0 && (idx as usize) < series.len() {
-                series[idx as usize] - mean
+            let sample = if idx >= 0 {
+                series
+                    .get(idx as usize)
+                    .copied()
+                    .map_or(0.0, |value| value - mean)
             } else {
                 0.0
             };
-            *slot = (sample * window[k], 0.0);
+            let window_value = *window
+                .get(k)
+                .ok_or_else(|| "Spectrogram FFT window exceeds its coefficients.".to_owned())?;
+            *slot = (sample * window_value, 0.0);
         }
         fft_radix2(&mut buf);
         let mut peak_bin = 0_usize;
@@ -2131,7 +2320,14 @@ fn compute_stft(series: &[f64], col_centers: &[usize], n_fft: usize, fs_hz: f64)
         for (f_bin, &(re, im)) in buf.iter().enumerate().take(freq_bins) {
             let pwr = re * re + im * im;
             let row = freq_bins - 1 - f_bin;
-            power_grid[row * cols + col] = pwr;
+            let index = row
+                .checked_mul(cols)
+                .and_then(|base| base.checked_add(col))
+                .ok_or_else(|| "Spectrogram power index overflows grid storage.".to_owned())?;
+            let slot = power_grid.get_mut(index).ok_or_else(|| {
+                "Spectrogram power index exceeds grid storage.".to_owned()
+            })?;
+            *slot = pwr;
             if f_bin >= 1 {
                 total_ac_power += pwr;
                 let freq = f_bin as f64 * df;
@@ -2153,11 +2349,11 @@ fn compute_stft(series: &[f64], col_centers: &[usize], n_fft: usize, fs_hz: f64)
         }
     }
 
-    StftOutput {
+    Ok(StftOutput {
         power_grid,
         dominant_hz,
         vibration_ratio,
-    }
+    })
 }
 
 struct GlobalSpectrum {
@@ -2173,11 +2369,11 @@ fn global_spectrum_stats(series: &[f64], fs_hz: f64) -> GlobalSpectrum {
         n_fft <<= 1;
     }
     let used = series.len().min(n_fft);
-    let mean = series[..used].iter().sum::<f64>() / used.max(1) as f64;
+    let mean = series.iter().take(used).sum::<f64>() / used.max(1) as f64;
     let mut buf = vec![(0.0_f64, 0.0_f64); n_fft];
-    for (k, &v) in series[..used].iter().enumerate() {
+    for ((k, &value), slot) in series.iter().take(used).enumerate().zip(buf.iter_mut()) {
         let w = 0.5 * (1.0 - (2.0 * PI * k as f64 / used as f64).cos());
-        buf[k] = ((v - mean) * w, 0.0);
+        *slot = ((value - mean) * w, 0.0);
     }
     fft_radix2(&mut buf);
     let half = n_fft / 2;
@@ -2286,8 +2482,9 @@ fn log_spectrogram_entity(
     .map_err(|error| format!("Cannot log spectrogram mains labels: {error}"))?;
 
     if !triggers.is_empty() && col_times.len() >= 2 {
-        let t_first = col_times[0];
-        let t_last = *col_times.last().unwrap_or(&t_first);
+        let (Some(&t_first), Some(&t_last)) = (col_times.first(), col_times.last()) else {
+            return Ok(());
+        };
         let span = t_last.saturating_sub(t_first).max(1) as f64;
         let trig_strips = triggers
             .iter()
