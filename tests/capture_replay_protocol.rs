@@ -4,11 +4,14 @@ pub use support::protocol;
 #[path = "../src/replay_clip.rs"]
 mod replay_clip;
 
+use replay_clip::{ClipSourceMetadata, ClipStorage, ClipStorageFile, RealClipStorage};
 use std::{
+    cell::RefCell,
     error::Error as StdError,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Seek, Write},
     path::Path,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -234,6 +237,17 @@ fn assert_no_partial_entries(directory: &Path) -> TestResult<()> {
         }
     }
     Ok(())
+}
+
+fn partial_entry_count(directory: &Path) -> TestResult<usize> {
+    let mut count = 0_usize;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().ends_with(".partial") {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 #[test]
@@ -2125,6 +2139,935 @@ fn direct_clip_export_rechecks_source_identity_during_export() -> TestResult<()>
     ));
     assert!(!replace_output.exists());
     assert_no_partial_entries(directory.path())?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageOperation {
+    CreateTemporary,
+    Write,
+    Flush,
+    SyncFile,
+    HardLink,
+    Rename,
+    RemoveFile,
+    SyncDirectory,
+    InspectOutput,
+    SourceMetadata,
+}
+
+impl StorageOperation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::CreateTemporary => "create_temporary",
+            Self::Write => "write",
+            Self::Flush => "flush",
+            Self::SyncFile => "sync_file",
+            Self::HardLink => "hard_link",
+            Self::Rename => "rename",
+            Self::RemoveFile => "remove_file",
+            Self::SyncDirectory => "sync_directory",
+            Self::InspectOutput => "inspect_output",
+            Self::SourceMetadata => "source_metadata",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultAction {
+    IoError(io::ErrorKind),
+    CancelAfter,
+    SourceChanged,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FaultRule {
+    operation: StorageOperation,
+    occurrence: u32,
+    action: FaultAction,
+}
+
+#[derive(Debug)]
+struct FaultRuleState {
+    operation: StorageOperation,
+    occurrence: u32,
+    seen: u32,
+    consumed: bool,
+    action: FaultAction,
+}
+
+#[derive(Debug)]
+struct FaultState {
+    rules: Vec<FaultRuleState>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl FaultState {
+    fn take(&mut self, operation: StorageOperation) -> Option<FaultAction> {
+        for rule in &mut self.rules {
+            if rule.consumed || rule.operation != operation {
+                continue;
+            }
+            rule.seen = rule.seen.saturating_add(1);
+            if rule.seen == rule.occurrence {
+                rule.consumed = true;
+                return Some(rule.action);
+            }
+        }
+        None
+    }
+
+    fn trigger_cancel(&self) -> io::Result<()> {
+        match &self.cancel {
+            Some(cancel) => {
+                cancel.store(true, Ordering::Release);
+                Ok(())
+            }
+            None => Err(io::Error::other(
+                "clip storage cancel fault requires a cancel flag",
+            )),
+        }
+    }
+}
+
+fn injected_error(operation: StorageOperation, kind: io::ErrorKind) -> io::Error {
+    io::Error::new(
+        kind,
+        format!(
+            "injected clip storage failure at {}",
+            operation.label()
+        ),
+    )
+}
+
+fn unsupported_fault(operation: StorageOperation, action: FaultAction) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "unsupported clip storage fault {action:?} at {}",
+            operation.label()
+        ),
+    )
+}
+
+#[derive(Clone)]
+struct FaultStorage {
+    inner: RealClipStorage,
+    state: Rc<RefCell<FaultState>>,
+}
+
+impl FaultStorage {
+    fn new(rules: Vec<FaultRule>, cancel: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            inner: RealClipStorage,
+            state: Rc::new(RefCell::new(FaultState {
+                rules: rules
+                    .into_iter()
+                    .map(|rule| FaultRuleState {
+                        operation: rule.operation,
+                        occurrence: rule.occurrence,
+                        seen: 0,
+                        consumed: false,
+                        action: rule.action,
+                    })
+                    .collect(),
+                cancel,
+            })),
+        }
+    }
+
+    fn take(&self, operation: StorageOperation) -> Option<FaultAction> {
+        self.state.borrow_mut().take(operation)
+    }
+}
+
+struct FaultFile {
+    inner: fs::File,
+    state: Rc<RefCell<FaultState>>,
+}
+
+impl Write for FaultFile {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let fault = self.state.borrow_mut().take(StorageOperation::Write);
+        match fault {
+            Some(FaultAction::IoError(kind)) => {
+                Err(injected_error(StorageOperation::Write, kind))
+            }
+            Some(FaultAction::CancelAfter) => {
+                let written = self.inner.write(buffer)?;
+                self.state.borrow().trigger_cancel()?;
+                Ok(written)
+            }
+            Some(action) => Err(unsupported_fault(StorageOperation::Write, action)),
+            None => self.inner.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let fault = self.state.borrow_mut().take(StorageOperation::Flush);
+        match fault {
+            Some(FaultAction::IoError(kind)) => {
+                Err(injected_error(StorageOperation::Flush, kind))
+            }
+            Some(FaultAction::CancelAfter) => {
+                self.inner.flush()?;
+                self.state.borrow().trigger_cancel()?;
+                Ok(())
+            }
+            Some(action) => Err(unsupported_fault(StorageOperation::Flush, action)),
+            None => self.inner.flush(),
+        }
+    }
+}
+
+impl Seek for FaultFile {
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
+impl ClipStorageFile for FaultFile {
+    fn sync_file(&mut self) -> io::Result<()> {
+        let fault = self.state.borrow_mut().take(StorageOperation::SyncFile);
+        match fault {
+            Some(FaultAction::IoError(kind)) => {
+                Err(injected_error(StorageOperation::SyncFile, kind))
+            }
+            Some(FaultAction::CancelAfter) => {
+                self.inner.sync_all()?;
+                self.state.borrow().trigger_cancel()?;
+                Ok(())
+            }
+            Some(action) => Err(unsupported_fault(StorageOperation::SyncFile, action)),
+            None => self.inner.sync_all(),
+        }
+    }
+}
+
+impl ClipStorage for FaultStorage {
+    type File = FaultFile;
+
+    fn create_new(&self, path: &Path) -> io::Result<Self::File> {
+        match self.take(StorageOperation::CreateTemporary) {
+            Some(FaultAction::IoError(kind)) => {
+                Err(injected_error(StorageOperation::CreateTemporary, kind))
+            }
+            Some(action) => Err(unsupported_fault(StorageOperation::CreateTemporary, action)),
+            None => self.inner.create_new(path).map(|inner| FaultFile {
+                inner,
+                state: Rc::clone(&self.state),
+            }),
+        }
+    }
+
+    fn hard_link(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        match self.take(StorageOperation::HardLink) {
+            Some(FaultAction::IoError(kind)) => {
+                Err(injected_error(StorageOperation::HardLink, kind))
+            }
+            Some(action) => Err(unsupported_fault(StorageOperation::HardLink, action)),
+            None => self.inner.hard_link(source, destination),
+        }
+    }
+
+    fn rename(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        match self.take(StorageOperation::Rename) {
+            Some(FaultAction::IoError(kind)) => {
+                Err(injected_error(StorageOperation::Rename, kind))
+            }
+            Some(action) => Err(unsupported_fault(StorageOperation::Rename, action)),
+            None => self.inner.rename(source, destination),
+        }
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        match self.take(StorageOperation::RemoveFile) {
+            Some(FaultAction::IoError(kind)) => {
+                Err(injected_error(StorageOperation::RemoveFile, kind))
+            }
+            Some(action) => Err(unsupported_fault(StorageOperation::RemoveFile, action)),
+            None => self.inner.remove_file(path),
+        }
+    }
+
+    fn sync_directory(&self, directory: &Path) -> io::Result<()> {
+        match self.take(StorageOperation::SyncDirectory) {
+            Some(FaultAction::IoError(kind)) => {
+                Err(injected_error(StorageOperation::SyncDirectory, kind))
+            }
+            Some(action) => Err(unsupported_fault(StorageOperation::SyncDirectory, action)),
+            None => self.inner.sync_directory(directory),
+        }
+    }
+
+    fn output_len(&self, path: &Path) -> io::Result<u64> {
+        match self.take(StorageOperation::InspectOutput) {
+            Some(FaultAction::IoError(kind)) => {
+                Err(injected_error(StorageOperation::InspectOutput, kind))
+            }
+            Some(action) => Err(unsupported_fault(StorageOperation::InspectOutput, action)),
+            None => self.inner.output_len(path),
+        }
+    }
+
+    fn source_metadata(&self, path: &Path) -> io::Result<ClipSourceMetadata> {
+        match self.take(StorageOperation::SourceMetadata) {
+            Some(FaultAction::IoError(kind)) => {
+                Err(injected_error(StorageOperation::SourceMetadata, kind))
+            }
+            Some(FaultAction::SourceChanged) => {
+                let mut metadata = self.inner.source_metadata(path)?;
+                metadata.size_bytes = metadata.size_bytes.saturating_add(1);
+                Ok(metadata)
+            }
+            Some(action) => Err(unsupported_fault(StorageOperation::SourceMetadata, action)),
+            None => self.inner.source_metadata(path),
+        }
+    }
+}
+
+fn assert_io_source_kind(
+    error: &replay_clip::ClipError,
+    expected: io::ErrorKind,
+) -> TestResult<()> {
+    let source = clip_source(error)?;
+    let io_error = source
+        .downcast_ref::<io::Error>()
+        .ok_or_else(|| format!("clip error source must be io::Error: {source}"))?;
+    if io_error.kind() != expected {
+        return Err(format!(
+            "clip error io source kind mismatch: expected {expected:?}, got {:?}",
+            io_error.kind()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[test]
+fn clip_storage_faults_cover_create_write_flush_sync_and_cancel() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let input = directory.path().join("source.mcap");
+    let _fixture = fixtures::clip_fixture(&input, 10_000, 150)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let create_output = directory.path().join("create-fault.mcap");
+    let create_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::CreateTemporary,
+            occurrence: 1,
+            action: FaultAction::IoError(io::ErrorKind::PermissionDenied),
+        }],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &create_storage,
+            &input,
+            &create_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "create fault must fail",
+    )?;
+    match &error {
+        replay_clip::ClipError::CreateTemporary { .. } => {}
+        other => {
+            return Err(format!("expected ClipError::CreateTemporary, got {other:?}").into());
+        }
+    }
+    assert_io_source_kind(&error, io::ErrorKind::PermissionDenied)?;
+    assert!(!create_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let write_output = directory.path().join("write-fault.mcap");
+    let write_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::Write,
+            occurrence: 1,
+            action: FaultAction::IoError(io::ErrorKind::WriteZero),
+        }],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &write_storage,
+            &input,
+            &write_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "write fault must fail",
+    )?;
+    match &error {
+        replay_clip::ClipError::CreateMcapWriter { source }
+        | replay_clip::ClipError::WriteMcapSchema { source }
+        | replay_clip::ClipError::WriteMcapChannel { source }
+        | replay_clip::ClipError::WriteMcapMetadata { source }
+        | replay_clip::ClipError::WriteMcapAttachment { source }
+        | replay_clip::ClipError::WriteMcapMessage { source }
+        | replay_clip::ClipError::FinishMcap { source } => {
+            assert!(matches!(source, mcap::McapError::Io(_)));
+        }
+        other => {
+            return Err(format!("expected MCAP write clip error, got {other:?}").into());
+        }
+    }
+    let mcap_source = clip_source(&error)?;
+    assert!(mcap_source.downcast_ref::<mcap::McapError>().is_some());
+    let io_leaf = clip_source(mcap_source)?;
+    let io_error = io_leaf
+        .downcast_ref::<io::Error>()
+        .ok_or_else(|| format!("MCAP write fault source must be io::Error: {io_leaf}"))?;
+    assert_eq!(io_error.kind(), io::ErrorKind::WriteZero);
+    assert!(!write_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let flush_output = directory.path().join("flush-fault.mcap");
+    let flush_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::Flush,
+            occurrence: 2,
+            action: FaultAction::IoError(io::ErrorKind::BrokenPipe),
+        }],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &flush_storage,
+            &input,
+            &flush_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "flush fault must fail",
+    )?;
+    match &error {
+        replay_clip::ClipError::FlushOutput { .. } => {}
+        other => {
+            return Err(format!("expected ClipError::FlushOutput, got {other:?}").into());
+        }
+    }
+    assert_io_source_kind(&error, io::ErrorKind::BrokenPipe)?;
+    assert!(!flush_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let sync_output = directory.path().join("sync-fault.mcap");
+    let sync_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::SyncFile,
+            occurrence: 1,
+            action: FaultAction::IoError(io::ErrorKind::PermissionDenied),
+        }],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &sync_storage,
+            &input,
+            &sync_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "sync fault must fail",
+    )?;
+    match &error {
+        replay_clip::ClipError::SyncOutput { .. } => {}
+        other => {
+            return Err(format!("expected ClipError::SyncOutput, got {other:?}").into());
+        }
+    }
+    assert_io_source_kind(&error, io::ErrorKind::PermissionDenied)?;
+    assert!(!sync_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let cancel_output = directory.path().join("cancel-fault.mcap");
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::SyncFile,
+            occurrence: 1,
+            action: FaultAction::CancelAfter,
+        }],
+        Some(Arc::clone(&cancel_flag)),
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &cancel_storage,
+            &input,
+            &cancel_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel_flag,
+            |_| {},
+        ),
+        "cancel after sync must fail",
+    )?;
+    assert!(cancel_flag.load(Ordering::Acquire));
+    assert_eq!(error.to_string(), contracts::CLIP_EXPORT_CANCELLED);
+    assert_no_clip_source(&error)?;
+    assert_cancelled(error)?;
+    assert!(!cancel_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+    Ok(())
+}
+
+#[test]
+fn clip_storage_faults_cover_publication_and_cleanup() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let input = directory.path().join("source.mcap");
+    let _fixture = fixtures::clip_fixture(&input, 10_000, 150)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let hard_link_output = directory.path().join("hard-link-fault.mcap");
+    let hard_link_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::HardLink,
+            occurrence: 1,
+            action: FaultAction::IoError(io::ErrorKind::PermissionDenied),
+        }],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &hard_link_storage,
+            &input,
+            &hard_link_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "hard-link fault must fail",
+    )?;
+    match &error {
+        replay_clip::ClipError::PublishOutput { .. } => {}
+        other => {
+            return Err(format!("expected ClipError::PublishOutput, got {other:?}").into());
+        }
+    }
+    assert_io_source_kind(&error, io::ErrorKind::PermissionDenied)?;
+    assert!(!hard_link_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let existing_output = directory.path().join("existing.mcap");
+    fs::write(&existing_output, b"known-good")?;
+    let overwrite_storage = FaultStorage::new(Vec::new(), None);
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &overwrite_storage,
+            &input,
+            &existing_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "existing output must be preserved",
+    )?;
+    match &error {
+        replay_clip::ClipError::OutputExists { source } => {
+            assert_eq!(source.kind(), io::ErrorKind::AlreadyExists);
+        }
+        other => {
+            return Err(format!("expected ClipError::OutputExists, got {other:?}").into());
+        }
+    }
+    assert_eq!(error.to_string(), already_exists_message());
+    assert_io_source_kind(&error, io::ErrorKind::AlreadyExists)?;
+    assert_eq!(fs::read(&existing_output)?, b"known-good");
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let inspect_output = directory.path().join("inspect-fault.mcap");
+    let inspect_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::InspectOutput,
+            occurrence: 1,
+            action: FaultAction::IoError(io::ErrorKind::BrokenPipe),
+        }],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &inspect_storage,
+            &input,
+            &inspect_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "inspect output fault must fail",
+    )?;
+    match &error {
+        replay_clip::ClipError::InspectOutput { .. } => {}
+        other => {
+            return Err(format!("expected ClipError::InspectOutput, got {other:?}").into());
+        }
+    }
+    assert_io_source_kind(&error, io::ErrorKind::BrokenPipe)?;
+    assert!(inspect_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let publish_sync_output = directory.path().join("publish-sync-fault.mcap");
+    let publish_sync_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::SyncDirectory,
+            occurrence: 1,
+            action: FaultAction::IoError(io::ErrorKind::PermissionDenied),
+        }],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &publish_sync_storage,
+            &input,
+            &publish_sync_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "publish directory sync fault must fail",
+    )?;
+    match &error {
+        replay_clip::ClipError::SyncOutputDirectory { .. } => {}
+        other => {
+            return Err(format!("expected ClipError::SyncOutputDirectory, got {other:?}").into());
+        }
+    }
+    assert_io_source_kind(&error, io::ErrorKind::PermissionDenied)?;
+    assert!(publish_sync_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let remove_published_output = directory.path().join("remove-published-fault.mcap");
+    let remove_published_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::RemoveFile,
+            occurrence: 1,
+            action: FaultAction::IoError(io::ErrorKind::PermissionDenied),
+        }],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &remove_published_storage,
+            &input,
+            &remove_published_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "published temporary removal fault must fail",
+    )?;
+    match &error {
+        replay_clip::ClipError::RemovePublishedTemporary { .. } => {}
+        other => {
+            return Err(
+                format!("expected ClipError::RemovePublishedTemporary, got {other:?}").into(),
+            );
+        }
+    }
+    assert_io_source_kind(&error, io::ErrorKind::PermissionDenied)?;
+    assert!(remove_published_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let cleanup_directory = tempfile::tempdir()?;
+    let cleanup_remove_output = cleanup_directory.path().join("cleanup-remove-fault.mcap");
+    let cleanup_remove_storage = FaultStorage::new(
+        vec![
+            FaultRule {
+                operation: StorageOperation::Flush,
+                occurrence: 2,
+                action: FaultAction::IoError(io::ErrorKind::BrokenPipe),
+            },
+            FaultRule {
+                operation: StorageOperation::RemoveFile,
+                occurrence: 1,
+                action: FaultAction::IoError(io::ErrorKind::PermissionDenied),
+            },
+        ],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &cleanup_remove_storage,
+            &input,
+            &cleanup_remove_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "cleanup removal fault must be preserved",
+    )?;
+    match &error {
+        replay_clip::ClipError::CleanupFailed { primary, cleanup } => {
+            assert!(matches!(primary.as_ref(), replay_clip::ClipError::FlushOutput { .. }));
+            match cleanup.as_ref() {
+                replay_clip::ClipError::RemoveCleanupTemporary { source } => {
+                    assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+                }
+                other => {
+                    return Err(format!(
+                        "expected ClipError::RemoveCleanupTemporary, got {other:?}"
+                    )
+                    .into());
+                }
+            }
+            assert_eq!(error.to_string(), format!("{primary}; {cleanup}"));
+        }
+        other => {
+            return Err(format!("expected ClipError::CleanupFailed, got {other:?}").into());
+        }
+    }
+    let primary_source = clip_source(&error)?;
+    match primary_source.downcast_ref::<replay_clip::ClipError>() {
+        Some(replay_clip::ClipError::FlushOutput { source }) => {
+            assert_eq!(source.kind(), io::ErrorKind::BrokenPipe);
+        }
+        other => {
+            return Err(format!("unexpected cleanup primary source: {other:?}").into());
+        }
+    }
+    let primary_leaf = clip_source(primary_source)?;
+    assert_eq!(
+        primary_leaf.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::BrokenPipe)
+    );
+    assert!(!cleanup_remove_output.exists());
+    assert_eq!(partial_entry_count(cleanup_directory.path())?, 1);
+
+    let cleanup_sync_output = directory.path().join("cleanup-sync-fault.mcap");
+    let cleanup_sync_storage = FaultStorage::new(
+        vec![
+            FaultRule {
+                operation: StorageOperation::Flush,
+                occurrence: 2,
+                action: FaultAction::IoError(io::ErrorKind::BrokenPipe),
+            },
+            FaultRule {
+                operation: StorageOperation::SyncDirectory,
+                occurrence: 1,
+                action: FaultAction::IoError(io::ErrorKind::PermissionDenied),
+            },
+        ],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &cleanup_sync_storage,
+            &input,
+            &cleanup_sync_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "cleanup directory sync fault must be preserved",
+    )?;
+    match &error {
+        replay_clip::ClipError::CleanupFailed { primary, cleanup } => {
+            assert!(matches!(primary.as_ref(), replay_clip::ClipError::FlushOutput { .. }));
+            match cleanup.as_ref() {
+                replay_clip::ClipError::SyncCleanupDirectory { source } => {
+                    assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+                }
+                other => {
+                    return Err(format!(
+                        "expected ClipError::SyncCleanupDirectory, got {other:?}"
+                    )
+                    .into());
+                }
+            }
+            assert_eq!(error.to_string(), format!("{primary}; {cleanup}"));
+        }
+        other => {
+            return Err(format!("expected ClipError::CleanupFailed, got {other:?}").into());
+        }
+    }
+    assert!(!cleanup_sync_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+    Ok(())
+}
+
+#[test]
+fn clip_storage_faults_cover_source_identity_and_rename() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let input = directory.path().join("source.mcap");
+    let _fixture = fixtures::clip_fixture(&input, 10_000, 150)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let changed_output = directory.path().join("source-changed.mcap");
+    let changed_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::SourceMetadata,
+            occurrence: 1,
+            action: FaultAction::SourceChanged,
+        }],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &changed_storage,
+            &input,
+            &changed_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "source identity change must fail",
+    )?;
+    match &error {
+        replay_clip::ClipError::SourceChanged => {}
+        other => {
+            return Err(format!("expected ClipError::SourceChanged, got {other:?}").into());
+        }
+    }
+    assert_no_clip_source(&error)?;
+    assert!(!changed_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let metadata_output = directory.path().join("source-metadata-fault.mcap");
+    let metadata_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::SourceMetadata,
+            occurrence: 1,
+            action: FaultAction::IoError(io::ErrorKind::PermissionDenied),
+        }],
+        None,
+    );
+    let error = expect_clip_error(
+        replay_clip::export_clip_with_storage(
+            &metadata_storage,
+            &input,
+            &metadata_output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        ),
+        "source metadata fault must fail",
+    )?;
+    match &error {
+        replay_clip::ClipError::ReadSourceMetadata { .. } => {}
+        other => {
+            return Err(format!("expected ClipError::ReadSourceMetadata, got {other:?}").into());
+        }
+    }
+    assert_io_source_kind(&error, io::ErrorKind::PermissionDenied)?;
+    assert!(!metadata_output.exists());
+    assert_eq!(partial_entry_count(directory.path())?, 0);
+
+    let rename_source = directory.path().join("rename-source.tmp");
+    let rename_target = directory.path().join("rename-target.tmp");
+    fs::write(&rename_source, b"rename-content")?;
+    let rename_storage = FaultStorage::new(
+        vec![FaultRule {
+            operation: StorageOperation::Rename,
+            occurrence: 1,
+            action: FaultAction::IoError(io::ErrorKind::AlreadyExists),
+        }],
+        None,
+    );
+    let rename_error = ClipStorage::rename(&rename_storage, &rename_source, &rename_target)
+        .err()
+        .ok_or_else(|| io::Error::other("rename fault must fail"))?;
+    assert_eq!(rename_error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&rename_source)?, b"rename-content");
+    assert!(!rename_target.exists());
+
+    let real_storage = RealClipStorage;
+    ClipStorage::rename(&real_storage, &rename_source, &rename_target)?;
+    assert!(!rename_source.exists());
+    assert_eq!(fs::read(&rename_target)?, b"rename-content");
+    Ok(())
+}
+
+#[test]
+fn real_clip_storage_adapter_preserves_exact_bytes_and_no_overwrite() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let storage = RealClipStorage;
+    let temporary = directory.path().join("clip.partial");
+    let output = directory.path().join("clip.mcap");
+    let bytes = b"clip-storage-bytes";
+    let mut file = ClipStorage::create_new(&storage, &temporary)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    ClipStorageFile::sync_file(&mut file)?;
+    drop(file);
+    assert_eq!(
+        ClipStorage::output_len(&storage, &temporary)?,
+        bytes.len() as u64
+    );
+    ClipStorage::hard_link(&storage, &temporary, &output)?;
+    let collision = ClipStorage::hard_link(&storage, &temporary, &output)
+        .err()
+        .ok_or_else(|| io::Error::other("existing hard link target must be rejected"))?;
+    assert_eq!(collision.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&output)?, bytes);
+    assert_eq!(
+        ClipStorage::output_len(&storage, &output)?,
+        bytes.len() as u64
+    );
+    let metadata = ClipStorage::source_metadata(&storage, &output)?;
+    assert_eq!(metadata.size_bytes, bytes.len() as u64);
+    assert_ne!(metadata.inode, 0);
+    ClipStorage::remove_file(&storage, &temporary)?;
+    ClipStorage::sync_directory(&storage, directory.path())?;
+    assert!(!temporary.exists());
     Ok(())
 }
 

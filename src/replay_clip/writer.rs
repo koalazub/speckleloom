@@ -4,6 +4,7 @@ use super::policy::{
     filters_json, metadata_with_provenance, temporary_path, validate_export_arguments,
     wallclock_ns,
 };
+use super::storage::{ClipSourceMetadata, ClipStorage, ClipStorageFile, RealClipStorage};
 use event_filters::{EventFilterPipeline, FilterSpec};
 use mcap::{
     Attachment, Compression, Summary, WriteOptions, Writer,
@@ -21,7 +22,6 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{BufWriter, Write},
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::{
         Arc,
@@ -49,13 +49,13 @@ fn unix_ns(seconds: i64, nanos: i64) -> Result<u64, ClipError> {
         .ok_or(ClipError::TimestampOverflow)
 }
 
-fn source_stamp(metadata: &fs::Metadata) -> Result<SourceStamp, ClipError> {
+fn source_stamp(metadata: ClipSourceMetadata) -> Result<SourceStamp, ClipError> {
     Ok(SourceStamp {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        size_bytes: metadata.size(),
-        modified_ns: unix_ns(metadata.mtime(), metadata.mtime_nsec())?,
-        changed_ns: unix_ns(metadata.ctime(), metadata.ctime_nsec())?,
+        device: metadata.device,
+        inode: metadata.inode,
+        size_bytes: metadata.size_bytes,
+        modified_ns: unix_ns(metadata.modified_seconds, metadata.modified_nanoseconds)?,
+        changed_ns: unix_ns(metadata.changed_seconds, metadata.changed_nanoseconds)?,
     })
 }
 
@@ -69,19 +69,15 @@ fn parent_directory(path: &Path) -> &Path {
     }
 }
 
-fn sync_directory(path: &Path) -> std::io::Result<()> {
-    File::open(parent_directory(path))?.sync_all()
-}
-
-fn cleanup_temporary(temporary: &Path, primary: ClipError) -> ClipError {
-    let cleanup = match fs::remove_file(temporary) {
+fn cleanup_temporary<S: ClipStorage>(storage: &S, temporary: &Path, primary: ClipError) -> ClipError {
+    let cleanup = match storage.remove_file(temporary) {
         Ok(()) => None,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(source) => Some(ClipError::RemoveCleanupTemporary { source }),
     };
     let cleanup = match cleanup {
         Some(cleanup) => Some(cleanup),
-        None => match sync_directory(temporary) {
+        None => match storage.sync_directory(parent_directory(temporary)) {
             Ok(()) => None,
             Err(source) => Some(ClipError::SyncCleanupDirectory { source }),
         },
@@ -105,6 +101,33 @@ pub fn export_clip(
     filters: &[FilterSpec],
     source_generation: u64,
     cancel: &Arc<AtomicBool>,
+    progress: impl FnMut(ClipProgress),
+) -> Result<ClipReceipt, ClipError> {
+    export_clip_with_storage(
+        &RealClipStorage,
+        input,
+        output,
+        start_us,
+        end_us_exclusive,
+        mode,
+        filters,
+        source_generation,
+        cancel,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_clip_with_storage<S: ClipStorage>(
+    storage: &S,
+    input: &Path,
+    output: &Path,
+    start_us: u64,
+    end_us_exclusive: u64,
+    mode: ClipMode,
+    filters: &[FilterSpec],
+    source_generation: u64,
+    cancel: &Arc<AtomicBool>,
     mut progress: impl FnMut(ClipProgress),
 ) -> Result<ClipReceipt, ClipError> {
     let window = validate_export_arguments(start_us, end_us_exclusive, mode, filters)?;
@@ -117,7 +140,7 @@ pub fn export_clip(
     let metadata = file
         .metadata()
         .map_err(|source| ClipError::ReadInputMetadata { source })?;
-    let stamp = source_stamp(&metadata)?;
+    let stamp = source_stamp(ClipSourceMetadata::from_fs_metadata(&metadata))?;
     let identity = ClipInputIdentity {
         path: input.to_string_lossy().into_owned(),
         device: stamp.device,
@@ -177,6 +200,7 @@ pub fn export_clip(
 
     let temporary = temporary_path(output)?;
     let result = write_clip(
+        storage,
         &input,
         &temporary,
         output,
@@ -196,14 +220,19 @@ pub fn export_clip(
     );
     match result {
         Ok(receipt) => Ok(receipt),
-        Err(error) => Err(cleanup_temporary(&temporary, error)),
+        Err(error) => Err(cleanup_temporary(storage, &temporary, error)),
     }
 }
 
-fn verify_source_identity(input: &Path, expected: &SourceStamp) -> Result<(), ClipError> {
-    let metadata = fs::metadata(input)
+fn verify_source_identity<S: ClipStorage>(
+    storage: &S,
+    input: &Path,
+    expected: &SourceStamp,
+) -> Result<(), ClipError> {
+    let metadata = storage
+        .source_metadata(input)
         .map_err(|source| ClipError::ReadSourceMetadata { source })?;
-    let actual = source_stamp(&metadata)?;
+    let actual = source_stamp(metadata)?;
     if actual.device != expected.device
         || actual.inode != expected.inode
         || actual.size_bytes != expected.size_bytes
@@ -216,7 +245,8 @@ fn verify_source_identity(input: &Path, expected: &SourceStamp) -> Result<(), Cl
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_clip(
+fn write_clip<S: ClipStorage>(
+    storage: &S,
     input: &Path,
     temporary: &Path,
     output: &Path,
@@ -250,10 +280,8 @@ fn write_clip(
         Ok(pipeline) => pipeline,
         Err(source) => return Err(ClipError::FilterPipeline { source }),
     };
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temporary)
+    let file = storage
+        .create_new(temporary)
         .map_err(|source| ClipError::CreateTemporary { source })?;
     let options = WriteOptions::new()
         .profile("")
@@ -421,7 +449,7 @@ fn write_clip(
     inner
         .flush()
         .map_err(|source| ClipError::FlushOutput { source })?;
-    let file = match inner.into_inner() {
+    let mut file = match inner.into_inner() {
         Ok(file) => file,
         Err(error) => {
             return Err(ClipError::FinalizeBufferedOutput {
@@ -429,27 +457,31 @@ fn write_clip(
             });
         }
     };
-    file.sync_all()
+    ClipStorageFile::sync_file(&mut file)
         .map_err(|source| ClipError::SyncOutput { source })?;
     if cancel.load(Ordering::Acquire) {
         return Err(ClipError::Cancelled);
     }
-    verify_source_identity(input, stamp)?;
-    fs::hard_link(temporary, output).map_err(|source| {
+    verify_source_identity(storage, input, stamp)?;
+    storage.hard_link(temporary, output).map_err(|source| {
         if source.kind() == std::io::ErrorKind::AlreadyExists {
             ClipError::OutputExists { source }
         } else {
             ClipError::PublishOutput { source }
         }
     })?;
-    let output_file_bytes = fs::metadata(output)
-        .map_err(|source| ClipError::InspectOutput { source })?
-        .len();
-    sync_directory(output)
+    let output_file_bytes = storage
+        .output_len(output)
+        .map_err(|source| ClipError::InspectOutput { source })?;
+    storage
+        .sync_directory(parent_directory(output))
         .map_err(|source| ClipError::SyncOutputDirectory { source })?;
-    fs::remove_file(temporary)
+    storage
+        .remove_file(temporary)
         .map_err(|source| ClipError::RemovePublishedTemporary { source })?;
-    sync_directory(output).map_err(|source| ClipError::SyncOutputDirectory { source })?;
+    storage
+        .sync_directory(parent_directory(output))
+        .map_err(|source| ClipError::SyncOutputDirectory { source })?;
     Ok(ClipReceipt {
         input_identity: identity.clone(),
         output_path: output.to_path_buf(),
@@ -465,8 +497,8 @@ fn write_clip(
     })
 }
 
-fn write_events(
-    writer: &mut Writer<BufWriter<File>>,
+fn write_events<F: ClipStorageFile>(
+    writer: &mut Writer<BufWriter<F>>,
     channel_id: u16,
     sequence: &mut u32,
     events: &[NativeEvent],
@@ -492,8 +524,8 @@ fn write_events(
     write_payload(writer, channel_id, sequence, payload, payload_bytes)
 }
 
-fn write_triggers(
-    writer: &mut Writer<BufWriter<File>>,
+fn write_triggers<F: ClipStorageFile>(
+    writer: &mut Writer<BufWriter<F>>,
     channel_id: u16,
     sequence: &mut u32,
     triggers: &[NativeTrigger],
@@ -513,8 +545,8 @@ fn write_triggers(
     write_payload(writer, channel_id, sequence, payload, payload_bytes)
 }
 
-fn write_payload(
-    writer: &mut Writer<BufWriter<File>>,
+fn write_payload<F: ClipStorageFile>(
+    writer: &mut Writer<BufWriter<F>>,
     channel_id: u16,
     sequence: &mut u32,
     payload: Vec<u8>,
