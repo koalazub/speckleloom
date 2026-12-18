@@ -8,7 +8,8 @@ pub mod palette;
 pub mod primitives;
 pub mod scroll;
 pub mod shapes;
-mod style;
+pub mod style;
+pub mod surfaces;
 pub mod tokens;
 
 pub use charts::{
@@ -107,19 +108,47 @@ mod tests {
             .w_full()
             .h_full()
             .gap(ui.rem(SPACE_2_REM))
-            .child(pane_styled(&ui, "pane-main", "group", "Main pane").child(
-                pane_header(&ui, "pane-main", "Controls", "▶", ui.palette.accent),
-            ))
+            .child(
+                pane_styled(&ui, "pane-main", "group", "Main pane").child(pane_header(
+                    &ui,
+                    "pane-main",
+                    "Controls",
+                    "▶",
+                    ui.palette.accent,
+                )),
+            )
             .child(named_pane(&ui, "named-pane", "named-pane", "Named pane"))
             .child(focusable_pane(&ui, "focusable-pane", "Focusable pane"))
             .child(card(&ui, "card-basic", "Basic card"))
-            .child(group_card(&ui, "card-group", "Group", "◉", ui.palette.accent))
+            .child(group_card(
+                &ui,
+                "card-group",
+                "Group",
+                "◉",
+                ui.palette.accent,
+            ))
             .child(toolbar(&ui, "toolbar-main", "Capture toolbar"))
-            .child(titled_pane(&ui, "titled-pane", "Titled pane", card_title(&ui, "Title")))
+            .child(titled_pane(
+                &ui,
+                "titled-pane",
+                "Titled pane",
+                card_title(&ui, "Title"),
+            ))
             .child(metric_tile(&ui, "metric-tile", "Events", "1.2 k"))
             .child(value_box(&ui, "value-box", "capture.mcap", true))
-            .child(status_badge(&ui, "status-badge", "Live", ui.palette.success))
-            .child(status_chip(&ui, "status-chip", "Paused", "Preview is paused", ui.palette.warning))
+            .child(status_badge(
+                &ui,
+                "status-badge",
+                "Live",
+                ui.palette.success,
+            ))
+            .child(status_chip(
+                &ui,
+                "status-chip",
+                "Paused",
+                "Preview is paused",
+                ui.palette.warning,
+            ))
             .child(labelled_row(
                 &ui,
                 "⚙",
@@ -128,11 +157,34 @@ mod tests {
                 Some("Detail line".to_owned()),
                 control,
             ))
-            .child(form_row(&ui, "form-row", "Recording", Some("Write raw events".to_owned()), el().key("form-control")))
-            .child(toggle_tile(&ui, "◉", ui.palette.success, "Toggle tile", el()))
-            .child(disclosure_control(&ui, "disclosure-surface", "Advanced", true))
+            .child(form_row(
+                &ui,
+                "form-row",
+                "Recording",
+                Some("Write raw events".to_owned()),
+                el().key("form-control"),
+            ))
+            .child(toggle_tile(
+                &ui,
+                "◉",
+                ui.palette.success,
+                "Toggle tile",
+                el(),
+            ))
+            .child(disclosure_control(
+                &ui,
+                "disclosure-surface",
+                "Advanced",
+                true,
+            ))
             .child(row_divider(&ui).key("divider-row"))
-            .child(action_row(&ui).child(button(&ui, "action-row-button", "Apply", ButtonTone::Primary, true)))
+            .child(action_row(&ui).child(button(
+                &ui,
+                "action-row-button",
+                "Apply",
+                ButtonTone::Primary,
+                true,
+            )))
     }
 
     #[test]
@@ -171,11 +223,32 @@ mod tests {
         let ui = ui_style(1100.0, true, UiThemeMode::System);
         let segments = vec![
             segmented_choice(&ui, "segment-live", "Live", "Live view", true, noop_state),
-            segmented_choice(&ui, "segment-bench", "Bench", "Bench view", false, noop_state),
+            segmented_choice(
+                &ui,
+                "segment-bench",
+                "Bench",
+                "Bench view",
+                false,
+                noop_state,
+            ),
         ];
         let tabs = vec![
-            view_tab(&ui, "tab-overview", "Overview", "Overview panel", true, noop_state),
-            view_tab(&ui, "tab-details", "Details", "Details panel", false, noop_state),
+            view_tab(
+                &ui,
+                "tab-overview",
+                "Overview",
+                "Overview panel",
+                true,
+                noop_state,
+            ),
+            view_tab(
+                &ui,
+                "tab-details",
+                "Details",
+                "Details panel",
+                false,
+                noop_state,
+            ),
         ];
         let popup = popup_menu(
             &ui,
@@ -201,50 +274,103 @@ mod tests {
             .w_full()
             .h_full()
             .gap(ui.rem(SPACE_2_REM))
-            .child(row().key("button-row").gap(ui.rem(SPACE_1_REM)).children(vec![
-                button(&ui, "button-primary", "Start", ButtonTone::Primary, true),
-                button(&ui, "button-secondary", "Open", ButtonTone::Secondary, true),
-                button(&ui, "button-danger", "Delete", ButtonTone::Danger, true),
-                button(&ui, "button-ghost", "Dismiss", ButtonTone::Ghost, true),
-                button_with_action(&ui, "button-action", "Run", ButtonTone::Primary, true, noop_state),
-                button_with_reason(
+            .child(
+                row()
+                    .key("button-row")
+                    .gap(ui.rem(SPACE_1_REM))
+                    .children(vec![
+                        button(&ui, "button-primary", "Start", ButtonTone::Primary, true),
+                        button(&ui, "button-secondary", "Open", ButtonTone::Secondary, true),
+                        button(&ui, "button-danger", "Delete", ButtonTone::Danger, true),
+                        button(&ui, "button-ghost", "Dismiss", ButtonTone::Ghost, true),
+                        button_with_action(
+                            &ui,
+                            "button-action",
+                            "Run",
+                            ButtonTone::Primary,
+                            true,
+                            noop_state,
+                        ),
+                        button_with_reason(
+                            &ui,
+                            "button-disabled",
+                            "Unavailable",
+                            ButtonTone::Secondary,
+                            false,
+                            Some("Recording is active"),
+                            noop_state,
+                        ),
+                    ]),
+            )
+            .child(row().gap(ui.rem(SPACE_2_REM)).children(vec![
+                popup_menu_button(
                     &ui,
-                    "button-disabled",
-                    "Unavailable",
-                    ButtonTone::Secondary,
-                    false,
-                    Some("Recording is active"),
+                    "sort-trigger",
+                    "Sort",
+                    "Choose a sort order",
+                    true,
                     noop_state,
                 ),
-            ]))
-            .child(row().gap(ui.rem(SPACE_2_REM)).children(vec![
-                popup_menu_button(&ui, "sort-trigger", "Sort", "Choose a sort order", true, noop_state),
-                anchored_popup(&ui, "sort-popup", "sort-trigger", Side::Bottom, Align::Start, 0.5, popup),
+                anchored_popup(
+                    &ui,
+                    "sort-popup",
+                    "sort-trigger",
+                    Side::Bottom,
+                    Align::Start,
+                    0.5,
+                    popup,
+                ),
             ]))
             .child(segmented_control(&ui, "segmented-mode", "Mode", segments))
             .child(row().gap(ui.rem(SPACE_2_REM)).children(vec![
-                toggle_switch(&ui, "switch-live", "Live events", "Toggle live preview", true, noop_state),
+                toggle_switch(
+                    &ui,
+                    "switch-live",
+                    "Live events",
+                    "Toggle live preview",
+                    true,
+                    noop_state,
+                ),
                 checkbox_control(&ui, "checkbox-enabled", "Paused", true, true),
                 checkbox_control(&ui, "checkbox-disabled", "Locked", false, false),
                 radio_control(&ui, "radio-a", "Option A", "First option", true, true),
-                radio_button(&ui, "radio-b", "Option B", "Second option", false, true, noop_state),
+                radio_button(
+                    &ui,
+                    "radio-b",
+                    "Option B",
+                    "Second option",
+                    false,
+                    true,
+                    noop_state,
+                ),
                 disclosure_button(&ui, "disclosure-button", "More", false, noop_state),
                 view_tab_remove_button(&ui, "tab-remove", "Close tab", "Close details", noop_state),
             ]))
             .child(tab_strip(&ui, "tab-strip", "Views", tabs))
-            .child(choice_button(&ui, "choice-selected", "Selected choice", true, noop_state))
+            .child(choice_button(
+                &ui,
+                "choice-selected",
+                "Selected choice",
+                true,
+                noop_state,
+            ))
             .child(disabled_surface(&ui))
     }
 
     fn disabled_surface(ui: &UiStyle) -> El {
-        row()
-            .key("compact-row")
-            .children(vec![
-                button_compact(ui, "compact-primary", "Compact", ButtonTone::Primary, true),
-                icon_button(ui, "icon-settings", "Settings", "⚙", true),
-                boolean_control(ui, "boolean-on", "Boolean", true, true, noop_state),
-                radio_control(ui, "radio-disabled", "Disabled radio", "Unavailable", false, false),
-            ])
+        row().key("compact-row").children(vec![
+            button_compact(ui, "compact-primary", "Compact", ButtonTone::Primary, true),
+            icon_button(ui, "icon-settings", "Settings", "⚙", true),
+            boolean_control(ui, "boolean-on", "Boolean", true, true, noop_state),
+            radio_control(
+                ui,
+                "radio-disabled",
+                "Disabled radio",
+                "Unavailable",
+                false,
+                false,
+            ),
+        ])
     }
 
     #[test]
@@ -346,7 +472,13 @@ mod tests {
                     .with_lines(vec!["USB device absent".to_owned(), "Reconnect".to_owned()])
                     .with_detail("Bench setup"),
                 vec![row().key("alert-body-row").child(text("Body"))],
-                vec![button(&ui, "alert-action", "Retry", ButtonTone::Primary, true)],
+                vec![button(
+                    &ui,
+                    "alert-action",
+                    "Retry",
+                    ButtonTone::Primary,
+                    true,
+                )],
             ))
             .child(status_droplet_expanded(
                 &ui,
@@ -419,15 +551,17 @@ mod tests {
             .w_full()
             .h_full()
             .child(value_box(&ui, "rem-box", "1.2 k events", false))
-            .child(button(&ui, "rem-button", "Scale", ButtonTone::Primary, true))
+            .child(button(
+                &ui,
+                "rem-button",
+                "Scale",
+                ButtonTone::Primary,
+                true,
+            ))
     }
 
     fn bounds_height(tree: &Value, key: &str) -> Option<f64> {
-        find(tree, key)?
-            .get("bounds")?
-            .as_array()?
-            .get(3)?
-            .as_f64()
+        find(tree, key)?.get("bounds")?.as_array()?.get(3)?.as_f64()
     }
 
     #[test]
@@ -438,11 +572,14 @@ mod tests {
         let mut wide = Runtime::new((), rem_scaling_view, (1600.0, 400.0), Env::new(true, 1.0));
         wide.frame(0.0);
         let wide_tree = wide.accessibility_json();
-        let narrow_height =
-            bounds_height(&narrow_tree, "rem-box").ok_or_else(|| "narrow rem-box bounds".to_owned())?;
+        let narrow_height = bounds_height(&narrow_tree, "rem-box")
+            .ok_or_else(|| "narrow rem-box bounds".to_owned())?;
         let wide_height =
             bounds_height(&wide_tree, "rem-box").ok_or_else(|| "wide rem-box bounds".to_owned())?;
-        assert!(wide_height > narrow_height, "rem must scale with viewport: {narrow_height} -> {wide_height}");
+        assert!(
+            wide_height > narrow_height,
+            "rem must scale with viewport: {narrow_height} -> {wide_height}"
+        );
         Ok(())
     }
 
@@ -453,12 +590,7 @@ mod tests {
             .w_full()
             .h_full()
             .child(pane("scaffold-pane", "Scaffold pane", true))
-            .child(action_button(
-                "scaffold-action",
-                "Run",
-                true,
-                noop_state,
-            ))
+            .child(action_button("scaffold-action", "Run", true, noop_state))
             .child(placeholder)
     }
 

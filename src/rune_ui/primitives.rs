@@ -18,11 +18,7 @@ pub fn pane(key: impl Into<String>, label: impl Into<String>, dark: bool) -> El 
     pane_styled(&ui, key, "group", label)
 }
 
-pub fn placeholder_view<S: 'static>(
-    title: &'static str,
-    key: &'static str,
-    cx: &mut Cx<S>,
-) -> El {
+pub fn placeholder_view<S: 'static>(title: &'static str, key: &'static str, cx: &mut Cx<S>) -> El {
     let ui = ui_style(cx.window_width(), cx.system_dark(), UiThemeMode::System);
     let palette = ui.palette;
     col()

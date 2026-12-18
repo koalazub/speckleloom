@@ -10,8 +10,8 @@ use crate::rune_ui::tokens::{
     KEYCAP_MIN_HEIGHT_REM, METRIC_STAT_MIN_WIDTH_REM, QUIET_CONTROL_MIN_HEIGHT_REM,
     RADIUS_FULL_REM, RADIUS_LG_REM, RADIUS_MD_REM, RADIUS_SM_REM, RAIL_CONTROL_GAP_REM,
     SETTINGS_ICON_TILE_SIZE_REM, SPACE_1_REM, SPACE_2_REM, SPACE_3_REM, SPACE_4_REM, SPACE_SM_REM,
-    SPARKLINE_LEGEND_DOT_SIZE_REM, STATUS_BADGE_PADDING_X_REM, STATUS_BADGE_PADDING_Y_REM,
-    UiStyle, VALUE_BOX_PADDING_REM, VALUE_BOX_VERTICAL_PADDING_REM,
+    SPARKLINE_LEGEND_DOT_SIZE_REM, STATUS_BADGE_PADDING_X_REM, STATUS_BADGE_PADDING_Y_REM, UiStyle,
+    VALUE_BOX_PADDING_REM, VALUE_BOX_VERTICAL_PADDING_REM,
 };
 
 pub fn pane_styled(
@@ -57,24 +57,23 @@ pub fn focusable_pane(ui: &UiStyle, key: impl Into<String>, label: impl Into<Str
 }
 
 pub fn icon_tile(ui: &UiStyle, glyph: impl Into<String>, tint: u32) -> El {
-    el()
-        .size(
-            ui.rem(SETTINGS_ICON_TILE_SIZE_REM),
-            ui.rem(SETTINGS_ICON_TILE_SIZE_REM),
-        )
-        .items_center()
-        .justify_center()
-        .radius(ui.rem(RADIUS_MD_REM))
-        .fill(ui.alpha(tint, 0.16))
-        .child(text_styled(
-            ui,
-            glyph,
-            BODY_TEXT_REM,
-            FONT_WEIGHT_SEMIBOLD,
-            BODY_LINE_HEIGHT_REM,
-            ui.color(tint),
-            false,
-        ))
+    el().size(
+        ui.rem(SETTINGS_ICON_TILE_SIZE_REM),
+        ui.rem(SETTINGS_ICON_TILE_SIZE_REM),
+    )
+    .items_center()
+    .justify_center()
+    .radius(ui.rem(RADIUS_MD_REM))
+    .fill(ui.alpha(tint, 0.16))
+    .child(text_styled(
+        ui,
+        glyph,
+        BODY_TEXT_REM,
+        FONT_WEIGHT_SEMIBOLD,
+        BODY_LINE_HEIGHT_REM,
+        ui.color(tint),
+        false,
+    ))
 }
 
 pub fn action_row(ui: &UiStyle) -> El {
@@ -88,8 +87,7 @@ pub fn action_row(ui: &UiStyle) -> El {
 
 pub fn hairline(ui: &UiStyle) -> El {
     let palette = ui.palette;
-    el()
-        .w_full()
+    el().w_full()
         .h(ui.rem(HAIRLINE_REM))
         .fill(ui.alpha(palette.border, 0.55))
 }
@@ -98,11 +96,7 @@ pub fn row_divider(ui: &UiStyle) -> El {
     el().px(ui.rem(SPACE_4_REM)).child(hairline(ui))
 }
 
-pub fn label_value_row(
-    ui: &UiStyle,
-    label: impl Into<String>,
-    value: impl Into<String>,
-) -> El {
+pub fn label_value_row(ui: &UiStyle, label: impl Into<String>, value: impl Into<String>) -> El {
     let palette = ui.palette;
     row()
         .w_full()
@@ -161,12 +155,7 @@ pub fn header(
     pane_header(ui, id, title, icon, tint)
 }
 
-pub fn titled_pane(
-    ui: &UiStyle,
-    id: &'static str,
-    label: impl Into<String>,
-    title: El,
-) -> El {
+pub fn titled_pane(ui: &UiStyle, id: &'static str, label: impl Into<String>, title: El) -> El {
     pane_styled(ui, id, "group", label)
         .gap(ui.rem(SPACE_2_REM))
         .padding(ui.rem(SPACE_3_REM))
@@ -234,12 +223,7 @@ pub fn single_line(ui: &UiStyle, content: impl Into<String>) -> El {
     )
 }
 
-pub fn value_box(
-    ui: &UiStyle,
-    id: &'static str,
-    content: impl Into<String>,
-    accented: bool,
-) -> El {
+pub fn value_box(ui: &UiStyle, id: &'static str, content: impl Into<String>, accented: bool) -> El {
     let palette = ui.palette;
     let content: String = content.into();
     let border = if accented {
@@ -247,8 +231,7 @@ pub fn value_box(
     } else {
         palette.border
     };
-    el()
-        .key(id)
+    el().key(id)
         .role("label")
         .label(content.clone())
         .a11y_value(content.clone())
@@ -308,13 +291,12 @@ pub fn legend_entry(ui: &UiStyle, label: impl Into<String>, color: u32) -> El {
         .gap(ui.rem(RAIL_CONTROL_GAP_REM / 2.0))
         .min_w(ui.rem(0.0))
         .child(
-            el()
-                .size(
-                    ui.rem(SPARKLINE_LEGEND_DOT_SIZE_REM),
-                    ui.rem(SPARKLINE_LEGEND_DOT_SIZE_REM),
-                )
-                .radius(ui.rem(RADIUS_FULL_REM))
-                .fill(ui.color(color)),
+            el().size(
+                ui.rem(SPARKLINE_LEGEND_DOT_SIZE_REM),
+                ui.rem(SPARKLINE_LEGEND_DOT_SIZE_REM),
+            )
+            .radius(ui.rem(RADIUS_FULL_REM))
+            .fill(ui.color(color)),
         )
         .child(
             caption_text(ui, label, ui.color(palette.secondary))
@@ -323,15 +305,9 @@ pub fn legend_entry(ui: &UiStyle, label: impl Into<String>, color: u32) -> El {
         )
 }
 
-pub fn status_badge(
-    ui: &UiStyle,
-    id: &'static str,
-    label: impl Into<String>,
-    color: u32,
-) -> El {
+pub fn status_badge(ui: &UiStyle, id: &'static str, label: impl Into<String>, color: u32) -> El {
     let label: String = label.into();
-    el()
-        .key(id)
+    el().key(id)
         .role("status")
         .label(label.clone())
         .items_center()

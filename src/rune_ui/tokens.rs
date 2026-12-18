@@ -298,13 +298,7 @@ impl UiStyle {
         Palette::color_with_alpha(value, opacity)
     }
 
-    pub fn font(
-        self,
-        size_rem: f32,
-        weight: f32,
-        line_height_rem: f32,
-        mono: bool,
-    ) -> TextStyle {
+    pub fn font(self, size_rem: f32, weight: f32, line_height_rem: f32, mono: bool) -> TextStyle {
         let style = TextStyle::new(self.rem(size_rem), weight).lh(self.rem(line_height_rem));
         if mono { style.mono() } else { style }
     }
@@ -376,8 +370,16 @@ mod tests {
         let ui = ui_style(1125.0, true, UiThemeMode::System);
         assert_eq!(ui.rem(HAIRLINE_REM), 0.9375);
         assert_eq!(ui.scale(RAIL_DEFAULT_WIDTH_REM_TEST), 15.0);
-        assert_eq!(ui.alpha(0xffffff, 0.5), Palette::color_with_alpha(0xffffff, 0.5));
-        let font = ui.font(BODY_TEXT_REM, FONT_WEIGHT_MEDIUM, BODY_LINE_HEIGHT_REM, true);
+        assert_eq!(
+            ui.alpha(0xffffff, 0.5),
+            Palette::color_with_alpha(0xffffff, 0.5)
+        );
+        let font = ui.font(
+            BODY_TEXT_REM,
+            FONT_WEIGHT_MEDIUM,
+            BODY_LINE_HEIGHT_REM,
+            true,
+        );
         assert_eq!(font.size, 15.0 * BODY_TEXT_REM);
         assert_eq!(font.line_px(), 15.0 * BODY_LINE_HEIGHT_REM);
     }

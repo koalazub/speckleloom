@@ -13,9 +13,9 @@ pub use evidence::{
 pub use model::{
     CALIBRATION_CHOICES, ChoiceGroup, ContextDraft, DraftValue, EDITOR_BLOCKS, EditorAnchor,
     EditorBlock, Field, FieldIssue, FieldIssueKind, FieldPresentation, INTENT_CHOICES,
-    LOADING_CHOICES, ValueState, anchor_index, calibration_detail, calibration_label,
-    completeness, draft_value_display, field_state_line, intent_label, loading_detail,
-    loading_label, unit_label, validation_issue,
+    LOADING_CHOICES, ValueState, anchor_index, calibration_detail, calibration_label, completeness,
+    draft_value_display, field_state_line, intent_label, loading_detail, loading_label, unit_label,
+    validation_issue,
 };
 pub use provenance::{
     InspectionCancellation, RecordingProvenanceError, configuration_metadata_label,

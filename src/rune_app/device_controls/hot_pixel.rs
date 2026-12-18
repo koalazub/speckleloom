@@ -690,7 +690,7 @@ pub fn hot_pixel_summary_text(
         format!(
             "Window: {} (sensor clock). Sampled events: {}",
             crate::rune_ui::format_duration(Some(crate::rune_ui::DurationInput::Microseconds(
-                report.window_duration_us
+                u128::from(report.window_duration_us)
             ))),
             crate::rune_ui::format_count(
                 Some(report.sampled_event_count),

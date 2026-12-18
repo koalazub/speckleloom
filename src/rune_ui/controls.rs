@@ -129,7 +129,9 @@ fn build_button(
     }
     button = focus_control(ui, button, colors.focus, enabled);
     if enabled {
-        button = button.cursor(Cursor::Pointer).hover_border(ui.color(palette.accent));
+        button = button
+            .cursor(Cursor::Pointer)
+            .hover_border(ui.color(palette.accent));
         if matches!(tone, ButtonTone::Secondary | ButtonTone::Ghost) {
             button = button.hover_fill(ui.color(palette.inset));
         }
@@ -431,16 +433,13 @@ pub fn toggle_switch<S: 'static>(
 ) -> El {
     let palette = ui.palette;
     let mut knob = el()
-        .size(
-            ui.rem(SWITCH_KNOB_SIZE_REM),
-            ui.rem(SWITCH_KNOB_SIZE_REM),
-        )
+        .size(ui.rem(SWITCH_KNOB_SIZE_REM), ui.rem(SWITCH_KNOB_SIZE_REM))
         .radius(ui.rem(RADIUS_FULL_REM))
         .fill(ui.color(palette.switch_knob));
     if selected {
-        knob = knob.ml(ui.rem(
-            SWITCH_TRACK_WIDTH_REM - SWITCH_KNOB_SIZE_REM - SWITCH_KNOB_TRAVEL_INSET_REM,
-        ));
+        knob = knob
+            .ml(ui
+                .rem(SWITCH_TRACK_WIDTH_REM - SWITCH_KNOB_SIZE_REM - SWITCH_KNOB_TRAVEL_INSET_REM));
     }
     let switch = row()
         .key(id)
@@ -709,12 +708,7 @@ pub fn view_tab<S: 'static>(
     focus_control(ui, tab, ui.color(palette.accent), true).on_press(action)
 }
 
-pub fn tab_strip(
-    ui: &UiStyle,
-    id: &'static str,
-    label: impl Into<String>,
-    tabs: Vec<El>,
-) -> El {
+pub fn tab_strip(ui: &UiStyle, id: &'static str, label: impl Into<String>, tabs: Vec<El>) -> El {
     row()
         .key(id)
         .role("tablist")
@@ -919,12 +913,7 @@ pub fn popup_menu_item<S: 'static>(
     focus_control(ui, item, ui.color(palette.accent), true).on_press(action)
 }
 
-pub fn popup_menu(
-    ui: &UiStyle,
-    id: &'static str,
-    label: impl Into<String>,
-    items: Vec<El>,
-) -> El {
+pub fn popup_menu(ui: &UiStyle, id: &'static str, label: impl Into<String>, items: Vec<El>) -> El {
     let palette = ui.palette;
     row()
         .key(id)
@@ -1020,7 +1009,8 @@ pub fn labelled_row(
                 .min_w(ui.rem(0.0)),
         );
     if let Some(detail) = detail {
-        text_column = text_column.child(caption_text(ui, detail, ui.color(palette.secondary)).wrap());
+        text_column =
+            text_column.child(caption_text(ui, detail, ui.color(palette.secondary)).wrap());
     }
     let left = row()
         .grow(1.0)
@@ -1060,7 +1050,8 @@ pub fn form_row(
         .gap(ui.rem(SPACE_1_REM))
         .child(body_medium(ui, label.clone(), ui.color(palette.text)).wrap());
     if let Some(detail) = detail {
-        text_column = text_column.child(caption_text(ui, detail, ui.color(palette.secondary)).wrap());
+        text_column =
+            text_column.child(caption_text(ui, detail, ui.color(palette.secondary)).wrap());
     }
     row()
         .key(key)

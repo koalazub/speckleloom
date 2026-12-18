@@ -97,7 +97,11 @@ impl std::fmt::Display for SaveRejection {
             Self::StaleBaseline => formatter.write_str(STALE_BASELINE_MESSAGE),
             Self::Composing { .. } => formatter.write_str(COMPOSING_MESSAGE),
             Self::Validation(issues) => {
-                write!(formatter, "{} marked context fields need correction.", issues.len())
+                write!(
+                    formatter,
+                    "{} marked context fields need correction.",
+                    issues.len()
+                )
             }
         }
     }
@@ -744,9 +748,10 @@ impl RecordingContextState {
                 Some(provenance) => inspection_sections(provenance, bounded),
                 None => Vec::new(),
             },
-            RecordingContextMode::Editor => {
-                admitted_sections(self.recorded_path.as_deref(), self.recorded_context.as_ref())
-            }
+            RecordingContextMode::Editor => admitted_sections(
+                self.recorded_path.as_deref(),
+                self.recorded_context.as_ref(),
+            ),
             RecordingContextMode::Closed => Vec::new(),
         }
     }
@@ -870,7 +875,8 @@ mod tests {
     }
 
     #[test]
-    fn editor_save_preserves_unknown_and_explicit_not_applicable() -> Result<(), Box<dyn std::error::Error>> {
+    fn editor_save_preserves_unknown_and_explicit_not_applicable()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut state = RecordingContextState::default();
         assert_eq!(state.mode(), RecordingContextMode::Closed);
         state.open_editor(RecordingContext::default());
@@ -889,35 +895,37 @@ mod tests {
         assert!(!state.is_dirty());
         assert_eq!(state.message(), "Context saved for the next recording.");
         let missing = saved.missing_research_context_fields();
-        assert!(!missing.contains(&MissingResearchField::Context(ContextField::Quantity(
-            QuantityField::ContactForce
-        ))));
-        assert!(missing.contains(&MissingResearchField::Context(ContextField::Quantity(
-            QuantityField::ContactTiming
-        ))));
+        assert!(
+            !missing.contains(&MissingResearchField::Context(ContextField::Quantity(
+                QuantityField::ContactForce
+            )))
+        );
+        assert!(
+            missing.contains(&MissingResearchField::Context(ContextField::Quantity(
+                QuantityField::ContactTiming
+            )))
+        );
         Ok(())
     }
 
     #[test]
-    fn validation_collects_numeric_unit_and_hash_failures_and_recovers() -> Result<(), Box<dyn std::error::Error>> {
+    fn validation_collects_numeric_unit_and_hash_failures_and_recovers()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut state = RecordingContextState::default();
         state.open_editor(RecordingContext::default());
-        assert!(state.enter_field_value(
-            ContextField::Quantity(QuantityField::ContactForce),
-            "NaN"
-        ));
-        assert!(state.enter_field_value(
-            ContextField::Quantity(QuantityField::ContactTiming),
-            "-1"
-        ));
+        assert!(
+            state.enter_field_value(ContextField::Quantity(QuantityField::ContactForce), "NaN")
+        );
+        assert!(
+            state.enter_field_value(ContextField::Quantity(QuantityField::ContactTiming), "-1")
+        );
         assert!(state.set_field_unit(
             ContextField::Quantity(QuantityField::ContactTiming),
             ContextUnit::Seconds
         ));
-        assert!(state.enter_field_value(
-            ContextField::Text(TextField::ProfileSha256),
-            "not-a-hash"
-        ));
+        assert!(
+            state.enter_field_value(ContextField::Text(TextField::ProfileSha256), "not-a-hash")
+        );
         let rejection = state
             .apply_draft()
             .err()
@@ -960,21 +968,20 @@ mod tests {
                 QuantityField::ContactForce
             )))
         );
-        assert_eq!(state.message(), "Context was not saved. Correct the marked fields.");
+        assert_eq!(
+            state.message(),
+            "Context was not saved. Correct the marked fields."
+        );
         assert_eq!(state.baseline(), &RecordingContext::default());
         assert!(state.is_dirty());
-        assert!(state.enter_field_value(
-            ContextField::Quantity(QuantityField::ContactForce),
-            "4.2"
-        ));
+        assert!(
+            state.enter_field_value(ContextField::Quantity(QuantityField::ContactForce), "4.2")
+        );
         assert!(state.set_field_unit(
             ContextField::Quantity(QuantityField::ContactForce),
             ContextUnit::RawCounts
         ));
-        assert!(state.enter_field_value(
-            ContextField::Quantity(QuantityField::ContactTiming),
-            "1"
-        ));
+        assert!(state.enter_field_value(ContextField::Quantity(QuantityField::ContactTiming), "1"));
         assert!(state.set_field_state(
             ContextField::Text(TextField::ProfileSha256),
             ValueState::Unknown
@@ -993,7 +1000,8 @@ mod tests {
     }
 
     #[test]
-    fn calibration_requires_reference_and_issues_are_typed_alongside_field_errors() -> Result<(), Box<dyn std::error::Error>> {
+    fn calibration_requires_reference_and_issues_are_typed_alongside_field_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut state = RecordingContextState::default();
         state.open_editor(RecordingContext::default());
         assert!(state.set_calibration(CalibrationStatus::OperatorDeclaredCalibrated));
@@ -1037,6 +1045,10 @@ mod tests {
             ContextField::Text(TextField::CalibrationReference),
             "calibration-record-17"
         ));
+        assert!(state.set_field_state(
+            ContextField::Quantity(QuantityField::ContactForce),
+            ValueState::Unknown
+        ));
         let saved = state.apply_draft()?;
         assert_eq!(
             saved.calibration_status,
@@ -1050,7 +1062,8 @@ mod tests {
     }
 
     #[test]
-    fn dirty_close_requires_confirmation_and_keep_editing_preserves_draft() -> Result<(), Box<dyn std::error::Error>> {
+    fn dirty_close_requires_confirmation_and_keep_editing_preserves_draft()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut state = RecordingContextState::default();
         state.open_editor(RecordingContext::default());
         assert_eq!(state.request_close(), CloseOutcome::Closed);
@@ -1084,17 +1097,17 @@ mod tests {
     }
 
     #[test]
-    fn frozen_lock_blocks_edits_and_retains_unsaved_draft_until_unlock() -> Result<(), Box<dyn std::error::Error>> {
+    fn frozen_lock_blocks_edits_and_retains_unsaved_draft_until_unlock()
+    -> Result<(), Box<dyn std::error::Error>> {
         let saved = RecordingContext {
             skin_sample: ContextValue::Known("saved sample".into()),
             ..Default::default()
         };
         let mut state = RecordingContextState::default();
         state.open_editor(saved.clone());
-        assert!(state.enter_field_value(
-            ContextField::Text(TextField::SkinSample),
-            "unsaved sample"
-        ));
+        assert!(
+            state.enter_field_value(ContextField::Text(TextField::SkinSample), "unsaved sample")
+        );
         state.sync_snapshot(RecordingContextSnapshot {
             context: saved.clone(),
             locked: true,
@@ -1105,10 +1118,7 @@ mod tests {
         assert!(state.editor_locked());
         assert!(!state.editable());
         assert!(!state.set_intent(RecordingIntent::ResearchDeclared));
-        assert!(!state.set_field_text(
-            ContextField::Text(TextField::SkinSample),
-            "blocked"
-        ));
+        assert!(!state.set_field_text(ContextField::Text(TextField::SkinSample), "blocked"));
         assert_eq!(
             state
                 .draft()
@@ -1117,7 +1127,10 @@ mod tests {
             Some("unsaved sample")
         );
         assert_eq!(state.prepare_save().err(), Some(SaveRejection::Frozen));
-        assert_eq!(state.message(), "Context is frozen for this recording. Stop recording before saving edits.");
+        assert_eq!(
+            state.message(),
+            "Context is frozen for this recording. Stop recording before saving edits."
+        );
         assert_eq!(
             state.display_message(),
             "Recording context is frozen. Stop recording to edit. Unsaved edits are retained."
@@ -1127,9 +1140,12 @@ mod tests {
             .iter()
             .find(|section| section.id == SectionId::Declaration)
             .ok_or("declaration section")?;
-        assert!(declaration.rows.iter().any(|row| {
-            row.label == "Skin sample" && row.value == "saved sample"
-        }));
+        assert!(
+            declaration
+                .rows
+                .iter()
+                .any(|row| { row.label == "Skin sample" && row.value == "saved sample" })
+        );
         let file = sections
             .iter()
             .find(|section| section.id == SectionId::File)
@@ -1157,23 +1173,24 @@ mod tests {
     }
 
     #[test]
-    fn stale_baseline_rejects_save_until_editor_reopens() -> Result<(), Box<dyn std::error::Error>> {
+    fn stale_baseline_rejects_save_until_editor_reopens() -> Result<(), Box<dyn std::error::Error>>
+    {
         let opened = RecordingContext {
             skin_sample: ContextValue::Known("opened".into()),
             ..Default::default()
         };
         let mut state = RecordingContextState::default();
         state.open_editor(opened.clone());
-        assert!(state.enter_field_value(
-            ContextField::Text(TextField::SkinSample),
-            "local edit"
-        ));
+        assert!(state.enter_field_value(ContextField::Text(TextField::SkinSample), "local edit"));
         let changed_elsewhere = RecordingContext {
             skin_sample: ContextValue::Known("changed elsewhere".into()),
             ..Default::default()
         };
         state.sync_context(changed_elsewhere.clone());
-        assert_eq!(state.prepare_save().err(), Some(SaveRejection::StaleBaseline));
+        assert_eq!(
+            state.prepare_save().err(),
+            Some(SaveRejection::StaleBaseline)
+        );
         assert_eq!(
             state.message(),
             "Saved context changed in another window. Close and reopen this editor before saving."
@@ -1181,29 +1198,29 @@ mod tests {
         assert_eq!(state.baseline(), &opened);
         state.open_editor(changed_elsewhere.clone());
         assert!(!state.is_dirty());
-        assert!(state.enter_field_value(
-            ContextField::Text(TextField::SkinSample),
-            "reopened edit"
-        ));
+        assert!(
+            state.enter_field_value(ContextField::Text(TextField::SkinSample), "reopened edit")
+        );
         state.apply_draft()?;
-        assert_eq!(state.saved_context().skin_sample, ContextValue::Known("reopened edit".into()));
+        assert_eq!(
+            state.saved_context().skin_sample,
+            ContextValue::Known("reopened edit".into())
+        );
         Ok(())
     }
 
     #[test]
-    fn save_outbox_is_transactional_until_supervisor_confirmation() -> Result<(), Box<dyn std::error::Error>> {
+    fn save_outbox_is_transactional_until_supervisor_confirmation()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut state = RecordingContextState::default();
         state.open_editor(RecordingContext::default());
-        assert!(state.enter_field_value(
-            ContextField::Text(TextField::SkinSample),
-            "queued sample"
-        ));
+        assert!(
+            state.enter_field_value(ContextField::Text(TextField::SkinSample), "queued sample")
+        );
         let context = match state.request_save() {
             SaveAttempt::Queued(context) => context,
             SaveAttempt::Rejected(_) => {
-                return Err(Box::new(std::io::Error::other(
-                    "expected queued save",
-                )));
+                return Err(Box::new(std::io::Error::other("expected queued save")));
             }
         };
         assert_eq!(state.baseline(), &RecordingContext::default());
@@ -1230,7 +1247,8 @@ mod tests {
     }
 
     #[test]
-    fn inspector_copy_actions_record_full_outbox_and_legacy_evidence() -> Result<(), Box<dyn std::error::Error>> {
+    fn inspector_copy_actions_record_full_outbox_and_legacy_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
         let provenance = RecordingProvenance {
             path: PathBuf::from("/records/run.mcap"),
             context: Some(RecordingContext {
@@ -1280,7 +1298,8 @@ mod tests {
     }
 
     #[test]
-    fn provenance_scan_generation_fences_stale_and_cancelled_results() -> Result<(), Box<dyn std::error::Error>> {
+    fn provenance_scan_generation_fences_stale_and_cancelled_results()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut state = RecordingContextState::default();
         let first = state.open_inspector_for_path(PathBuf::from("first.mcap"));
         assert!(state.is_inspector());
@@ -1296,7 +1315,8 @@ mod tests {
         );
         assert!(state.provenance().is_none());
         assert_eq!(
-            state.finish_provenance_scan(second.generation(), Ok(provenance_fixture("second.mcap"))),
+            state
+                .finish_provenance_scan(second.generation(), Ok(provenance_fixture("second.mcap"))),
             ProvenanceScanOutcome::Applied
         );
         assert_eq!(
@@ -1316,7 +1336,10 @@ mod tests {
         assert!(state.provenance().is_none());
         let fourth = state.open_inspector_for_path(PathBuf::from("fourth.mcap"));
         assert_eq!(
-            state.finish_provenance_scan(fourth.generation(), Err(RecordingProvenanceError::NotMcap)),
+            state.finish_provenance_scan(
+                fourth.generation(),
+                Err(RecordingProvenanceError::NotMcap)
+            ),
             ProvenanceScanOutcome::Applied
         );
         assert!(matches!(
@@ -1331,7 +1354,8 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_sync_and_inspector_close_clear_transient_state() -> Result<(), Box<dyn std::error::Error>> {
+    fn snapshot_sync_and_inspector_close_clear_transient_state()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut state = RecordingContextState::default();
         state.open_inspector(provenance_fixture("/records/done.mcap"));
         assert!(state.locked());

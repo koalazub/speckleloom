@@ -1,6 +1,6 @@
 use crate::rune_ui::tokens::{
-    COLLAPSED_RAIL_WIDTH, COLUMN_GUTTER_WIDTH, MIN_SHELL_VIEWPORT_HEIGHT,
-    MIN_SHELL_VIEWPORT_WIDTH, RAIL_DEFAULT_WIDTH, RAIL_MIN_WIDTH, VIEWPORT_INSET,
+    COLLAPSED_RAIL_WIDTH, COLUMN_GUTTER_WIDTH, MIN_SHELL_VIEWPORT_HEIGHT, MIN_SHELL_VIEWPORT_WIDTH,
+    RAIL_DEFAULT_WIDTH, RAIL_MIN_WIDTH, VIEWPORT_INSET,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,9 +157,8 @@ impl LayoutState {
             return false;
         };
         let gutters = u16::from(!self.left.collapsed) + u16::from(!self.right.collapsed);
-        let available = viewport_width
-            - f32::from(gutters) * COLUMN_GUTTER_WIDTH
-            - 2.0 * VIEWPORT_INSET;
+        let available =
+            viewport_width - f32::from(gutters) * COLUMN_GUTTER_WIDTH - 2.0 * VIEWPORT_INSET;
         if available < RAIL_MIN_WIDTH {
             return false;
         }
@@ -186,8 +185,8 @@ impl LayoutState {
 mod tests {
     use super::*;
     use crate::rune_ui::tokens::{
-        COLLAPSED_RAIL_WIDTH, COLUMN_GUTTER_WIDTH, MIN_SHELL_VIEWPORT_HEIGHT,
-        RAIL_DEFAULT_WIDTH, RAIL_MIN_WIDTH, VIEWPORT_INSET,
+        COLLAPSED_RAIL_WIDTH, COLUMN_GUTTER_WIDTH, MIN_SHELL_VIEWPORT_HEIGHT, RAIL_DEFAULT_WIDTH,
+        RAIL_MIN_WIDTH, VIEWPORT_INSET,
     };
 
     fn viewport() -> f32 {
@@ -220,8 +219,7 @@ mod tests {
         let mut layout = LayoutState::default();
         layout.left.width = 300.0;
         layout.right.width = 260.0;
-        let maximum =
-            viewport() - 2.0 * COLUMN_GUTTER_WIDTH - 2.0 * VIEWPORT_INSET;
+        let maximum = viewport() - 2.0 * COLUMN_GUTTER_WIDTH - 2.0 * VIEWPORT_INSET;
         layout.begin_drag(RailSide::Left, 100.0);
         layout.resize(viewport(), 10_000.0);
         assert_eq!(layout.left.width, maximum);

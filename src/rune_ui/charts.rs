@@ -313,8 +313,7 @@ pub fn quantile_band(
         let top_y = pad_pts;
         for (index, band) in fractions.iter().enumerate() {
             let x = pad_pts + index as f32 * (bar_width + gap_pts);
-            let band_height =
-                (((band.max - band.min).max(0.004)) * inner_height).min(inner_height);
+            let band_height = (((band.max - band.min).max(0.004)) * inner_height).min(inner_height);
             let band_bottom = base_y - band.min * inner_height;
             let band_y = (band_bottom - band_height).clamp(top_y, base_y);
             shape = shape.rect([x, band_y, bar_width, band_height], band_color);
@@ -335,8 +334,8 @@ pub fn quantile_band(
 mod tests {
     use super::*;
     use crate::rune_ui::tokens::{UiThemeMode, ui_style};
-    use rune::{Cx, Env, Runtime, col};
     use rune::rune_json::Value;
+    use rune::{Cx, Env, Runtime, col};
 
     fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
         if value.get("key").and_then(Value::as_str) == Some(key) {

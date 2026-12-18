@@ -290,11 +290,15 @@ mod tests {
     }
 
     #[test]
-    fn stale_scan_results_are_rejected_by_generation_fencing() -> Result<(), Box<dyn std::error::Error>> {
+    fn stale_scan_results_are_rejected_by_generation_fencing()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut state = ProvenanceScanState::default();
         let first = state.begin(PathBuf::from("first.mcap"));
         assert_eq!(first.generation(), 1);
-        assert!(matches!(state.load_state(), ProvenanceLoadState::Loading { .. }));
+        assert!(matches!(
+            state.load_state(),
+            ProvenanceLoadState::Loading { .. }
+        ));
         assert!(!first.is_cancelled());
         let second = state.begin(PathBuf::from("second.mcap"));
         assert_eq!(second.generation(), 2);
@@ -303,7 +307,10 @@ mod tests {
         let stale_outcome = state.finish(first.generation(), Ok(fixture("first.mcap")));
         assert_eq!(stale_outcome, ProvenanceScanOutcome::StaleGeneration);
         assert!(state.provenance().is_none());
-        assert!(matches!(state.load_state(), ProvenanceLoadState::Loading { .. }));
+        assert!(matches!(
+            state.load_state(),
+            ProvenanceLoadState::Loading { .. }
+        ));
         let applied = state.finish(second.generation(), Ok(fixture("second.mcap")));
         assert_eq!(applied, ProvenanceScanOutcome::Applied);
         let loaded = state.provenance().ok_or("loaded provenance")?;
@@ -333,7 +340,10 @@ mod tests {
         assert_eq!(late, ProvenanceScanOutcome::Cancelled);
         assert!(state.provenance().is_none());
         assert!(state.error().is_none());
-        let stale = state.finish(ticket.generation().saturating_add(99), Ok(fixture("other.mcap")));
+        let stale = state.finish(
+            ticket.generation().saturating_add(99),
+            Ok(fixture("other.mcap")),
+        );
         assert_eq!(stale, ProvenanceScanOutcome::StaleGeneration);
         Ok(())
     }
@@ -342,36 +352,44 @@ mod tests {
     fn failed_scan_stores_typed_error_and_load_state() -> Result<(), Box<dyn std::error::Error>> {
         let mut state = ProvenanceScanState::default();
         let ticket = state.begin(PathBuf::from("broken.mcap"));
-        let applied = state.finish(
-            ticket.generation(),
-            Err(RecordingProvenanceError::NotMcap),
-        );
+        let applied = state.finish(ticket.generation(), Err(RecordingProvenanceError::NotMcap));
         assert_eq!(applied, ProvenanceScanOutcome::Applied);
         assert!(matches!(
             state.load_state(),
             ProvenanceLoadState::Failed { generation, .. } if *generation == ticket.generation()
         ));
-        assert!(matches!(state.error(), Some(RecordingProvenanceError::NotMcap)));
+        assert!(matches!(
+            state.error(),
+            Some(RecordingProvenanceError::NotMcap)
+        ));
         assert!(state.provenance().is_none());
         Ok(())
     }
 
     #[test]
-    fn cancelled_ticket_run_returns_typed_cancelled_error() -> Result<(), Box<dyn std::error::Error>> {
+    fn cancelled_ticket_run_returns_typed_cancelled_error() -> Result<(), Box<dyn std::error::Error>>
+    {
         let mut state = ProvenanceScanState::default();
         let ticket = state.begin(PathBuf::from("cancelled.mcap"));
         ticket.token().store(true, Ordering::Release);
         let scan_result = ticket.run();
         assert_eq!(scan_result.generation, ticket.generation());
-        let scan_error = scan_result.result.err().ok_or("cancelled ticket must fail")?;
-        assert!(matches!(scan_error, RecordingProvenanceError::Cancelled { .. }));
+        let scan_error = scan_result
+            .result
+            .err()
+            .ok_or("cancelled ticket must fail")?;
+        assert!(matches!(
+            scan_error,
+            RecordingProvenanceError::Cancelled { .. }
+        ));
         assert!(scan_error.is_cancelled());
         assert!(std::error::Error::source(&scan_error).is_some());
         Ok(())
     }
 
     #[test]
-    fn install_loaded_advances_generation_and_cancels_active_scan() -> Result<(), Box<dyn std::error::Error>> {
+    fn install_loaded_advances_generation_and_cancels_active_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut state = ProvenanceScanState::default();
         let ticket = state.begin(PathBuf::from("pending.mcap"));
         state.install_loaded(fixture("loaded.mcap"));

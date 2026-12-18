@@ -125,11 +125,7 @@ mod tests {
             inner_offset.set(y);
         });
         let inner_slot = col().key("inner-slot").w(300.0).h(200.0).child(inner);
-        let outer_body = col()
-            .key("outer-body")
-            .w_full()
-            .h(2000.0)
-            .child(inner_slot);
+        let outer_body = col().key("outer-body").w_full().h(2000.0).child(inner_slot);
         col()
             .key("scroll-root")
             .w_full()
@@ -191,20 +187,24 @@ mod tests {
     fn virtual_view(_: &RowState, _: &mut Cx<RowState>) -> El {
         let ui = ui_style(1100.0, false, UiThemeMode::System);
         let row_ui = ui;
-        col().key("virtual-root").w_full().h_full().child(virtual_scroll_list(
-            &ui,
-            "rows-scroll",
-            1000,
-            1.5,
-            |_: &RowState, index| Cow::Owned(format!("row-{index}")),
-            move |_: &RowState, index| {
-                row()
-                    .role("listitem")
-                    .label(format!("Row {index}"))
-                    .h(row_ui.rem(1.5))
-                    .child(text(format!("Row {index}")))
-            },
-        ))
+        col()
+            .key("virtual-root")
+            .w_full()
+            .h_full()
+            .child(virtual_scroll_list(
+                &ui,
+                "rows-scroll",
+                1000,
+                1.5,
+                |_: &RowState, index| Cow::Owned(format!("row-{index}")),
+                move |_: &RowState, index| {
+                    row()
+                        .role("listitem")
+                        .label(format!("Row {index}"))
+                        .h(row_ui.rem(1.5))
+                        .child(text(format!("Row {index}")))
+                },
+            ))
     }
 
     fn count_prefix(value: &Value, prefix: &str) -> usize {
@@ -229,11 +229,19 @@ mod tests {
 
     #[test]
     fn virtual_scroll_list_mounts_a_bounded_window_of_rows() {
-        let mut rt = Runtime::new(RowState, virtual_view, (1100.0, 300.0), Env::new(false, 1.0));
+        let mut rt = Runtime::new(
+            RowState,
+            virtual_view,
+            (1100.0, 300.0),
+            Env::new(false, 1.0),
+        );
         rt.frame(0.0);
         let tree = rt.accessibility_json();
         let mounted = count_prefix(&tree, "row-");
         assert!(mounted > 0, "visible rows must mount");
-        assert!(mounted < 1000, "offscreen rows must stay unmounted, got {mounted}");
+        assert!(
+            mounted < 1000,
+            "offscreen rows must stay unmounted, got {mounted}"
+        );
     }
 }

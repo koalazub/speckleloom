@@ -149,12 +149,7 @@ pub fn circle_shape(center: [f32; 2], radius: f32, segments: usize, color: Color
     Shape::new().fill(circle_points(center, radius, segments), color)
 }
 
-pub fn scatter_shape(
-    points: &[[f32; 2]],
-    radius: f32,
-    segments: usize,
-    color: Color,
-) -> Shape {
+pub fn scatter_shape(points: &[[f32; 2]], radius: f32, segments: usize, color: Color) -> Shape {
     if !radius.is_finite() || radius <= 0.0 {
         return Shape::new();
     }
@@ -168,11 +163,7 @@ pub fn scatter_shape(
     shape
 }
 
-pub fn clipped_segment(
-    a: [f32; 2],
-    b: [f32; 2],
-    rect: [f32; 4],
-) -> Option<([f32; 2], [f32; 2])> {
+pub fn clipped_segment(a: [f32; 2], b: [f32; 2], rect: [f32; 4]) -> Option<([f32; 2], [f32; 2])> {
     let [x, y, width, height] = rect;
     let [ax, ay] = a;
     let [bx, by] = b;
@@ -223,10 +214,7 @@ pub fn clipped_segment(
             }
         }
     }
-    Some((
-        [ax + t0 * dx, ay + t0 * dy],
-        [ax + t1 * dx, ay + t1 * dy],
-    ))
+    Some(([ax + t0 * dx, ay + t0 * dy], [ax + t1 * dx, ay + t1 * dy]))
 }
 
 pub fn plot_grid_shape(
@@ -272,10 +260,34 @@ pub fn plot_grid_shape(
         }
     }
     shape
-        .line([left, top], [right, top], border_width, LineCap::Butt, border_color)
-        .line([right, top], [right, bottom], border_width, LineCap::Butt, border_color)
-        .line([right, bottom], [left, bottom], border_width, LineCap::Butt, border_color)
-        .line([left, bottom], [left, top], border_width, LineCap::Butt, border_color)
+        .line(
+            [left, top],
+            [right, top],
+            border_width,
+            LineCap::Butt,
+            border_color,
+        )
+        .line(
+            [right, top],
+            [right, bottom],
+            border_width,
+            LineCap::Butt,
+            border_color,
+        )
+        .line(
+            [right, bottom],
+            [left, bottom],
+            border_width,
+            LineCap::Butt,
+            border_color,
+        )
+        .line(
+            [left, bottom],
+            [left, top],
+            border_width,
+            LineCap::Butt,
+            border_color,
+        )
 }
 
 #[cfg(test)]
@@ -295,7 +307,9 @@ mod tests {
         assert!(line_shape([0.0, 0.0], [10.0, 10.0], 0.0, sample_color()).is_empty());
         assert!(polyline_shape(&[[0.0, 0.0]], 1.0, sample_color()).is_empty());
         assert!(circle_shape([0.0, 0.0], -1.0, 16, sample_color()).is_empty());
-        assert!(dashed_line_shape([0.0, 0.0], [100.0, 0.0], 0.0, 4.0, 1.0, sample_color()).is_empty());
+        assert!(
+            dashed_line_shape([0.0, 0.0], [100.0, 0.0], 0.0, 4.0, 1.0, sample_color()).is_empty()
+        );
     }
 
     #[test]
@@ -303,8 +317,12 @@ mod tests {
         assert!(!rect_shape([0.0, 0.0, 12.0, 8.0], sample_color()).is_empty());
         assert!(!rounded_rect_shape([0.0, 0.0, 12.0, 8.0], 4.0, sample_color()).is_empty());
         assert!(!line_shape([0.0, 0.0], [10.0, 10.0], 1.5, sample_color()).is_empty());
-        assert!(!polyline_shape(&[[0.0, 0.0], [5.0, 5.0], [10.0, 0.0]], 1.5, sample_color()).is_empty());
-        assert!(!dashed_line_shape([0.0, 0.0], [100.0, 0.0], 4.0, 2.0, 1.0, sample_color()).is_empty());
+        assert!(
+            !polyline_shape(&[[0.0, 0.0], [5.0, 5.0], [10.0, 0.0]], 1.5, sample_color()).is_empty()
+        );
+        assert!(
+            !dashed_line_shape([0.0, 0.0], [100.0, 0.0], 4.0, 2.0, 1.0, sample_color()).is_empty()
+        );
         assert!(!circle_shape([20.0, 20.0], 4.0, 32, sample_color()).is_empty());
         assert!(!scatter_shape(&[[4.0, 4.0], [10.0, 12.0]], 2.0, 16, sample_color()).is_empty());
         let ui = ui_style(1100.0, true, UiThemeMode::System);

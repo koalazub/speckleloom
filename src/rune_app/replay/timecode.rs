@@ -204,7 +204,7 @@ pub fn format_relative_time(elapsed_us: u128) -> String {
 
 pub fn format_duration_us(micros: u128) -> String {
     let clamped = u64::try_from(micros).map_or(u64::MAX, |value| value);
-    format_duration(Some(DurationInput::Microseconds(clamped)))
+    format_duration(Some(DurationInput::Microseconds(u128::from(clamped))))
 }
 
 pub fn format_range(range: SensorTimeRange) -> String {

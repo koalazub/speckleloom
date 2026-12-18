@@ -129,7 +129,10 @@ mod tests {
         assert_eq!(Palette::for_mode(false, UiThemeMode::Dark), Palette::DARK);
         assert_eq!(Palette::for_mode(true, UiThemeMode::Light), Palette::LIGHT);
         assert_eq!(Palette::for_mode(true, UiThemeMode::System), Palette::DARK);
-        assert_eq!(Palette::for_mode(false, UiThemeMode::System), Palette::LIGHT);
+        assert_eq!(
+            Palette::for_mode(false, UiThemeMode::System),
+            Palette::LIGHT
+        );
         assert!(luminance(Palette::LIGHT.background) > luminance(Palette::DARK.background));
     }
 

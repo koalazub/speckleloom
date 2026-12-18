@@ -11,8 +11,8 @@ use crate::rune_app::recording_context::evidence::{
 };
 use crate::rune_app::recording_context::model::{
     CALIBRATION_CHOICES, ChoiceGroup, EDITOR_BLOCKS, EditorBlock, FieldPresentation,
-    INTENT_CHOICES, LOADING_CHOICES, ValueState, calibration_label, field_state_line,
-    intent_label, loading_label, unit_label,
+    INTENT_CHOICES, LOADING_CHOICES, ValueState, calibration_label, field_state_line, intent_label,
+    loading_label, unit_label,
 };
 use crate::rune_app::recording_context::scan::ProvenanceLoadState;
 use crate::rune_app::recording_context::state::{
@@ -142,7 +142,9 @@ fn open_view(
         .px(view_context.size(0.75))
         .pb(view_context.size(0.75))
         .focusable(scroll_focusable)
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(scroll_content);
     let header_pane = col()
         .key("context-header")
@@ -287,7 +289,7 @@ fn style_button(
             view_context.palette.on_danger,
             view_context.palette.danger,
         ),
-        (None, ButtonTone::Secondary) => (
+        (None, ButtonTone::Secondary) | (None, ButtonTone::Ghost) => (
             view_context.palette.inset,
             view_context.palette.text,
             view_context.palette.control_border,
@@ -315,7 +317,11 @@ fn button(
 }
 
 fn with_autofocus(base_button: El, focused: bool) -> El {
-    if focused { base_button.autofocus() } else { base_button }
+    if focused {
+        base_button.autofocus()
+    } else {
+        base_button
+    }
 }
 
 fn editor_content(state: &RecordingContextState, view_context: &ViewContext) -> Vec<El> {
@@ -404,30 +410,27 @@ fn editor_summary(state: &RecordingContextState, view_context: &ViewContext) -> 
         .min_w(0.0)
         .gap(view_context.size(0.75))
         .flex_wrap()
-        .children(
-            summary
-                .items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    col()
-                        .key(format!("context-summary-item-{index}"))
-                        .gap(view_context.size(0.15))
-                        .child(caption(view_context, item.label))
-                        .child(
-                            text(item.value.clone())
-                                .font(view_context.text_style(0.92, 600.0))
-                                .color(view_context.color(view_context.palette.text)),
-                        )
-                }),
-        );
+        .children(summary.items.iter().enumerate().map(|(index, item)| {
+            col()
+                .key(format!("context-summary-item-{index}"))
+                .gap(view_context.size(0.15))
+                .child(caption(view_context, item.label))
+                .child(
+                    text(item.value.clone())
+                        .font(view_context.text_style(0.92, 600.0))
+                        .color(view_context.color(view_context.palette.text)),
+                )
+        }));
     pane("context-summary", summary.aria.clone(), view_context.dark)
         .padding(view_context.size(0.75))
         .gap(view_context.size(0.35))
         .w_full()
         .min_w(0.0)
         .fill(view_context.color(view_context.palette.inset))
-        .border(view_context.size(0.07), view_context.color(view_context.palette.accent))
+        .border(
+            view_context.size(0.07),
+            view_context.color(view_context.palette.accent),
+        )
         .child(caption(
             view_context,
             "Values are saved as declared: known, unknown or not applicable.",
@@ -449,31 +452,35 @@ fn choice_card(
         .min_w(0.0)
         .gap(view_context.size(0.5))
         .flex_wrap()
-        .children(options.into_iter().map(|(option_id, option_text, selected, selection)| {
-            let aria_label = format!("{title}: {option_text}");
-            let base_button = button(
-                view_context,
-                option_id,
-                option_text,
-                ButtonTone::Secondary,
-                Some(selected),
-                move |app_state: &mut AppState, _tx: &mut Tx| match selection {
-                    ChoiceSelection::Intent(value) => {
-                        app_state.recording_context.set_intent(value);
-                    }
-                    ChoiceSelection::Loading(value) => {
-                        app_state.recording_context.set_loading(value);
-                    }
-                    ChoiceSelection::Calibration(value) => {
-                        app_state.recording_context.set_calibration(value);
-                    }
-                },
-            )
-            .label(aria_label)
-            .description(help)
-            .checked(selected);
-            base_button
-        }));
+        .children(
+            options
+                .into_iter()
+                .map(|(option_id, option_text, selected, selection)| {
+                    let aria_label = format!("{title}: {option_text}");
+                    let base_button = button(
+                        view_context,
+                        option_id,
+                        option_text,
+                        ButtonTone::Secondary,
+                        Some(selected),
+                        move |app_state: &mut AppState, _tx: &mut Tx| match selection {
+                            ChoiceSelection::Intent(value) => {
+                                app_state.recording_context.set_intent(value);
+                            }
+                            ChoiceSelection::Loading(value) => {
+                                app_state.recording_context.set_loading(value);
+                            }
+                            ChoiceSelection::Calibration(value) => {
+                                app_state.recording_context.set_calibration(value);
+                            }
+                        },
+                    )
+                    .label(aria_label)
+                    .description(help)
+                    .checked(selected);
+                    base_button
+                }),
+        );
     pane(card_key, title, view_context.dark)
         .padding(view_context.size(0.75))
         .gap(view_context.size(0.35))
@@ -551,35 +558,40 @@ fn field_card(
         .child(header_row);
     if expanded {
         card = card.child(caption(view_context, field.help()));
-        let state_buttons = row()
-            .key(format!("context-field-{}-states", field.key()))
-            .w_full()
-            .min_w(0.0)
-            .gap(view_context.size(0.4))
-            .flex_wrap()
-            .children(ValueState::ALL.into_iter().enumerate().map(|(state_index, value_state)| {
-                let selected = draft_value.state == value_state;
-                let state_key = format!("context-{}-state-{state_index}", field.key());
-                let state_aria = format!("{}: {}", field.label(), value_state.label());
-                let state_focused =
-                    state.focus_target() == Some(FocusTarget::FieldState(field, value_state));
-                with_autofocus(
-                    button(
-                        view_context,
-                        state_key,
-                        value_state.label(),
-                        ButtonTone::Secondary,
-                        Some(selected),
-                        move |app_state: &mut AppState, _tx: &mut Tx| {
-                            app_state.recording_context.set_field_state(field, value_state);
-                        },
-                    )
-                    .label(state_aria)
-                    .description(field.help())
-                    .checked(selected),
-                    state_focused,
-                )
-            }));
+        let state_buttons =
+            row()
+                .key(format!("context-field-{}-states", field.key()))
+                .w_full()
+                .min_w(0.0)
+                .gap(view_context.size(0.4))
+                .flex_wrap()
+                .children(ValueState::ALL.into_iter().enumerate().map(
+                    |(state_index, value_state)| {
+                        let selected = draft_value.state == value_state;
+                        let state_key = format!("context-{}-state-{state_index}", field.key());
+                        let state_aria = format!("{}: {}", field.label(), value_state.label());
+                        let state_focused = state.focus_target()
+                            == Some(FocusTarget::FieldState(field, value_state));
+                        with_autofocus(
+                            button(
+                                view_context,
+                                state_key,
+                                value_state.label(),
+                                ButtonTone::Secondary,
+                                Some(selected),
+                                move |app_state: &mut AppState, _tx: &mut Tx| {
+                                    app_state
+                                        .recording_context
+                                        .set_field_state(field, value_state);
+                                },
+                            )
+                            .label(state_aria)
+                            .description(field.help())
+                            .checked(selected),
+                            state_focused,
+                        )
+                    },
+                ));
         card = card.child(state_buttons);
         if draft_value.state == ValueState::Supplied {
             if let Some(edit) = state.field_edit(field) {
@@ -599,28 +611,30 @@ fn field_card(
                     .min_w(0.0)
                     .gap(view_context.size(0.4))
                     .flex_wrap()
-                    .children(field.units().iter().copied().enumerate().map(|(unit_index, unit)| {
-                        let selected = draft_value.unit == unit;
-                        let unit_key = format!("context-{}-unit-{unit_index}", field.key());
-                        let unit_aria = format!("{} unit: {}", field.label(), unit_label(unit));
-                        button(
-                            view_context,
-                            unit_key,
-                            unit_label(unit),
-                            ButtonTone::Secondary,
-                            Some(selected),
-                            move |app_state: &mut AppState, _tx: &mut Tx| {
-                                app_state.recording_context.set_field_unit(field, unit);
-                            },
-                        )
-                        .label(unit_aria)
-                        .description(format!(
-                            "Selects {} as the unit for {}.",
-                            unit_label(unit),
-                            field.label()
-                        ))
-                        .checked(selected)
-                    }));
+                    .children(field.units().iter().copied().enumerate().map(
+                        |(unit_index, unit)| {
+                            let selected = draft_value.unit == unit;
+                            let unit_key = format!("context-{}-unit-{unit_index}", field.key());
+                            let unit_aria = format!("{} unit: {}", field.label(), unit_label(unit));
+                            button(
+                                view_context,
+                                unit_key,
+                                unit_label(unit),
+                                ButtonTone::Secondary,
+                                Some(selected),
+                                move |app_state: &mut AppState, _tx: &mut Tx| {
+                                    app_state.recording_context.set_field_unit(field, unit);
+                                },
+                            )
+                            .label(unit_aria)
+                            .description(format!(
+                                "Selects {} as the unit for {}.",
+                                unit_label(unit),
+                                field.label()
+                            ))
+                            .checked(selected)
+                        },
+                    ));
                 card = card
                     .child(caption(view_context, unit_prompt))
                     .child(unit_buttons);
@@ -974,22 +988,26 @@ fn footer(
     locked: bool,
     status: String,
 ) -> El {
-    let mut footer = pane("context-footer", "Recording context actions", view_context.dark)
-        .padding(view_context.size(0.75))
-        .gap(view_context.size(0.4))
-        .w_full()
-        .min_w(0.0)
-        .radius(0.0)
-        .child(
-            text(status.clone())
-                .key("context-message")
-                .role("status")
-                .label(status)
-                .font(view_context.text_style(0.86, 500.0))
-                .color(view_context.color(view_context.palette.text))
-                .w_full()
-                .min_w(0.0),
-        );
+    let mut footer = pane(
+        "context-footer",
+        "Recording context actions",
+        view_context.dark,
+    )
+    .padding(view_context.size(0.75))
+    .gap(view_context.size(0.4))
+    .w_full()
+    .min_w(0.0)
+    .radius(0.0)
+    .child(
+        text(status.clone())
+            .key("context-message")
+            .role("status")
+            .label(status)
+            .font(view_context.text_style(0.86, 500.0))
+            .color(view_context.color(view_context.palette.text))
+            .w_full()
+            .min_w(0.0),
+    );
     if state.close_prompt() == ClosePrompt::ConfirmDiscard {
         let keep_editing_focused = state.focus_target() == Some(FocusTarget::KeepEditing);
         let discard_focused = state.focus_target() == Some(FocusTarget::Discard);
@@ -1186,14 +1204,10 @@ mod tests {
         CompletionEvidence, ProvenanceNotice, RecordingProvenance, ValidationEvidence,
     };
     use crate::rune_app::recording_context::scan::ProvenanceScanOutcome;
-    use crate::rune_app::recording_context::state::{
-        CopyKind, RecordingContextSnapshot,
-    };
+    use crate::rune_app::recording_context::state::{CopyKind, RecordingContextSnapshot};
     use capture_protocol_core::configuration::{ConfigurationState, DeviceSensorConfiguration};
     use capture_protocol_core::wire;
-    use native_stream_types::recording_context::{
-        ContextValue, RecordingContext, TextField,
-    };
+    use native_stream_types::recording_context::{ContextValue, RecordingContext, TextField};
     use rune::{Env, Runtime};
     use std::path::PathBuf;
 
@@ -1247,13 +1261,9 @@ mod tests {
     }
 
     #[test]
-    fn closed_mode_renders_placeholder_root_without_editor_controls() -> Result<(), Box<dyn std::error::Error>> {
-        let mut runtime = Runtime::new(
-            app_state(),
-            view,
-            (1100.0, 800.0),
-            Env::new(true, 1.0),
-        );
+    fn closed_mode_renders_placeholder_root_without_editor_controls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut runtime = Runtime::new(app_state(), view, (1100.0, 800.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let elements = runtime.elements();
         let root = elements
@@ -1262,30 +1272,29 @@ mod tests {
             .ok_or("root element")?;
         assert_eq!(root.role, "group");
         assert_eq!(root.label.as_deref(), Some("Recording Context"));
-        assert!(!elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("context-save")));
+        assert!(
+            !elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("context-save"))
+        );
         Ok(())
     }
 
     #[test]
-    fn editor_view_exposes_stable_keys_roles_labels_and_text_input() -> Result<(), Box<dyn std::error::Error>> {
+    fn editor_view_exposes_stable_keys_roles_labels_and_text_input()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut app = app_state();
-        app.recording_context.open_editor(RecordingContext::default());
+        app.recording_context
+            .open_editor(RecordingContext::default());
         assert!(app.recording_context.set_field_state(
             ContextField::Text(TextField::SkinSample),
             ValueState::Supplied
         ));
-        assert!(app.recording_context.set_field_text(
-            ContextField::Text(TextField::SkinSample),
-            "seed"
-        ));
-        let mut runtime = Runtime::new(
-            app,
-            view,
-            (1100.0, 2600.0),
-            Env::new(true, 1.0),
+        assert!(
+            app.recording_context
+                .set_field_text(ContextField::Text(TextField::SkinSample), "seed")
         );
+        let mut runtime = Runtime::new(app, view, (1100.0, 2600.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let elements = runtime.elements();
         let root = elements
@@ -1337,15 +1346,12 @@ mod tests {
     }
 
     #[test]
-    fn editor_view_activation_updates_draft_and_queues_transactional_save() -> Result<(), Box<dyn std::error::Error>> {
+    fn editor_view_activation_updates_draft_and_queues_transactional_save()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut app = app_state();
-        app.recording_context.open_editor(RecordingContext::default());
-        let mut runtime = Runtime::new(
-            app,
-            view,
-            (1100.0, 3200.0),
-            Env::new(true, 1.0),
-        );
+        app.recording_context
+            .open_editor(RecordingContext::default());
+        let mut runtime = Runtime::new(app, view, (1100.0, 3200.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         runtime.try_click("context-intent-1")?;
         runtime.frame(0.0);
@@ -1388,7 +1394,10 @@ mod tests {
         let requests = runtime.state.recording_context.pending_save_requests();
         assert_eq!(requests.len(), 1);
         let queued = requests.first().ok_or("queued save")?;
-        assert_eq!(queued.skin_sample, ContextValue::Known("sample typed".into()));
+        assert_eq!(
+            queued.skin_sample,
+            ContextValue::Known("sample typed".into())
+        );
         assert_eq!(
             runtime.state.recording_context.baseline(),
             &RecordingContext::default()
@@ -1397,15 +1406,12 @@ mod tests {
     }
 
     #[test]
-    fn dirty_editor_view_click_close_shows_keep_editing_and_discard() -> Result<(), Box<dyn std::error::Error>> {
+    fn dirty_editor_view_click_close_shows_keep_editing_and_discard()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut app = app_state();
-        app.recording_context.open_editor(RecordingContext::default());
-        let mut runtime = Runtime::new(
-            app,
-            view,
-            (1100.0, 1000.0),
-            Env::new(true, 1.0),
-        );
+        app.recording_context
+            .open_editor(RecordingContext::default());
+        let mut runtime = Runtime::new(app, view, (1100.0, 1000.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         runtime.try_click("context-loading-3")?;
         runtime.frame(0.0);
@@ -1415,29 +1421,40 @@ mod tests {
         );
         runtime.try_click("context-close")?;
         runtime.frame(0.0);
+        runtime.frame(0.0);
         let elements = runtime.elements();
-        assert!(elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("context-discard-confirmation")));
-        assert!(elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("context-keep-editing")));
-        assert!(elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("context-discard")));
-        assert!(!elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("context-save")));
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("context-discard-confirmation"))
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("context-keep-editing"))
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("context-discard"))
+        );
+        assert!(
+            !elements
+                .iter()
+                .any(|element| !element.exiting && element.key.as_deref() == Some("context-save"))
+        );
         runtime.try_click("context-keep-editing")?;
         runtime.frame(0.0);
         assert_eq!(
             runtime.state.recording_context.close_prompt(),
             ClosePrompt::None
         );
-        assert!(runtime
-            .elements()
-            .iter()
-            .any(|element| element.key.as_deref() == Some("context-save")));
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| !element.exiting && element.key.as_deref() == Some("context-save"))
+        );
         runtime.try_click("context-close")?;
         runtime.frame(0.0);
         runtime.try_click("context-discard")?;
@@ -1450,15 +1467,11 @@ mod tests {
     }
 
     #[test]
-    fn inspector_view_renders_complete_and_legacy_sections_and_copy_actions() -> Result<(), Box<dyn std::error::Error>> {
+    fn inspector_view_renders_complete_and_legacy_sections_and_copy_actions()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut app = app_state();
         app.recording_context.open_inspector(provenance_fixture());
-        let mut runtime = Runtime::new(
-            app,
-            view,
-            (1100.0, 2200.0),
-            Env::new(true, 1.0),
-        );
+        let mut runtime = Runtime::new(app, view, (1100.0, 2200.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let elements = runtime.elements();
         for expected_section in [
@@ -1477,17 +1490,24 @@ mod tests {
                 "missing section {expected_section}"
             );
         }
-        assert!(elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("provenance-bias-table")));
-        assert!(elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("bias-row-diff_on")));
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("provenance-bias-table"))
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("bias-row-diff_on"))
+        );
         runtime.try_click("context-copy-path")?;
         runtime.frame(0.0);
         let path_outbox = runtime.state.recording_context.take_copy_outbox();
         assert_eq!(path_outbox.len(), 1);
-        assert_eq!(path_outbox.first().map(|item| item.kind), Some(CopyKind::Path));
+        assert_eq!(
+            path_outbox.first().map(|item| item.kind),
+            Some(CopyKind::Path)
+        );
         assert_eq!(
             path_outbox.first().map(|item| item.text.as_str()),
             Some("/records/run-試料.mcap")
@@ -1506,86 +1526,100 @@ mod tests {
     }
 
     #[test]
-    fn frozen_editor_view_renders_admitted_evidence_without_save() -> Result<(), Box<dyn std::error::Error>> {
+    fn frozen_editor_view_renders_admitted_evidence_without_save()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut app = app_state();
-        app.recording_context.open_editor(RecordingContext::default());
-        app.recording_context.sync_snapshot(RecordingContextSnapshot {
-            context: RecordingContext::default(),
-            locked: true,
-            recorded_context: Some(RecordingContext {
-                skin_sample: ContextValue::Known("frozen sample".into()),
-                ..Default::default()
-            }),
-            recorded_context_path: Some("/records/recording.mcap".into()),
-        });
-        let mut runtime = Runtime::new(
-            app,
-            view,
-            (1100.0, 1400.0),
-            Env::new(true, 1.0),
-        );
+        app.recording_context
+            .open_editor(RecordingContext::default());
+        app.recording_context
+            .sync_snapshot(RecordingContextSnapshot {
+                context: RecordingContext::default(),
+                locked: true,
+                recorded_context: Some(RecordingContext {
+                    skin_sample: ContextValue::Known("frozen sample".into()),
+                    ..Default::default()
+                }),
+                recorded_context_path: Some("/records/recording.mcap".into()),
+            });
+        let mut runtime = Runtime::new(app, view, (1100.0, 1400.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let elements = runtime.elements();
-        assert!(elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("provenance-section-file")));
-        assert!(elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("provenance-section-declaration")));
-        assert!(!elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("context-save")));
-        assert!(elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("context-copy")));
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("provenance-section-file"))
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("provenance-section-declaration"))
+        );
+        assert!(
+            !elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("context-save"))
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("context-copy"))
+        );
         let message = elements
             .iter()
             .find(|element| element.key.as_deref() == Some("context-message"))
             .ok_or("context message")?;
         assert_eq!(
             message.label.as_deref(),
-            Some("Recording context is frozen. Stop recording to edit. Unsaved edits are retained.")
+            Some(
+                "Recording context is frozen. Stop recording to edit. Unsaved edits are retained."
+            )
         );
         Ok(())
     }
 
     #[test]
-    fn inspector_scan_loading_and_cancelled_states_are_visible_without_stale_completion() -> Result<(), Box<dyn std::error::Error>> {
+    fn inspector_scan_loading_and_cancelled_states_are_visible_without_stale_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut app = app_state();
         let ticket = app
             .recording_context
             .open_inspector_for_path(PathBuf::from("cancelled.mcap"));
         assert_eq!(ticket.generation(), 1);
-        let mut runtime = Runtime::new(
-            app,
-            view,
-            (1100.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut runtime = Runtime::new(app, view, (1100.0, 800.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        assert!(runtime
-            .elements()
-            .iter()
-            .any(|element| element.key.as_deref() == Some("provenance-status")));
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("provenance-status"))
+        );
         runtime.state.recording_context.cancel_provenance_scan();
+        runtime.invalidate();
         runtime.frame(0.0);
         let cancelled_elements = runtime.elements();
-        assert!(cancelled_elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("provenance-cancelled")));
-        assert!(!cancelled_elements
-            .iter()
-            .any(|element| element.key.as_deref() == Some("context-copy")));
-        let stale = runtime.state.recording_context.finish_provenance_scan(
-            ticket.generation(),
-            Ok(provenance_fixture()),
+        assert!(
+            cancelled_elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("provenance-cancelled"))
         );
+        assert!(
+            !cancelled_elements
+                .iter()
+                .any(|element| element.key.as_deref() == Some("context-copy"))
+        );
+        let stale = runtime
+            .state
+            .recording_context
+            .finish_provenance_scan(ticket.generation(), Ok(provenance_fixture()));
         assert_eq!(stale, ProvenanceScanOutcome::Cancelled);
+        runtime.invalidate();
         runtime.frame(0.0);
-        assert!(runtime
-            .elements()
-            .iter()
-            .any(|element| element.key.as_deref() == Some("provenance-cancelled")));
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some("provenance-cancelled"))
+        );
         Ok(())
     }
 }

@@ -391,9 +391,7 @@ pub fn configuration_metadata_value(key: &str, value: &str) -> String {
 mod tests {
     use super::*;
     use crate::rune_app::recording_context::evidence::NoticeCategory;
-    use capture_protocol_core::configuration::{
-        ConfigurationState, DeviceSensorConfiguration,
-    };
+    use capture_protocol_core::configuration::{ConfigurationState, DeviceSensorConfiguration};
     use native_stream_types::recording_context::{ContextValue, RecordingContext};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -416,7 +414,8 @@ mod tests {
     }
 
     #[test]
-    fn provenance_presentation_keeps_legacy_declarations_separate_from_missing_context() -> Result<(), Box<dyn std::error::Error>> {
+    fn provenance_presentation_keeps_legacy_declarations_separate_from_missing_context()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut source = inspection();
         source.bench_metadata = Some(BTreeMap::from([
             ("research_trial".into(), "True".into()),
@@ -453,7 +452,8 @@ mod tests {
     }
 
     #[test]
-    fn provenance_presentation_retains_context_and_rejects_invalid_configuration_packets() -> Result<(), Box<dyn std::error::Error>> {
+    fn provenance_presentation_retains_context_and_rejects_invalid_configuration_packets()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut source = inspection();
         let context = RecordingContext {
             skin_sample: ContextValue::Known("sample α".into()),
@@ -462,23 +462,40 @@ mod tests {
         };
         source.recording_context = Some(context.clone());
         source.configuration_state_packet = Some(vec![0; 16]);
-        let error = present_provenance(source).err().ok_or("invalid configuration packet must fail")?;
-        assert!(matches!(&error, RecordingProvenanceError::Configuration { .. }));
-        assert!(error.to_string().contains("Recorded configuration is invalid"));
+        let error = present_provenance(source)
+            .err()
+            .ok_or("invalid configuration packet must fail")?;
+        assert!(matches!(
+            &error,
+            RecordingProvenanceError::Configuration { .. }
+        ));
+        assert!(
+            error
+                .to_string()
+                .contains("Recorded configuration is invalid")
+        );
         assert!(std::error::Error::source(&error).is_some());
         let mut capability_source = inspection();
         capability_source.device_capabilities_packet = Some(vec![0; 16]);
         let capability_error = present_provenance(capability_source)
             .err()
             .ok_or("invalid capability packet must fail")?;
-        assert!(matches!(&capability_error, RecordingProvenanceError::Capabilities { .. }));
-        assert!(capability_error.to_string().contains("Recorded device capabilities are invalid"));
+        assert!(matches!(
+            &capability_error,
+            RecordingProvenanceError::Capabilities { .. }
+        ));
+        assert!(
+            capability_error
+                .to_string()
+                .contains("Recorded device capabilities are invalid")
+        );
         assert!(std::error::Error::source(&capability_error).is_some());
         Ok(())
     }
 
     #[test]
-    fn provenance_decodes_recorded_configuration_without_promoting_shadow_to_readback() -> Result<(), Box<dyn std::error::Error>> {
+    fn provenance_decodes_recorded_configuration_without_promoting_shadow_to_readback()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut requested = DeviceSensorConfiguration::default();
         requested.biases.diff_on = 77;
         let mut current = requested.clone();
@@ -504,8 +521,10 @@ mod tests {
         };
         let capabilities = configuration::evk4_device_capabilities("0.17.0", None)?;
         let mut source = inspection();
-        source.configuration_state_packet = Some(configuration::encode_configuration_state(&expected)?);
-        source.device_capabilities_packet = Some(configuration::encode_device_capabilities(&capabilities)?);
+        source.configuration_state_packet =
+            Some(configuration::encode_configuration_state(&expected)?);
+        source.device_capabilities_packet =
+            Some(configuration::encode_device_capabilities(&capabilities)?);
         let presented = present_provenance(source)?;
         assert_eq!(presented.configuration, Some(expected));
         assert!(presented.context.is_none());
@@ -520,17 +539,36 @@ mod tests {
     }
 
     #[test]
-    fn provenance_presentation_parses_canonical_metadata_enum_wire_names_and_legacy_unknown() -> Result<(), Box<dyn std::error::Error>> {
+    fn provenance_presentation_parses_canonical_metadata_enum_wire_names_and_legacy_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut source = inspection();
         source.configuration_metadata = Some(BTreeMap::from([
-            ("configuration_apply_status".into(), "APPLIED_UNVERIFIED".into()),
-            ("configuration_current_origin".into(), "APPLICATION_SHADOW".into()),
-            ("configuration_applied_origin".into(), "APPLICATION_SHADOW".into()),
-            ("configuration_readback_mode".into(), "APPLICATION_SHADOW".into()),
+            (
+                "configuration_apply_status".into(),
+                "APPLIED_UNVERIFIED".into(),
+            ),
+            (
+                "configuration_current_origin".into(),
+                "APPLICATION_SHADOW".into(),
+            ),
+            (
+                "configuration_applied_origin".into(),
+                "APPLICATION_SHADOW".into(),
+            ),
+            (
+                "configuration_readback_mode".into(),
+                "APPLICATION_SHADOW".into(),
+            ),
             ("configuration_recording_phase".into(), "FLUSHING".into()),
-            ("configuration_sensor_policy".into(), "FREEZE_DURING_RECORDING".into()),
+            (
+                "configuration_sensor_policy".into(),
+                "FREEZE_DURING_RECORDING".into(),
+            ),
             ("hot_pixel_baseline_status".into(), "COMPLETED".into()),
-            ("configuration_state_missing_reason".into(), "not_declared".into()),
+            (
+                "configuration_state_missing_reason".into(),
+                "not_declared".into(),
+            ),
             ("configuration_state_status".into(), "legacy_unknown".into()),
             ("device_capabilities_status".into(), "unavailable".into()),
         ]));
@@ -571,7 +609,8 @@ mod tests {
     }
 
     #[test]
-    fn dropping_inspection_owner_cancels_the_background_scan() -> Result<(), Box<dyn std::error::Error>> {
+    fn dropping_inspection_owner_cancels_the_background_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
         let cancellation = InspectionCancellation::default();
         let token = cancellation.token();
         assert!(!token.load(Ordering::Acquire));

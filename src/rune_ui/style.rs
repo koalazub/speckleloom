@@ -15,7 +15,7 @@ pub(crate) fn text_styled(
     color: Color,
     mono: bool,
 ) -> El {
-    text(content)
+    text(content.into())
         .font(ui.font(size_rem, weight, line_height_rem, mono))
         .color(color)
 }

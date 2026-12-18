@@ -191,12 +191,13 @@ pub struct DraftFields {
 impl DraftFields {
     fn from_context(context: &RecordingContext) -> Self {
         let values = Field::ALL.map(|field| match field.descriptor() {
-            ContextFieldDescriptor::Text { field: text_field, .. } => {
-                DraftValue::from_text(text_field.value(context))
-            }
-            ContextFieldDescriptor::Quantity { field: quantity_field, .. } => {
-                DraftValue::from_quantity(quantity_field.value(context))
-            }
+            ContextFieldDescriptor::Text {
+                field: text_field, ..
+            } => DraftValue::from_text(text_field.value(context)),
+            ContextFieldDescriptor::Quantity {
+                field: quantity_field,
+                ..
+            } => DraftValue::from_quantity(quantity_field.value(context)),
         });
         Self { values }
     }
@@ -346,11 +347,16 @@ impl ContextDraft {
         };
         for field in Field::ALL {
             match field.descriptor() {
-                ContextFieldDescriptor::Text { field: text_field, .. } => {
+                ContextFieldDescriptor::Text {
+                    field: text_field, ..
+                } => {
                     let value = self.convert_text(field, text_field, &mut issues);
                     text_field.assign(&mut context, value);
                 }
-                ContextFieldDescriptor::Quantity { field: quantity_field, .. } => {
+                ContextFieldDescriptor::Quantity {
+                    field: quantity_field,
+                    ..
+                } => {
                     let value = self.convert_quantity(field, quantity_field, &mut issues);
                     quantity_field.assign(&mut context, value);
                 }
@@ -495,10 +501,8 @@ pub fn calibration_detail(status: CalibrationStatus) -> &'static str {
     }
 }
 
-pub const INTENT_CHOICES: [RecordingIntent; 2] = [
-    RecordingIntent::Bench,
-    RecordingIntent::ResearchDeclared,
-];
+pub const INTENT_CHOICES: [RecordingIntent; 2] =
+    [RecordingIntent::Bench, RecordingIntent::ResearchDeclared];
 
 pub const LOADING_CHOICES: [LoadingMode; 6] = [
     LoadingMode::Unknown,
@@ -596,7 +600,9 @@ pub fn field_state_line(field: Field, value: &DraftValue) -> String {
 mod tests {
     use super::*;
 
-    fn expect_context(draft: &ContextDraft) -> Result<RecordingContext, Box<dyn std::error::Error>> {
+    fn expect_context(
+        draft: &ContextDraft,
+    ) -> Result<RecordingContext, Box<dyn std::error::Error>> {
         match draft.context() {
             Ok(context) => Ok(context),
             Err(issues) => Err(Box::new(std::io::Error::other(format!(
@@ -607,7 +613,8 @@ mod tests {
     }
 
     #[test]
-    fn bench_unknown_and_explicit_not_applicable_are_preserved() -> Result<(), Box<dyn std::error::Error>> {
+    fn bench_unknown_and_explicit_not_applicable_are_preserved()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut draft = ContextDraft::new(&RecordingContext::default());
         assert_eq!(expect_context(&draft)?, RecordingContext::default());
         let contact_force = draft
@@ -618,27 +625,29 @@ mod tests {
         assert_eq!(context.contact_force, ContextValue::NotApplicable);
         assert_eq!(context.contact_timing, ContextValue::Unknown);
         let missing = context.missing_research_context_fields();
-        assert!(!missing.contains(&MissingResearchField::Context(Field::Quantity(
-            QuantityField::ContactForce
-        ))));
-        assert!(missing.contains(&MissingResearchField::Context(Field::Quantity(
-            QuantityField::ContactTiming
-        ))));
+        assert!(
+            !missing.contains(&MissingResearchField::Context(Field::Quantity(
+                QuantityField::ContactForce
+            )))
+        );
+        assert!(
+            missing.contains(&MissingResearchField::Context(Field::Quantity(
+                QuantityField::ContactTiming
+            )))
+        );
         Ok(())
     }
 
     #[test]
-    fn validation_collects_numeric_unit_and_hash_failures_and_recovers() -> Result<(), Box<dyn std::error::Error>> {
+    fn validation_collects_numeric_unit_and_hash_failures_and_recovers()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut draft = ContextDraft::new(&RecordingContext::default());
         for field in [
             Field::Quantity(QuantityField::ContactForce),
             Field::Quantity(QuantityField::ContactTiming),
             Field::Text(TextField::ProfileSha256),
         ] {
-            draft
-                .value_mut(field)
-                .ok_or("draft field")?
-                .state = ValueState::Supplied;
+            draft.value_mut(field).ok_or("draft field")?.state = ValueState::Supplied;
         }
         draft
             .value_mut(Field::Quantity(QuantityField::ContactForce))
@@ -698,7 +707,8 @@ mod tests {
     }
 
     #[test]
-    fn validation_reports_typed_calibration_error_alongside_field_errors() -> Result<(), Box<dyn std::error::Error>> {
+    fn validation_reports_typed_calibration_error_alongside_field_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut draft = ContextDraft::new(&RecordingContext::default());
         draft.calibration = CalibrationStatus::OperatorDeclaredCalibrated;
         let contact_force = draft
@@ -723,17 +733,24 @@ mod tests {
             FieldIssueKind::Context(RecordingContextError::MissingCalibrationReference)
         );
         assert_eq!(
-            issues.get(1).ok_or("calibration reference issue")?.message(),
+            issues
+                .get(1)
+                .ok_or("calibration reference issue")?
+                .message(),
             "Supply the calibration reference, or change calibration status to Unknown, Not applicable or Uncalibrated."
         );
         Ok(())
     }
 
     #[test]
-    fn calibration_requires_reference_and_complete_context_never_claims_validation() -> Result<(), Box<dyn std::error::Error>> {
+    fn calibration_requires_reference_and_complete_context_never_claims_validation()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut draft = ContextDraft::new(&RecordingContext::default());
         draft.calibration = CalibrationStatus::OperatorDeclaredCalibrated;
-        let issues = draft.context().err().ok_or("missing calibration reference")?;
+        let issues = draft
+            .context()
+            .err()
+            .ok_or("missing calibration reference")?;
         assert_eq!(issues.len(), 1);
         let issue = issues.first().ok_or("calibration reference issue")?;
         assert_eq!(issue.field, Field::Text(TextField::CalibrationReference));
@@ -756,12 +773,14 @@ mod tests {
     }
 
     #[test]
-    fn unknown_and_not_applicable_values_carry_explicit_reasons() -> Result<(), Box<dyn std::error::Error>> {
+    fn unknown_and_not_applicable_values_carry_explicit_reasons()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut draft = ContextDraft::new(&RecordingContext::default());
         let contact_force = draft
             .value(Field::Quantity(QuantityField::ContactForce))
             .ok_or("contact force draft field")?;
-        let (display_value, reason) = draft_value_display(Field::Quantity(QuantityField::ContactForce), contact_force);
+        let (display_value, reason) =
+            draft_value_display(Field::Quantity(QuantityField::ContactForce), contact_force);
         assert_eq!(display_value, "Unknown");
         assert_eq!(
             reason.as_deref(),
@@ -774,7 +793,10 @@ mod tests {
         let not_applicable_force = draft
             .value(Field::Quantity(QuantityField::ContactForce))
             .ok_or("contact force draft field")?;
-        let (na_value, na_reason) = draft_value_display(Field::Quantity(QuantityField::ContactForce), not_applicable_force);
+        let (na_value, na_reason) = draft_value_display(
+            Field::Quantity(QuantityField::ContactForce),
+            not_applicable_force,
+        );
         assert_eq!(na_value, "Not applicable");
         assert_eq!(
             na_reason.as_deref(),
@@ -784,7 +806,8 @@ mod tests {
     }
 
     #[test]
-    fn editor_anchors_follow_the_explicit_rendered_block_index_table() -> Result<(), Box<dyn std::error::Error>> {
+    fn editor_anchors_follow_the_explicit_rendered_block_index_table()
+    -> Result<(), Box<dyn std::error::Error>> {
         let expected = [
             Some(EditorAnchor::Summary),
             None,
@@ -792,13 +815,23 @@ mod tests {
             Some(EditorAnchor::Loading),
             Some(EditorAnchor::Field(Field::Text(TextField::SkinSample))),
             None,
-            Some(EditorAnchor::Field(Field::Quantity(QuantityField::DriftRate))),
-            Some(EditorAnchor::Field(Field::Quantity(QuantityField::ContactForce))),
-            Some(EditorAnchor::Field(Field::Quantity(QuantityField::ContactTiming))),
+            Some(EditorAnchor::Field(Field::Quantity(
+                QuantityField::DriftRate,
+            ))),
+            Some(EditorAnchor::Field(Field::Quantity(
+                QuantityField::ContactForce,
+            ))),
+            Some(EditorAnchor::Field(Field::Quantity(
+                QuantityField::ContactTiming,
+            ))),
             None,
             Some(EditorAnchor::Calibration),
-            Some(EditorAnchor::Field(Field::Text(TextField::CalibrationReference))),
-            Some(EditorAnchor::Field(Field::Text(TextField::ReferenceChannel))),
+            Some(EditorAnchor::Field(Field::Text(
+                TextField::CalibrationReference,
+            ))),
+            Some(EditorAnchor::Field(Field::Text(
+                TextField::ReferenceChannel,
+            ))),
             None,
             Some(EditorAnchor::Field(Field::Text(TextField::RigIdentity))),
             Some(EditorAnchor::Field(Field::Text(TextField::ProfileIdentity))),

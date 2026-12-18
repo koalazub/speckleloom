@@ -659,17 +659,11 @@ fn configuration_section(configuration: Option<&ConfigurationState>) -> Evidence
         ));
     };
     let applied_detail = match recorded.applied.as_ref() {
-        Some(_) => format!(
-            "{} record.",
-            value_origin_label(recorded.applied_origin)
-        ),
+        Some(_) => format!("{} record.", value_origin_label(recorded.applied_origin)),
         None => "No application record in this file.".into(),
     };
     let current_detail = match recorded.current.as_ref() {
-        Some(_) => format!(
-            "{} record.",
-            value_origin_label(recorded.current_origin)
-        ),
+        Some(_) => format!("{} record.", value_origin_label(recorded.current_origin)),
         None => "No current-value record in this file.".into(),
     };
     section = section
@@ -680,10 +674,7 @@ fn configuration_section(configuration: Option<&ConfigurationState>) -> Evidence
         .row(EvidenceRow::detailed(
             "Request",
             recorded.request_id.to_string(),
-            format!(
-                "Acknowledged request {}.",
-                recorded.acknowledged_request_id
-            ),
+            format!("Acknowledged request {}.", recorded.acknowledged_request_id),
         ))
         .row(EvidenceRow::detailed(
             "Apply status",
@@ -758,9 +749,7 @@ fn validation_section(validation: &ValidationEvidence) -> EvidenceSection {
         .row(EvidenceRow::new(
             "Trigger edges",
             match validation.trigger_count {
-                Some(count) => {
-                    format_evidence_count(Some(count), EvidenceCountUnit::TriggerEdges)
-                }
+                Some(count) => format_evidence_count(Some(count), EvidenceCountUnit::TriggerEdges),
                 None => "Not reported in this file.".into(),
             },
         ))
@@ -818,7 +807,11 @@ fn notice_section(
         category.title(),
         category.summary(),
     );
-    let limit = if bounded { MAX_NOTICE_ROWS } else { notices.len() };
+    let limit = if bounded {
+        MAX_NOTICE_ROWS
+    } else {
+        notices.len()
+    };
     for notice in notices.iter().take(limit) {
         let text = if bounded {
             bounded_notice_text(&notice.text)
@@ -874,9 +867,10 @@ pub fn admitted_sections(
         "Frozen at recording start. Unsaved editor changes stay local until recording stops.",
     ));
     file = match path {
-        Some(recording_path) => {
-            file.row(EvidenceRow::technical("Recording destination", recording_path))
-        }
+        Some(recording_path) => file.row(EvidenceRow::technical(
+            "Recording destination",
+            recording_path,
+        )),
         None => file.row(EvidenceRow::new(
             "Recording destination",
             "Not recorded in this window.",
@@ -912,7 +906,10 @@ mod tests {
     use capture_protocol_core::configuration::{ConfigurationState, DeviceSensorConfiguration};
     use native_stream_types::recording_context::{ContextQuantity, ContextUnit, ContextValue};
 
-    fn section(sections: &[EvidenceSection], id: SectionId) -> Result<&EvidenceSection, Box<dyn std::error::Error>> {
+    fn section(
+        sections: &[EvidenceSection],
+        id: SectionId,
+    ) -> Result<&EvidenceSection, Box<dyn std::error::Error>> {
         match sections.iter().find(|section| section.id == id) {
             Some(found) => Ok(found),
             None => Err(Box::new(std::io::Error::other("missing section"))),
@@ -920,7 +917,8 @@ mod tests {
     }
 
     #[test]
-    fn inspection_bounds_notices_without_replacing_absent_context_or_losing_copy_data() -> Result<(), Box<dyn std::error::Error>> {
+    fn inspection_bounds_notices_without_replacing_absent_context_or_losing_copy_data()
+    -> Result<(), Box<dyn std::error::Error>> {
         let long_notice = "試料".repeat(MAX_NOTICE_CHARACTERS);
         let provenance = RecordingProvenance {
             path: "fixture.mcap".into(),
@@ -962,7 +960,8 @@ mod tests {
     }
 
     #[test]
-    fn inspection_separates_validation_configuration_and_declaration_notices() -> Result<(), Box<dyn std::error::Error>> {
+    fn inspection_separates_validation_configuration_and_declaration_notices()
+    -> Result<(), Box<dyn std::error::Error>> {
         let provenance = RecordingProvenance {
             path: "fixture.mcap".into(),
             context: None,
@@ -1007,7 +1006,8 @@ mod tests {
     }
 
     #[test]
-    fn inspection_preserves_requested_applied_and_shadow_origins_without_readback_claims() -> Result<(), Box<dyn std::error::Error>> {
+    fn inspection_preserves_requested_applied_and_shadow_origins_without_readback_claims()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut requested = DeviceSensorConfiguration::default();
         requested.biases.diff_on = 77;
         let mut current = requested.clone();
@@ -1072,7 +1072,8 @@ mod tests {
     }
 
     #[test]
-    fn calibration_requires_reference_and_complete_context_never_claims_validation() -> Result<(), Box<dyn std::error::Error>> {
+    fn calibration_requires_reference_and_complete_context_never_claims_validation()
+    -> Result<(), Box<dyn std::error::Error>> {
         let context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
             ..Default::default()
@@ -1095,7 +1096,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_unknown_completion_is_explicit_in_evidence_and_copy() -> Result<(), Box<dyn std::error::Error>> {
+    fn legacy_unknown_completion_is_explicit_in_evidence_and_copy()
+    -> Result<(), Box<dyn std::error::Error>> {
         let provenance = RecordingProvenance {
             path: "/records/legacy.mcap".into(),
             context: None,
@@ -1132,7 +1134,8 @@ mod tests {
     }
 
     #[test]
-    fn validated_record_counts_scale_compactly_in_summary_and_validation_rows() -> Result<(), Box<dyn std::error::Error>> {
+    fn validated_record_counts_scale_compactly_in_summary_and_validation_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
         let validation = ValidationEvidence {
             event_count: Some(1_234_567_890),
             trigger_count: Some(25_000),
@@ -1159,7 +1162,8 @@ mod tests {
     }
 
     #[test]
-    fn admitted_sections_show_frozen_context_and_known_not_applicable_distinctly() -> Result<(), Box<dyn std::error::Error>> {
+    fn admitted_sections_show_frozen_context_and_known_not_applicable_distinctly()
+    -> Result<(), Box<dyn std::error::Error>> {
         let context = RecordingContext {
             skin_sample: ContextValue::Known("saved sample".into()),
             contact_force: ContextValue::NotApplicable,

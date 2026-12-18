@@ -15,9 +15,9 @@ use crate::rune_ui::tokens::{
     NOTIFICATION_TRAY_MAX_HEIGHT_REM, NOTIFICATION_TRAY_WIDTH_REM, RADIUS_FULL_REM, RADIUS_LG_REM,
     RADIUS_MD_REM, RAIL_CONTROL_GAP_REM, SPACE_2_REM, SPACE_3_REM, SPACE_SM_REM,
     STATUS_DROPLET_DOT_SIZE_REM, STATUS_DROPLET_GAP_REM, STATUS_DROPLET_MIN_HEIGHT_REM,
-    STATUS_DROPLET_PADDING_X_REM, STATUS_DROPLET_PADDING_Y_REM,
-    STATUS_DROPLET_POPOVER_GAP_REM, STATUS_DROPLET_POPOVER_MAX_WIDTH_REM,
-    STATUS_DROPLET_POPOVER_WIDTH_REM, UiStyle, VIEWPORT_INSET_REM,
+    STATUS_DROPLET_PADDING_X_REM, STATUS_DROPLET_PADDING_Y_REM, STATUS_DROPLET_POPOVER_GAP_REM,
+    STATUS_DROPLET_POPOVER_MAX_WIDTH_REM, STATUS_DROPLET_POPOVER_WIDTH_REM, UiStyle,
+    VIEWPORT_INSET_REM,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,11 +52,7 @@ pub struct AlertState {
 }
 
 impl AlertState {
-    pub fn new(
-        tone: AlertTone,
-        title: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn new(tone: AlertTone, title: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             tone,
             title: title.into(),
@@ -350,9 +346,7 @@ pub fn status_droplet(ui: &UiStyle, status: &StatusDroplet, enabled: bool) -> El
                     false,
                 )),
         )
-        .child(
-            caption_medium(ui, status.state_label.clone(), color).nowrap(),
-        );
+        .child(caption_medium(ui, status.state_label.clone(), color).nowrap());
     let mut droplet = row()
         .key(status.key.clone())
         .role(if enabled { "button" } else { "status" })
