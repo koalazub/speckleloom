@@ -86,7 +86,9 @@ impl BridgeQueuedCommand {
     }
 
     pub(crate) fn reply(self, outcome: BridgeCommandOutcome) {
-        let _ = self.responder.send(outcome);
+        if self.responder.send(outcome).is_err() {
+            eprintln!("agent bridge command reply receiver was dropped");
+        }
     }
 }
 
@@ -128,11 +130,17 @@ impl BridgeCommandQueue {
             }
         };
         if let Some((rejected, command, message)) = rejected {
-            let _ = rejected.responder.send(BridgeCommandOutcome {
-                command,
-                accepted: false,
-                message,
-            });
+            if rejected
+                .responder
+                .send(BridgeCommandOutcome {
+                    command,
+                    accepted: false,
+                    message,
+                })
+                .is_err()
+            {
+                eprintln!("agent bridge rejected-command receiver was dropped");
+            }
         }
         for waker in wakers {
             waker.wake();
@@ -178,11 +186,16 @@ impl BridgeCommandQueue {
             }
         };
         for (command, responder) in drained {
-            let _ = responder.send(BridgeCommandOutcome {
-                command,
-                accepted: false,
-                message: message.to_owned(),
-            });
+            if responder
+                .send(BridgeCommandOutcome {
+                    command,
+                    accepted: false,
+                    message: message.to_owned(),
+                })
+                .is_err()
+            {
+                eprintln!("agent bridge closed-command receiver was dropped");
+            }
         }
         for waker in wakers {
             waker.wake();
@@ -252,9 +265,13 @@ impl Drop for BridgeQueueWait {
 }
 
 fn lock_command_queue(state: &Mutex<CommandQueueState>) -> MutexGuard<'_, CommandQueueState> {
-    state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("agent bridge command queue lock was poisoned: {poisoned}");
+            poisoned.into_inner()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -346,7 +363,7 @@ mod tests {
         for command in order {
             core_queue
                 .enqueue(command, CommandSource::Mcp, None)
-                .unwrap();
+                .expect("agent bridge command queue test operation");
         }
         let mut receivers = Vec::new();
         for command in order {
@@ -365,7 +382,7 @@ mod tests {
         for _ in 0..(policy.capacity() - order.len()) {
             core_queue
                 .enqueue(ServiceCommand::PausePreview, CommandSource::Mcp, None)
-                .unwrap();
+                .expect("agent bridge command queue test operation");
             receivers.push(production.enqueue(BridgeCommand::PausePreview));
         }
         assert_eq!(

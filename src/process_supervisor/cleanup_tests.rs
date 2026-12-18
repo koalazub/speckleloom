@@ -40,7 +40,7 @@ fn forced_cleanup_retains_counts_without_promoting_flushing_to_success() {
         state
             .error
             .as_deref()
-            .unwrap()
+            .expect("cleanup test operation")
             .contains("incomplete or unconfirmed")
     );
 }

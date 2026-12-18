@@ -179,7 +179,7 @@ pub(super) fn run() -> Result<u8, String> {
         }
     };
     let playback_end_us = u64::try_from(playback_end_us_exclusive - 1)
-        .map_err(|_| "playback range exceeds the sensor clock".to_owned())?;
+        .map_err(|error| format!("playback range exceeds the sensor clock: {error}"))?;
     let generation = session_generation();
     let device = match decode_device(&info) {
         Ok(device) => device,
@@ -195,7 +195,16 @@ pub(super) fn run() -> Result<u8, String> {
             return Ok(ERROR_EXIT_CODE);
         }
     };
-    let canonical_source = std::fs::canonicalize(&info.path).unwrap_or_else(|_| info.path.clone());
+    let canonical_source = match std::fs::canonicalize(&info.path) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!(
+                "could not canonicalize replay source {}: {error}",
+                info.path.display()
+            );
+            info.path.clone()
+        }
+    };
     let source_label = canonical_source.to_string_lossy().into_owned();
     let visualization = VisualizationSettings {
         target_fps: arguments.preview_fps as u16,

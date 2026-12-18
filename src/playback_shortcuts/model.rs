@@ -120,6 +120,23 @@ impl PlaybackAction {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct PlaybackShortcutError {
+    source: app_service_core::ShortcutError,
+}
+
+impl std::fmt::Display for PlaybackShortcutError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.source)
+    }
+}
+
+impl std::error::Error for PlaybackShortcutError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PlaybackShortcuts {
     core: CorePlaybackShortcuts,
@@ -145,31 +162,37 @@ impl PlaybackShortcuts {
         &mut self,
         action: PlaybackAction,
         bindings: Vec<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), PlaybackShortcutError> {
         self.core
             .set_bindings(action.to_core(), bindings)
-            .map_err(|error| error.to_string())
+            .map_err(|source| PlaybackShortcutError { source })
     }
 
     pub(crate) fn set_bindings_for_load(
         &mut self,
         action: PlaybackAction,
         bindings: Vec<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), PlaybackShortcutError> {
         self.core
             .set_bindings_for_load(action.to_core(), bindings)
-            .map_err(|error| error.to_string())
+            .map_err(|source| PlaybackShortcutError { source })
     }
 
-    pub(crate) fn replace(&mut self, action: PlaybackAction, binding: &str) -> Result<(), String> {
+    pub(crate) fn replace(
+        &mut self,
+        action: PlaybackAction,
+        binding: &str,
+    ) -> Result<(), PlaybackShortcutError> {
         self.core
             .replace(action.to_core(), binding)
-            .map_err(|error| error.to_string())
+            .map_err(|source| PlaybackShortcutError { source })
     }
 
     #[cfg(test)]
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        self.core.validate().map_err(|error| error.to_string())
+    pub(crate) fn validate(&self) -> Result<(), PlaybackShortcutError> {
+        self.core
+            .validate()
+            .map_err(|source| PlaybackShortcutError { source })
     }
 
     pub(crate) fn action_for_key(&self, typed: &ShortcutKey) -> Option<PlaybackAction> {
@@ -240,7 +263,7 @@ mod tests {
         );
         shortcuts
             .replace(PlaybackAction::TogglePlayback, "shift-space")
-            .unwrap();
+            .expect("replace toggle playback binding");
         assert_eq!(shortcuts.action_for_key(&space), None);
         let shift_space = ShortcutKey::new(
             "space",
@@ -292,12 +315,12 @@ mod tests {
         let mut core = app_service_core::PlaybackShortcuts::default();
         local
             .replace(PlaybackAction::TogglePlayback, "shift-space")
-            .unwrap();
+            .expect("replace local toggle playback binding");
         core.replace(
             app_service_core::PlaybackAction::TogglePlayback,
             "shift-space",
         )
-        .unwrap();
+        .expect("playback shortcut model test operation");
         assert_eq!(local.to_core(), core);
         assert_eq!(PlaybackShortcuts::from(core.clone()), local);
         assert!(

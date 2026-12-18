@@ -29,11 +29,11 @@ impl HookFixture {
                 cleanup,
                 executor,
                 reply: Arc::new(move |terminal| {
-                    reply_log.lock().unwrap().push(terminal);
+                    reply_log.lock().expect("native termination test operation").push(terminal);
                     Ok(())
                 }),
                 schedule_wake: Arc::new(move |delay| {
-                    schedule_log.lock().unwrap().push(delay);
+                    schedule_log.lock().expect("native termination test operation").push(delay);
                     notifications.notify();
                     Ok(())
                 }),
@@ -56,16 +56,16 @@ impl HookFixture {
     }
 
     fn replies(&self) -> Vec<bool> {
-        self.replies.lock().unwrap().clone()
+        self.replies.lock().expect("native termination test operation").clone()
     }
 
     fn scheduled(&self) -> Vec<Duration> {
-        self.scheduled.lock().unwrap().clone()
+        self.scheduled.lock().expect("native termination test operation").clone()
     }
 
     async fn wait_for_schedules(&self, count: usize) {
         loop {
-            if self.scheduled.lock().unwrap().len() >= count {
+            if self.scheduled.lock().expect("native termination test operation").len() >= count {
                 return;
             }
             assert!(self.delivered.changed().await);
@@ -130,7 +130,7 @@ fn assert_reaped(pid: i32) {
 fn pid(text: &str, prefix: &str) -> Option<i32> {
     text.lines()
         .find_map(|line| line.strip_prefix(prefix))
-        .map(|value| value.parse().unwrap())
+        .map(|value| value.parse().expect("native termination test operation"))
 }
 
 fn synthetic_result(terminal: bool) -> CleanupResult {
@@ -149,7 +149,7 @@ fn shutdown_submission_escalates_window_close_to_quit_in_one_generation() {
         coordinator
             .borrow_mut()
             .submit(ShutdownIntent::CloseWindow, deadline)
-            .unwrap(),
+            .expect("native termination test operation"),
         ShutdownAdmission::Begin {
             generation: 1,
             deadline
@@ -173,7 +173,7 @@ fn shutdown_submission_escalates_window_close_to_quit_in_one_generation() {
         coordinator
             .borrow_mut()
             .submit(ShutdownIntent::QuitApplication, deadline)
-            .unwrap(),
+            .expect("native termination test operation"),
         ShutdownAdmission::Waiting { generation: 1 }
     );
     assert!(matches!(
@@ -223,7 +223,7 @@ fn expired_shutdown_reopens_admission_and_rejects_late_completion() {
     coordinator
         .borrow_mut()
         .submit(ShutdownIntent::CloseWindow, expired_deadline)
-        .unwrap();
+        .expect("native termination test operation");
     coordinator
         .borrow_mut()
         .begin_wait(1, Supervisor::new().subscribe());
@@ -254,7 +254,7 @@ fn expired_shutdown_reopens_admission_and_rejects_late_completion() {
         coordinator
             .borrow_mut()
             .submit(ShutdownIntent::QuitApplication, deadline)
-            .unwrap(),
+            .expect("native termination test operation"),
         ShutdownAdmission::Begin {
             generation: 2,
             deadline
@@ -307,7 +307,7 @@ fn appkit_reply_tracks_the_deferred_generation_through_approval_and_expiry() {
             ShutdownIntent::QuitApplication,
             Instant::now() + CLEANUP_TIMEOUT,
         )
-        .unwrap();
+        .expect("native termination test operation");
     coordinator
         .borrow_mut()
         .begin_wait(1, Supervisor::new().subscribe());
@@ -337,7 +337,7 @@ fn appkit_reply_tracks_the_deferred_generation_through_approval_and_expiry() {
             ShutdownIntent::QuitApplication,
             Instant::now() + CLEANUP_TIMEOUT,
         )
-        .unwrap();
+        .expect("native termination test operation");
     expiring
         .borrow_mut()
         .begin_wait(1, Supervisor::new().subscribe());
@@ -367,7 +367,7 @@ fn approved_close_removes_the_window_without_quitting_the_application() {
             ShutdownIntent::CloseWindow,
             Instant::now() + WINDOW_CLOSE_TIMEOUT,
         )
-        .unwrap();
+        .expect("native termination test operation");
     coordinator
         .borrow_mut()
         .begin_wait(1, Supervisor::new().subscribe());
@@ -387,7 +387,7 @@ fn approved_close_removes_the_window_without_quitting_the_application() {
                 ShutdownIntent::QuitApplication,
                 Instant::now() + CLEANUP_TIMEOUT,
             )
-            .unwrap(),
+            .expect("native termination test operation"),
         ShutdownAdmission::Approved
     );
     assert_eq!(
@@ -437,7 +437,7 @@ async fn deferred_appkit_request_wakes_immediately_when_completion_is_already_re
 
 async fn slow_flush(cx: &mut TestAppContext, failed: bool) {
     cx.executor().allow_parking();
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().expect("native termination test operation");
     let recording = scratch.path().join("synthetic.mcap");
     let supervisor = Supervisor::new();
     let capture_changed = supervisor.subscribe();
@@ -457,7 +457,7 @@ async fn slow_flush(cx: &mut TestAppContext, failed: bool) {
             },
             Some(Source::Synthetic),
         )
-        .unwrap();
+        .expect("native termination test operation");
     let capture_pid = loop {
         let snapshot = supervisor.snapshot();
         if let Some(pid) = pid(&snapshot.stderr, "CAPTURE_PID=") {
@@ -469,14 +469,14 @@ async fn slow_flush(cx: &mut TestAppContext, failed: bool) {
     let jobs = NativeEventJobManager::default();
     let mut jobs_changed = jobs.subscribe();
     let job_cli = scratch.path().join("supervisor-fixture-job");
-    std::os::unix::fs::symlink(fixture_program(), &job_cli).unwrap();
+    std::os::unix::fs::symlink(fixture_program(), &job_cli).expect("native termination test operation");
     jobs.start(
         job_cli,
         NativeEventJobKind::ExportArrays,
         recording.clone(),
         Some(scratch.path().join("export")),
     )
-    .unwrap();
+    .expect("native termination test operation");
     let job_pid = loop {
         let snapshot = jobs.snapshot();
         if let Some(pid) = pid(&snapshot.diagnostics, "JOB_PID=") {

@@ -3,9 +3,9 @@ use std::sync::{Arc, Barrier};
 
 fn driver() -> PresetDriver {
     PresetDriver::from_capabilities(
-        &configuration::evk4_device_capabilities("0.17.0", None).unwrap(),
+        &configuration::evk4_device_capabilities("0.17.0", None).expect("sensor preset test operation"),
     )
-    .unwrap()
+    .expect("sensor preset test operation")
 }
 
 fn sensor_configuration() -> DeviceSensorConfiguration {
@@ -25,9 +25,9 @@ fn sensor_configuration() -> DeviceSensorConfiguration {
 
 #[test]
 fn legacy_preset_on_disk_contract_pins_exact_ordered_keys_values_and_decode() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("sensor preset test operation");
     let path = directory.path().join("Bench thresholds.sensor-preset");
-    save_new(&path, driver(), sensor_configuration()).unwrap();
+    save_new(&path, driver(), sensor_configuration()).expect("sensor preset test operation");
     let expected = concat!(
         "format=prophesee-sensor-preset\n",
         "schema_version=1\n",
@@ -61,14 +61,14 @@ fn legacy_preset_on_disk_contract_pins_exact_ordered_keys_values_and_decode() {
         "rate_limiter.reference_period_us=200\n",
         "rate_limiter.maximum_events_per_period=4194303\n",
     );
-    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    assert_eq!(fs::read_to_string(&path).expect("sensor preset test operation"), expected);
     let legacy_path = directory.path().join("Legacy.sensor-preset");
     fs::write(
         &legacy_path,
         expected.replace("name=Bench thresholds", "name=Legacy"),
     )
-    .unwrap();
-    let decoded = load(&legacy_path, &driver()).unwrap();
+    .expect("sensor preset test operation");
+    let decoded = load(&legacy_path, &driver()).expect("sensor preset test operation");
     assert_eq!(decoded.name(), "Legacy");
     assert_eq!(decoded.configuration(), &sensor_configuration());
     assert_eq!(decoded.driver(), &driver());
@@ -76,13 +76,13 @@ fn legacy_preset_on_disk_contract_pins_exact_ordered_keys_values_and_decode() {
 
 #[test]
 fn named_preset_round_trip_preserves_exact_integers_and_draft_provenance() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("sensor preset test operation");
     let path = directory.path().join("Bench thresholds.sensor-preset");
     let original = sensor_configuration();
-    let saved = save_new(&path, driver(), original.clone()).unwrap();
-    let text = fs::read_to_string(&path).unwrap();
+    let saved = save_new(&path, driver(), original.clone()).expect("sensor preset test operation");
+    let text = fs::read_to_string(&path).expect("sensor preset test operation");
     assert_eq!(text.lines().count(), MAX_PRESET_FIELDS);
-    let loaded = load(&path, &driver()).unwrap();
+    let loaded = load(&path, &driver()).expect("sensor preset test operation");
     assert_eq!(saved, loaded);
     assert_eq!(loaded.name(), "Bench thresholds");
     assert_eq!(loaded.driver(), &driver());
@@ -95,25 +95,25 @@ fn named_preset_round_trip_preserves_exact_integers_and_draft_provenance() {
         })
     );
     assert_eq!(loaded.configuration().x_mask[19], u64::MAX);
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(directory.path()).expect("sensor preset test operation").count(), 1);
 }
 
 #[test]
 fn existing_preset_and_other_existing_files_are_never_overwritten() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("sensor preset test operation");
     let path = directory.path().join("Existing.sensor-preset");
-    fs::write(&path, b"user-authored contents").unwrap();
+    fs::write(&path, b"user-authored contents").expect("sensor preset test operation");
     assert_eq!(
         save_new(&path, driver(), sensor_configuration()).unwrap_err(),
         PresetError::AlreadyExists
     );
-    assert_eq!(fs::read(&path).unwrap(), b"user-authored contents");
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(&path).expect("sensor preset test operation"), b"user-authored contents");
+    assert_eq!(fs::read_dir(directory.path()).expect("sensor preset test operation").count(), 1);
 }
 
 #[test]
 fn concurrent_publication_has_one_complete_winner_and_no_temporary_files() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("sensor preset test operation");
     let path = directory.path().join("Concurrent.sensor-preset");
     let barrier = Arc::new(Barrier::new(2));
     let workers = (0..2)
@@ -130,22 +130,22 @@ fn concurrent_publication_has_one_complete_winner_and_no_temporary_files() {
         .collect::<Vec<_>>();
     let results = workers
         .into_iter()
-        .map(|worker| worker.join().unwrap())
+        .map(|worker| worker.join().expect("sensor preset test operation"))
         .collect::<Vec<_>>();
     assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
     assert_eq!(
-        load(&path, &driver()).unwrap(),
-        results.into_iter().find_map(Result::ok).unwrap()
+        load(&path, &driver()).expect("sensor preset test operation"),
+        results.into_iter().find_map(Result::ok).expect("sensor preset test operation")
     );
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(directory.path()).expect("sensor preset test operation").count(), 1);
 }
 
 #[test]
 fn real_files_reject_malformed_schema_types_ranges_and_driver_identity() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("sensor preset test operation");
     let path = directory.path().join("Malformed.sensor-preset");
-    save_new(&path, driver(), sensor_configuration()).unwrap();
-    let original = fs::read_to_string(&path).unwrap();
+    save_new(&path, driver(), sensor_configuration()).expect("sensor preset test operation");
+    let original = fs::read_to_string(&path).expect("sensor preset test operation");
     for (before, after) in [
         ("schema_version=1", "schema_version=2"),
         ("schema_version=1", "schema_version=true"),
@@ -187,7 +187,7 @@ fn real_files_reject_malformed_schema_types_ranges_and_driver_identity() {
         ("name=Malformed", "name= "),
     ] {
         assert!(original.contains(before), "{before}");
-        fs::write(&path, original.replace(before, after)).unwrap();
+        fs::write(&path, original.replace(before, after)).expect("sensor preset test operation");
         assert!(load(&path, &driver()).is_err(), "accepted {after}");
     }
     for text in [
@@ -204,18 +204,21 @@ fn real_files_reject_malformed_schema_types_ranges_and_driver_identity() {
             &format!("y_mask={}65536", "0,".repeat(11)),
         ),
     ] {
-        fs::write(&path, text).unwrap();
+        fs::write(&path, text).expect("sensor preset test operation");
         assert!(load(&path, &driver()).is_err());
     }
-    fs::write(&path, [255, 254]).unwrap();
-    assert_eq!(load(&path, &driver()).unwrap_err(), PresetError::NotUtf8);
+    fs::write(&path, [255, 254]).expect("sensor preset test operation");
+    assert!(matches!(
+        load(&path, &driver()).expect_err("invalid UTF-8 must fail"),
+        PresetError::NotUtf8(_)
+    ));
 }
 
 #[test]
 fn bounded_loading_rejects_large_nonregular_and_symlink_files() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("sensor preset test operation");
     let path = directory.path().join("Large.sensor-preset");
-    fs::write(&path, vec![b'x'; MAX_PRESET_BYTES + 1]).unwrap();
+    fs::write(&path, vec![b'x'; MAX_PRESET_BYTES + 1]).expect("sensor preset test operation");
     assert_eq!(
         load(&path, &driver()).unwrap_err(),
         PresetError::NotRegularFile
@@ -225,18 +228,18 @@ fn bounded_loading_rejects_large_nonregular_and_symlink_files() {
         PresetError::NotRegularFile
     );
     let link = directory.path().join("Link.sensor-preset");
-    std::os::unix::fs::symlink(&path, &link).unwrap();
+    std::os::unix::fs::symlink(&path, &link).expect("sensor preset test operation");
     assert!(load(&link, &driver()).is_err());
     assert!(save_new(&link, driver(), sensor_configuration()).is_err());
     let fifo = directory.path().join("Pipe.sensor-preset");
-    let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("sensor preset test operation");
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     assert!(load(&fifo, &driver()).is_err());
 }
 
 #[test]
 fn invalid_save_never_publishes_a_file_and_disabled_limiter_round_trips() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("sensor preset test operation");
     for name in [
         "No extension",
         ".sensor-preset",
@@ -256,10 +259,10 @@ fn invalid_save_never_publishes_a_file_and_disabled_limiter_round_trips() {
     let mut config = sensor_configuration();
     config.biases.fo = 256;
     assert!(save_new(&path, driver(), config).is_err());
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
-    save_new(&path, driver(), DeviceSensorConfiguration::default()).unwrap();
+    assert_eq!(fs::read_dir(directory.path()).expect("sensor preset test operation").count(), 0);
+    save_new(&path, driver(), DeviceSensorConfiguration::default()).expect("sensor preset test operation");
     assert_eq!(
-        load(&path, &driver()).unwrap().configuration().rate_limiter,
+        load(&path, &driver()).expect("sensor preset test operation").configuration().rate_limiter,
         None
     );
 }
@@ -267,13 +270,13 @@ fn invalid_save_never_publishes_a_file_and_disabled_limiter_round_trips() {
 #[test]
 fn preset_driver_requires_exact_native_camera_profile() {
     for version in ["0.18.2", "test-driver", "0.17.1"] {
-        let capabilities = configuration::evk4_device_capabilities(version, None).unwrap();
+        let capabilities = configuration::evk4_device_capabilities(version, None).expect("sensor preset test operation");
         assert_eq!(
             PresetDriver::from_capabilities(&capabilities),
             Err(PresetError::DriverProfileMismatch)
         );
     }
-    let mut capabilities = configuration::evk4_device_capabilities("0.17.0", None).unwrap();
+    let mut capabilities = configuration::evk4_device_capabilities("0.17.0", None).expect("sensor preset test operation");
     capabilities.model = wire::DeviceModel::PropheseeEvk3Hd;
     assert_eq!(
         PresetDriver::from_capabilities(&capabilities),
@@ -308,16 +311,38 @@ fn preset_schema_table_derives_field_count_and_parses_keys_once() {
 }
 
 #[test]
+fn preset_io_errors_preserve_operation_and_source() {
+    let missing = std::env::temp_dir().join(format!(
+        "prophesee-missing-preset-{}.sensor-preset",
+        std::process::id()
+    ));
+    let error = load(&missing, &driver()).expect_err("missing preset must fail");
+    assert!(matches!(
+        &error,
+        PresetError::Io {
+            operation: PresetIoOperation::Open,
+            ..
+        }
+    ));
+    assert!(error.to_string().contains("Cannot open sensor preset"));
+    let source = std::error::Error::source(&error).expect("preset IO error keeps its source");
+    assert_eq!(
+        source.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound)
+    );
+}
+
+#[test]
 fn preset_decode_reports_typed_field_and_schema_errors() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("sensor preset test operation");
     let path = directory.path().join("Typed errors.sensor-preset");
-    save_new(&path, driver(), sensor_configuration()).unwrap();
-    let original = fs::read_to_string(&path).unwrap();
+    save_new(&path, driver(), sensor_configuration()).expect("sensor preset test operation");
+    let original = fs::read_to_string(&path).expect("sensor preset test operation");
     fs::write(
         &path,
         original.replace("biases.diff_on=42", "biases.diff_on=two"),
     )
-    .unwrap();
+    .expect("sensor preset test operation");
     assert_eq!(
         load(&path, &driver()).unwrap_err(),
         PresetError::InvalidDecimal(PresetField::Bias(configuration::BiasField::DiffOn))
@@ -326,7 +351,7 @@ fn preset_decode_reports_typed_field_and_schema_errors() {
         &path,
         original.replace("schema_version=1", "schema_version=2"),
     )
-    .unwrap();
+    .expect("sensor preset test operation");
     assert_eq!(
         load(&path, &driver()).unwrap_err(),
         PresetError::UnsupportedConstant {
@@ -334,7 +359,7 @@ fn preset_decode_reports_typed_field_and_schema_errors() {
             expected: PRESET_SCHEMA.version.to_string(),
         }
     );
-    fs::write(&path, original.replace("biases.fo=0\n", "")).unwrap();
+    fs::write(&path, original.replace("biases.fo=0\n", "")).expect("sensor preset test operation");
     assert_eq!(
         load(&path, &driver()).unwrap_err(),
         PresetError::MissingField(PresetField::Bias(configuration::BiasField::Fo))

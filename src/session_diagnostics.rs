@@ -349,7 +349,10 @@ pub fn bounded_text(value: &str, maximum_bytes: usize) -> String {
         }
         end = next;
     }
-    value[..end].to_owned()
+    match value.get(..end) {
+        Some(prefix) => prefix.to_owned(),
+        None => value.to_owned(),
+    }
 }
 
 pub fn plain_diagnostic_text(value: &str) -> String {

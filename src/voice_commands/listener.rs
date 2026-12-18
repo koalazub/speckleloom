@@ -72,10 +72,13 @@ impl VoiceWindowGate {
     }
 
     fn lock_state(&self) -> MutexGuard<'_, VoiceWindowState> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        match self.inner.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!("voice window gate lock was poisoned: {poisoned}");
+                poisoned.into_inner()
+            }
+        }
     }
 
     fn set_active(&self, active: bool) {
@@ -134,11 +137,19 @@ fn wait_for_voice_window(
         if stop.load(Ordering::SeqCst) {
             return false;
         }
-        guard = gate
-            .inner
-            .changed
-            .wait(guard)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard = match gate.inner.changed.wait(guard) {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                set_status(
+                    status,
+                    wake,
+                    VoiceListenerStatus::Failed(format!(
+                        "voice window wait lock was poisoned: {poisoned}"
+                    )),
+                );
+                return false;
+            }
+        };
         if stop.load(Ordering::SeqCst) {
             return false;
         }
@@ -181,11 +192,17 @@ fn wait_for_retry_deadline(
             return RetryWaitOutcome::Ready;
         }
         let remaining = deadline.saturating_duration_since(now);
-        let (next, _) = gate
+        let next = match gate
             .inner
             .changed
             .wait_timeout_while(guard, remaining, |state| *state == VoiceWindowState::Active)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            Ok((next, _)) => next,
+            Err(poisoned) => {
+                eprintln!("voice retry wait lock was poisoned: {poisoned}");
+                return RetryWaitOutcome::Stopped;
+            }
+        };
         guard = next;
         drop(guard);
     }
@@ -360,8 +377,8 @@ where
     }
 }
 
-fn failure_message(primary: impl Into<String>, cleanup: Result<(), String>) -> String {
-    let primary = primary.into();
+fn failure_message(primary: impl std::fmt::Display, cleanup: Result<(), String>) -> String {
+    let primary = primary.to_string();
     match cleanup {
         Ok(()) => primary,
         Err(error) => format!("{primary}; {error}"),
@@ -392,13 +409,19 @@ fn set_status(
     wake: Option<&VoiceWake>,
     value: VoiceListenerStatus,
 ) {
-    let changed = {
-        let mut guard = status
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let changed = *guard != value;
-        *guard = value;
-        changed
+    let changed = match status.lock() {
+        Ok(mut guard) => {
+            let changed = *guard != value;
+            *guard = value;
+            changed
+        }
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            *guard = VoiceListenerStatus::Failed(
+                "voice listener status lock was poisoned; restart voice commands".into(),
+            );
+            true
+        }
     };
     if changed && let Some(wake) = wake {
         wake();
@@ -419,18 +442,65 @@ fn spawn_in_child_process_group(command: &mut Command) -> std::io::Result<Child>
     spawn_in_new_process_group(command)
 }
 
-fn signal_child_pid(pid: u32) -> Result<(), String> {
-    let group = ProcessGroupId::from_child_id(pid)
-        .map_err(|error| format!("invalid hex dictation child pid {pid}: {error}"))?;
-    signal_process_group(group, Signal::Kill)
-        .map_err(|error| format!("failed to stop hex dictation process group {pid}: {error}"))
+#[derive(Debug)]
+enum ChildSignalError {
+    InvalidPid {
+        pid: u32,
+        source: std::io::Error,
+    },
+    Signal {
+        pid: u32,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for ChildSignalError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPid { pid, source } => {
+                write!(formatter, "invalid hex dictation child pid {pid}: {source}")
+            }
+            Self::Signal { pid, source } => {
+                write!(
+                    formatter,
+                    "failed to stop hex dictation process group {pid}: {source}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ChildSignalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidPid { source, .. } | Self::Signal { source, .. } => Some(source),
+        }
+    }
+}
+
+fn signal_child_pid(pid: u32) -> Result<(), ChildSignalError> {
+    let group = ProcessGroupId::from_child_id(pid).map_err(|source| ChildSignalError::InvalidPid {
+        pid,
+        source,
+    })?;
+    signal_process_group(group, Signal::Kill).map_err(|source| ChildSignalError::Signal {
+        pid,
+        source,
+    })
+}
+
+fn lock_child_pid(child_pid: &Mutex<Option<u32>>) -> MutexGuard<'_, Option<u32>> {
+    match child_pid.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("voice child pid lock was poisoned: {poisoned}");
+            poisoned.into_inner()
+        }
+    }
 }
 
 pub(crate) fn kill_child_in_slot(child_pid: &Mutex<Option<u32>>) {
-    let pid = child_pid
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .filter(|pid| *pid > 1);
+    let pid = lock_child_pid(child_pid).filter(|pid| *pid > 1);
     if let Some(pid) = pid
         && let Err(error) = signal_child_pid(pid)
     {
@@ -439,42 +509,80 @@ pub(crate) fn kill_child_in_slot(child_pid: &Mutex<Option<u32>>) {
 }
 
 fn set_child_pid(child_pid: &Mutex<Option<u32>>, pid: u32) {
-    let mut guard = child_pid
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = lock_child_pid(child_pid);
     *guard = Some(pid);
 }
 
 fn clear_child_pid(child_pid: &Mutex<Option<u32>>, pid: u32) {
-    let mut guard = child_pid
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = lock_child_pid(child_pid);
     if *guard == Some(pid) {
         *guard = None;
     }
 }
 
 pub(crate) fn hex_binary() -> PathBuf {
-    env::var_os("PROPHESEE_VOICE_HEX")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("hex"))
+    match env::var_os("PROPHESEE_VOICE_HEX") {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => PathBuf::from("hex"),
+    }
 }
 
-fn read_bounded_transcript(stdout: &mut ChildStdout) -> Result<Vec<u8>, String> {
+#[derive(Debug)]
+enum TranscriptReadError {
+    Io(std::io::Error),
+    CountOutOfBounds {
+        read: usize,
+        capacity: usize,
+    },
+}
+
+impl std::fmt::Display for TranscriptReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "failed to read hex dictation output: {error}"),
+            Self::CountOutOfBounds { read, capacity } => write!(
+                formatter,
+                "hex dictation reported {read} bytes for a {capacity}-byte buffer"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TranscriptReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::CountOutOfBounds { .. } => None,
+        }
+    }
+}
+
+fn read_bounded_transcript(stdout: &mut ChildStdout) -> Result<Vec<u8>, TranscriptReadError> {
     let mut transcript = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
         let read = stdout
             .read(&mut chunk)
-            .map_err(|error| format!("failed to read hex dictation output: {error}"))?;
+            .map_err(TranscriptReadError::Io)?;
         if read == 0 {
             break;
         }
-        let bytes = &chunk[..read];
+        let bytes = chunk
+            .get(..read)
+            .ok_or(TranscriptReadError::CountOutOfBounds {
+                read,
+                capacity: chunk.len(),
+            })?;
         if transcript.len() < MAX_TRANSCRIPT_BYTES {
             let retained = bytes.len().min(MAX_TRANSCRIPT_BYTES - transcript.len());
-            transcript.extend_from_slice(&bytes[..retained]);
+            let retained_bytes =
+                bytes
+                    .get(..retained)
+                    .ok_or(TranscriptReadError::CountOutOfBounds {
+                        read: retained,
+                        capacity: bytes.len(),
+                    })?;
+            transcript.extend_from_slice(retained_bytes);
         }
     }
     Ok(transcript)
@@ -683,11 +791,13 @@ mod tests {
             ),
             "read failed; failed to stop hex dictation: missing"
         );
-        let invalid = signal_child_pid(u32::MAX).unwrap_err();
+        let error = signal_child_pid(u32::MAX).expect_err("invalid child pid must fail");
+        let invalid = error.to_string();
         assert!(
             invalid.contains("invalid hex dictation child pid"),
             "{invalid}"
         );
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     fn transcript_fixture(name: &str, transcript: &str) -> (tempfile::TempDir, PathBuf) {

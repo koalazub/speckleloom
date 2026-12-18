@@ -35,7 +35,13 @@ fn configured_rerun_app(configured: Option<std::ffi::OsString>) -> PathBuf {
 }
 
 pub fn rerun_app() -> PathBuf {
-    let executable = std::env::current_exe().ok();
+    let executable = match std::env::current_exe() {
+        Ok(executable) => Some(executable),
+        Err(error) => {
+            eprintln!("could not resolve the application executable for Rerun lookup: {error}");
+            None
+        }
+    };
     if let Some(bundled) = executable
         .as_deref()
         .and_then(|executable| bundled_rerun_app(executable, |path| path.is_dir()))

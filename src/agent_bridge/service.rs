@@ -87,20 +87,29 @@ impl BridgeWake {
                 return BridgeWakeOutcome::Changed(state.generation);
             }
             let Some(deadline) = deadline else {
-                state = self
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = match self.changed.wait(state) {
+                    Ok(state) => state,
+                    Err(poisoned) => {
+                        eprintln!("agent bridge wake lock was poisoned: {poisoned}");
+                        poisoned.into_inner()
+                    }
+                };
                 continue;
             };
             let now = Instant::now();
             if now >= deadline {
                 return BridgeWakeOutcome::TimedOut;
             }
-            let (next, result) = self
+            let (next, result) = match self
                 .changed
                 .wait_timeout(state, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            {
+                Ok(outcome) => outcome,
+                Err(poisoned) => {
+                    eprintln!("agent bridge wake lock was poisoned: {poisoned}");
+                    poisoned.into_inner()
+                }
+            };
             state = next;
             if result.timed_out() {
                 if state.closed {
@@ -125,19 +134,29 @@ impl BridgeWake {
             if now >= deadline {
                 return false;
             }
-            let (next, _) = self
+            let (next, _) = match self
                 .changed
                 .wait_timeout(state, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            {
+                Ok(outcome) => outcome,
+                Err(poisoned) => {
+                    eprintln!("agent bridge shutdown lock was poisoned: {poisoned}");
+                    poisoned.into_inner()
+                }
+            };
             state = next;
         }
     }
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("agent bridge state lock was poisoned: {poisoned}");
+            poisoned.into_inner()
+        }
+    }
 }
 
 struct BridgeWaker(Arc<BridgeWake>);
@@ -152,16 +171,84 @@ impl std::task::Wake for BridgeWaker {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum BridgeWorkerFault {
-    ConnectionSpawn {
-        kind: io::ErrorKind,
-        message: String,
-    },
-    ListenerAccept {
-        kind: io::ErrorKind,
-        message: String,
-    },
+    ConnectionSpawn { source: Arc<io::Error> },
+    ListenerAccept { source: Arc<io::Error> },
+}
+
+impl PartialEq for BridgeWorkerFault {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::ConnectionSpawn { source: left },
+                Self::ConnectionSpawn { source: right },
+            )
+            | (
+                Self::ListenerAccept { source: left },
+                Self::ListenerAccept { source: right },
+            ) => {
+                left.kind() == right.kind()
+                    && left.raw_os_error() == right.raw_os_error()
+                    && left.as_ref().to_string() == right.as_ref().to_string()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for BridgeWorkerFault {}
+
+impl BridgeWorkerFault {
+    fn clone_io_error(error: &io::Error) -> io::Error {
+        match error.raw_os_error() {
+            Some(code) if error.kind() != io::ErrorKind::Other => io::Error::from_raw_os_error(code),
+            _ => io::Error::new(error.kind(), error.to_string()),
+        }
+    }
+
+    fn connection_spawn(error: &io::Error) -> Self {
+        Self::ConnectionSpawn {
+            source: Arc::new(Self::clone_io_error(error)),
+        }
+    }
+
+    fn listener_accept(error: &io::Error) -> Self {
+        Self::ListenerAccept {
+            source: Arc::new(Self::clone_io_error(error)),
+        }
+    }
+}
+
+impl fmt::Display for BridgeWorkerFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConnectionSpawn { source } => write!(
+                f,
+                "connection worker failed to start ({:?}): {}",
+                source.kind(),
+                source.as_ref()
+            ),
+            Self::ListenerAccept { source } => {
+                write!(
+                    f,
+                    "listener accept failed ({:?}): {}",
+                    source.kind(),
+                    source.as_ref()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for BridgeWorkerFault {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ConnectionSpawn { source } | Self::ListenerAccept { source } => {
+                Some(source.as_ref() as &(dyn std::error::Error + 'static))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,35 +277,6 @@ fn accept_failure_policy(error: &io::Error) -> AcceptFailurePolicy {
             ) => AcceptFailurePolicy::Retry,
             _ => AcceptFailurePolicy::FailClosed,
         },
-    }
-}
-
-impl BridgeWorkerFault {
-    fn connection_spawn(error: &io::Error) -> Self {
-        Self::ConnectionSpawn {
-            kind: error.kind(),
-            message: error.to_string(),
-        }
-    }
-
-    fn listener_accept(error: &io::Error) -> Self {
-        Self::ListenerAccept {
-            kind: error.kind(),
-            message: error.to_string(),
-        }
-    }
-}
-
-impl fmt::Display for BridgeWorkerFault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ConnectionSpawn { kind, message } => {
-                write!(f, "connection worker failed to start ({kind:?}): {message}")
-            }
-            Self::ListenerAccept { kind, message } => {
-                write!(f, "listener accept failed ({kind:?}): {message}")
-            }
-        }
     }
 }
 
@@ -348,7 +406,9 @@ impl AgentBridge {
             Err(error) => {
                 stop.store(true, Ordering::SeqCst);
                 wake.close();
-                let _ = harvest_thread.join();
+                if harvest_thread.join().is_err() {
+                    eprintln!("agent bridge harvest thread panicked while aborting startup");
+                }
                 remove_created_socket(&socket_path, socket_identity);
                 return Err(error);
             }
@@ -394,12 +454,23 @@ impl AgentBridge {
         self.stop.store(true, Ordering::SeqCst);
         self.wake.close();
         self.shutdown.close();
-        let _ = UnixStream::connect(&self.socket_path);
+        if let Err(error) = UnixStream::connect(&self.socket_path)
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            )
+        {
+            eprintln!("agent bridge shutdown wake connection failed: {error}");
+        }
         if let BridgeWorkers::Running { harvest, listener } =
             std::mem::replace(&mut self.workers, BridgeWorkers::Stopped)
         {
-            let _ = listener.join();
-            let _ = harvest.join();
+            if listener.join().is_err() {
+                eprintln!("agent bridge listener thread panicked during shutdown");
+            }
+            if harvest.join().is_err() {
+                eprintln!("agent bridge harvest thread panicked during shutdown");
+            }
         }
         let fault = lock_unpoisoned(&self.faults).clone();
         if let Some(fault) = fault {
@@ -415,9 +486,20 @@ impl Drop for AgentBridge {
     }
 }
 
+fn env_path_value(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("agent bridge environment variable {name} is not valid UTF-8");
+            None
+        }
+    }
+}
+
 pub(crate) fn socket_path_from_env() -> Option<PathBuf> {
-    let socket = std::env::var("PROPHESEE_AGENT_BRIDGE_SOCKET").ok();
-    let directory = std::env::var("PROPHESEE_AGENT_BRIDGE_DIR").ok();
+    let socket = env_path_value("PROPHESEE_AGENT_BRIDGE_SOCKET");
+    let directory = env_path_value("PROPHESEE_AGENT_BRIDGE_DIR");
     resolve_socket_path(socket.as_deref(), directory.as_deref())
 }
 
@@ -434,16 +516,17 @@ pub(super) fn resolve_socket_path(
 }
 
 fn lock_state(state: &Mutex<BridgeState>) -> MutexGuard<'_, BridgeState> {
-    state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock_unpoisoned(state)
 }
 
 fn now_wall_clock_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis().min(u128::from(u64::MAX)) as u64,
+        Err(error) => {
+            eprintln!("system wall clock precedes the Unix epoch: {error}");
+            0
+        }
+    }
 }
 
 fn publish_snapshot(supervisor: &Supervisor, state: &Arc<Mutex<BridgeState>>) {
@@ -804,8 +887,9 @@ pub(super) fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
 }
 
 fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
-    let length = u32::try_from(payload.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bridge message too large"))?;
+    let length = u32::try_from(payload.len()).map_err(|source| {
+        io::Error::new(io::ErrorKind::InvalidInput, source)
+    })?;
     writer.write_all(&length.to_le_bytes())?;
     writer.write_all(payload)?;
     writer.flush()
@@ -839,14 +923,29 @@ fn handle_connection(
     commands: BridgeCommandQueue,
     stop: Arc<AtomicBool>,
 ) {
-    let Ok(mut writer) = stream.try_clone() else {
-        return;
+    let mut writer = match stream.try_clone() {
+        Ok(writer) => writer,
+        Err(error) => {
+            eprintln!("agent bridge connection could not clone its socket: {error}");
+            return;
+        }
     };
     let mut reader = io::BufReader::new(stream);
     while !stop.load(Ordering::SeqCst) {
         let payload = match read_frame(&mut reader) {
             Ok(payload) => payload,
-            Err(_) => break,
+            Err(error) => {
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::WouldBlock
+                ) {
+                    eprintln!("agent bridge connection read failed: {error}");
+                }
+                break;
+            }
         };
         let message: BridgeMessage = match serde_json::from_slice(&payload) {
             Ok(message) => message,
@@ -940,10 +1039,16 @@ fn prepare_socket_path(path: &Path) -> io::Result<()> {
                 io::ErrorKind::AddrInUse,
                 "agent bridge socket already in use",
             )),
-            Err(_) => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+            {
                 std::fs::remove_file(path)?;
                 Ok(())
             }
+            Err(error) => Err(error),
         },
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -955,8 +1060,13 @@ fn prepare_socket_path(path: &Path) -> io::Result<()> {
 }
 
 fn remove_created_socket(path: &Path, identity: SocketIdentity) {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            eprintln!("agent bridge socket metadata could not be read: {error}");
+            return;
+        }
     };
     if !metadata.file_type().is_socket() {
         return;
@@ -964,7 +1074,11 @@ fn remove_created_socket(path: &Path, identity: SocketIdentity) {
     if !identity.matches(&metadata) {
         return;
     }
-    let _ = std::fs::remove_file(path);
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("agent bridge socket could not be removed: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -1187,13 +1301,13 @@ mod tests {
         assert_eq!(commands.generation(), 1);
         let fault = faults
             .lock()
-            .unwrap()
+            .expect("agent bridge service test operation")
             .clone()
             .expect("listener failure is latched");
         assert!(matches!(
             fault,
-            BridgeWorkerFault::ListenerAccept { ref message, .. }
-                if message == "listener would block"
+            BridgeWorkerFault::ListenerAccept { ref source }
+                if source.as_ref().to_string() == "listener would block"
         ));
     }
 
@@ -1222,7 +1336,7 @@ mod tests {
         assert!(commands.is_closed());
         assert!(commands.generation() > 0);
         assert!(matches!(
-            faults.lock().unwrap().clone(),
+            faults.lock().expect("agent bridge service test operation").clone(),
             Some(BridgeWorkerFault::ListenerAccept { .. })
         ));
     }
@@ -1255,15 +1369,14 @@ mod tests {
         assert!(commands.is_closed());
         let fault = faults
             .lock()
-            .unwrap()
+            .expect("agent bridge service test operation")
             .clone()
             .expect("connection spawn failure is latched");
-        assert_eq!(
+        assert!(matches!(
             fault,
-            BridgeWorkerFault::ConnectionSpawn {
-                kind: io::ErrorKind::Other,
-                message: "thread spawn failed".to_owned(),
-            }
-        );
+            BridgeWorkerFault::ConnectionSpawn { ref source }
+                if source.kind() == io::ErrorKind::Other
+                    && source.as_ref().to_string() == "thread spawn failed"
+        ));
     }
 }

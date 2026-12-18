@@ -319,7 +319,9 @@ impl Drop for CaptureWindow {
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 voice_commands::wake_voice_listener(&self.voice_window_gate);
                 voice_commands::kill_child_in_slot(&child_pid);
-                let _ = handle.join();
+                if handle.join().is_err() {
+                    eprintln!("voice listener thread panicked during shutdown");
+                }
             }
             VoiceListenerLifecycle::Stopped { .. } => {}
         }

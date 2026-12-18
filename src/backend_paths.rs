@@ -32,8 +32,18 @@ fn resolve_sidecar(
     development_binary(name)
 }
 
+fn current_executable() -> Option<PathBuf> {
+    match std::env::current_exe() {
+        Ok(path) => Some(path),
+        Err(error) => {
+            eprintln!("could not resolve the application executable for sidecar lookup: {error}");
+            None
+        }
+    }
+}
+
 pub fn native_replay_worker() -> PathBuf {
-    let executable = std::env::current_exe().ok();
+    let executable = current_executable();
     resolve_sidecar(
         executable.as_deref(),
         "capture_replay",
@@ -43,7 +53,7 @@ pub fn native_replay_worker() -> PathBuf {
 }
 
 pub fn native_worker() -> PathBuf {
-    let executable = std::env::current_exe().ok();
+    let executable = current_executable();
     resolve_sidecar(
         executable.as_deref(),
         "capture_native",
@@ -53,7 +63,7 @@ pub fn native_worker() -> PathBuf {
 }
 
 pub fn native_events_cli() -> PathBuf {
-    let executable = std::env::current_exe().ok();
+    let executable = current_executable();
     resolve_sidecar(
         executable.as_deref(),
         "prophesee-events",

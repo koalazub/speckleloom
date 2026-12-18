@@ -1219,16 +1219,24 @@ pub fn bench_display_state_path() -> PathBuf {
     }
     #[allow(unreachable_code)]
     {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let home = match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home),
+            None => PathBuf::from("."),
+        };
         home.join("Library/Application Support/Prophesee Capture/bench-displays.state")
     }
 }
 
 pub fn read_bench_captures(path: &std::path::Path) -> native_instruments::CapturedDisplaySettings {
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return native_instruments::CapturedDisplaySettings::default();
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return native_instruments::CapturedDisplaySettings::default();
+        }
+        Err(error) => {
+            eprintln!("bench display capture state could not be read: {error}");
+            return native_instruments::CapturedDisplaySettings::default();
+        }
     };
     let mut captured = native_instruments::CapturedDisplaySettings::default();
     for line in contents.lines() {
@@ -1237,16 +1245,40 @@ pub fn read_bench_captures(path: &std::path::Path) -> native_instruments::Captur
         };
         match key {
             "wavegen_display_on" => {
-                captured.wavegen_display_on = value.parse().ok();
+                captured.wavegen_display_on = match value.parse() {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        eprintln!("bench display capture state has invalid {key}: {error}");
+                        None
+                    }
+                };
             }
             "scope_waveform_intensity" => {
-                captured.scope_waveform_intensity = value.parse().ok();
+                captured.scope_waveform_intensity = match value.parse() {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        eprintln!("bench display capture state has invalid {key}: {error}");
+                        None
+                    }
+                };
             }
             "scope_labels_on" => {
-                captured.scope_labels_on = value.parse().ok();
+                captured.scope_labels_on = match value.parse() {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        eprintln!("bench display capture state has invalid {key}: {error}");
+                        None
+                    }
+                };
             }
             "scope_ch4_display_on" => {
-                captured.scope_ch4_display_on = value.parse().ok();
+                captured.scope_ch4_display_on = match value.parse() {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        eprintln!("bench display capture state has invalid {key}: {error}");
+                        None
+                    }
+                };
             }
             _ => {}
         }
@@ -1342,6 +1374,11 @@ struct BenchForwarderMonitor {
     forwarder: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
+#[cfg(test)]
+fn trigger_bench_start_panic(message: String) -> ! {
+    panic!("{message}");
+}
+
 impl Default for BenchForwarderMonitor {
     fn default() -> Self {
         Self {
@@ -1366,8 +1403,9 @@ impl BenchForwarderMonitor {
             .take();
         if let Some(handle) = handle
             && handle.thread().id() != thread::current().id()
+            && handle.join().is_err()
         {
-            let _ = handle.join();
+            eprintln!("bench update forwarder thread panicked during shutdown");
         }
     }
 
@@ -1389,8 +1427,9 @@ impl Drop for BenchForwarderMonitor {
             .take();
         if let Some(handle) = handle
             && handle.thread().id() != thread::current().id()
+            && handle.join().is_err()
         {
-            let _ = handle.join();
+            eprintln!("bench update forwarder thread panicked during drop");
         }
     }
 }
@@ -1596,13 +1635,15 @@ impl BenchSharedArcs {
     ) {
         if let Err(error) = self.apply_and_execute(event, notifications) {
             eprintln!("bench lifecycle transition failed: {error}");
-            let _ = self.apply_and_execute(
+            if let Err(recovery_error) = self.apply_and_execute(
                 BenchEvent::CommandFailed(
                     "The bench setup state could not be updated. Restart Prophesee Capture, then retry."
                         .to_owned(),
                 ),
                 notifications,
-            );
+            ) {
+                eprintln!("bench failure-state transition was rejected: {recovery_error}");
+            }
         }
     }
 
@@ -1861,7 +1902,7 @@ impl BenchSharedArcs {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
             {
-                panic!("{message}");
+                trigger_bench_start_panic(message);
             }
             if self.start_hooks.use_links_start.load(Ordering::SeqCst) {
                 return native_instruments::BenchInstruments::start_with_links(None, None);
@@ -1963,7 +2004,9 @@ impl BenchSharedArcs {
     fn execute_spawn_start(&self, notifications: &Arc<NotificationRegistry>) {
         #[cfg(test)]
         if self.spawn_suppressed.load(Ordering::SeqCst) {
-            let _ = self.apply(BenchEvent::StartSpawned);
+            if let Err(error) = self.apply(BenchEvent::StartSpawned) {
+                eprintln!("suppressed bench start transition was rejected: {error}");
+            }
             notifications.notify();
             return;
         }

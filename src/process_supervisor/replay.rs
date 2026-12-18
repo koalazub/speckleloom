@@ -31,22 +31,33 @@ pub struct ReplaySubsystem {
 }
 
 impl ReplaySubsystem {
+    fn lock_events(&self) -> MutexGuard<'_, VecDeque<ReplayAnalysisEvent>> {
+        match self.events.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!("replay analysis event queue lock was poisoned: {poisoned}");
+                poisoned.into_inner()
+            }
+        }
+    }
+
+    fn lock_request(&self) -> MutexGuard<'_, ReplayRequestState> {
+        match self.request.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!("replay analysis request state lock was poisoned: {poisoned}");
+                poisoned.into_inner()
+            }
+        }
+    }
+
     pub fn reset(&self) {
-        self.events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        *self
-            .request
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ReplayRequestState::default();
+        self.lock_events().clear();
+        *self.lock_request() = ReplayRequestState::default();
     }
 
     pub fn queue_event(&self, event: ReplayAnalysisEvent) {
-        let mut queue = self
-            .events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut queue = self.lock_events();
         match &event {
             ReplayAnalysisEvent::Progress(progress) => {
                 if let Some(index) = queue.iter().position(|existing| {
@@ -82,17 +93,11 @@ impl ReplaySubsystem {
 
     pub fn take_events(&self) -> Vec<ReplayAnalysisEvent> {
         let events = {
-            let mut queue = self
-                .events
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut queue = self.lock_events();
             queue.drain(..).collect::<Vec<_>>()
         };
         {
-            let mut state = self
-                .request
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.lock_request();
             for event in &events {
                 if let ReplayAnalysisEvent::Result(result) = event
                     && let ReplayRequestPhase::Awaiting {
@@ -141,7 +146,7 @@ impl Supervisor {
             .replay
             .request
             .lock()
-            .map_err(|_| "replay request state is busy".to_owned())?;
+            .map_err(|error| format!("replay request state is unavailable: {error}"))?;
         if request_state.generation != request.generation.0 {
             *request_state = ReplayRequestState {
                 generation: request.generation.0,
@@ -157,7 +162,7 @@ impl Supervisor {
         let sender = self
             .control
             .lock()
-            .map_err(|_| "capture control is busy".to_owned())?
+            .map_err(|error| format!("capture control is unavailable: {error}"))?
             .clone()
             .ok_or_else(|| "capture is not active".to_owned())?;
         sender
@@ -166,7 +171,12 @@ impl Supervisor {
                 request.generation.0,
                 request.request_id.0,
             ))
-            .map_err(|_| "replay-analysis control queue is full".to_owned())?;
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => {
+                    "replay-analysis control queue is full".to_owned()
+                }
+                mpsc::TrySendError::Disconnected(_) => "capture control is disconnected".to_owned(),
+            })?;
         request_state.last_request_id = request.request_id.0;
         request_state.pending = ReplayRequestPhase::Awaiting {
             generation: request.generation.0,
@@ -188,7 +198,7 @@ impl Supervisor {
             .replay
             .request
             .lock()
-            .map_err(|_| "replay request state is busy".to_owned())?;
+            .map_err(|error| format!("replay request state is unavailable: {error}"))?;
         let awaiting_export = ReplayRequestPhase::Awaiting {
             generation: request.generation.0,
             request_id: request.export_request_id.0,
@@ -201,7 +211,7 @@ impl Supervisor {
         let sender = self
             .control
             .lock()
-            .map_err(|_| "capture control is busy".to_owned())?
+            .map_err(|error| format!("capture control is unavailable: {error}"))?
             .clone()
             .ok_or_else(|| "capture is not active".to_owned())?;
         sender
@@ -210,7 +220,12 @@ impl Supervisor {
                 request.generation.0,
                 request.export_request_id.0,
             ))
-            .map_err(|_| "replay export cancellation queue is full".to_owned())?;
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => {
+                    "replay export cancellation queue is full".to_owned()
+                }
+                mpsc::TrySendError::Disconnected(_) => "capture control is disconnected".to_owned(),
+            })?;
         self.signal_worker(WakeReason::Control);
         Ok(())
     }

@@ -11,22 +11,22 @@ use std::{
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 pub(super) const MAX_LINE_BYTES: u64 = 1_048_576;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub(super) enum McpClientError {
     Spawn {
         executable: PathBuf,
-        message: String,
+        source: std::io::Error,
     },
     StdioUnavailable {
         executable: PathBuf,
     },
     StdioCleanup {
         executable: PathBuf,
-        message: String,
+        source: McpCleanupError,
     },
     Parse {
         method: &'static str,
-        message: String,
+        source: serde_json::Error,
     },
     MissingId {
         method: &'static str,
@@ -43,10 +43,18 @@ pub(super) enum McpClientError {
     },
     Rpc(McpError),
     MissingProtocolVersion,
-    Encode(String),
-    Write(String),
-    Flush(String),
-    Read(String),
+    Encode {
+        source: serde_json::Error,
+    },
+    Write {
+        source: std::io::Error,
+    },
+    Flush {
+        source: std::io::Error,
+    },
+    Read {
+        source: std::io::Error,
+    },
     Closed,
     LineTooLong(u64),
     RequestIdExhausted,
@@ -54,15 +62,56 @@ pub(super) enum McpClientError {
     ToolReported(String),
 }
 
+#[derive(Debug)]
+pub(super) struct McpCleanupError {
+    failures: Vec<(&'static str, std::io::Error)>,
+}
+
+impl McpCleanupError {
+    fn new() -> Self {
+        Self {
+            failures: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, operation: &'static str, source: std::io::Error) {
+        self.failures.push((operation, source));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.failures.is_empty()
+    }
+}
+
+impl fmt::Display for McpCleanupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, (operation, source)) in self.failures.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str("; ")?;
+            }
+            write!(formatter, "{operation}: {source}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for McpCleanupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.failures
+            .first()
+            .map(|(_, source)| source as &(dyn std::error::Error + 'static))
+    }
+}
+
 impl fmt::Display for McpClientError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Spawn {
                 executable,
-                message,
+                source,
             } => write!(
                 formatter,
-                "failed to start MCP server {}: {message}",
+                "failed to start MCP server {}: {source}",
                 executable.display()
             ),
             Self::StdioUnavailable { executable } => write!(
@@ -72,16 +121,16 @@ impl fmt::Display for McpClientError {
             ),
             Self::StdioCleanup {
                 executable,
-                message,
+                source,
             } => write!(
                 formatter,
-                "failed to stop unusable MCP server {}: {message}",
+                "failed to stop unusable MCP server {}: {source}",
                 executable.display()
             ),
-            Self::Parse { method, message } => {
+            Self::Parse { method, source } => {
                 write!(
                     formatter,
-                    "failed to parse MCP {method} response: {message}"
+                    "failed to parse MCP {method} response: {source}"
                 )
             }
             Self::MissingId { method } => write!(formatter, "MCP {method} response missing id"),
@@ -104,13 +153,17 @@ impl fmt::Display for McpClientError {
             Self::MissingProtocolVersion => {
                 formatter.write_str("MCP initialize response missing protocol version")
             }
-            Self::Encode(message) => write!(formatter, "failed to encode MCP message: {message}"),
-            Self::Write(message) => write!(formatter, "failed to write to MCP server: {message}"),
-            Self::Flush(message) => {
-                write!(formatter, "failed to flush MCP server input: {message}")
+            Self::Encode { source } => {
+                write!(formatter, "failed to encode MCP message: {source}")
             }
-            Self::Read(message) => {
-                write!(formatter, "failed to read MCP server response: {message}")
+            Self::Write { source } => {
+                write!(formatter, "failed to write to MCP server: {source}")
+            }
+            Self::Flush { source } => {
+                write!(formatter, "failed to flush MCP server input: {source}")
+            }
+            Self::Read { source } => {
+                write!(formatter, "failed to read MCP server response: {source}")
             }
             Self::Closed => formatter
                 .write_str("MCP server closed the connection while a response was expected"),
@@ -129,9 +182,21 @@ impl fmt::Display for McpClientError {
     }
 }
 
-impl std::error::Error for McpClientError {}
+impl std::error::Error for McpClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn { source, .. }
+            | Self::Write { source }
+            | Self::Flush { source }
+            | Self::Read { source } => Some(source),
+            Self::Parse { source, .. } | Self::Encode { source } => Some(source),
+            Self::StdioCleanup { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(super) struct RpcReply<T> {
     pub(super) id: u64,
     pub(super) outcome: Result<T, McpError>,
@@ -148,11 +213,8 @@ fn parse_rpc_reply<T: DeserializeOwned>(
     line: &str,
     method: &'static str,
 ) -> Result<RpcReply<T>, McpClientError> {
-    let raw: RawRpcReply<T> =
-        serde_json::from_str(line).map_err(|error| McpClientError::Parse {
-            method,
-            message: error.to_string(),
-        })?;
+    let raw: RawRpcReply<T> = serde_json::from_str(line)
+        .map_err(|source| McpClientError::Parse { method, source })?;
     let id = raw.id.ok_or(McpClientError::MissingId { method })?;
     match (raw.result, raw.error) {
         (Some(result), None) => Ok(RpcReply {
@@ -270,25 +332,25 @@ pub(super) struct McpStdioClient {
     request_ids: McpRequestIds,
 }
 
-fn stop_child(child: &mut Child) -> Result<(), String> {
-    let mut errors = Vec::new();
+fn stop_child(child: &mut Child) -> Result<(), McpCleanupError> {
+    let mut errors = McpCleanupError::new();
     match child.try_wait() {
         Ok(Some(_)) => return Ok(()),
         Ok(None) => {}
-        Err(error) => errors.push(format!("cannot inspect MCP child: {error}")),
+        Err(error) => errors.push("cannot inspect MCP child", error),
     }
     if let Err(error) = child.kill()
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        errors.push(format!("cannot kill MCP child: {error}"));
+        errors.push("cannot kill MCP child", error);
     }
     if let Err(error) = child.wait() {
-        errors.push(format!("cannot reap MCP child: {error}"));
+        errors.push("cannot reap MCP child", error);
     }
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(errors.join("; "))
+        Err(errors)
     }
 }
 
@@ -300,18 +362,18 @@ impl McpStdioClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|error| McpClientError::Spawn {
+            .map_err(|source| McpClientError::Spawn {
                 executable: server_bin.to_path_buf(),
-                message: error.to_string(),
+                source,
             })?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(match stop_child(&mut child) {
                 Ok(()) => McpClientError::StdioUnavailable {
                     executable: server_bin.to_path_buf(),
                 },
-                Err(message) => McpClientError::StdioCleanup {
+                Err(source) => McpClientError::StdioCleanup {
                     executable: server_bin.to_path_buf(),
-                    message,
+                    source,
                 },
             });
         };
@@ -362,14 +424,14 @@ impl McpStdioClient {
 
     fn write_message(&mut self, message: &Value) -> Result<(), McpClientError> {
         let mut line = serde_json::to_string(message)
-            .map_err(|error| McpClientError::Encode(error.to_string()))?;
+            .map_err(|source| McpClientError::Encode { source })?;
         line.push('\n');
         self.writer
             .write_all(line.as_bytes())
-            .map_err(|error| McpClientError::Write(error.to_string()))?;
+            .map_err(|source| McpClientError::Write { source })?;
         self.writer
             .flush()
-            .map_err(|error| McpClientError::Flush(error.to_string()))
+            .map_err(|source| McpClientError::Flush { source })
     }
 
     fn read_bounded_line(&mut self) -> Result<String, McpClientError> {
@@ -377,7 +439,7 @@ impl McpStdioClient {
         let mut limited = self.reader.by_ref().take(MAX_LINE_BYTES);
         let read = limited
             .read_line(&mut line)
-            .map_err(|error| McpClientError::Read(error.to_string()))?;
+            .map_err(|source| McpClientError::Read { source })?;
         if read == 0 {
             return Err(McpClientError::Closed);
         }
@@ -529,7 +591,7 @@ mod tests {
         )
         .expect("tool result");
         assert_eq!(result.joined_texts(), "first\nsecond");
-        assert_eq!(interpret_tool_result(result).unwrap(), "first\nsecond");
+        assert_eq!(interpret_tool_result(result).expect("MCP client test operation"), "first\nsecond");
         let empty_entry: McpCallResult = serde_json::from_str(
             r#"{"content":[{"type":"text","text":""},{"type":"text","text":"second"}]}"#,
         )
@@ -561,7 +623,7 @@ mod tests {
         .expect("tool reply");
         assert_eq!(reply.id, 7);
         assert_eq!(
-            interpret_tool_result(reply.outcome.unwrap()).unwrap(),
+            interpret_tool_result(reply.outcome.expect("MCP client test operation")).expect("MCP client test operation"),
             "queued"
         );
     }
@@ -569,10 +631,10 @@ mod tests {
     #[test]
     fn request_ids_exhaust_without_repeating_or_panicking() {
         let mut ids = McpRequestIds::new();
-        assert_eq!(ids.allocate().unwrap(), 1);
-        assert_eq!(ids.allocate().unwrap(), 2);
+        assert_eq!(ids.allocate().expect("MCP client test operation"), 1);
+        assert_eq!(ids.allocate().expect("MCP client test operation"), 2);
         let mut edge = McpRequestIds::Next(u64::MAX - 1);
-        assert_eq!(edge.allocate().unwrap(), u64::MAX - 1);
+        assert_eq!(edge.allocate().expect("MCP client test operation"), u64::MAX - 1);
         assert!(matches!(
             edge.allocate(),
             Err(McpClientError::RequestIdExhausted)
@@ -616,5 +678,16 @@ mod tests {
         ));
         let terminated = format!("{}\n", "a".repeat(MAX_LINE_BYTES as usize - 1));
         assert!(validate_response_line(&terminated).is_ok());
+    }
+
+    #[test]
+    fn parse_errors_preserve_the_json_source_and_method() {
+        let error = parse_initialize_reply("not json").expect_err("malformed reply must fail");
+        match &error {
+            McpClientError::Parse { method, .. } => assert_eq!(*method, "initialize"),
+            other => panic!("expected parse error, got {other:?}"),
+        }
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(error.to_string().contains("failed to parse MCP initialize response"));
     }
 }

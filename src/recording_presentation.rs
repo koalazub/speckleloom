@@ -110,12 +110,14 @@ impl RecordingPresentation {
             | RecordingPhaseClass::Failed => input.recording_file.map(str::to_owned),
             RecordingPhaseClass::Unavailable | RecordingPhaseClass::Idle => None,
         };
-        let name = if phase_is_active(input.phase) {
+        let name = match if phase_is_active(input.phase) {
             recorded_name.or(pending_name)
         } else {
             pending_name.or(recorded_name)
-        }
-        .unwrap_or_else(|| "Automatic name".into());
+        } {
+            Some(name) => name,
+            None => "Automatic name".into(),
+        };
         let context = if input.pending.is_some() && editable {
             "Chosen for the next recording".to_owned()
         } else {
@@ -175,6 +177,24 @@ pub enum RecordingClockError {
     SensorClockUnavailable,
     SensorClockRegressed { start_us: u64, current_us: u64 },
 }
+
+impl std::fmt::Display for RecordingClockError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inactive => formatter.write_str("recording is not active"),
+            Self::SensorClockUnavailable => formatter.write_str("sensor clock is unavailable"),
+            Self::SensorClockRegressed {
+                start_us,
+                current_us,
+            } => write!(
+                formatter,
+                "sensor clock regressed from {start_us} µs to {current_us} µs"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RecordingClockError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordingClockUpdate {
@@ -245,7 +265,10 @@ impl RecordingClock {
     }
 
     pub fn elapsed(&self, now: Instant, sensor_clock_us: Option<u64>) -> Option<Duration> {
-        self.elapsed_result(now, sensor_clock_us).ok()
+        match self.elapsed_result(now, sensor_clock_us) {
+            Ok(duration) => Some(duration),
+            Err(_) => None,
+        }
     }
 
     pub fn elapsed_result(

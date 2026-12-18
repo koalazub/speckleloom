@@ -69,15 +69,19 @@ impl HotPixelReportAssessment {
                 format!("The completed baseline is not usable for a mask: {reason}")
             }
             Self::NoCandidates => {
-                let median_multiplier = snapshot
+                let median_multiplier = match snapshot
                     .hot_pixel
                     .latest_report
                     .as_ref()
-                    .and_then(|report| hot_pixel_profile_for_report(report).ok())
-                    .map_or_else(
-                        || "the active".to_owned(),
-                        |profile| profile.detection.median_multiplier.to_string(),
-                    );
+                    .map(hot_pixel_profile_for_report)
+                {
+                    Some(Ok(profile)) => profile.detection.median_multiplier.to_string(),
+                    Some(Err(error)) => {
+                        eprintln!("hot-pixel baseline profile is unavailable: {error}");
+                        "the active".to_owned()
+                    }
+                    None => "the active".to_owned(),
+                };
                 format!(
                     "No pixel exceeded {median_multiplier} × the median in this window. There are no slots to apply."
                 )
@@ -374,8 +378,11 @@ fn hot_pixel_degenerate_baseline_reason(
             report.sensor_height
         ));
     }
-    if report.overflow_count > u32::try_from(profile.detection.candidate_limit).unwrap_or(u32::MAX)
-    {
+    let candidate_limit_u32 = match u32::try_from(profile.detection.candidate_limit) {
+        Ok(limit) => limit,
+        Err(_) => u32::MAX,
+    };
+    if report.overflow_count > candidate_limit_u32 {
         let qualifying = u64::from(report.candidate_count) + u64::from(report.overflow_count);
         return Some(format!(
             "The baseline flagged {} pixels, with {} beyond the {} candidate slots in the detection profile. That candidate flood is consistent with scene activity or a degenerate median, not a reviewable defect list.",
@@ -493,9 +500,10 @@ pub(super) fn hot_pixel_apply_reason(
         );
     }
     if !writes_allowed(snapshot) {
-        return Some(sensor_write_lock_reason(snapshot).unwrap_or_else(|| {
-            "Sensor writes require a ready camera with recording confirmed idle.".into()
-        }));
+        return Some(match sensor_write_lock_reason(snapshot) {
+            Some(reason) => reason,
+            None => "Sensor writes require a ready camera with recording confirmed idle.".into(),
+        });
     }
     if snapshot.pending_camera_reopen {
         return Some("Wait for the pending camera reconnect before applying a mask.".into());
@@ -646,7 +654,10 @@ pub(super) fn hot_pixel_summary_text(
         ),
     ];
     if let Some(dominant) = report.candidates.first() {
-        let share = hot_pixel_dominant_share(report).unwrap_or(0.0) * 100.0;
+        let share = match hot_pixel_dominant_share(report) {
+            Some(share) => share,
+            None => 0.0,
+        } * 100.0;
         let multiple = if report.median_rate_hz > 0.0 {
             dominant.rate_hz / report.median_rate_hz
         } else {
@@ -927,19 +938,38 @@ impl HotPixelBaselineWorkflow {
     }
 
     pub(super) fn synchronize(&mut self, snapshot: &Snapshot) -> HotPixelSyncOutcome {
-        self.profile = hot_pixel_capability_profile(snapshot).ok().or_else(|| {
-            snapshot
+        self.profile = match hot_pixel_capability_profile(snapshot) {
+            Ok(profile) => Some(profile),
+            Err(capability_error) => match snapshot
                 .hot_pixel
                 .latest_report
                 .as_ref()
-                .and_then(|report| hot_pixel_profile_for_report(report).ok())
-        });
-        let report_generation = snapshot
+                .map(hot_pixel_profile_for_report)
+            {
+                Some(Ok(profile)) => Some(profile),
+                Some(Err(report_error)) => {
+                    eprintln!(
+                        "hot-pixel profile is unavailable from camera capabilities ({capability_error}) and baseline report ({report_error})"
+                    );
+                    None
+                }
+                None => {
+                    eprintln!(
+                        "hot-pixel profile is unavailable from camera capabilities: {capability_error}"
+                    );
+                    None
+                }
+            },
+        };
+        let report_generation = match snapshot
             .hot_pixel
             .latest_report
             .as_ref()
             .map(|report| report.generation)
-            .unwrap_or(0);
+        {
+            Some(generation) => generation,
+            None => 0,
+        };
         if report_generation != self.selection_generation {
             self.selection_generation = report_generation;
             self.selection.clear();

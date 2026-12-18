@@ -6,12 +6,24 @@ use crate::{
     process_supervisor::{Phase, Snapshot, SnapshotSubscription, Supervisor},
     wait_for_owned_jobs_with_subscription,
 };
+
+fn lock_diagnostics(
+    diagnostics: &Mutex<Vec<ShutdownDiagnostic>>,
+) -> MutexGuard<'_, Vec<ShutdownDiagnostic>> {
+    match diagnostics.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("native shutdown diagnostics lock was poisoned: {poisoned}");
+            poisoned.into_inner()
+        }
+    }
+}
 use gpui::{BackgroundExecutor, Task};
 use std::{
     cell::RefCell,
     fmt::{Display, Formatter},
     rc::Rc,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, MutexGuard, mpsc},
     time::{Duration, Instant},
 };
 
@@ -186,6 +198,8 @@ impl Display for ShutdownDiagnostic {
     }
 }
 
+impl std::error::Error for ShutdownDiagnostic {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShutdownPhase {
     Idle,
@@ -352,7 +366,13 @@ struct CompletionSink {
 
 impl CompletionSink {
     fn record(&self, generation: ShutdownGeneration, result: CleanupResult) {
-        let _ = self.sender.send(RecordedCompletion { generation, result });
+        if self
+            .sender
+            .send(RecordedCompletion { generation, result })
+            .is_err()
+        {
+            eprintln!("native shutdown completion receiver was dropped");
+        }
     }
 }
 
@@ -415,10 +435,7 @@ impl ShutdownCoordinator {
 
     #[cfg(test)]
     fn diagnostics(&self) -> Vec<ShutdownDiagnostic> {
-        self.diagnostics
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        lock_diagnostics(&self.diagnostics).clone()
     }
 
     fn diagnostics_sink(&self) -> Arc<Mutex<Vec<ShutdownDiagnostic>>> {
@@ -426,17 +443,11 @@ impl ShutdownCoordinator {
     }
 
     fn record_diagnostic(&self, diagnostic: ShutdownDiagnostic) {
-        self.diagnostics
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(diagnostic);
+        lock_diagnostics(&self.diagnostics).push(diagnostic);
     }
 
     fn clear_diagnostics(&self) {
-        self.diagnostics
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        lock_diagnostics(&self.diagnostics).clear();
     }
 
     #[cfg(test)]
@@ -813,11 +824,10 @@ impl ShutdownCoordinator {
 
     #[cfg(test)]
     pub(crate) fn force_requested_for_test(&mut self, intent: ShutdownIntent) {
-        let generation = self
-            .machine
-            .last_generation()
-            .checked_next()
-            .unwrap_or(ShutdownGeneration(u64::MAX));
+        let generation = match self.machine.last_generation().checked_next() {
+            Some(generation) => generation,
+            None => ShutdownGeneration(u64::MAX),
+        };
         self.machine = ShutdownMachine::Requested {
             request: ShutdownRequest {
                 intent,
@@ -968,8 +978,10 @@ impl ShutdownCleanup {
 
     pub(crate) fn settle(&self, generation: u64, now: Instant) -> Option<ShutdownSettlement> {
         let (settlement, completion) = self.coordinator.borrow_mut().poll(generation, now)?;
-        let result =
-            completion.unwrap_or_else(|| CleanupResult::new(&self.supervisor, &self.jobs, false));
+        let result = match completion {
+            Some(completion) => completion,
+            None => CleanupResult::new(&self.supervisor, &self.jobs, false),
+        };
         self.finish(settlement.intent, &result);
         Some(settlement)
     }
@@ -1044,7 +1056,10 @@ fn reply_to_appkit(terminal: bool) -> Result<(), ShutdownDiagnostic> {
 }
 
 fn schedule_appkit_wake(delay: Duration) -> Result<(), ShutdownDiagnostic> {
-    let millis = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+    let millis = match u64::try_from(delay.as_millis()) {
+        Ok(millis) => millis,
+        Err(_) => u64::MAX,
+    };
     let status = unsafe { prophesee_appkit_schedule_termination_wake(millis) };
     if status == appkit_contract::WAKE_SCHEDULED {
         Ok(())
@@ -1058,17 +1073,19 @@ fn record_hook_diagnostic(
     result: Result<(), ShutdownDiagnostic>,
 ) {
     if let Err(diagnostic) = result {
-        sink.lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(diagnostic);
+        lock_diagnostics(sink).push(diagnostic);
     }
 }
 
 pub(crate) fn wake_termination_hook() {
     let pending = HOOK.with(|slot| {
-        let slot = slot.borrow();
+        let Ok(slot) = slot.try_borrow() else {
+            return None;
+        };
         let hook = slot.as_ref()?;
-        let coordinator = hook.cleanup.coordinator().borrow();
+        let Ok(coordinator) = hook.cleanup.coordinator().try_borrow() else {
+            return None;
+        };
         if !coordinator.appkit_reply_pending() {
             return None;
         }
@@ -1135,7 +1152,7 @@ impl Hook {
         match phase {
             ShutdownPhase::Approved { .. } => return TerminationDecision::Approve,
             ShutdownPhase::Waiting { deadline, .. } if now >= deadline => {
-                let _ = self.cleanup.expire(now);
+                drop(self.cleanup.expire(now));
                 let coordinator = self.cleanup.coordinator().borrow();
                 let pending = coordinator.appkit_reply_pending();
                 let sink = coordinator.diagnostics_sink();
@@ -1211,7 +1228,7 @@ impl Hook {
             .coordinator()
             .borrow()
             .appkit_reply_generation()?;
-        let _ = self.cleanup.settle(generation, Instant::now());
+        drop(self.cleanup.settle(generation, Instant::now()));
         let mut coordinator = self.cleanup.coordinator().borrow_mut();
         if let Some(terminal) = coordinator.take_appkit_terminal(generation) {
             return Some(terminal);
@@ -1238,8 +1255,10 @@ impl Hook {
 
 extern "C" fn termination_request() -> i32 {
     HOOK.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return TerminationDecision::Cancel.code();
+        };
+        slot.as_mut()
             .map_or(TerminationDecision::Cancel, Hook::request)
             .code()
     })
@@ -1247,7 +1266,10 @@ extern "C" fn termination_request() -> i32 {
 
 extern "C" fn termination_wake() {
     let action = HOOK.with(|slot| {
-        slot.borrow_mut().as_mut().and_then(|hook| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return None;
+        };
+        slot.as_mut().and_then(|hook| {
             hook.wake().map(|terminal| {
                 let sink = hook.cleanup.coordinator().borrow().diagnostics_sink();
                 (hook.reply.clone(), terminal, sink)

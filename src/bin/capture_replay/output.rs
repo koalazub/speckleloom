@@ -67,9 +67,13 @@ impl OutputShared {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, OutputState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                eprintln!("replay output state lock was poisoned: {poisoned}");
+                poisoned.into_inner()
+            }
+        }
     }
 
     fn core_time(&self, instant: Instant) -> ReplayTime {
@@ -95,10 +99,13 @@ impl OutputShared {
             if state.queue.is_closed() {
                 return None;
             }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = match self.changed.wait(state) {
+                Ok(state) => state,
+                Err(poisoned) => {
+                    eprintln!("replay output state wait lock was poisoned: {poisoned}");
+                    poisoned.into_inner()
+                }
+            };
         }
     }
 }
@@ -236,7 +243,13 @@ fn write_fd_packet(
         if Instant::now() >= deadline {
             return Err(stalled_output());
         }
-        let written = match crate::unix_lifecycle::write_descriptor(fd, &packet[offset..]) {
+        let remaining = packet.get(offset..).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "protocol output byte offset is out of range",
+            )
+        })?;
+        let written = match crate::unix_lifecycle::write_descriptor(fd, remaining) {
             Ok(written) => written,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -365,7 +378,7 @@ mod tests {
     }
 
     fn full_pipe() -> (OwnedFd, OwnedFd) {
-        let (reader, writer) = crate::unix_lifecycle::pipe_pair().unwrap();
+        let (reader, writer) = crate::unix_lifecycle::pipe_pair().expect("replay output test operation");
         crate::unix_lifecycle::set_nonblocking(
             writer.as_raw_fd(),
             crate::unix_lifecycle::NonBlocking::Enabled,
@@ -517,7 +530,7 @@ mod tests {
 
     #[test]
     fn descriptor_writer_preserves_large_packet_across_partial_writes() {
-        let (reader, writer) = crate::unix_lifecycle::pipe_pair().unwrap();
+        let (reader, writer) = crate::unix_lifecycle::pipe_pair().expect("replay output test operation");
         let expected = (0..256 * 1024)
             .map(|index| u8::try_from(index % 251).expect("pattern byte"))
             .collect::<Vec<_>>();

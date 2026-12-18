@@ -101,7 +101,13 @@ fn core_control_event(event: ControlEvent) -> ReplayControlEvent {
 impl ReplayPort for WorkerPorts<'_> {
     fn canonicalize_path(&mut self, path: &str) -> PathBuf {
         let requested = Path::new(path);
-        std::fs::canonicalize(requested).unwrap_or_else(|_| requested.to_path_buf())
+        match std::fs::canonicalize(requested) {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("could not canonicalize replay path {path}: {error}");
+                requested.to_path_buf()
+            }
+        }
     }
 
     fn read_batch(&mut self, batch: &mut ReplayBatch) -> Result<bool, String> {
@@ -157,7 +163,16 @@ impl ReplayPort for WorkerPorts<'_> {
         let reader = NativeReplayReader::open(Path::new(requested_path))
             .map_err(|error| error.to_string())?;
         let info = reader.info();
-        let source_path = std::fs::canonicalize(&info.path).unwrap_or_else(|_| info.path.clone());
+        let source_path = match std::fs::canonicalize(&info.path) {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!(
+                    "could not canonicalize relocated replay source {}: {error}",
+                    info.path.display()
+                );
+                info.path.clone()
+            }
+        };
         let source_label = source_path.to_string_lossy().into_owned();
         let probe = ReplayRelocationProbe {
             token: 1,

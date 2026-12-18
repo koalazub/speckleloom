@@ -105,7 +105,7 @@ mod tests {
             first.file_name().and_then(|name| name.to_str()),
             Some("capture-7-000000000-42-0")
         );
-        assert_eq!(first.parent().unwrap(), Path::new("events"));
+        assert_eq!(first.parent().expect("recording policy test operation"), Path::new("events"));
     }
 
     #[test]

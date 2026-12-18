@@ -614,7 +614,7 @@ impl Supervisor {
         if self
             .control
             .lock()
-            .map_err(|_| "capture control is busy".to_owned())?
+            .map_err(|error| format!("capture control is unavailable: {error}"))?
             .is_none()
         {
             return Err("capture is not active".into());
@@ -1396,13 +1396,13 @@ mod tests {
         assert!(plan.preparation_step_enabled(PreparationStep::CalibrateHotPixels));
         tracker
             .complete(PreparationStep::CalibrateHotPixels)
-            .unwrap();
+            .expect("recording preparation test operation");
         assert_eq!(tracker.next_step(), Some(PreparationStep::DarkenDisplays));
         assert!(plan.preparation_step_enabled(PreparationStep::DarkenDisplays));
-        tracker.complete(PreparationStep::DarkenDisplays).unwrap();
+        tracker.complete(PreparationStep::DarkenDisplays).expect("recording preparation test operation");
         assert_eq!(tracker.next_step(), Some(PreparationStep::ArmBench));
         assert!(plan.preparation_step_enabled(PreparationStep::ArmBench));
-        tracker.complete(PreparationStep::ArmBench).unwrap();
+        tracker.complete(PreparationStep::ArmBench).expect("recording preparation test operation");
         assert!(tracker.is_ready());
         let empty = RecordingPreparationPlan {
             calibrate_hot_pixels: false,

@@ -1281,6 +1281,16 @@ impl CommandState {
         result
     }
 
+    fn run_service_best_effort(&mut self, input: ServiceInput) {
+        let result = self.run_service(input);
+        if let Some(rejection) = result.rejection {
+            eprintln!(
+                "command state service update rejected ({}): {rejection:?}",
+                rejection.category()
+            );
+        }
+    }
+
     fn sync_recording_context_from_service(&mut self) {
         let frozen = self.service.state_view().frozen_context;
         if let Some(core) = self.session.core_mut() {
@@ -1357,7 +1367,7 @@ impl CommandState {
             return;
         }
         self.last_core_settings = settings.clone();
-        let _ = self.run_service(ServiceInput::LoadSettings {
+        self.run_service_best_effort(ServiceInput::LoadSettings {
             settings: Box::new(settings),
             recovered_corrupt: false,
         });
@@ -1368,11 +1378,11 @@ impl CommandState {
     }
 
     pub(crate) fn observe_source(&mut self, source: ServiceSource) {
-        let _ = self.run_service(ServiceInput::ObserveSource { source });
+        self.run_service_best_effort(ServiceInput::ObserveSource { source });
     }
 
     pub(crate) fn observe_hardware(&mut self, observation: HardwareObservation) {
-        let _ = self.run_service(ServiceInput::ObserveHardware { observation });
+        self.run_service_best_effort(ServiceInput::ObserveHardware { observation });
     }
 
     pub(crate) fn observe_destination(&mut self, destination: Option<String>) {
@@ -1385,7 +1395,7 @@ impl CommandState {
         if self.last_destination.is_none() {
             self.last_destination = Some(destination);
             self.destination_revision = 1;
-            let _ = self.run_service(ServiceInput::ObserveDestination {
+            self.run_service_best_effort(ServiceInput::ObserveDestination {
                 revision: self.destination_revision,
             });
             return;
@@ -1396,7 +1406,7 @@ impl CommandState {
         self.last_destination = Some(destination);
         self.destination_revision = self.destination_revision.wrapping_add(1).max(1);
         let revision = self.destination_revision;
-        let _ = self.run_service(ServiceInput::ObserveDestination { revision });
+        self.run_service_best_effort(ServiceInput::ObserveDestination { revision });
     }
 
     #[cfg(test)]
@@ -1428,7 +1438,7 @@ impl CommandState {
     }
 
     fn complete_all_preparation(&mut self) {
-        let _ = self.run_service(ServiceInput::PreparationRetry);
+        self.run_service_best_effort(ServiceInput::PreparationRetry);
         loop {
             let next = self.service.preparation().next_step();
             let Some(step) = next else {
@@ -1442,7 +1452,7 @@ impl CommandState {
     }
 
     pub(crate) fn retry_preparation(&mut self) {
-        let _ = self.run_service(ServiceInput::PreparationRetry);
+        self.run_service_best_effort(ServiceInput::PreparationRetry);
     }
 
     pub(crate) fn complete_preparation_ready(&mut self) {
@@ -1461,7 +1471,7 @@ impl CommandState {
                 self.last_preparation_stage,
                 Some(RecordingPreparationStage::Failed | RecordingPreparationStage::Cancelled)
             ) {
-                let _ = self.run_service(ServiceInput::PreparationRetry);
+                self.run_service_best_effort(ServiceInput::PreparationRetry);
             }
             self.last_preparation_stage = Some(stage);
             return;
@@ -1487,7 +1497,7 @@ impl CommandState {
                     | RecordingPreparationStage::Cancelled => None,
                 };
                 if let Some(step) = step {
-                    let _ = self.run_service(ServiceInput::PreparationRetry);
+                    self.run_service_best_effort(ServiceInput::PreparationRetry);
                     loop {
                         let next = self.service.preparation().next_step();
                         match next {
@@ -1499,7 +1509,7 @@ impl CommandState {
                                 }
                             }
                             Some(_) => {
-                                let _ = self.run_service(ServiceInput::PreparationFailed {
+                                self.run_service_best_effort(ServiceInput::PreparationFailed {
                                     step,
                                     reason: message.clone(),
                                 });
@@ -1518,7 +1528,7 @@ impl CommandState {
     }
 
     pub fn begin_source(&mut self, source: Source) {
-        let _ = self.service.handle(ServiceInput::ResetSession);
+        self.run_service_best_effort(ServiceInput::ResetSession);
         self.service_tickets.clear();
         self.last_preparation_stage = None;
         self.session = WorkerSession::Starting {
@@ -1740,7 +1750,7 @@ impl CommandState {
             CommandStatus::Clear | CommandStatus::Critical(_) => None,
         };
         if let Some(notice) = published {
-            let _ = self.service.handle(ServiceInput::PublishNotice {
+            self.run_service_best_effort(ServiceInput::PublishNotice {
                 notice,
                 surface: NoticeSurface::Toolbar,
             });
@@ -1754,7 +1764,7 @@ impl CommandState {
             NoticeCode::SessionRejected,
             message,
         );
-        let _ = self.service.handle(ServiceInput::PublishNotice {
+        self.run_service_best_effort(ServiceInput::PublishNotice {
             notice,
             surface: NoticeSurface::Diagnostics,
         });
@@ -1807,7 +1817,7 @@ impl CommandState {
 
     pub fn reject_preview(&mut self, error: &str) {
         if let Some(ticket) = self.service_tickets.preview.take() {
-            let _ = self.run_service(ServiceInput::RejectCommand {
+            self.run_service_best_effort(ServiceInput::RejectCommand {
                 generation: ticket.generation,
                 sequence: ticket.sequence,
                 reason: error.to_owned(),
@@ -1915,7 +1925,7 @@ impl CommandState {
 
     pub fn reject_recording(&mut self, error: &str) {
         if let Some(ticket) = self.service_tickets.recording.take() {
-            let _ = self.run_service(ServiceInput::RejectCommand {
+            self.run_service_best_effort(ServiceInput::RejectCommand {
                 generation: ticket.generation,
                 sequence: ticket.sequence,
                 reason: error.to_owned(),
@@ -1981,7 +1991,7 @@ impl CommandState {
 
     pub fn reject_rerun(&mut self, error: &str) {
         if let Some(ticket) = self.service_tickets.rerun.take() {
-            let _ = self.run_service(ServiceInput::RejectCommand {
+            self.run_service_best_effort(ServiceInput::RejectCommand {
                 generation: ticket.generation,
                 sequence: ticket.sequence,
                 reason: error.to_owned(),
@@ -2014,7 +2024,7 @@ impl CommandState {
         match failure.command {
             UiCommand::PausePreview | UiCommand::ResumePreview => {
                 if let Some(ticket) = self.service_tickets.preview.take() {
-                    let _ = self.run_service(ServiceInput::RejectCommand {
+                    self.run_service_best_effort(ServiceInput::RejectCommand {
                         generation: ticket.generation,
                         sequence: ticket.sequence,
                         reason,
@@ -2023,7 +2033,7 @@ impl CommandState {
             }
             UiCommand::StartRecording | UiCommand::StopRecording => {
                 if let Some(ticket) = self.service_tickets.recording.take() {
-                    let _ = self.run_service(ServiceInput::RejectCommand {
+                    self.run_service_best_effort(ServiceInput::RejectCommand {
                         generation: ticket.generation,
                         sequence: ticket.sequence,
                         reason,
@@ -2032,7 +2042,7 @@ impl CommandState {
             }
             UiCommand::EnableRerun | UiCommand::DisableRerun => {
                 if let Some(ticket) = self.service_tickets.rerun.take() {
-                    let _ = self.run_service(ServiceInput::RejectCommand {
+                    self.run_service_best_effort(ServiceInput::RejectCommand {
                         generation: ticket.generation,
                         sequence: ticket.sequence,
                         reason,
@@ -2088,7 +2098,7 @@ impl CommandState {
         match ticket.command {
             ServiceCommand::StartRecording => match diagnostics.phase {
                 Some(RecordingPhase::Recording) => {
-                    let _ = self.run_service(ServiceInput::ConfirmCommand {
+                    self.run_service_best_effort(ServiceInput::ConfirmCommand {
                         generation: ticket.generation,
                         sequence: ticket.sequence,
                     });
@@ -2098,7 +2108,7 @@ impl CommandState {
                         .error
                         .clone()
                         .unwrap_or_else(|| "worker rejected recording start".to_owned());
-                    let _ = self.run_service(ServiceInput::RejectCommand {
+                    self.run_service_best_effort(ServiceInput::RejectCommand {
                         generation: ticket.generation,
                         sequence: ticket.sequence,
                         reason,
@@ -2107,7 +2117,7 @@ impl CommandState {
             },
             ServiceCommand::StopRecording => match diagnostics.phase {
                 Some(RecordingPhase::Completed | RecordingPhase::Idle) if diagnostics.finalized => {
-                    let _ = self.run_service(ServiceInput::ConfirmCommand {
+                    self.run_service_best_effort(ServiceInput::ConfirmCommand {
                         generation: ticket.generation,
                         sequence: ticket.sequence,
                     });
@@ -2117,7 +2127,7 @@ impl CommandState {
                         .error
                         .clone()
                         .unwrap_or_else(|| "worker rejected recording stop".to_owned());
-                    let _ = self.run_service(ServiceInput::RejectCommand {
+                    self.run_service_best_effort(ServiceInput::RejectCommand {
                         generation: ticket.generation,
                         sequence: ticket.sequence,
                         reason,
@@ -2228,7 +2238,7 @@ impl CommandState {
             && let Some(path) = recording_diagnostics.path.as_deref()
             && let Ok(destination) = app_service_core::RecordingDestination::new(path)
         {
-            let _ = self.run_service(ServiceInput::ObserveRecordingActive { destination });
+            self.run_service_best_effort(ServiceInput::ObserveRecordingActive { destination });
         }
         self.sync_recording_context();
 
@@ -2257,7 +2267,7 @@ impl CommandState {
             && preview_acknowledged
             && let Some(ticket) = self.service_tickets.preview.take()
         {
-            let _ = self.run_service(ServiceInput::ConfirmCommand {
+            self.run_service_best_effort(ServiceInput::ConfirmCommand {
                 generation: ticket.generation,
                 sequence: ticket.sequence,
             });
@@ -2285,7 +2295,7 @@ impl CommandState {
                 && !rerun_pending_after
                 && let Some(ticket) = self.service_tickets.rerun.take()
             {
-                let _ = self.run_service(ServiceInput::ConfirmCommand {
+                self.run_service_best_effort(ServiceInput::ConfirmCommand {
                     generation: ticket.generation,
                     sequence: ticket.sequence,
                 });
@@ -2488,7 +2498,7 @@ mod tests {
             capture_protocol::wire::RecordingPhase::Idle,
             false,
         );
-        value.diagnostics.as_mut().unwrap().visualization.phase = Some(phase);
+        value.diagnostics.as_mut().expect("command state test operation").visualization.phase = Some(phase);
         value
     }
 
@@ -2502,7 +2512,7 @@ mod tests {
             state.rerun_command_target(),
             Some((UiCommand::EnableRerun, true))
         );
-        state.request_rerun(true).unwrap();
+        state.request_rerun(true).expect("command state test operation");
         assert!(!state.rerun_action_available());
         state.reconcile(&rerun_snapshot(61, VisualizationPhase::Connecting));
         assert!(!state.rerun_pending());
@@ -2511,7 +2521,7 @@ mod tests {
             state.rerun_command_target(),
             Some((UiCommand::DisableRerun, false))
         );
-        state.request_rerun(false).unwrap();
+        state.request_rerun(false).expect("command state test operation");
         state.reconcile(&rerun_snapshot(61, VisualizationPhase::Disabled));
         assert!(!state.rerun_pending());
         assert_eq!(
@@ -2530,7 +2540,7 @@ mod tests {
         use capture_protocol::{UiCommand, wire::VisualizationPhase};
         let mut state = CommandState::default();
         let mut failed = rerun_snapshot(62, VisualizationPhase::Failed);
-        failed.diagnostics.as_mut().unwrap().visualization.error =
+        failed.diagnostics.as_mut().expect("command state test operation").visualization.error =
             Some("viewer unavailable".into());
         state.reconcile(&failed);
         assert!(state.has_error());
@@ -2538,7 +2548,7 @@ mod tests {
             state.rerun_command_target(),
             Some((UiCommand::EnableRerun, true))
         );
-        state.request_rerun(true).unwrap();
+        state.request_rerun(true).expect("command state test operation");
         state.reconcile(&rerun_snapshot(61, VisualizationPhase::Connecting));
         assert!(state.rerun_pending());
         assert!(!state.rerun_action_available());
@@ -2556,7 +2566,7 @@ mod tests {
         use capture_protocol::wire::{RecordingPhase, VisualizationPhase};
         let mut state = CommandState::default();
         state.reconcile(&rerun_snapshot(63, VisualizationPhase::Disabled));
-        state.request_rerun(true).unwrap();
+        state.request_rerun(true).expect("command state test operation");
         assert!(state.rerun_pending());
         assert!(!state.recording_pending());
         assert_eq!(state.recording_phase(), Some(RecordingPhase::Idle));
@@ -2575,13 +2585,13 @@ mod tests {
         let snapshot = snapshot(41, capture_protocol::wire::RecordingPhase::Idle, false);
         state.reconcile(&snapshot);
         assert_eq!(state.preview_paused(), Some(false));
-        state.request_preview(true).unwrap();
+        state.request_preview(true).expect("command state test operation");
         assert!(state.preview_pending());
         assert_eq!(state.preview_paused(), Some(false));
         state.reject_preview("capture command queue is full");
         assert!(!state.preview_pending());
         assert_eq!(state.preview_paused(), Some(false));
-        assert!(state.message().unwrap().contains("rejected"));
+        assert!(state.message().expect("command state test operation").contains("rejected"));
         assert!(state.has_error());
     }
 
@@ -2591,7 +2601,7 @@ mod tests {
         let mut state = CommandState::default();
         state.reconcile(&snapshot(45, RecordingPhase::Idle, false));
 
-        state.request_preview(true).unwrap();
+        state.request_preview(true).expect("command state test operation");
         assert_eq!(
             state.request_preview(false),
             Err(CommandTransitionError::AlreadyPending)
@@ -2605,7 +2615,7 @@ mod tests {
 
         state
             .request_recording_start("/scratch/one.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         assert_eq!(
             state.request_recording_start("/scratch/two.mcap".into()),
             Err(CommandTransitionError::AlreadyPending)
@@ -2640,7 +2650,7 @@ mod tests {
         );
         state
             .request_recording_stop("/scratch/active.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         assert!(state.recording_pending());
     }
 
@@ -2653,7 +2663,7 @@ mod tests {
             state.request_rerun(false),
             Err(CommandTransitionError::InvalidPhase)
         );
-        state.request_rerun(true).unwrap();
+        state.request_rerun(true).expect("command state test operation");
         assert_eq!(
             state.request_rerun(true),
             Err(CommandTransitionError::AlreadyPending)
@@ -2667,7 +2677,7 @@ mod tests {
             state.request_rerun(true),
             Err(CommandTransitionError::InvalidPhase)
         );
-        state.request_rerun(false).unwrap();
+        state.request_rerun(false).expect("command state test operation");
         assert!(state.rerun_pending());
     }
 
@@ -2710,7 +2720,7 @@ mod tests {
             capture_protocol::wire::RecordingPhase::Recording,
             true,
         ));
-        state.request_preview(false).unwrap();
+        state.request_preview(false).expect("command state test operation");
         state.begin_source(Source::Synthetic);
         state.reconcile(&snapshot(
             1,
@@ -2743,14 +2753,14 @@ mod tests {
         ));
         state
             .request_recording_stop("/scratch/current.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let mut unrelated = snapshot(44, capture_protocol::wire::RecordingPhase::Completed, true);
-        unrelated.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/old.mcap".into());
+        unrelated.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/old.mcap".into());
         state.reconcile(&unrelated);
         assert!(state.recording_pending());
-        assert!(!state.message().unwrap().contains("finalized:"));
+        assert!(!state.message().expect("command state test operation").contains("finalized:"));
         let mut current = snapshot(44, capture_protocol::wire::RecordingPhase::Completed, true);
-        current.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/current.mcap".into());
+        current.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/current.mcap".into());
         state.reconcile(&current);
         assert!(!state.recording_pending());
         assert_eq!(
@@ -2769,12 +2779,12 @@ mod tests {
         ));
         state
             .request_recording_start("/scratch/active.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let mut failed = snapshot(52, capture_protocol::wire::RecordingPhase::Failed, false);
-        failed.diagnostics.as_mut().unwrap().recording.error = Some("disk write failed".into());
+        failed.diagnostics.as_mut().expect("command state test operation").recording.error = Some("disk write failed".into());
         state.reconcile(&failed);
         assert!(!state.recording_pending());
-        assert!(state.message().unwrap().contains("disk write failed"));
+        assert!(state.message().expect("command state test operation").contains("disk write failed"));
         assert!(state.has_error());
         assert!(!state.recording_can_start());
         state.reconcile(&snapshot(
@@ -2782,7 +2792,7 @@ mod tests {
             capture_protocol::wire::RecordingPhase::Idle,
             false,
         ));
-        assert!(state.message().unwrap().contains("disk write failed"));
+        assert!(state.message().expect("command state test operation").contains("disk write failed"));
     }
 
     #[test]
@@ -2805,30 +2815,30 @@ mod tests {
     fn explicit_idle_start_rejection_clears_only_the_matching_pending_start() {
         use capture_protocol::wire::{RecordingPhase, VisualizationPhase};
         let mut current = snapshot(91, RecordingPhase::Idle, false);
-        current.diagnostics.as_mut().unwrap().visualization.phase =
+        current.diagnostics.as_mut().expect("command state test operation").visualization.phase =
             Some(VisualizationPhase::Connected);
         current
             .diagnostics
             .as_mut()
-            .unwrap()
+            .expect("command state test operation")
             .acquisition
             .sensor_clock_us = Some(987_654);
         let mut state = CommandState::default();
         state.reconcile(&current);
         state
             .request_recording_start("/scratch/active.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         state.reconcile(&current);
         assert!(state.recording_pending());
 
         let mut rejected = current.clone();
-        let recording = &mut rejected.diagnostics.as_mut().unwrap().recording;
+        let recording = &mut rejected.diagnostics.as_mut().expect("command state test operation").recording;
         recording.path = Some("/scratch/other.mcap".into());
         recording.error = Some("live sensor update has no hardware-completion barrier".into());
         state.reconcile(&rejected);
         assert!(state.recording_pending());
-        rejected.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/active.mcap".into());
-        rejected.diagnostics.as_mut().unwrap().diagnostic_sequence += 1;
+        rejected.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/active.mcap".into());
+        rejected.diagnostics.as_mut().expect("command state test operation").diagnostic_sequence += 1;
         state.reconcile(&rejected);
         assert!(!state.recording_pending());
         assert!(state.recording_can_start());
@@ -2840,15 +2850,15 @@ mod tests {
         assert!(
             state
                 .message()
-                .unwrap()
+                .expect("command state test operation")
                 .contains("no hardware-completion barrier")
         );
-        assert!(!state.message().unwrap().contains("finalized"));
+        assert!(!state.message().expect("command state test operation").contains("finalized"));
         assert_eq!(
             rejected
                 .diagnostics
                 .as_ref()
-                .unwrap()
+                .expect("command state test operation")
                 .acquisition
                 .sensor_clock_us,
             Some(987_654)
@@ -2862,7 +2872,7 @@ mod tests {
         use capture_protocol::wire::{RecordingPhase, VisualizationPhase};
         let mut state = CommandState::default();
         state.reconcile(&snapshot(120, RecordingPhase::Idle, false));
-        state.request_preview(true).unwrap();
+        state.request_preview(true).expect("command state test operation");
         let baseline = state
             .diagnostic_sequence()
             .expect("accepted diagnostics tag");
@@ -2870,7 +2880,7 @@ mod tests {
         stale_preview
             .diagnostics
             .as_mut()
-            .unwrap()
+            .expect("command state test operation")
             .diagnostic_sequence = baseline;
         state.reconcile(&stale_preview);
         assert!(state.preview_pending());
@@ -2879,7 +2889,7 @@ mod tests {
         stale_generation
             .diagnostics
             .as_mut()
-            .unwrap()
+            .expect("command state test operation")
             .diagnostic_sequence = baseline + 1;
         state.reconcile(&stale_generation);
         assert!(state.preview_pending());
@@ -2890,14 +2900,14 @@ mod tests {
 
         state
             .request_recording_start("/scratch/next.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let mut stale_recording = snapshot(120, RecordingPhase::Recording, false);
-        stale_recording.diagnostics.as_mut().unwrap().recording.path =
+        stale_recording.diagnostics.as_mut().expect("command state test operation").recording.path =
             Some("/scratch/next.mcap".into());
         stale_recording
             .diagnostics
             .as_mut()
-            .unwrap()
+            .expect("command state test operation")
             .diagnostic_sequence = state
             .diagnostic_sequence()
             .expect("accepted diagnostics tag");
@@ -2905,23 +2915,23 @@ mod tests {
         assert!(state.recording_pending());
         assert_eq!(state.recording_phase(), Some(RecordingPhase::Idle));
         let mut started = snapshot(120, RecordingPhase::Recording, false);
-        started.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/next.mcap".into());
+        started.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/next.mcap".into());
         state.reconcile(&started);
         assert!(!state.recording_pending());
         assert_eq!(state.recording_active(), Some(true));
 
-        state.request_rerun(true).unwrap();
+        state.request_rerun(true).expect("command state test operation");
         let mut stale_rerun = snapshot(120, RecordingPhase::Recording, false);
         stale_rerun
             .diagnostics
             .as_mut()
-            .unwrap()
+            .expect("command state test operation")
             .visualization
             .phase = Some(VisualizationPhase::Connected);
         stale_rerun
             .diagnostics
             .as_mut()
-            .unwrap()
+            .expect("command state test operation")
             .diagnostic_sequence = state
             .diagnostic_sequence()
             .expect("accepted diagnostics tag");
@@ -2938,10 +2948,10 @@ mod tests {
         state.reconcile(&snapshot(130, RecordingPhase::Idle, false));
         state
             .request_recording_start("/scratch/rejected.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let mut rejected = snapshot(130, RecordingPhase::Failed, false);
         {
-            let recording = &mut rejected.diagnostics.as_mut().unwrap().recording;
+            let recording = &mut rejected.diagnostics.as_mut().expect("command state test operation").recording;
             recording.path = Some("/scratch/rejected.mcap".into());
             recording.outcome = RecordingOutcome::Rejected;
             recording.error = Some("destination is not writable".into());
@@ -2955,10 +2965,10 @@ mod tests {
 
         state
             .request_recording_start("/scratch/retry.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let mut incomplete = snapshot(130, RecordingPhase::Failed, false);
         {
-            let recording = &mut incomplete.diagnostics.as_mut().unwrap().recording;
+            let recording = &mut incomplete.diagnostics.as_mut().expect("command state test operation").recording;
             recording.path = Some("/scratch/retry.mcap".into());
             recording.outcome = RecordingOutcome::FailedIncomplete;
             recording.error = Some("writer failed after admission".into());
@@ -3007,7 +3017,7 @@ mod tests {
                 },
                 Some(Source::Synthetic),
             )
-            .unwrap();
+            .expect("command state test operation");
         let mut command_state = CommandState::default();
         let mut snapshot = wait_for_snapshot(
             &supervisor,
@@ -3030,8 +3040,8 @@ mod tests {
 
         supervisor
             .command(UiCommand::PausePreview, String::new(), 0)
-            .unwrap();
-        command_state.request_preview(true).unwrap();
+            .expect("command state test operation");
+        command_state.request_preview(true).expect("command state test operation");
         snapshot = wait_for_snapshot(
             &supervisor,
             &subscription,
@@ -3052,8 +3062,8 @@ mod tests {
 
         supervisor
             .command(UiCommand::ResumePreview, String::new(), 0)
-            .unwrap();
-        command_state.request_preview(false).unwrap();
+            .expect("command state test operation");
+        command_state.request_preview(false).expect("command state test operation");
         snapshot = wait_for_snapshot(
             &supervisor,
             &subscription,
@@ -3075,7 +3085,7 @@ mod tests {
             .unwrap_or_else(std::env::temp_dir);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .expect("command state test operation")
             .as_nanos();
         let output = scratch.join(format!(
             "capture-command-state-{}-{nonce}.mcap",
@@ -3084,10 +3094,10 @@ mod tests {
         let output_text = output.display().to_string();
         supervisor
             .command(UiCommand::StartRecording, output_text.clone(), 50)
-            .unwrap();
+            .expect("command state test operation");
         command_state
             .request_recording_start(output_text.clone())
-            .unwrap();
+            .expect("command state test operation");
         snapshot = wait_for_snapshot(
             &supervisor,
             &subscription,
@@ -3109,10 +3119,10 @@ mod tests {
 
         supervisor
             .command(UiCommand::StopRecording, String::new(), 0)
-            .unwrap();
+            .expect("command state test operation");
         command_state
             .request_recording_stop(output_text.clone())
-            .unwrap();
+            .expect("command state test operation");
         snapshot = wait_for_snapshot(
             &supervisor,
             &subscription,
@@ -3137,7 +3147,7 @@ mod tests {
         assert!(
             command_state
                 .message()
-                .unwrap()
+                .expect("command state test operation")
                 .contains(&format!("Recording saved: {output_text}")),
             "unexpected command state message: {:?}",
             command_state.message()
@@ -3148,7 +3158,7 @@ mod tests {
         let error = inactive_supervisor
             .command(UiCommand::PausePreview, String::new(), 0)
             .unwrap_err();
-        command_state.request_preview(true).unwrap();
+        command_state.request_preview(true).expect("command state test operation");
         command_state.reject_preview(&error);
         assert_eq!(command_state.preview_paused(), Some(false));
         assert!(!command_state.preview_pending());
@@ -3311,24 +3321,24 @@ mod tests {
         state.reconcile(&snapshot(71, RecordingPhase::Idle, false));
         state
             .request_recording_start("/scratch/trial.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let mut starting = snapshot(71, RecordingPhase::Recording, false);
-        starting.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/trial.evt3".into());
+        starting.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/trial.evt3".into());
         state.reconcile(&starting);
         assert!(!state.recording_pending());
         assert_eq!(state.recording_phase(), Some(RecordingPhase::Recording));
         assert!(
-            state.message().unwrap().contains("Recording to"),
+            state.message().expect("command state test operation").contains("Recording to"),
             "{:?}",
             state.message()
         );
 
         state
             .request_recording_stop("/scratch/trial.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let mut completed = snapshot(71, RecordingPhase::Completed, false);
         {
-            let recording = &mut completed.diagnostics.as_mut().unwrap().recording;
+            let recording = &mut completed.diagnostics.as_mut().expect("command state test operation").recording;
             recording.path = Some("/scratch/trial.evt3".into());
             recording.finalized = true;
             recording.outcome = RecordingOutcome::Completed;
@@ -3340,7 +3350,7 @@ mod tests {
         assert!(
             state
                 .message()
-                .unwrap()
+                .expect("command state test operation")
                 .contains("Derived MCAP unavailable")
         );
     }
@@ -3393,8 +3403,8 @@ mod tests {
         use capture_protocol::wire::RecordingPhase;
         let mut state = CommandState::default();
         state.reconcile(&snapshot(65, RecordingPhase::Idle, false));
-        state.request_preview(true).unwrap();
-        state.request_rerun(true).unwrap();
+        state.request_preview(true).expect("command state test operation");
+        state.request_rerun(true).expect("command state test operation");
 
         let preview_failure = ControlDeliveryFailure {
             command: UiCommand::PausePreview,
@@ -3410,7 +3420,7 @@ mod tests {
         assert!(
             state
                 .message()
-                .unwrap()
+                .expect("command state test operation")
                 .contains("Pause preview command failed: the worker control pipe is closed")
         );
 
@@ -3423,7 +3433,7 @@ mod tests {
         assert!(
             state
                 .message()
-                .unwrap()
+                .expect("command state test operation")
                 .contains("Open in Rerun command failed: the worker control pipe timed out")
         );
     }
@@ -3476,7 +3486,7 @@ mod tests {
         ));
         preview
             .request_recording_start("/scratch/trial.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         assert_eq!(preview.notice_severity(), Some(NoticeSeverity::Progress));
         assert!(preview.problem().is_none());
         preview.reject_preview("worker busy");
@@ -3534,7 +3544,7 @@ mod tests {
         state.begin_source(capture_protocol::Source::Synthetic);
         let mut live = snapshot(74, RecordingPhase::Recording, false);
         {
-            let recording = &mut live.diagnostics.as_mut().unwrap().recording;
+            let recording = &mut live.diagnostics.as_mut().expect("command state test operation").recording;
             recording.path = Some("/scratch/live.mcap".into());
             recording.error = Some("derived event MCAP: live MCAP write failed".into());
             recording.error_category = Some("recording_submit".into());
@@ -3559,7 +3569,7 @@ mod tests {
         raw.begin_source(capture_protocol::Source::Synthetic);
         let mut failed = snapshot(75, RecordingPhase::Failed, false);
         {
-            let recording = &mut failed.diagnostics.as_mut().unwrap().recording;
+            let recording = &mut failed.diagnostics.as_mut().expect("command state test operation").recording;
             recording.path = Some("/scratch/live.mcap".into());
             recording.outcome = RecordingOutcome::FailedIncomplete;
             recording.error = Some("raw finalize failed".into());
@@ -3595,7 +3605,7 @@ mod tests {
         state.observe_destination(Some("/scratch/one.mcap".into()));
         state
             .request_recording_start("/scratch/one.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let frozen = state
             .session
             .core()
@@ -3623,7 +3633,7 @@ mod tests {
             CoreRecordingPhase::Failed(RecordingFailure::Invalidated { .. })
         ));
         let mut stale = snapshot(81, RecordingPhase::Recording, false);
-        stale.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/one.mcap".into());
+        stale.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/one.mcap".into());
         state.reconcile(&stale);
         assert!(
             state
@@ -3640,7 +3650,7 @@ mod tests {
         state.observe_destination(Some("/scratch/two.mcap".into()));
         state
             .request_recording_start("/scratch/two.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let frozen = state
             .session
             .core()
@@ -3666,7 +3676,7 @@ mod tests {
         state.observe_destination(Some("/scratch/three.mcap".into()));
         state
             .request_recording_start("/scratch/three.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let frozen = state
             .session
             .core()
@@ -3677,7 +3687,7 @@ mod tests {
         assert_eq!(frozen.settings_revision(), 2);
         assert_eq!(frozen.destination_revision(), 3);
         let mut confirmed = snapshot(81, RecordingPhase::Recording, false);
-        confirmed.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/three.mcap".into());
+        confirmed.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/three.mcap".into());
         state.reconcile(&confirmed);
         assert!(!state.recording_pending());
         assert!(state.service_state().frozen_context.is_some());
@@ -3720,7 +3730,7 @@ mod tests {
         );
         state
             .request_recording_start("/scratch/trial.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         let frozen = state
             .session
             .core()
@@ -3744,7 +3754,7 @@ mod tests {
             Some(InvalidationCause::SettingsChanged)
         );
         let mut recording = snapshot(71, RecordingPhase::Recording, false);
-        recording.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/trial.mcap".into());
+        recording.diagnostics.as_mut().expect("command state test operation").recording.path = Some("/scratch/trial.mcap".into());
         state.reconcile(&recording);
         assert!(!state.recording_pending());
         assert_eq!(
@@ -3775,7 +3785,7 @@ mod tests {
         rejected.reconcile(&snapshot(72, RecordingPhase::Idle, false));
         rejected
             .request_recording_start("/scratch/rejected.mcap".into())
-            .unwrap();
+            .expect("command state test operation");
         rejected.reject_recording("worker busy");
         assert!(
             rejected

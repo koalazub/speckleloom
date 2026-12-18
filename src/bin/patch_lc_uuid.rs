@@ -28,7 +28,19 @@ fn parse_uuid(value: &str) -> Result<[u8; 16]> {
     let mut bytes = [0u8; 16];
     for (index, byte) in bytes.iter_mut().enumerate() {
         let start = index * 2;
-        *byte = u8::from_str_radix(&hex[start..start + 2], 16).map_err(|error| {
+        let end = start.checked_add(2).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "UUID hexadecimal pair index overflow",
+            )
+        })?;
+        let pair = hex.get(start..end).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "UUID hexadecimal pair is out of range",
+            )
+        })?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|error| {
             Error::new(
                 ErrorKind::InvalidInput,
                 format!("UUID contains a non-hexadecimal pair: {error}"),
@@ -42,7 +54,34 @@ fn patch(path: &Path, uuid: [u8; 16]) -> Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut header = [0u8; 32];
     file.read_exact(&mut header)?;
-    let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let [
+        magic_0,
+        magic_1,
+        magic_2,
+        magic_3,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        command_count_0,
+        command_count_1,
+        command_count_2,
+        command_count_3,
+        command_bytes_0,
+        command_bytes_1,
+        command_bytes_2,
+        command_bytes_3,
+        ..,
+    ] = header;
+    let magic = u32::from_le_bytes([magic_0, magic_1, magic_2, magic_3]);
     if magic != MH_MAGIC_64 {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -52,8 +91,12 @@ fn patch(path: &Path, uuid: [u8; 16]) -> Result<()> {
             ),
         ));
     }
-    let commands = u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as u64;
-    let command_bytes = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as u64;
+    let commands =
+        u32::from_le_bytes([command_count_0, command_count_1, command_count_2, command_count_3])
+            as u64;
+    let command_bytes =
+        u32::from_le_bytes([command_bytes_0, command_bytes_1, command_bytes_2, command_bytes_3])
+            as u64;
     let command_end = MACH_HEADER_64
         .checked_add(command_bytes)
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "load command span overflow"))?;
@@ -62,8 +105,9 @@ fn patch(path: &Path, uuid: [u8; 16]) -> Result<()> {
         file.seek(SeekFrom::Start(offset))?;
         let mut command = [0u8; 8];
         file.read_exact(&mut command)?;
-        let kind = u32::from_le_bytes([command[0], command[1], command[2], command[3]]);
-        let size = u32::from_le_bytes([command[4], command[5], command[6], command[7]]) as u64;
+        let [kind_0, kind_1, kind_2, kind_3, size_0, size_1, size_2, size_3] = command;
+        let kind = u32::from_le_bytes([kind_0, kind_1, kind_2, kind_3]);
+        let size = u32::from_le_bytes([size_0, size_1, size_2, size_3]) as u64;
         let next = offset
             .checked_add(size)
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "load command size overflow"))?;
@@ -130,11 +174,11 @@ mod tests {
             0x55, 0x52,
         ];
         assert_eq!(
-            parse_uuid("50524341-5050-4341-5050-434150545552").unwrap(),
+            parse_uuid("50524341-5050-4341-5050-434150545552").expect("patch_lc_uuid test operation"),
             expected
         );
         assert_eq!(
-            parse_uuid("50524341505043415050434150545552").unwrap(),
+            parse_uuid("50524341505043415050434150545552").expect("patch_lc_uuid test operation"),
             expected
         );
         assert!(parse_uuid("not-a-uuid").is_err());
@@ -143,23 +187,23 @@ mod tests {
 
     #[test]
     fn patches_the_lc_uuid_bytes_in_place() {
-        let directory = tempdir().unwrap();
+        let directory = tempdir().expect("patch_lc_uuid test operation");
         let path = directory.path().join("binary");
-        fs::write(&path, macho_with_uuid([0xaa; 16])).unwrap();
+        fs::write(&path, macho_with_uuid([0xaa; 16])).expect("patch_lc_uuid test operation");
         let replacement = [0x11; 16];
-        patch(&path, replacement).unwrap();
-        let bytes = fs::read(&path).unwrap();
+        patch(&path, replacement).expect("patch_lc_uuid test operation");
+        let bytes = fs::read(&path).expect("patch_lc_uuid test operation");
         let uuid_offset = MACH_HEADER_64 as usize + 8;
         assert_eq!(&bytes[uuid_offset..uuid_offset + 16], &replacement);
     }
 
     #[test]
     fn rejects_files_without_an_lc_uuid() {
-        let directory = tempdir().unwrap();
+        let directory = tempdir().expect("patch_lc_uuid test operation");
         let path = directory.path().join("binary");
         let mut bytes = vec![0u8; MACH_HEADER_64 as usize];
         bytes[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
-        fs::write(&path, bytes).unwrap();
+        fs::write(&path, bytes).expect("patch_lc_uuid test operation");
         assert!(patch(&path, [0x22; 16]).is_err());
     }
 }

@@ -15,13 +15,32 @@ pub struct SnapshotSignal {
     next_waiter: AtomicU64,
 }
 
+fn lock_signal_state(state: &Mutex<SignalState>) -> std::sync::MutexGuard<'_, SignalState> {
+    match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("snapshot signal lock was poisoned: {poisoned}");
+            poisoned.into_inner()
+        }
+    }
+}
+
+fn lock_registry(
+    signals: &Mutex<Vec<Weak<SnapshotSignal>>>,
+) -> std::sync::MutexGuard<'_, Vec<Weak<SnapshotSignal>>> {
+    match signals.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("snapshot notification registry lock was poisoned: {poisoned}");
+            poisoned.into_inner()
+        }
+    }
+}
+
 impl SnapshotSignal {
     fn notify(&self) {
         let wakers = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_signal_state(&self.state);
             if state.closed {
                 return;
             }
@@ -39,18 +58,20 @@ impl SnapshotSignal {
 
     #[cfg(test)]
     fn wait_timeout(&self, cursor: &AtomicU64, timeout: Duration) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = lock_signal_state(&self.state);
         let generation = cursor.load(Ordering::Relaxed);
         if state.generation == generation && !state.closed {
-            let (next, _) = self
+            let (next, _) = match self
                 .changed
                 .wait_timeout_while(state, timeout, |state| {
                     state.generation == generation && !state.closed
-                })
-                .expect("snapshot signal poisoned");
+                }) {
+                Ok(outcome) => outcome,
+                Err(poisoned) => {
+                    eprintln!("snapshot signal wait lock was poisoned: {poisoned}");
+                    poisoned.into_inner()
+                }
+            };
             state = next;
         }
         if state.closed || state.generation == generation {
@@ -62,10 +83,7 @@ impl SnapshotSignal {
 
     fn cancel(&self) {
         let wakers = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_signal_state(&self.state);
             state.closed = true;
             std::mem::take(&mut state.wakers)
                 .into_values()
@@ -79,11 +97,7 @@ impl SnapshotSignal {
     }
 
     fn remove_waiter(&self, waiter: u64) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .wakers
-            .remove(&waiter);
+        lock_signal_state(&self.state).wakers.remove(&waiter);
     }
 }
 
@@ -94,30 +108,21 @@ pub struct NotificationRegistry {
 
 impl NotificationRegistry {
     fn prune(&self) {
-        self.signals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|signal| signal.strong_count() > 0);
+        lock_registry(&self.signals).retain(|signal| signal.strong_count() > 0);
     }
 
     fn remove(&self, signal: &Arc<SnapshotSignal>) {
         let signal_pointer = Arc::as_ptr(signal);
-        self.signals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|candidate| {
-                candidate.as_ptr() != signal_pointer && candidate.strong_count() > 0
-            });
+        lock_registry(&self.signals).retain(|candidate| {
+            candidate.as_ptr() != signal_pointer && candidate.strong_count() > 0
+        });
     }
 
     pub(crate) fn subscribe(self: &Arc<Self>) -> SnapshotSubscription {
         self.prune();
         let signal = Arc::new(SnapshotSignal::default());
         let cursor = Arc::new(AtomicU64::new(0));
-        self.signals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(Arc::downgrade(&signal));
+        lock_registry(&self.signals).push(Arc::downgrade(&signal));
         signal.notify();
         SnapshotSubscription {
             signal,
@@ -128,10 +133,7 @@ impl NotificationRegistry {
 
     pub(crate) fn notify(&self) {
         let signals = {
-            let mut signals = self
-                .signals
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut signals = lock_registry(&self.signals);
             signals.retain(|signal| signal.strong_count() > 0);
             signals.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
         };
@@ -198,10 +200,7 @@ impl Future for SnapshotChanged<'_> {
     fn poll(self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let signal = &this.subscription.signal;
-        let mut state = signal
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = lock_signal_state(&signal.state);
         if state.closed {
             state.wakers.remove(&this.waiter);
             this.complete = true;

@@ -19,6 +19,8 @@ impl std::fmt::Display for SettingsTransitionError {
     }
 }
 
+impl std::error::Error for SettingsTransitionError {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsStatus {
     Info(String),

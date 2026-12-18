@@ -136,9 +136,13 @@ impl WindowSize {
         self,
         display: crate::display_capabilities::DisplayCapabilities,
     ) -> (f32, f32) {
-        let (width, height) = self
-            .preset_dimensions()
-            .unwrap_or((display.visible_width as f32, display.visible_height as f32));
+        let (width, height) = match self.preset_dimensions() {
+            Some(dimensions) => dimensions,
+            None => (
+                display.visible_width as f32,
+                display.visible_height as f32,
+            ),
+        };
         let max_width = display.visible_width as f32;
         let max_height = display.visible_height as f32;
         let width = if max_width >= crate::ui_design::MIN_WIDTH {
@@ -464,9 +468,10 @@ impl std::error::Error for SettingsLoadError {
 
 impl Default for Settings {
     fn default() -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let home = match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home),
+            None => PathBuf::from("."),
+        };
         Self {
             output_dir: home.join("Movies/Prophesee Capture"),
             accumulation_ms: DEFAULT_ACCUMULATION_MS,
@@ -733,21 +738,33 @@ impl Settings {
         Ok(candidate)
     }
 
-    pub(crate) fn changed(&self, changes: SettingsChanges) -> Result<Self, String> {
+    pub(crate) fn changed(
+        &self,
+        changes: SettingsChanges,
+    ) -> Result<Self, SettingsValidationError> {
         self.apply_commands(&changes.into_commands())
-            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn file_path() -> PathBuf {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let home = match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home),
+            None => PathBuf::from("."),
+        };
         home.join("Library/Application Support/Prophesee Capture/settings.conf")
     }
 
     #[cfg(test)]
     pub(crate) fn load_from(path: &Path) -> Option<Self> {
-        Self::load_outcome_from(path).ok().flatten()
+        match Self::load_outcome_from(path) {
+            Ok(settings) => settings,
+            Err(error) => {
+                eprintln!(
+                    "Settings file {} could not be loaded for test: {error}",
+                    path.display()
+                );
+                None
+            }
+        }
     }
 }
 
@@ -767,7 +784,7 @@ mod tests {
         let original = Settings::default();
         let changed = original
             .apply_commands(&[SettingsCommand::SetDefaultSource(DefaultSource::Replay)])
-            .unwrap();
+            .expect("settings model test operation");
         assert_eq!(changed.default_source(), DefaultSource::Replay);
         assert_eq!(original.default_source(), DefaultSource::Camera);
         let themed = original
@@ -775,7 +792,7 @@ mod tests {
                 SettingsCommand::SetTheme(ThemeMode::Light),
                 SettingsCommand::SetDefaultCentreView(CentreView::Needle),
             ])
-            .unwrap();
+            .expect("settings model test operation");
         assert_eq!(themed.theme(), ThemeMode::Light);
         assert_eq!(themed.default_centre_view(), CentreView::Needle);
         let toggled = original
@@ -783,7 +800,7 @@ mod tests {
                 BenchToggle::DarkenBenchDisplays,
                 true,
             )])
-            .unwrap();
+            .expect("settings model test operation");
         assert!(toggled.darken_bench_displays());
         let error = original
             .apply_commands(&[SettingsCommand::SetAccumulationMs(0)])
@@ -882,7 +899,7 @@ mod tests {
         settings
             .playback_shortcuts
             .replace(PlaybackAction::TogglePlayback, "shift-space")
-            .unwrap();
+            .expect("settings model test operation");
         let core = settings.core_settings();
         assert_eq!(core.output_dir, "/tmp/events");
         assert_eq!(core.accumulation_ms, 120);
@@ -947,7 +964,7 @@ mod tests {
                 darken_bench_displays: Some(true),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings model test operation");
         assert!(darken_only.recording_preparation_enabled());
         assert_eq!(
             darken_only.core_hardware_requirements().required_domains(),

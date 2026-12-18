@@ -51,17 +51,14 @@ pub struct PreviewFrame {
 }
 
 const PREVIEW_IMAGE_BYTES_PER_PIXEL: usize = 4;
-const PREVIEW_IMAGE_PALETTE: [[u8; 4]; 3] =
-    [[0, 0, 0, 255], [255, 205, 0, 255], [0, 184, 255, 255]];
 
-const fn preview_image_palette_lut() -> [[u8; 4]; 256] {
-    let mut lut = [[0, 0, 0, 255]; 256];
-    lut[1] = PREVIEW_IMAGE_PALETTE[1];
-    lut[2] = PREVIEW_IMAGE_PALETTE[2];
-    lut
+const fn preview_image_palette(pixel: u8) -> [u8; 4] {
+    match pixel {
+        1 => [255, 205, 0, 255],
+        2 => [0, 184, 255, 255],
+        _ => [0, 0, 0, 255],
+    }
 }
-
-const PREVIEW_IMAGE_PALETTE_LUT: [[u8; 4]; 256] = preview_image_palette_lut();
 
 pub(crate) struct SnapshotStore {
     current: Mutex<Arc<Snapshot>>,
@@ -127,17 +124,23 @@ impl SnapshotStore {
     }
 
     pub(super) fn shared(&self) -> Arc<Snapshot> {
-        self.current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        match self.current.lock() {
+            Ok(snapshot) => snapshot.clone(),
+            Err(poisoned) => {
+                eprintln!("snapshot store lock was poisoned: {poisoned}");
+                poisoned.into_inner().clone()
+            }
+        }
     }
 
     pub(super) fn shared_with_revision(&self) -> (Arc<Snapshot>, u64) {
-        let snapshot = self
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = match self.current.lock() {
+            Ok(snapshot) => snapshot,
+            Err(poisoned) => {
+                eprintln!("snapshot store lock was poisoned: {poisoned}");
+                poisoned.into_inner()
+            }
+        };
         (snapshot.clone(), self.revision.load(Ordering::Acquire))
     }
 
@@ -177,13 +180,26 @@ impl std::ops::DerefMut for SnapshotLock<'_> {
 
 impl SnapshotCell for Mutex<Snapshot> {
     fn lock_snapshot(&self) -> SnapshotLock<'_> {
-        SnapshotLock::Plain(self.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+        let guard = match self.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!("snapshot lock was poisoned: {poisoned}");
+                poisoned.into_inner()
+            }
+        };
+        SnapshotLock::Plain(guard)
     }
 }
 
 impl SnapshotCell for SnapshotStore {
     fn lock_snapshot(&self) -> SnapshotLock<'_> {
-        SnapshotLock::Shared(self.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+        match self.lock() {
+            Ok(guard) => SnapshotLock::Shared(guard),
+            Err(poisoned) => {
+                eprintln!("snapshot store lock was poisoned: {poisoned}");
+                SnapshotLock::Shared(poisoned.into_inner())
+            }
+        }
     }
 }
 
@@ -216,12 +232,24 @@ impl PreviewFrame {
         width: u32,
         height: u32,
     ) -> Option<(Arc<gpui::RenderImage>, u64, u64)> {
-        let geometry = FrameGeometry::new(width, height, width, height).ok()?;
-        geometry.validate_pixels(pixels.len()).ok()?;
-        let byte_len = geometry
-            .sensor()
-            .pixel_bytes(PREVIEW_IMAGE_BYTES_PER_PIXEL)
-            .ok()?;
+        let geometry = match FrameGeometry::new(width, height, width, height) {
+            Ok(geometry) => geometry,
+            Err(error) => {
+                eprintln!("preview frame geometry is invalid: {error}");
+                return None;
+            }
+        };
+        if let Err(error) = geometry.validate_pixels(pixels.len()) {
+            eprintln!("preview frame pixel count is invalid: {error}");
+            return None;
+        }
+        let byte_len = match geometry.sensor().pixel_bytes(PREVIEW_IMAGE_BYTES_PER_PIXEL) {
+            Ok(byte_len) => byte_len,
+            Err(error) => {
+                eprintln!("preview frame pixel byte length is invalid: {error}");
+                return None;
+            }
+        };
         let mut bgra = Vec::with_capacity(byte_len);
         let mut positive_count = 0u64;
         let mut negative_count = 0u64;
@@ -231,7 +259,7 @@ impl PreviewFrame {
                 2 => negative_count += 1,
                 _ => {}
             }
-            bgra.extend_from_slice(&PREVIEW_IMAGE_PALETTE_LUT[usize::from(pixel)]);
+            bgra.extend_from_slice(&preview_image_palette(pixel));
         }
         let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
         Some((

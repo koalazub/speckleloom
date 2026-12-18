@@ -193,6 +193,34 @@ struct JobInner {
     timeouts: lifecycle::Timeouts,
 }
 
+impl JobInner {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ManagerState> {
+        match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                eprintln!("native event job state lock was poisoned: {poisoned}");
+                let mut state = poisoned.into_inner();
+                state.snapshot.status = NativeEventJobStatus::Failed {
+                    message: "Native event job state was interrupted. Reopen the app, then try again."
+                        .into(),
+                };
+                state.cancellation = None;
+                state
+            }
+        }
+    }
+}
+
+fn lock_signal_state(signal: &JobSignal) -> std::sync::MutexGuard<'_, SignalState> {
+    match signal.state.lock() {
+        Ok(state) => state,
+        Err(poisoned) => {
+            eprintln!("native event job signal lock was poisoned: {poisoned}");
+            poisoned.into_inner()
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct NativeEventJobManager {
     inner: Arc<JobInner>,
@@ -232,11 +260,7 @@ impl NativeEventJobManager {
 
 impl NativeEventJobManager {
     pub fn set_admission_suspended(&self, suspended: bool) {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .admission = if suspended {
+        self.inner.lock_state().admission = if suspended {
             JobAdmission::Suspended
         } else {
             JobAdmission::Open
@@ -245,21 +269,13 @@ impl NativeEventJobManager {
     }
 
     pub fn can_start(&self) -> bool {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = self.inner.lock_state();
         state.admission == JobAdmission::Open && !state.snapshot.status.is_active()
     }
 
     pub fn preflight(&self, kind: NativeEventJobKind, source: &Path) -> Result<(), String> {
         {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = self.inner.lock_state();
             if state.admission == JobAdmission::Suspended {
                 return Err(closing_message());
             }
@@ -274,24 +290,13 @@ impl NativeEventJobManager {
     }
 
     pub fn snapshot(&self) -> NativeEventJobSnapshot {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .snapshot
-            .clone()
+        self.inner.lock_state().snapshot.clone()
     }
 
     pub fn subscribe(&self) -> NativeEventJobSubscription {
         NativeEventJobSubscription {
             signal: Arc::clone(&self.inner.signal),
-            observed: self
-                .inner
-                .signal
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .generation,
+            observed: lock_signal_state(&self.inner.signal).generation,
         }
     }
 
@@ -322,11 +327,7 @@ impl NativeEventJobManager {
         let id = JobDescriptor::new(self.inner.next_job_id.fetch_add(1, Ordering::Relaxed))
             .ok_or_else(|| "The event job identifier space is exhausted. Reopen Prophesee Capture, then try again.".to_owned())?;
         {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.inner.lock_state();
             if state.admission == JobAdmission::Suspended {
                 return Err(closing_message());
             }
@@ -380,11 +381,7 @@ impl NativeEventJobManager {
 
     pub fn cancel(&self) -> Result<bool, String> {
         let result = {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.inner.lock_state();
             if !state.snapshot.status.is_active() {
                 return Ok(false);
             }
@@ -495,10 +492,7 @@ struct JobSignal {
 impl JobSignal {
     fn notify(&self) {
         let wakers = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_signal_state(self);
             if state.closed {
                 return;
             }
@@ -514,10 +508,7 @@ impl JobSignal {
 
     fn close(&self) {
         let wakers = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = lock_signal_state(self);
             state.closed = true;
             std::mem::take(&mut state.wakers)
                 .into_values()
@@ -529,11 +520,7 @@ impl JobSignal {
     }
 
     fn remove_waiter(&self, waiter: u64) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .wakers
-            .remove(&waiter);
+        lock_signal_state(self).wakers.remove(&waiter);
     }
 }
 
@@ -565,10 +552,7 @@ impl Future for JobChanged<'_> {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let signal = &this.subscription.signal;
-        let mut state = signal
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = lock_signal_state(signal);
         if state.closed {
             state.wakers.remove(&this.waiter);
             this.complete = true;
@@ -606,11 +590,14 @@ impl Drop for JobInner {
 }
 
 pub fn export_output_path(source: &Path, output_directory: &Path) -> Result<PathBuf, String> {
-    let source_name = source
+    let source_name = match source
         .file_stem()
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
-        .unwrap_or("replay");
+    {
+        Some(name) => name,
+        None => "replay",
+    };
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| {
@@ -726,10 +713,7 @@ fn run_job(
         }
     };
     {
-        let mut state = inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = inner.lock_state();
         if state.snapshot.id == Some(id)
             && !matches!(state.snapshot.status, NativeEventJobStatus::CancelRequested)
         {
@@ -808,14 +792,17 @@ fn completed_status(
             },
         };
     }
-    let summary = snapshot
+    let summary = match snapshot
         .diagnostics
         .lines()
         .rev()
         .find(|line| line.starts_with("Export complete:"))
         .map(str::to_owned)
         .or_else(|| (!snapshot.diagnostics.is_empty()).then(|| snapshot.diagnostics.clone()))
-        .unwrap_or_else(|| format!("{} completed.", kind.label()));
+    {
+        Some(summary) => summary,
+        None => format!("{} completed.", kind.label()),
+    };
     NativeEventJobStatus::Completed { summary }
 }
 
@@ -860,7 +847,13 @@ fn accept_stdout_line(line: &str, inner: &JobInner, id: JobDescriptor) {
     let line = line.trim_end();
     if let Some(port) = line
         .strip_prefix(child_progress::SOURCE_VIEWER_PREFIX)
-        .and_then(|value| value.parse::<u16>().ok())
+        .and_then(|value| match value.parse::<u16>() {
+            Ok(port) => Some(port),
+            Err(error) => {
+                eprintln!("ignored an invalid Rerun playback endpoint port {value}: {error}");
+                None
+            }
+        })
         .filter(|port| *port != 0)
     {
         update_snapshot(inner, id, |snapshot| {
@@ -910,7 +903,13 @@ fn accept_stdout_line(line: &str, inner: &JobInner, id: JobDescriptor) {
 
 fn parse_live_status(line: &str) -> Option<(NativeEventJobStage, Option<u8>)> {
     if let Some(port) = line.strip_prefix(child_progress::VIEWER_READY_PREFIX) {
-        let port = port.parse::<u16>().ok()?;
+        let port = match port.parse::<u16>() {
+            Ok(port) => port,
+            Err(error) => {
+                eprintln!("ignored an invalid Rerun viewer ready port {port}: {error}");
+                return None;
+            }
+        };
         if port == 0 {
             return None;
         }
@@ -1038,10 +1037,7 @@ fn update_snapshot(
     id: JobDescriptor,
     update: impl FnOnce(&mut NativeEventJobSnapshot),
 ) {
-    let mut state = inner
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = inner.lock_state();
     if state.snapshot.id != Some(id) {
         return;
     }
@@ -1055,10 +1051,7 @@ fn finish_job(
     id: JobDescriptor,
     status: impl FnOnce(&NativeEventJobSnapshot) -> NativeEventJobStatus,
 ) {
-    let mut state = inner
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = inner.lock_state();
     if state.snapshot.id != Some(id) {
         return;
     }
@@ -1073,10 +1066,7 @@ fn finish_lifecycle_failure(inner: &JobInner, id: JobDescriptor, message: String
 }
 
 fn fail_panicked_job(inner: &JobInner, id: JobDescriptor) {
-    let mut state = inner
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = inner.lock_state();
     if state.snapshot.id != Some(id) || !state.snapshot.status.is_active() {
         return;
     }
@@ -1210,9 +1200,9 @@ mod tests {
             .expect("live viewer CLI arguments"),
             [
                 "view",
-                source.to_str().unwrap(),
+                source.to_str().expect("native event job test operation"),
                 "--viewer-app",
-                viewer.to_str().unwrap()
+                viewer.to_str().expect("native event job test operation")
             ]
             .map(OsString::from)
         );
@@ -1229,15 +1219,15 @@ mod tests {
             .expect("cursor-positioned viewer CLI arguments"),
             [
                 "view",
-                source.to_str().unwrap(),
+                source.to_str().expect("native event job test operation"),
                 "--viewer-app",
-                viewer.to_str().unwrap(),
+                viewer.to_str().expect("native event job test operation"),
                 "--start-us",
                 "1234567",
             ]
             .map(OsString::from)
         );
-        let roi = super::SpatialRoi::new(608, 328, 672, 392).unwrap();
+        let roi = super::SpatialRoi::new(608, 328, 672, 392).expect("native event job test operation");
         assert_eq!(
             cli_arguments(
                 NativeEventJobKind::AnalyzeRerun {
@@ -1251,9 +1241,9 @@ mod tests {
             .expect("roi viewer CLI arguments"),
             [
                 "view",
-                source.to_str().unwrap(),
+                source.to_str().expect("native event job test operation"),
                 "--viewer-app",
-                viewer.to_str().unwrap(),
+                viewer.to_str().expect("native event job test operation"),
                 "--roi",
                 "608,328,672,392",
             ]
@@ -1264,9 +1254,9 @@ mod tests {
                 .expect("export CLI arguments"),
             [
                 "export",
-                source.to_str().unwrap(),
+                source.to_str().expect("native event job test operation"),
                 "--output",
-                output.to_str().unwrap()
+                output.to_str().expect("native event job test operation")
             ]
             .map(OsString::from)
         );
@@ -1291,9 +1281,9 @@ mod tests {
             arguments,
             [
                 "view",
-                source.to_str().unwrap(),
+                source.to_str().expect("native event job test operation"),
                 "--viewer-app",
-                viewer.to_str().unwrap(),
+                viewer.to_str().expect("native event job test operation"),
                 "--start-us",
                 "1500000",
                 "--end-us",
@@ -1307,7 +1297,7 @@ mod tests {
             NativeEventJobKind::InspectInterval {
                 start_us: 1_500_000,
                 end_us_exclusive: 2_000_000,
-                roi: Some(super::SpatialRoi::new(600, 320, 664, 384).unwrap()),
+                roi: Some(super::SpatialRoi::new(600, 320, 664, 384).expect("native event job test operation")),
             },
             source,
             None,
@@ -1318,9 +1308,9 @@ mod tests {
             roi_arguments,
             [
                 "view",
-                source.to_str().unwrap(),
+                source.to_str().expect("native event job test operation"),
                 "--viewer-app",
-                viewer.to_str().unwrap(),
+                viewer.to_str().expect("native event job test operation"),
                 "--start-us",
                 "1500000",
                 "--end-us",
@@ -1806,7 +1796,7 @@ mod tests {
         );
         assert!(error.contains("Open in Rerun"), "{error}");
         let snapshot = manager.snapshot();
-        assert_eq!(snapshot.id, Some(JobDescriptor::new(21).unwrap()));
+        assert_eq!(snapshot.id, Some(JobDescriptor::new(21).expect("native event job test operation")));
         assert!(snapshot.status.is_active());
         assert_eq!(
             manager
@@ -1822,7 +1812,7 @@ mod tests {
                 .expect_err("an active job must refuse a second start"),
             error
         );
-        assert_eq!(manager.snapshot().id, Some(JobDescriptor::new(21).unwrap()));
+        assert_eq!(manager.snapshot().id, Some(JobDescriptor::new(21).expect("native event job test operation")));
     }
 
     #[test]
@@ -2017,7 +2007,7 @@ mod tests {
         id: JobDescriptor,
         status: NativeEventJobStatus,
     ) {
-        let mut state = manager.inner.state.lock().unwrap();
+        let mut state = manager.inner.state.lock().expect("native event job test operation");
         state.snapshot = NativeEventJobSnapshot {
             id: Some(id),
             kind: Some(NativeEventJobKind::ExportArrays),
@@ -2051,14 +2041,14 @@ mod tests {
             "CLI reaping is unconfirmed".into(),
         );
         let snapshot = manager.snapshot();
-        assert_eq!(snapshot.id, Some(JobDescriptor::new(7).unwrap()));
+        assert_eq!(snapshot.id, Some(JobDescriptor::new(7).expect("native event job test operation")));
         assert!(matches!(
             snapshot.status,
             NativeEventJobStatus::Failed { ref message }
                 if message.contains("CLI reaping is unconfirmed")
         ));
         assert!(!snapshot.status.is_active());
-        assert!(manager.inner.state.lock().unwrap().cancellation.is_none());
+        assert!(manager.inner.state.lock().expect("native event job test operation").cancellation.is_none());
         assert!(manager.can_start());
     }
 
@@ -2074,7 +2064,7 @@ mod tests {
                 if message.contains("thread panicked")
         ));
         assert!(!failed.status.is_active());
-        assert!(manager.inner.state.lock().unwrap().cancellation.is_none());
+        assert!(manager.inner.state.lock().expect("native event job test operation").cancellation.is_none());
 
         seed_active_job(
             &manager,

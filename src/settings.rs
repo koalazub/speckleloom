@@ -190,12 +190,24 @@ impl RecoveryNotice {
 }
 
 struct BenchInputs {
-    entries: [(Entity<ContextTextInput>, gpui::Subscription); BenchNumericField::COUNT],
+    frequency_hz: (Entity<ContextTextInput>, gpui::Subscription),
+    amplitude_vpp: (Entity<ContextTextInput>, gpui::Subscription),
+    offset_v: (Entity<ContextTextInput>, gpui::Subscription),
+    phase_deg: (Entity<ContextTextInput>, gpui::Subscription),
+    ch4_scale_v_per_div: (Entity<ContextTextInput>, gpui::Subscription),
+    timebase_scale_s_per_div: (Entity<ContextTextInput>, gpui::Subscription),
 }
 
 impl BenchInputs {
     fn input(&self, field: BenchNumericField) -> &Entity<ContextTextInput> {
-        &self.entries[field.index()].0
+        match field {
+            BenchNumericField::FrequencyHz => &self.frequency_hz.0,
+            BenchNumericField::AmplitudeVpp => &self.amplitude_vpp.0,
+            BenchNumericField::OffsetV => &self.offset_v.0,
+            BenchNumericField::PhaseDeg => &self.phase_deg.0,
+            BenchNumericField::Ch4ScaleVPerDiv => &self.ch4_scale_v_per_div.0,
+            BenchNumericField::TimebaseScaleSPerDiv => &self.timebase_scale_s_per_div.0,
+        }
     }
 
     fn replace(
@@ -204,7 +216,18 @@ impl BenchInputs {
         input: Entity<ContextTextInput>,
         subscription: gpui::Subscription,
     ) {
-        self.entries[field.index()] = (input, subscription);
+        match field {
+            BenchNumericField::FrequencyHz => self.frequency_hz = (input, subscription),
+            BenchNumericField::AmplitudeVpp => self.amplitude_vpp = (input, subscription),
+            BenchNumericField::OffsetV => self.offset_v = (input, subscription),
+            BenchNumericField::PhaseDeg => self.phase_deg = (input, subscription),
+            BenchNumericField::Ch4ScaleVPerDiv => {
+                self.ch4_scale_v_per_div = (input, subscription)
+            }
+            BenchNumericField::TimebaseScaleSPerDiv => {
+                self.timebase_scale_s_per_div = (input, subscription)
+            }
+        }
     }
 }
 
@@ -261,14 +284,26 @@ impl SettingsWindow {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let store = SettingsStore::new(shared, file_path);
-        let (snapshot, snapshot_revision) = store
-            .snapshot()
-            .unwrap_or_else(|_| (Settings::default(), preferences_revision()));
+        let (snapshot, snapshot_revision) = match store.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("Settings snapshot is unavailable while opening the window: {error}");
+                (Settings::default(), preferences_revision())
+            }
+        };
         let initial_preset = snapshot.bench_preset();
         let waveform = initial_preset.wavegen.waveform;
         let entries = BenchNumericField::ALL.map(|field| {
             Self::build_bench_input(field, field.value_from(&initial_preset), waveform, cx)
         });
+        let [
+            frequency_hz,
+            amplitude_vpp,
+            offset_v,
+            phase_deg,
+            ch4_scale_v_per_div,
+            timebase_scale_s_per_div,
+        ] = entries;
         Self {
             store,
             snapshot,
@@ -281,7 +316,14 @@ impl SettingsWindow {
             scroll_handle: ScrollHandle::new(),
             shortcut_capture: ShortcutCapture::Idle,
             open_popup: SettingsPopup::None,
-            bench_inputs: BenchInputs { entries },
+            bench_inputs: BenchInputs {
+                frequency_hz,
+                amplitude_vpp,
+                offset_v,
+                phase_deg,
+                ch4_scale_v_per_div,
+                timebase_scale_s_per_div,
+            },
             bench_preset_notice: BenchPresetNotice::None,
             _subscriptions: vec![appearance, bounds],
         }
@@ -291,9 +333,14 @@ impl SettingsWindow {
         if preferences_revision() == self.snapshot_revision {
             return;
         }
-        if let Ok((snapshot, revision)) = self.store.snapshot() {
-            self.snapshot = snapshot;
-            self.snapshot_revision = revision;
+        match self.store.snapshot() {
+            Ok((snapshot, revision)) => {
+                self.snapshot = snapshot;
+                self.snapshot_revision = revision;
+            }
+            Err(error) => {
+                eprintln!("Settings snapshot refresh failed: {error}");
+            }
         }
     }
 
@@ -432,10 +479,12 @@ impl SettingsWindow {
                 .background_executor()
                 .spawn(async move { store.recover(&path) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            if let Err(error) = this.update(cx, |this, cx| {
                 this.complete_recovery(generation, result);
                 cx.notify();
-            });
+            }) {
+                eprintln!("Settings window could not finish recovery: {error}");
+            }
         })
         .detach();
     }
@@ -482,10 +531,12 @@ impl SettingsWindow {
                 .background_executor()
                 .spawn(async move { store.save() })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            if let Err(error) = this.update(cx, |this, cx| {
                 this.complete_save(generation, result);
                 cx.notify();
-            });
+            }) {
+                eprintln!("Settings window could not finish saving: {error}");
+            }
         })
         .detach();
         Ok(())
@@ -660,20 +711,28 @@ impl SettingsWindow {
         let mut parsed = [0.0; 6];
         let mut first_error: Option<String> = None;
         for field in BenchNumericField::ALL {
-            if field.is_read_only(waveform) {
-                parsed[field.index()] = field.value_from(&saved);
-                continue;
-            }
-            let text = self.bench_input(field).read(cx).text().to_owned();
-            match parse_bench_input_f64(field, &text) {
-                Ok(value) => parsed[field.index()] = value,
-                Err(error) => {
-                    self.bench_input(field).update(cx, |input, cx| {
-                        input.set_error(Some(error.clone()), cx);
-                    });
-                    if first_error.is_none() {
-                        first_error = Some(error);
+            let value = if field.is_read_only(waveform) {
+                Ok(field.value_from(&saved))
+            } else {
+                let text = self.bench_input(field).read(cx).text().to_owned();
+                match parse_bench_input_f64(field, &text) {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        self.bench_input(field).update(cx, |input, cx| {
+                            input.set_error(Some(error.clone()), cx);
+                        });
+                        if first_error.is_none() {
+                            first_error = Some(error.clone());
+                        }
+                        Err(error)
                     }
+                }
+            };
+            if let Ok(value) = value {
+                if let Some(slot) = parsed.get_mut(field.index()) {
+                    *slot = value;
+                } else if first_error.is_none() {
+                    first_error = Some(format!("Invalid bench field index for {field:?}."));
                 }
             }
         }
@@ -683,18 +742,20 @@ impl SettingsWindow {
             cx.notify();
             return;
         }
+        let [frequency_hz, amplitude_vpp, offset_v, phase_deg, ch4_scale_v_per_div, timebase_scale_s_per_div] =
+            parsed;
         let candidate = BenchPreset {
             wavegen: WavegenPreset {
                 waveform,
-                frequency_hz: parsed[BenchNumericField::FrequencyHz.index()],
-                amplitude_vpp: parsed[BenchNumericField::AmplitudeVpp.index()],
-                offset_v: parsed[BenchNumericField::OffsetV.index()],
-                phase_deg: parsed[BenchNumericField::PhaseDeg.index()],
+                frequency_hz,
+                amplitude_vpp,
+                offset_v,
+                phase_deg,
                 sync: saved.wavegen.sync,
             },
             scope: ScopePreset {
-                ch4_scale_v_per_div: parsed[BenchNumericField::Ch4ScaleVPerDiv.index()],
-                timebase_scale_s_per_div: parsed[BenchNumericField::TimebaseScaleSPerDiv.index()],
+                ch4_scale_v_per_div,
+                timebase_scale_s_per_div,
             },
         };
         if let Err(error) = candidate.validate() {
@@ -813,7 +874,7 @@ impl SettingsWindow {
                 }
             }
             Err(error) => {
-                self.shortcut_capture = ShortcutCapture::Notice(error);
+                self.shortcut_capture = ShortcutCapture::Notice(error.to_string());
             }
         }
         cx.notify();
@@ -831,22 +892,27 @@ impl SettingsWindow {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let selection = selected.await;
-            let _ = this.update(cx, |this, cx| match selection {
+            if let Err(error) = this.update(cx, |this, cx| match selection {
                 Ok(Ok(Some(paths))) if paths.len() == 1 => {
-                    if let Err(error) = this.apply_command(
-                        SettingsCommand::SetOutputDir(paths[0].clone()),
-                        cx,
-                    ) {
-                        this.note(format!(
-                            "Folder changed, but settings couldn't be saved: {error}. Check the settings folder, then try again."
-                        ));
+                    if let Some(path) = paths.first() {
+                        if let Err(error) =
+                            this.apply_command(SettingsCommand::SetOutputDir(path.clone()), cx)
+                        {
+                            this.note(format!(
+                                "Folder changed, but settings couldn't be saved: {error}. Check the settings folder, then try again."
+                            ));
+                        }
+                    } else {
+                        this.note("Choose one folder.".into());
                     }
                 }
                 Ok(Ok(None)) => this.note("No folder chosen.".into()),
                 Ok(Err(_)) => this.note("Couldn't open the folder picker. Try again.".into()),
                 Err(_) => this.note("The folder picker closed. Try again.".into()),
                 _ => this.note("Choose one folder.".into()),
-            });
+            }) {
+                eprintln!("Settings window could not record the folder selection: {error}");
+            }
         })
         .detach();
     }
@@ -1933,7 +1999,7 @@ mod tests {
         );
         let toggle = window_cx
             .debug_bounds("settings-recovery-details-toggle")
-            .unwrap();
+            .expect("settings test operation");
         window_cx.simulate_click(toggle.center(), gpui::Modifiers::default());
         window_cx.update(|window, app| window.draw(app).clear(app));
         assert!(
@@ -1964,7 +2030,7 @@ mod tests {
                 accumulation_ms: Some(120),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings test operation");
         assert_eq!(changed.accumulation_ms, 120);
         assert_eq!(original.accumulation_ms, DEFAULT_ACCUMULATION_MS);
         assert!(
@@ -2102,7 +2168,7 @@ mod tests {
             darken_bench_displays: true,
             ..Default::default()
         };
-        expected.save_to(&path).unwrap();
+        expected.save_to(&path).expect("settings test operation");
         assert_eq!(Settings::load_from(&path), Some(expected));
         let _ = fs::remove_file(path);
     }
@@ -2117,8 +2183,8 @@ mod tests {
             &path,
             "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\ndefault_source=camera\n",
         )
-        .unwrap();
-        let loaded = Settings::load_from(&path).unwrap();
+        .expect("settings test operation");
+        let loaded = Settings::load_from(&path).expect("settings test operation");
         assert_eq!(loaded.window_size, WindowSize::MatchDisplay);
         assert_eq!(loaded.theme, ThemeMode::Dark);
         let _ = fs::remove_file(path);
@@ -2133,31 +2199,31 @@ mod tests {
         let mut shortcuts = PlaybackShortcuts::default();
         shortcuts
             .replace(PlaybackAction::TogglePlayback, "shift-space")
-            .unwrap();
+            .expect("settings test operation");
         let stored = Settings {
             playback_shortcuts: shortcuts,
             ..Default::default()
         };
-        stored.save_to(&path).unwrap();
+        stored.save_to(&path).expect("settings test operation");
         assert_eq!(Settings::load_from(&path), Some(stored));
         let mut reordered = PlaybackShortcuts::default();
         reordered
             .replace(PlaybackAction::JumpStart, "shift-home")
-            .unwrap();
+            .expect("settings test operation");
         reordered
             .replace(PlaybackAction::TogglePlayback, "home")
-            .unwrap();
+            .expect("settings test operation");
         let stored = Settings {
             playback_shortcuts: reordered,
             ..Default::default()
         };
-        stored.save_to(&path).unwrap();
+        stored.save_to(&path).expect("settings test operation");
         assert_eq!(Settings::load_from(&path), Some(stored));
         fs::write(
             &path,
             "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\nshortcut.jump_start=left\n",
         )
-        .unwrap();
+        .expect("settings test operation");
         assert!(matches!(
             Settings::load_outcome_from(&path),
             Err(SettingsLoadError::Invalid { .. })
@@ -2174,14 +2240,14 @@ mod tests {
                 theme,
                 ..Default::default()
             };
-            stored.save_to(&path).unwrap();
+            stored.save_to(&path).expect("settings test operation");
             assert_eq!(Settings::load_from(&path), Some(stored));
         }
         fs::write(
             &path,
             "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\ntheme=sepia\n",
         )
-        .unwrap();
+        .expect("settings test operation");
         assert!(matches!(
             Settings::load_outcome_from(&path),
             Err(SettingsLoadError::Malformed { line: 4, .. })
@@ -2197,13 +2263,13 @@ mod tests {
         ));
         let original =
             b"output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\nwindow_size=huge\n";
-        fs::write(&path, original).unwrap();
+        fs::write(&path, original).expect("settings test operation");
         assert!(matches!(
             Settings::load_outcome_from(&path),
             Err(SettingsLoadError::Malformed { line: 4, .. })
         ));
         assert!(Settings::default().save_to(&path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&path).expect("settings test operation"), original);
         let _ = fs::remove_file(path);
     }
 
@@ -2314,8 +2380,8 @@ mod tests {
             &path,
             "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\ndarken_bench_displays=true\n",
         )
-        .unwrap();
-        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        .expect("settings test operation");
+        let loaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
         assert!(!loaded.auto_setup_bench());
         assert!(loaded.auto_setup_camera_connect());
         assert!(!loaded.auto_setup_hot_pixel_calibration());
@@ -2355,8 +2421,8 @@ mod tests {
             },
             ..Default::default()
         };
-        custom.save_to(&path).unwrap();
-        let reloaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        custom.save_to(&path).expect("settings test operation");
+        let reloaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
         assert_eq!(reloaded, custom);
         assert!(reloaded.auto_setup_bench());
         assert!(!reloaded.auto_setup_camera_connect());
@@ -2381,10 +2447,10 @@ mod tests {
                 }),
                 ..Default::default()
             })
-            .unwrap();
-        dc_settings.save_to(&path).unwrap();
+            .expect("settings test operation");
+        dc_settings.save_to(&path).expect("settings test operation");
         assert_eq!(
-            Settings::load_outcome_from(&path).unwrap(),
+            Settings::load_outcome_from(&path).expect("settings test operation"),
             Some(dc_settings)
         );
         assert!(
@@ -2424,7 +2490,7 @@ mod tests {
                 auto_setup_hot_pixel_calibration: Some(false),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings test operation");
         assert!(master_off_camera_on.should_auto_connect_camera());
         assert!(!master_off_camera_on.should_auto_calibrate_hot_pixels());
         assert_eq!(
@@ -2438,7 +2504,7 @@ mod tests {
                 auto_setup_bench: Some(true),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings test operation");
         assert!(!master_on_calibration_off.should_auto_calibrate_hot_pixels());
         assert!(master_on_calibration_off.recording_preparation_enabled());
 
@@ -2448,7 +2514,7 @@ mod tests {
                 auto_setup_hot_pixel_calibration: Some(true),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings test operation");
         assert_eq!(
             master_on_all.active_bench_targets(),
             BenchInstrumentTargets::Both
@@ -2463,7 +2529,7 @@ mod tests {
                 auto_setup_hot_pixel_calibration: Some(false),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings test operation");
         assert_eq!(
             wavegen_only.active_bench_targets(),
             BenchInstrumentTargets::WavegenOnly
@@ -2478,7 +2544,7 @@ mod tests {
                 auto_setup_hot_pixel_calibration: Some(false),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings test operation");
         assert_eq!(
             scope_only.active_bench_targets(),
             BenchInstrumentTargets::ScopeOnly
@@ -2492,7 +2558,7 @@ mod tests {
                 auto_setup_hot_pixel_calibration: Some(false),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings test operation");
         assert_eq!(
             neither_instrument.active_bench_targets(),
             BenchInstrumentTargets::None
@@ -2504,7 +2570,7 @@ mod tests {
                 auto_setup_hot_pixel_calibration: Some(true),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings test operation");
         assert_eq!(
             calibration_only.active_bench_targets(),
             BenchInstrumentTargets::None
@@ -2521,7 +2587,7 @@ mod tests {
                 auto_setup_camera_connect: Some(false),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings test operation");
         assert_eq!(
             master_off_with_sections_on.active_bench_targets(),
             BenchInstrumentTargets::None
@@ -2535,7 +2601,7 @@ mod tests {
                 darken_bench_displays: Some(true),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("settings test operation");
         assert_eq!(
             darken_only.active_bench_targets(),
             BenchInstrumentTargets::None
@@ -2566,7 +2632,7 @@ mod tests {
             let original = format!(
                 "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\n{bad_line}\n"
             );
-            fs::write(&path, &original).unwrap();
+            fs::write(&path, &original).expect("settings test operation");
             assert!(
                 matches!(
                     Settings::load_outcome_from(&path),
@@ -2575,7 +2641,7 @@ mod tests {
                 "expected Malformed for {bad_line}"
             );
             assert!(Settings::default().save_to(&path).is_err());
-            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(fs::read_to_string(&path).expect("settings test operation"), original);
         }
     }
 
@@ -2601,7 +2667,7 @@ mod tests {
             let original = format!(
                 "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\n{invalid_lines}"
             );
-            fs::write(&path, &original).unwrap();
+            fs::write(&path, &original).expect("settings test operation");
             assert!(
                 matches!(
                     Settings::load_outcome_from(&path),
@@ -2610,7 +2676,7 @@ mod tests {
                 "expected Invalid for {invalid_lines:?}"
             );
             assert!(Settings::default().save_to(&path).is_err());
-            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(fs::read_to_string(&path).expect("settings test operation"), original);
         }
         let baseline = Settings::default();
         let overflow = BenchPreset {
@@ -2682,9 +2748,9 @@ mod tests {
                 needle_soft_limits: Some(limits),
                 ..Default::default()
             })
-            .unwrap();
-        custom.save_to(&path).unwrap();
-        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+            .expect("settings test operation");
+        custom.save_to(&path).expect("settings test operation");
+        let loaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
         assert_eq!(
             loaded.needle_scope_channel(),
             native_instruments::ScopeChannel::Two
@@ -2698,9 +2764,9 @@ mod tests {
                 needle_calibration: Some(crate::needle_model::CalibrationChange::Clear),
                 ..Default::default()
             })
-            .unwrap();
-        cleared.save_to(&path).unwrap();
-        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+            .expect("settings test operation");
+        cleared.save_to(&path).expect("settings test operation");
+        let loaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
         assert!(loaded.needle_calibration().is_none());
         assert_eq!(loaded.needle_soft_limits(), limits);
     }
@@ -2721,8 +2787,8 @@ mod tests {
             &path,
             "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\n",
         )
-        .unwrap();
-        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        .expect("settings test operation");
+        let loaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
         assert!(loaded.needle_calibration().is_none());
         assert_eq!(
             loaded.needle_soft_limits(),
@@ -2738,7 +2804,7 @@ mod tests {
             &incomplete,
             "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\nneedle_lvdt_zero_voltage_v=0\nneedle_lvdt_volts_per_mm=1\n",
         )
-        .unwrap();
+        .expect("settings test operation");
         assert!(matches!(
             Settings::load_outcome_from(&incomplete),
             Err(SettingsLoadError::Invalid { .. })
@@ -2749,7 +2815,7 @@ mod tests {
             &zero_slope,
             "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\nneedle_lvdt_zero_voltage_v=0\nneedle_lvdt_volts_per_mm=0\nneedle_lvdt_calibrated_unix_ms=1000\nneedle_lvdt_provenance=fixture\n",
         )
-        .unwrap();
+        .expect("settings test operation");
         assert!(matches!(
             Settings::load_outcome_from(&zero_slope),
             Err(SettingsLoadError::Invalid { .. })
@@ -2815,9 +2881,9 @@ mod tests {
                 default_centre_view: Some(CentreView::Needle),
                 ..Default::default()
             })
-            .unwrap();
-        settings.save_to(&path).unwrap();
-        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+            .expect("settings test operation");
+        settings.save_to(&path).expect("settings test operation");
+        let loaded = Settings::load_outcome_from(&path).expect("settings test operation").expect("settings test operation");
         assert_eq!(loaded.default_centre_view(), CentreView::Needle);
     }
 }

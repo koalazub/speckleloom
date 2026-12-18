@@ -113,6 +113,41 @@ struct Shared {
     retry_budget: Duration,
 }
 
+impl Shared {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, LinkState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!("playback link state lock was poisoned: {poisoned}");
+                let mut guard = poisoned.into_inner();
+                guard.pending = None;
+                guard.lifecycle = LinkLifecycle::Unavailable {
+                    message: "The playback link state was interrupted. Restart Prophesee Capture, then link playback again.".into(),
+                };
+                guard
+            }
+        }
+    }
+
+    fn wait_state<'a>(
+        &self,
+        guard: std::sync::MutexGuard<'a, LinkState>,
+    ) -> std::sync::MutexGuard<'a, LinkState> {
+        match self.wake.wait(guard) {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!("playback link wait lock was poisoned: {poisoned}");
+                let mut guard = poisoned.into_inner();
+                guard.pending = None;
+                guard.lifecycle = LinkLifecycle::Unavailable {
+                    message: "The playback link state was interrupted. Restart Prophesee Capture, then link playback again.".into(),
+                };
+                guard
+            }
+        }
+    }
+}
+
 pub struct PlaybackLink {
     shared: Arc<Shared>,
 }
@@ -149,11 +184,7 @@ impl PlaybackLink {
             .name("rerun-playback-clock".into())
             .spawn(move || run(worker))
         {
-            shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .lifecycle = LinkLifecycle::Unavailable {
+            shared.lock_state().lifecycle = LinkLifecycle::Unavailable {
                 message: format!(
                     "Cannot start the playback worker: {error}. Restart Prophesee Capture, then link playback again."
                 ),
@@ -163,11 +194,7 @@ impl PlaybackLink {
     }
 
     pub fn configure(&self, target: Option<(PathBuf, String)>) {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.shared.lock_state();
         let Some(generation) = state.generation.checked_add(1) else {
             state.lifecycle = LinkLifecycle::Unavailable {
                 message: "The playback link generation is exhausted. Restart Prophesee Capture, then link playback again.".into(),
@@ -192,11 +219,7 @@ impl PlaybackLink {
     }
 
     pub fn enabled(&self) -> bool {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .enabled()
+        self.shared.lock_state().enabled()
     }
 
     pub fn submit(&self, sensor_time_us: u64, playing: bool) {
@@ -204,11 +227,7 @@ impl PlaybackLink {
             sensor_time_us,
             playing,
         };
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.shared.lock_state();
         if state.enabled() && state.last_submitted != Some(cursor) {
             state.pending = Some(cursor);
             state.last_submitted = Some(cursor);
@@ -217,22 +236,13 @@ impl PlaybackLink {
     }
 
     pub fn status(&self) -> LinkStatus {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .status()
+        self.shared.lock_state().status()
     }
 }
 
 impl Drop for PlaybackLink {
     fn drop(&mut self) {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .lifecycle
-            .close();
+        self.shared.lock_state().lifecycle.close();
         self.shared.wake.notify_one();
         self.shared.notifications.notify();
     }
@@ -245,15 +255,9 @@ fn run(shared: Arc<Shared>) {
     let mut retrying: Option<(PlaybackCursor, Instant)> = None;
     loop {
         let (generation, source, endpoint, cursor) = {
-            let mut state = shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = shared.lock_state();
             while !state.lifecycle.is_closed() && (!state.enabled() || state.pending.is_none()) {
-                state = shared
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = shared.wait_state(state);
             }
             if state.lifecycle.is_closed() {
                 return;
@@ -320,10 +324,7 @@ fn run(shared: Arc<Shared>) {
                 false,
             ),
         };
-        let mut state = shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = shared.lock_state();
         #[cfg(test)]
         let mut observed = false;
         if state.generation == generation && !state.lifecycle.is_closed() {
@@ -358,19 +359,24 @@ fn run(shared: Arc<Shared>) {
                 shared.notifications.notify();
             }
             if retry {
-                let state = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                drop(
-                    shared
-                        .wake
-                        .wait_timeout_while(state, RETRY_INTERVAL, |state| {
-                            !state.lifecycle.is_closed()
-                                && state.generation == generation
-                                && state.pending == Some(cursor)
-                        }),
-                );
+                let state = shared.lock_state();
+                match shared.wake.wait_timeout_while(state, RETRY_INTERVAL, |state| {
+                    !state.lifecycle.is_closed()
+                        && state.generation == generation
+                        && state.pending == Some(cursor)
+                }) {
+                    Ok((_state, _timeout)) => {}
+                    Err(poisoned) => {
+                        eprintln!("playback retry wait lock was poisoned: {poisoned}");
+                        let (mut state, _) = poisoned.into_inner();
+                        state.pending = None;
+                        state.lifecycle = LinkLifecycle::Unavailable {
+                            message: "The playback link state was interrupted. Restart Prophesee Capture, then link playback again.".into(),
+                        };
+                        drop(state);
+                        shared.notifications.notify();
+                    }
+                }
             }
         }
     }
@@ -534,7 +540,7 @@ mod tests {
     fn rerun_link_is_optional_and_does_not_queue_unlinked_clocks() {
         let link = PlaybackLink::new();
         link.submit(100, false);
-        let state = link.shared.state.lock().unwrap();
+        let state = link.shared.state.lock().expect("rerun link test operation");
         assert!(!state.enabled());
         assert!(state.pending.is_none());
         assert_eq!(state.status(), LinkStatus::Independent);
@@ -562,9 +568,9 @@ mod tests {
             PathBuf::from("recording.mcap"),
             "http://127.0.0.1:1".into(),
         )));
-        let generation = link.shared.state.lock().unwrap().generation;
+        let generation = link.shared.state.lock().expect("rerun link test operation").generation;
         link.configure(None);
-        let state = link.shared.state.lock().unwrap();
+        let state = link.shared.state.lock().expect("rerun link test operation");
         assert!(state.generation > generation);
         assert!(!state.enabled());
         assert!(state.pending.is_none());
@@ -580,12 +586,12 @@ mod tests {
         )));
         link.submit(123_456, true);
         assert_eq!(
-            link.shared.state.lock().unwrap().last_submitted,
+            link.shared.state.lock().expect("rerun link test operation").last_submitted,
             Some(cursor(123_456, true))
         );
         link.submit(123_456, false);
         assert_eq!(
-            link.shared.state.lock().unwrap().last_submitted,
+            link.shared.state.lock().expect("rerun link test operation").last_submitted,
             Some(cursor(123_456, false))
         );
         link.configure(None);
@@ -695,7 +701,7 @@ mod tests {
         assert_eq!(connecting.last_attempted, Some(cursor(2_000, false)));
         link.configure(None);
         assert_eq!(link.status(), LinkStatus::Independent);
-        let state = link.shared.state.lock().unwrap();
+        let state = link.shared.state.lock().expect("rerun link test operation");
         assert!(state.pending.is_none());
         let attempts = state.attempts;
         let (state, outcome) = link

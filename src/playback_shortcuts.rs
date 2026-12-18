@@ -41,7 +41,7 @@ mod tests {
     use gpui::{Keystroke, Modifiers, OperatingSystem};
 
     fn key(value: &str) -> Keystroke {
-        Keystroke::parse_with_os(value, OperatingSystem::Mac).unwrap()
+        Keystroke::parse_with_os(value, OperatingSystem::Mac).expect("playback shortcut test operation")
     }
 
     #[test]
@@ -102,7 +102,7 @@ mod tests {
         let mut shortcuts = PlaybackShortcuts::default();
         shortcuts
             .replace(PlaybackAction::TogglePlayback, "shift-space")
-            .unwrap();
+            .expect("playback shortcut test operation");
         assert_eq!(
             shortcuts.action_for(&key("shift-space")),
             Some(PlaybackAction::TogglePlayback)
@@ -111,7 +111,8 @@ mod tests {
         assert!(
             shortcuts
                 .replace(PlaybackAction::TogglePlayback, "left")
-                .unwrap_err()
+                .expect_err("conflicting binding must fail")
+                .to_string()
                 .contains("assigned more than once")
         );
         assert!(normalize_binding("not a shortcut").is_err());
@@ -138,7 +139,7 @@ mod tests {
                 PlaybackAction::TogglePlayback,
                 vec!["space".into(), "shift-space".into()],
             )
-            .unwrap();
+            .expect("playback shortcut test operation");
         assert_eq!(custom.bindings(PlaybackAction::TogglePlayback).len(), 2);
         assert_eq!(
             custom.action_for(&Keystroke {

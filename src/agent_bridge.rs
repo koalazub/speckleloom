@@ -764,12 +764,11 @@ impl<'de> Deserialize<'de> for BridgeHotPixelSnapshot {
         let BridgeHotPixelSnapshotDeserialized {
             lifecycle,
             next_generation,
-            requested_generation,
-            awaiting_generation,
+            requested_generation: _requested_generation,
+            awaiting_generation: _awaiting_generation,
             latest_report,
             calibration_status,
         } = BridgeHotPixelSnapshotDeserialized::deserialize(deserializer)?;
-        let _ = (requested_generation, awaiting_generation);
         Ok(Self {
             lifecycle,
             next_generation,
@@ -852,10 +851,9 @@ impl<'de> Deserialize<'de> for CachedDiscovery {
             state,
             error,
             cameras,
-            supported_count,
-            unsupported_count,
+            supported_count: _supported_count,
+            unsupported_count: _unsupported_count,
         } = CachedDiscoveryDeserialized::deserialize(deserializer)?;
-        let _ = (supported_count, unsupported_count);
         Ok(Self {
             state,
             error,
@@ -2206,14 +2204,14 @@ mod tests {
     fn send_payload<W: Write>(writer: &mut W, payload: &[u8]) {
         writer
             .write_all(&(payload.len() as u32).to_le_bytes())
-            .unwrap();
-        writer.write_all(payload).unwrap();
-        writer.flush().unwrap();
+            .expect("agent bridge test operation");
+        writer.write_all(payload).expect("agent bridge test operation");
+        writer.flush().expect("agent bridge test operation");
     }
 
     fn recv_message<R: Read>(reader: &mut R) -> BridgeMessage {
-        let payload = read_frame(reader).unwrap();
-        serde_json::from_slice(&payload).unwrap()
+        let payload = read_frame(reader).expect("agent bridge test operation");
+        serde_json::from_slice(&payload).expect("agent bridge test operation")
     }
 
     #[test]
@@ -2266,7 +2264,7 @@ mod tests {
         );
         assert_eq!(present.piezo.phase, Some(BridgePiezoPhase::Streaming));
         assert_eq!(present.piezo.samples_received, Some(42));
-        let latest = present.piezo.latest.as_ref().unwrap();
+        let latest = present.piezo.latest.as_ref().expect("agent bridge test operation");
         assert_eq!(latest.sequence, 5);
         assert_eq!(latest.bucket_count, 2);
         assert_eq!(latest.onset_bucket_start_us, vec![10_000]);
@@ -2275,7 +2273,7 @@ mod tests {
             present.recent_diagnostics.session_errors[0].severity,
             BridgeDiagnosticSeverity::DataIntegrity
         );
-        let report = present.hot_pixel.latest_report.as_ref().unwrap();
+        let report = present.hot_pixel.latest_report.as_ref().expect("agent bridge test operation");
         assert_eq!(report.generation, 41);
         assert_eq!(report.candidate_count, 1);
         assert_eq!(report.pixel_mask_word_count, 3);
@@ -2327,8 +2325,8 @@ mod tests {
             assert_eq!(queued.command, BridgeCommand::PausePreview);
             queued.complete(true, "executed".to_owned());
         });
-        let outcome = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
-        executor.join().unwrap();
+        let outcome = receiver.recv_timeout(Duration::from_secs(2)).expect("agent bridge test operation");
+        executor.join().expect("agent bridge test operation");
         assert_eq!(outcome.command, BridgeCommand::PausePreview);
         assert!(outcome.accepted);
         assert_eq!(outcome.message, "executed");
@@ -2336,7 +2334,7 @@ mod tests {
 
     #[test]
     fn socket_round_trip_handles_malformed_requests_and_commands() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().expect("agent bridge test operation");
         let socket_path = directory.path().join("bridge").join("bridge.sock");
         let supervisor = Supervisor::new();
         let commands = BridgeCommandQueue::new();
@@ -2346,30 +2344,30 @@ mod tests {
                 .expect("executor received a bridge command");
             queued.complete(true, "executed".to_owned());
         });
-        let bridge = AgentBridge::start(supervisor, socket_path.clone(), commands).unwrap();
+        let bridge = AgentBridge::start(supervisor, socket_path.clone(), commands).expect("agent bridge test operation");
         assert_eq!(
             std::fs::metadata(&socket_path)
-                .unwrap()
+                .expect("agent bridge test operation")
                 .permissions()
                 .mode()
                 & 0o777,
             0o600
         );
         assert_eq!(
-            std::fs::metadata(socket_path.parent().unwrap())
-                .unwrap()
+            std::fs::metadata(socket_path.parent().expect("agent bridge test operation"))
+                .expect("agent bridge test operation")
                 .permissions()
                 .mode()
                 & 0o777,
             0o700
         );
-        let mut stream = UnixStream::connect(&socket_path).unwrap();
+        let mut stream = UnixStream::connect(&socket_path).expect("agent bridge test operation");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+            .expect("agent bridge test operation");
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+            .expect("agent bridge test operation");
         send_payload(&mut stream, b"not-json");
         match recv_message(&mut stream) {
             BridgeMessage::Response { id: 0, result } => match *result {
@@ -2382,7 +2380,7 @@ mod tests {
             id: 42,
             tool: BridgeTool::Snapshot,
         };
-        send_payload(&mut stream, &serde_json::to_vec(&request).unwrap());
+        send_payload(&mut stream, &serde_json::to_vec(&request).expect("agent bridge test operation"));
         let first_sequence = match recv_message(&mut stream) {
             BridgeMessage::Response { id: 42, result } => match *result {
                 Ok(envelope) => {
@@ -2399,7 +2397,7 @@ mod tests {
             id: 43,
             tool: BridgeTool::Snapshot,
         };
-        send_payload(&mut stream, &serde_json::to_vec(&repeated_request).unwrap());
+        send_payload(&mut stream, &serde_json::to_vec(&repeated_request).expect("agent bridge test operation"));
         match recv_message(&mut stream) {
             BridgeMessage::Response { id: 43, result } => match *result {
                 Ok(envelope) => assert_eq!(envelope.bridge_sequence, first_sequence),
@@ -2411,7 +2409,7 @@ mod tests {
             id: 7,
             command: BridgeCommand::PausePreview,
         };
-        send_payload(&mut stream, &serde_json::to_vec(&command).unwrap());
+        send_payload(&mut stream, &serde_json::to_vec(&command).expect("agent bridge test operation"));
         match recv_message(&mut stream) {
             BridgeMessage::CommandResult { id: 7, outcome } => {
                 assert!(outcome.accepted);
@@ -2420,7 +2418,7 @@ mod tests {
             }
             other => panic!("expected command result, got {other:?}"),
         }
-        executor.join().unwrap();
+        executor.join().expect("agent bridge test operation");
         drop(stream);
         drop(bridge);
         assert!(!socket_path.exists());

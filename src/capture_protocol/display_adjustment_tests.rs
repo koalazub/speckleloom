@@ -140,15 +140,15 @@ fn display_diagnostics_absent_and_known_values_round_trip_in_rust() {
     let mut sequence = 42;
     for fixture in expected {
         let Message::Diagnostics(actual) = read_message(&mut reader, &mut sequence)
-            .unwrap()
-            .unwrap()
-            .unwrap()
+            .expect("display adjustment test operation")
+            .expect("display adjustment test operation")
+            .expect("display adjustment test operation")
         else {
             panic!("diagnostics");
         };
         assert_eq!(actual.preview.display_adjustment, fixture);
     }
-    assert!(read_message(&mut reader, &mut sequence).unwrap().is_none());
+    assert!(read_message(&mut reader, &mut sequence).expect("display adjustment test operation").is_none());
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn display_diagnostics_decode_rejects_unknown_wire_enums() {
 
 #[test]
 fn display_diagnostics_reject_invalid_windows_and_nonfinite_rates() {
-    let original = fixtures()[3].clone().unwrap();
+    let original = fixtures()[3].clone().expect("display adjustment test operation");
     let mut invalid = Vec::new();
     for window in [0, 10_001] {
         invalid.push(DisplayAdjustmentDiagnostics {

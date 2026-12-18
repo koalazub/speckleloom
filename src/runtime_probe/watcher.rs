@@ -33,14 +33,20 @@ struct EventNotifier {
     waker: Arc<Mutex<Option<Waker>>>,
 }
 
+fn lock_waker(waker: &Mutex<Option<Waker>>) -> MutexGuard<'_, Option<Waker>> {
+    match waker.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("software-test event waker lock was poisoned: {poisoned}");
+            poisoned.into_inner()
+        }
+    }
+}
+
 impl EventNotifier {
     fn notify(&self) {
         if self.sender.try_send(()).is_ok()
-            && let Some(waker) = self
-                .waker
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take()
+            && let Some(waker) = lock_waker(&self.waker).take()
         {
             waker.wake();
         }
@@ -62,16 +68,10 @@ impl Future for EventReceiver {
             Err(TryRecvError::Disconnected) => return Poll::Ready(false),
             Err(TryRecvError::Empty) => {}
         }
-        *this
-            .waker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(context.waker().clone());
+        *lock_waker(&this.waker) = Some(context.waker().clone());
         match this.receiver.try_recv() {
             Ok(()) => {
-                this.waker
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take();
+                lock_waker(&this.waker).take();
                 Poll::Ready(true)
             }
             Err(TryRecvError::Disconnected) => Poll::Ready(false),
@@ -82,11 +82,7 @@ impl Future for EventReceiver {
 
 impl Drop for EventReceiver {
     fn drop(&mut self) {
-        let mut waker = self
-            .waker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        waker.take();
+        lock_waker(&self.waker).take();
     }
 }
 
@@ -116,9 +112,13 @@ static ACTIVE_NOTIFIER: Mutex<NotifierSlot> = Mutex::new(NotifierSlot::Empty);
 static NEXT_NOTIFIER_ID: AtomicU64 = AtomicU64::new(1);
 
 fn lock_notifier() -> MutexGuard<'static, NotifierSlot> {
-    ACTIVE_NOTIFIER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    match ACTIVE_NOTIFIER.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("software-test notifier slot lock was poisoned: {poisoned}");
+            poisoned.into_inner()
+        }
+    }
 }
 
 pub(crate) fn enabled() -> bool {
@@ -147,11 +147,24 @@ fn clear_notifier(id: u64) {
 
 fn request_contents(directory: &Path) -> Option<Vec<u8>> {
     let path = directory.join("request.tsv");
-    let metadata = std::fs::metadata(&path).ok()?;
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("software-test request metadata is unavailable: {error}");
+            return None;
+        }
+    };
     if metadata.len() > MAX_REQUEST_BYTES as u64 {
         return None;
     }
-    let contents = std::fs::read(path).ok()?;
+    let contents = match std::fs::read(path) {
+        Ok(contents) => contents,
+        Err(error) => {
+            eprintln!("software-test request file could not be read: {error}");
+            return None;
+        }
+    };
     (contents.len() <= MAX_REQUEST_BYTES).then_some(contents)
 }
 
@@ -200,9 +213,9 @@ impl RequestWatcher {
         let directory_file = File::open(directory)?;
         let queue = Arc::new(Kqueue::new()?);
         queue.register_changes(&[
-            vnode_event(
-                usize::try_from(directory_file.as_raw_fd()).map_err(std::io::Error::other)?,
-            )?,
+            vnode_event(usize::try_from(directory_file.as_raw_fd()).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+            })?)?,
             user_event(
                 EventFlags::ADD | EventFlags::ENABLE | EventFlags::CLEAR,
                 EventFflags::NONE,
@@ -223,13 +236,22 @@ impl RequestWatcher {
         let Some(worker) = self.worker.take() else {
             return;
         };
-        if let Ok(event) = user_event(
+        match user_event(
             EventFlags::ADD | EventFlags::ENABLE | EventFlags::CLEAR,
             EventFflags::TRIGGER,
         ) {
-            let _ = self.queue.register_changes(&[event]);
+            Ok(event) => {
+                if let Err(error) = self.queue.register_changes(&[event]) {
+                    eprintln!("could not signal the software-test request watcher to stop: {error}");
+                }
+            }
+            Err(error) => {
+                eprintln!("could not build the software-test watcher stop event: {error}");
+            }
         }
-        let _ = worker.join();
+        if worker.join().is_err() {
+            eprintln!("software-test request watcher thread panicked while stopping");
+        }
     }
 }
 
@@ -255,12 +277,17 @@ fn watch_directory(
         let mut events = [Event::empty()];
         let count = match queue.wait(&mut events, None) {
             Ok(count) => count,
-            Err(_) => break,
+            Err(error) => {
+                eprintln!("software-test request watcher queue failed: {error}");
+                break;
+            }
         };
         if count == 0 {
             continue;
         }
-        let observed = events[0];
+        let Some(observed) = events.first().copied() else {
+            continue;
+        };
         if observed.filter() == EventFilter::User && observed.ident() == STOP_EVENT_ID {
             break;
         }
@@ -296,13 +323,15 @@ async fn ensure_settings_window(
     let existing_or_task = this
         .update(cx, |view, cx| {
             if let Some(handle) = view.settings_handle.live_handle(cx) {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+                    eprintln!("could not activate the Settings window: {error}");
+                }
                 if enabled() {
                     notify();
                 }
                 return Ok(handle);
             }
-            let _ = view.settings_handle.close();
+            drop(view.settings_handle.close());
             Err(view.build_settings_window_task(cx))
         })
         .map_err(|e| e.to_string())?;
@@ -312,11 +341,15 @@ async fn ensure_settings_window(
             let handle = open_task.await.map_err(|e| e.to_string())?;
             this.update(cx, |view, cx| {
                 if let Some(existing) = view.settings_handle.live_handle(cx) {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    if let Err(error) = handle.update(cx, |_, window, _| window.remove_window()) {
+                        eprintln!("could not remove duplicate Settings window: {error}");
+                    }
                     return existing;
                 }
                 if let Some(previous) = view.settings_handle.replace_open(handle) {
-                    let _ = previous.update(cx, |_, window, _| window.remove_window());
+                    if let Err(error) = previous.update(cx, |_, window, _| window.remove_window()) {
+                        eprintln!("could not remove replaced Settings window: {error}");
+                    }
                 }
                 view.attach_settings_observer(handle, cx);
                 handle
@@ -330,12 +363,23 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
     let Some(directory) = std::env::var_os("PROPHESEE_UI_TEST_DIR").map(PathBuf::from) else {
         return;
     };
-    let Ok(directory) = directory.canonicalize() else {
-        return;
+    let directory = match directory.canonicalize() {
+        Ok(directory) => directory,
+        Err(error) => {
+            eprintln!("software-test request directory is unavailable: {error}");
+            return;
+        }
     };
-    let scratch = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .and_then(|p| p.canonicalize().ok());
+    let scratch = match std::env::var_os("TMPDIR").map(PathBuf::from) {
+        Some(scratch) => match scratch.canonicalize() {
+            Ok(scratch) => Some(scratch),
+            Err(error) => {
+                eprintln!("software-test scratch directory is unavailable: {error}");
+                None
+            }
+        },
+        None => None,
+    };
     if !directory.is_dir() || !scratch.is_some_and(|p| directory.starts_with(p)) {
         return;
     }
@@ -389,7 +433,9 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                                     })
                                     .map_err(|e| e.to_string())
                                     .and_then(|inner| inner);
-                                let _ = this.update(cx, |_, cx| cx.notify());
+                                if let Err(error) = this.update(cx, |_, cx| cx.notify()) {
+                                    eprintln!("could not notify Settings after apply: {error}");
+                                }
                                 applied
                             }
                             Err(err) => Err(err),
@@ -429,7 +475,11 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                     ProbeCommand::CloseSettings => this
                         .update(cx, |view, cx| -> Result<(), String> {
                             if let Some(handle) = view.settings_handle.close() {
-                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                                if let Err(error) =
+                                    handle.update(cx, |_, window, _| window.remove_window())
+                                {
+                                    eprintln!("could not remove Settings window: {error}");
+                                }
                             }
                             cx.notify();
                             Ok(())
@@ -453,7 +503,9 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                             let accumulation_ms = view
                                 .preferences
                                 .lock()
-                                .map_err(|_| "Preferences are unavailable".to_owned())?
+                                .map_err(|error| {
+                                    format!("Preferences are unavailable: {error}")
+                                })?
                                 .accumulation_ms();
                             view.supervisor
                                 .command(command, String::new(), accumulation_ms)?;
@@ -537,18 +589,25 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                     Err(e) => e,
                 };
             }
-            let Ok((viewport, window_bounds)) =
-                main_window.update(cx, |_, window, _| (window.viewport_size(), window.bounds()))
-            else {
-                break;
-            };
+            let (viewport, window_bounds) =
+                match main_window.update(cx, |_, window, _| {
+                    (window.viewport_size(), window.bounds())
+                }) {
+                    Ok(bounds) => bounds,
+                    Err(error) => {
+                        eprintln!("could not inspect the software-test window bounds: {error}");
+                        break;
+                    }
+                };
             let evidence = this.update(cx, |view, cx| {
                 let s = view.supervisor.snapshot();
-                let prefs = view
-                    .preferences
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
+                let prefs = match view.preferences.lock() {
+                    Ok(prefs) => prefs.clone(),
+                    Err(poisoned) => {
+                        eprintln!("software-test preferences lock was poisoned: {poisoned}");
+                        poisoned.into_inner().clone()
+                    }
+                };
                 let (paint_sequence, positive, negative) = view.paint_evidence.get();
                 let settings_open = view.settings_handle.is_open(cx);
                 let panel = view.replay_analysis.read(cx);
@@ -627,8 +686,12 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                 };
                 probe_evidence.render()
             });
-            let Ok(evidence) = evidence else {
-                break;
+            let evidence = match evidence {
+                Ok(evidence) => evidence,
+                Err(error) => {
+                    eprintln!("could not render software-test evidence: {error}");
+                    break;
+                }
             };
             let output_directory = directory.clone();
             if let Err(write_error) = cx
@@ -640,8 +703,11 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                 break;
             }
             if quit {
-                let _ =
-                    cx.update(|window, cx| window.dispatch_action(Box::new(app_menu::QuitApp), cx));
+                if let Err(error) =
+                    cx.update(|window, cx| window.dispatch_action(Box::new(app_menu::QuitApp), cx))
+                {
+                    eprintln!("could not dispatch the software-test quit action: {error}");
+                }
             }
         }
     })
@@ -667,7 +733,7 @@ mod event_tests {
                 std::process::id(),
                 NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
             ));
-            std::fs::create_dir_all(&path).unwrap();
+            std::fs::create_dir_all(&path).expect("runtime probe watcher test operation");
             Self(path)
         }
     }
@@ -689,7 +755,7 @@ mod event_tests {
         }
 
         fn wake_by_ref(self: &Arc<Self>) {
-            *self.notified.lock().unwrap() = true;
+            *self.notified.lock().expect("runtime probe watcher test operation") = true;
             self.changed.notify_one();
         }
     }
@@ -710,9 +776,9 @@ mod event_tests {
             if remaining.is_zero() {
                 return false;
             }
-            let mut notified = waiter.notified.lock().unwrap();
+            let mut notified = waiter.notified.lock().expect("runtime probe watcher test operation");
             while !*notified {
-                let (next, result) = waiter.changed.wait_timeout(notified, remaining).unwrap();
+                let (next, result) = waiter.changed.wait_timeout(notified, remaining).expect("runtime probe watcher test operation");
                 notified = next;
                 if result.timed_out() && !*notified {
                     return false;
@@ -749,8 +815,8 @@ mod event_tests {
 
     fn replace_request(directory: &Path, id: u64) {
         let temporary = directory.join("request.tmp");
-        std::fs::write(&temporary, format!("{id}\tstatus\t\n")).unwrap();
-        std::fs::rename(temporary, directory.join("request.tsv")).unwrap();
+        std::fs::write(&temporary, format!("{id}\tstatus\t\n")).expect("runtime probe watcher test operation");
+        std::fs::rename(temporary, directory.join("request.tsv")).expect("runtime probe watcher test operation");
     }
 
     #[test]
@@ -758,24 +824,24 @@ mod event_tests {
         let directory = TestDirectory::new();
         replace_request(&directory.0, 7);
         let (notifier, mut receiver) = event_channel();
-        let watcher = RequestWatcher::start(&directory.0, notifier).unwrap();
+        let watcher = RequestWatcher::start(&directory.0, notifier).expect("runtime probe watcher test operation");
         assert!(await_signal(&mut receiver, Duration::from_secs(3)));
-        assert_eq!(next_request(&directory.0, 0).unwrap().id, 7);
+        assert_eq!(next_request(&directory.0, 0).expect("runtime probe watcher test operation").id, 7);
         drop(watcher);
     }
 
     #[test]
     fn atomic_state_publication_wakes_before_the_receiver_waits() {
-        let _serial = TEST_NOTIFIER_LOCK.lock().unwrap();
+        let _serial = TEST_NOTIFIER_LOCK.lock().expect("runtime probe watcher test operation");
         let directory = TestDirectory::new();
         let (notifier, mut receiver) = event_channel();
         let notifier_id = activate_notifier(notifier);
         let evidence = "id=0\npid=42\nphase=Idle\n";
-        write_evidence(&directory.0, evidence).unwrap();
+        write_evidence(&directory.0, evidence).expect("runtime probe watcher test operation");
         notify();
         assert!(await_signal(&mut receiver, Duration::from_secs(3)));
         assert_eq!(
-            std::fs::read_to_string(directory.0.join("evidence.txt")).unwrap(),
+            std::fs::read_to_string(directory.0.join("evidence.txt")).expect("runtime probe watcher test operation"),
             evidence
         );
         clear_notifier(notifier_id);
@@ -783,7 +849,7 @@ mod event_tests {
 
     #[test]
     fn atomic_state_publication_wakes_a_registered_receiver() {
-        let _serial = TEST_NOTIFIER_LOCK.lock().unwrap();
+        let _serial = TEST_NOTIFIER_LOCK.lock().expect("runtime probe watcher test operation");
         let directory = TestDirectory::new();
         let (notifier, mut receiver) = event_channel();
         let notifier_id = activate_notifier(notifier);
@@ -792,12 +858,12 @@ mod event_tests {
             &mut receiver,
             Duration::from_secs(3),
             || {
-                write_evidence(&directory.0, evidence).unwrap();
+                write_evidence(&directory.0, evidence).expect("runtime probe watcher test operation");
                 notify();
             }
         ));
         assert_eq!(
-            std::fs::read_to_string(directory.0.join("evidence.txt")).unwrap(),
+            std::fs::read_to_string(directory.0.join("evidence.txt")).expect("runtime probe watcher test operation"),
             evidence
         );
         clear_notifier(notifier_id);
@@ -807,7 +873,7 @@ mod event_tests {
     fn coalesced_atomic_requests_wake_a_registered_waiter_with_the_latest_id() {
         let directory = TestDirectory::new();
         let (notifier, mut receiver) = event_channel();
-        let watcher = RequestWatcher::start(&directory.0, notifier).unwrap();
+        let watcher = RequestWatcher::start(&directory.0, notifier).expect("runtime probe watcher test operation");
         assert!(await_signal_after(
             &mut receiver,
             Duration::from_secs(3),
@@ -816,13 +882,13 @@ mod event_tests {
                 replace_request(&directory.0, 2);
             }
         ));
-        assert_eq!(next_request(&directory.0, 0).unwrap().id, 2);
+        assert_eq!(next_request(&directory.0, 0).expect("runtime probe watcher test operation").id, 2);
         drop(watcher);
     }
 
     #[test]
     fn notifier_slot_is_the_single_enabled_source() {
-        let _serial = TEST_NOTIFIER_LOCK.lock().unwrap();
+        let _serial = TEST_NOTIFIER_LOCK.lock().expect("runtime probe watcher test operation");
         let (notifier, _receiver) = event_channel();
         assert!(!enabled());
         let notifier_id = activate_notifier(notifier);

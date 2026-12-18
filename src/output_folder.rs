@@ -63,7 +63,14 @@ impl Display for OutputFolderError {
     }
 }
 
-impl std::error::Error for OutputFolderError {}
+impl std::error::Error for OutputFolderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Inaccessible { error, .. } | Self::LaunchFailed { error, .. } => Some(error),
+            Self::NotAbsolute(_) | Self::NotDirectory(_) | Self::OpenFailed { .. } => None,
+        }
+    }
+}
 
 pub(crate) fn open(folder: PathBuf) -> Result<(), OutputFolderError> {
     validate_directory(&folder)?;
@@ -171,9 +178,14 @@ mod tests {
         let missing = fixture.0.join("missing output");
         let error = open(missing.clone()).expect_err("missing path must fail visibly");
         assert!(matches!(
-            error,
-            OutputFolderError::Inaccessible { ref path, .. } if path == &missing
+            &error,
+            OutputFolderError::Inaccessible { path, .. } if path == &missing
         ));
+        let source = std::error::Error::source(&error).expect("inaccessible error keeps its source");
+        assert_eq!(
+            source.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
         assert!(!missing.exists());
     }
 

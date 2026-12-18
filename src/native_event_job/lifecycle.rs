@@ -178,8 +178,23 @@ impl PipeDrain {
                 Ok(count) => {
                     consumed += count;
                     let stream = self.stream;
-                    self.lines
-                        .push(&bytes[..count], |line| output(stream, line));
+                    let Some(chunk) = bytes.get(..count) else {
+                        let message = format!(
+                            "Could not read native event CLI {}: read count {count} exceeded the buffer",
+                            self.stream.label()
+                        );
+                        self.result = Err(message.clone());
+                        self.close(output);
+                        output(
+                            self.stream,
+                            OutputLine {
+                                text: message,
+                                truncated: false,
+                            },
+                        );
+                        return;
+                    };
+                    self.lines.push(chunk, |line| output(stream, line));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => return,

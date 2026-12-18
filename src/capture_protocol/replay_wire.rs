@@ -19,6 +19,8 @@ impl std::fmt::Display for SensorTimeBoundaryError {
     }
 }
 
+impl std::error::Error for SensorTimeBoundaryError {}
+
 pub(crate) fn split_sensor_time_end(value: u128) -> Result<(u64, u64), SensorTimeBoundaryError> {
     if value > SENSOR_TIME_END_EXCLUSIVE_MAX {
         return Err(SensorTimeBoundaryError::ExceedsExclusiveMaximum);
@@ -296,7 +298,11 @@ pub(crate) fn decode_replay_filter(
         FilterKind::TemporalRange => {
             let end_us_exclusive =
                 join_sensor_time_end(value.end_us_exclusive_hi(), value.end_us_exclusive_lo())
-                    .map_err(|_| ReplayFilterDecodeError::EndExceedsSensorBoundary)?;
+                    .map_err(|error| match error {
+                        SensorTimeBoundaryError::ExceedsExclusiveMaximum => {
+                            ReplayFilterDecodeError::EndExceedsSensorBoundary
+                        }
+                    })?;
             Ok(FilterSpec::TemporalRange {
                 start_us: value.start_us(),
                 end_us_exclusive,
@@ -432,14 +438,14 @@ pub(crate) fn decode_replay_timeline(
         width: timeline.width(),
         height: timeline.height(),
         rate: timeline.rate(),
-        activity_on: timeline
-            .activity_on()
-            .map(|values| values.iter().collect())
-            .unwrap_or_default(),
-        activity_off: timeline
-            .activity_off()
-            .map(|values| values.iter().collect())
-            .unwrap_or_default(),
+        activity_on: match timeline.activity_on() {
+            Some(values) => values.iter().collect(),
+            None => Vec::new(),
+        },
+        activity_off: match timeline.activity_off() {
+            Some(values) => values.iter().collect(),
+            None => Vec::new(),
+        },
     }
 }
 
@@ -528,7 +534,10 @@ pub(crate) fn decode_replay_receipt(
         decoded_sensor_bytes: value.decoded_sensor_bytes(),
         output_payload_bytes: value.output_payload_bytes(),
         output_file_bytes: value.output_file_bytes(),
-        applied_filters_json: value.applied_filters_json().unwrap_or_default().to_owned(),
+        applied_filters_json: match value.applied_filters_json() {
+            Some(json) => json.to_owned(),
+            None => String::new(),
+        },
     })
 }
 

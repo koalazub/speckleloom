@@ -99,11 +99,10 @@ impl ExportWindow {
 }
 
 pub(super) fn validate_export_policy(
-    window: ExportWindow,
+    _window: ExportWindow,
     mode: ClipMode,
     filters: &[FilterSpec],
 ) -> Result<(), ClipError> {
-    let _ = window;
     if mode == ClipMode::FilteredDerived && filters.is_empty() {
         return Err(ClipError::Rejected(
             "filtered exports require at least one explicit filter".into(),
@@ -261,10 +260,13 @@ pub(super) fn filters_json(filters: &[FilterSpec]) -> String {
 }
 
 pub(super) fn temporary_path(output: &Path) -> Result<PathBuf, ClipError> {
-    let name = output
+    let name = match output
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "clip".into());
+    {
+        Some(name) => name,
+        None => "clip".into(),
+    };
     let unique = wallclock_ns()?;
     Ok(output.with_file_name(format!(".{name}.{}.{unique}.partial", std::process::id())))
 }

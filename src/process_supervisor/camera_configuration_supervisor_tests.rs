@@ -86,8 +86,8 @@ fn diagnostics_with_recording_phase(phase: Option<RecordingPhase>) -> Diagnostic
 fn supervisor_routes_hot_pixel_baselines_with_generation_correlation() {
     let supervisor = Supervisor::new();
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
@@ -95,15 +95,15 @@ fn supervisor_routes_hot_pixel_baselines_with_generation_correlation() {
         ..Snapshot::default()
     };
 
-    let generation = supervisor.start_hot_pixel_baseline().unwrap();
+    let generation = supervisor.start_hot_pixel_baseline().expect("camera configuration supervisor test operation");
     assert_eq!(generation, 1);
-    let Control::HotPixelBaseline(packet, sent_generation) = receiver.try_recv().unwrap() else {
+    let Control::HotPixelBaseline(packet, sent_generation) = receiver.try_recv().expect("camera configuration supervisor test operation") else {
         panic!("production supervisor did not enqueue a hot-pixel start command");
     };
     assert_eq!(sent_generation, generation);
-    let envelope = capture_protocol_core::decode_envelope(&packet).unwrap();
+    let envelope = capture_protocol_core::decode_envelope(&packet).expect("camera configuration supervisor test operation");
     let command =
-        capture_protocol_core::decode_command(envelope.payload_as_command().unwrap()).unwrap();
+        capture_protocol_core::decode_command(envelope.payload_as_command().expect("camera configuration supervisor test operation")).expect("camera configuration supervisor test operation");
     assert_eq!(
         command.kind,
         capture_protocol::wire::CommandKind::StartHotPixelBaseline
@@ -114,15 +114,15 @@ fn supervisor_routes_hot_pixel_baselines_with_generation_correlation() {
     assert_eq!(snapshot.hot_pixel.awaiting_generation(), Some(generation));
     assert!(snapshot.hot_pixel.latest_report.is_none());
 
-    let stopped_generation = supervisor.stop_hot_pixel_baseline().unwrap();
+    let stopped_generation = supervisor.stop_hot_pixel_baseline().expect("camera configuration supervisor test operation");
     assert_eq!(stopped_generation, generation);
-    let Control::HotPixelBaseline(packet, sent_generation) = receiver.try_recv().unwrap() else {
+    let Control::HotPixelBaseline(packet, sent_generation) = receiver.try_recv().expect("camera configuration supervisor test operation") else {
         panic!("production supervisor did not enqueue a hot-pixel stop command");
     };
     assert_eq!(sent_generation, generation);
-    let envelope = capture_protocol_core::decode_envelope(&packet).unwrap();
+    let envelope = capture_protocol_core::decode_envelope(&packet).expect("camera configuration supervisor test operation");
     let command =
-        capture_protocol_core::decode_command(envelope.payload_as_command().unwrap()).unwrap();
+        capture_protocol_core::decode_command(envelope.payload_as_command().expect("camera configuration supervisor test operation")).expect("camera configuration supervisor test operation");
     assert_eq!(
         command.kind,
         capture_protocol::wire::CommandKind::StopHotPixelBaseline
@@ -141,7 +141,7 @@ fn supervisor_routes_hot_pixel_baselines_with_generation_correlation() {
 fn supervisor_rejects_hot_pixel_baselines_without_a_ready_idle_camera() {
     let supervisor = Supervisor::new();
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
     let mut snapshot = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Camera),
@@ -151,7 +151,7 @@ fn supervisor_rejects_hot_pixel_baselines_without_a_ready_idle_camera() {
         ))),
         ..Snapshot::default()
     };
-    *supervisor.inner.lock().unwrap() = snapshot.clone();
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = snapshot.clone();
     assert!(
         supervisor
             .start_hot_pixel_baseline()
@@ -160,12 +160,12 @@ fn supervisor_rejects_hot_pixel_baselines_without_a_ready_idle_camera() {
     );
 
     snapshot.diagnostics = None;
-    *supervisor.inner.lock().unwrap() = snapshot.clone();
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = snapshot.clone();
     assert!(supervisor.start_hot_pixel_baseline().is_err());
 
     snapshot.diagnostics = Some(diagnostics_with_recording_phase(Some(RecordingPhase::Idle)));
     snapshot.source = Some(capture_protocol::Source::Replay);
-    *supervisor.inner.lock().unwrap() = snapshot.clone();
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = snapshot.clone();
     assert!(
         supervisor
             .start_hot_pixel_baseline()
@@ -175,7 +175,7 @@ fn supervisor_rejects_hot_pixel_baselines_without_a_ready_idle_camera() {
 
     snapshot.source = Some(capture_protocol::Source::Camera);
     snapshot.camera_ready = false;
-    *supervisor.inner.lock().unwrap() = snapshot;
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = snapshot;
     assert!(supervisor.start_hot_pixel_baseline().is_err());
     assert!(receiver.try_recv().is_err());
 }
@@ -330,7 +330,7 @@ fn hot_pixel_calibration_current_requires_matching_post_mask_evidence() {
         9
     ));
     assert!(state.is_current());
-    assert_eq!(state.current_post_mask_report().unwrap().generation, 9);
+    assert_eq!(state.current_post_mask_report().expect("camera configuration supervisor test operation").generation, 9);
     state.invalidate(HotPixelCalibrationInvalidationReason::MaskChanged);
     assert!(!state.is_current());
     assert!(state.current_post_mask_report().is_none());
@@ -364,7 +364,7 @@ fn supervisor_accepts_only_newer_hot_pixel_reports_and_clears_awaiting_on_termin
         hot_pixel_report_fixture(4, capture_protocol::wire::HotPixelBaselineStatus::Completed)
     ));
     assert_eq!(
-        snapshot.hot_pixel.latest_report.as_ref().unwrap().status,
+        snapshot.hot_pixel.latest_report.as_ref().expect("camera configuration supervisor test operation").status,
         capture_protocol::wire::HotPixelBaselineStatus::Running
     );
     assert!(accept_hot_pixel_baseline_report(
@@ -383,7 +383,7 @@ fn supervisor_accepts_only_newer_hot_pixel_reports_and_clears_awaiting_on_termin
             .hot_pixel
             .latest_report
             .as_ref()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .generation,
         6
     );
@@ -491,7 +491,7 @@ fn hot_pixel_calibration_snapshot(
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
         diagnostics: Some(diagnostics_with_recording_phase(Some(RecordingPhase::Idle))),
-        device_capabilities: Some(configuration::evk4_device_capabilities("0.17.0", None).unwrap()),
+        device_capabilities: Some(configuration::evk4_device_capabilities("0.17.0", None).expect("camera configuration supervisor test operation")),
         configuration_state: Some(state),
         acknowledged_configuration: Some(configuration),
         hot_pixel: HotPixelBaselineState {
@@ -512,11 +512,11 @@ fn hot_pixel_calibration_apply_submission_invalidates_and_retains_exact_mask() {
     let snapshot = hot_pixel_calibration_snapshot(51, hot_pixel_calibration_words(), calibration);
     let supervisor = Supervisor::new();
     let (sender, _receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    *supervisor.inner.lock().unwrap() = snapshot.clone();
-    let mut draft = snapshot.configuration_state.clone().unwrap();
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = snapshot.clone();
+    let mut draft = snapshot.configuration_state.clone().expect("camera configuration supervisor test operation");
     draft.requested.biases.diff_on = draft.requested.biases.diff_on.saturating_add(1);
-    supervisor.submit_configuration_state(draft).unwrap();
+    supervisor.submit_configuration_state(draft).expect("camera configuration supervisor test operation");
     let invalidated = supervisor.snapshot();
     assert_eq!(
         invalidated.hot_pixel_calibration.status(),
@@ -531,19 +531,19 @@ fn hot_pixel_calibration_apply_submission_invalidates_and_retains_exact_mask() {
             .current_post_mask_report()
             .is_none()
     );
-    let record = invalidated.hot_pixel_calibration.record().unwrap();
+    let record = invalidated.hot_pixel_calibration.record().expect("camera configuration supervisor test operation");
     assert_eq!(record.applied_mask_words, hot_pixel_calibration_words());
 
     let supervisor = Supervisor::new();
     let (sender, _receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
     let snapshot = hot_pixel_calibration_snapshot(
         51,
         vec![0; native_stream_types::EVK4_HOT_PIXEL_PROFILE.mask.word_count],
         HotPixelCalibrationState::default(),
     );
-    *supervisor.inner.lock().unwrap() = snapshot.clone();
-    let mut state = snapshot.configuration_state.clone().unwrap();
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = snapshot.clone();
+    let mut state = snapshot.configuration_state.clone().expect("camera configuration supervisor test operation");
     state.requested.pixel_mask = hot_pixel_calibration_words();
     let application = HotPixelMaskApplication {
         pre_mask_report: hot_pixel_calibration_report(7, &[(17, 23), (1167, 601)]),
@@ -552,7 +552,7 @@ fn hot_pixel_calibration_apply_submission_invalidates_and_retains_exact_mask() {
     };
     let request_id = supervisor
         .submit_hot_pixel_mask_application(state, application)
-        .unwrap();
+        .expect("camera configuration supervisor test operation");
     assert_eq!(request_id, 2);
     let recorded = supervisor.snapshot();
     assert_eq!(
@@ -566,7 +566,7 @@ fn hot_pixel_calibration_apply_submission_invalidates_and_retains_exact_mask() {
             .current_post_mask_report()
             .is_none()
     );
-    let record = recorded.hot_pixel_calibration.record().unwrap();
+    let record = recorded.hot_pixel_calibration.record().expect("camera configuration supervisor test operation");
     assert_eq!(record.configuration_request_id, request_id);
     assert_eq!(record.applied_session_generation, 51);
     assert_eq!(record.pre_mask_report.generation, 7);
@@ -582,8 +582,8 @@ fn hot_pixel_calibration_reopen_invalidates_current_evidence_and_tracks_session(
         hot_pixel_calibration_snapshot(51, hot_pixel_calibration_words(), calibration);
     snapshot.pending_configuration_request = Some((51, 2));
     snapshot.pending_camera_reopen = true;
-    snapshot.configuration_state.as_mut().unwrap().request_id = 2;
-    snapshot.configuration_state.as_mut().unwrap().apply_status = ApplyStatus::Pending;
+    snapshot.configuration_state.as_mut().expect("camera configuration supervisor test operation").request_id = 2;
+    snapshot.configuration_state.as_mut().expect("camera configuration supervisor test operation").apply_status = ApplyStatus::Pending;
     snapshot.hot_pixel_calibration.camera_reopen_submitted();
     assert_eq!(
         snapshot.hot_pixel_calibration.status(),
@@ -604,7 +604,7 @@ fn hot_pixel_calibration_reopen_invalidates_current_evidence_and_tracks_session(
     reopened.applied = Some(configuration.clone());
     reopened.applied_origin = ValueOrigin::ApplicationShadow;
     reopened.apply_status = ApplyStatus::AppliedUnverified;
-    accept_configuration_state(&mut snapshot, reopened).unwrap();
+    accept_configuration_state(&mut snapshot, reopened).expect("camera configuration supervisor test operation");
     assert_eq!(
         snapshot.hot_pixel_calibration.status(),
         HotPixelCalibrationStatus::Invalidated(
@@ -618,7 +618,7 @@ fn hot_pixel_calibration_reopen_invalidates_current_evidence_and_tracks_session(
             .current_post_mask_report()
             .is_none()
     );
-    let record = snapshot.hot_pixel_calibration.record().unwrap();
+    let record = snapshot.hot_pixel_calibration.record().expect("camera configuration supervisor test operation");
     assert_eq!(record.applied_session_generation, 51);
     assert_eq!(record.reopened_session_generation, Some(52));
     assert_eq!(record.applied_mask_words, hot_pixel_calibration_words());
@@ -719,11 +719,11 @@ fn hot_pixel_calibration_rejects_stale_and_pre_apply_reports_as_verification() {
         snapshot
             .hot_pixel_calibration
             .current_post_mask_report()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .generation,
         8
     );
-    let record = snapshot.hot_pixel_calibration.record().unwrap();
+    let record = snapshot.hot_pixel_calibration.record().expect("camera configuration supervisor test operation");
     assert_eq!(record.pre_mask_report.generation, 7);
 }
 
@@ -757,13 +757,13 @@ fn supervisor_camera_reopen_cancels_active_hot_pixel_baseline() {
     let supervisor = Supervisor::new();
     let state = initial_state(78, RecordingPhase::Idle);
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
         diagnostics: Some(diagnostics_with_recording_phase(Some(RecordingPhase::Idle))),
-        device_capabilities: Some(configuration::evk4_device_capabilities("0.17.0", None).unwrap()),
+        device_capabilities: Some(configuration::evk4_device_capabilities("0.17.0", None).expect("camera configuration supervisor test operation")),
         configuration_state: Some(state.clone()),
         hot_pixel: running_hot_pixel_baseline(
             12,
@@ -776,19 +776,19 @@ fn supervisor_camera_reopen_cancels_active_hot_pixel_baseline() {
     };
     let mut draft = state;
     draft.requested.clock = capture_protocol::wire::ClockValue::External;
-    supervisor.submit_camera_reopen_state(draft).unwrap();
-    let Control::Configuration(_, generation, request_id) = receiver.try_recv().unwrap() else {
+    supervisor.submit_camera_reopen_state(draft).expect("camera configuration supervisor test operation");
+    let Control::Configuration(_, generation, request_id) = receiver.try_recv().expect("camera configuration supervisor test operation") else {
         panic!("camera reopen did not enqueue the configuration request");
     };
     assert_eq!((generation, request_id), (78, 2));
-    let Control::HotPixelBaseline(packet, cancelled_generation) = receiver.try_recv().unwrap()
+    let Control::HotPixelBaseline(packet, cancelled_generation) = receiver.try_recv().expect("camera configuration supervisor test operation")
     else {
         panic!("camera reopen did not enqueue the hot-pixel stop");
     };
     assert_eq!(cancelled_generation, 12);
-    let envelope = capture_protocol_core::decode_envelope(&packet).unwrap();
+    let envelope = capture_protocol_core::decode_envelope(&packet).expect("camera configuration supervisor test operation");
     let command =
-        capture_protocol_core::decode_command(envelope.payload_as_command().unwrap()).unwrap();
+        capture_protocol_core::decode_command(envelope.payload_as_command().expect("camera configuration supervisor test operation")).expect("camera configuration supervisor test operation");
     assert_eq!(
         command.kind,
         capture_protocol::wire::CommandKind::StopHotPixelBaseline
@@ -799,13 +799,13 @@ fn supervisor_camera_reopen_cancels_active_hot_pixel_baseline() {
     assert_eq!(snapshot.hot_pixel.awaiting_generation(), None);
     assert!(!snapshot.hot_pixel.stop_requested());
     assert_eq!(snapshot.hot_pixel.requested_generation(), 12);
-    let cancellation = snapshot.hot_pixel.cancellation().unwrap();
+    let cancellation = snapshot.hot_pixel.cancellation().expect("camera configuration supervisor test operation");
     assert_eq!(cancellation.generation, 12);
     assert_eq!(
         cancellation.reason,
         HotPixelBaselineCancellationReason::CameraReopen
     );
-    let report = snapshot.hot_pixel.latest_report.clone().unwrap();
+    let report = snapshot.hot_pixel.latest_report.clone().expect("camera configuration supervisor test operation");
     assert_eq!(report.generation, 12);
     assert_eq!(
         report.status,
@@ -820,7 +820,7 @@ fn supervisor_camera_reopen_cancels_active_hot_pixel_baseline() {
         )
     ));
     assert_eq!(
-        snapshot.hot_pixel.latest_report.as_ref().unwrap().status,
+        snapshot.hot_pixel.latest_report.as_ref().expect("camera configuration supervisor test operation").status,
         capture_protocol::wire::HotPixelBaselineStatus::Cancelled
     );
 }
@@ -842,13 +842,13 @@ fn supervisor_session_generation_change_cancels_active_hot_pixel_baseline() {
         accept_configuration_state(&mut snapshot, initial_state(52, RecordingPhase::Idle)).is_err()
     );
     assert_eq!(snapshot.hot_pixel.awaiting_generation(), None);
-    let cancellation = snapshot.hot_pixel.cancellation().unwrap();
+    let cancellation = snapshot.hot_pixel.cancellation().expect("camera configuration supervisor test operation");
     assert_eq!(cancellation.generation, 17);
     assert_eq!(
         cancellation.reason,
         HotPixelBaselineCancellationReason::SessionGenerationChanged
     );
-    let report = snapshot.hot_pixel.latest_report.unwrap();
+    let report = snapshot.hot_pixel.latest_report.expect("camera configuration supervisor test operation");
     assert_eq!(report.generation, 17);
     assert_eq!(
         report.status,
@@ -875,15 +875,15 @@ fn supervisor_source_loss_cancels_active_hot_pixel_baseline() {
     set(&inner, &notifications, |snapshot| {
         snapshot.phase = Phase::Stopping;
     });
-    let snapshot = inner.lock().unwrap();
+    let snapshot = inner.lock().expect("camera configuration supervisor test operation");
     assert_eq!(snapshot.hot_pixel.awaiting_generation(), None);
-    let cancellation = snapshot.hot_pixel.cancellation().unwrap();
+    let cancellation = snapshot.hot_pixel.cancellation().expect("camera configuration supervisor test operation");
     assert_eq!(cancellation.generation, 23);
     assert_eq!(
         cancellation.reason,
         HotPixelBaselineCancellationReason::SourceNotReady
     );
-    let report = snapshot.hot_pixel.latest_report.as_ref().unwrap();
+    let report = snapshot.hot_pixel.latest_report.as_ref().expect("camera configuration supervisor test operation");
     assert_eq!(report.generation, 23);
     assert_eq!(
         report.status,
@@ -895,27 +895,27 @@ fn supervisor_source_loss_cancels_active_hot_pixel_baseline() {
 fn supervisor_normal_hot_pixel_stop_accepts_the_completed_report() {
     let supervisor = Supervisor::new();
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
         diagnostics: Some(diagnostics_with_recording_phase(Some(RecordingPhase::Idle))),
         ..Snapshot::default()
     };
-    let generation = supervisor.start_hot_pixel_baseline().unwrap();
-    let Control::HotPixelBaseline(_, started_generation) = receiver.try_recv().unwrap() else {
+    let generation = supervisor.start_hot_pixel_baseline().expect("camera configuration supervisor test operation");
+    let Control::HotPixelBaseline(_, started_generation) = receiver.try_recv().expect("camera configuration supervisor test operation") else {
         panic!("hot-pixel start was not enqueued");
     };
     assert_eq!(started_generation, generation);
-    assert_eq!(supervisor.stop_hot_pixel_baseline().unwrap(), generation);
-    let Control::HotPixelBaseline(packet, stopped_generation) = receiver.try_recv().unwrap() else {
+    assert_eq!(supervisor.stop_hot_pixel_baseline().expect("camera configuration supervisor test operation"), generation);
+    let Control::HotPixelBaseline(packet, stopped_generation) = receiver.try_recv().expect("camera configuration supervisor test operation") else {
         panic!("hot-pixel stop was not enqueued");
     };
     assert_eq!(stopped_generation, generation);
-    let envelope = capture_protocol_core::decode_envelope(&packet).unwrap();
+    let envelope = capture_protocol_core::decode_envelope(&packet).expect("camera configuration supervisor test operation");
     let command =
-        capture_protocol_core::decode_command(envelope.payload_as_command().unwrap()).unwrap();
+        capture_protocol_core::decode_command(envelope.payload_as_command().expect("camera configuration supervisor test operation")).expect("camera configuration supervisor test operation");
     assert_eq!(
         command.kind,
         capture_protocol::wire::CommandKind::StopHotPixelBaseline
@@ -933,7 +933,7 @@ fn supervisor_normal_hot_pixel_stop_accepts_the_completed_report() {
     assert!(!snapshot.hot_pixel.stop_requested());
     assert!(snapshot.hot_pixel.cancellation().is_none());
     assert_eq!(
-        snapshot.hot_pixel.latest_report.as_ref().unwrap().status,
+        snapshot.hot_pixel.latest_report.as_ref().expect("camera configuration supervisor test operation").status,
         capture_protocol::wire::HotPixelBaselineStatus::Completed
     );
     assert!(snapshot.hot_pixel.report_is_current());
@@ -1013,7 +1013,7 @@ fn calibrated_recording_state_rejects_invalid_transitions_and_preserves_its_plan
         ))
     );
 
-    state.begin_baseline(7, Instant::now()).unwrap();
+    state.begin_baseline(7, Instant::now()).expect("camera configuration supervisor test operation");
     assert_eq!(state.baseline_generation(), Some(7));
     assert!(state.baseline_deadline().is_some());
     assert_eq!(
@@ -1028,13 +1028,13 @@ fn calibrated_recording_state_rejects_invalid_transitions_and_preserves_its_plan
             CalibratedRecordingStage::Baseline
         ))
     );
-    state.request_stop(7).unwrap();
+    state.request_stop(7).expect("camera configuration supervisor test operation");
     assert_eq!(state.stage(), CalibratedRecordingStage::Baseline);
     assert_eq!(state.baseline_generation(), Some(7));
 
     state
         .submit_mask_apply(CalibratedRequest::new(51, 2), mask.clone())
-        .unwrap();
+        .expect("camera configuration supervisor test operation");
     assert_eq!(state.stage(), CalibratedRecordingStage::Apply);
     assert_eq!(state.mask(), Some(&mask));
     assert_eq!(
@@ -1043,9 +1043,9 @@ fn calibrated_recording_state_rejects_invalid_transitions_and_preserves_its_plan
             CalibratedRecordingStage::Apply
         ))
     );
-    state.submit_reopen(CalibratedRequest::new(51, 2)).unwrap();
+    state.submit_reopen(CalibratedRequest::new(51, 2)).expect("camera configuration supervisor test operation");
     assert_eq!(state.stage(), CalibratedRecordingStage::Reopen);
-    state.begin_verification(8, Instant::now()).unwrap();
+    state.begin_verification(8, Instant::now()).expect("camera configuration supervisor test operation");
     assert_eq!(state.stage(), CalibratedRecordingStage::Verification);
     assert_eq!(state.verification_generation(), Some(8));
     assert_eq!(
@@ -1054,7 +1054,7 @@ fn calibrated_recording_state_rejects_invalid_transitions_and_preserves_its_plan
             CalibratedRecordingStage::Verification
         ))
     );
-    state.begin_recording_start().unwrap();
+    state.begin_recording_start().expect("camera configuration supervisor test operation");
     assert_eq!(state.stage(), CalibratedRecordingStage::RecordingStart);
     assert_eq!(
         state.complete_verification(),
@@ -1062,7 +1062,7 @@ fn calibrated_recording_state_rejects_invalid_transitions_and_preserves_its_plan
             CalibratedRecordingStage::RecordingStart
         ))
     );
-    state.complete_recording_start().unwrap();
+    state.complete_recording_start().expect("camera configuration supervisor test operation");
     assert_eq!(state.stage(), CalibratedRecordingStage::Completed);
     assert!(!state.is_active());
     assert_eq!(state.plan(), Some(&plan));
@@ -1083,7 +1083,7 @@ fn calibrated_recording_state_rejects_invalid_transitions_and_preserves_its_plan
         stage: CalibratedRecordingFailureStage::Baseline,
         reason: CalibratedRecordingCancellationReason::OperatorRequested,
     };
-    cancelled.cancel(cancellation.clone()).unwrap();
+    cancelled.cancel(cancellation.clone()).expect("camera configuration supervisor test operation");
     assert_eq!(cancelled.stage(), CalibratedRecordingStage::Cancelled);
     assert_eq!(cancelled.cancellation(), Some(&cancellation));
     assert!(cancelled.plan().is_some());
@@ -1107,7 +1107,7 @@ fn calibrated_recording_base(context: RecordingContext) -> Snapshot {
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
         diagnostics: Some(diagnostics_with_recording_phase(Some(RecordingPhase::Idle))),
-        device_capabilities: Some(configuration::evk4_device_capabilities("0.17.0", None).unwrap()),
+        device_capabilities: Some(configuration::evk4_device_capabilities("0.17.0", None).expect("camera configuration supervisor test operation")),
         configuration_state: Some(state),
         acknowledged_configuration: Some(configuration),
         recording_context: context,
@@ -1143,7 +1143,7 @@ impl CalibratedRecordingHarness {
                 true,
                 true,
             )
-            .unwrap();
+            .expect("camera configuration supervisor test operation");
     }
 
     fn start_without_verification(&self, destination: &str) {
@@ -1155,7 +1155,7 @@ impl CalibratedRecordingHarness {
                 false,
                 true,
             )
-            .unwrap();
+            .expect("camera configuration supervisor test operation");
     }
 
     fn start_detected(&self, destination: &str) {
@@ -1167,7 +1167,7 @@ impl CalibratedRecordingHarness {
                 true,
                 true,
             )
-            .unwrap();
+            .expect("camera configuration supervisor test operation");
     }
 
     fn start_calibration_only(&self) {
@@ -1179,7 +1179,7 @@ impl CalibratedRecordingHarness {
                 true,
                 false,
             )
-            .unwrap();
+            .expect("camera configuration supervisor test operation");
     }
 
     fn accept_report(&self, generation: u64, candidates: &[(u16, u16)]) {
@@ -1188,7 +1188,7 @@ impl CalibratedRecordingHarness {
             &mut snapshot,
             hot_pixel_calibration_report(generation, candidates)
         ));
-        *self.supervisor.inner.lock().unwrap() = snapshot;
+        *self.supervisor.inner.lock().expect("camera configuration supervisor test operation") = snapshot;
     }
 
     fn accept_completed_baseline(&self) -> u64 {
@@ -1207,7 +1207,7 @@ impl CalibratedRecordingHarness {
         let (session_generation, request_id) = snapshot
             .pending_configuration_request
             .expect("mask apply pending");
-        let mut state = snapshot.configuration_state.clone().unwrap();
+        let mut state = snapshot.configuration_state.clone().expect("camera configuration supervisor test operation");
         assert_eq!(
             (state.session_generation, state.request_id),
             (session_generation, request_id)
@@ -1222,7 +1222,7 @@ impl CalibratedRecordingHarness {
         state.error = None;
         self.supervisor
             .accept_worker_configuration_state_for_test(state)
-            .unwrap();
+            .expect("camera configuration supervisor test operation");
     }
 
     fn reject_pending_configuration(&self, error: &str) {
@@ -1230,7 +1230,7 @@ impl CalibratedRecordingHarness {
         let (session_generation, request_id) = snapshot
             .pending_configuration_request
             .expect("configuration pending");
-        let mut state = snapshot.configuration_state.clone().unwrap();
+        let mut state = snapshot.configuration_state.clone().expect("camera configuration supervisor test operation");
         assert_eq!(
             (state.session_generation, state.request_id),
             (session_generation, request_id)
@@ -1238,7 +1238,7 @@ impl CalibratedRecordingHarness {
         state.acknowledged_request_id = snapshot
             .configuration_state
             .as_ref()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .acknowledged_request_id;
         state.apply_status = ApplyStatus::Rejected;
         state.error = Some(error.into());
@@ -1253,7 +1253,7 @@ impl CalibratedRecordingHarness {
         let (_, request_id) = snapshot
             .pending_configuration_request
             .expect("reopen pending");
-        let previous = snapshot.configuration_state.clone().unwrap();
+        let previous = snapshot.configuration_state.clone().expect("camera configuration supervisor test operation");
         assert_eq!(previous.request_id, request_id);
         let generation = previous.session_generation + 1;
         let mut reopened = initial_state(generation, RecordingPhase::Idle);
@@ -1268,7 +1268,7 @@ impl CalibratedRecordingHarness {
         reopened.readback_mode = ReadbackMode::ApplicationShadow;
         self.supervisor
             .accept_worker_configuration_state_for_test(reopened)
-            .unwrap();
+            .expect("camera configuration supervisor test operation");
         generation
     }
 }
@@ -1282,9 +1282,9 @@ fn next_hot_pixel_control(
     else {
         panic!("expected a hot-pixel baseline control");
     };
-    let envelope = capture_protocol_core::decode_envelope(&packet).unwrap();
+    let envelope = capture_protocol_core::decode_envelope(&packet).expect("camera configuration supervisor test operation");
     let command =
-        capture_protocol_core::decode_command(envelope.payload_as_command().unwrap()).unwrap();
+        capture_protocol_core::decode_command(envelope.payload_as_command().expect("camera configuration supervisor test operation")).expect("camera configuration supervisor test operation");
     assert_eq!(command.kind, expected);
     assert_eq!(command.baseline_generation, generation);
     generation
@@ -1303,9 +1303,9 @@ fn next_recording_start(receiver: &Receiver<Control>) -> (String, u32, Recording
     else {
         panic!("expected a recording start control");
     };
-    let envelope = capture_protocol_core::decode_envelope(&packet).unwrap();
+    let envelope = capture_protocol_core::decode_envelope(&packet).expect("camera configuration supervisor test operation");
     let command =
-        capture_protocol_core::decode_command(envelope.payload_as_command().unwrap()).unwrap();
+        capture_protocol_core::decode_command(envelope.payload_as_command().expect("camera configuration supervisor test operation")).expect("camera configuration supervisor test operation");
     assert_eq!(
         command.kind,
         capture_protocol::wire::CommandKind::StartRecording
@@ -1320,7 +1320,7 @@ fn next_recording_start(receiver: &Receiver<Control>) -> (String, u32, Recording
 fn expected_dominant_mask(x: u16, y: u16) -> Vec<u64> {
     let profile = native_stream_types::EVK4_HOT_PIXEL_PROFILE;
     let mut words = vec![0_u64; profile.mask.word_count];
-    profile.mask.place_pixel(&mut words, 0, x, y).unwrap();
+    profile.mask.place_pixel(&mut words, 0, x, y).expect("camera configuration supervisor test operation");
     words
 }
 
@@ -1391,7 +1391,7 @@ fn detected_selection_masks_every_ranked_candidate() {
     );
     let apply_packet = next_configuration_control(&harness.receiver);
     let apply =
-        configuration::decode_configuration_state(&apply_packet, Some(51), Some(1), None).unwrap();
+        configuration::decode_configuration_state(&apply_packet, Some(51), Some(1), None).expect("camera configuration supervisor test operation");
     assert!(apply.requested.pixel_mask.iter().any(|word| *word != 0));
     let record = harness
         .supervisor
@@ -1451,7 +1451,7 @@ fn hot_pixel_calibrated_recording_orders_apply_reopen_verify_and_recording_with_
     let apply_packet = next_configuration_control(&harness.receiver);
     assert!(harness.receiver.try_recv().is_err());
     let apply =
-        configuration::decode_configuration_state(&apply_packet, Some(51), Some(1), None).unwrap();
+        configuration::decode_configuration_state(&apply_packet, Some(51), Some(1), None).expect("camera configuration supervisor test operation");
     assert_eq!(
         apply.requested.pixel_mask,
         expected_dominant_mask(1167, 601)
@@ -1486,7 +1486,7 @@ fn hot_pixel_calibrated_recording_orders_apply_reopen_verify_and_recording_with_
     );
     let reopen_packet = next_configuration_control(&harness.receiver);
     assert!(harness.receiver.try_recv().is_err());
-    let reopen = configuration::decode_camera_reconnect_request(&reopen_packet).unwrap();
+    let reopen = configuration::decode_camera_reconnect_request(&reopen_packet).expect("camera configuration supervisor test operation");
     assert_eq!(
         reopen.requested.pixel_mask,
         expected_dominant_mask(1167, 601)
@@ -1527,7 +1527,7 @@ fn hot_pixel_calibrated_recording_orders_apply_reopen_verify_and_recording_with_
         snapshot
             .hot_pixel_calibration
             .record()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .reopened_session_generation,
         Some(52)
     );
@@ -1596,7 +1596,7 @@ fn hot_pixel_calibrated_recording_rejects_a_stale_pre_apply_baseline() {
         hot_pixel_calibration_report(baseline_generation + 1, &[(17, 23)])
     ));
     snapshot.hot_pixel.lifecycle = HotPixelBaselineLifecycle::Idle;
-    *harness.supervisor.inner.lock().unwrap() = snapshot;
+    *harness.supervisor.inner.lock().expect("camera configuration supervisor test operation") = snapshot;
     let failure = match harness.supervisor.advance_calibrated_recording() {
         CalibratedRecordingAdvance::Failed(failure) => failure,
         other => panic!("expected a stale-report failure, got {other:?}"),
@@ -1655,7 +1655,7 @@ fn hot_pixel_calibrated_recording_rejects_a_stale_report_as_post_mask_verificati
         hot_pixel_calibration_report(baseline_generation, &[])
     ));
     snapshot.hot_pixel.lifecycle = HotPixelBaselineLifecycle::Idle;
-    *harness.supervisor.inner.lock().unwrap() = snapshot;
+    *harness.supervisor.inner.lock().expect("camera configuration supervisor test operation") = snapshot;
     let failure = match harness.supervisor.advance_calibrated_recording() {
         CalibratedRecordingAdvance::Failed(failure) => failure,
         other => panic!("expected a stale verification failure, got {other:?}"),
@@ -1809,17 +1809,17 @@ fn hot_pixel_calibrated_recording_blocks_recording_when_the_active_mask_changes_
     snapshot
         .acknowledged_configuration
         .as_mut()
-        .unwrap()
+        .expect("camera configuration supervisor test operation")
         .pixel_mask = vec![0; native_stream_types::EVK4_HOT_PIXEL_PROFILE.mask.word_count];
     snapshot
         .configuration_state
         .as_mut()
-        .unwrap()
+        .expect("camera configuration supervisor test operation")
         .applied
         .as_mut()
-        .unwrap()
+        .expect("camera configuration supervisor test operation")
         .pixel_mask = vec![0; native_stream_types::EVK4_HOT_PIXEL_PROFILE.mask.word_count];
-    *harness.supervisor.inner.lock().unwrap() = snapshot;
+    *harness.supervisor.inner.lock().expect("camera configuration supervisor test operation") = snapshot;
     let failure = match harness.supervisor.advance_calibrated_recording() {
         CalibratedRecordingAdvance::Failed(failure) => failure,
         other => panic!("expected a changed-mask failure, got {other:?}"),
@@ -1914,7 +1914,7 @@ fn hot_pixel_calibrated_recording_rejects_a_second_active_flow() {
             .supervisor
             .calibrated_recording()
             .plan()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .destination,
         "first-flow.mcap"
     );
@@ -1949,7 +1949,7 @@ fn hot_pixel_calibrated_recording_operator_cancel_stops_the_baseline_and_never_r
     let state = harness.supervisor.calibrated_recording();
     assert_eq!(state.stage(), CalibratedRecordingStage::Cancelled);
     assert_eq!(
-        state.cancellation().unwrap().reason,
+        state.cancellation().expect("camera configuration supervisor test operation").reason,
         CalibratedRecordingCancellationReason::OperatorRequested
     );
     assert_eq!(
@@ -1962,7 +1962,7 @@ fn hot_pixel_calibrated_recording_operator_cancel_stops_the_baseline_and_never_r
             .snapshot()
             .hot_pixel
             .cancellation()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .reason,
         HotPixelBaselineCancellationReason::CalibratedRecordingStopped
     );
@@ -1976,7 +1976,7 @@ fn hot_pixel_calibrated_recording_fails_before_recording_when_the_source_is_not_
         &harness.receiver,
         capture_protocol::wire::CommandKind::StartHotPixelBaseline,
     );
-    harness.supervisor.inner.lock().unwrap().camera_ready = false;
+    harness.supervisor.inner.lock().expect("camera configuration supervisor test operation").camera_ready = false;
     let failure = match harness.supervisor.advance_calibrated_recording() {
         CalibratedRecordingAdvance::Failed(failure) => failure,
         other => panic!("expected a source failure, got {other:?}"),
@@ -2000,10 +2000,10 @@ fn hot_pixel_calibrated_recording_fails_before_recording_when_the_source_is_not_
 fn supervisor_api_emits_typed_mask_and_absent_rate_limiter_request() {
     let supervisor = Supervisor::new();
     let state = initial_state(73, RecordingPhase::Idle);
-    let capabilities = configuration::evk4_device_capabilities("fixture", None).unwrap();
+    let capabilities = configuration::evk4_device_capabilities("fixture", None).expect("camera configuration supervisor test operation");
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
@@ -2015,14 +2015,14 @@ fn supervisor_api_emits_typed_mask_and_absent_rate_limiter_request() {
     let mut draft = state.clone();
     draft.requested.pixel_mask[0] = 1;
     draft.requested.rate_limiter = None;
-    supervisor.submit_configuration_state(draft).unwrap();
-    let Control::Configuration(packet, generation, request_id) = receiver.try_recv().unwrap()
+    supervisor.submit_configuration_state(draft).expect("camera configuration supervisor test operation");
+    let Control::Configuration(packet, generation, request_id) = receiver.try_recv().expect("camera configuration supervisor test operation")
     else {
         panic!("production supervisor did not enqueue a configuration envelope");
     };
     assert_eq!((generation, request_id), (73, 2));
     let decoded =
-        configuration::decode_configuration_state(&packet, Some(73), Some(1), None).unwrap();
+        configuration::decode_configuration_state(&packet, Some(73), Some(1), None).expect("camera configuration supervisor test operation");
     assert_eq!(decoded.requested.pixel_mask[0], 1);
     assert_eq!(decoded.requested.rate_limiter, None);
     assert_eq!(decoded.current, None);
@@ -2046,8 +2046,8 @@ fn display_request_encodes_acknowledged_camera_shadow_not_caller_fields() {
     acknowledged_state.readback_mode = ReadbackMode::ApplicationShadow;
     acknowledged_state.acknowledged_request_id = acknowledged_state.request_id;
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
@@ -2067,14 +2067,14 @@ fn display_request_encodes_acknowledged_camera_shadow_not_caller_fields() {
     request.applied = Some(forged_applied);
     request.applied_origin = ValueOrigin::ApplicationRequest;
     request.readback_mode = ReadbackMode::Unavailable;
-    supervisor.submit_configuration_state(request).unwrap();
-    let Control::Configuration(packet, generation, request_id) = receiver.try_recv().unwrap()
+    supervisor.submit_configuration_state(request).expect("camera configuration supervisor test operation");
+    let Control::Configuration(packet, generation, request_id) = receiver.try_recv().expect("camera configuration supervisor test operation")
     else {
         panic!("production supervisor did not enqueue the display request");
     };
     assert_eq!((generation, request_id), (77, 2));
     let decoded =
-        configuration::decode_configuration_state(&packet, Some(77), Some(1), None).unwrap();
+        configuration::decode_configuration_state(&packet, Some(77), Some(1), None).expect("camera configuration supervisor test operation");
     assert_eq!(decoded.current, Some(acknowledged.clone()));
     assert_eq!(decoded.current_origin, ValueOrigin::ApplicationShadow);
     assert_eq!(decoded.applied, Some(acknowledged));
@@ -2097,8 +2097,8 @@ fn supervisor_rejects_configuration_for_non_camera_source_without_enqueue() {
     let supervisor = Supervisor::new();
     let state = initial_state(74, RecordingPhase::Idle);
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Synthetic),
         camera_ready: false,
@@ -2122,13 +2122,13 @@ fn supervisor_explicit_reopen_route_accepts_valid_open_time_draft_only() {
     let supervisor = Supervisor::new();
     let state = initial_state(78, RecordingPhase::Idle);
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
         diagnostics: Some(diagnostics_with_recording_phase(Some(RecordingPhase::Idle))),
-        device_capabilities: Some(configuration::evk4_device_capabilities("0.17.0", None).unwrap()),
+        device_capabilities: Some(configuration::evk4_device_capabilities("0.17.0", None).expect("camera configuration supervisor test operation")),
         configuration_state: Some(state.clone()),
         ..Snapshot::default()
     };
@@ -2147,13 +2147,13 @@ fn supervisor_explicit_reopen_route_accepts_valid_open_time_draft_only() {
             .is_err()
     );
     assert!(receiver.try_recv().is_err());
-    supervisor.submit_camera_reopen_state(draft).unwrap();
-    let Control::Configuration(packet, generation, request_id) = receiver.try_recv().unwrap()
+    supervisor.submit_camera_reopen_state(draft).expect("camera configuration supervisor test operation");
+    let Control::Configuration(packet, generation, request_id) = receiver.try_recv().expect("camera configuration supervisor test operation")
     else {
         panic!("production supervisor did not enqueue the reopen request");
     };
     assert_eq!((generation, request_id), (78, 2));
-    let decoded = configuration::decode_camera_reconnect_request(&packet).unwrap();
+    let decoded = configuration::decode_camera_reconnect_request(&packet).expect("camera configuration supervisor test operation");
     assert_eq!(
         decoded.requested.clock,
         capture_protocol::wire::ClockValue::External
@@ -2173,13 +2173,13 @@ fn supervisor_admits_only_native_threshold_wire_representation_through_the_live_
     let supervisor = Supervisor::new();
     let state = initial_state(81, RecordingPhase::Idle);
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    let legacy_capabilities = configuration::evk4_device_capabilities("0.18.2", None).unwrap();
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    let legacy_capabilities = configuration::evk4_device_capabilities("0.18.2", None).expect("camera configuration supervisor test operation");
     let legacy_threshold = legacy_capabilities
         .attributes
         .iter()
         .find(|attribute| attribute.id == capture_protocol::wire::AttributeId::BiasDiffOn)
-        .unwrap();
+        .expect("camera configuration supervisor test operation");
     assert_eq!(
         legacy_capabilities.model,
         capture_protocol::wire::DeviceModel::PropheseeEvk4
@@ -2196,7 +2196,7 @@ fn supervisor_admits_only_native_threshold_wire_representation_through_the_live_
     );
     assert!(legacy_threshold.bounds.minimum.is_none());
     assert!(legacy_threshold.bounds.maximum.is_none());
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
@@ -2216,12 +2216,12 @@ fn supervisor_admits_only_native_threshold_wire_representation_through_the_live_
     );
     assert!(receiver.try_recv().is_err());
 
-    let native_capabilities = configuration::evk4_device_capabilities("0.17.0", None).unwrap();
+    let native_capabilities = configuration::evk4_device_capabilities("0.17.0", None).expect("camera configuration supervisor test operation");
     let native_threshold = native_capabilities
         .attributes
         .iter()
         .find(|attribute| attribute.id == capture_protocol::wire::AttributeId::BiasDiffOff)
-        .unwrap();
+        .expect("camera configuration supervisor test operation");
     assert_eq!(
         native_capabilities.model,
         capture_protocol::wire::DeviceModel::PropheseeEvk4
@@ -2240,7 +2240,7 @@ fn supervisor_admits_only_native_threshold_wire_representation_through_the_live_
         native_threshold.bounds.maximum,
         Some(configuration::CapabilityValue::Int16(i16::from(u8::MAX)))
     );
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
@@ -2253,14 +2253,14 @@ fn supervisor_admits_only_native_threshold_wire_representation_through_the_live_
     requested.requested.biases.diff_off = i16::from(u8::MAX);
     supervisor
         .submit_configuration_state(requested.clone())
-        .unwrap();
-    let Control::Configuration(packet, generation, request_id) = receiver.try_recv().unwrap()
+        .expect("camera configuration supervisor test operation");
+    let Control::Configuration(packet, generation, request_id) = receiver.try_recv().expect("camera configuration supervisor test operation")
     else {
         panic!("production supervisor did not enqueue a live threshold request");
     };
     assert_eq!((generation, request_id), (81, 2));
     let decoded =
-        configuration::decode_configuration_state(&packet, Some(81), Some(1), None).unwrap();
+        configuration::decode_configuration_state(&packet, Some(81), Some(1), None).expect("camera configuration supervisor test operation");
     assert_eq!(decoded.requested.biases.diff_on, 0);
     assert_eq!(decoded.requested.biases.diff_off, i16::from(u8::MAX));
     assert_eq!(decoded.apply_status, ApplyStatus::Pending);
@@ -2273,15 +2273,15 @@ fn supervisor_rejects_reopen_during_recording_and_stale_generation() {
     let supervisor = Supervisor::new();
     let state = initial_state(78, RecordingPhase::Recording);
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Camera),
         camera_ready: true,
         diagnostics: Some(diagnostics_with_recording_phase(Some(
             RecordingPhase::Recording,
         ))),
-        device_capabilities: Some(configuration::evk4_device_capabilities("0.17.0", None).unwrap()),
+        device_capabilities: Some(configuration::evk4_device_capabilities("0.17.0", None).expect("camera configuration supervisor test operation")),
         configuration_state: Some(state.clone()),
         ..Snapshot::default()
     };
@@ -2349,7 +2349,7 @@ fn supervisor_accepts_only_matching_fresh_generation_after_reopen() {
     assert_eq!(snapshot.pending_configuration_request, Some((78, 3)));
     assert!(snapshot.pending_camera_reopen);
 
-    accept_configuration_state(&mut snapshot, reopened.clone()).unwrap();
+    accept_configuration_state(&mut snapshot, reopened.clone()).expect("camera configuration supervisor test operation");
 
     assert_eq!(snapshot.configuration_state, Some(reopened));
     assert_eq!(snapshot.pending_configuration_request, None);
@@ -2373,12 +2373,12 @@ fn supervisor_retries_failed_sensor_requests_against_the_acknowledged_configurat
         failed.applied_origin = ValueOrigin::ApplicationShadow;
         failed.apply_status = apply_status;
         failed.error = Some(format!("{apply_status:?} from the backend"));
-        let capabilities = configuration::evk4_device_capabilities("0.17.0", None).unwrap();
+        let capabilities = configuration::evk4_device_capabilities("0.17.0", None).expect("camera configuration supervisor test operation");
 
         let locked = Supervisor::new();
         let (locked_sender, locked_receiver) = mpsc::sync_channel(8);
-        *locked.control.lock().unwrap() = Some(locked_sender);
-        *locked.inner.lock().unwrap() = Snapshot {
+        *locked.control.lock().expect("camera configuration supervisor test operation") = Some(locked_sender);
+        *locked.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
             phase: Phase::Running,
             source: Some(capture_protocol::Source::Camera),
             camera_ready: true,
@@ -2399,8 +2399,8 @@ fn supervisor_retries_failed_sensor_requests_against_the_acknowledged_configurat
 
         let supervisor = Supervisor::new();
         let (sender, receiver) = mpsc::sync_channel(8);
-        *supervisor.control.lock().unwrap() = Some(sender);
-        *supervisor.inner.lock().unwrap() = Snapshot {
+        *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+        *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
             phase: Phase::Running,
             source: Some(capture_protocol::Source::Camera),
             camera_ready: true,
@@ -2413,14 +2413,14 @@ fn supervisor_retries_failed_sensor_requests_against_the_acknowledged_configurat
 
         supervisor
             .submit_configuration_state(failed.clone())
-            .unwrap();
-        let Control::Configuration(packet, generation, request_id) = receiver.try_recv().unwrap()
+            .expect("camera configuration supervisor test operation");
+        let Control::Configuration(packet, generation, request_id) = receiver.try_recv().expect("camera configuration supervisor test operation")
         else {
             panic!("matching failed request was not re-enqueued by the production supervisor");
         };
         assert_eq!((generation, request_id), (82, 3));
         let decoded =
-            configuration::decode_configuration_state(&packet, Some(82), Some(2), None).unwrap();
+            configuration::decode_configuration_state(&packet, Some(82), Some(2), None).expect("camera configuration supervisor test operation");
         assert_eq!(decoded.requested, failed.requested);
         assert_eq!(decoded.apply_status, ApplyStatus::Pending);
         assert_eq!(decoded.acknowledged_request_id, 0);
@@ -2437,12 +2437,12 @@ fn supervisor_retries_failed_sensor_requests_against_the_acknowledged_configurat
             accepted
                 .configuration_state
                 .as_ref()
-                .unwrap()
+                .expect("camera configuration supervisor test operation")
                 .acknowledged_request_id,
             1
         );
         assert_eq!(
-            accepted.configuration_state.as_ref().unwrap().applied,
+            accepted.configuration_state.as_ref().expect("camera configuration supervisor test operation").applied,
             Some(acknowledged.clone())
         );
     }
@@ -2478,8 +2478,8 @@ fn supervisor_admits_display_only_request_during_synthetic_recording() {
     let supervisor = Supervisor::new();
     let state = initial_state(78, RecordingPhase::Recording);
     let (sender, receiver) = mpsc::sync_channel(8);
-    *supervisor.control.lock().unwrap() = Some(sender);
-    *supervisor.inner.lock().unwrap() = Snapshot {
+    *supervisor.control.lock().expect("camera configuration supervisor test operation") = Some(sender);
+    *supervisor.inner.lock().expect("camera configuration supervisor test operation") = Snapshot {
         phase: Phase::Running,
         source: Some(capture_protocol::Source::Synthetic),
         camera_ready: false,
@@ -2489,14 +2489,14 @@ fn supervisor_admits_display_only_request_during_synthetic_recording() {
     let mut request = state;
     request.visualization.display_mode = capture_protocol::wire::DisplayMode::Automatic;
     request.visualization.display_preset = capture_protocol::wire::DisplayPreset::Context;
-    supervisor.submit_configuration_state(request).unwrap();
-    let Control::Configuration(packet, generation, request_id) = receiver.try_recv().unwrap()
+    supervisor.submit_configuration_state(request).expect("camera configuration supervisor test operation");
+    let Control::Configuration(packet, generation, request_id) = receiver.try_recv().expect("camera configuration supervisor test operation")
     else {
         panic!("production supervisor did not enqueue synthetic display settings");
     };
     assert_eq!((generation, request_id), (78, 2));
     let decoded =
-        configuration::decode_configuration_state(&packet, Some(78), Some(1), None).unwrap();
+        configuration::decode_configuration_state(&packet, Some(78), Some(1), None).expect("camera configuration supervisor test operation");
     assert_eq!(decoded.requested, DeviceSensorConfiguration::default());
     assert_eq!(decoded.recording.phase, RecordingPhase::Recording);
     assert_eq!(
@@ -2518,7 +2518,7 @@ fn unknown_reported_bias_bounds_reject_only_changed_biases() {
     let before = DeviceSensorConfiguration::default();
     let mut after = before.clone();
     after.x_mask[0] = 1;
-    let unknown = configuration::evk4_device_capabilities("fixture", None).unwrap();
+    let unknown = configuration::evk4_device_capabilities("fixture", None).expect("camera configuration supervisor test operation");
     assert!(validate_live_sensor_changes(&before, &after, Some(&unknown)).is_ok());
     after.biases.fo = 1;
     assert!(
@@ -2529,9 +2529,9 @@ fn unknown_reported_bias_bounds_reject_only_changed_biases() {
     let mut bounds = configuration::BiasBoundsTable::new();
     bounds.insert(
         configuration::BiasField::Fo,
-        configuration::BiasBounds::new(0, 2).unwrap(),
+        configuration::BiasBounds::new(0, 2).expect("camera configuration supervisor test operation"),
     );
-    let known = configuration::evk4_device_capabilities("fixture", Some(&bounds)).unwrap();
+    let known = configuration::evk4_device_capabilities("fixture", Some(&bounds)).expect("camera configuration supervisor test operation");
     assert!(validate_live_sensor_changes(&before, &after, Some(&known)).is_ok());
     after.biases.fo = 3;
     assert!(validate_live_sensor_changes(&before, &after, Some(&known)).is_err());
@@ -2663,7 +2663,7 @@ fn reader_accepts_healthy_higher_generation_after_terminal_recording_failure() {
     stale_sequence.session_generation = 73;
     stale_sequence.diagnostic_sequence = 99;
     assert!(!accept_worker_diagnostics(&mut reader, stale_sequence));
-    assert_eq!(reader.diagnostics.as_ref().unwrap().session_generation, 74);
+    assert_eq!(reader.diagnostics.as_ref().expect("camera configuration supervisor test operation").session_generation, 74);
 }
 
 #[test]
@@ -2676,12 +2676,12 @@ fn idle_error_unlocks_recording_context_without_clearing_the_visible_failure() {
         ..Snapshot::default()
     };
     {
-        let recording = &mut snapshot.diagnostics.as_mut().unwrap().recording;
+        let recording = &mut snapshot.diagnostics.as_mut().expect("camera configuration supervisor test operation").recording;
         recording.error = Some("recording start was rejected".into());
         recording.path = Some("/scratch/idle-failure.mcap".into());
     }
     snapshot.recorded_context_path = Some("/scratch/idle-failure.mcap".into());
-    let recording = snapshot.diagnostics.as_ref().unwrap().recording.clone();
+    let recording = snapshot.diagnostics.as_ref().expect("camera configuration supervisor test operation").recording.clone();
     reconcile_recording_context(&mut snapshot, &recording);
     assert!(!snapshot.recording_context_locked);
     assert!(!recording_locked(&snapshot));
@@ -2689,7 +2689,7 @@ fn idle_error_unlocks_recording_context_without_clearing_the_visible_failure() {
         snapshot
             .diagnostics
             .as_ref()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .recording
             .error
             .as_deref(),
@@ -2709,22 +2709,22 @@ fn rejected_start_unlocks_recording_but_incomplete_failure_keeps_it_locked() {
         ..Snapshot::default()
     };
     {
-        let recording = &mut snapshot.diagnostics.as_mut().unwrap().recording;
+        let recording = &mut snapshot.diagnostics.as_mut().expect("camera configuration supervisor test operation").recording;
         recording.outcome = capture_protocol::wire::RecordingOutcome::Rejected;
         recording.path = Some("/scratch/rejected.mcap".into());
     }
     snapshot.recorded_context_path = Some("/scratch/rejected.mcap".into());
-    let recording = snapshot.diagnostics.as_ref().unwrap().recording.clone();
+    let recording = snapshot.diagnostics.as_ref().expect("camera configuration supervisor test operation").recording.clone();
     reconcile_recording_context(&mut snapshot, &recording);
     assert!(!snapshot.recording_context_locked);
     assert!(!recording_locked(&snapshot));
 
     snapshot.recording_context_locked = true;
     {
-        let recording = &mut snapshot.diagnostics.as_mut().unwrap().recording;
+        let recording = &mut snapshot.diagnostics.as_mut().expect("camera configuration supervisor test operation").recording;
         recording.outcome = capture_protocol::wire::RecordingOutcome::FailedIncomplete;
     }
-    let recording = snapshot.diagnostics.as_ref().unwrap().recording.clone();
+    let recording = snapshot.diagnostics.as_ref().expect("camera configuration supervisor test operation").recording.clone();
     reconcile_recording_context(&mut snapshot, &recording);
     assert!(snapshot.recording_context_locked);
     assert!(recording_locked(&snapshot));
@@ -2773,18 +2773,18 @@ fn driver_call_returned_releases_lifecycle_without_advancing_acknowledged_shadow
     let stale = initial_state(73, RecordingPhase::Idle);
     assert!(accept_configuration_state(&mut snapshot, stale).is_err());
     assert_eq!(snapshot.pending_configuration_request, Some((73, 2)));
-    assert_eq!(snapshot.configuration_state.as_ref().unwrap().request_id, 2);
+    assert_eq!(snapshot.configuration_state.as_ref().expect("camera configuration supervisor test operation").request_id, 2);
 
     let mut returned = latest.clone();
     returned.apply_status = ApplyStatus::DriverCallReturned;
-    accept_configuration_state(&mut snapshot, returned.clone()).unwrap();
+    accept_configuration_state(&mut snapshot, returned.clone()).expect("camera configuration supervisor test operation");
     assert_eq!(snapshot.pending_configuration_request, None);
     assert_eq!(snapshot.configuration_state, Some(returned));
     assert_eq!(
         snapshot
             .configuration_state
             .as_ref()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .acknowledged_request_id,
         0
     );
@@ -4567,7 +4567,7 @@ fn recording_preparation_transition_table_enforces_safety_order() {
 fn prepared_recording_camera_not_ready_aborts_with_zero_instrument_writes() {
     let harness = CalibratedRecordingHarness::new();
     {
-        let mut snapshot = harness.supervisor.inner.lock().unwrap();
+        let mut snapshot = harness.supervisor.inner.lock().expect("camera configuration supervisor test operation");
         snapshot.camera_ready = false;
     }
     let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
@@ -4590,8 +4590,8 @@ fn prepared_recording_camera_not_ready_aborts_with_zero_instrument_writes() {
         .start_prepared_recording(preparation_context(&harness, "no-cam.mcap"), plan)
         .expect_err("unready camera must fail immediately");
     assert!(error.contains("active camera"), "{error}");
-    assert!(wavegen_writes.lock().unwrap().is_empty());
-    assert!(scope_writes.lock().unwrap().is_empty());
+    assert!(wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty());
+    assert!(scope_writes.lock().expect("camera configuration supervisor test operation").is_empty());
     assert!(harness.receiver.try_recv().is_err());
     assert_eq!(
         harness.supervisor.recording_preparation(),
@@ -4638,8 +4638,8 @@ fn prepared_recording_calibration_failure_aborts_before_darkening_or_wavegen_arm
             ..
         }
     ));
-    assert!(wavegen_writes.lock().unwrap().is_empty());
-    assert!(scope_writes.lock().unwrap().is_empty());
+    assert!(wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty());
+    assert!(scope_writes.lock().expect("camera configuration supervisor test operation").is_empty());
     assert!(harness.receiver.try_recv().is_err());
 }
 
@@ -4674,7 +4674,7 @@ fn prepared_recording_display_failure_aborts_before_wavegen_arming() {
             ..
         }
     ));
-    let writes = wavegen_writes.lock().unwrap().clone();
+    let writes = wavegen_writes.lock().expect("camera configuration supervisor test operation").clone();
     assert!(
         !writes.iter().any(|cmd| cmd.starts_with("OUTPut")
             || cmd.starts_with("FUNCtion")
@@ -4714,9 +4714,9 @@ fn prepared_recording_scope_missing_with_both_aborts_without_activating_wavegen(
         }
     ));
     assert!(
-        wavegen_writes.lock().unwrap().is_empty(),
+        wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty(),
         "missing scope under Both must cause zero wavegen writes: {:?}",
-        wavegen_writes.lock().unwrap()
+        wavegen_writes.lock().expect("camera configuration supervisor test operation")
     );
     assert!(harness.receiver.try_recv().is_err());
 }
@@ -4753,9 +4753,9 @@ fn prepared_recording_scope_readback_failure_with_both_aborts_without_activating
         }
     ));
     assert!(
-        wavegen_writes.lock().unwrap().is_empty(),
+        wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty(),
         "failed scope verification under Both must cause zero wavegen writes: {:?}",
-        wavegen_writes.lock().unwrap()
+        wavegen_writes.lock().expect("camera configuration supervisor test operation")
     );
     assert!(harness.receiver.try_recv().is_err());
 }
@@ -4792,7 +4792,7 @@ fn prepared_recording_independent_targets_work_without_disabled_sections() {
     assert!(
         wavegen_writes
             .lock()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .iter()
             .any(|cmd| cmd == "OUTPut ON")
     );
@@ -4825,7 +4825,7 @@ fn prepared_recording_independent_targets_work_without_disabled_sections() {
     assert!(
         scope_writes
             .lock()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .iter()
             .any(|cmd| cmd.starts_with(":CHANnel4:SCALe "))
     );
@@ -4880,7 +4880,7 @@ fn prepared_recording_darkens_arms_starts_and_stop_keeps_wavegen_output_on() {
         harness.receiver.try_recv(),
         Ok(Control::StartRecording(_))
     ));
-    let writes_before_restore = wavegen_writes.lock().unwrap().clone();
+    let writes_before_restore = wavegen_writes.lock().expect("camera configuration supervisor test operation").clone();
     let display_off_pos = writes_before_restore
         .iter()
         .position(|cmd| cmd == "DISPlay OFF")
@@ -4900,7 +4900,7 @@ fn prepared_recording_darkens_arms_starts_and_stop_keeps_wavegen_output_on() {
         native_instruments::InstrumentDisplayState::Unknown,
         native_instruments::InstrumentDisplayState::Unknown,
     );
-    let post_restore_writes = wavegen_writes.lock().unwrap()[writes_count_at_start..].to_vec();
+    let post_restore_writes = wavegen_writes.lock().expect("camera configuration supervisor test operation")[writes_count_at_start..].to_vec();
     assert!(
         post_restore_writes.iter().any(|cmd| cmd == "DISPlay ON"),
         "displays must restore after recording: {post_restore_writes:?}"
@@ -4914,17 +4914,17 @@ fn prepared_recording_darkens_arms_starts_and_stop_keeps_wavegen_output_on() {
         native_instruments::InstrumentSetupState::Armed { .. }
     ));
     {
-        let mut snapshot = harness.supervisor.inner.lock().unwrap();
+        let mut snapshot = harness.supervisor.inner.lock().expect("camera configuration supervisor test operation");
         snapshot.recording_context_locked = false;
     }
-    let writes_before_retry = wavegen_writes.lock().unwrap().len();
+    let writes_before_retry = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
     harness.supervisor.retry_bench_setup();
     wait_for_bench_state(
         &harness.supervisor,
         native_instruments::InstrumentDisplayState::DarkConfirmed,
         native_instruments::InstrumentDisplayState::BlankedConfirmed,
     );
-    let retry_writes = wavegen_writes.lock().unwrap()[writes_before_retry..].to_vec();
+    let retry_writes = wavegen_writes.lock().expect("camera configuration supervisor test operation")[writes_before_retry..].to_vec();
     assert!(
         !retry_writes.iter().any(|cmd| cmd.starts_with("OUTPut")
             || cmd.starts_with("FUNCtion")
@@ -4932,7 +4932,7 @@ fn prepared_recording_darkens_arms_starts_and_stop_keeps_wavegen_output_on() {
             || cmd.starts_with("FREQuency")),
         "USB recheck after stop must not disarm output: {retry_writes:?}"
     );
-    let writes_before_reconcile = wavegen_writes.lock().unwrap().len();
+    let writes_before_reconcile = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
     harness
         .supervisor
         .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
@@ -4941,7 +4941,7 @@ fn prepared_recording_darkens_arms_starts_and_stop_keeps_wavegen_output_on() {
         native_instruments::InstrumentDisplayState::DarkConfirmed,
         native_instruments::InstrumentDisplayState::BlankedConfirmed,
     );
-    let reconcile_writes = wavegen_writes.lock().unwrap()[writes_before_reconcile..].to_vec();
+    let reconcile_writes = wavegen_writes.lock().expect("camera configuration supervisor test operation")[writes_before_reconcile..].to_vec();
     assert!(
         !reconcile_writes.iter().any(|cmd| cmd.starts_with("OUTPut")
             || cmd.starts_with("FUNCtion")
@@ -4997,11 +4997,11 @@ fn prepared_recording_cancellation_timeout_and_concurrent_start_rejection() {
             ..
         }
     ));
-    assert!(wavegen_writes.lock().unwrap().is_empty());
-    assert!(scope_writes.lock().unwrap().is_empty());
+    assert!(wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty());
+    assert!(scope_writes.lock().expect("camera configuration supervisor test operation").is_empty());
 
     let harness = CalibratedRecordingHarness::new();
-    *harness.supervisor.recording_preparation.lock().unwrap() =
+    *harness.supervisor.recording_preparation.lock().expect("camera configuration supervisor test operation") =
         AdvanceSlot::Ready(RecordingPreparation::DarkeningDisplays {
             context: preparation_context(&harness, "timeout-dark.mcap"),
             plan: RecordingPreparationPlan {
@@ -5012,7 +5012,7 @@ fn prepared_recording_cancellation_timeout_and_concurrent_start_rejection() {
             },
             deadline: Instant::now() - Duration::from_secs(1),
         });
-    *harness.supervisor.bench.lifecycle.lock().unwrap() = BenchLifecycle::Starting {
+    *harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation") = BenchLifecycle::Starting {
         desired: BenchDesired::On,
         setup: BenchSetupDesired::default(),
         arm_submission: BenchArmSubmission::Idle,
@@ -5029,7 +5029,7 @@ fn prepared_recording_cancellation_timeout_and_concurrent_start_rejection() {
     assert!(harness.receiver.try_recv().is_err());
 
     let harness = CalibratedRecordingHarness::new();
-    *harness.supervisor.recording_preparation.lock().unwrap() =
+    *harness.supervisor.recording_preparation.lock().expect("camera configuration supervisor test operation") =
         AdvanceSlot::Ready(RecordingPreparation::ArmingBench {
             context: preparation_context(&harness, "timeout-arm.mcap"),
             plan: RecordingPreparationPlan {
@@ -5041,7 +5041,7 @@ fn prepared_recording_cancellation_timeout_and_concurrent_start_rejection() {
             generation: BenchArmToken::AwaitingSubmission { request_id: 1 },
             deadline: Instant::now() - Duration::from_secs(1),
         });
-    *harness.supervisor.bench.lifecycle.lock().unwrap() = BenchLifecycle::Starting {
+    *harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation") = BenchLifecycle::Starting {
         desired: BenchDesired::Off,
         setup: BenchSetupDesired::Arm {
             request_id: 1,
@@ -5062,7 +5062,7 @@ fn prepared_recording_cancellation_timeout_and_concurrent_start_rejection() {
     assert!(harness.receiver.try_recv().is_err());
 
     let harness = CalibratedRecordingHarness::new();
-    *harness.supervisor.recording_preparation.lock().unwrap() =
+    *harness.supervisor.recording_preparation.lock().expect("camera configuration supervisor test operation") =
         AdvanceSlot::Ready(RecordingPreparation::DarkeningDisplays {
             context: preparation_context(&harness, "stop-me.mcap"),
             plan: RecordingPreparationPlan {
@@ -5126,7 +5126,7 @@ fn set_bench_auto_setup_stages_selected_targets_and_never_disarms_when_turned_of
         native_instruments::InstrumentSetupState::Staged { .. }
     ));
     let setup_generation_before_off = state.setup_generation;
-    let writes_before_off = wavegen_writes.lock().unwrap().len();
+    let writes_before_off = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
     harness
         .supervisor
         .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::None, preset);
@@ -5137,7 +5137,7 @@ fn set_bench_auto_setup_stages_selected_targets_and_never_disarms_when_turned_of
     assert!(!harness.supervisor.bench_auto_setup_enabled());
     let settled = harness.supervisor.pump_bench_state();
     assert_eq!(settled.setup_generation, setup_generation_before_off);
-    assert_eq!(wavegen_writes.lock().unwrap().len(), writes_before_off);
+    assert_eq!(wavegen_writes.lock().expect("camera configuration supervisor test operation").len(), writes_before_off);
 }
 
 #[test]
@@ -5196,8 +5196,8 @@ fn prepared_recording_orders_calibration_then_darkening_then_arming_then_recordi
         &harness.receiver,
         capture_protocol::wire::CommandKind::StartHotPixelBaseline,
     );
-    assert!(wavegen_writes.lock().unwrap().is_empty());
-    assert!(scope_writes.lock().unwrap().is_empty());
+    assert!(wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty());
+    assert!(scope_writes.lock().expect("camera configuration supervisor test operation").is_empty());
 
     harness.accept_completed_baseline();
     assert_eq!(
@@ -5220,8 +5220,8 @@ fn prepared_recording_orders_calibration_then_darkening_then_arming_then_recordi
         &harness.receiver,
         capture_protocol::wire::CommandKind::StartHotPixelBaseline,
     );
-    assert!(wavegen_writes.lock().unwrap().is_empty());
-    assert!(scope_writes.lock().unwrap().is_empty());
+    assert!(wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty());
+    assert!(scope_writes.lock().expect("camera configuration supervisor test operation").is_empty());
 
     harness.accept_report(verification_generation, &[]);
     let settled = wait_for_preparation_settled(&harness.supervisor);
@@ -5237,7 +5237,7 @@ fn prepared_recording_orders_calibration_then_darkening_then_arming_then_recordi
     assert_eq!(destination, "three-stage.mcap");
     assert_eq!(accumulation_ms, 50);
     assert_eq!(context, harness.context);
-    let writes = wavegen_writes.lock().unwrap().clone();
+    let writes = wavegen_writes.lock().expect("camera configuration supervisor test operation").clone();
     let display_off_pos = writes
         .iter()
         .position(|cmd| cmd == "DISPlay OFF")
@@ -5290,8 +5290,8 @@ fn prepared_recording_context_change_mid_calibration_aborts_before_bench_writes(
             ..
         }
     ));
-    assert!(wavegen_writes.lock().unwrap().is_empty());
-    assert!(scope_writes.lock().unwrap().is_empty());
+    assert!(wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty());
+    assert!(scope_writes.lock().expect("camera configuration supervisor test operation").is_empty());
     while let Ok(control) = harness.receiver.try_recv() {
         assert!(
             !matches!(control, Control::StartRecording(_)),
@@ -5324,7 +5324,7 @@ fn retry_bench_setup_without_targets_keeps_stopped_state() {
     let supervisor = Supervisor::new();
     let preset = native_instruments::BenchPreset::default();
     {
-        let mut lifecycle = supervisor.bench.lifecycle.lock().unwrap();
+        let mut lifecycle = supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         *lifecycle = BenchLifecycle::Stopped {
             persisted: PersistedCapture::Empty,
             setup_preset: preset,
@@ -5332,7 +5332,7 @@ fn retry_bench_setup_without_targets_keeps_stopped_state() {
     }
     supervisor.retry_bench_setup();
     {
-        let lifecycle = supervisor.bench.lifecycle.lock().unwrap();
+        let lifecycle = supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         assert!(matches!(&*lifecycle, BenchLifecycle::Stopped { .. }));
     }
     assert_eq!(
@@ -5384,7 +5384,7 @@ fn sync_bench_requirements_defers_targets_and_darkening_together_during_recordin
     assert!(supervisor.pending_bench_setup_present_for_test());
     let before_pump = supervisor.bench_state();
     assert!(matches!(
-        &*supervisor.bench.lifecycle.lock().unwrap(),
+        &*supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation"),
         BenchLifecycle::Starting { .. }
     ));
     assert_eq!(
@@ -5394,7 +5394,7 @@ fn sync_bench_requirements_defers_targets_and_darkening_together_during_recordin
     assert!(supervisor.bench_displays_required());
     assert!(supervisor.pending_bench_setup_present_for_test());
     assert!(matches!(
-        &*supervisor.bench.lifecycle.lock().unwrap(),
+        &*supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation"),
         BenchLifecycle::Starting { .. }
     ));
     assert_eq!(
@@ -5452,8 +5452,8 @@ fn pure_bench_reads_leave_pending_setup_and_instrument_writes_unchanged() {
     );
     assert!(harness.supervisor.pending_bench_setup_present_for_test());
     let before = harness.supervisor.bench_state();
-    let wavegen_before = wavegen_writes.lock().unwrap().len();
-    let scope_before = scope_writes.lock().unwrap().len();
+    let wavegen_before = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
+    let scope_before = scope_writes.lock().expect("camera configuration supervisor test operation").len();
     let _ = harness.supervisor.bench_state();
     let _ = harness.supervisor.bench_state_snapshot();
     let _ = harness.supervisor.snapshot_shared();
@@ -5467,8 +5467,8 @@ fn pure_bench_reads_leave_pending_setup_and_instrument_writes_unchanged() {
     );
     assert!(!harness.supervisor.bench_displays_required());
     assert_eq!(harness.supervisor.bench_state(), before);
-    assert_eq!(wavegen_writes.lock().unwrap().len(), wavegen_before);
-    assert_eq!(scope_writes.lock().unwrap().len(), scope_before);
+    assert_eq!(wavegen_writes.lock().expect("camera configuration supervisor test operation").len(), wavegen_before);
+    assert_eq!(scope_writes.lock().expect("camera configuration supervisor test operation").len(), scope_before);
     assert!(harness.receiver.try_recv().is_err());
 }
 
@@ -5485,10 +5485,10 @@ fn pump_bench_state_drains_queued_updates_without_advancing_unchanged_timestamp(
     assert_eq!(before.updated_unix_ms, 0);
     sender
         .send(native_instruments::BenchInstrumentsUpdate::default())
-        .unwrap();
+        .expect("camera configuration supervisor test operation");
     sender
         .send(native_instruments::BenchInstrumentsUpdate::default())
-        .unwrap();
+        .expect("camera configuration supervisor test operation");
     assert_eq!(supervisor.bench_state(), before);
     assert_eq!(supervisor.bench_state_snapshot(), before);
     assert!(!subscription.wait_timeout(Duration::ZERO));
@@ -5529,7 +5529,7 @@ fn pump_bench_state_advances_timestamp_after_worker_state_changes() {
     assert!(pumped.setup_generation >= 1);
     let changed = harness.supervisor.bench_state();
     assert_ne!(changed.updated_unix_ms, before.updated_unix_ms);
-    assert!(!wavegen_writes.lock().unwrap().is_empty() || !scope_writes.lock().unwrap().is_empty());
+    assert!(!wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty() || !scope_writes.lock().expect("camera configuration supervisor test operation").is_empty());
 }
 
 #[test]
@@ -5675,7 +5675,7 @@ fn retry_bench_setup_from_failed_reenters_stage_setup() {
     supervisor.suppress_bench_spawn_for_test();
     let preset = native_instruments::BenchPreset::default();
     {
-        let mut lifecycle = supervisor.bench.lifecycle.lock().unwrap();
+        let mut lifecycle = supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         *lifecycle = BenchLifecycle::Failed {
             message: "bench instruments start failed".to_owned(),
             desired: BenchDesired::Off,
@@ -5694,7 +5694,7 @@ fn retry_bench_setup_from_failed_reenters_stage_setup() {
     );
     assert!(supervisor.bench_setup_preset().approx_eq(&preset));
     {
-        let lifecycle = supervisor.bench.lifecycle.lock().unwrap();
+        let lifecycle = supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         assert!(
             matches!(
                 &*lifecycle,
@@ -5747,7 +5747,7 @@ fn retry_bench_setup_active_nonrecording_restages_with_output_off() {
     let mut changed_preset = preset;
     changed_preset.wavegen.amplitude_vpp = 0.5;
     {
-        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         let BenchLifecycle::Active { setup, .. } = &mut *lifecycle else {
             panic!("active bench lifecycle");
         };
@@ -5756,7 +5756,7 @@ fn retry_bench_setup_active_nonrecording_restages_with_output_off() {
             preset: changed_preset,
         };
     }
-    let writes_before = wavegen_writes.lock().unwrap().len();
+    let writes_before = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
     harness.supervisor.retry_bench_setup();
     let retried = wait_for_bench_setup_generation(&harness.supervisor, generation_before + 1);
     assert!(
@@ -5771,7 +5771,7 @@ fn retry_bench_setup_active_nonrecording_restages_with_output_off() {
         retried.scope_setup,
         native_instruments::InstrumentSetupState::Staged { .. }
     ));
-    let retry_writes = wavegen_writes.lock().unwrap()[writes_before..].to_vec();
+    let retry_writes = wavegen_writes.lock().expect("camera configuration supervisor test operation")[writes_before..].to_vec();
     assert!(
         retry_writes.iter().any(|command| command == "OUTPut OFF"),
         "retry must re-stage with output off: {retry_writes:?}"
@@ -5796,7 +5796,7 @@ fn retry_bench_setup_leaves_starting_and_darkened_recording_untouched() {
     );
     install_test_bench_standby(&harness.supervisor, instruments, updates);
     {
-        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         *lifecycle = BenchLifecycle::Starting {
             desired: BenchDesired::Off,
             setup: BenchSetupDesired::Stage {
@@ -5809,7 +5809,7 @@ fn retry_bench_setup_leaves_starting_and_darkened_recording_untouched() {
     }
     harness.supervisor.retry_bench_setup();
     {
-        let lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         assert!(matches!(
             &*lifecycle,
             BenchLifecycle::Starting {
@@ -5821,8 +5821,8 @@ fn retry_bench_setup_leaves_starting_and_darkened_recording_untouched() {
             }
         ));
     }
-    assert!(wavegen_writes.lock().unwrap().is_empty());
-    assert!(scope_writes.lock().unwrap().is_empty());
+    assert!(wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty());
+    assert!(scope_writes.lock().expect("camera configuration supervisor test operation").is_empty());
 
     let harness = CalibratedRecordingHarness::new();
     let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
@@ -5835,7 +5835,7 @@ fn retry_bench_setup_leaves_starting_and_darkened_recording_untouched() {
     );
     install_test_bench_standby(&harness.supervisor, instruments, updates);
     {
-        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         let BenchLifecycle::Active {
             desired,
             setup,
@@ -5856,7 +5856,7 @@ fn retry_bench_setup_leaves_starting_and_darkened_recording_untouched() {
     }
     harness.supervisor.retry_bench_setup();
     {
-        let lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         assert!(matches!(
             &*lifecycle,
             BenchLifecycle::Active {
@@ -5876,7 +5876,7 @@ fn retry_bench_setup_leaves_starting_and_darkened_recording_untouched() {
     );
     let state = harness.supervisor.bench_state();
     assert_eq!(state.setup_generation, 0);
-    let display_writes = wavegen_writes.lock().unwrap().clone();
+    let display_writes = wavegen_writes.lock().expect("camera configuration supervisor test operation").clone();
     assert!(
         !display_writes
             .iter()
@@ -5929,14 +5929,14 @@ fn cancelling_arming_preparation_replaces_pending_arm_with_stage_setup() {
         instrument_targets: native_instruments::BenchInstrumentTargets::Both,
         preset,
     };
-    *harness.supervisor.recording_preparation.lock().unwrap() =
+    *harness.supervisor.recording_preparation.lock().expect("camera configuration supervisor test operation") =
         AdvanceSlot::Ready(RecordingPreparation::ArmingBench {
             context: preparation_context(&harness, "cancel-arm.mcap"),
             plan,
             generation: BenchArmToken::AwaitingSubmission { request_id: 9 },
             deadline: Instant::now() + Duration::from_secs(15),
         });
-    *harness.supervisor.bench.lifecycle.lock().unwrap() = BenchLifecycle::Starting {
+    *harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation") = BenchLifecycle::Starting {
         desired: BenchDesired::Off,
         setup: BenchSetupDesired::Arm {
             request_id: 9,
@@ -5958,7 +5958,7 @@ fn cancelling_arming_preparation_replaces_pending_arm_with_stage_setup() {
         }
     ));
     {
-        let lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         assert!(matches!(
             &*lifecycle,
             BenchLifecycle::Starting {
@@ -6056,7 +6056,7 @@ fn retry_bench_setup_healthy_after_stop_queries_without_disarming_output() {
     assert!(
         wavegen_writes
             .lock()
-            .unwrap()
+            .expect("camera configuration supervisor test operation")
             .iter()
             .any(|command| command == "OUTPut ON")
     );
@@ -6064,17 +6064,17 @@ fn retry_bench_setup_healthy_after_stop_queries_without_disarming_output() {
         .supervisor
         .inner
         .lock()
-        .unwrap()
+        .expect("camera configuration supervisor test operation")
         .recording_context_locked = false;
     let _ = harness.supervisor.pump_bench_state();
-    let writes_before = wavegen_writes.lock().unwrap().len();
+    let writes_before = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
     harness.supervisor.retry_bench_setup();
     let queried = wait_for_next_bench_update(&harness.supervisor);
     assert!(matches!(
         queried.wavegen_setup,
         native_instruments::InstrumentSetupState::Armed { .. }
     ));
-    let post_retry_writes = wavegen_writes.lock().unwrap()[writes_before..].to_vec();
+    let post_retry_writes = wavegen_writes.lock().expect("camera configuration supervisor test operation")[writes_before..].to_vec();
     assert!(
         post_retry_writes.is_empty(),
         "healthy USB recheck must only query state: {post_retry_writes:?}"
@@ -6099,7 +6099,7 @@ fn retry_bench_setup_coalesces_pending_stage_submission() {
     install_test_bench_standby(&harness.supervisor, instruments, updates);
     let preset = native_instruments::BenchPreset::default();
     {
-        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         let BenchLifecycle::Active {
             setup,
             stage_submission,
@@ -6115,8 +6115,8 @@ fn retry_bench_setup_coalesces_pending_stage_submission() {
         *stage_submission = BenchStageSubmission::Submitted { generation: 9 };
     }
     harness.supervisor.retry_bench_setup();
-    assert!(wavegen_writes.lock().unwrap().is_empty());
-    assert!(scope_writes.lock().unwrap().is_empty());
+    assert!(wavegen_writes.lock().expect("camera configuration supervisor test operation").is_empty());
+    assert!(scope_writes.lock().expect("camera configuration supervisor test operation").is_empty());
     assert_eq!(harness.supervisor.bench_state().setup_generation, 0);
 }
 
@@ -6138,8 +6138,8 @@ fn usb_topology_reconcile_restages_healthy_bench_setup_with_output_off() {
         .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
     let staged = wait_for_bench_setup_generation(&harness.supervisor, 1);
     let generation_before = staged.setup_generation;
-    let wavegen_before = wavegen_writes.lock().unwrap().len();
-    let scope_before = scope_writes.lock().unwrap().len();
+    let wavegen_before = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
+    let scope_before = scope_writes.lock().expect("camera configuration supervisor test operation").len();
     harness
         .supervisor
         .reconcile_bench(BenchReconcileTrigger::UsbTopologyChanged);
@@ -6160,7 +6160,7 @@ fn usb_topology_reconcile_restages_healthy_bench_setup_with_output_off() {
         restaged.scope_setup,
         native_instruments::InstrumentSetupState::Staged { .. }
     ));
-    let retry_wavegen = wavegen_writes.lock().unwrap()[wavegen_before..].to_vec();
+    let retry_wavegen = wavegen_writes.lock().expect("camera configuration supervisor test operation")[wavegen_before..].to_vec();
     assert!(
         retry_wavegen.iter().any(|command| command == "OUTPut OFF"),
         "topology restage must keep output off: {retry_wavegen:?}"
@@ -6169,7 +6169,7 @@ fn usb_topology_reconcile_restages_healthy_bench_setup_with_output_off() {
         !retry_wavegen.iter().any(|command| command == "OUTPut ON"),
         "topology restage must not activate the waveform generator: {retry_wavegen:?}"
     );
-    let retry_scope = scope_writes.lock().unwrap()[scope_before..].to_vec();
+    let retry_scope = scope_writes.lock().expect("camera configuration supervisor test operation")[scope_before..].to_vec();
     assert!(
         retry_scope
             .iter()
@@ -6196,7 +6196,7 @@ fn usb_topology_reconcile_preserves_darkened_recording_bench() {
         .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
     let staged = wait_for_bench_setup_generation(&harness.supervisor, 1);
     {
-        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         let BenchLifecycle::Active {
             desired,
             setup,
@@ -6215,8 +6215,8 @@ fn usb_topology_reconcile_preserves_darkened_recording_bench() {
         *recording = BenchRecordingPhase::DarkenedForRecording;
         *stage_submission = BenchStageSubmission::Idle;
     }
-    let wavegen_before = wavegen_writes.lock().unwrap().len();
-    let scope_before = scope_writes.lock().unwrap().len();
+    let wavegen_before = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
+    let scope_before = scope_writes.lock().expect("camera configuration supervisor test operation").len();
     harness
         .supervisor
         .reconcile_bench(BenchReconcileTrigger::UsbTopologyChanged);
@@ -6226,7 +6226,7 @@ fn usb_topology_reconcile_preserves_darkened_recording_bench() {
         staged.setup_generation,
         "darkened recording must not restage bench setup"
     );
-    let retry_wavegen = wavegen_writes.lock().unwrap()[wavegen_before..].to_vec();
+    let retry_wavegen = wavegen_writes.lock().expect("camera configuration supervisor test operation")[wavegen_before..].to_vec();
     assert!(
         !retry_wavegen
             .iter()
@@ -6237,7 +6237,7 @@ fn usb_topology_reconcile_preserves_darkened_recording_bench() {
                 || command.starts_with("PHASe")),
         "darkened recording must not reconfigure wavegen: {retry_wavegen:?}"
     );
-    let retry_scope = scope_writes.lock().unwrap()[scope_before..].to_vec();
+    let retry_scope = scope_writes.lock().expect("camera configuration supervisor test operation")[scope_before..].to_vec();
     assert!(
         !retry_scope
             .iter()
@@ -6246,11 +6246,11 @@ fn usb_topology_reconcile_preserves_darkened_recording_bench() {
         "darkened recording must not reconfigure scope: {retry_scope:?}"
     );
     {
-        let mut snapshot = harness.supervisor.inner.lock().unwrap();
-        snapshot.diagnostics.as_mut().unwrap().recording.phase = Some(RecordingPhase::Recording);
+        let mut snapshot = harness.supervisor.inner.lock().expect("camera configuration supervisor test operation");
+        snapshot.diagnostics.as_mut().expect("camera configuration supervisor test operation").recording.phase = Some(RecordingPhase::Recording);
     }
-    let wavegen_before = wavegen_writes.lock().unwrap().len();
-    let scope_before = scope_writes.lock().unwrap().len();
+    let wavegen_before = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
+    let scope_before = scope_writes.lock().expect("camera configuration supervisor test operation").len();
     harness
         .supervisor
         .reconcile_bench(BenchReconcileTrigger::UsbTopologyChanged);
@@ -6260,7 +6260,7 @@ fn usb_topology_reconcile_preserves_darkened_recording_bench() {
         staged.setup_generation,
         "recording in progress must not restage bench setup"
     );
-    let retry_wavegen = wavegen_writes.lock().unwrap()[wavegen_before..].to_vec();
+    let retry_wavegen = wavegen_writes.lock().expect("camera configuration supervisor test operation")[wavegen_before..].to_vec();
     assert!(
         !retry_wavegen
             .iter()
@@ -6271,7 +6271,7 @@ fn usb_topology_reconcile_preserves_darkened_recording_bench() {
                 || command.starts_with("PHASe")),
         "recording in progress must not reconfigure wavegen: {retry_wavegen:?}"
     );
-    let retry_scope = scope_writes.lock().unwrap()[scope_before..].to_vec();
+    let retry_scope = scope_writes.lock().expect("camera configuration supervisor test operation")[scope_before..].to_vec();
     assert!(
         !retry_scope
             .iter()
@@ -6280,7 +6280,7 @@ fn usb_topology_reconcile_preserves_darkened_recording_bench() {
         "recording in progress must not reconfigure scope: {retry_scope:?}"
     );
     {
-        let lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         let BenchLifecycle::Active {
             setup,
             recording,
@@ -6319,7 +6319,7 @@ fn usb_topology_reconcile_does_not_restage_during_recording_preparation() {
         .supervisor
         .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
     let staged = wait_for_bench_setup_generation(&harness.supervisor, 1);
-    *harness.supervisor.recording_preparation.lock().unwrap() =
+    *harness.supervisor.recording_preparation.lock().expect("camera configuration supervisor test operation") =
         AdvanceSlot::Ready(RecordingPreparation::ArmingBench {
             context: preparation_context(&harness, "topology-during-prep.mcap"),
             plan: RecordingPreparationPlan {
@@ -6331,8 +6331,8 @@ fn usb_topology_reconcile_does_not_restage_during_recording_preparation() {
             generation: BenchArmToken::AwaitingSubmission { request_id: 1 },
             deadline: Instant::now() + Duration::from_secs(15),
         });
-    let wavegen_before = wavegen_writes.lock().unwrap().len();
-    let scope_before = scope_writes.lock().unwrap().len();
+    let wavegen_before = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
+    let scope_before = scope_writes.lock().expect("camera configuration supervisor test operation").len();
     harness
         .supervisor
         .reconcile_bench(BenchReconcileTrigger::UsbTopologyChanged);
@@ -6344,8 +6344,8 @@ fn usb_topology_reconcile_does_not_restage_during_recording_preparation() {
         harness.supervisor.bench_state().setup_generation,
         staged.setup_generation
     );
-    assert_eq!(wavegen_writes.lock().unwrap().len(), wavegen_before);
-    assert_eq!(scope_writes.lock().unwrap().len(), scope_before);
+    assert_eq!(wavegen_writes.lock().expect("camera configuration supervisor test operation").len(), wavegen_before);
+    assert_eq!(scope_writes.lock().expect("camera configuration supervisor test operation").len(), scope_before);
 }
 
 #[test]
@@ -6487,7 +6487,7 @@ fn set_bench_auto_setup_off_fences_pending_arm_before_clearing_setup() {
         .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
     wait_for_bench_setup_generation(&harness.supervisor, 1);
     {
-        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         let BenchLifecycle::Active {
             setup,
             arm_submission,
@@ -6506,7 +6506,7 @@ fn set_bench_auto_setup_off_fences_pending_arm_before_clearing_setup() {
             generation: 1,
         };
     }
-    let writes_before = wavegen_writes.lock().unwrap().len();
+    let writes_before = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
     harness
         .supervisor
         .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::None, preset);
@@ -6515,7 +6515,7 @@ fn set_bench_auto_setup_off_fences_pending_arm_before_clearing_setup() {
         native_instruments::BenchInstrumentTargets::None
     );
     let _ = wait_for_bench_setup_generation(&harness.supervisor, 2);
-    let fence_writes = wavegen_writes.lock().unwrap()[writes_before..].to_vec();
+    let fence_writes = wavegen_writes.lock().expect("camera configuration supervisor test operation")[writes_before..].to_vec();
     assert!(
         fence_writes.iter().any(|command| command == "OUTPut OFF"),
         "pending arm fence must stage outputs off: {fence_writes:?}"
@@ -6549,7 +6549,7 @@ fn bench_state_surfaces_command_failure_when_displays_are_confirmed_dark() {
         native_instruments::InstrumentDisplayState::BlankedConfirmed,
     );
     {
-        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().unwrap();
+        let mut lifecycle = harness.supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation");
         let BenchLifecycle::Active { last_failure, .. } = &mut *lifecycle else {
             panic!("active bench lifecycle");
         };
@@ -6696,8 +6696,8 @@ fn prepared_recording_darkening_entry_requests_fresh_display_verification_when_a
     install_test_bench_standby(&harness.supervisor, instruments, updates);
     harness.supervisor.set_bench_displays_required(true);
     let before = wait_for_confirmed_display_generation(&harness.supervisor, 1);
-    let wavegen_writes_before = wavegen_writes.lock().unwrap().len();
-    let scope_writes_before = scope_writes.lock().unwrap().len();
+    let wavegen_writes_before = wavegen_writes.lock().expect("camera configuration supervisor test operation").len();
+    let scope_writes_before = scope_writes.lock().expect("camera configuration supervisor test operation").len();
     let plan = RecordingPreparationPlan {
         calibrate_hot_pixels: false,
         darken_displays: true,
@@ -6718,12 +6718,12 @@ fn prepared_recording_darkening_entry_requests_fresh_display_verification_when_a
         wait_for_confirmed_display_generation(&harness.supervisor, before.display_generation + 1);
     assert!(after.display_generation > before.display_generation);
     assert_eq!(
-        wavegen_writes.lock().unwrap().len(),
+        wavegen_writes.lock().expect("camera configuration supervisor test operation").len(),
         wavegen_writes_before,
         "fresh idempotent display verification must not write redundant display commands"
     );
     assert_eq!(
-        scope_writes.lock().unwrap().len(),
+        scope_writes.lock().expect("camera configuration supervisor test operation").len(),
         scope_writes_before,
         "fresh idempotent display verification must not write redundant display commands"
     );
@@ -6733,20 +6733,20 @@ fn prepared_recording_darkening_entry_requests_fresh_display_verification_when_a
 fn calibrated_recording_request_transitions_reuse_the_phase_owned_mask() {
     let mut state = CalibratedRecordingState::preserve(calibrated_recording_plan());
     let mask = calibrated_recording_mask();
-    state.begin_baseline(7, Instant::now()).unwrap();
+    state.begin_baseline(7, Instant::now()).expect("camera configuration supervisor test operation");
     state
         .submit_mask_apply(CalibratedRequest::new(51, 2), mask.clone())
-        .unwrap();
+        .expect("camera configuration supervisor test operation");
     assert_eq!(state.stage(), CalibratedRecordingStage::Apply);
     assert_eq!(state.mask(), Some(&mask));
-    state.submit_reopen(CalibratedRequest::new(51, 3)).unwrap();
+    state.submit_reopen(CalibratedRequest::new(51, 3)).expect("camera configuration supervisor test operation");
     assert_eq!(state.stage(), CalibratedRecordingStage::Reopen);
     assert_eq!(state.mask(), Some(&mask));
-    state.begin_verification(8, Instant::now()).unwrap();
+    state.begin_verification(8, Instant::now()).expect("camera configuration supervisor test operation");
     assert_eq!(state.mask(), Some(&mask));
-    state.begin_recording_start().unwrap();
+    state.begin_recording_start().expect("camera configuration supervisor test operation");
     assert_eq!(state.mask(), Some(&mask));
-    state.complete_recording_start().unwrap();
+    state.complete_recording_start().expect("camera configuration supervisor test operation");
     assert_eq!(state.stage(), CalibratedRecordingStage::Completed);
     assert_eq!(state.mask(), Some(&mask));
 }
@@ -6754,11 +6754,11 @@ fn calibrated_recording_request_transitions_reuse_the_phase_owned_mask() {
 #[test]
 fn advance_slot_rejects_reentry_until_the_guard_restores_ready_state() {
     let slot = Mutex::new(AdvanceSlot::Ready(RecordingPreparation::Idle));
-    assert!(slot.lock().unwrap().begin_advance());
-    assert!(!slot.lock().unwrap().begin_advance());
-    assert!(matches!(&*slot.lock().unwrap(), AdvanceSlot::Advancing(_)));
+    assert!(slot.lock().expect("camera configuration supervisor test operation").begin_advance());
+    assert!(!slot.lock().expect("camera configuration supervisor test operation").begin_advance());
+    assert!(matches!(&*slot.lock().expect("camera configuration supervisor test operation"), AdvanceSlot::Advancing(_)));
     drop(AdvanceGuard(&slot));
-    assert!(matches!(&*slot.lock().unwrap(), AdvanceSlot::Ready(_)));
+    assert!(matches!(&*slot.lock().expect("camera configuration supervisor test operation"), AdvanceSlot::Ready(_)));
 }
 
 #[test]
@@ -6766,7 +6766,7 @@ fn supervisor_with_bench_state_uses_the_injected_persistence_without_reading_the
     let path = std::env::temp_dir().join("prophesee-injected-bench-state-not-read");
     let supervisor = Supervisor::with_bench_state(path, PersistedCapture::Empty);
     assert!(matches!(
-        &*supervisor.bench.lifecycle.lock().unwrap(),
+        &*supervisor.bench.lifecycle.lock().expect("camera configuration supervisor test operation"),
         BenchLifecycle::Stopped {
             persisted: PersistedCapture::Empty,
             ..

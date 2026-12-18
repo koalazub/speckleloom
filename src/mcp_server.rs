@@ -1,6 +1,7 @@
 mod bridge_protocol;
 
 use crate::agent_bridge::{BridgeCommand, BridgeMessage, BridgeTool, socket_path_from_env};
+use anyhow::Context;
 use app_service_core::ServiceCommand;
 use app_service_core::bridge::{BridgeIntentError, BridgeReadTool, BridgeToolCall, BridgeToolKind};
 use bridge_protocol::{
@@ -197,14 +198,14 @@ pub(crate) fn run() -> i32 {
         let service = server
             .serve(rmcp::transport::stdio())
             .await
-            .map_err(|error| error.to_string())?;
-        service.waiting().await.map_err(|error| error.to_string())?;
-        Ok::<(), String>(())
+            .context("start MCP server stdio service")?;
+        service.waiting().await.context("wait for MCP server shutdown")?;
+        Ok::<(), anyhow::Error>(())
     });
     match outcome {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("prophesee-gpui MCP server: {error}");
+            eprintln!("prophesee-gpui MCP server: {error:#}");
             1
         }
     }
@@ -295,41 +296,40 @@ impl BridgeClient {
         };
         let request_bytes = encode_request(message)?;
         tokio::time::timeout(BRIDGE_REQUEST_TIMEOUT, async move {
-            let mut stream =
-                tokio::net::UnixStream::connect(socket_path)
-                    .await
-                    .map_err(|error| {
-                        BridgeError::Unreachable(format!(
-                            "connect to agent bridge at {} failed: {error}",
-                            socket_path.display()
-                        ))
-                    })?;
+            let mut stream = tokio::net::UnixStream::connect(socket_path)
+                .await
+                .map_err(|source| BridgeError::connection(socket_path, source))?;
             let header = frame_header(request_bytes.len())?;
-            stream.write_all(&header).await.map_err(|error| {
-                BridgeError::Unreachable(format!("write to agent bridge failed: {error}"))
-            })?;
-            stream.write_all(&request_bytes).await.map_err(|error| {
-                BridgeError::Unreachable(format!("write to agent bridge failed: {error}"))
-            })?;
-            stream.flush().await.map_err(|error| {
-                BridgeError::Unreachable(format!("flush to agent bridge failed: {error}"))
-            })?;
+            stream
+                .write_all(&header)
+                .await
+                .map_err(|source| BridgeError::operation("write to agent bridge", source))?;
+            stream
+                .write_all(&request_bytes)
+                .await
+                .map_err(|source| BridgeError::operation("write to agent bridge", source))?;
+            stream
+                .flush()
+                .await
+                .map_err(|source| BridgeError::operation("flush to agent bridge", source))?;
             let mut response_header = [0_u8; 4];
             stream
                 .read_exact(&mut response_header)
                 .await
-                .map_err(|error| {
-                    BridgeError::Unreachable(format!("read from agent bridge failed: {error}"))
-                })?;
+                .map_err(|source| BridgeError::operation("read from agent bridge", source))?;
             let payload_len = response_payload_len(response_header)?;
             let mut payload = vec![0_u8; payload_len];
-            stream.read_exact(&mut payload).await.map_err(|error| {
-                BridgeError::Unreachable(format!("read from agent bridge failed: {error}"))
-            })?;
+            stream
+                .read_exact(&mut payload)
+                .await
+                .map_err(|source| BridgeError::operation("read from agent bridge", source))?;
             decode_response(&payload)
         })
         .await
-        .map_err(|_| BridgeError::Unreachable("agent bridge request timed out".to_string()))?
+        .map_err(|source| BridgeError::TimedOut {
+            timeout: BRIDGE_REQUEST_TIMEOUT,
+            source,
+        })?
     }
 }
 
@@ -439,12 +439,12 @@ impl ServerHandler for PropheseeMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.clone();
-        let kind = McpResourceKind::from_uri(&uri).ok_or_else(|| {
-            McpError::resource_not_found(
+        let Some(kind) = McpResourceKind::from_uri(&uri) else {
+            return Err(McpError::resource_not_found(
                 format!("unknown resource: {uri}"),
                 Some(json!({ "uri": uri })),
-            )
-        })?;
+            ));
+        };
         match self.bridge.request_tool(kind.read_tool()).await {
             Ok(section) => {
                 let text = serde_json::to_string(&section).map_err(|error| {
@@ -479,13 +479,13 @@ impl ServerHandler for PropheseeMcpServer {
         request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, McpError> {
-        let kind = McpPromptKind::from_name(&request.name).ok_or_else(|| {
-            McpError::new(
+        let Some(kind) = McpPromptKind::from_name(&request.name) else {
+            return Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
                 format!("unknown prompt: {}", request.name),
                 None,
-            )
-        })?;
+            ));
+        };
         Ok(
             GetPromptResult::new(vec![PromptMessage::new_text(Role::User, kind.body())])
                 .with_description(kind.description())

@@ -42,11 +42,11 @@ unsafe extern "C" {
 }
 
 fn bounded_display_fps(reported: u32) -> u16 {
-    u16::try_from(reported)
-        .ok()
-        .filter(|fps| *fps > 0)
-        .unwrap_or(DEFAULT_DISPLAY_FPS)
-        .min(MAX_DISPLAY_FPS)
+    let fps = match u16::try_from(reported) {
+        Ok(fps) if fps > 0 => fps,
+        Ok(_) | Err(_) => DEFAULT_DISPLAY_FPS,
+    };
+    fps.min(MAX_DISPLAY_FPS)
 }
 
 fn assemble_display(
@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn main_display_reports_the_bounded_fallback_on_a_worker_thread() {
-        let capabilities = std::thread::spawn(main_display).join().unwrap();
+        let capabilities = std::thread::spawn(main_display).join().expect("display capability test operation");
         assert_eq!(
             capabilities,
             DisplayCapabilities {

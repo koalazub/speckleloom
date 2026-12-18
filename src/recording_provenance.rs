@@ -31,26 +31,72 @@ impl Drop for InspectionCancellation {
     }
 }
 
-pub fn load(path: &Path, cancelled: &AtomicBool) -> Result<RecordingProvenance, String> {
+#[derive(Debug)]
+pub enum RecordingProvenanceError {
+    NotMcap,
+    Inspect {
+        source: prophesee_events::provenance::ProvenanceError,
+    },
+    Configuration {
+        source: configuration::ConfigurationError,
+    },
+    Capabilities {
+        source: configuration::ConfigurationError,
+    },
+}
+
+impl std::fmt::Display for RecordingProvenanceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotMcap => {
+                formatter.write_str("Choose an MCAP recording to inspect its provenance.")
+            }
+            Self::Inspect { source } => write!(formatter, "{source}"),
+            Self::Configuration { source } => {
+                write!(formatter, "Recorded configuration is invalid: {source}")
+            }
+            Self::Capabilities { source } => {
+                write!(formatter, "Recorded device capabilities are invalid: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RecordingProvenanceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Inspect { source } => Some(source),
+            Self::Configuration { source } | Self::Capabilities { source } => Some(source),
+            Self::NotMcap => None,
+        }
+    }
+}
+
+pub fn load(
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<RecordingProvenance, RecordingProvenanceError> {
     if !path
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("mcap"))
     {
-        return Err("Choose an MCAP recording to inspect its provenance.".into());
+        return Err(RecordingProvenanceError::NotMcap);
     }
-    let inspection = prophesee_events::provenance::inspect(path, cancelled)
-        .map_err(|error| error.to_string())?;
+    let inspection =
+        prophesee_events::provenance::inspect(path, cancelled).map_err(|source| {
+            RecordingProvenanceError::Inspect { source }
+        })?;
     present(inspection)
 }
 
-fn present(inspection: RecordingInspection) -> Result<RecordingProvenance, String> {
+fn present(inspection: RecordingInspection) -> Result<RecordingProvenance, RecordingProvenanceError> {
     let configuration = inspection
         .configuration_state_packet
         .as_ref()
         .map(|packet| {
             configuration::decode_configuration_state(packet, None, None, None)
-                .map_err(|error| format!("Recorded configuration is invalid: {error}"))
+                .map_err(|source| RecordingProvenanceError::Configuration { source })
         })
         .transpose()?;
     let capabilities = inspection
@@ -58,7 +104,7 @@ fn present(inspection: RecordingInspection) -> Result<RecordingProvenance, Strin
         .as_ref()
         .map(|packet| {
             configuration::decode_device_capabilities(packet)
-                .map_err(|error| format!("Recorded device capabilities are invalid: {error}"))
+                .map_err(|source| RecordingProvenanceError::Capabilities { source })
         })
         .transpose()?;
     let validation = ValidationEvidence {
@@ -280,30 +326,50 @@ fn configuration_metadata_value(key: &str, value: &str) -> String {
     if let Some(state_key) = ConfigurationStateMetadataKey::from_key(key) {
         let label = match state_key {
             ConfigurationStateMetadataKey::ApplyStatus => {
-                wire::ApplyStatus::parse_recorded_metadata_name(value)
-                    .ok()
-                    .map(apply_status_label)
+                match wire::ApplyStatus::parse_recorded_metadata_name(value) {
+                    Ok(status) => Some(apply_status_label(status)),
+                    Err(error) => {
+                        eprintln!("recorded apply status {value} is invalid: {error}");
+                        None
+                    }
+                }
             }
             ConfigurationStateMetadataKey::ReadbackMode => {
-                wire::ReadbackMode::parse_recorded_metadata_name(value)
-                    .ok()
-                    .map(readback_mode_label)
+                match wire::ReadbackMode::parse_recorded_metadata_name(value) {
+                    Ok(mode) => Some(readback_mode_label(mode)),
+                    Err(error) => {
+                        eprintln!("recorded readback mode {value} is invalid: {error}");
+                        None
+                    }
+                }
             }
             ConfigurationStateMetadataKey::CurrentOrigin
             | ConfigurationStateMetadataKey::AppliedOrigin => {
-                wire::ValueOrigin::parse_recorded_metadata_name(value)
-                    .ok()
-                    .map(value_origin_label)
+                match wire::ValueOrigin::parse_recorded_metadata_name(value) {
+                    Ok(origin) => Some(value_origin_label(origin)),
+                    Err(error) => {
+                        eprintln!("recorded value origin {value} is invalid: {error}");
+                        None
+                    }
+                }
             }
             ConfigurationStateMetadataKey::RecordingPhase => {
-                wire::RecordingPhase::parse_recorded_metadata_name(value)
-                    .ok()
-                    .map(recording_phase_label)
+                match wire::RecordingPhase::parse_recorded_metadata_name(value) {
+                    Ok(phase) => Some(recording_phase_label(phase)),
+                    Err(error) => {
+                        eprintln!("recorded recording phase {value} is invalid: {error}");
+                        None
+                    }
+                }
             }
             ConfigurationStateMetadataKey::SensorConfigurationPolicy => {
-                wire::SensorConfigurationPolicy::parse_recorded_metadata_name(value)
-                    .ok()
-                    .map(sensor_policy_label)
+                match wire::SensorConfigurationPolicy::parse_recorded_metadata_name(value) {
+                    Ok(policy) => Some(sensor_policy_label(policy)),
+                    Err(error) => {
+                        eprintln!("recorded sensor policy {value} is invalid: {error}");
+                        None
+                    }
+                }
             }
             ConfigurationStateMetadataKey::SessionGeneration
             | ConfigurationStateMetadataKey::RequestId
@@ -352,7 +418,7 @@ mod tests {
             ("research_trial".into(), "True".into()),
             ("loading_mode".into(), "pressure".into()),
         ]));
-        let view = present(source).unwrap();
+        let view = present(source).expect("recording provenance test operation");
         assert!(view.context.is_none());
         assert!(view.configuration.is_none());
         assert_eq!(
@@ -390,20 +456,28 @@ mod tests {
             ..Default::default()
         };
         source.recording_context = Some(context.clone());
-        assert_eq!(present(source.clone()).unwrap().context, Some(context));
+        assert_eq!(present(source.clone()).expect("recording provenance test operation").context, Some(context));
         source.configuration_state_packet = Some(vec![0; 16]);
-        assert!(
-            present(source)
-                .unwrap_err()
-                .contains("Recorded configuration is invalid")
-        );
+        let error = present(source).expect_err("invalid configuration packet must fail");
+        assert!(matches!(
+            &error,
+            RecordingProvenanceError::Configuration { .. }
+        ));
+        assert!(error.to_string().contains("Recorded configuration is invalid"));
+        assert!(std::error::Error::source(&error).is_some());
         let mut source = inspection();
         source.device_capabilities_packet = Some(vec![0; 16]);
+        let error = present(source).expect_err("invalid capability packet must fail");
+        assert!(matches!(
+            &error,
+            RecordingProvenanceError::Capabilities { .. }
+        ));
         assert!(
-            present(source)
-                .unwrap_err()
+            error
+                .to_string()
                 .contains("Recorded device capabilities are invalid")
         );
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     #[test]
@@ -432,16 +506,16 @@ mod tests {
             },
             error: None,
         };
-        let capabilities = configuration::evk4_device_capabilities("0.17.0", None).unwrap();
+        let capabilities = configuration::evk4_device_capabilities("0.17.0", None).expect("recording provenance test operation");
         let mut source = inspection();
         source.configuration_state_packet =
-            Some(configuration::encode_configuration_state(&expected).unwrap());
+            Some(configuration::encode_configuration_state(&expected).expect("recording provenance test operation"));
         source.device_capabilities_packet =
-            Some(configuration::encode_device_capabilities(&capabilities).unwrap());
-        let presented = present(source).unwrap();
+            Some(configuration::encode_device_capabilities(&capabilities).expect("recording provenance test operation"));
+        let presented = present(source).expect("recording provenance test operation");
         assert_eq!(presented.configuration, Some(expected));
         assert!(presented.context.is_none());
-        let recorded = presented.validation.capabilities.unwrap();
+        let recorded = presented.validation.capabilities.expect("recording provenance test operation");
         assert_eq!(recorded.driver_version, "0.17.0");
         assert_eq!(recorded.width, 1280);
         assert_eq!(recorded.height, 720);
@@ -470,7 +544,7 @@ mod tests {
             ("configuration_state_sha256".into(), "b".repeat(64)),
             ("device_capabilities_status".into(), "unavailable".into()),
         ]));
-        let view = present(source).unwrap();
+        let view = present(source).expect("recording provenance test operation");
         let configuration = view
             .notices
             .iter()
@@ -529,7 +603,7 @@ mod tests {
                 "not_declared".into(),
             ),
         ]));
-        let view = present(source).unwrap();
+        let view = present(source).expect("recording provenance test operation");
         let configuration = view
             .notices
             .iter()
@@ -568,10 +642,10 @@ mod tests {
         assert!(!token.load(Ordering::Acquire));
         drop(cancellation);
         assert!(token.load(Ordering::Acquire));
-        assert!(
-            load(Path::new("missing.mcap"), &token)
-                .unwrap_err()
-                .contains("cancelled")
-        );
+        let error = load(Path::new("missing.mcap"), &token)
+            .expect_err("cancelled inspection must fail");
+        assert!(matches!(&error, RecordingProvenanceError::Inspect { .. }));
+        assert!(error.to_string().contains("cancelled"));
+        assert!(std::error::Error::source(&error).is_some());
     }
 }

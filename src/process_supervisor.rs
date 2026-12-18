@@ -54,7 +54,10 @@ pub use worker::*;
 use control_pipe::ControlPipe;
 
 pub(super) fn duration_ns(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+    match u64::try_from(duration.as_nanos()) {
+        Ok(nanos) => nanos,
+        Err(_) => u64::MAX,
+    }
 }
 
 pub(super) fn elapsed_ns(origin: Instant, now: Instant) -> u64 {

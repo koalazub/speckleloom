@@ -676,7 +676,13 @@ pub fn hot_pixel_calibration_record(
     let mut coordinates = Vec::with_capacity(application.selected_slots.len());
     for selected in &application.selected_slots {
         let slot = selected.slot;
-        if slot >= profile.mask.maximum_entries || occupied[slot] {
+        let occupied_slot = match occupied.get(slot) {
+            Some(occupied) => *occupied,
+            None => {
+                return Err("hot-pixel calibration slot index is invalid or repeated".into());
+            }
+        };
+        if occupied_slot {
             return Err("hot-pixel calibration slot index is invalid or repeated".into());
         }
         if u32::from(selected.x) >= profile.mask.sensor_width
@@ -701,7 +707,10 @@ pub fn hot_pixel_calibration_record(
         {
             return Err("hot-pixel calibration slot does not match the applied mask word".into());
         }
-        occupied[slot] = true;
+        let Some(occupied_slot) = occupied.get_mut(slot) else {
+            return Err("hot-pixel calibration slot index is invalid or repeated".into());
+        };
+        *occupied_slot = true;
         coordinates.push((selected.x, selected.y));
     }
     for (slot, occupied) in occupied
@@ -814,13 +823,13 @@ impl Supervisor {
         let sender = self
             .control
             .lock()
-            .map_err(|_| "capture control is busy".to_owned())?
+            .map_err(|error| format!("capture control is unavailable: {error}"))?
             .clone()
             .ok_or_else(|| "capture is not active".to_owned())?;
         let mut active = self
             .inner
             .lock()
-            .map_err(|_| "capture state is unavailable".to_owned())?;
+            .map_err(|error| format!("capture state is unavailable: {error}"))?;
         if active.source != Some(capture_protocol::Source::Camera)
             || active.phase != Phase::Running
             || !active.camera_ready
@@ -862,13 +871,13 @@ impl Supervisor {
         let sender = self
             .control
             .lock()
-            .map_err(|_| "capture control is busy".to_owned())?
+            .map_err(|error| format!("capture control is unavailable: {error}"))?
             .clone()
             .ok_or_else(|| "capture is not active".to_owned())?;
         let mut active = self
             .inner
             .lock()
-            .map_err(|_| "capture state is unavailable".to_owned())?;
+            .map_err(|error| format!("capture state is unavailable: {error}"))?;
         let mut next = active.hot_pixel.clone();
         let generation = next
             .request_stop()
@@ -906,8 +915,10 @@ impl Supervisor {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cancellation = active.hot_pixel.cancel(reason)?;
-        if let Some(sender) = sender {
-            let _ = issue_hot_pixel_stop(&sender, cancellation.generation);
+        if let Some(sender) = sender
+            && let Err(error) = issue_hot_pixel_stop(&sender, cancellation.generation)
+        {
+            eprintln!("hot-pixel baseline cancellation could not be sent: {error}");
         }
         drop(active);
         self.notifications.notify();

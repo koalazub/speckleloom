@@ -31,7 +31,7 @@ pub enum PresetIoOperation {
     SyncDirectory,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PresetError {
     InvalidName,
     Configuration(configuration::ConfigurationError),
@@ -39,7 +39,7 @@ pub enum PresetError {
     UnsupportedClock,
     RateLimiterOutOfRange,
     TooLarge,
-    NotUtf8,
+    NotUtf8(std::str::Utf8Error),
     MalformedLine,
     DuplicateOrTooManyFields,
     MissingField(PresetField),
@@ -48,12 +48,15 @@ pub enum PresetError {
         expected: String,
     },
     InvalidDecimal(PresetField),
-    IntegerRange(PresetField),
+    IntegerRange {
+        field: PresetField,
+        source: std::num::ParseIntError,
+    },
     InvalidBoolean(PresetField),
     InvalidMask {
         expected: usize,
     },
-    MaskWordRange,
+    MaskWordRange(std::num::ParseIntError),
     DriverProfileMismatch,
     UnknownOrInapplicableFields,
     InvalidRateLimiterState,
@@ -64,9 +67,80 @@ pub enum PresetError {
     TemporaryFileUnavailable,
     Io {
         operation: PresetIoOperation,
-        detail: String,
+        source: std::io::Error,
     },
 }
+
+impl PartialEq for PresetError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::InvalidName, Self::InvalidName)
+            | (Self::BiasRegisterOutOfRange, Self::BiasRegisterOutOfRange)
+            | (Self::UnsupportedClock, Self::UnsupportedClock)
+            | (Self::RateLimiterOutOfRange, Self::RateLimiterOutOfRange)
+            | (Self::TooLarge, Self::TooLarge)
+            | (Self::MalformedLine, Self::MalformedLine)
+            | (Self::DuplicateOrTooManyFields, Self::DuplicateOrTooManyFields)
+            | (Self::DriverProfileMismatch, Self::DriverProfileMismatch)
+            | (Self::UnknownOrInapplicableFields, Self::UnknownOrInapplicableFields)
+            | (Self::InvalidRateLimiterState, Self::InvalidRateLimiterState)
+            | (Self::InvalidExtension, Self::InvalidExtension)
+            | (Self::MissingUtf8Filename, Self::MissingUtf8Filename)
+            | (Self::NotRegularFile, Self::NotRegularFile)
+            | (Self::AlreadyExists, Self::AlreadyExists)
+            | (Self::TemporaryFileUnavailable, Self::TemporaryFileUnavailable) => true,
+            (Self::Configuration(left), Self::Configuration(right)) => left == right,
+            (Self::NotUtf8(left), Self::NotUtf8(right)) => left == right,
+            (Self::MissingField(left), Self::MissingField(right)) => left == right,
+            (
+                Self::UnsupportedConstant {
+                    field: left_field,
+                    expected: left_expected,
+                },
+                Self::UnsupportedConstant {
+                    field: right_field,
+                    expected: right_expected,
+                },
+            ) => left_field == right_field && left_expected == right_expected,
+            (Self::InvalidDecimal(left), Self::InvalidDecimal(right)) => left == right,
+            (
+                Self::IntegerRange {
+                    field: left_field,
+                    source: left_source,
+                },
+                Self::IntegerRange {
+                    field: right_field,
+                    source: right_source,
+                },
+            ) => left_field == right_field && left_source.to_string() == right_source.to_string(),
+            (Self::InvalidBoolean(left), Self::InvalidBoolean(right)) => left == right,
+            (
+                Self::InvalidMask { expected: left },
+                Self::InvalidMask { expected: right },
+            ) => left == right,
+            (Self::MaskWordRange(left), Self::MaskWordRange(right)) => {
+                left.to_string() == right.to_string()
+            }
+            (
+                Self::Io {
+                    operation: left_operation,
+                    source: left_source,
+                },
+                Self::Io {
+                    operation: right_operation,
+                    source: right_source,
+                },
+            ) => {
+                left_operation == right_operation
+                    && left_source.kind() == right_source.kind()
+                    && left_source.raw_os_error() == right_source.raw_os_error()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PresetError {}
 
 impl fmt::Display for PresetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -75,6 +149,7 @@ impl fmt::Display for PresetError {
                 "Preset name must be 1–128 UTF-8 bytes with no control characters or surrounding whitespace.",
             ),
             Self::Configuration(error) => write!(formatter, "{error}"),
+            Self::NotUtf8(error) => write!(formatter, "Sensor preset must be UTF-8 text: {error}"),
             Self::BiasRegisterOutOfRange => formatter.write_str(
                 "Preset bias registers must fit unsigned 8-bit codes. This is not a sensor-safe range.",
             ),
@@ -83,7 +158,6 @@ impl fmt::Display for PresetError {
                 "Preset rate limiter exceeds the 22-bit event-count register.",
             ),
             Self::TooLarge => formatter.write_str("Sensor preset exceeds 16 KiB."),
-            Self::NotUtf8 => formatter.write_str("Sensor preset must be UTF-8 text."),
             Self::MalformedLine => formatter.write_str("Each preset line must be key=value."),
             Self::DuplicateOrTooManyFields => {
                 formatter.write_str("Sensor preset has duplicate fields or too many fields.")
@@ -98,8 +172,11 @@ impl fmt::Display for PresetError {
                     "Preset {field} must be an unsigned decimal integer."
                 )
             }
-            Self::IntegerRange(field) => {
-                write!(formatter, "Preset {field} is outside its integer range.")
+            Self::IntegerRange { field, source } => {
+                write!(
+                    formatter,
+                    "Preset {field} is outside its integer range: {source}"
+                )
             }
             Self::InvalidBoolean(field) => {
                 write!(formatter, "Preset {field} must be true or false.")
@@ -110,7 +187,9 @@ impl fmt::Display for PresetError {
                     "Preset mask requires {expected} unsigned decimal words."
                 )
             }
-            Self::MaskWordRange => formatter.write_str("Preset mask word exceeds uint64."),
+            Self::MaskWordRange(source) => {
+                write!(formatter, "Preset mask word exceeds uint64: {source}")
+            }
             Self::DriverProfileMismatch => formatter.write_str(
                 "Preset driver name, version or sensor model does not match this camera session.",
             ),
@@ -133,29 +212,29 @@ impl fmt::Display for PresetError {
             Self::TemporaryFileUnavailable => {
                 formatter.write_str("Cannot allocate a temporary preset file.")
             }
-            Self::Io { operation, detail } => match operation {
+            Self::Io { operation, source } => match operation {
                 PresetIoOperation::Open => {
-                    write!(formatter, "Cannot open sensor preset: {detail}")
+                    write!(formatter, "Cannot open sensor preset: {source}")
                 }
                 PresetIoOperation::Inspect => {
-                    write!(formatter, "Cannot inspect sensor preset: {detail}")
+                    write!(formatter, "Cannot inspect sensor preset: {source}")
                 }
                 PresetIoOperation::Read => {
-                    write!(formatter, "Cannot read sensor preset: {detail}")
+                    write!(formatter, "Cannot read sensor preset: {source}")
                 }
                 PresetIoOperation::Create => {
-                    write!(formatter, "Cannot create sensor preset: {detail}")
+                    write!(formatter, "Cannot create sensor preset: {source}")
                 }
                 PresetIoOperation::Write => {
-                    write!(formatter, "Cannot write sensor preset: {detail}")
+                    write!(formatter, "Cannot write sensor preset: {source}")
                 }
                 PresetIoOperation::Publish => {
-                    write!(formatter, "Cannot publish sensor preset: {detail}")
+                    write!(formatter, "Cannot publish sensor preset: {source}")
                 }
                 PresetIoOperation::SyncDirectory => {
                     write!(
                         formatter,
-                        "Preset was created, but directory sync failed: {detail}"
+                        "Preset was created, but directory sync failed: {source}"
                     )
                 }
             },
@@ -163,7 +242,18 @@ impl fmt::Display for PresetError {
     }
 }
 
-impl std::error::Error for PresetError {}
+impl std::error::Error for PresetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Configuration(error) => Some(error),
+            Self::NotUtf8(error) => Some(error),
+            Self::IntegerRange { source, .. }
+            | Self::MaskWordRange(source)
+            | Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 impl From<PresetError> for String {
     fn from(error: PresetError) -> Self {
@@ -299,31 +389,39 @@ struct PresetSchema {
 }
 
 const fn preset_schema_fields() -> [PresetField; 31] {
-    let mut fields = [PresetField::Format; 31];
-    fields[0] = PresetField::Format;
-    fields[1] = PresetField::SchemaVersion;
-    fields[2] = PresetField::Name;
-    fields[3] = PresetField::DriverName;
-    fields[4] = PresetField::DriverVersion;
-    fields[5] = PresetField::DriverModel;
-    fields[6] = PresetField::ValueOrigin;
-    fields[7] = PresetField::HardwareVerification;
-    let mut index = 0;
-    while index < BiasField::COUNT {
-        fields[8 + index] = PresetField::Bias(BiasField::ALL[index]);
-        index += 1;
-    }
-    fields[21] = PresetField::XMask;
-    fields[22] = PresetField::YMask;
-    fields[23] = PresetField::PixelMask;
-    fields[24] = PresetField::MaskIntersectionOnly;
-    fields[25] = PresetField::EnableExternalTrigger;
-    fields[26] = PresetField::EnableOutput;
-    fields[27] = PresetField::Clock;
-    fields[28] = PresetField::RateLimiter;
-    fields[29] = PresetField::RateLimiterReferencePeriodUs;
-    fields[30] = PresetField::RateLimiterMaximumEventsPerPeriod;
-    fields
+    [
+        PresetField::Format,
+        PresetField::SchemaVersion,
+        PresetField::Name,
+        PresetField::DriverName,
+        PresetField::DriverVersion,
+        PresetField::DriverModel,
+        PresetField::ValueOrigin,
+        PresetField::HardwareVerification,
+        PresetField::Bias(BiasField::Pr),
+        PresetField::Bias(BiasField::Fo),
+        PresetField::Bias(BiasField::Hpf),
+        PresetField::Bias(BiasField::DiffOn),
+        PresetField::Bias(BiasField::Diff),
+        PresetField::Bias(BiasField::DiffOff),
+        PresetField::Bias(BiasField::Inv),
+        PresetField::Bias(BiasField::Refr),
+        PresetField::Bias(BiasField::Reqpuy),
+        PresetField::Bias(BiasField::Reqpux),
+        PresetField::Bias(BiasField::Sendreqpdy),
+        PresetField::Bias(BiasField::Unknown1),
+        PresetField::Bias(BiasField::Unknown2),
+        PresetField::XMask,
+        PresetField::YMask,
+        PresetField::PixelMask,
+        PresetField::MaskIntersectionOnly,
+        PresetField::EnableExternalTrigger,
+        PresetField::EnableOutput,
+        PresetField::Clock,
+        PresetField::RateLimiter,
+        PresetField::RateLimiterReferencePeriodUs,
+        PresetField::RateLimiterMaximumEventsPerPeriod,
+    ]
 }
 
 const PRESET_SCHEMA: PresetSchema = PresetSchema {
@@ -347,7 +445,9 @@ impl<'a> DecodedFields<'a> {
     }
 
     fn insert(&mut self, field: PresetField, value: &'a str) -> bool {
-        let slot = &mut self.values[field.index()];
+        let Some(slot) = self.values.get_mut(field.index()) else {
+            return false;
+        };
         if slot.is_some() {
             return false;
         }
@@ -356,7 +456,9 @@ impl<'a> DecodedFields<'a> {
     }
 
     fn take(&mut self, field: PresetField) -> Result<&'a str, PresetError> {
-        self.values[field.index()]
+        self.values
+            .get_mut(field.index())
+            .ok_or(PresetError::MissingField(field))?
             .take()
             .ok_or(PresetError::MissingField(field))
     }
@@ -500,7 +602,7 @@ impl SensorPreset {
         if bytes.len() > MAX_PRESET_BYTES {
             return Err(PresetError::TooLarge);
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| PresetError::NotUtf8)?;
+        let text = std::str::from_utf8(bytes).map_err(PresetError::NotUtf8)?;
         let mut fields = DecodedFields::new();
         for (line_index, line) in text.lines().enumerate() {
             if line_index >= MAX_PRESET_FIELDS {
@@ -757,10 +859,9 @@ fn number<'a, T: std::str::FromStr>(
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(PresetError::InvalidDecimal(field));
     }
-    match value.parse() {
-        Ok(parsed) => Ok(parsed),
-        Err(_) => Err(PresetError::IntegerRange(field)),
-    }
+    value
+        .parse()
+        .map_err(|source| PresetError::IntegerRange { field, source })
 }
 
 fn boolean<'a>(fields: &mut DecodedFields<'a>, field: PresetField) -> Result<bool, PresetError> {
@@ -787,7 +888,7 @@ fn decode_mask(text: &str, length: usize) -> Result<Vec<u64>, PresetError> {
         {
             return Err(PresetError::InvalidMask { expected: length });
         }
-        result.push(word.parse().map_err(|_| PresetError::MaskWordRange)?);
+        result.push(word.parse().map_err(PresetError::MaskWordRange)?);
     }
     if result.len() != length {
         return Err(PresetError::InvalidMask { expected: length });
@@ -800,13 +901,13 @@ pub fn load(path: &Path, expected_driver: &PresetDriver) -> Result<SensorPreset,
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|error| PresetError::Io {
+        .map_err(|source| PresetError::Io {
             operation: PresetIoOperation::Open,
-            detail: error.to_string(),
+            source,
         })?;
-    let metadata = file.metadata().map_err(|error| PresetError::Io {
+    let metadata = file.metadata().map_err(|source| PresetError::Io {
         operation: PresetIoOperation::Inspect,
-        detail: error.to_string(),
+        source,
     })?;
     if !metadata.is_file() || metadata.len() > MAX_PRESET_BYTES as u64 {
         return Err(PresetError::NotRegularFile);
@@ -814,9 +915,9 @@ pub fn load(path: &Path, expected_driver: &PresetDriver) -> Result<SensorPreset,
     let mut bytes = Vec::new();
     file.take(MAX_PRESET_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| PresetError::Io {
+        .map_err(|source| PresetError::Io {
             operation: PresetIoOperation::Read,
-            detail: error.to_string(),
+            source,
         })?;
     SensorPreset::decode(&bytes, expected_driver)
 }
@@ -825,7 +926,14 @@ struct TemporaryPreset(PathBuf);
 
 impl Drop for TemporaryPreset {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Err(error) = fs::remove_file(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "could not remove temporary sensor preset {}: {error}",
+                self.0.display()
+            );
+        }
     }
 }
 
@@ -844,10 +952,10 @@ pub fn save_new(
         .to_string();
     let preset = SensorPreset::from_draft(name, driver, configuration)?;
     let bytes = preset.encode()?;
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let directory = match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        Some(parent) => parent,
+        None => Path::new("."),
+    };
     let mut temporary = None;
     for _ in 0..32 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -866,10 +974,10 @@ pub fn save_new(
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
+            Err(source) => {
                 return Err(PresetError::Io {
                     operation: PresetIoOperation::Create,
-                    detail: error.to_string(),
+                    source,
                 });
             }
         }
@@ -877,27 +985,27 @@ pub fn save_new(
     let (temporary, mut file) = temporary.ok_or(PresetError::TemporaryFileUnavailable)?;
     file.write_all(&bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|error| PresetError::Io {
+        .map_err(|source| PresetError::Io {
             operation: PresetIoOperation::Write,
-            detail: error.to_string(),
+            source,
         })?;
     drop(file);
-    fs::hard_link(&temporary.0, path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
+    fs::hard_link(&temporary.0, path).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::AlreadyExists {
             PresetError::AlreadyExists
         } else {
             PresetError::Io {
                 operation: PresetIoOperation::Publish,
-                detail: error.to_string(),
+                source,
             }
         }
     })?;
     drop(temporary);
     File::open(directory)
         .and_then(|directory| directory.sync_all())
-        .map_err(|error| PresetError::Io {
+        .map_err(|source| PresetError::Io {
             operation: PresetIoOperation::SyncDirectory,
-            detail: error.to_string(),
+            source,
         })?;
     Ok(preset)
 }

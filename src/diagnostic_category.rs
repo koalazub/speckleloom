@@ -196,7 +196,10 @@ fn bounded_category(value: &str) -> String {
         }
         end = next;
     }
-    value[..end].to_owned()
+    match value.get(..end) {
+        Some(prefix) => prefix.to_owned(),
+        None => value.to_owned(),
+    }
 }
 
 #[cfg(test)]

@@ -81,7 +81,9 @@ impl EventRateWindow {
         }
         for next in (previous + 1)..=bucket {
             let slot = (next % EVENT_RATE_BUCKET_COUNT as u64) as usize;
-            self.buckets[slot] = EventRateBucket::default();
+            if let Some(bucket) = self.buckets.get_mut(slot) {
+                *bucket = EventRateBucket::default();
+            }
         }
         self.latest_bucket = Some(bucket);
     }
@@ -115,7 +117,10 @@ impl EventRateWindow {
             return;
         }
         self.latest_us = self.latest_us.max(t_us);
-        let slot = &mut self.buckets[(bucket % EVENT_RATE_BUCKET_COUNT as u64) as usize];
+        let slot_index = (bucket % EVENT_RATE_BUCKET_COUNT as u64) as usize;
+        let Some(slot) = self.buckets.get_mut(slot_index) else {
+            return;
+        };
         slot.events = slot.events.saturating_add(1);
         slot.first_us = Some(slot.first_us.map_or(t_us, |first| first.min(t_us)));
         if on {
@@ -133,13 +138,17 @@ impl EventRateWindow {
         let mut negative_events = 0u64;
         let mut oldest_event_us: Option<u64> = None;
         for bucket in oldest..=latest {
-            let counts = self.buckets[(bucket % EVENT_RATE_BUCKET_COUNT as u64) as usize];
+            let slot_index = (bucket % EVENT_RATE_BUCKET_COUNT as u64) as usize;
+            let Some(counts) = self.buckets.get(slot_index).copied() else {
+                continue;
+            };
             if counts.events == 0 {
                 continue;
             }
-            let first_event_us = counts
-                .first_us
-                .unwrap_or_else(|| bucket.saturating_mul(EVENT_RATE_BUCKET_US));
+            let first_event_us = match counts.first_us {
+                Some(first) => first,
+                None => bucket.saturating_mul(EVENT_RATE_BUCKET_US),
+            };
             oldest_event_us =
                 Some(oldest_event_us.map_or(first_event_us, |first| first.min(first_event_us)));
             total_events = total_events.saturating_add(counts.events);
@@ -172,11 +181,18 @@ impl EventRateWindow {
         let latest = self.latest_bucket?;
         let oldest = latest.saturating_sub(EVENT_RATE_BUCKET_COUNT as u64 - 1);
         let (total_events, positive_events, negative_events, span_us) =
-            self.totals_and_span().unwrap_or((0, 0, 0, 0));
+            match self.totals_and_span() {
+                Some(totals) => totals,
+                None => (0, 0, 0, 0),
+            };
         let rates = self.rates();
         let buckets = (oldest..=latest)
             .map(|bucket| {
-                let counts = self.buckets[(bucket % EVENT_RATE_BUCKET_COUNT as u64) as usize];
+                let slot_index = (bucket % EVENT_RATE_BUCKET_COUNT as u64) as usize;
+                let counts = match self.buckets.get(slot_index) {
+                    Some(counts) => *counts,
+                    None => EventRateBucket::default(),
+                };
                 EventWindowBucket {
                     start_us: bucket.saturating_mul(EVENT_RATE_BUCKET_US),
                     events: counts.events,

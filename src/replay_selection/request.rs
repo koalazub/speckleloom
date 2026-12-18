@@ -6,18 +6,30 @@ use std::{
 };
 
 use prophesee_events::raw_evt3::{
-    DerivationOptions, checkpoint_sidecar_path, derivation_cache_fingerprint,
-    derive_raw_evt3_container, derived_output_is_published, source_sha256_hex,
+    DerivationError, DerivationOptions, RawEvt3ReadError, checkpoint_sidecar_path,
+    derivation_cache_fingerprint, derive_raw_evt3_container, derived_output_is_published,
+    source_sha256_hex,
 };
 
 pub(super) const MCAP_MAGIC: &[u8; 8] = b"\x89MCAP0\r\n";
 const DERIVED_CACHE_DIRECTORY: &str = "me.cokoala.prophesee-capture/derived";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PickerOutcome {
     Selected(ReplayRequest),
     Cancelled,
     Rejected(ReplaySelectionError),
+}
+
+impl PartialEq for PickerOutcome {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Selected(left), Self::Selected(right)) => left == right,
+            (Self::Cancelled, Self::Cancelled) => true,
+            (Self::Rejected(left), Self::Rejected(right)) => left == right,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,26 +58,32 @@ impl ReplayRequest {
         {
             return Err(ReplaySelectionError::UnsupportedFile(path));
         }
-        let metadata = fs::metadata(&path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
+        let metadata = fs::metadata(&path).map_err(|source| {
+            if source.kind() == io::ErrorKind::NotFound {
                 ReplaySelectionError::MissingFile(path.clone())
             } else {
                 ReplaySelectionError::Metadata {
                     path: path.clone(),
-                    message: error.to_string(),
+                    source,
                 }
             }
         })?;
         if !metadata.is_file() {
             return Err(ReplaySelectionError::NotRegularFile(path));
         }
-        let mut file = fs::File::open(&path).map_err(|error| ReplaySelectionError::Metadata {
-            path: path.clone(),
-            message: error.to_string(),
-        })?;
+        let mut file =
+            fs::File::open(&path).map_err(|source| ReplaySelectionError::Metadata {
+                path: path.clone(),
+                source,
+            })?;
         let mut magic = [0; MCAP_MAGIC.len()];
-        file.read_exact(&mut magic)
-            .map_err(|_| ReplaySelectionError::InvalidMcap(path.clone()))?;
+        if let Err(source) = file.read_exact(&mut magic) {
+            eprintln!(
+                "replay source {} does not contain a complete MCAP header: {source}",
+                path.display()
+            );
+            return Err(ReplaySelectionError::InvalidMcap(path));
+        }
         if &magic != MCAP_MAGIC {
             return Err(ReplaySelectionError::InvalidMcap(path));
         }
@@ -78,7 +96,7 @@ impl ReplayRequest {
         if !derived_output_is_published(&derived) {
             return Err(ReplaySelectionError::RawEvt3Derivation {
                 path: evidence,
-                message: "the derived MCAP is incomplete".into(),
+                source: ReplayDerivationError::IncompleteDerived,
             });
         }
         Self::validate(derived.clone())?;
@@ -134,7 +152,74 @@ impl ReplayRequest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
+pub enum ReplayDerivationError {
+    IncompleteDerived,
+    Io {
+        operation: &'static str,
+        source: io::Error,
+    },
+    Read {
+        source: RawEvt3ReadError,
+    },
+    Derive {
+        source: DerivationError,
+    },
+    ContainerChanged,
+}
+
+impl ReplayDerivationError {
+    fn same_kind(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::IncompleteDerived, Self::IncompleteDerived)
+            | (Self::ContainerChanged, Self::ContainerChanged) => true,
+            (
+                Self::Io {
+                    operation: left,
+                    source: left_source,
+                },
+                Self::Io {
+                    operation: right,
+                    source: right_source,
+                },
+            ) => {
+                left == right
+                    && left_source.kind() == right_source.kind()
+                    && left_source.raw_os_error() == right_source.raw_os_error()
+            }
+            (Self::Read { .. }, Self::Read { .. })
+            | (Self::Derive { .. }, Self::Derive { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for ReplayDerivationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IncompleteDerived => formatter.write_str("the derived MCAP is incomplete"),
+            Self::Io { operation, source } => write!(formatter, "{operation}: {source}"),
+            Self::Read { source } => write!(formatter, "{source}"),
+            Self::Derive { source } => write!(formatter, "{source}"),
+            Self::ContainerChanged => {
+                formatter.write_str("raw EVT3 container changed while it was being read")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReplayDerivationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Read { source } => Some(source),
+            Self::Derive { source } => Some(source),
+            Self::IncompleteDerived | Self::ContainerChanged => None,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum ReplaySelectionError {
     NoFiles,
     MultipleFiles(usize),
@@ -144,9 +229,57 @@ pub enum ReplaySelectionError {
     InvalidMcap(PathBuf),
     NoRecordingLoaded,
     NotRawEvidence(PathBuf),
-    RawEvt3Derivation { path: PathBuf, message: String },
-    Metadata { path: PathBuf, message: String },
+    RawEvt3Derivation {
+        path: PathBuf,
+        source: ReplayDerivationError,
+    },
+    Metadata {
+        path: PathBuf,
+        source: io::Error,
+    },
 }
+
+impl PartialEq for ReplaySelectionError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NoFiles, Self::NoFiles)
+            | (Self::NoRecordingLoaded, Self::NoRecordingLoaded) => true,
+            (Self::MultipleFiles(left), Self::MultipleFiles(right)) => left == right,
+            (Self::UnsupportedFile(left), Self::UnsupportedFile(right))
+            | (Self::MissingFile(left), Self::MissingFile(right))
+            | (Self::NotRegularFile(left), Self::NotRegularFile(right))
+            | (Self::InvalidMcap(left), Self::InvalidMcap(right))
+            | (Self::NotRawEvidence(left), Self::NotRawEvidence(right)) => left == right,
+            (
+                Self::RawEvt3Derivation {
+                    path: left_path,
+                    source: left_source,
+                },
+                Self::RawEvt3Derivation {
+                    path: right_path,
+                    source: right_source,
+                },
+            ) => left_path == right_path && left_source.same_kind(right_source),
+            (
+                Self::Metadata {
+                    path: left_path,
+                    source: left_source,
+                },
+                Self::Metadata {
+                    path: right_path,
+                    source: right_source,
+                },
+            ) => {
+                left_path == right_path
+                    && left_source.kind() == right_source.kind()
+                    && left_source.raw_os_error() == right_source.raw_os_error()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ReplaySelectionError {}
 
 impl fmt::Display for ReplaySelectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -188,16 +321,26 @@ impl fmt::Display for ReplaySelectionError {
                     path.display()
                 )
             }
-            Self::RawEvt3Derivation { path, message } => write!(
+            Self::RawEvt3Derivation { path, source } => write!(
                 formatter,
-                "Could not derive an MCAP from raw EVT3 evidence {}: {message}. The raw file is unchanged.",
+                "Could not derive an MCAP from raw EVT3 evidence {}: {source}. The raw file is unchanged.",
                 path.display()
             ),
-            Self::Metadata { path, message } => write!(
+            Self::Metadata { path, source } => write!(
                 formatter,
-                "Could not read {}: {message}. Check that the file is readable.",
+                "Could not read {}: {source}. Check that the file is readable.",
                 path.display()
             ),
+        }
+    }
+}
+
+impl std::error::Error for ReplaySelectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::RawEvt3Derivation { source, .. } => Some(source),
+            Self::Metadata { source, .. } => Some(source),
+            _ => None,
         }
     }
 }
@@ -217,10 +360,10 @@ fn replay_request(path: PathBuf) -> Result<ReplayRequest, ReplaySelectionError> 
 }
 
 fn derived_cache_directory() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join("Library/Caches").join(DERIVED_CACHE_DIRECTORY))
-        .unwrap_or_else(|| std::env::temp_dir().join("prophesee-capture-derived"))
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(home) => home.join("Library/Caches").join(DERIVED_CACHE_DIRECTORY),
+        None => std::env::temp_dir().join("prophesee-capture-derived"),
+    }
 }
 
 fn unique_derived_path(directory: &Path) -> PathBuf {
@@ -233,9 +376,27 @@ fn unique_derived_path(directory: &Path) -> PathBuf {
 }
 
 fn cached_mcap(directory: &Path) -> Option<PathBuf> {
-    fs::read_dir(directory)
-        .ok()?
-        .filter_map(Result::ok)
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!(
+                "replay derivation cache {} could not be read: {error}",
+                directory.display()
+            );
+            return None;
+        }
+    };
+    entries
+        .filter_map(|entry| match entry {
+            Ok(entry) => Some(entry),
+            Err(error) => {
+                eprintln!(
+                    "replay derivation cache {} entry could not be read: {error}",
+                    directory.display()
+                );
+                None
+            }
+        })
         .map(|entry| entry.path())
         .find(|path| {
             path.extension()
@@ -246,21 +407,32 @@ fn cached_mcap(directory: &Path) -> Option<PathBuf> {
         })
 }
 
-fn derivation_error(raw: &Path, message: impl Into<String>) -> ReplaySelectionError {
+fn derivation_error(raw: &Path, source: ReplayDerivationError) -> ReplaySelectionError {
     ReplaySelectionError::RawEvt3Derivation {
         path: raw.to_path_buf(),
-        message: message.into(),
+        source,
+    }
+}
+
+fn remove_derivation_temporary(path: &Path) {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "derived replay temporary {} could not be removed: {error}",
+            path.display()
+        );
     }
 }
 
 fn derive_raw_evt3(raw: PathBuf) -> Result<ReplayRequest, ReplaySelectionError> {
-    let metadata = fs::metadata(&raw).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
+    let metadata = fs::metadata(&raw).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
             ReplaySelectionError::MissingFile(raw.clone())
         } else {
             ReplaySelectionError::Metadata {
                 path: raw.clone(),
-                message: error.to_string(),
+                source,
             }
         }
     })?;
@@ -268,21 +440,38 @@ fn derive_raw_evt3(raw: PathBuf) -> Result<ReplayRequest, ReplaySelectionError> 
         return Err(ReplaySelectionError::NotRegularFile(raw));
     }
     let directory = derived_cache_directory();
-    fs::create_dir_all(&directory)
-        .map_err(|error| derivation_error(&raw, format!("cannot create cache: {error}")))?;
-    let sha256 = source_sha256_hex(&raw)
-        .map_err(|error| derivation_error(&raw, format!("cannot hash container: {error}")))?;
+    fs::create_dir_all(&directory).map_err(|source| {
+        derivation_error(
+            &raw,
+            ReplayDerivationError::Io {
+                operation: "cannot create cache",
+                source,
+            },
+        )
+    })?;
+    let sha256 = source_sha256_hex(&raw).map_err(|source| {
+        derivation_error(&raw, ReplayDerivationError::Read { source })
+    })?;
     let hash_directory = directory
         .join(&sha256)
         .join(derivation_cache_fingerprint(&DerivationOptions::default()));
-    fs::create_dir_all(&hash_directory).map_err(|error| {
-        derivation_error(&raw, format!("cannot create cache directory: {error}"))
+    fs::create_dir_all(&hash_directory).map_err(|source| {
+        derivation_error(
+            &raw,
+            ReplayDerivationError::Io {
+                operation: "cannot create cache directory",
+                source,
+            },
+        )
     })?;
-    let stem = raw
+    let stem = match raw
         .file_stem()
         .and_then(|stem| stem.to_str())
         .filter(|stem| !stem.is_empty())
-        .unwrap_or("recording");
+    {
+        Some(stem) => stem,
+        None => "recording",
+    };
     let final_path = hash_directory.join(format!("{stem}.mcap"));
     if let Ok(request) = ReplayRequest::from_derived(final_path.clone(), raw.clone()) {
         return Ok(request);
@@ -290,35 +479,53 @@ fn derive_raw_evt3(raw: PathBuf) -> Result<ReplayRequest, ReplaySelectionError> 
     if let Some(cached) = cached_mcap(&hash_directory)
         && cached != final_path
         && !final_path.exists()
-        && fs::rename(&cached, &final_path).is_ok()
-        && let Ok(request) = ReplayRequest::from_derived(final_path.clone(), raw.clone())
     {
-        return Ok(request);
+        match fs::rename(&cached, &final_path) {
+            Ok(()) => {
+                if let Ok(request) = ReplayRequest::from_derived(final_path.clone(), raw.clone()) {
+                    return Ok(request);
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "cached derived replay {} could not be published: {error}",
+                    cached.display()
+                );
+            }
+        }
     }
     let temporary = unique_derived_path(&hash_directory);
     let report = derive_raw_evt3_container(&raw, &temporary, &DerivationOptions::default())
-        .map_err(|error| derivation_error(&raw, error.to_string()))?;
+        .map_err(|source| {
+            derivation_error(&raw, ReplayDerivationError::Derive { source })
+        })?;
     if report.container_sha256 != sha256 {
-        let _ = fs::remove_file(&temporary);
+        remove_derivation_temporary(&temporary);
         return Err(derivation_error(
             &raw,
-            "raw EVT3 container changed while it was being read",
+            ReplayDerivationError::ContainerChanged,
         ));
     }
     if let Ok(request) = ReplayRequest::from_derived(final_path.clone(), raw.clone()) {
-        let _ = fs::remove_file(&temporary);
+        remove_derivation_temporary(&temporary);
         return Ok(request);
     }
-    if fs::rename(&temporary, &final_path).is_err() {
+    if let Err(error) = fs::rename(&temporary, &final_path) {
         if let Ok(request) = ReplayRequest::from_derived(final_path, raw.clone()) {
-            let _ = fs::remove_file(&temporary);
+            remove_derivation_temporary(&temporary);
             return Ok(request);
         }
+        eprintln!("derived replay publication rename was rejected: {error}");
         return ReplayRequest::from_derived(temporary, raw.clone());
     }
     let temporary_sidecar = checkpoint_sidecar_path(&temporary);
-    if temporary_sidecar.is_file() {
-        let _ = fs::rename(&temporary_sidecar, checkpoint_sidecar_path(&final_path));
+    if temporary_sidecar.is_file()
+        && let Err(error) = fs::rename(&temporary_sidecar, checkpoint_sidecar_path(&final_path))
+    {
+        eprintln!(
+            "derived replay checkpoint sidecar {} could not be moved: {error}",
+            temporary_sidecar.display()
+        );
     }
     ReplayRequest::from_derived(final_path, raw)
 }
@@ -330,5 +537,41 @@ pub fn classify_prompt_selection(paths: Option<Vec<PathBuf>>) -> PickerOutcome {
             Ok(request) => PickerOutcome::Selected(request),
             Err(error) => PickerOutcome::Rejected(error),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_selection_errors_preserve_typed_sources_and_context() {
+        let derivation = ReplaySelectionError::RawEvt3Derivation {
+            path: PathBuf::from("trial.evt3"),
+            source: ReplayDerivationError::Io {
+                operation: "cannot create cache",
+                source: io::Error::new(io::ErrorKind::PermissionDenied, "cache denied"),
+            },
+        };
+        assert!(derivation.to_string().contains("cannot create cache: cache denied"));
+        assert!(std::error::Error::source(&derivation).is_some());
+        let metadata = ReplaySelectionError::Metadata {
+            path: PathBuf::from("trial.mcap"),
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "read denied"),
+        };
+        assert!(metadata.to_string().contains("Could not read trial.mcap"));
+        assert!(std::error::Error::source(&metadata).is_some());
+        assert_ne!(derivation, metadata);
+    }
+
+    #[test]
+    fn missing_replay_source_reports_the_missing_file_variant() {
+        let missing = std::env::temp_dir().join(format!(
+            "prophesee-missing-replay-{}.mcap",
+            std::process::id()
+        ));
+        let error = ReplayRequest::validate(missing.clone())
+            .expect_err("missing replay file must fail");
+        assert_eq!(error, ReplaySelectionError::MissingFile(missing));
     }
 }

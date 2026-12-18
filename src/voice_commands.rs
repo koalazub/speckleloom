@@ -102,36 +102,60 @@ pub(crate) fn run() -> i32 {
         },
     );
     if result != 0 {
-        match status
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        {
-            VoiceListenerStatus::HexUnavailable => {
-                eprintln!(
-                    "Hex is not running. Start Hex (hex start), then re-run --voice-commands."
-                );
+        match status.lock() {
+            Ok(status) => match &*status {
+                VoiceListenerStatus::HexUnavailable => {
+                    eprintln!(
+                        "Hex is not running. Start Hex (hex start), then re-run --voice-commands."
+                    );
+                }
+                VoiceListenerStatus::Failed(message) => {
+                    eprintln!("{message}");
+                }
+                VoiceListenerStatus::Listening
+                | VoiceListenerStatus::Stopped
+                | VoiceListenerStatus::Paused => {}
+            },
+            Err(poisoned) => {
+                eprintln!("voice listener status lock was poisoned: {poisoned}");
             }
-            VoiceListenerStatus::Failed(message) => {
-                eprintln!("{message}");
-            }
-            VoiceListenerStatus::Listening
-            | VoiceListenerStatus::Stopped
-            | VoiceListenerStatus::Paused => {}
         }
     }
     result
 }
 
 fn flush_stdout() {
-    let _ = std::io::stdout().flush();
+    if let Err(error) = std::io::stdout().flush() {
+        eprintln!("failed to flush voice command output: {error}");
+    }
 }
 
-fn mcp_server_binary() -> Result<PathBuf, String> {
+#[derive(Debug)]
+struct VoiceCommandError {
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for VoiceCommandError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "failed to resolve current executable: {}",
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for VoiceCommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn mcp_server_binary() -> Result<PathBuf, VoiceCommandError> {
     if let Some(value) = env::var_os("PROPHESEE_MCP_SERVER_BIN").filter(|value| !value.is_empty()) {
         return Ok(PathBuf::from(value));
     }
-    env::current_exe().map_err(|error| format!("failed to resolve current executable: {error}"))
+    env::current_exe().map_err(|source| VoiceCommandError { source })
 }
 
 #[cfg(test)]
@@ -164,9 +188,9 @@ mod tests {
                 voice_commands: Some(false),
                 ..Default::default()
             })
-            .unwrap();
+            .expect("voice command test operation");
         assert!(!stored.voice_commands());
-        stored.save_to(&path).unwrap();
+        stored.save_to(&path).expect("voice command test operation");
         let loaded = Settings::load_from(&path).expect("persisted voice setting");
         assert!(!loaded.voice_commands());
         let _ = std::fs::remove_file(path);

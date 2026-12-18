@@ -221,7 +221,12 @@ impl ExportHandle {
                         }
                     },
                 ))
-                .unwrap_or_else(|_| Err("clip export worker panicked".to_owned()));
+                .unwrap_or_else(|panic| {
+                    Err(format!(
+                        "clip export worker panicked: {}",
+                        panic_message(panic.as_ref())
+                    ))
+                });
                 let sent = finished_sender.send(ExportCompletion {
                     request_id,
                     result: outcome.clone(),

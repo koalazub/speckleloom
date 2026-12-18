@@ -145,7 +145,7 @@ mod tests {
             source: SourceState::Active,
             navigation_generation: 0,
             selection: PlaybackSelection::Committed(
-                protocol::SensorTimeRange::new(0, exclusive_max).unwrap(),
+                protocol::SensorTimeRange::new(0, exclusive_max).expect("capture replay test operation"),
             ),
         };
         assert_eq!(timeline.playback_range(0, u64::MAX), (0, u64::MAX));
@@ -226,7 +226,7 @@ mod tests {
         .expect("bounded playback");
         assert_eq!(
             bounded.playback,
-            PlaybackSelection::Committed(protocol::SensorTimeRange::new(1_000, 2_000).unwrap())
+            PlaybackSelection::Committed(protocol::SensorTimeRange::new(1_000, 2_000).expect("capture replay test operation"))
         );
         assert!(bounded.playback_loop);
         assert!(

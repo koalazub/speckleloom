@@ -159,7 +159,7 @@ mod hot_pixel_protocol_tests {
         let mut pixel_mask = vec![0_u64; native_stream_types::EVK4_PIXEL_MASK_PROFILE.word_count];
         native_stream_types::EVK4_PIXEL_MASK_PROFILE
             .place_pixel(&mut pixel_mask, 0, 1167, 601)
-            .unwrap();
+            .expect("capture protocol test operation");
         HotPixelBaselineReport {
             status: wire::HotPixelBaselineStatus::Completed,
             generation: 41,
@@ -186,10 +186,10 @@ mod hot_pixel_protocol_tests {
 
     #[test]
     fn hot_pixel_baseline_report_decodes_through_the_backend_decoder() {
-        let bytes = capture_protocol_core::encode_hot_pixel_baseline_report(&report()).unwrap();
+        let bytes = capture_protocol_core::encode_hot_pixel_baseline_report(&report()).expect("capture protocol test operation");
         let mut sequence = 17;
         let Message::HotPixelBaselineReport(decoded) =
-            decode_size_prefixed(&bytes, &mut sequence).unwrap()
+            decode_size_prefixed(&bytes, &mut sequence).expect("capture protocol test operation")
         else {
             panic!("expected a hot-pixel baseline report");
         };
@@ -198,14 +198,14 @@ mod hot_pixel_protocol_tests {
 
         let mut reader = Cursor::new(bytes);
         let Message::HotPixelBaselineReport(streamed) = read_message(&mut reader, &mut sequence)
-            .unwrap()
-            .unwrap()
-            .unwrap()
+            .expect("capture protocol test operation")
+            .expect("capture protocol test operation")
+            .expect("capture protocol test operation")
         else {
             panic!("expected a hot-pixel baseline report");
         };
         assert_eq!(streamed, report());
-        assert!(read_message(&mut reader, &mut sequence).unwrap().is_none());
+        assert!(read_message(&mut reader, &mut sequence).expect("capture protocol test operation").is_none());
         assert_eq!(sequence, 17);
     }
 }

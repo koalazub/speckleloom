@@ -30,10 +30,14 @@ impl PreviewFault {
     }
 
     fn from_environment() -> Option<Self> {
-        std::env::var(Self::ENVIRONMENT)
-            .ok()
-            .as_deref()
-            .and_then(Self::parse)
+        match std::env::var(Self::ENVIRONMENT) {
+            Ok(value) => Self::parse(&value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                eprintln!("{} is not valid UTF-8", Self::ENVIRONMENT);
+                None
+            }
+        }
     }
 
     const ENVIRONMENT: &'static str = PREVIEW_FAULT_ENVIRONMENT;

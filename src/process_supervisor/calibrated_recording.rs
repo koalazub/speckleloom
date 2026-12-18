@@ -1807,7 +1807,9 @@ impl Supervisor {
                         state.begin_baseline(generation, Instant::now())
                     });
                     if transition.is_err() {
-                        let _ = self.stop_hot_pixel_baseline();
+                        if let Err(error) = self.stop_hot_pixel_baseline() {
+                            eprintln!("calibrated recording baseline rollback stop failed: {error}");
+                        }
                         return CalibratedRecordingAdvance::Waiting;
                     }
                     CalibratedRecordingAdvance::Transitioned(CalibratedRecordingStage::Baseline)
@@ -1935,7 +1937,11 @@ impl Supervisor {
                             state.begin_verification(generation, Instant::now())
                         });
                         if transition.is_err() {
-                            let _ = self.stop_hot_pixel_baseline();
+                            if let Err(error) = self.stop_hot_pixel_baseline() {
+                                eprintln!(
+                                    "calibrated recording verification rollback stop failed: {error}"
+                                );
+                            }
                             return CalibratedRecordingAdvance::Waiting;
                         }
                         CalibratedRecordingAdvance::Transitioned(
@@ -2030,7 +2036,10 @@ impl Supervisor {
                 .baseline_generation()
                 .or_else(|| state.verification_generation());
             let cancellation = CalibratedRecordingCancellation { stage, reason };
-            state.cancel(cancellation.clone()).ok()?;
+            if let Err(error) = state.cancel(cancellation.clone()) {
+                eprintln!("calibrated recording cancellation was rejected: {error}");
+                return None;
+            }
             (cancellation, generation)
         };
         self.notifications.notify();

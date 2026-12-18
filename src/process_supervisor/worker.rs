@@ -138,7 +138,15 @@ impl Drop for Supervisor {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
         {
-            let _ = sender.try_send(Control::Stop);
+            match sender.try_send(Control::Stop) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    eprintln!("capture shutdown stop was not queued because the control queue is full");
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    eprintln!("capture shutdown stop was not queued because the control channel is closed");
+                }
+            }
         }
     }
 }
@@ -374,7 +382,12 @@ pub fn request_stop(request: StopRequest<'_>) {
         }));
     }
     if !shutdown_input.is_some_and(|input| send_shutdown_command(input, stderr_text)) {
-        let _ = processes.deliver_signal_to_group(Pid(process_id), Signal::Interrupt);
+        if let Err(error) = processes.deliver_signal_to_group(Pid(process_id), Signal::Interrupt) {
+            append_limited(
+                stderr_text,
+                &format!("process group interrupt failed: {error}\n"),
+            );
+        }
         let process_group = format!("-{child_pid}");
         if let Err(error) = Command::new("/bin/kill")
             .args(["-s", "INT", &process_group])
@@ -583,6 +596,29 @@ fn fail_stdout_stream(
     stdout_latch.signal(WakeReason::StdoutEof);
 }
 
+fn fail_unstarted_capture(
+    child: &mut std::process::Child,
+    inner: &Arc<SnapshotStore>,
+    notifications: &Arc<NotificationRegistry>,
+    message: String,
+) {
+    let mut cleanup_failures = Vec::new();
+    if let Err(error) = child.kill() {
+        cleanup_failures.push(format!("kill failed: {error}"));
+    }
+    if let Err(error) = child.wait() {
+        cleanup_failures.push(format!("reap failed: {error}"));
+    }
+    let message = match cleanup_failures.is_empty() {
+        true => message,
+        false => format!("{message}; cleanup {}", cleanup_failures.join("; ")),
+    };
+    set(inner, notifications, |snapshot| {
+        snapshot.phase = Phase::Error;
+        snapshot.message = message;
+    });
+}
+
 pub fn run_worker(
     launch: Launch,
     inner: Arc<SnapshotStore>,
@@ -627,55 +663,58 @@ pub fn run_worker(
     let cleanup_origin = Instant::now();
     let mut processes = ProcessTable::new();
     if let Err(error) = processes.track(process_pid, 1) {
-        let _ = child.kill();
-        let _ = child.wait();
-        set(&inner, &notifications, |snapshot| {
-            snapshot.phase = Phase::Error;
-            snapshot.message = format!("Could not track capture process: {error}");
-        });
+        fail_unstarted_capture(&mut child, &inner, &notifications, format!("Could not track capture process: {error}"));
         return;
     }
-    let _ = processes.transition(process_pid, ProcessEvent::Exec);
+    if let Err(error) = processes.transition(process_pid, ProcessEvent::Exec) {
+        fail_unstarted_capture(
+            &mut child,
+            &inner,
+            &notifications,
+            format!("Could not record capture process exec: {error}"),
+        );
+        return;
+    }
     let mut cleanup = CleanupOwner::new(cleanup_policy());
     let mut child_stdin = match child.stdin.take() {
         Some(stdin) => match ControlPipe::new(stdin) {
             Ok(input) => input,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                set(&inner, &notifications, |snapshot| {
-                    snapshot.phase = Phase::Error;
-                    snapshot.message = format!("Could not configure capture control pipe: {error}");
-                });
+                fail_unstarted_capture(
+                    &mut child,
+                    &inner,
+                    &notifications,
+                    format!("Could not configure capture control pipe: {error}"),
+                );
                 return;
             }
         },
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            set(&inner, &notifications, |snapshot| {
-                snapshot.phase = Phase::Error;
-                snapshot.message = "Capture control pipe was not created".into();
-            });
+            fail_unstarted_capture(
+                &mut child,
+                &inner,
+                &notifications,
+                "Capture control pipe was not created".into(),
+            );
             return;
         }
     };
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        set(&inner, &notifications, |snapshot| {
-            snapshot.phase = Phase::Error;
-            snapshot.message = "Capture stdout pipe was not created".into();
-        });
+        fail_unstarted_capture(
+            &mut child,
+            &inner,
+            &notifications,
+            "Capture stdout pipe was not created".into(),
+        );
         return;
     };
     let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        set(&inner, &notifications, |snapshot| {
-            snapshot.phase = Phase::Error;
-            snapshot.message = "Capture stderr pipe was not created".into();
-        });
+        fail_unstarted_capture(
+            &mut child,
+            &inner,
+            &notifications,
+            "Capture stderr pipe was not created".into(),
+        );
         return;
     };
     let output_state = Arc::new(Mutex::new(ReaderState::default()));
@@ -713,8 +752,18 @@ pub fn run_worker(
                 }
                 Ok(read) => {
                     messages.clear();
+                    let Some(chunk) = buffer.get(..read) else {
+                        fail_stdout_stream(
+                            &stdout_state,
+                            &stdout_latch,
+                            format!(
+                                "capture protocol read count {read} exceeded the read buffer"
+                            ),
+                        );
+                        break;
+                    };
                     match decoder.feed_with(
-                        &buffer[..read],
+                        chunk,
                         &mut messages,
                         |packet, last_sequence| {
                             crate::capture_protocol::decode_size_prefixed(packet, last_sequence)
@@ -795,7 +844,7 @@ pub fn run_worker(
     let waiter_status = Arc::clone(&child_status);
     let waiter_latch = Arc::clone(&latch);
     let child_thread = thread::spawn(move || {
-        let status = child.wait().map_err(|error| error.to_string());
+        let status = child.wait();
         let mut slot = waiter_status
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1046,11 +1095,10 @@ pub fn run_worker(
             && matches!(cleanup.stage(), CleanupStage::Graceful { .. })
         {
             let now_ns = elapsed_ns(cleanup_origin, Instant::now());
-            let event_now_ns = cleanup
-                .stage()
-                .deadline_ns()
-                .map(|deadline_ns| now_ns.max(deadline_ns))
-                .unwrap_or(now_ns);
+            let event_now_ns = match cleanup.stage().deadline_ns() {
+                Some(deadline_ns) => now_ns.max(deadline_ns),
+                None => now_ns,
+            };
             match cleanup.apply(
                 CleanupEvent::GracefulDeadline {
                     now_ns: event_now_ns,
@@ -1069,10 +1117,22 @@ pub fn run_worker(
                             .record(process_pid)
                             .is_some_and(|record| record.phase.is_live())
                     {
-                        let _ =
-                            processes.transition(process_pid, ProcessEvent::Signal(Signal::User1));
-                    } else if !native_shutdown {
-                        let _ = processes.deliver_signal_to_group(Pid(process_id), Signal::Kill);
+                        if let Err(error) =
+                            processes.transition(process_pid, ProcessEvent::Signal(Signal::User1))
+                        {
+                            append_limited(
+                                &mut stderr_text,
+                                &format!("cleanup signal transition failed: {error}\n"),
+                            );
+                        }
+                    } else if !native_shutdown
+                        && let Err(error) =
+                            processes.deliver_signal_to_group(Pid(process_id), Signal::Kill)
+                    {
+                        append_limited(
+                            &mut stderr_text,
+                            &format!("cleanup process-group kill failed: {error}\n"),
+                        );
                     }
                     match Command::new("/bin/kill")
                         .args(["-s", signal, &group])
@@ -1116,10 +1176,14 @@ pub fn run_worker(
                 && processes
                     .record(process_pid)
                     .is_some_and(|record| record.phase.is_live())
-            {
-                let _ = processes.transition(
+                && let Err(error) = processes.transition(
                     process_pid,
                     ProcessEvent::Exit(core_exit_status(raw_status)),
+                )
+            {
+                append_limited(
+                    &mut stderr_text,
+                    &format!("capture process exit transition failed: {error}\n"),
                 );
             }
             exit = Some(status);
@@ -1368,16 +1432,38 @@ pub fn run_worker(
             }
         }
         if exit.is_some() && stdout_eof && stderr_eof {
-            let _ = watchdog_cancel.send(());
+            if watchdog_cancel.send(()).is_err() {
+                eprintln!("capture stop watchdog receiver was already closed");
+            }
             break;
         }
     }
 
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
-    let _ = child_thread.join();
-    if let Some(watchdog) = stop_watchdog {
-        let _ = watchdog.join();
+    if stdout_thread.join().is_err() {
+        append_limited(
+            &mut stderr_text,
+            "capture stdout reader thread panicked during shutdown\n",
+        );
+    }
+    if stderr_thread.join().is_err() {
+        append_limited(
+            &mut stderr_text,
+            "capture stderr reader thread panicked during shutdown\n",
+        );
+    }
+    if child_thread.join().is_err() {
+        append_limited(
+            &mut stderr_text,
+            "capture child reaper thread panicked during shutdown\n",
+        );
+    }
+    if let Some(watchdog) = stop_watchdog
+        && watchdog.join().is_err()
+    {
+        append_limited(
+            &mut stderr_text,
+            "capture stop watchdog thread panicked during shutdown\n",
+        );
     }
     let bytes = if native_shutdown || launch.output.as_os_str().is_empty() {
         0

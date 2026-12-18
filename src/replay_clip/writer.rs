@@ -68,9 +68,10 @@ fn source_stamp(metadata: &fs::Metadata) -> Result<SourceStamp, ClipError> {
 }
 
 fn parent_directory(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
+    match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        Some(parent) => parent,
+        None => Path::new("."),
+    }
 }
 
 fn sync_directory(path: &Path) -> std::io::Result<()> {
@@ -274,6 +275,14 @@ fn write_clip(
             writer.attach(attachment).map_err(rejected)?;
         }
     }
+    let event_channel = channels
+        .get(EVENT_CHANNEL.topic)
+        .copied()
+        .ok_or_else(|| ClipError::Rejected("clip event channel was not registered".into()))?;
+    let trigger_channel = channels
+        .get("/triggers")
+        .copied()
+        .ok_or_else(|| ClipError::Rejected("clip trigger channel was not registered".into()))?;
     let mut progress_state = ClipProgress {
         input_events: 0,
         input_triggers: 0,
@@ -323,14 +332,22 @@ fn write_clip(
         let selected_end = batch
             .events
             .partition_point(|event| event.t_us < end_us_exclusive);
-        let selected_events = batch.events[selected_start..selected_end].to_vec();
+        let selected_events = batch
+            .events
+            .get(selected_start..selected_end)
+            .ok_or_else(|| ClipError::Rejected("clip event selection range is invalid".into()))?
+            .to_vec();
         let trigger_start = batch
             .triggers
             .partition_point(|trigger| trigger.t_us < start_us);
         let trigger_end = batch
             .triggers
             .partition_point(|trigger| trigger.t_us < end_us_exclusive);
-        let selected_triggers = batch.triggers[trigger_start..trigger_end].to_vec();
+        let selected_triggers = batch
+            .triggers
+            .get(trigger_start..trigger_end)
+            .ok_or_else(|| ClipError::Rejected("clip trigger selection range is invalid".into()))?
+            .to_vec();
         let selected_events = if let Some(pipeline) = pipeline.as_mut() {
             let mut events = selected_events;
             pipeline
@@ -343,7 +360,7 @@ fn write_clip(
         if !selected_events.is_empty() {
             write_events(
                 &mut writer,
-                channels[EVENT_CHANNEL.topic],
+                event_channel,
                 &mut sequence,
                 &selected_events,
                 &mut progress_state.output_payload_bytes,
@@ -354,7 +371,7 @@ fn write_clip(
         for fragment in selected_triggers.chunks(8) {
             write_triggers(
                 &mut writer,
-                channels["/triggers"],
+                trigger_channel,
                 &mut sequence,
                 fragment,
                 &mut progress_state.output_payload_bytes,
@@ -441,8 +458,9 @@ fn write_events(
     payload.extend_from_slice(&(events.len() as u32).to_le_bytes());
     payload.extend_from_slice(&base.to_le_bytes());
     for event in events {
-        let delta = u32::try_from(event.t_us.saturating_sub(base))
-            .map_err(|_| ClipError::Rejected("EVB1 timestamp delta exceeds uint32".into()))?;
+        let delta = u32::try_from(event.t_us.saturating_sub(base)).map_err(|error| {
+            ClipError::Rejected(format!("EVB1 timestamp delta exceeds uint32: {error}"))
+        })?;
         payload.extend_from_slice(&delta.to_le_bytes());
         payload.extend_from_slice(&event.x.to_le_bytes());
         payload.extend_from_slice(&event.y.to_le_bytes());

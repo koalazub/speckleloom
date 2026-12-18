@@ -138,11 +138,27 @@ struct SessionStatus {
 type Status = Arc<SessionStatus>;
 
 impl SessionStatus {
+    fn lock_snapshot(&self) -> std::sync::MutexGuard<'_, Snapshot> {
+        match self.snapshot.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!("native Rerun session status lock was poisoned: {poisoned}");
+                let mut guard = poisoned.into_inner();
+                guard.phase = Phase::Failed;
+                if guard.recording_state == RecordingState::Recording {
+                    guard.recording_state = RecordingState::Failed;
+                }
+                guard.error = Some(
+                    "The native Rerun session state was interrupted. Restart the visualization session."
+                        .into(),
+                );
+                guard
+            }
+        }
+    }
+
     fn disable(&self) {
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut snapshot = self.lock_snapshot();
         if snapshot.phase != Phase::Failed {
             snapshot.phase = Phase::Disabled;
         }
@@ -150,17 +166,11 @@ impl SessionStatus {
     }
 
     fn mark_recording_finalized(&self) {
-        self.snapshot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .recording_state = RecordingState::Finalized;
+        self.lock_snapshot().recording_state = RecordingState::Finalized;
     }
 
     fn mark_finished(&self) {
-        let _snapshot = self
-            .snapshot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _snapshot = self.lock_snapshot();
         self.finished.store(true, Ordering::Release);
         self.changed.notify_all();
     }
@@ -234,8 +244,22 @@ impl RerunInput {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, RerunInputState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!("native Rerun input lock was poisoned: {poisoned}");
+                let mut guard = poisoned.into_inner();
+                guard.pending = None;
+                guard.pending_piezo = None;
+                guard.lifecycle.close();
+                guard
+            }
+        }
+    }
+
     fn publish(&self, batch: Arc<NativeBatch>) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         if state.lifecycle.is_closed() {
             return;
         }
@@ -246,7 +270,7 @@ impl RerunInput {
     }
 
     fn publish_piezo(&self, batch: Arc<PiezoBatch>) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         if state.lifecycle.is_closed() {
             return;
         }
@@ -255,13 +279,13 @@ impl RerunInput {
     }
 
     fn take_piezo(&self) -> Option<Arc<PiezoBatch>> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         state.pending_piezo.take()
     }
 
     fn take_at(&self, deadline: Instant, target_fps: u16, timeout: Duration) -> Option<RerunWork> {
         let end = Instant::now() + timeout;
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.lock_state();
         loop {
             if state.lifecycle.target_fps() != target_fps {
                 return None;
@@ -283,16 +307,24 @@ impl RerunInput {
             } else {
                 end
             };
-            state = self
+            state = match self
                 .changed
                 .wait_timeout(state, wake_at.saturating_duration_since(now))
-                .unwrap_or_else(|error| error.into_inner())
-                .0;
+            {
+                Ok((state, _)) => state,
+                Err(poisoned) => {
+                    eprintln!("native Rerun input wait lock was poisoned: {poisoned}");
+                    let (mut state, _) = poisoned.into_inner();
+                    state.pending = None;
+                    state.lifecycle.close();
+                    state
+                }
+            };
         }
     }
 
     fn snapshot(&self) -> (usize, u64, bool, u16) {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.lock_state();
         (
             state
                 .pending
@@ -311,32 +343,29 @@ impl RerunInput {
     }
 
     fn set_target_fps(&self, target_fps: u16) {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .lifecycle
-            .set_target_fps(target_fps);
+        self.lock_state().lifecycle.set_target_fps(target_fps);
         self.changed.notify_one();
     }
 
     fn close(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .lifecycle
-            .close();
+        self.lock_state().lifecycle.close();
         self.changed.notify_all();
         self.closed.notify_all();
     }
 
     fn wait_closed(&self, timeout: Duration) -> bool {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        self.closed
+        let state = self.lock_state();
+        match self
+            .closed
             .wait_timeout_while(state, timeout, |state| !state.lifecycle.is_closed())
-            .unwrap_or_else(|error| error.into_inner())
-            .0
-            .lifecycle
-            .is_closed()
+        {
+            Ok((state, _)) => state.lifecycle.is_closed(),
+            Err(poisoned) => {
+                eprintln!("native Rerun close wait lock was poisoned: {poisoned}");
+                let (state, _) = poisoned.into_inner();
+                state.lifecycle.is_closed()
+            }
+        }
     }
 }
 
@@ -437,9 +466,14 @@ impl NativeRerun {
                         signal,
                     )
                 }));
-                if let Err(error) =
-                    result.unwrap_or_else(|_| Err("native Rerun worker panicked".into()))
-                {
+                let result = match result {
+                    Ok(result) => result,
+                    Err(payload) => Err(format!(
+                        "native Rerun worker panicked: {}",
+                        panic_payload_message(payload.as_ref())
+                    )),
+                };
+                if let Err(error) = result {
                     worker_input.close();
                     fail(&worker_status, error);
                 }
@@ -481,12 +515,7 @@ impl NativeRerun {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let mut snapshot = self
-            .status
-            .snapshot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
+        let mut snapshot = self.status.lock_snapshot().clone();
         let (pending_bytes, skipped_batches, _, _) = self.input.snapshot();
         snapshot.queue_bytes = pending_bytes;
         snapshot.skipped_batches = skipped_batches;
@@ -495,18 +524,19 @@ impl NativeRerun {
 
     #[cfg(test)]
     pub fn wait_for_samples(&self, count: u64, timeout: Duration) -> bool {
-        let snapshot = self
-            .status
-            .snapshot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let (snapshot, _) = self
+        let snapshot = self.status.lock_snapshot();
+        let (snapshot, _) = match self
             .status
             .changed
             .wait_timeout_while(snapshot, timeout, |snapshot| {
                 snapshot.sampled_events < count && snapshot.phase != Phase::Failed
-            })
-            .unwrap_or_else(|error| error.into_inner());
+            }) {
+            Ok(outcome) => outcome,
+            Err(poisoned) => {
+                eprintln!("native Rerun sample wait lock was poisoned: {poisoned}");
+                poisoned.into_inner()
+            }
+        };
         snapshot.sampled_events >= count
     }
 
@@ -522,18 +552,19 @@ impl NativeRerun {
 
     #[cfg(test)]
     pub fn wait_until_finished(&self, timeout: Duration) -> bool {
-        let snapshot = self
-            .status
-            .snapshot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let (snapshot, _) = self
+        let snapshot = self.status.lock_snapshot();
+        let (snapshot, _) = match self
             .status
             .changed
             .wait_timeout_while(snapshot, timeout, |_| {
                 !self.status.finished.load(Ordering::Acquire)
-            })
-            .unwrap_or_else(|error| error.into_inner());
+            }) {
+            Ok(outcome) => outcome,
+            Err(poisoned) => {
+                eprintln!("native Rerun finish wait lock was poisoned: {poisoned}");
+                poisoned.into_inner()
+            }
+        };
         drop(snapshot);
         self.is_finished()
     }
@@ -556,17 +587,26 @@ impl NativeRerun {
 impl Drop for NativeRerun {
     fn drop(&mut self) {
         self.input.close();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("native Rerun worker panicked during drop");
         }
     }
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
 fn fail(status: &Status, error: String) {
-    let mut snapshot = status
-        .snapshot
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut snapshot = status.lock_snapshot();
     snapshot.phase = Phase::Failed;
     if snapshot.recording_state == RecordingState::Recording {
         snapshot.recording_state = RecordingState::Failed;
@@ -643,19 +683,48 @@ impl ViewerOwner {
                     )),
                 };
                 if let Some(error) = reported {
-                    *worker_failure
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()) = Some(error.clone());
+                    let mut failure_guard = match worker_failure.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => {
+                            eprintln!("native Rerun viewer failure lock was poisoned: {poisoned}");
+                            poisoned.into_inner()
+                        }
+                    };
+                    *failure_guard = Some(error.clone());
+                    drop(failure_guard);
                     input.close();
                     fail(&status, error);
                     break;
                 }
-                if *worker_stop.0.lock().unwrap_or_else(|error| error.into_inner()) {
+                let stopping_now = match worker_stop.0.lock() {
+                    Ok(guard) => *guard,
+                    Err(poisoned) => {
+                        eprintln!("native Rerun viewer stop lock was poisoned: {poisoned}");
+                        *poisoned.into_inner()
+                    }
+                };
+                if stopping_now {
                     break;
                 }
                 if input.wait_closed(Duration::from_millis(100)) {
-                    let stopping = worker_stop.0.lock().unwrap_or_else(|error| error.into_inner());
-                    drop(worker_stop.1.wait_timeout_while(stopping, grace, |stopping| !*stopping).unwrap_or_else(|error| error.into_inner()));
+                    let stopping = match worker_stop.0.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => {
+                            eprintln!("native Rerun viewer stop lock was poisoned: {poisoned}");
+                            poisoned.into_inner()
+                        }
+                    };
+                    match worker_stop
+                        .1
+                        .wait_timeout_while(stopping, grace, |stopping| !*stopping)
+                    {
+                        Ok((_guard, _)) => {}
+                        Err(poisoned) => {
+                            eprintln!(
+                                "native Rerun viewer shutdown wait lock was poisoned: {poisoned}"
+                            );
+                        }
+                    }
                     break;
                 }
             }
@@ -672,21 +741,28 @@ impl ViewerOwner {
     }
 
     fn failure(&self) -> Option<String> {
-        self.failure
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        match self.failure.lock() {
+            Ok(failure) => failure.clone(),
+            Err(poisoned) => {
+                eprintln!("native Rerun viewer failure lock was poisoned: {poisoned}");
+                poisoned.into_inner().clone()
+            }
+        }
     }
 
     fn stop(&mut self) {
-        *self
-            .stop
-            .0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = true;
+        match self.stop.0.lock() {
+            Ok(mut stop) => *stop = true,
+            Err(poisoned) => {
+                eprintln!("native Rerun viewer stop lock was poisoned: {poisoned}");
+                *poisoned.into_inner() = true;
+            }
+        }
         self.stop.1.notify_all();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("native Rerun viewer owner thread panicked during shutdown");
         }
     }
 }
@@ -787,10 +863,7 @@ fn run_session(
             log_piezo_batch(&rec, &piezo)?;
         }
         cadence.published(Instant::now());
-        let mut snapshot = status
-            .snapshot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut snapshot = status.lock_snapshot();
         snapshot.sampled_events = snapshot.sampled_events.saturating_add(sampled as u64);
         status.changed.notify_all();
     }
@@ -1190,7 +1263,7 @@ fn log_age_layer(
     let mut colors = Vec::with_capacity(sample_capacity);
     let mut seen_index = 0_usize;
     for (index, time) in last.iter().enumerate() {
-        if seen[index] == 0 {
+        if !seen.get(index).is_some_and(|value| *value != 0) {
             continue;
         }
         let age = now.saturating_sub(*time);
@@ -1203,7 +1276,12 @@ fn log_age_layer(
             display_height,
         );
         let brightness = (1.0 - age as f32 / DISPLAY_WINDOW_US as f32).clamp(0.0, 1.0);
-        ages[pixel][usize::from(!on)] = ages[pixel][usize::from(!on)].max(brightness);
+        let channel = usize::from(!on);
+        if let Some(age_pair) = ages.get_mut(pixel)
+            && let Some(slot) = age_pair.get_mut(channel)
+        {
+            *slot = (*slot).max(brightness);
+        }
         if seen_index.is_multiple_of(stride) && positions.len() < MAX_POINTS_PER_POLARITY {
             positions.push([(index % width) as f32, (index / width) as f32]);
             labels.push(format!(
@@ -1295,22 +1373,25 @@ fn log_batch(
     if batch
         .events
         .windows(2)
-        .any(|pair| pair[1].t_us < pair[0].t_us)
+        .any(|pair| matches!(pair, [left, right] if right.t_us < left.t_us))
         || batch
             .triggers
             .windows(2)
-            .any(|pair| pair[1].t_us < pair[0].t_us)
+            .any(|pair| matches!(pair, [left, right] if right.t_us < left.t_us))
     {
         return Err("native sensor timestamps are unordered".into());
     }
-    let first = batch
+    let first = match batch
         .events
         .first()
         .map(|event| event.t_us)
         .into_iter()
         .chain(batch.triggers.first().map(|trigger| trigger.t_us))
         .min()
-        .unwrap_or(batch.sensor_clock_us);
+    {
+        Some(first) => first,
+        None => batch.sensor_clock_us,
+    };
     let origin = *state.origin_us.get_or_insert(first);
     let now = batch
         .events
@@ -1337,11 +1418,23 @@ fn log_batch(
         let index = y * state.geometry.width() as usize + x;
         state.signals.observe(*event)?;
         if event.on {
-            state.last_on[index] = event.t_us;
-            state.seen_on[index] = 1;
+            if let Some(last_on) = state.last_on.get_mut(index) {
+                *last_on = event.t_us;
+            } else {
+                return Err("native Rerun event index exceeds sensor geometry".into());
+            }
+            if let Some(seen_on) = state.seen_on.get_mut(index) {
+                *seen_on = 1;
+            }
         } else {
-            state.last_off[index] = event.t_us;
-            state.seen_off[index] = 1;
+            if let Some(last_off) = state.last_off.get_mut(index) {
+                *last_off = event.t_us;
+            } else {
+                return Err("native Rerun event index exceeds sensor geometry".into());
+            }
+            if let Some(seen_off) = state.seen_off.get_mut(index) {
+                *seen_off = 1;
+            }
         }
         state.history.push_back(*event);
         if state.history.len() > MAX_NATIVE_BATCH_EVENTS
@@ -1403,8 +1496,11 @@ fn log_batch(
                 display_width,
                 display_height,
             );
-            state.counts[index][usize::from(!event.on)] =
-                state.counts[index][usize::from(!event.on)].saturating_add(1);
+            if let Some(counts) = state.counts.get_mut(index)
+                && let Some(slot) = counts.get_mut(usize::from(!event.on))
+            {
+                *slot = slot.saturating_add(1);
+            }
             if event.on {
                 on_count += 1;
             } else {
@@ -1450,9 +1546,10 @@ fn log_batch(
         .iter_mut()
         .zip(state.counts.iter())
     {
+        let [on_count, off_count] = *counts;
         pixel.copy_from_slice(&rgb(
-            (counts[0] as f32).ln_1p() / 255.0_f32.ln_1p(),
-            (counts[1] as f32).ln_1p() / 255.0_f32.ln_1p(),
+            (on_count as f32).ln_1p() / 255.0_f32.ln_1p(),
+            (off_count as f32).ln_1p() / 255.0_f32.ln_1p(),
         ));
     }
     for (pixel, ages) in state
@@ -1462,7 +1559,8 @@ fn log_batch(
         .iter_mut()
         .zip(state.ages.iter())
     {
-        pixel.copy_from_slice(&rgb(ages[0], ages[1]));
+        let [on_age, off_age] = *ages;
+        pixel.copy_from_slice(&rgb(on_age, off_age));
     }
     for (path, pixels) in [
         ("events/activity", state.activity.as_slice()),
@@ -1598,8 +1696,15 @@ fn reserve_rrd(path: &Path) -> Result<PathBuf, String> {
     {
         Ok(file) => file,
         Err(error) => {
-            let _ = fs::remove_file(path);
-            return Err(format!("cannot exclusively reserve RRD marker: {error}"));
+            let cleanup = match fs::remove_file(path) {
+                Ok(()) => String::new(),
+                Err(cleanup_error) => {
+                    format!("; reserved RRD cleanup failed: {cleanup_error}")
+                }
+            };
+            return Err(format!(
+                "cannot exclusively reserve RRD marker: {error}{cleanup}"
+            ));
         }
     };
     output
@@ -1658,10 +1763,18 @@ impl NativeRrdSink {
     }
 
     fn finish(&self) -> Result<(), String> {
-        let mut state = self
-            .0
-            .lock()
-            .map_err(|_| "native RRD writer lock poisoned".to_string())?;
+        let mut state = match self.0.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                eprintln!("native RRD writer lock was poisoned: {poisoned}");
+                let mut state = poisoned.into_inner();
+                state.reject("native RRD writer lock was poisoned".into());
+                match state.state.failure() {
+                    Some(error) => return Err(error.to_owned()),
+                    None => return Err("native RRD writer lock was poisoned".into()),
+                }
+            }
+        };
         if let Some(error) = state.state.failure() {
             return Err(error.to_owned());
         }
@@ -1698,8 +1811,10 @@ impl NativeRrdWriter {
             return;
         }
         let previous = std::mem::replace(&mut self.state, RrdWriterState::Failed(error));
-        if let RrdWriterState::Writing(encoder) = previous {
-            let _ = encoder.into_inner();
+        if let RrdWriterState::Writing(encoder) = previous
+            && let Err(close_error) = encoder.into_inner()
+        {
+            eprintln!("native RRD encoder could not be closed after failure: {close_error}");
         }
     }
 }
@@ -1726,8 +1841,14 @@ impl LogSink for MemoryRerunSink {
 
 impl LogSink for NativeRrdSink {
     fn send(&self, message: LogMsg) {
-        let Ok(mut state) = self.0.lock() else {
-            return;
+        let mut state = match self.0.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                eprintln!("native RRD writer lock was poisoned: {poisoned}");
+                let mut state = poisoned.into_inner();
+                state.reject("native RRD writer lock was poisoned".into());
+                return;
+            }
         };
         if state.state.failure().is_some() {
             return;
@@ -1749,10 +1870,15 @@ impl LogSink for NativeRrdSink {
     }
 
     fn flush_blocking(&self, _timeout: Duration) -> Result<(), SinkFlushError> {
-        let mut state = self
-            .0
-            .lock()
-            .map_err(|_| SinkFlushError::failed("native RRD writer lock poisoned"))?;
+        let mut state = match self.0.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                eprintln!("native RRD writer lock was poisoned: {poisoned}");
+                let mut state = poisoned.into_inner();
+                state.reject("native RRD writer lock was poisoned".into());
+                return Err(SinkFlushError::failed("native RRD writer lock was poisoned"));
+            }
+        };
         if let Some(error) = state.state.failure() {
             return Err(SinkFlushError::failed(error.to_owned()));
         }
@@ -1775,8 +1901,9 @@ impl Drop for NativeRrdWriter {
     fn drop(&mut self) {
         if let RrdWriterState::Writing(encoder) =
             std::mem::replace(&mut self.state, RrdWriterState::Finished)
+            && encoder.into_inner().is_err()
         {
-            let _ = encoder.into_inner();
+            eprintln!("native RRD encoder could not be closed during drop");
         }
     }
 }
@@ -1803,11 +1930,18 @@ fn validate_rrd_footer(file: &mut File) -> Result<(), String> {
         file.seek(SeekFrom::Start(footer_offset))?;
         let mut footer = [0; StreamFooter::ENCODED_SIZE_BYTES];
         file.read_exact(&mut footer)?;
-        if footer[footer.len() - 4..] != 1_u32.to_le_bytes() {
+        let entry_count_offset = footer.len().saturating_sub(4);
+        let entry_count = footer
+            .get(entry_count_offset..)
+            .ok_or("RRD footer entry count is out of range")?;
+        if entry_count != 1_u32.to_le_bytes().as_slice() {
             return Err("RRD must contain exactly one footer entry".into());
         }
         let footer = StreamFooter::from_rrd_bytes(&footer)?;
-        let entry = &footer.entries[0];
+        let entry = footer
+            .entries
+            .first()
+            .ok_or("RRD footer has no entry")?;
         let span = entry.rrd_footer_byte_span_from_start_excluding_header;
         if span.len > MAX_RRD_FOOTER_BYTES
             || span.start
@@ -1836,10 +1970,10 @@ fn validate_rrd_footer(file: &mut File) -> Result<(), String> {
 }
 
 fn sync_rrd_directory(path: &Path) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        Some(parent) => parent,
+        None => Path::new("."),
+    };
     File::open(parent)?.sync_all()
 }
 
@@ -1973,10 +2107,10 @@ mod blueprint_layout {
 
     fn read_layout(path: &Path) -> LayoutReadback {
         let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
-            File::open(path).unwrap(),
+            File::open(path).expect("native rerun test operation"),
         ))
-        .unwrap();
-        read_messages(decoder.map(|message| message.unwrap()).collect())
+        .expect("native rerun test operation");
+        read_messages(decoder.map(|message| message.expect("native rerun test operation")).collect())
     }
 
     fn read_messages(messages: Vec<LogMsg>) -> LayoutReadback {
@@ -2000,7 +2134,7 @@ mod blueprint_layout {
             if store.kind() != re_log_types::StoreKind::Blueprint {
                 continue;
             }
-            let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).unwrap();
+            let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).expect("native rerun test operation");
             let entity = chunk.entity_path().to_string();
             if entity.starts_with("/container/") {
                 let kind = chunk
@@ -2110,10 +2244,10 @@ mod blueprint_layout {
     fn blueprint_messages(live: bool) -> Vec<LogMsg> {
         let (recording, storage) = RecordingStreamBuilder::new("native_blueprint_test")
             .memory()
-            .unwrap();
+            .expect("native rerun test operation");
         make_blueprint(live, SignalConfig::DEFAULT)
             .send(&recording, rerun::blueprint::BlueprintActivation::default())
-            .unwrap();
+            .expect("native rerun test operation");
         storage.take()
     }
 
@@ -2172,9 +2306,9 @@ mod blueprint_layout {
 
     #[test]
     fn native_blueprint_opens_paused_on_overview_events_and_bounds_each_tab() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().expect("native rerun test operation");
         let path = directory.path().join("native-blueprint-layout.rrd");
-        let session = NativeRerun::start_recording(path.clone(), 8, 8).unwrap();
+        let session = NativeRerun::start_recording(path.clone(), 8, 8).expect("native rerun test operation");
         let snapshot = session.shutdown();
         assert_eq!(snapshot.recording_state, RecordingState::Finalized);
         assert_eq!(snapshot.phase, Phase::Disabled);
@@ -2420,24 +2554,24 @@ mod blueprint_layout {
 
     #[test]
     fn native_overview_activity_image_contains_lit_event_pixels() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().expect("native rerun test operation");
         let path = directory.path().join("native-overview-pixels.rrd");
-        let session = NativeRerun::start_recording(path.clone(), 8, 8).unwrap();
+        let session = NativeRerun::start_recording(path.clone(), 8, 8).expect("native rerun test operation");
         session.submit(super::tests::fixture_batch());
         assert!(session.wait_for_samples(3, Duration::from_secs(10)));
         let snapshot = session.shutdown();
         assert_eq!(snapshot.recording_state, RecordingState::Finalized);
         let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
-            File::open(&path).unwrap(),
+            File::open(&path).expect("native rerun test operation"),
         ))
-        .unwrap();
+        .expect("native rerun test operation");
         let mut activity_pixels = 0;
         let mut age_pixels = 0;
         for message in decoder {
-            let LogMsg::ArrowMsg(_, arrow) = message.unwrap() else {
+            let LogMsg::ArrowMsg(_, arrow) = message.expect("native rerun test operation") else {
                 continue;
             };
-            let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).unwrap();
+            let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).expect("native rerun test operation");
             let entity = chunk.entity_path().to_string();
             let lit = |buffer: &rerun::components::ImageBuffer| {
                 buffer.0.iter().filter(|value| **value != 0).count()

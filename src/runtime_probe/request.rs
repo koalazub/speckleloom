@@ -35,9 +35,32 @@ pub(super) enum ProbeCommand {
     Quit,
 }
 
+#[derive(Debug)]
 pub(super) enum ProbeCommandError {
     UnsupportedAction(String),
-    InvalidResize(String),
+    InvalidResize {
+        message: &'static str,
+        source: Option<std::num::ParseFloatError>,
+    },
+}
+
+impl ProbeCommandError {
+    fn resize_message(message: &'static str) -> Self {
+        Self::InvalidResize {
+            message,
+            source: None,
+        }
+    }
+
+    fn resize_dimension(axis: &'static str, source: std::num::ParseFloatError) -> Self {
+        Self::InvalidResize {
+            message: match axis {
+                "width" => "Invalid resize width",
+                _ => "Invalid resize height",
+            },
+            source: Some(source),
+        }
+    }
 }
 
 impl Display for ProbeCommandError {
@@ -46,7 +69,22 @@ impl Display for ProbeCommandError {
             Self::UnsupportedAction(action) => {
                 write!(formatter, "Unsupported software-test action: {action}")
             }
-            Self::InvalidResize(message) => formatter.write_str(message),
+            Self::InvalidResize { message, source } => match source {
+                Some(source) => write!(formatter, "{message}: {source}"),
+                None => formatter.write_str(message),
+            },
+        }
+    }
+}
+
+impl std::error::Error for ProbeCommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidResize {
+                source: Some(source),
+                ..
+            } => Some(source),
+            Self::UnsupportedAction(_) | Self::InvalidResize { source: None, .. } => None,
         }
     }
 }
@@ -59,21 +97,39 @@ pub(super) enum SettingsCommand {
     Invalid(SettingsCommandError),
 }
 
+#[derive(Debug)]
 pub(super) enum SettingsCommandError {
-    InvalidAccumulation(String),
-    InvalidBoolean(String),
+    InvalidAccumulation {
+        source: std::num::ParseIntError,
+    },
+    InvalidBoolean {
+        source: std::str::ParseBoolError,
+    },
     UnknownWindowSize(String),
 }
 
 impl Display for SettingsCommandError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidAccumulation(message) | Self::InvalidBoolean(message) => {
-                formatter.write_str(message)
+            Self::InvalidAccumulation { source } => {
+                write!(formatter, "Invalid accumulation value: {source}")
+            }
+            Self::InvalidBoolean { source } => {
+                write!(formatter, "Invalid boolean value: {source}")
             }
             Self::UnknownWindowSize(argument) => {
                 write!(formatter, "Unknown window size: {argument}")
             }
+        }
+    }
+}
+
+impl std::error::Error for SettingsCommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidAccumulation { source } => Some(source),
+            Self::InvalidBoolean { source } => Some(source),
+            Self::UnknownWindowSize(_) => None,
         }
     }
 }
@@ -84,24 +140,83 @@ pub(super) enum ResizeTarget {
     Settings,
 }
 
-pub(super) fn parse_request(bytes: &[u8], last_id: u64) -> Option<ProbeRequest> {
+#[derive(Debug)]
+enum RequestParseError {
+    TooLarge { bytes: usize, maximum: usize },
+    NotUtf8(std::str::Utf8Error),
+    MissingAction,
+    InvalidId(std::num::ParseIntError),
+    StaleId { id: u64, last_id: u64 },
+}
+
+impl Display for RequestParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { bytes, maximum } => {
+                write!(formatter, "request is {bytes} bytes, above the {maximum}-byte bound")
+            }
+            Self::NotUtf8(error) => write!(formatter, "request is not UTF-8: {error}"),
+            Self::MissingAction => formatter.write_str("request is missing its action field"),
+            Self::InvalidId(error) => write!(formatter, "request id is invalid: {error}"),
+            Self::StaleId { id, last_id } => {
+                write!(formatter, "request id {id} does not advance past {last_id}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RequestParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotUtf8(source) => Some(source),
+            Self::InvalidId(source) => Some(source),
+            Self::TooLarge { .. } | Self::MissingAction | Self::StaleId { .. } => None,
+        }
+    }
+}
+
+fn parse_request_result(
+    bytes: &[u8],
+    last_id: u64,
+) -> Result<Option<ProbeRequest>, RequestParseError> {
     if bytes.len() > MAX_REQUEST_BYTES {
-        return None;
+        return Err(RequestParseError::TooLarge {
+            bytes: bytes.len(),
+            maximum: MAX_REQUEST_BYTES,
+        });
     }
-    let request = std::str::from_utf8(bytes).ok()?;
+    let request = std::str::from_utf8(bytes).map_err(RequestParseError::NotUtf8)?;
     let fields: Vec<_> = request.trim_end().splitn(3, '\t').collect();
-    let id = fields
-        .first()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
-    if id <= last_id || fields.len() < 2 {
-        return None;
+    let Some(id_field) = fields.first() else {
+        return Err(RequestParseError::MissingAction);
+    };
+    let id = id_field
+        .parse::<u64>()
+        .map_err(RequestParseError::InvalidId)?;
+    let Some(action) = fields.get(1) else {
+        return Err(RequestParseError::MissingAction);
+    };
+    if id <= last_id {
+        return Err(RequestParseError::StaleId { id, last_id });
     }
-    let argument = fields.get(2).copied().unwrap_or("");
-    Some(ProbeRequest {
+    let argument = match fields.get(2) {
+        Some(argument) => *argument,
+        None => "",
+    };
+    Ok(Some(ProbeRequest {
         id,
-        command: parse_command(fields[1], argument),
-    })
+        command: parse_command(action, argument),
+    }))
+}
+
+pub(super) fn parse_request(bytes: &[u8], last_id: u64) -> Option<ProbeRequest> {
+    match parse_request_result(bytes, last_id) {
+        Ok(request) => request,
+        Err(error) => {
+            eprintln!("software-test request ignored: {error}");
+            None
+        }
+    }
 }
 
 fn parse_command(action: &str, argument: &str) -> ProbeCommand {
@@ -110,14 +225,14 @@ fn parse_command(action: &str, argument: &str) -> ProbeCommand {
         "open_settings" => ProbeCommand::OpenSettings,
         "settings_accumulation" => ProbeCommand::ApplySettings(match argument.parse::<u32>() {
             Ok(value) => SettingsCommand::Accumulation(value),
-            Err(error) => SettingsCommand::Invalid(SettingsCommandError::InvalidAccumulation(
-                error.to_string(),
-            )),
+            Err(source) => SettingsCommand::Invalid(
+                SettingsCommandError::InvalidAccumulation { source },
+            ),
         }),
         "settings_fit" => ProbeCommand::ApplySettings(match argument.parse::<bool>() {
             Ok(value) => SettingsCommand::FitToWindow(value),
-            Err(error) => {
-                SettingsCommand::Invalid(SettingsCommandError::InvalidBoolean(error.to_string()))
+            Err(source) => {
+                SettingsCommand::Invalid(SettingsCommandError::InvalidBoolean { source })
             }
         }),
         "settings_output" => {
@@ -163,13 +278,13 @@ fn parse_resize_dimensions(
 ) -> Result<(f32, f32), ProbeCommandError> {
     let (width, height) = argument
         .split_once('x')
-        .ok_or_else(|| ProbeCommandError::InvalidResize("Expected WIDTHxHEIGHT".into()))?;
+        .ok_or_else(|| ProbeCommandError::resize_message("Expected WIDTHxHEIGHT"))?;
     let width = width
         .parse::<f32>()
-        .map_err(|error| ProbeCommandError::InvalidResize(error.to_string()))?;
+        .map_err(|source| ProbeCommandError::resize_dimension("width", source))?;
     let height = height
         .parse::<f32>()
-        .map_err(|error| ProbeCommandError::InvalidResize(error.to_string()))?;
+        .map_err(|source| ProbeCommandError::resize_dimension("height", source))?;
     let (minimum_width, minimum_height) = match target {
         ResizeTarget::Main => (ui_design::MIN_WIDTH, ui_design::MIN_HEIGHT),
         ResizeTarget::Settings => (
@@ -182,8 +297,8 @@ fn parse_resize_dimensions(
         && height >= minimum_height
         && height <= MAX_TEST_WINDOW_HEIGHT)
     {
-        return Err(ProbeCommandError::InvalidResize(
-            "Test resize is outside bounded window dimensions".into(),
+        return Err(ProbeCommandError::resize_message(
+            "Test resize is outside bounded window dimensions",
         ));
     }
     Ok((width, height))
@@ -243,19 +358,19 @@ mod tests {
         let below = parse_request(&request(3, "resize_main", "639x480"), 0).expect("resize");
         assert!(matches!(
             below.command,
-            ProbeCommand::Invalid(ProbeCommandError::InvalidResize(ref message))
+            ProbeCommand::Invalid(ProbeCommandError::InvalidResize { message, .. })
                 if message == "Test resize is outside bounded window dimensions"
         ));
         let bad = parse_request(&request(4, "resize_main", "wide"), 0).expect("resize");
         assert!(matches!(
             bad.command,
-            ProbeCommand::Invalid(ProbeCommandError::InvalidResize(ref message))
+            ProbeCommand::Invalid(ProbeCommandError::InvalidResize { message, .. })
                 if message == "Expected WIDTHxHEIGHT"
         ));
         let huge = parse_request(&request(5, "resize_main", "1601x480"), 0).expect("resize");
         assert!(matches!(
             huge.command,
-            ProbeCommand::Invalid(ProbeCommandError::InvalidResize(_))
+            ProbeCommand::Invalid(ProbeCommandError::InvalidResize { .. })
         ));
     }
 
@@ -272,7 +387,7 @@ mod tests {
         assert!(matches!(
             bad_accumulation.command,
             ProbeCommand::ApplySettings(SettingsCommand::Invalid(
-                SettingsCommandError::InvalidAccumulation(_)
+                SettingsCommandError::InvalidAccumulation { .. }
             ))
         ));
         let fit = parse_request(&request(3, "settings_fit", "true"), 0).expect("fit");
@@ -316,6 +431,30 @@ mod tests {
             error.to_string(),
             "Unsupported software-test action: bogus_action"
         );
+    }
+
+    #[test]
+    fn invalid_resize_and_settings_values_keep_typed_parse_sources() {
+        let resize = parse_resize_dimensions(ResizeTarget::Main, "widex480")
+            .expect_err("non-numeric resize width must fail");
+        assert!(matches!(
+            &resize,
+            ProbeCommandError::InvalidResize {
+                source: Some(_),
+                ..
+            }
+        ));
+        assert!(resize.to_string().contains("Invalid resize width"));
+        assert!(std::error::Error::source(&resize).is_some());
+        let settings = parse_command("settings_accumulation", "not-a-number");
+        let ProbeCommand::ApplySettings(SettingsCommand::Invalid(error)) = settings else {
+            panic!("invalid accumulation must produce a typed settings error");
+        };
+        assert!(matches!(
+            &error,
+            SettingsCommandError::InvalidAccumulation { .. }
+        ));
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     #[test]

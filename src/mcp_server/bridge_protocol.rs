@@ -3,35 +3,77 @@ use crate::agent_bridge::{
     MAX_BRIDGE_MESSAGE_BYTES,
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Debug)]
 pub(super) enum BridgeError {
     SocketPathNotConfigured,
-    Unreachable(String),
+    Connection {
+        socket_path: PathBuf,
+        source: std::io::Error,
+    },
+    Io {
+        operation: &'static str,
+        source: std::io::Error,
+    },
+    TimedOut {
+        timeout: Duration,
+        source: tokio::time::error::Elapsed,
+    },
     Reported(String),
-    Protocol(String),
+    Protocol {
+        context: String,
+    },
+    ProtocolSource {
+        context: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 impl BridgeError {
+    pub(super) fn connection(socket_path: &Path, source: std::io::Error) -> Self {
+        Self::Connection {
+            socket_path: socket_path.to_path_buf(),
+            source,
+        }
+    }
+
+    pub(super) fn operation(operation: &'static str, source: std::io::Error) -> Self {
+        Self::Io { operation, source }
+    }
+
+    pub(super) fn protocol(context: impl Into<String>) -> Self {
+        Self::Protocol {
+            context: context.into(),
+        }
+    }
+
+    pub(super) fn protocol_source(
+        context: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::ProtocolSource {
+            context: context.into(),
+            source: Box::new(source),
+        }
+    }
+
     pub(super) fn kind(&self) -> &'static str {
         match self {
             Self::SocketPathNotConfigured => "bridge_socket_not_configured",
-            Self::Unreachable(_) => "bridge_unreachable",
+            Self::Connection { .. } | Self::Io { .. } | Self::TimedOut { .. } => {
+                "bridge_unreachable"
+            }
             Self::Reported(_) => "bridge_reported_error",
-            Self::Protocol(_) => "bridge_protocol",
+            Self::Protocol { .. } | Self::ProtocolSource { .. } => "bridge_protocol",
         }
     }
 
     pub(super) fn message(&self) -> String {
-        match self {
-            Self::SocketPathNotConfigured => {
-                "agent bridge socket path is not configured".to_string()
-            }
-            Self::Unreachable(message) | Self::Reported(message) | Self::Protocol(message) => {
-                message.clone()
-            }
-        }
+        self.to_string()
     }
 
     pub(super) fn tool_error_value(&self, socket_path: Option<&Path>) -> Value {
@@ -45,11 +87,43 @@ impl BridgeError {
 
 impl std::fmt::Display for BridgeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}: {}", self.kind(), self.message())
+        match self {
+            Self::SocketPathNotConfigured => {
+                formatter.write_str("agent bridge socket path is not configured")
+            }
+            Self::Connection {
+                socket_path,
+                source,
+            } => write!(
+                formatter,
+                "connect to agent bridge at {} failed: {source}",
+                socket_path.display()
+            ),
+            Self::Io { operation, source } => write!(formatter, "{operation} failed: {source}"),
+            Self::TimedOut { timeout, .. } => {
+                write!(formatter, "agent bridge request timed out after {timeout:?}")
+            }
+            Self::Reported(message) => formatter.write_str(message),
+            Self::Protocol { context } => formatter.write_str(context),
+            Self::ProtocolSource { context, source } => write!(formatter, "{context}: {source}"),
+        }
     }
 }
 
-impl std::error::Error for BridgeError {}
+impl std::error::Error for BridgeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Connection { source, .. } | Self::Io { source, .. } => Some(source),
+            Self::TimedOut { source, .. } => Some(source),
+            Self::ProtocolSource { source, .. } => {
+                Some(source.as_ref() as &(dyn std::error::Error + 'static))
+            }
+            Self::SocketPathNotConfigured
+            | Self::Reported(_)
+            | Self::Protocol { .. } => None,
+        }
+    }
+}
 
 pub(super) struct BridgeCommandReply {
     pub(super) accepted: bool,
@@ -58,12 +132,15 @@ pub(super) struct BridgeCommandReply {
 
 pub(super) fn frame_header(payload_len: usize) -> Result<[u8; 4], BridgeError> {
     if payload_len > MAX_BRIDGE_MESSAGE_BYTES {
-        return Err(BridgeError::Protocol(format!(
+        return Err(BridgeError::protocol(format!(
             "bridge frame length {payload_len} exceeds the {MAX_BRIDGE_MESSAGE_BYTES} byte bound"
         )));
     }
-    let len = u32::try_from(payload_len).map_err(|_| {
-        BridgeError::Protocol(format!("bridge frame length {payload_len} is too large"))
+    let len = u32::try_from(payload_len).map_err(|source| {
+        BridgeError::protocol_source(
+            format!("bridge frame length {payload_len} is too large"),
+            source,
+        )
     })?;
     Ok(len.to_le_bytes())
 }
@@ -71,7 +148,7 @@ pub(super) fn frame_header(payload_len: usize) -> Result<[u8; 4], BridgeError> {
 pub(super) fn response_payload_len(header: [u8; 4]) -> Result<usize, BridgeError> {
     let payload_len = u32::from_le_bytes(header) as usize;
     if payload_len > MAX_BRIDGE_MESSAGE_BYTES {
-        return Err(BridgeError::Protocol(format!(
+        return Err(BridgeError::protocol(format!(
             "agent bridge frame length {payload_len} exceeds the {MAX_BRIDGE_MESSAGE_BYTES} byte bound"
         )));
     }
@@ -80,12 +157,12 @@ pub(super) fn response_payload_len(header: [u8; 4]) -> Result<usize, BridgeError
 
 pub(super) fn encode_request(message: &BridgeMessage) -> Result<Vec<u8>, BridgeError> {
     serde_json::to_vec(message)
-        .map_err(|error| BridgeError::Protocol(format!("encode bridge request: {error}")))
+        .map_err(|source| BridgeError::protocol_source("encode bridge request", source))
 }
 
 pub(super) fn decode_response(payload: &[u8]) -> Result<BridgeMessage, BridgeError> {
     serde_json::from_slice(payload)
-        .map_err(|error| BridgeError::Protocol(format!("decode agent bridge response: {error}")))
+        .map_err(|source| BridgeError::protocol_source("decode agent bridge response", source))
 }
 
 pub(super) fn decode_tool_response(
@@ -98,14 +175,14 @@ pub(super) fn decode_tool_response(
             result,
         } => {
             if response_id != request_id {
-                return Err(BridgeError::Protocol(format!(
+                return Err(BridgeError::protocol(format!(
                     "agent bridge response id {response_id} does not match request id {request_id}"
                 )));
             }
             (*result).map_err(BridgeError::Reported)
         }
-        _ => Err(BridgeError::Protocol(
-            "agent bridge returned an unexpected message for a tool request".to_string(),
+        _ => Err(BridgeError::protocol(
+            "agent bridge returned an unexpected message for a tool request",
         )),
     }
 }
@@ -121,20 +198,20 @@ pub(super) fn decode_command_response(
             outcome,
         } => {
             if response_id != request_id {
-                return Err(BridgeError::Protocol(format!(
+                return Err(BridgeError::protocol(format!(
                     "agent bridge response id {response_id} does not match request id {request_id}"
                 )));
             }
             if outcome.command != command {
-                return Err(BridgeError::Protocol(format!(
+                return Err(BridgeError::protocol(format!(
                     "agent bridge outcome command {:?} does not match request command {command:?}",
                     outcome.command
                 )));
             }
             Ok(outcome)
         }
-        _ => Err(BridgeError::Protocol(
-            "agent bridge returned an unexpected message for a command request".to_string(),
+        _ => Err(BridgeError::protocol(
+            "agent bridge returned an unexpected message for a command request",
         )),
     }
 }
@@ -143,9 +220,8 @@ pub(super) fn command_reply(
     outcome: BridgeCommandOutcome,
 ) -> Result<BridgeCommandReply, BridgeError> {
     let accepted = outcome.accepted;
-    let structured = serde_json::to_value(&outcome).map_err(|error| {
-        BridgeError::Protocol(format!("encode bridge command outcome: {error}"))
-    })?;
+    let structured = serde_json::to_value(&outcome)
+        .map_err(|source| BridgeError::protocol_source("encode bridge command outcome", source))?;
     Ok(BridgeCommandReply {
         accepted,
         structured,
@@ -169,8 +245,8 @@ pub(super) fn section_value(
         BridgeTool::Replay => serde_json::to_value(&snapshot.replay),
         BridgeTool::HotPixel => serde_json::to_value(&snapshot.hot_pixel),
     };
-    value.map_err(|error| {
-        BridgeError::Protocol(format!("encode bridge section for {tool:?}: {error}"))
+    value.map_err(|source| {
+        BridgeError::protocol_source(format!("encode bridge section for {tool:?}"), source)
     })
 }
 
@@ -187,6 +263,14 @@ mod tests {
         let header = (MAX_BRIDGE_MESSAGE_BYTES as u32 + 1).to_le_bytes();
         let response_error = response_payload_len(header).expect_err("oversized response");
         assert_eq!(response_error.kind(), "bridge_protocol");
+    }
+
+    #[test]
+    fn protocol_decode_errors_preserve_the_source_chain() {
+        let error = decode_response(b"{").expect_err("malformed response must fail");
+        assert_eq!(error.kind(), "bridge_protocol");
+        assert!(error.message().contains("decode agent bridge response"));
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     #[test]

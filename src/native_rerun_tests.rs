@@ -46,14 +46,14 @@ pub(super) fn fixture_batch() -> Arc<NativeBatch> {
 
 fn read_times(path: &Path) -> BTreeMap<String, Vec<i64>> {
     let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
-        File::open(path).unwrap(),
+        File::open(path).expect("native rerun test operation"),
     ))
-    .unwrap();
+    .expect("native rerun test operation");
     let timeline: re_log_types::TimelineName = TIMELINE.into();
     let mut entities = BTreeMap::<String, Vec<i64>>::new();
     for message in decoder {
-        if let LogMsg::ArrowMsg(_, arrow) = message.unwrap() {
-            let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).unwrap();
+        if let LogMsg::ArrowMsg(_, arrow) = message.expect("native rerun test operation") {
+            let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).expect("native rerun test operation");
             let times = entities
                 .entry(
                     chunk
@@ -75,15 +75,15 @@ fn read_times(path: &Path) -> BTreeMap<String, Vec<i64>> {
 
 fn read_text(path: &Path, entity: &str) -> String {
     let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
-        File::open(path).unwrap(),
+        File::open(path).expect("native rerun test operation"),
     ))
-    .unwrap();
+    .expect("native rerun test operation");
     let mut text = String::new();
     for message in decoder {
-        let LogMsg::ArrowMsg(_, arrow) = message.unwrap() else {
+        let LogMsg::ArrowMsg(_, arrow) = message.expect("native rerun test operation") else {
             continue;
         };
-        let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).unwrap();
+        let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).expect("native rerun test operation");
         if chunk.entity_path().to_string() != format!("/{entity}") {
             continue;
         }
@@ -93,8 +93,8 @@ fn read_text(path: &Path, entity: &str) -> String {
                     rerun::TextLog::descriptor_text().component,
                     row,
                 )
-                .unwrap()
-                .unwrap()
+                .expect("native rerun test operation")
+                .expect("native rerun test operation")
             {
                 text.push_str(&value.0);
                 text.push('\n');
@@ -106,9 +106,9 @@ fn read_text(path: &Path, entity: &str) -> String {
 
 #[test]
 fn file_session_finalizes_and_retains_exact_sensor_trigger_times() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let path = directory.path().join("native.rrd");
-    let session = NativeRerun::start_recording(path.clone(), 1280, 720).unwrap();
+    let session = NativeRerun::start_recording(path.clone(), 1280, 720).expect("native rerun test operation");
     session.submit(fixture_batch());
     assert!(session.wait_for_samples(3, Duration::from_secs(10)));
     let snapshot = session.shutdown();
@@ -142,7 +142,7 @@ fn memory_times(messages: &[LogMsg]) -> BTreeMap<String, Vec<i64>> {
     let mut entities = BTreeMap::<String, Vec<i64>>::new();
     for message in messages {
         if let LogMsg::ArrowMsg(_, arrow) = message {
-            let chunk = re_chunk::Chunk::from_arrow_msg(arrow).unwrap();
+            let chunk = re_chunk::Chunk::from_arrow_msg(arrow).expect("native rerun test operation");
             let times = entities
                 .entry(
                     chunk
@@ -164,9 +164,9 @@ fn memory_times(messages: &[LogMsg]) -> BTreeMap<String, Vec<i64>> {
 
 #[test]
 fn streaming_session_is_view_only_and_reaches_bounded_memory_sink_windows() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let messages = Arc::new(Mutex::new(Vec::<LogMsg>::new()));
-    let session = NativeRerun::start_streaming_to_memory(8, 8, Arc::clone(&messages)).unwrap();
+    let session = NativeRerun::start_streaming_to_memory(8, 8, Arc::clone(&messages)).expect("native rerun test operation");
     assert!(matches!(
         session.snapshot().session_kind,
         SessionKind::Streaming {
@@ -188,7 +188,7 @@ fn streaming_session_is_view_only_and_reaches_bounded_memory_sink_windows() {
     assert!(snapshot.queue_bytes <= retained);
     assert!(snapshot.skipped_batches <= 3);
     let snapshot = session.shutdown();
-    let captured = std::mem::take(&mut *messages.lock().unwrap());
+    let captured = std::mem::take(&mut *messages.lock().expect("native rerun test operation"));
     assert!(!captured.is_empty());
     let entities = memory_times(&captured);
     assert!(entities["events/activity"].contains(&2));
@@ -200,14 +200,14 @@ fn streaming_session_is_view_only_and_reaches_bounded_memory_sink_windows() {
             sink: StreamSink::Memory(_)
         }
     ));
-    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(directory.path()).expect("native rerun test operation").count(), 0);
 }
 
 #[test]
 fn live_signal_publishes_complete_polarity_window() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let path = directory.path().join("signal.rrd");
-    let session = NativeRerun::start_recording(path.clone(), 64, 64).unwrap();
+    let session = NativeRerun::start_recording(path.clone(), 64, 64).expect("native rerun test operation");
     let events = (0..500_u64)
         .map(|index| NativeEvent {
             t_us: 1_000_000 + index * 400,
@@ -216,7 +216,7 @@ fn live_signal_publishes_complete_polarity_window() {
             on: index.is_multiple_of(2),
         })
         .collect::<Vec<_>>();
-    let sensor_clock_us = events.last().unwrap().t_us;
+    let sensor_clock_us = events.last().expect("native rerun test operation").t_us;
     session.submit(Arc::new(NativeBatch {
         events,
         triggers: vec![],
@@ -247,12 +247,12 @@ fn live_signal_publishes_complete_polarity_window() {
 
 #[test]
 fn live_signal_uses_explicit_window_bin_and_grid() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let path = directory.path().join("signal-configured.rrd");
     let signal = prophesee_events::signals::SignalConfig::new(40_000, 20_000, 8, 4);
     let session =
         NativeRerun::start_recording_with_wake(path.clone(), 64, 64, signal, Arc::new(|| {}))
-            .unwrap();
+            .expect("native rerun test operation");
     let events = (0..300_u64)
         .map(|index| NativeEvent {
             t_us: 1_000_000 + index * 400,
@@ -261,7 +261,7 @@ fn live_signal_uses_explicit_window_bin_and_grid() {
             on: index.is_multiple_of(2),
         })
         .collect::<Vec<_>>();
-    let sensor_clock_us = events.last().unwrap().t_us;
+    let sensor_clock_us = events.last().expect("native rerun test operation").t_us;
     session.submit(Arc::new(NativeBatch {
         events,
         triggers: vec![],
@@ -307,21 +307,21 @@ fn native_spatial_blueprint_readback_has_exact_2d_and_3d_membership() {
         archetypes::{ViewBlueprint, ViewContents},
         components::{QueryExpression, ViewClass, ViewOrigin},
     };
-    let temporary = tempfile::tempdir().unwrap();
+    let temporary = tempfile::tempdir().expect("native rerun test operation");
     let evidence = std::env::var_os("PROPHESEE_NATIVE_BLUEPRINT_EVIDENCE").map(PathBuf::from);
     let directory = evidence.as_deref().unwrap_or(temporary.path());
-    fs::create_dir_all(directory).unwrap();
+    fs::create_dir_all(directory).expect("native rerun test operation");
     let path = directory.join("native-spatial-blueprint.rrd");
-    let session = NativeRerun::start_recording(path.clone(), 8, 8).unwrap();
+    let session = NativeRerun::start_recording(path.clone(), 8, 8).expect("native rerun test operation");
     session.submit(fixture_batch());
     assert!(session.wait_for_samples(3, Duration::from_secs(10)));
     let snapshot = session.shutdown();
     assert_eq!(snapshot.recording_state, RecordingState::Finalized);
     assert_eq!(snapshot.phase, Phase::Disabled);
     let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
-        File::open(&path).unwrap(),
+        File::open(&path).expect("native rerun test operation"),
     ))
-    .unwrap();
+    .expect("native rerun test operation");
     let mut classes = BTreeMap::<String, Vec<String>>::new();
     let mut origins = BTreeMap::<String, Vec<String>>::new();
     let mut queries = BTreeMap::<String, Vec<String>>::new();
@@ -330,9 +330,9 @@ fn native_spatial_blueprint_readback_has_exact_2d_and_3d_membership() {
     let mut points = std::collections::BTreeSet::new();
     let mut activations = Vec::new();
     for message in decoder {
-        match message.unwrap() {
+        match message.expect("native rerun test operation") {
             LogMsg::ArrowMsg(store, arrow) => {
-                let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).unwrap();
+                let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).expect("native rerun test operation");
                 let entity = chunk.entity_path().to_string();
                 assert!(
                     chunk
@@ -450,9 +450,9 @@ fn native_spatial_blueprint_readback_has_exact_2d_and_3d_membership() {
             .write(true)
             .create_new(true)
             .open(directory.join("blueprint-readback.txt"))
-            .unwrap();
-        output.write_all(receipt.as_bytes()).unwrap();
-        output.sync_all().unwrap();
+            .expect("native rerun test operation");
+        output.write_all(receipt.as_bytes()).expect("native rerun test operation");
+        output.sync_all().expect("native rerun test operation");
     }
     println!("NATIVE_SPATIAL_BLUEPRINT {}\n{receipt}", path.display());
 }
@@ -481,12 +481,12 @@ fn spatial_sampling_caps_each_polarity_without_changing_input() {
 
 #[test]
 fn independent_empty_sessions_finalize_and_cannot_share_generations() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let first = NativeRerun::start_recording(directory.path().join("first.rrd"), 8, 8)
-        .unwrap()
+        .expect("native rerun test operation")
         .shutdown();
     let second = NativeRerun::start_recording(directory.path().join("second.rrd"), 8, 8)
-        .unwrap()
+        .expect("native rerun test operation")
         .shutdown();
     assert_eq!(first.recording_state, RecordingState::Finalized);
     assert_eq!(second.recording_state, RecordingState::Finalized);
@@ -498,27 +498,27 @@ fn independent_empty_sessions_finalize_and_cannot_share_generations() {
 
 #[test]
 fn existing_rrd_is_never_truncated() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let path = directory.path().join("existing.rrd");
-    fs::write(&path, b"existing research artifact").unwrap();
-    let session = NativeRerun::start_recording(path.clone(), 8, 8).unwrap();
+    fs::write(&path, b"existing research artifact").expect("native rerun test operation");
+    let session = NativeRerun::start_recording(path.clone(), 8, 8).expect("native rerun test operation");
     session.submit(fixture_batch());
     assert!(!session.wait_for_samples(1, Duration::from_secs(10)));
     assert_eq!(session.shutdown().phase, Phase::Failed);
-    assert_eq!(fs::read(path).unwrap(), b"existing research artifact");
+    assert_eq!(fs::read(path).expect("native rerun test operation"), b"existing research artifact");
 }
 
 #[test]
 fn skipped_batches_invalidate_fixed_window_rate_coverage() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let rec = RecordingStreamBuilder::new("synthetic-coverage-fixture")
         .save(directory.path().join("coverage.rrd"))
-        .unwrap();
+        .expect("native rerun test operation");
     let mut state =
-        Projection::new(validate_geometry(8, 8).unwrap(), SignalConfig::DEFAULT).unwrap();
+        Projection::new(validate_geometry(8, 8).expect("native rerun test operation"), SignalConfig::DEFAULT).expect("native rerun test operation");
     let first = fixture_batch();
-    log_batch(&rec, &first, &mut state, 0).unwrap();
-    let mut second = Arc::try_unwrap(fixture_batch()).unwrap();
+    log_batch(&rec, &first, &mut state, 0).expect("native rerun test operation");
+    let mut second = Arc::try_unwrap(fixture_batch()).expect("native rerun test operation");
     for event in &mut second.events {
         event.t_us += DISPLAY_WINDOW_US;
     }
@@ -526,8 +526,8 @@ fn skipped_batches_invalidate_fixed_window_rate_coverage() {
         trigger.t_us += DISPLAY_WINDOW_US;
     }
     second.sensor_clock_us += DISPLAY_WINDOW_US;
-    log_batch(&rec, &second, &mut state, 0).unwrap();
-    assert!(second.sensor_clock_us - state.coverage_start_us.unwrap() >= DISPLAY_WINDOW_US);
+    log_batch(&rec, &second, &mut state, 0).expect("native rerun test operation");
+    assert!(second.sensor_clock_us - state.coverage_start_us.expect("native rerun test operation") >= DISPLAY_WINDOW_US);
     for event in &mut second.events {
         event.t_us += DISPLAY_WINDOW_US;
     }
@@ -535,10 +535,10 @@ fn skipped_batches_invalidate_fixed_window_rate_coverage() {
         trigger.t_us += DISPLAY_WINDOW_US;
     }
     second.sensor_clock_us += DISPLAY_WINDOW_US;
-    log_batch(&rec, &second, &mut state, 1).unwrap();
+    log_batch(&rec, &second, &mut state, 1).expect("native rerun test operation");
     assert_eq!(state.coverage_start_us, Some(second.sensor_clock_us));
     assert_eq!(state.skipped_batches, 1);
-    rec.flush_with_timeout(FLUSH_TIMEOUT).unwrap();
+    rec.flush_with_timeout(FLUSH_TIMEOUT).expect("native rerun test operation");
 }
 
 #[test]
@@ -546,8 +546,8 @@ fn bounded_slot_timeout_and_closed_state_do_not_accumulate_work() {
     let slot = LatestSlot::<Arc<NativeBatch>>::new();
     assert!(slot.wait_take_timeout(Duration::from_millis(1)).is_none());
     assert_eq!(slot.counters().waiting_consumers, 0);
-    slot.publish(fixture_batch()).unwrap();
-    slot.publish(fixture_batch()).unwrap();
+    slot.publish(fixture_batch()).expect("native rerun test operation");
+    slot.publish(fixture_batch()).expect("native rerun test operation");
     assert_eq!(slot.counters().pending_items, 1);
     assert_eq!(slot.counters().replacements, 1);
     assert!(slot.wait_take_timeout(Duration::from_secs(1)).is_some());
@@ -561,11 +561,11 @@ fn consumed_work_carries_its_gap_count_without_a_separate_status_publication() {
     let input = RerunInput::new();
     input.publish(fixture_batch());
     input.publish(fixture_batch());
-    let first = input.take_at(Instant::now(), 120, Duration::ZERO).unwrap();
+    let first = input.take_at(Instant::now(), 120, Duration::ZERO).expect("native rerun test operation");
     assert_eq!(first.skipped_batches, 1);
     input.publish(fixture_batch());
     input.publish(fixture_batch());
-    let second = input.take_at(Instant::now(), 120, Duration::ZERO).unwrap();
+    let second = input.take_at(Instant::now(), 120, Duration::ZERO).expect("native rerun test operation");
     assert_eq!(second.skipped_batches, 2);
     assert_eq!(first.skipped_batches, 1);
     assert_eq!(input.snapshot().0, 0);
@@ -586,7 +586,7 @@ fn render_deadline_keeps_replace_latest_work_pending_without_expensive_projectio
     );
     assert!(input.snapshot().0 > 0);
     input.publish(fixture_batch());
-    let work = input.take_at(Instant::now(), 120, Duration::ZERO).unwrap();
+    let work = input.take_at(Instant::now(), 120, Duration::ZERO).expect("native rerun test operation");
     assert_eq!(work.skipped_batches, 1);
     input.close();
     assert!(input.take_at(Instant::now(), 120, Duration::ZERO).is_none());
@@ -594,9 +594,9 @@ fn render_deadline_keeps_replace_latest_work_pending_without_expensive_projectio
 
 #[test]
 fn asynchronous_failure_and_completion_wake_an_idle_owner_without_sensor_batches() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let path = directory.path().join("existing.rrd");
-    fs::write(&path, b"preserve existing bytes").unwrap();
+    fs::write(&path, b"preserve existing bytes").expect("native rerun test operation");
     let (sender, receiver) = std::sync::mpsc::sync_channel(8);
     let session = NativeRerun::start_recording_with_wake(
         path.clone(),
@@ -607,21 +607,21 @@ fn asynchronous_failure_and_completion_wake_an_idle_owner_without_sensor_batches
             let _ = sender.try_send(());
         }),
     )
-    .unwrap();
+    .expect("native rerun test operation");
     receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("failure wakes an idle capture owner");
-    let snapshot = session.status.snapshot.lock().unwrap();
+    let snapshot = session.status.snapshot.lock().expect("native rerun test operation");
     let (snapshot, timeout) = session
         .status
         .changed
         .wait_timeout_while(snapshot, Duration::from_secs(5), |_| !session.is_finished())
-        .unwrap();
+        .expect("native rerun test operation");
     assert!(!timeout.timed_out());
     drop(snapshot);
     assert!(session.is_finished());
     assert_eq!(session.shutdown().phase, Phase::Failed);
-    assert_eq!(fs::read(path).unwrap(), b"preserve existing bytes");
+    assert_eq!(fs::read(path).expect("native rerun test operation"), b"preserve existing bytes");
 }
 
 #[test]
@@ -629,46 +629,46 @@ fn owned_viewer_exec_restores_sigint_instead_of_inheriting_the_capture_wait_mask
     let mut blocked = crate::unix_lifecycle::signals::SignalSet::empty();
     blocked
         .add(crate::unix_lifecycle::signals::Signal::Interrupt)
-        .unwrap();
-    let previous = crate::unix_lifecycle::signals::block(&blocked).unwrap();
+        .expect("native rerun test operation");
+    let previous = crate::unix_lifecycle::signals::block(&blocked).expect("native rerun test operation");
     let result = unblock_viewer_interrupt();
-    let actual = crate::unix_lifecycle::signals::current_mask().unwrap();
+    let actual = crate::unix_lifecycle::signals::current_mask().expect("native rerun test operation");
     let interrupted = actual
         .contains(crate::unix_lifecycle::signals::Signal::Interrupt)
-        .unwrap();
-    previous.restore().unwrap();
-    result.unwrap();
+        .expect("native rerun test operation");
+    previous.restore().expect("native rerun test operation");
+    result.expect("native rerun test operation");
     assert!(!interrupted);
 }
 
 fn native_rrd_fixture(directory: &Path) -> (PathBuf, PathBuf, NativeRrdSink) {
     let path = directory.join("fixture.rrd");
-    let marker = reserve_rrd(&path).unwrap();
-    let sink = NativeRrdSink::open(&path).unwrap();
+    let marker = reserve_rrd(&path).expect("native rerun test operation");
+    let sink = NativeRrdSink::open(&path).expect("native rerun test operation");
     let rec = RecordingStreamBuilder::new("synthetic-native-rrd-finish")
         .set_sinks(vec![Box::new(sink.clone()) as Box<dyn LogSink>])
-        .unwrap();
-    rec.log("synthetic/count", &Scalars::new([1.0])).unwrap();
-    rec.flush_with_timeout(FLUSH_TIMEOUT).unwrap();
+        .expect("native rerun test operation");
+    rec.log("synthetic/count", &Scalars::new([1.0])).expect("native rerun test operation");
+    rec.flush_with_timeout(FLUSH_TIMEOUT).expect("native rerun test operation");
     drop(rec);
     (path, marker, sink)
 }
 
 #[test]
 fn native_rrd_finish_acknowledgement_validates_footer_and_readback() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let (path, marker, sink) = native_rrd_fixture(directory.path());
-    assert!(validate_rrd_footer(&mut File::open(&path).unwrap()).is_err());
-    finalize_rrd(&path, &marker, sink.finish()).unwrap();
+    assert!(validate_rrd_footer(&mut File::open(&path).expect("native rerun test operation")).is_err());
+    finalize_rrd(&path, &marker, sink.finish()).expect("native rerun test operation");
     assert!(!marker.exists());
     assert!(sink.finish().is_ok());
     let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
-        File::open(&path).unwrap(),
+        File::open(&path).expect("native rerun test operation"),
     ))
-    .unwrap();
+    .expect("native rerun test operation");
     let mut chunks = 0;
     for message in decoder {
-        if let LogMsg::ArrowMsg(_, _) = message.unwrap() {
+        if let LogMsg::ArrowMsg(_, _) = message.expect("native rerun test operation") {
             chunks += 1;
         }
     }
@@ -677,25 +677,25 @@ fn native_rrd_finish_acknowledgement_validates_footer_and_readback() {
 
 #[test]
 fn native_rrd_valid_bytes_do_not_override_failed_finish_acknowledgement() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let (path, marker, sink) = native_rrd_fixture(directory.path());
-    sink.finish().unwrap();
+    sink.finish().expect("native rerun test operation");
     let failure = "synthetic failed finish acknowledgement";
     assert_eq!(
         finalize_rrd(&path, &marker, Err(failure.into())),
         Err(failure.into())
     );
-    assert!(fs::read_to_string(marker).unwrap().contains(failure));
+    assert!(fs::read_to_string(marker).expect("native rerun test operation").contains(failure));
 }
 
 #[test]
 fn native_rrd_rejects_missing_corrupt_unbounded_or_misframed_footers() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let (path, marker, sink) = native_rrd_fixture(directory.path());
-    sink.finish().unwrap();
-    let valid = fs::read(&path).unwrap();
+    sink.finish().expect("native rerun test operation");
+    let valid = fs::read(&path).expect("native rerun test operation");
     let footer_offset = valid.len() - StreamFooter::ENCODED_SIZE_BYTES;
-    let footer = StreamFooter::from_rrd_bytes(&valid[footer_offset..]).unwrap();
+    let footer = StreamFooter::from_rrd_bytes(&valid[footer_offset..]).expect("native rerun test operation");
     let span = footer.entries[0].rrd_footer_byte_span_from_start_excluding_header;
     for corruption in 0..9 {
         let mut bytes = valid.clone();
@@ -715,31 +715,31 @@ fn native_rrd_rejects_missing_corrupt_unbounded_or_misframed_footers() {
             8 => bytes[0] = 0,
             _ => unreachable!(),
         }
-        fs::write(&path, bytes).unwrap();
+        fs::write(&path, bytes).expect("native rerun test operation");
         assert!(
             finalize_rrd(&path, &marker, Ok(())).is_err(),
             "corruption {corruption}"
         );
         assert!(marker.exists());
     }
-    fs::write(&path, &valid).unwrap();
-    let file = OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_len(MAX_RRD_VALIDATION_BYTES + 1).unwrap();
+    fs::write(&path, &valid).expect("native rerun test operation");
+    let file = OpenOptions::new().write(true).open(&path).expect("native rerun test operation");
+    file.set_len(MAX_RRD_VALIDATION_BYTES + 1).expect("native rerun test operation");
     assert!(
         finalize_rrd(&path, &marker, Ok(()))
             .unwrap_err()
             .contains("bounded validation")
     );
     assert!(marker.exists());
-    fs::write(&path, &valid).unwrap();
-    finalize_rrd(&path, &marker, Ok(())).unwrap();
+    fs::write(&path, &valid).expect("native rerun test operation");
+    finalize_rrd(&path, &marker, Ok(())).expect("native rerun test operation");
     assert!(!marker.exists());
 }
 
 #[test]
 fn native_rrd_directory_sync_failures_preserve_marker_and_provenance() {
     for failed_call in [1, 2] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().expect("native rerun test operation");
         let (path, marker, sink) = native_rrd_fixture(directory.path());
         let mut calls = 0;
         let result = finalize_rrd_with_sync(&path, &marker, sink.finish(), |path| {
@@ -759,17 +759,17 @@ fn native_rrd_directory_sync_failures_preserve_marker_and_provenance() {
         );
         assert!(
             fs::read_to_string(&marker)
-                .unwrap()
+                .expect("native rerun test operation")
                 .contains("synthetic native directory sync failure")
         );
-        finalize_rrd(&path, &marker, sink.finish()).unwrap();
+        finalize_rrd(&path, &marker, sink.finish()).expect("native rerun test operation");
         assert!(!marker.exists());
     }
 }
 
 #[test]
 fn native_rrd_marker_restore_failure_keeps_owned_recovery_and_error() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let (path, marker, sink) = native_rrd_fixture(directory.path());
     let mut recovery = marker.as_os_str().to_os_string();
     recovery.push(".recovery");
@@ -791,19 +791,19 @@ fn native_rrd_marker_restore_failure_keeps_owned_recovery_and_error() {
     assert!(error.contains(&recovery.display().to_string()));
     assert!(
         fs::read_to_string(&recovery)
-            .unwrap()
+            .expect("native rerun test operation")
             .contains("synthetic marker removal sync failure")
     );
     assert!(
         fs::symlink_metadata(&marker)
-            .unwrap()
+            .expect("native rerun test operation")
             .file_type()
             .is_symlink()
     );
     assert!(!directory.path().join("absent").exists());
-    fs::remove_file(&marker).unwrap();
-    fs::hard_link(&recovery, &marker).unwrap();
-    finalize_rrd(&path, &marker, sink.finish()).unwrap();
+    fs::remove_file(&marker).expect("native rerun test operation");
+    fs::hard_link(&recovery, &marker).expect("native rerun test operation");
+    finalize_rrd(&path, &marker, sink.finish()).expect("native rerun test operation");
     assert!(!marker.exists() && !recovery.exists());
 }
 
@@ -811,9 +811,9 @@ fn native_rrd_marker_restore_failure_keeps_owned_recovery_and_error() {
 fn native_rrd_footer_write_failure_in_owned_process_retains_marker() {
     let variable = "PROPHESEE_RRD_FOOTER_FAULT_DIR";
     let Some(directory) = std::env::var_os(variable) else {
-        let directory = tempfile::tempdir().unwrap();
-        let module = module_path!().split_once("::").unwrap().1;
-        let output = Command::new(std::env::current_exe().unwrap())
+        let directory = tempfile::tempdir().expect("native rerun test operation");
+        let module = module_path!().split_once("::").expect("native rerun test operation").1;
+        let output = Command::new(std::env::current_exe().expect("native rerun test operation"))
             .args([
                 "--exact",
                 &format!(
@@ -823,7 +823,7 @@ fn native_rrd_footer_write_failure_in_owned_process_retains_marker() {
             ])
             .env(variable, directory.path())
             .output()
-            .unwrap();
+            .expect("native rerun test operation");
         assert!(
             output.status.success(),
             "child failed: {}\n{}",
@@ -835,7 +835,7 @@ fn native_rrd_footer_write_failure_in_owned_process_retains_marker() {
     };
     let directory = PathBuf::from(directory);
     let (path, marker, sink) = native_rrd_fixture(&directory);
-    let before = fs::metadata(&path).unwrap().len();
+    let before = fs::metadata(&path).expect("native rerun test operation").len();
     let mut original = unsafe { std::mem::zeroed::<libc::rlimit>() };
     assert_eq!(
         unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut original) },
@@ -856,24 +856,24 @@ fn native_rrd_footer_write_failure_in_owned_process_retains_marker() {
     let failure = finish.as_ref().unwrap_err().clone();
     assert!(failure.contains("native RRD finish failed"));
     assert_eq!(sink.finish(), Err(failure.clone()));
-    assert_eq!(fs::metadata(&path).unwrap().len(), before + 1);
+    assert_eq!(fs::metadata(&path).expect("native rerun test operation").len(), before + 1);
     assert_eq!(finalize_rrd(&path, &marker, finish), Err(failure.clone()));
-    assert!(fs::read_to_string(&marker).unwrap().contains(&failure));
-    assert!(validate_rrd_footer(&mut File::open(&path).unwrap()).is_err());
+    assert!(fs::read_to_string(&marker).expect("native rerun test operation").contains(&failure));
+    assert!(validate_rrd_footer(&mut File::open(&path).expect("native rerun test operation")).is_err());
 }
 
 #[test]
 fn full_resolution_batch_log_cost_is_measured() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let path = directory.path().join("log-cost.rrd");
     let rec = RecordingStreamBuilder::new("native-rerun-log-cost")
         .save(&path)
-        .unwrap();
+        .expect("native rerun test operation");
     let mut state = Projection::new(
-        validate_geometry(1_280, 720).unwrap(),
+        validate_geometry(1_280, 720).expect("native rerun test operation"),
         SignalConfig::DEFAULT,
     )
-    .unwrap();
+    .expect("native rerun test operation");
     let batch = Arc::new(NativeBatch {
         events: (0..MAX_NATIVE_BATCH_EVENTS)
             .map(|index| NativeEvent {
@@ -889,11 +889,11 @@ fn full_resolution_batch_log_cost_is_measured() {
         health: None,
     });
     let started = Instant::now();
-    let sampled = log_batch(&rec, &batch, &mut state, 0).unwrap();
+    let sampled = log_batch(&rec, &batch, &mut state, 0).expect("native rerun test operation");
     let log_elapsed = started.elapsed();
-    rec.flush_with_timeout(FLUSH_TIMEOUT).unwrap();
+    rec.flush_with_timeout(FLUSH_TIMEOUT).expect("native rerun test operation");
     drop(rec);
-    let rrd_bytes = fs::metadata(&path).unwrap().len();
+    let rrd_bytes = fs::metadata(&path).expect("native rerun test operation").len();
     assert!(sampled > 0);
     assert!(state.retained_bytes() <= MAX_PROJECTION_MEMORY_BYTES);
     eprintln!(
@@ -909,10 +909,10 @@ fn full_resolution_batch_log_cost_is_measured() {
 #[test]
 fn projection_uses_full_sensor_resolution_with_bounded_state() {
     let projection = Projection::new(
-        validate_geometry(1_280, 720).unwrap(),
+        validate_geometry(1_280, 720).expect("native rerun test operation"),
         SignalConfig::DEFAULT,
     )
-    .unwrap();
+    .expect("native rerun test operation");
     assert_eq!(
         (projection.display_width, projection.display_height),
         (1_280, 720)
@@ -932,10 +932,10 @@ fn projection_uses_full_sensor_resolution_with_bounded_state() {
     );
 
     let full_hd = Projection::new(
-        validate_geometry(1_920, 1_080).unwrap(),
+        validate_geometry(1_920, 1_080).expect("native rerun test operation"),
         SignalConfig::DEFAULT,
     )
-    .unwrap();
+    .expect("native rerun test operation");
     assert_eq!(
         (full_hd.display_width, full_hd.display_height),
         (1_920, 1_080)
@@ -959,9 +959,9 @@ fn projection_uses_full_sensor_resolution_with_bounded_state() {
 
 #[test]
 fn full_resolution_rerun_images_and_points_keep_sensor_geometry() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("native rerun test operation");
     let path = directory.path().join("full-resolution.rrd");
-    let session = NativeRerun::start_recording(path.clone(), 1_280, 720).unwrap();
+    let session = NativeRerun::start_recording(path.clone(), 1_280, 720).expect("native rerun test operation");
     let batch = Arc::new(NativeBatch {
         events: vec![
             NativeEvent {
@@ -1005,23 +1005,23 @@ fn full_resolution_rerun_images_and_points_keep_sensor_geometry() {
     let snapshot = session.shutdown();
     assert_eq!(snapshot.recording_state, RecordingState::Finalized);
     assert_eq!(snapshot.phase, Phase::Disabled);
-    let rrd_bytes = fs::metadata(&path).unwrap().len();
+    let rrd_bytes = fs::metadata(&path).expect("native rerun test operation").len();
     let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
-        File::open(&path).unwrap(),
+        File::open(&path).expect("native rerun test operation"),
     ))
-    .unwrap();
+    .expect("native rerun test operation");
     let mut image_formats = BTreeMap::<String, (u32, u32)>::new();
     let mut image_bytes = BTreeMap::<String, usize>::new();
     let mut max_2d = (0.0_f32, 0.0_f32);
     let mut max_3d = (0.0_f32, 0.0_f32);
     for message in decoder {
-        let LogMsg::ArrowMsg(store, arrow) = message.unwrap() else {
+        let LogMsg::ArrowMsg(store, arrow) = message.expect("native rerun test operation") else {
             continue;
         };
         if store.kind() == re_log_types::StoreKind::Blueprint {
             continue;
         }
-        let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).unwrap();
+        let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).expect("native rerun test operation");
         let entity = chunk.entity_path().to_string();
         for row in chunk
             .iter_component::<rerun::components::ImageFormat>(Image::descriptor_format().component)

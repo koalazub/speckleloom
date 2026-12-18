@@ -41,23 +41,52 @@ impl UsbWatcherInstall {
         }
     }
 
-    fn into_result(self) -> Result<(), String> {
+    fn into_result(self) -> Result<(), UsbWatcherError> {
         match self {
             Self::Installed => Ok(()),
-            Self::AlreadyInstalled => Err("native USB watcher is already installed".into()),
-            Self::NotMainThread => Err("native USB watcher requires the main thread".into()),
-            Self::NotificationPortFailure => {
-                Err("native USB watcher could not create an IOKit notification port".into())
-            }
-            Self::NotificationFailure => {
-                Err("native USB watcher could not install IOKit USB notifications".into())
-            }
-            Self::Unknown(status) => Err(format!(
-                "native USB watcher could not install: status {status}"
-            )),
+            Self::AlreadyInstalled => Err(UsbWatcherError::AlreadyInstalled),
+            Self::NotMainThread => Err(UsbWatcherError::RequiresMainThread),
+            Self::NotificationPortFailure => Err(UsbWatcherError::NotificationPort),
+            Self::NotificationFailure => Err(UsbWatcherError::NotificationFailure),
+            Self::Unknown(status) => Err(UsbWatcherError::InstallStatus(status)),
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbWatcherError {
+    AlreadyInstalled,
+    RequiresMainThread,
+    NotificationPort,
+    NotificationFailure,
+    InstallStatus(i32),
+    StateUnavailable,
+}
+
+impl std::fmt::Display for UsbWatcherError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyInstalled => {
+                formatter.write_str("native USB watcher is already installed")
+            }
+            Self::RequiresMainThread => {
+                formatter.write_str("native USB watcher requires the main thread")
+            }
+            Self::NotificationPort => formatter
+                .write_str("native USB watcher could not create an IOKit notification port"),
+            Self::NotificationFailure => formatter
+                .write_str("native USB watcher could not install IOKit USB notifications"),
+            Self::InstallStatus(status) => {
+                write!(formatter, "native USB watcher could not install: status {status}")
+            }
+            Self::StateUnavailable => {
+                formatter.write_str("native USB watcher hook state is unavailable")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UsbWatcherError {}
 
 unsafe extern "C" {
     fn prophesee_appkit_install_usb_watcher(callback: extern "C" fn(i32)) -> i32;
@@ -73,15 +102,22 @@ thread_local! {
     static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
-pub(super) fn install(app: AsyncApp, capture: WeakEntity<CaptureWindow>) -> Result<(), String> {
+pub(super) fn install(
+    app: AsyncApp,
+    capture: WeakEntity<CaptureWindow>,
+) -> Result<(), UsbWatcherError> {
     if unsafe { libc::pthread_main_np() } != 1 {
-        return Err("native USB watcher requires the main thread".into());
+        return Err(UsbWatcherError::RequiresMainThread);
     }
-    HOOK.with(|slot| -> Result<(), String> {
-        if slot.borrow().is_some() {
-            return Err("native USB watcher is already installed".into());
+    HOOK.with(|slot| -> Result<(), UsbWatcherError> {
+        let mut slot = match slot.try_borrow_mut() {
+            Ok(slot) => slot,
+            Err(_) => return Err(UsbWatcherError::StateUnavailable),
+        };
+        if slot.is_some() {
+            return Err(UsbWatcherError::AlreadyInstalled);
         }
-        *slot.borrow_mut() = Some(Hook { app, capture });
+        *slot = Some(Hook { app, capture });
         Ok(())
     })?;
     let status = unsafe { prophesee_appkit_install_usb_watcher(usb_event) };
@@ -90,15 +126,22 @@ pub(super) fn install(app: AsyncApp, capture: WeakEntity<CaptureWindow>) -> Resu
         return Ok(());
     }
     HOOK.with(|slot| {
-        slot.borrow_mut().take();
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            slot.take();
+        }
     });
     outcome
 }
 
 pub(super) fn remove() {
-    let _ = unsafe { prophesee_appkit_remove_usb_watcher() };
+    let status = unsafe { prophesee_appkit_remove_usb_watcher() };
+    if status != 0 && status != 1 {
+        eprintln!("native USB watcher could not be removed: status {status}");
+    }
     HOOK.with(|slot| {
-        slot.borrow_mut().take();
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            slot.take();
+        }
     });
 }
 
@@ -110,8 +153,10 @@ extern "C" fn usb_event(code: i32) {
         return;
     }
     let hook = HOOK.with(|slot| {
-        slot.borrow()
-            .as_ref()
+        let Ok(slot) = slot.try_borrow() else {
+            return None;
+        };
+        slot.as_ref()
             .map(|hook| (hook.app.clone(), hook.capture.clone()))
     });
     let Some((app, capture)) = hook else {
@@ -179,7 +224,9 @@ mod tests {
             UsbWatcherInstall::from_code(9),
             UsbWatcherInstall::Unknown(9)
         );
-        assert_eq!(UsbWatcherInstall::Installed.into_result(), Ok(()));
+        UsbWatcherInstall::Installed
+            .into_result()
+            .expect("installed watcher succeeds");
         for (status, message) in [
             (
                 UsbWatcherInstall::AlreadyInstalled,
@@ -202,7 +249,8 @@ mod tests {
                 "native USB watcher could not install: status 9",
             ),
         ] {
-            assert_eq!(status.into_result(), Err(message.to_owned()));
+            let error = status.into_result().expect_err("watcher install must fail");
+            assert_eq!(error.to_string(), message);
         }
     }
 }

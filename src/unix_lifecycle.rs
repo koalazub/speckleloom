@@ -189,7 +189,10 @@ impl Event {
         if self.filter() != EventFilter::Signal {
             return None;
         }
-        let number = i32::try_from(self.ident()).ok()?;
+        let number = match i32::try_from(self.ident()) {
+            Ok(number) => number,
+            Err(_) => return None,
+        };
         signals::Signal::from_number(number)
     }
 }
@@ -282,11 +285,12 @@ impl Kqueue {
             )
         })?;
         let deadline = match timeout {
-            Some(value) => Some(
-                Instant::now()
-                    .checked_add(value)
-                    .ok_or_else(|| invalid_timeout(()))?,
-            ),
+            Some(value) => Some(Instant::now().checked_add(value).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "descriptor wait timeout overflows the instant range",
+                )
+            })?),
             None => None,
         };
         loop {
@@ -333,10 +337,10 @@ impl Kqueue {
     }
 }
 
-fn invalid_identifier<E>(_error: E) -> io::Error {
+fn invalid_identifier(error: impl fmt::Display) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "kqueue identifier is out of range",
+        format!("kqueue identifier is out of range: {error}"),
     )
 }
 
@@ -344,10 +348,10 @@ pub(crate) fn descriptor_ident(fd: RawFd) -> io::Result<usize> {
     usize::try_from(fd).map_err(invalid_identifier)
 }
 
-fn invalid_timeout<E>(_error: E) -> io::Error {
+fn invalid_timeout(error: impl fmt::Display) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "descriptor wait timeout is out of range",
+        format!("descriptor wait timeout is out of range: {error}"),
     )
 }
 
@@ -445,8 +449,9 @@ pub(crate) fn pipe_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     if unsafe { libc::pipe(descriptors.as_mut_ptr()) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
-    let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+    let [reader_fd, writer_fd] = descriptors;
+    let reader = unsafe { OwnedFd::from_raw_fd(reader_fd) };
+    let writer = unsafe { OwnedFd::from_raw_fd(writer_fd) };
     Ok((reader, writer))
 }
 
@@ -479,10 +484,10 @@ impl ProcessGroupId {
     }
 }
 
-fn invalid_process_id<E>(_error: E) -> io::Error {
+fn invalid_process_id(error: impl fmt::Display) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "process identifier is out of range",
+        format!("process identifier is out of range: {error}"),
     )
 }
 
@@ -741,25 +746,25 @@ mod tests {
 
     #[test]
     fn close_on_exec_mode_is_an_explicit_typed_control() {
-        let mut file = tempfile::tempfile().unwrap();
+        let mut file = tempfile::tempfile().expect("unix lifecycle test operation");
         let descriptor = file.as_raw_fd();
-        set_cloexec(descriptor, CloseOnExec::Enabled).unwrap();
+        set_cloexec(descriptor, CloseOnExec::Enabled).expect("unix lifecycle test operation");
         let enabled = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
         assert_ne!(enabled & libc::FD_CLOEXEC, 0);
-        set_cloexec(descriptor, CloseOnExec::Disabled).unwrap();
+        set_cloexec(descriptor, CloseOnExec::Disabled).expect("unix lifecycle test operation");
         let disabled = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
         assert_eq!(disabled & libc::FD_CLOEXEC, 0);
-        file.write_all(b"fixture").unwrap();
+        file.write_all(b"fixture").expect("unix lifecycle test operation");
     }
 
     #[test]
     fn kqueue_wait_reports_zero_events_only_after_its_timeout_expires() {
-        let queue = Kqueue::new().unwrap();
+        let queue = Kqueue::new().expect("unix lifecycle test operation");
         let mut events = [Event::empty(); 2];
         let started = Instant::now();
         let count = queue
             .wait(&mut events, Some(Duration::from_millis(20)))
-            .unwrap();
+            .expect("unix lifecycle test operation");
         assert_eq!(count, 0);
         assert!(started.elapsed() >= Duration::from_millis(10));
         let mut child = Command::new("/bin/sleep")
@@ -768,7 +773,7 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap();
+            .expect("unix lifecycle test operation");
         queue
             .register(
                 Event::process(
@@ -776,14 +781,17 @@ mod tests {
                     EventFlags::ADD | EventFlags::ONESHOT,
                     EventFflags::EXIT,
                 )
-                .unwrap(),
+                .expect("unix lifecycle test operation"),
             )
-            .unwrap();
+            .expect("unix lifecycle test operation");
         let count = queue.wait(&mut events, Some(Duration::from_secs(2)));
-        let _ = child.wait();
-        let count = count.unwrap();
+        child.wait().expect("reap kqueue test child");
+        let count = count.expect("wait for child exit event");
         assert!(count >= 1);
-        assert_eq!(events[0].ident(), usize::try_from(child.id()).unwrap());
+        assert_eq!(
+            events.first().expect("child exit event").ident(),
+            usize::try_from(child.id()).expect("child identifier fits usize")
+        );
         assert_eq!(events[0].filter(), EventFilter::Proc);
     }
 
@@ -795,7 +803,7 @@ mod tests {
             EventFlags::ADD | EventFlags::ENABLE | EventFlags::CLEAR,
             EventFflags::WRITE | EventFflags::EXTEND | EventFflags::ATTRIB,
         )
-        .unwrap();
+        .expect("unix lifecycle test operation");
         assert_eq!(event.ident(), 7);
         assert_eq!(event.filter(), EventFilter::Vnode);
         assert!(event.flags().contains(EventFlags::ADD));
@@ -813,27 +821,27 @@ mod tests {
 
     #[test]
     fn nonblocking_descriptor_helpers_preserve_mode_and_transfer_bytes() {
-        let (reader, writer) = super::pipe_pair().unwrap();
-        set_nonblocking(reader.as_raw_fd(), NonBlocking::Enabled).unwrap();
-        set_nonblocking(writer.as_raw_fd(), NonBlocking::Enabled).unwrap();
+        let (reader, writer) = super::pipe_pair().expect("unix lifecycle test operation");
+        set_nonblocking(reader.as_raw_fd(), NonBlocking::Enabled).expect("unix lifecycle test operation");
+        set_nonblocking(writer.as_raw_fd(), NonBlocking::Enabled).expect("unix lifecycle test operation");
         let mut buffer = [0_u8; 1];
         let empty = read_descriptor(reader.as_raw_fd(), &mut buffer).unwrap_err();
         assert_eq!(empty.kind(), std::io::ErrorKind::WouldBlock);
-        set_nonblocking(reader.as_raw_fd(), NonBlocking::Disabled).unwrap();
-        set_nonblocking(writer.as_raw_fd(), NonBlocking::Disabled).unwrap();
-        assert_eq!(write_descriptor(writer.as_raw_fd(), b"x").unwrap(), 1);
-        assert_eq!(read_descriptor(reader.as_raw_fd(), &mut buffer).unwrap(), 1);
+        set_nonblocking(reader.as_raw_fd(), NonBlocking::Disabled).expect("unix lifecycle test operation");
+        set_nonblocking(writer.as_raw_fd(), NonBlocking::Disabled).expect("unix lifecycle test operation");
+        assert_eq!(write_descriptor(writer.as_raw_fd(), b"x").expect("unix lifecycle test operation"), 1);
+        assert_eq!(read_descriptor(reader.as_raw_fd(), &mut buffer).expect("unix lifecycle test operation"), 1);
         assert_eq!(buffer, [b'x']);
-        assert_eq!(write_descriptor(writer.as_raw_fd(), b"").unwrap(), 0);
+        assert_eq!(write_descriptor(writer.as_raw_fd(), b"").expect("unix lifecycle test operation"), 0);
     }
 
     #[test]
     fn typed_signal_set_tracks_configured_signals() {
         let mut set = super::signals::SignalSet::empty();
-        assert!(!set.contains(super::signals::Signal::Interrupt).unwrap());
-        set.add(super::signals::Signal::Interrupt).unwrap();
-        assert!(set.contains(super::signals::Signal::Interrupt).unwrap());
-        assert!(!set.contains(super::signals::Signal::User1).unwrap());
+        assert!(!set.contains(super::signals::Signal::Interrupt).expect("unix lifecycle test operation"));
+        set.add(super::signals::Signal::Interrupt).expect("unix lifecycle test operation");
+        assert!(set.contains(super::signals::Signal::Interrupt).expect("unix lifecycle test operation"));
+        assert!(!set.contains(super::signals::Signal::User1).expect("unix lifecycle test operation"));
         assert_eq!(
             super::signals::Signal::from_number(libc::SIGUSR1),
             Some(super::signals::Signal::User1)

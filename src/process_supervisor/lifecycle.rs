@@ -181,7 +181,10 @@ impl Supervisor {
         &self,
         state: ConfigurationState,
     ) -> Result<(), String> {
-        let mut snapshot = self.inner.lock().map_err(|_| "snapshot mutex poisoned")?;
+        let mut snapshot = self
+            .inner
+            .lock()
+            .map_err(|error| format!("snapshot state lock is unavailable: {error}"))?;
         accept_configuration_state(&mut snapshot, state)?;
         drop(snapshot);
         self.notifications.notify();
@@ -434,13 +437,13 @@ impl Supervisor {
         let sender = self
             .control
             .lock()
-            .map_err(|_| "capture control is busy".to_owned())?
+            .map_err(|error| format!("capture control is unavailable: {error}"))?
             .clone()
             .ok_or_else(|| "capture is not active".to_owned())?;
         let mut active = self
             .inner
             .lock()
-            .map_err(|_| "capture state is unavailable".to_owned())?;
+            .map_err(|error| format!("capture state is unavailable: {error}"))?;
         if active.pending_configuration_request.is_some()
             || active.configuration_state.as_ref() != Some(current)
             || active.source != snapshot.source
@@ -474,8 +477,9 @@ impl Supervisor {
             && let Some(cancellation) = active
                 .hot_pixel
                 .cancel(HotPixelBaselineCancellationReason::CameraReopen)
+            && let Err(error) = issue_hot_pixel_stop(&sender, cancellation.generation)
         {
-            let _ = issue_hot_pixel_stop(&sender, cancellation.generation);
+            eprintln!("hot-pixel baseline cancellation could not be sent: {error}");
         }
         if let Some(record) = calibration_record {
             active.hot_pixel_calibration.begin_application(record);
@@ -536,13 +540,16 @@ impl Supervisor {
         let guard = self
             .control
             .lock()
-            .map_err(|_| "capture control is busy".to_owned())?;
+            .map_err(|error| format!("capture control is unavailable: {error}"))?;
         let sender = guard
             .as_ref()
             .ok_or_else(|| "capture is not active".to_owned())?;
         sender
             .try_send(Control::Command(kind, path, accumulation_ms))
-            .map_err(|_| "capture command queue is full".to_owned())?;
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "capture command queue is full".to_owned(),
+                mpsc::TrySendError::Disconnected(_) => "capture control is disconnected".to_owned(),
+            })?;
         self.signal_worker(WakeReason::Control);
         Ok(())
     }
@@ -559,7 +566,10 @@ impl Supervisor {
 
     pub fn update_recording_context(&self, context: RecordingContext) -> Result<(), String> {
         context.validate()?;
-        let mut snapshot = self.inner.lock().map_err(|_| "snapshot mutex poisoned")?;
+        let mut snapshot = self
+            .inner
+            .lock()
+            .map_err(|error| format!("snapshot state lock is unavailable: {error}"))?;
         if snapshot.recording_context_locked
             || (matches!(snapshot.phase, Phase::Running | Phase::Stopping)
                 && recording_locked(&snapshot))
@@ -608,7 +618,7 @@ impl Supervisor {
             &self
                 .inner
                 .lock()
-                .map_err(|_| "snapshot mutex poisoned")?
+                .map_err(|error| format!("snapshot state lock is unavailable: {error}"))?
                 .clone(),
         )?;
         if self.bench_displays_required() {
@@ -652,7 +662,10 @@ impl Supervisor {
                 &bench,
             )?;
         }
-        let mut snapshot = self.inner.lock().map_err(|_| "snapshot mutex poisoned")?;
+        let mut snapshot = self
+            .inner
+            .lock()
+            .map_err(|error| format!("snapshot state lock is unavailable: {error}"))?;
         validate_recording_start_snapshot(&snapshot)?;
         if expected_context.is_some_and(|context| snapshot.recording_context != *context) {
             return Err(
@@ -675,7 +688,7 @@ impl Supervisor {
         let sender = self
             .control
             .lock()
-            .map_err(|_| "capture control is busy")?
+            .map_err(|error| format!("capture control is unavailable: {error}"))?
             .clone()
             .ok_or("capture is not active")?;
         sender

@@ -80,7 +80,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     cx: &mut gpui::TestAppContext,
 ) {
     cx.executor().allow_parking();
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("source default test operation");
     let path = directory.path().join("preferences.conf");
     let stored = settings::Settings::default()
         .changed(settings::SettingsChanges {
@@ -88,11 +88,11 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             voice_commands: Some(false),
             ..Default::default()
         })
-        .unwrap();
-    stored.save_to(&path).unwrap();
+        .expect("source default test operation");
+    stored.save_to(&path).expect("source default test operation");
     let stored = settings::Settings::load_outcome_from(&path)
-        .unwrap()
-        .unwrap();
+        .expect("source default test operation")
+        .expect("source default test operation");
     let preferences = Arc::new(Mutex::new(stored));
     let window_preferences = preferences.clone();
     let supervisor = Supervisor::new();
@@ -103,7 +103,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
         let replay_analysis = cx.new(replay_analysis_ui::ReplayAnalysisPanel::new);
         let telemetry = cx.new(|cx| telemetry_ui::TelemetryPanel::new(window, cx));
         let selected_source =
-            source_from_default(window_preferences.lock().unwrap().default_source());
+            source_from_default(window_preferences.lock().expect("source default test operation").default_source());
         CaptureWindow {
             status: "Default source fixture".into(),
             focus_handle,
@@ -218,13 +218,13 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
         Source::Synthetic
     );
     assert_eq!(
-        preferences.lock().unwrap().default_source(),
+        preferences.lock().expect("source default test operation").default_source(),
         settings::DefaultSource::Replay
     );
     assert_eq!(
         settings::Settings::load_outcome_from(&path)
-            .unwrap()
-            .unwrap()
+            .expect("source default test operation")
+            .expect("source default test operation")
             .default_source(),
         settings::DefaultSource::Replay
     );
@@ -252,7 +252,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
                 },
                 cx,
             )
-            .unwrap()
+            .expect("source default test operation")
     });
     window_cx.run_until_parked();
     let export_directory = capture.read_with(window_cx, |view, cx| {
@@ -264,7 +264,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     });
     assert_eq!(export_directory, destination);
     let export_path =
-        native_event_job::export_output_path(Path::new("source.mcap"), &export_directory).unwrap();
+        native_event_job::export_output_path(Path::new("source.mcap"), &export_directory).expect("source default test operation");
     assert_eq!(export_path.parent(), Some(destination.as_path()));
     capture.update(window_cx, |view, cx| {
         view.replay_selection_generation = 9;
