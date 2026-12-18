@@ -2,7 +2,6 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
-    mem,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     thread,
@@ -14,6 +13,11 @@ use mcap::{
     Summary, parse_record,
     records::{ChunkIndex, MessageIndexEntry, Record, op},
 };
+use native_replay::replay_index_codec::{
+    REPLAY_INDEX_ACTIVITY_BUCKET_US as ACTIVITY_BUCKET_US, ReplayIndexCodecError,
+    ReplayIndexEntry as IndexEntry, ReplayIndexHeaderFields, encode_replay_index_activity_bins,
+    encode_replay_index_channel, validate_replay_index_bytes,
+};
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
 use crate::checked_mmap::{CheckedMmapError, map_file};
@@ -22,6 +26,13 @@ use native_stream_types::mcap_contract::{
     EVENT_CHANNEL, FRAME_CHANNEL, PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
 };
 use native_stream_types::{SensorGeometry, UINT16_SENSOR_BOUNDS};
+
+pub use native_replay::replay_index_codec::{
+    REPLAY_INDEX_ACTIVITY_BINS, REPLAY_INDEX_ACTIVITY_BYTES, REPLAY_INDEX_CHANNEL_BYTES,
+    REPLAY_INDEX_ENTRY_BYTES, REPLAY_INDEX_HEADER_BYTES, REPLAY_INDEX_MAGIC, REPLAY_INDEX_VERSION,
+    ReplayIndexHeader, ReplayIndexSummary as ReplayIndexFileSummary,
+};
+pub use crate::rrd_output::{RrdOutput, RrdOutputError};
 
 const EVENT_TOPIC: &str = EVENT_CHANNEL.topic;
 const TRIGGER_TOPIC: &str = TRIGGER_CHANNEL.topic;
@@ -33,23 +44,8 @@ const DATA_END_RECORD_LEN: u64 = 13;
 const CRC_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const CRC_SELF_CHECK_BYTES: usize = 64 * 1024 * 1024;
 const RECORD_HEADER_BYTES: usize = 9;
-const INDEX_MAGIC: [u8; 8] = *b"PCAPRIDX";
-const INDEX_VERSION: u32 = 3;
-const INDEX_HEADER_BYTES: usize = 140;
-const INDEX_ENTRY_BYTES: usize = 51;
-const INDEX_CHANNEL_BYTES: usize = 10;
-const ACTIVITY_BIN_COUNT: usize = 256;
-const ACTIVITY_BUCKET_US: u64 = 10_000;
 const MAX_ACTIVITY_BUCKETS: usize = 1_000_000;
 const MIN_MCAP_BYTES: usize = 8 + 20;
-pub const REPLAY_INDEX_MAGIC: [u8; 8] = INDEX_MAGIC;
-pub const REPLAY_INDEX_VERSION: u32 = INDEX_VERSION;
-pub const REPLAY_INDEX_HEADER_BYTES: usize = INDEX_HEADER_BYTES;
-pub const REPLAY_INDEX_ENTRY_BYTES: usize = INDEX_ENTRY_BYTES;
-pub const REPLAY_INDEX_CHANNEL_BYTES: usize = INDEX_CHANNEL_BYTES;
-pub const REPLAY_INDEX_ACTIVITY_BINS: usize = ACTIVITY_BIN_COUNT;
-pub const REPLAY_INDEX_ACTIVITY_BYTES: usize = ACTIVITY_BIN_COUNT * 2 * mem::size_of::<u64>();
-pub use crate::rrd_output::{RrdOutput, RrdOutputError};
 
 fn u16_at(data: &[u8], offset: usize, label: &str) -> Result<u16, String> {
     data.get(offset..offset + 2)
@@ -218,6 +214,50 @@ impl From<std::num::TryFromIntError> for ReplayIndexError {
     }
 }
 
+impl From<ReplayIndexCodecError> for ReplayIndexError {
+    fn from(error: ReplayIndexCodecError) -> Self {
+        match error {
+            ReplayIndexCodecError::TruncatedHeader { bytes, minimum } => {
+                Self::TruncatedHeader { bytes, minimum }
+            }
+            ReplayIndexCodecError::InvalidMagic => Self::InvalidMagic,
+            ReplayIndexCodecError::UnsupportedVersion { actual } => {
+                Self::UnsupportedVersion { actual }
+            }
+            ReplayIndexCodecError::InvalidHeaderLength { actual, expected } => {
+                Self::InvalidHeaderLength { actual, expected }
+            }
+            ReplayIndexCodecError::IntegerConversion { source } => {
+                Self::IntegerConversion { source }
+            }
+            ReplayIndexCodecError::SectionLengthOverflow => Self::SectionLengthOverflow,
+            ReplayIndexCodecError::EntriesLengthMismatch { expected, actual } => {
+                Self::EntriesLengthMismatch { expected, actual }
+            }
+            ReplayIndexCodecError::ChannelsLengthMismatch { expected, actual } => {
+                Self::ChannelsLengthMismatch { expected, actual }
+            }
+            ReplayIndexCodecError::ActivityLengthMismatch { expected, actual } => {
+                Self::ActivityLengthMismatch { expected, actual }
+            }
+            ReplayIndexCodecError::EntriesCrcMismatch {
+                declared,
+                calculated,
+            } => Self::EntriesCrcMismatch {
+                declared,
+                calculated,
+            },
+            ReplayIndexCodecError::ActivityCrcMismatch {
+                declared,
+                calculated,
+            } => Self::ActivityCrcMismatch {
+                declared,
+                calculated,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Geometry(SensorGeometry);
 
@@ -229,21 +269,6 @@ impl Geometry {
     fn height(self) -> u32 {
         self.0.height()
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IndexEntry {
-    sensor_start_us: u64,
-    sensor_end_us: u64,
-    log_time_ns: u64,
-    chunk_ordinal: u32,
-    message_ordinal: u32,
-    message_offset: u32,
-    sequence: u32,
-    channel_id: u16,
-    kind: u8,
-    on_count: u32,
-    off_count: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -748,200 +773,8 @@ fn aggregate_totals(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReplayIndexHeader {
-    pub version: u32,
-    pub header_bytes: u32,
-    pub source_size: u64,
-    pub source_mtime_ns: u64,
-    pub source_ctime_ns: u64,
-    pub source_device: u64,
-    pub source_inode: u64,
-    pub data_end_offset: u64,
-    pub declared_crc: u32,
-    pub calculated_crc: u32,
-    pub declared_crc_present: bool,
-    pub chunk_count: u32,
-    pub entry_count: u64,
-    pub message_count: u64,
-    pub event_count: u64,
-    pub trigger_count: u64,
-    pub sensor_start_us: u64,
-    pub sensor_end_us: u64,
-    pub channel_count: u32,
-    pub entries_crc: u32,
-    pub activity_crc: u32,
-}
-
-fn header_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
-}
-
-fn header_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-        bytes[offset + 4],
-        bytes[offset + 5],
-        bytes[offset + 6],
-        bytes[offset + 7],
-    ])
-}
-
-impl ReplayIndexHeader {
-    pub fn encode(&self) -> [u8; INDEX_HEADER_BYTES] {
-        let mut bytes = Vec::with_capacity(INDEX_HEADER_BYTES);
-        bytes.extend_from_slice(&INDEX_MAGIC);
-        bytes.extend_from_slice(&self.version.to_le_bytes());
-        bytes.extend_from_slice(&self.header_bytes.to_le_bytes());
-        bytes.extend_from_slice(&self.source_size.to_le_bytes());
-        bytes.extend_from_slice(&self.source_mtime_ns.to_le_bytes());
-        bytes.extend_from_slice(&self.source_ctime_ns.to_le_bytes());
-        bytes.extend_from_slice(&self.source_device.to_le_bytes());
-        bytes.extend_from_slice(&self.source_inode.to_le_bytes());
-        bytes.extend_from_slice(&self.data_end_offset.to_le_bytes());
-        bytes.extend_from_slice(&self.declared_crc.to_le_bytes());
-        bytes.extend_from_slice(&self.calculated_crc.to_le_bytes());
-        bytes.extend_from_slice(&u32::from(self.declared_crc_present).to_le_bytes());
-        bytes.extend_from_slice(&self.chunk_count.to_le_bytes());
-        bytes.extend_from_slice(&self.entry_count.to_le_bytes());
-        bytes.extend_from_slice(&self.message_count.to_le_bytes());
-        bytes.extend_from_slice(&self.event_count.to_le_bytes());
-        bytes.extend_from_slice(&self.trigger_count.to_le_bytes());
-        bytes.extend_from_slice(&self.sensor_start_us.to_le_bytes());
-        bytes.extend_from_slice(&self.sensor_end_us.to_le_bytes());
-        bytes.extend_from_slice(&self.channel_count.to_le_bytes());
-        bytes.extend_from_slice(&self.entries_crc.to_le_bytes());
-        bytes.extend_from_slice(&self.activity_crc.to_le_bytes());
-        let mut header = [0u8; INDEX_HEADER_BYTES];
-        header.copy_from_slice(&bytes);
-        header
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, ReplayIndexError> {
-        if bytes.len() < 8 {
-            return Err(ReplayIndexError::TruncatedHeader {
-                bytes: bytes.len(),
-                minimum: INDEX_HEADER_BYTES,
-            });
-        }
-        if bytes[..8] != INDEX_MAGIC[..] {
-            return Err(ReplayIndexError::InvalidMagic);
-        }
-        if bytes.len() < INDEX_HEADER_BYTES {
-            return Err(ReplayIndexError::TruncatedHeader {
-                bytes: bytes.len(),
-                minimum: INDEX_HEADER_BYTES,
-            });
-        }
-        let version = header_u32(bytes, 8);
-        if version != INDEX_VERSION {
-            return Err(ReplayIndexError::UnsupportedVersion { actual: version });
-        }
-        let header_bytes = header_u32(bytes, 12);
-        if header_bytes as usize != INDEX_HEADER_BYTES {
-            return Err(ReplayIndexError::InvalidHeaderLength {
-                actual: header_bytes,
-                expected: INDEX_HEADER_BYTES,
-            });
-        }
-        Ok(Self {
-            version,
-            header_bytes,
-            source_size: header_u64(bytes, 16),
-            source_mtime_ns: header_u64(bytes, 24),
-            source_ctime_ns: header_u64(bytes, 32),
-            source_device: header_u64(bytes, 40),
-            source_inode: header_u64(bytes, 48),
-            data_end_offset: header_u64(bytes, 56),
-            declared_crc: header_u32(bytes, 64),
-            calculated_crc: header_u32(bytes, 68),
-            declared_crc_present: header_u32(bytes, 72) != 0,
-            chunk_count: header_u32(bytes, 76),
-            entry_count: header_u64(bytes, 80),
-            message_count: header_u64(bytes, 88),
-            event_count: header_u64(bytes, 96),
-            trigger_count: header_u64(bytes, 104),
-            sensor_start_us: header_u64(bytes, 112),
-            sensor_end_us: header_u64(bytes, 120),
-            channel_count: header_u32(bytes, 128),
-            entries_crc: header_u32(bytes, 132),
-            activity_crc: header_u32(bytes, 136),
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReplayIndexFileSummary {
-    pub header: ReplayIndexHeader,
-    pub file_bytes: u64,
-}
-
 pub fn inspect_replay_index(bytes: &[u8]) -> Result<ReplayIndexFileSummary, ReplayIndexError> {
-    let header = ReplayIndexHeader::decode(bytes)?;
-    let entry_count = usize::try_from(header.entry_count)
-        .map_err(|source| ReplayIndexError::IntegerConversion { source })?;
-    let entries_len = entry_count
-        .checked_mul(INDEX_ENTRY_BYTES)
-        .ok_or(ReplayIndexError::SectionLengthOverflow)?;
-    let channel_count = usize::try_from(header.channel_count)
-        .map_err(|source| ReplayIndexError::IntegerConversion { source })?;
-    let channels_len = channel_count
-        .checked_mul(INDEX_CHANNEL_BYTES)
-        .ok_or(ReplayIndexError::SectionLengthOverflow)?;
-    let entries_start = INDEX_HEADER_BYTES;
-    let entries_end = entries_start
-        .checked_add(entries_len)
-        .ok_or(ReplayIndexError::SectionLengthOverflow)?;
-    let channels_end = entries_end
-        .checked_add(channels_len)
-        .ok_or(ReplayIndexError::SectionLengthOverflow)?;
-    let activity_end = channels_end
-        .checked_add(REPLAY_INDEX_ACTIVITY_BYTES)
-        .ok_or(ReplayIndexError::SectionLengthOverflow)?;
-    if bytes.len() < entries_end {
-        return Err(ReplayIndexError::EntriesLengthMismatch {
-            expected: entries_len,
-            actual: bytes.len().saturating_sub(entries_start),
-        });
-    }
-    if bytes.len() < channels_end {
-        return Err(ReplayIndexError::ChannelsLengthMismatch {
-            expected: channels_len,
-            actual: bytes.len().saturating_sub(entries_end),
-        });
-    }
-    if bytes.len() != activity_end {
-        return Err(ReplayIndexError::ActivityLengthMismatch {
-            expected: REPLAY_INDEX_ACTIVITY_BYTES,
-            actual: bytes.len().saturating_sub(channels_end),
-        });
-    }
-    let entries_crc = crc32fast::hash(&bytes[entries_start..entries_end]);
-    if entries_crc != header.entries_crc {
-        return Err(ReplayIndexError::EntriesCrcMismatch {
-            declared: header.entries_crc,
-            calculated: entries_crc,
-        });
-    }
-    let activity_crc = crc32fast::hash(&bytes[channels_end..activity_end]);
-    if activity_crc != header.activity_crc {
-        return Err(ReplayIndexError::ActivityCrcMismatch {
-            declared: header.activity_crc,
-            calculated: activity_crc,
-        });
-    }
-    Ok(ReplayIndexFileSummary {
-        header,
-        file_bytes: bytes.len() as u64,
-    })
+    validate_replay_index_bytes(bytes).map_err(ReplayIndexError::from)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1037,64 +870,47 @@ fn write_index_file(
         .iter()
         .map(|chunk| chunk.entries.len())
         .sum::<usize>();
-    let mut entries = Vec::with_capacity(entry_count * INDEX_ENTRY_BYTES);
+    let mut entries = Vec::with_capacity(entry_count * REPLAY_INDEX_ENTRY_BYTES);
     for chunk in index.chunks {
         for entry in &chunk.entries {
-            entries.extend_from_slice(&entry.sensor_start_us.to_le_bytes());
-            entries.extend_from_slice(&entry.sensor_end_us.to_le_bytes());
-            entries.extend_from_slice(&entry.log_time_ns.to_le_bytes());
-            entries.extend_from_slice(&entry.chunk_ordinal.to_le_bytes());
-            entries.extend_from_slice(&entry.message_ordinal.to_le_bytes());
-            entries.extend_from_slice(&entry.message_offset.to_le_bytes());
-            entries.extend_from_slice(&entry.sequence.to_le_bytes());
-            entries.extend_from_slice(&entry.channel_id.to_le_bytes());
-            entries.push(entry.kind);
-            entries.extend_from_slice(&entry.on_count.to_le_bytes());
-            entries.extend_from_slice(&entry.off_count.to_le_bytes());
+            entry.encode_into(&mut entries);
         }
     }
-    if entries.len() != entry_count * INDEX_ENTRY_BYTES {
+    if entries.len() != entry_count * REPLAY_INDEX_ENTRY_BYTES {
         return Err("replay index entry size disagrees with its count".into());
     }
-    let entries_crc = crc32fast::hash(&entries);
-    let (activity_on, activity_off) =
-        activity_bins(index.activity, index.sensor_start_us, index.sensor_end_us);
-    let mut activity = Vec::with_capacity(ACTIVITY_BIN_COUNT * 2 * mem::size_of::<u64>());
-    for value in activity_on {
-        activity.extend_from_slice(&value.to_le_bytes());
-    }
-    for value in activity_off {
-        activity.extend_from_slice(&value.to_le_bytes());
-    }
-    let activity_crc = crc32fast::hash(&activity);
-    let header = ReplayIndexHeader {
-        version: INDEX_VERSION,
-        header_bytes: INDEX_HEADER_BYTES as u32,
-        source_size: index.source.size,
-        source_mtime_ns: index.source.mtime_ns,
-        source_ctime_ns: index.source.ctime_ns,
-        source_device: index.source.dev,
-        source_inode: index.source.ino,
-        data_end_offset: index.data_end_offset,
-        declared_crc: index.declared_crc,
-        calculated_crc: index.calculated_crc,
-        declared_crc_present: index.declared_crc_present,
-        chunk_count: index.chunks.len() as u32,
-        entry_count: entry_count as u64,
-        message_count: index.message_count,
-        event_count: index.event_count,
-        trigger_count: index.trigger_count,
-        sensor_start_us: index.sensor_start_us,
-        sensor_end_us: index.sensor_end_us,
-        channel_count: index.channel_messages.len() as u32,
-        entries_crc,
-        activity_crc,
-    }
+    let activity = encode_replay_index_activity_bins(
+        index.activity,
+        index.sensor_start_us,
+        index.sensor_end_us,
+    );
+    let header = ReplayIndexHeader::from_fields(
+        ReplayIndexHeaderFields {
+            source_size: index.source.size,
+            source_mtime_ns: index.source.mtime_ns,
+            source_ctime_ns: index.source.ctime_ns,
+            source_device: index.source.dev,
+            source_inode: index.source.ino,
+            data_end_offset: index.data_end_offset,
+            declared_crc: index.declared_crc,
+            calculated_crc: index.calculated_crc,
+            declared_crc_present: index.declared_crc_present,
+            chunk_count: index.chunks.len() as u32,
+            entry_count: entry_count as u64,
+            message_count: index.message_count,
+            event_count: index.event_count,
+            trigger_count: index.trigger_count,
+            sensor_start_us: index.sensor_start_us,
+            sensor_end_us: index.sensor_end_us,
+            channel_count: index.channel_messages.len() as u32,
+        },
+        &entries,
+        &activity,
+    )
     .encode();
-    let mut channels = Vec::with_capacity(index.channel_messages.len() * INDEX_CHANNEL_BYTES);
+    let mut channels = Vec::with_capacity(index.channel_messages.len() * REPLAY_INDEX_CHANNEL_BYTES);
     for (channel_id, count) in index.channel_messages {
-        channels.extend_from_slice(&channel_id.to_le_bytes());
-        channels.extend_from_slice(&count.to_le_bytes());
+        channels.extend_from_slice(&encode_replay_index_channel(*channel_id, *count));
     }
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -1135,28 +951,6 @@ fn write_index_file(
         return Err(cleanup_failed_output(output, error));
     }
     Ok(())
-}
-
-fn activity_bins(
-    activity: &BTreeMap<u64, (u64, u64)>,
-    sensor_start_us: u64,
-    sensor_end_us: u64,
-) -> ([u64; ACTIVITY_BIN_COUNT], [u64; ACTIVITY_BIN_COUNT]) {
-    let mut on = [0_u64; ACTIVITY_BIN_COUNT];
-    let mut off = [0_u64; ACTIVITY_BIN_COUNT];
-    let span = sensor_end_us
-        .saturating_sub(sensor_start_us)
-        .saturating_add(1)
-        .max(1);
-    for (&bucket, &(bucket_on, bucket_off)) in activity {
-        let timestamp = bucket.saturating_mul(ACTIVITY_BUCKET_US);
-        let offset = timestamp.saturating_sub(sensor_start_us) as u128;
-        let index = ((offset * ACTIVITY_BIN_COUNT as u128) / span as u128) as usize;
-        let index = index.min(ACTIVITY_BIN_COUNT - 1);
-        on[index] = on[index].saturating_add(bucket_on);
-        off[index] = off[index].saturating_add(bucket_off);
-    }
-    (on, off)
 }
 
 fn channel_slot(topic: &str) -> Option<usize> {
@@ -1742,8 +1536,11 @@ fn buffered_crc(
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIVITY_BIN_COUNT, IndexFile, ReplayIndexError, activity_bins, cleanup_failed_output,
-        inspect_replay_index, source_identity, write_index_file,
+        IndexFile, ReplayIndexError, cleanup_failed_output, inspect_replay_index, source_identity,
+        write_index_file,
+    };
+    use native_replay::replay_index_codec::{
+        REPLAY_INDEX_ACTIVITY_BINS as ACTIVITY_BIN_COUNT, activity_bins,
     };
     use std::collections::BTreeMap;
     use std::fs;
