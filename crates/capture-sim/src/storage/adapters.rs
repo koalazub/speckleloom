@@ -1745,7 +1745,7 @@ pub fn read_piezo_spool(vfs: &Vfs, path: &VfsPath) -> Result<PiezoSpoolSummary, 
     let mut records = 0_u64;
     let mut payload_bytes = 0_u64;
     while offset < bytes.len() {
-        let length = read_u32_le(&bytes, offset).ok_or_else(|| {
+        let length = read_u32_le(bytes, offset).ok_or_else(|| {
             violation_error(
                 FinalizationStage::ValidateArtifact,
                 ArtifactViolation::PiezoSpoolTruncatedHeader { offset },

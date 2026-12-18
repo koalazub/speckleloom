@@ -73,11 +73,10 @@ fn main() -> ExitCode {
 
 fn run_cli() -> Result<u8, CliError> {
     let arguments: Vec<String> = env::args().skip(1).collect();
-    let Some(command) = arguments.first().map(String::as_str) else {
+    let Some((command, command_arguments)) = arguments.split_first() else {
         return Err(CliError::Usage(usage().to_owned()));
     };
-    let command_arguments = &arguments[1..];
-    match command {
+    match command.as_str() {
         "run" => run_command(command_arguments, false),
         "replay" => run_command(command_arguments, true),
         "validate-plan" => validate_plan_command(command_arguments),
@@ -214,7 +213,10 @@ fn parse_run_arguments(arguments: &[String], replay: bool) -> Result<RunArgument
     };
     let mut index = 0;
     while index < arguments.len() {
-        let flag = arguments[index].as_str();
+        let flag = arguments
+            .get(index)
+            .map(String::as_str)
+            .ok_or_else(|| CliError::Usage("argument index out of range".to_owned()))?;
         match flag {
             "--seed" => {
                 let raw = next_arg(arguments, &mut index, flag)?;
@@ -428,7 +430,10 @@ fn validate_plan_command(arguments: &[String]) -> Result<u8, CliError> {
     let mut plan_json: Option<String> = None;
     let mut index = 0;
     while index < arguments.len() {
-        let flag = arguments[index].as_str();
+        let flag = arguments
+            .get(index)
+            .map(String::as_str)
+            .ok_or_else(|| CliError::Usage("argument index out of range".to_owned()))?;
         match flag {
             "--scenario" => {
                 let raw = next_arg(arguments, &mut index, flag)?;
