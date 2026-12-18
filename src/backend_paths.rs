@@ -108,7 +108,8 @@ mod tests {
 
     #[test]
     fn relocated_bundle_event_cli_sibling_follows_application_executable() {
-        let executable = Path::new("/Applications/Moved Capture.app/Contents/MacOS/prophesee-capture");
+        let executable =
+            Path::new("/Applications/Moved Capture.app/Contents/MacOS/prophesee-capture");
         assert_eq!(
             resolve_sidecar(
                 Some(executable),

@@ -42,7 +42,10 @@ mod tests {
     #[test]
     fn header_usb_constants_match_platform_helper_contract() {
         let cases = [
-            ("PROPHESEE_APPKIT_USB_INSTALL_INSTALLED", USB_INSTALL_INSTALLED),
+            (
+                "PROPHESEE_APPKIT_USB_INSTALL_INSTALLED",
+                USB_INSTALL_INSTALLED,
+            ),
             (
                 "PROPHESEE_APPKIT_USB_INSTALL_ALREADY_INSTALLED",
                 USB_INSTALL_ALREADY_INSTALLED,

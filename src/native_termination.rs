@@ -671,12 +671,16 @@ impl ShutdownCoordinator {
         );
         let state = std::mem::replace(&mut self.machine, ShutdownMachine::Idle);
         self.machine = match (state, matches_generation) {
-            (ShutdownMachine::Waiting { request, subscription }, true) => {
-                ShutdownMachine::AwaitingDeferred {
+            (
+                ShutdownMachine::Waiting {
                     request,
                     subscription,
-                }
-            }
+                },
+                true,
+            ) => ShutdownMachine::AwaitingDeferred {
+                request,
+                subscription,
+            },
             (other, _) => other,
         };
     }
@@ -720,12 +724,16 @@ impl ShutdownCoordinator {
         );
         let state = std::mem::replace(&mut self.machine, ShutdownMachine::Idle);
         self.machine = match (state, matches_generation) {
-            (ShutdownMachine::AwaitingDeferred { request, subscription }, true) => {
-                ShutdownMachine::Waiting {
+            (
+                ShutdownMachine::AwaitingDeferred {
                     request,
                     subscription,
-                }
-            }
+                },
+                true,
+            ) => ShutdownMachine::Waiting {
+                request,
+                subscription,
+            },
             (other, _) => other,
         };
     }
@@ -1285,9 +1293,9 @@ mod tests {
             intent: ShutdownIntent::QuitApplication,
         };
         assert!(
-            diagnostic
-                .to_string()
-                .contains("Native Quit cancelled: owned cleanup did not finish within its deadline")
+            diagnostic.to_string().contains(
+                "Native Quit cancelled: owned cleanup did not finish within its deadline"
+            )
         );
         let capture = ShutdownDiagnostic::CaptureFailure {
             intent: ShutdownIntent::CloseWindow,
@@ -1328,9 +1336,7 @@ mod tests {
                 job,
             },
         );
-        let diagnostics = cleanup
-            .lock_coordinator()
-            .diagnostics();
+        let diagnostics = cleanup.lock_coordinator().diagnostics();
         assert!(
             diagnostics.contains(&ShutdownDiagnostic::CleanupIncomplete {
                 intent: ShutdownIntent::QuitApplication,

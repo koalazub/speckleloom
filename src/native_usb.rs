@@ -137,12 +137,12 @@ struct WatcherState {
 static WATCHER: Mutex<WatcherState> = Mutex::new(WatcherState { installed: None });
 
 fn lock_watcher() -> Result<MutexGuard<'static, WatcherState>, UsbWatcherError> {
-    WATCHER.lock().map_err(|_| UsbWatcherError::StateUnavailable)
+    WATCHER
+        .lock()
+        .map_err(|_| UsbWatcherError::StateUnavailable)
 }
 
-pub fn install(
-    callback: impl Fn(UsbEvent) + Send + Sync + 'static,
-) -> Result<(), UsbWatcherError> {
+pub fn install(callback: impl Fn(UsbEvent) + Send + Sync + 'static) -> Result<(), UsbWatcherError> {
     if unsafe { libc::pthread_main_np() } != 1 {
         return Err(UsbWatcherError::RequiresMainThread);
     }
@@ -165,7 +165,9 @@ pub fn install(
             state.installed = None;
         }
         Err(error) => {
-            eprintln!("native USB watcher state could not be cleared after install failure: {error}");
+            eprintln!(
+                "native USB watcher state could not be cleared after install failure: {error}"
+            );
         }
     }
     outcome
@@ -208,9 +210,7 @@ extern "C" fn usb_event(code: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        UsbEvent, UsbWatcherError, UsbWatcherInstall, UsbWatcherRemove, usb_contract,
-    };
+    use super::{UsbEvent, UsbWatcherError, UsbWatcherInstall, UsbWatcherRemove, usb_contract};
 
     #[test]
     fn bridge_codes_map_to_typed_usb_events_and_install_states() {
@@ -222,14 +222,8 @@ mod tests {
             UsbEvent::from_code(usb_contract::USB_EVENT_DETACHED),
             Some(UsbEvent::Detached)
         );
-        assert_eq!(
-            UsbEvent::Attached as i32,
-            usb_contract::USB_EVENT_ATTACHED
-        );
-        assert_eq!(
-            UsbEvent::Detached as i32,
-            usb_contract::USB_EVENT_DETACHED
-        );
+        assert_eq!(UsbEvent::Attached as i32, usb_contract::USB_EVENT_ATTACHED);
+        assert_eq!(UsbEvent::Detached as i32, usb_contract::USB_EVENT_DETACHED);
         assert_eq!(UsbEvent::from_code(0), None);
         assert_eq!(UsbEvent::from_code(3), None);
 
@@ -262,10 +256,7 @@ mod tests {
             UsbWatcherInstall::Unknown(9)
         );
         for (code, expected) in [
-            (
-                usb_contract::USB_REMOVE_REMOVED,
-                UsbWatcherRemove::Removed,
-            ),
+            (usb_contract::USB_REMOVE_REMOVED, UsbWatcherRemove::Removed),
             (
                 usb_contract::USB_REMOVE_NO_WATCHER,
                 UsbWatcherRemove::NoWatcher,
@@ -277,10 +268,7 @@ mod tests {
         ] {
             assert_eq!(UsbWatcherRemove::from_code(code), expected);
         }
-        assert_eq!(
-            UsbWatcherRemove::from_code(9),
-            UsbWatcherRemove::Unknown(9)
-        );
+        assert_eq!(UsbWatcherRemove::from_code(9), UsbWatcherRemove::Unknown(9));
         assert_eq!(UsbWatcherInstall::Installed.into_result(), Ok(()));
         for (status, message) in [
             (
