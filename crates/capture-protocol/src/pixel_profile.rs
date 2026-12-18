@@ -1,8 +1,12 @@
-use std::time::Duration;
+use std::{
+    num::TryFromIntError,
+    time::Duration,
+};
 
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 use native_stream_types::{
-    HotPixelDetectionProfile, HotPixelProfile, PixelMaskEncoding, PixelMaskProfile,
+    HotPixelDetectionProfile, HotPixelDetectionProfileError, HotPixelProfile, PixelMaskEncoding,
+    PixelMaskProfile, PixelMaskProfileError,
 };
 
 use crate::{UnknownWireEnum, wire};
@@ -38,20 +42,45 @@ impl HotPixelProfileState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PixelProfileError {
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PixelProfileError {
+    #[error("pixel mask and detection profiles must be paired")]
     UnpairedProfiles,
+    #[error("unknown pixel-mask support: {0}")]
     UnknownSupport(UnknownWireEnum),
+    #[error("unknown pixel-mask encoding: {0}")]
     UnknownEncoding(UnknownWireEnum),
+    #[error("pixel-mask index offset must be zero for this encoding")]
     UnexpectedIndexOffset,
+    #[error("pixel-mask support disagrees with its encoding")]
     SupportEncodingMismatch,
-    InvalidMaskProfile,
-    InvalidDetectionProfile,
-    EntryCountOverflow,
-    WordCountOverflow,
-    CandidateLimitOverflow,
-    BaselineWindowOverflow,
+    #[error("invalid pixel-mask profile: {0}")]
+    InvalidMaskProfile(#[from] PixelMaskProfileError),
+    #[error("invalid hot-pixel detection profile: {0}")]
+    InvalidDetectionProfile(#[from] HotPixelDetectionProfileError),
+    #[error("pixel-mask entry count exceeds usize: {source}")]
+    EntryCountOverflow {
+        #[source]
+        source: TryFromIntError,
+    },
+    #[error("pixel-mask word count exceeds usize: {source}")]
+    WordCountOverflow {
+        #[source]
+        source: TryFromIntError,
+    },
+    #[error("hot-pixel candidate limit exceeds usize: {source}")]
+    CandidateLimitOverflow {
+        #[source]
+        source: TryFromIntError,
+    },
+    #[error("hot-pixel baseline window exceeds uint64 microseconds: {source}")]
+    BaselineWindowOverflow {
+        #[source]
+        source: TryFromIntError,
+    },
+    #[error("legacy hot-pixel profile cannot be encoded")]
     LegacyStateCannotBeEncoded,
+    #[error("unsupported hot-pixel mask state cannot be encoded")]
     UnsupportedMaskState,
 }
 
@@ -93,10 +122,10 @@ pub(crate) fn decode_profile_state(
         sensor_width: mask.width(),
         sensor_height: mask.height(),
         maximum_entries: usize::try_from(mask.maximum_entries())
-            .map_err(|_| PixelProfileError::EntryCountOverflow)?,
+            .map_err(|source| PixelProfileError::EntryCountOverflow { source })?,
         code_bits: mask.code_bits(),
         word_count: usize::try_from(mask.word_count())
-            .map_err(|_| PixelProfileError::WordCountOverflow)?,
+            .map_err(|source| PixelProfileError::WordCountOverflow { source })?,
         word_bits: mask.word_bits(),
         encoding,
     };
@@ -113,16 +142,12 @@ pub(crate) fn decode_profile_state(
         median_multiplier: detection.median_multiplier(),
         minimum_events: detection.minimum_events(),
         candidate_limit: usize::try_from(detection.candidate_limit())
-            .map_err(|_| PixelProfileError::CandidateLimitOverflow)?,
+            .map_err(|source| PixelProfileError::CandidateLimitOverflow { source })?,
         baseline_window: Duration::from_micros(detection.baseline_window_us()),
     };
-    detection_profile
-        .validate()
-        .map_err(|_| PixelProfileError::InvalidDetectionProfile)?;
+    detection_profile.validate()?;
     if supported {
-        mask_profile
-            .validate()
-            .map_err(|_| PixelProfileError::InvalidMaskProfile)?;
+        mask_profile.validate()?;
         Ok(HotPixelProfileState::Active(HotPixelProfile {
             mask: mask_profile,
             detection: detection_profile,
@@ -156,14 +181,8 @@ pub(crate) fn validate_profile_state(
         HotPixelProfileState::Legacy if allow_legacy => Ok(()),
         HotPixelProfileState::Legacy => Err(PixelProfileError::LegacyStateCannotBeEncoded),
         HotPixelProfileState::Active(profile) => {
-            profile
-                .mask
-                .validate()
-                .map_err(|_| PixelProfileError::InvalidMaskProfile)?;
-            profile
-                .detection
-                .validate()
-                .map_err(|_| PixelProfileError::InvalidDetectionProfile)?;
+            profile.mask.validate()?;
+            profile.detection.validate()?;
             Ok(())
         }
         HotPixelProfileState::Unsupported { mask, detection } => {
@@ -172,9 +191,7 @@ pub(crate) fn validate_profile_state(
             {
                 return Err(PixelProfileError::UnsupportedMaskState);
             }
-            detection
-                .validate()
-                .map_err(|_| PixelProfileError::InvalidDetectionProfile)?;
+            detection.validate()?;
             Ok(())
         }
     }
@@ -191,9 +208,9 @@ fn build_mask_profile<'a>(
     profile: PixelMaskProfile,
 ) -> Result<WIPOffset<wire::PixelMaskProfile<'a>>, PixelProfileError> {
     let maximum_entries = u32::try_from(profile.maximum_entries)
-        .map_err(|_| PixelProfileError::EntryCountOverflow)?;
-    let word_count =
-        u32::try_from(profile.word_count).map_err(|_| PixelProfileError::WordCountOverflow)?;
+        .map_err(|source| PixelProfileError::EntryCountOverflow { source })?;
+    let word_count = u32::try_from(profile.word_count)
+        .map_err(|source| PixelProfileError::WordCountOverflow { source })?;
     let (encoding, index_offset) = encoding_kind(profile.encoding);
     let support = match profile.support() {
         native_stream_types::PixelMaskSupport::Supported => wire::PixelMaskSupport::Supported,
@@ -219,16 +236,14 @@ fn build_detection_profile<'a>(
     builder: &mut FlatBufferBuilder<'a>,
     profile: HotPixelDetectionProfile,
 ) -> Result<WIPOffset<wire::HotPixelDetectionProfile<'a>>, PixelProfileError> {
-    profile
-        .validate()
-        .map_err(|_| PixelProfileError::InvalidDetectionProfile)?;
+    profile.validate()?;
     let baseline_window_us = u64::try_from(profile.baseline_window.as_micros())
-        .map_err(|_| PixelProfileError::BaselineWindowOverflow)?;
+        .map_err(|source| PixelProfileError::BaselineWindowOverflow { source })?;
     if baseline_window_us == 0 {
-        return Err(PixelProfileError::InvalidDetectionProfile);
+        return Err(HotPixelDetectionProfileError::BaselineWindow.into());
     }
     let candidate_limit = u32::try_from(profile.candidate_limit)
-        .map_err(|_| PixelProfileError::CandidateLimitOverflow)?;
+        .map_err(|source| PixelProfileError::CandidateLimitOverflow { source })?;
     Ok(wire::HotPixelDetectionProfile::create(
         builder,
         &wire::HotPixelDetectionProfileArgs {
@@ -262,13 +277,19 @@ pub(crate) fn build_profile_tables<'a>(
     ))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PixelMaskEntryError {
+    #[error("pixel mask has {actual} words, expected {expected}")]
     WordCount { expected: usize, actual: usize },
+    #[error("pixel mask support is unsupported")]
     UnsupportedSupport,
-    InvalidProfile,
+    #[error("pixel mask profile is invalid: {0}")]
+    InvalidProfile(#[source] PixelMaskProfileError),
+    #[error("pixel mask entry at slot {slot} is unreadable")]
     UnreadableEntry { slot: usize },
+    #[error("pixel mask entry at slot {slot} encodes {code} outside sensor geometry")]
     EntryBeyondGeometry { slot: usize, code: u64 },
+    #[error("bitmap pixel mask tail slot {slot} is occupied")]
     BitmapTailOccupied { slot: usize },
 }
 
@@ -285,8 +306,9 @@ pub(crate) fn validate_mask_entries(
     if !profile.support().is_supported() {
         return Err(PixelMaskEntryError::UnsupportedSupport);
     }
-    let Ok(geometry) = profile.sensor_geometry() else {
-        return Err(PixelMaskEntryError::InvalidProfile);
+    let geometry = match profile.sensor_geometry() {
+        Ok(geometry) => geometry,
+        Err(source) => return Err(PixelMaskEntryError::InvalidProfile(source)),
     };
     let pixels = geometry.pixel_count();
     for slot in 0..profile.maximum_entries {

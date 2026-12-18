@@ -23,6 +23,42 @@ const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
 const REPEATS: usize = 3;
 
+fn invalid_data(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
+
+fn read_array<const N: usize>(
+    data: &[u8],
+    offset: usize,
+) -> Result<[u8; N], Box<dyn std::error::Error>> {
+    let end = offset
+        .checked_add(N)
+        .ok_or_else(|| invalid_data("payload offset arithmetic overflow"))?;
+    let bytes = data
+        .get(offset..end)
+        .ok_or_else(|| invalid_data(format!("payload is truncated at byte offset {offset}")))?;
+    let array = <[u8; N]>::try_from(bytes)?;
+    Ok(array)
+}
+
+fn read_le_u32(data: &[u8], offset: usize) -> Result<u32, Box<dyn std::error::Error>> {
+    Ok(u32::from_le_bytes(read_array::<4>(data, offset)?))
+}
+
+fn payload_header<'a>(
+    data: &'a [u8],
+    magic: &[u8; 4],
+) -> Result<(usize, &'a [u8]), Box<dyn std::error::Error>> {
+    let Some(rest) = data.strip_prefix(magic.as_slice()) else {
+        return Err(invalid_data(format!("payload does not begin with {magic:?}")).into());
+    };
+    let count = usize::try_from(read_le_u32(rest, 0)?)?;
+    let body = rest
+        .get(4..)
+        .ok_or_else(|| invalid_data("payload is missing its four-byte record count"))?;
+    Ok((count, body))
+}
+
 struct Fingerprint(u64);
 
 impl Fingerprint {
@@ -76,7 +112,7 @@ struct Fixture {
     batch_vector_capacity_bytes: usize,
 }
 
-fn fixture(counts: &[usize]) -> Fixture {
+fn fixture(counts: &[usize]) -> Result<Fixture, Box<dyn std::error::Error>> {
     let mut event_count = 0;
     let mut batches = Vec::with_capacity(counts.len());
     let mut triggers = Vec::with_capacity(counts.len() * 2);
@@ -88,14 +124,20 @@ fn fixture(counts: &[usize]) -> Fixture {
         let events: Vec<_> = (event_count..event_count + count as u64)
             .map(event)
             .collect();
+        let Some(first_event) = events.first() else {
+            return Err(invalid_data("fixture batch has no first event").into());
+        };
+        let Some(last_event) = events.last() else {
+            return Err(invalid_data("fixture batch has no last event").into());
+        };
         let edges = vec![
             NativeTrigger {
-                t_us: events[0].t_us,
+                t_us: first_event.t_us,
                 id: (index % 256) as u8,
                 rising: true,
             },
             NativeTrigger {
-                t_us: events.last().unwrap().t_us + 1,
+                t_us: last_event.t_us + 1,
                 id: (index % 256) as u8,
                 rising: false,
             },
@@ -108,8 +150,12 @@ fn fixture(counts: &[usize]) -> Fixture {
         }
         triggers.extend_from_slice(&edges);
         event_count += count as u64;
+        let sensor_clock_us = edges
+            .last()
+            .ok_or_else(|| invalid_data("fixture batch is missing its trailing trigger edge"))?
+            .t_us;
         let batch = Arc::new(NativeBatch {
-            sensor_clock_us: edges.last().unwrap().t_us,
+            sensor_clock_us,
             events,
             triggers: edges,
             received_at: Instant::now(),
@@ -118,7 +164,7 @@ fn fixture(counts: &[usize]) -> Fixture {
         batch_retained_bytes += batch.retained_bytes() + 2 * size_of::<usize>();
         batches.push(batch);
     }
-    Fixture {
+    Ok(Fixture {
         event_count,
         event_fingerprint: event_fingerprint.hex(),
         trigger_fingerprint: trigger_fingerprint.hex(),
@@ -126,7 +172,7 @@ fn fixture(counts: &[usize]) -> Fixture {
         batch_vector_capacity_bytes: batches.capacity() * size_of::<Arc<NativeBatch>>(),
         batches,
         triggers,
-    }
+    })
 }
 
 struct Readback {
@@ -140,8 +186,11 @@ struct Readback {
     rate_rows: usize,
 }
 
-fn readback(path: &Path, expected_triggers: &[NativeTrigger]) -> Readback {
-    let mut file = File::open(path).unwrap();
+fn readback(
+    path: &Path,
+    expected_triggers: &[NativeTrigger],
+) -> Result<Readback, Box<dyn std::error::Error>> {
+    let mut file = File::open(path)?;
     let mut reader = LinearReader::new_with_options(
         LinearReaderOptions::default()
             .with_record_length_limit(8 * 1024 * 1024)
@@ -163,80 +212,162 @@ fn readback(path: &Path, expected_triggers: &[NativeTrigger]) -> Readback {
     let mut actual_rates = Vec::new();
     let mut rate_metadata_verified = false;
     while let Some(next) = reader.next_event() {
-        match next.expect("MCAP chunk, data-section and summary CRC validation") {
+        match next? {
             LinearReadEvent::ReadRequest(length) => {
                 let buffer = reader.insert(length);
-                let count = file.read(buffer).unwrap();
-                file_fingerprint.update(&buffer[..count]);
+                let count = file.read(buffer)?;
+                let read_bytes = buffer
+                    .get(..count)
+                    .ok_or_else(|| invalid_data("read count exceeds MCAP reader buffer"))?;
+                file_fingerprint.update(read_bytes);
                 raw_file_bytes += count as u64;
                 reader.notify_read(count);
             }
             LinearReadEvent::Record { opcode, data } => {
-                match mcap::parse_record(opcode, data)
-                    .expect("MCAP record and attachment CRC validation")
-                {
+                match mcap::parse_record(opcode, data)? {
                     Record::Channel(channel) => {
                         channels.insert(channel.id, channel.topic);
                     }
                     Record::Message { header, data } => {
-                        let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-                        match channels[&header.channel_id].as_str() {
+                        let data: &[u8] = data.as_ref();
+                        let topic = channels.get(&header.channel_id).ok_or_else(|| {
+                            invalid_data(format!(
+                                "missing channel topic for channel {}",
+                                header.channel_id
+                            ))
+                        })?;
+                        match topic.as_str() {
                             "/events" => {
-                                assert_eq!(&data[..4], b"EVB1");
-                                assert_eq!(data.len(), 16 + count * 10);
-                                let base = u64::from_le_bytes(data[8..16].try_into().unwrap());
-                                for record in data[16..].as_chunks::<10>().0 {
-                                    assert!(record[8] <= 1);
-                                    assert_eq!(record[9], 0);
+                                let (count, body) = payload_header(data, b"EVB1")?;
+                                let Some((base_bytes, records_data)) =
+                                    body.split_first_chunk::<8>()
+                                else {
+                                    return Err(invalid_data(
+                                        "event payload is missing its eight-byte base timestamp",
+                                    )
+                                    .into());
+                                };
+                                let base = u64::from_le_bytes(*base_bytes);
+                                let (records, remainder) = records_data.as_chunks::<10>();
+                                if !remainder.is_empty() || records.len() != count {
+                                    return Err(invalid_data(format!(
+                                        "event payload expected {count} ten-byte records, found {} records and {} trailing bytes",
+                                        records.len(),
+                                        remainder.len()
+                                    ))
+                                    .into());
+                                }
+                                for record in records {
+                                    let [
+                                        delta0,
+                                        delta1,
+                                        delta2,
+                                        delta3,
+                                        x0,
+                                        x1,
+                                        y0,
+                                        y1,
+                                        on,
+                                        reserved,
+                                    ] = *record;
+                                    assert!(on <= 1);
+                                    assert_eq!(reserved, 0);
                                     let actual = NativeEvent {
                                         t_us: base
-                                            + u64::from(u32::from_le_bytes(
-                                                record[..4].try_into().unwrap(),
-                                            )),
-                                        x: u16::from_le_bytes(record[4..6].try_into().unwrap()),
-                                        y: u16::from_le_bytes(record[6..8].try_into().unwrap()),
-                                        on: record[8] == 1,
+                                            + u64::from(u32::from_le_bytes([
+                                                delta0, delta1, delta2, delta3,
+                                            ])),
+                                        x: u16::from_le_bytes([x0, x1]),
+                                        y: u16::from_le_bytes([y0, y1]),
+                                        on: on == 1,
                                     };
                                     assert_eq!(actual, event(event_count));
-                                    expected_rates.entry(actual.t_us / 10_000).or_default()
-                                        [usize::from(!actual.on)] += 1;
+                                    let [on_count, off_count, _rising_count] = expected_rates
+                                        .entry(actual.t_us / 10_000)
+                                        .or_default();
+                                    if actual.on {
+                                        *on_count += 1;
+                                    } else {
+                                        *off_count += 1;
+                                    }
                                     event_fingerprint.event(&actual);
                                     event_count += 1;
                                 }
                             }
                             "/triggers" => {
-                                assert_eq!(&data[..4], b"TRG1");
-                                assert_eq!(data.len(), 8 + count * 10);
-                                for record in data[8..].as_chunks::<10>().0 {
-                                    assert!(record[9] <= 1);
+                                let (count, body) = payload_header(data, b"TRG1")?;
+                                let (records, remainder) = body.as_chunks::<10>();
+                                if !remainder.is_empty() || records.len() != count {
+                                    return Err(invalid_data(format!(
+                                        "trigger payload expected {count} ten-byte records, found {} records and {} trailing bytes",
+                                        records.len(),
+                                        remainder.len()
+                                    ))
+                                    .into());
+                                }
+                                for record in records {
+                                    let [t0, t1, t2, t3, t4, t5, t6, t7, id, rising] = *record;
+                                    assert!(rising <= 1);
                                     let actual = NativeTrigger {
-                                        t_us: u64::from_le_bytes(record[..8].try_into().unwrap()),
-                                        id: record[8],
-                                        rising: record[9] == 1,
+                                        t_us: u64::from_le_bytes([t0, t1, t2, t3, t4, t5, t6, t7]),
+                                        id,
+                                        rising: rising == 1,
                                     };
-                                    assert_eq!(actual, expected_triggers[trigger_count]);
-                                    expected_rates.entry(actual.t_us / 10_000).or_default()[2] +=
-                                        u64::from(actual.rising);
+                                    let expected = expected_triggers.get(trigger_count).ok_or_else(|| {
+                                        invalid_data(format!(
+                                            "recorded trigger {trigger_count} exceeds expected trigger count {}",
+                                            expected_triggers.len()
+                                        ))
+                                    })?;
+                                    assert_eq!(&actual, expected);
+                                    let [_on_count, _off_count, rising_count] = expected_rates
+                                        .entry(actual.t_us / 10_000)
+                                        .or_default();
+                                    *rising_count += u64::from(actual.rising);
                                     trigger_fingerprint.trigger(&actual);
                                     trigger_count += 1;
                                 }
                             }
                             "/dsp/rates" => {
-                                assert_eq!(&data[..4], b"RTE1");
+                                let (count, body) = payload_header(data, b"RTE1")?;
                                 assert!((1..=4096).contains(&count));
-                                assert_eq!(data.len(), 8 + count * 24);
-                                for row in data[8..].as_chunks::<24>().0 {
-                                    let center = u64::from_le_bytes(row[..8].try_into().unwrap());
-                                    let values: Vec<_> = row[8..]
-                                        .as_chunks::<4>()
-                                        .0
-                                        .iter()
-                                        .map(|value| f32::from_le_bytes(*value))
-                                        .collect();
+                                let expected_bytes = count.checked_mul(24).ok_or_else(|| {
+                                    invalid_data("rate payload byte length overflows")
+                                })?;
+                                if body.len() != expected_bytes {
+                                    return Err(invalid_data(format!(
+                                        "rate payload expected {expected_bytes} row bytes, found {}",
+                                        body.len()
+                                    ))
+                                    .into());
+                                }
+                                let (rows, remainder) = body.as_chunks::<24>();
+                                if !remainder.is_empty() || rows.len() != count {
+                                    return Err(invalid_data(format!(
+                                        "rate payload expected {count} 24-byte rows, found {} rows and {} trailing bytes",
+                                        rows.len(),
+                                        remainder.len()
+                                    ))
+                                    .into());
+                                }
+                                for row in rows {
+                                    let row = row.as_slice();
+                                    let center = u64::from_le_bytes(read_array::<8>(row, 0)?);
+                                    let values = vec![
+                                        f32::from_le_bytes(read_array::<4>(row, 8)?),
+                                        f32::from_le_bytes(read_array::<4>(row, 12)?),
+                                        f32::from_le_bytes(read_array::<4>(row, 16)?),
+                                        f32::from_le_bytes(read_array::<4>(row, 20)?),
+                                    ];
                                     actual_rates.push((center, values));
                                 }
                             }
-                            topic => panic!("unexpected native sensor topic {topic}"),
+                            topic => {
+                                return Err(invalid_data(format!(
+                                    "unexpected native sensor topic {topic}"
+                                ))
+                                .into());
+                            }
                         }
                     }
                     Record::Attachment { crc, .. } => {
@@ -245,13 +376,40 @@ fn readback(path: &Path, expected_triggers: &[NativeTrigger]) -> Readback {
                     }
                     Record::DataEnd(end) => data_crc_present = end.data_section_crc != 0,
                     Record::Metadata(metadata) if metadata.name == "run_stats" => {
-                        assert_eq!(metadata.metadata["derived_rate_error"], "");
-                        assert_eq!(
-                            metadata.metadata["derived_rate_published_events"],
-                            event_count.to_string()
-                        );
-                        assert_eq!(metadata.metadata["derived_rate_skipped_events"], "0");
-                        assert_eq!(metadata.metadata["derived_rate_stranded_events"], "0");
+                        let derived_rate_error = metadata
+                            .metadata
+                            .get("derived_rate_error")
+                            .ok_or_else(|| {
+                                invalid_data("run_stats metadata is missing derived_rate_error")
+                            })?;
+                        assert_eq!(derived_rate_error, "");
+                        let published = metadata
+                            .metadata
+                            .get("derived_rate_published_events")
+                            .ok_or_else(|| {
+                                invalid_data(
+                                    "run_stats metadata is missing derived_rate_published_events",
+                                )
+                            })?;
+                        assert_eq!(published, &event_count.to_string());
+                        let skipped = metadata
+                            .metadata
+                            .get("derived_rate_skipped_events")
+                            .ok_or_else(|| {
+                                invalid_data(
+                                    "run_stats metadata is missing derived_rate_skipped_events",
+                                )
+                            })?;
+                        assert_eq!(skipped, "0");
+                        let stranded = metadata
+                            .metadata
+                            .get("derived_rate_stranded_events")
+                            .ok_or_else(|| {
+                                invalid_data(
+                                    "run_stats metadata is missing derived_rate_stranded_events",
+                                )
+                            })?;
+                        assert_eq!(stranded, "0");
                         rate_metadata_verified = true;
                     }
                     Record::Footer(footer) => summary_crc_present = footer.summary_crc != 0,
@@ -276,8 +434,8 @@ fn readback(path: &Path, expected_triggers: &[NativeTrigger]) -> Readback {
         );
     }
     assert_eq!(validated_attachment_count, 2);
-    assert_eq!(raw_file_bytes, fs::metadata(path).unwrap().len());
-    Readback {
+    assert_eq!(raw_file_bytes, fs::metadata(path)?.len());
+    Ok(Readback {
         events: event_count,
         triggers: trigger_count,
         raw_file_bytes,
@@ -286,7 +444,7 @@ fn readback(path: &Path, expected_triggers: &[NativeTrigger]) -> Readback {
         file_fingerprint: file_fingerprint.hex(),
         validated_attachment_count,
         rate_rows: actual_rates.len(),
-    }
+    })
 }
 
 fn json_text(value: &str) -> String {
@@ -317,14 +475,14 @@ fn json_object(fields: Vec<(&str, String)>) -> String {
     )
 }
 
-fn write_artifact(path: &Path, contents: &str) {
+fn write_artifact(path: &Path, contents: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)
-        .unwrap();
-    writeln!(file, "{contents}").unwrap();
-    file.sync_all().unwrap();
+        .open(path)?;
+    writeln!(file, "{contents}")?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn command_evidence(program: &str, arguments: &[&str]) -> String {
@@ -358,12 +516,20 @@ fn assert_budget(stats: &NativeRecordingStats) {
     assert!(stats.error.is_none());
 }
 
-fn measure(directory: &Path, workload: &str, counts: &[usize], repetition: usize) {
+fn measure(
+    directory: &Path,
+    workload: &str,
+    counts: &[usize],
+    repetition: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     let fixture_started = Instant::now();
-    let fixture = fixture(counts);
+    let fixture = fixture(counts)?;
     let fixture_generation_ns = fixture_started.elapsed().as_nanos();
     let name = format!("{workload}-{repetition}");
     let path = directory.join(format!("{name}.mcap"));
+    let output_path = path
+        .to_str()
+        .ok_or_else(|| invalid_data("recording output path is not valid UTF-8"))?;
     let device = NativeDeviceInfo {
         name: "synthetic-recorder-throughput-fixture".into(),
         serial: "no-camera-generated-event-stream".into(),
@@ -379,7 +545,7 @@ fn measure(directory: &Path, workload: &str, counts: &[usize], repetition: usize
     };
     let mut submit_ns = Vec::with_capacity(counts.len());
     let startup_started = Instant::now();
-    let mut recorder = NativeRecorder::start(&path, &device, Some(&configuration)).unwrap();
+    let mut recorder = NativeRecorder::start(&path, &device, Some(&configuration))?;
     let startup_ns = startup_started.elapsed().as_nanos();
     let initial = recorder.stats();
     assert_budget(&initial);
@@ -388,9 +554,7 @@ fn measure(directory: &Path, workload: &str, counts: &[usize], repetition: usize
     let admission_started = Instant::now();
     for batch in fixture.batches {
         let started = Instant::now();
-        recorder
-            .submit(batch)
-            .expect("bounded deterministic workload must fit recorder admission");
+        recorder.submit(batch)?;
         submit_ns.push(started.elapsed().as_nanos());
         let started = Instant::now();
         let stats = recorder.stats();
@@ -405,7 +569,7 @@ fn measure(directory: &Path, workload: &str, counts: &[usize], repetition: usize
     let finalize_ns = finalize_started.elapsed().as_nanos();
     let admission_to_finalized_ns = admission_started.elapsed().as_nanos();
     let startup_to_finalized_ns = startup_started.elapsed().as_nanos();
-    let receipt = finalization.result.unwrap();
+    let receipt = finalization.result?;
     let stats = finalization.stats;
     assert_budget(&stats);
     assert_eq!(stats.phase, NativeRecordingPhase::Completed);
@@ -413,7 +577,7 @@ fn measure(directory: &Path, workload: &str, counts: &[usize], repetition: usize
     assert_eq!(stats.queue_batches, 0);
     assert_eq!(receipt.events_written, fixture.event_count);
     assert_eq!(receipt.triggers_written, fixture.triggers.len() as u64);
-    assert_eq!(receipt.bytes_written, fs::metadata(&path).unwrap().len());
+    assert_eq!(receipt.bytes_written, fs::metadata(&path)?.len());
     assert!(!path.with_extension("mcap.incomplete").exists());
     assert!(!path.with_extension("mcap.incomplete.recovery").exists());
     let retained_upper_bound = stats.queue_high_water_bytes
@@ -423,7 +587,7 @@ fn measure(directory: &Path, workload: &str, counts: &[usize], repetition: usize
         + stats.external_reserve_bytes;
     assert!(retained_upper_bound <= MAX_NATIVE_RECORDING_BYTES);
     let readback_started = Instant::now();
-    let readback = readback(&path, &fixture.triggers);
+    let readback = readback(&path, &fixture.triggers)?;
     let readback_ns = readback_started.elapsed().as_nanos();
     assert_eq!(readback.events, fixture.event_count);
     assert_eq!(readback.triggers, fixture.triggers.len());
@@ -440,8 +604,29 @@ fn measure(directory: &Path, workload: &str, counts: &[usize], repetition: usize
             .join(",")
     );
     submit_ns.sort_unstable();
-    let percentile =
-        |percent: usize| submit_ns[(submit_ns.len() * percent).div_ceil(100).saturating_sub(1)];
+    let percentile = |percent: usize| -> Result<usize, Box<dyn std::error::Error>> {
+        let index = (submit_ns.len() * percent)
+            .div_ceil(100)
+            .saturating_sub(1);
+        let Some(value) = submit_ns.get(index).copied() else {
+            return Err(invalid_data("submit latency samples are empty").into());
+        };
+        Ok(value)
+    };
+    let submit_max_ns = submit_ns
+        .last()
+        .copied()
+        .ok_or_else(|| invalid_data("submit latency samples are empty"))?;
+    let minimum_batch_events = counts
+        .iter()
+        .copied()
+        .min()
+        .ok_or_else(|| invalid_data("workload batch counts are empty"))?;
+    let maximum_batch_events = counts
+        .iter()
+        .copied()
+        .max()
+        .ok_or_else(|| invalid_data("workload batch counts are empty"))?;
     let per_second =
         |amount: u64, elapsed: u128| (amount as f64 * 1e9 / elapsed as f64).to_string();
     let receipt_json = json_object(vec![
@@ -452,16 +637,10 @@ fn measure(directory: &Path, workload: &str, counts: &[usize], repetition: usize
         ("workload", json_text(workload)),
         ("repetition", repetition.to_string()),
         ("derived_rate_rows_verified", readback.rate_rows.to_string()),
-        ("output_path", json_text(path.to_str().unwrap())),
+        ("output_path", json_text(output_path)),
         ("batch_count", counts.len().to_string()),
-        (
-            "minimum_batch_events",
-            counts.iter().min().unwrap().to_string(),
-        ),
-        (
-            "maximum_batch_events",
-            counts.iter().max().unwrap().to_string(),
-        ),
+        ("minimum_batch_events", minimum_batch_events.to_string()),
+        ("maximum_batch_events", maximum_batch_events.to_string()),
         ("event_count", fixture.event_count.to_string()),
         ("trigger_count", fixture.triggers.len().to_string()),
         ("fixture_generation_ns", fixture_generation_ns.to_string()),
@@ -476,9 +655,9 @@ fn measure(directory: &Path, workload: &str, counts: &[usize], repetition: usize
         ("startup_ns", startup_ns.to_string()),
         ("admission_elapsed_ns", admission_ns.to_string()),
         ("submit_total_ns", submit_total_ns.to_string()),
-        ("submit_p50_ns", percentile(50).to_string()),
-        ("submit_p95_ns", percentile(95).to_string()),
-        ("submit_max_ns", submit_ns.last().unwrap().to_string()),
+        ("submit_p50_ns", percentile(50)?.to_string()),
+        ("submit_p95_ns", percentile(95)?.to_string()),
+        ("submit_max_ns", submit_max_ns.to_string()),
         ("submit_samples_ns", submit_samples),
         ("stats_sampling_ns", stats_sampling_ns.to_string()),
         ("finalization_drain_sync_close_ns", finalize_ns.to_string()),
@@ -593,26 +772,29 @@ fn measure(directory: &Path, workload: &str, counts: &[usize], repetition: usize
         ("writer_encode_compress_io_stage_split_ns", "null".into()),
         ("process_rss_bytes", "null".into()),
     ]);
-    write_artifact(&directory.join(format!("{name}.json")), &receipt_json);
+    write_artifact(&directory.join(format!("{name}.json")), &receipt_json)?;
     println!("NATIVE_RECORDER_THROUGHPUT {receipt_json}");
+    Ok(())
 }
 
 #[test]
-fn native_recording_software_throughput_retains_stage_costs_and_crc_readback() {
-    let temporary = tempfile::tempdir().unwrap();
-    let root = std::env::var_os("NATIVE_RECORDING_THROUGHPUT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| temporary.path().to_path_buf());
-    fs::create_dir_all(&root).unwrap();
-    let started_unix_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+fn native_recording_software_throughput_retains_stage_costs_and_crc_readback(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let root = match std::env::var_os("NATIVE_RECORDING_THROUGHPUT_DIR") {
+        Some(directory) => PathBuf::from(directory),
+        None => temporary.path().to_path_buf(),
+    };
+    fs::create_dir_all(&root)?;
+    let started_unix_ns = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let directory = root.join(format!(
         "native-recorder-throughput-{}-{started_unix_ns}",
         std::process::id()
     ));
-    fs::create_dir(&directory).unwrap();
+    fs::create_dir(&directory)?;
+    let directory_text = directory
+        .to_str()
+        .ok_or_else(|| invalid_data("throughput directory path is not valid UTF-8"))?;
     let manifest = json_object(vec![
         (
             "schema",
@@ -627,10 +809,7 @@ fn native_recording_software_throughput_retains_stage_costs_and_crc_readback() {
         ),
         (
             "logical_parallelism_available",
-            std::thread::available_parallelism()
-                .unwrap()
-                .get()
-                .to_string(),
+            std::thread::available_parallelism()?.get().to_string(),
         ),
         ("sensor_width", WIDTH.to_string()),
         ("sensor_height", HEIGHT.to_string()),
@@ -688,10 +867,10 @@ fn native_recording_software_throughput_retains_stage_costs_and_crc_readback() {
         ),
         (
             "filesystem",
-            command_evidence("df", &["-h", directory.to_str().unwrap()]),
+            command_evidence("df", &["-h", directory_text]),
         ),
     ]);
-    write_artifact(&directory.join("environment.json"), &manifest);
+    write_artifact(&directory.join("environment.json"), &manifest)?;
     let workloads = [
         ("tiny-4096-single-event-batches", vec![1; 4096]),
         (
@@ -705,15 +884,16 @@ fn native_recording_software_throughput_retains_stage_costs_and_crc_readback() {
     ];
     for (workload, counts) in workloads {
         for repetition in 0..REPEATS {
-            measure(&directory, workload, &counts, repetition);
+            measure(&directory, workload, &counts, repetition)?;
         }
     }
     write_artifact(
         &directory.join("completed.json"),
         "{\"all_workloads_passed\":true,\"recordings_verified\":12}",
-    );
+    )?;
     println!(
         "NATIVE_RECORDER_THROUGHPUT_ARTIFACTS {}",
         directory.display()
     );
+    Ok(())
 }

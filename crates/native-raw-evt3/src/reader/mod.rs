@@ -76,6 +76,12 @@ pub enum RecoveryIssue {
         index: usize,
         name: String,
     },
+    #[error("attachment at byte {offset_bytes} has a name that is not UTF-8: {source}")]
+    AttachmentUtf8 {
+        offset_bytes: u64,
+        #[source]
+        source: std::str::Utf8Error,
+    },
     #[error("{length_bytes} unexpected bytes follow the completion record at byte {offset_bytes}")]
     TrailingData {
         offset_bytes: u64,
@@ -215,7 +221,7 @@ impl RecoveredRecording {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StreamIdentity {
     length: u64,
-    modified: Option<SystemTime>,
+    modified: SystemTime,
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -226,10 +232,10 @@ struct StreamIdentity {
     changed_nanoseconds: i64,
 }
 
-fn stream_identity(metadata: &Metadata) -> StreamIdentity {
-    StreamIdentity {
+fn stream_identity(metadata: &Metadata) -> Result<StreamIdentity, RawEvt3Error> {
+    Ok(StreamIdentity {
         length: metadata.len(),
-        modified: metadata.modified().ok(),
+        modified: metadata.modified()?,
         #[cfg(unix)]
         device: metadata.dev(),
         #[cfg(unix)]
@@ -238,7 +244,7 @@ fn stream_identity(metadata: &Metadata) -> StreamIdentity {
         changed_seconds: metadata.ctime(),
         #[cfg(unix)]
         changed_nanoseconds: metadata.ctime_nsec(),
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -291,7 +297,7 @@ impl RawEvt3Stream {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)?;
         let metadata = file.metadata()?;
-        let identity = stream_identity(&metadata);
+        let identity = stream_identity(&metadata)?;
         let file_bytes = metadata.len();
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         let (header, manifest, mut offset) = read_header(&mut reader)?;
@@ -455,7 +461,7 @@ impl RawEvt3Stream {
 
     pub fn finish(self) -> Result<RawEvt3StreamSummary, RawEvt3Error> {
         let after = fs::metadata(&self.path)?;
-        if stream_identity(&after) != self.identity {
+        if stream_identity(&after)? != self.identity {
             return Err(RawEvt3Error::ChangedDuringRead);
         }
         let StreamState::Completed(completion) = self.state else {

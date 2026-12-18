@@ -144,26 +144,56 @@ impl NativeReplayReader {
     }
 
     pub fn poll_index(&mut self) -> bool {
-        let poll = self.index.poll();
+        let poll = match self.index.poll() {
+            Ok(poll) => poll,
+            Err(error) => {
+                let metrics = self.info.index_state.metrics().clone();
+                self.info.index_state = ReplayIndexState::Failed {
+                    metrics,
+                    failure: error.to_string(),
+                };
+                return true;
+            }
+        };
         let changed = poll.state != self.info.index_state;
         if let Some(mut catalog) = poll.catalog {
-            if catalog.sensor_start_us != self.info.sensor_start_us
+            let failure = if catalog.sensor_start_us != self.info.sensor_start_us
                 || catalog.sensor_end_us != self.info.sensor_end_us
             {
-                self.index.fail(format!(
+                Some(format!(
                     "sensor bounds changed during indexing: {}..={} became {}..={}",
                     self.info.sensor_start_us,
                     self.info.sensor_end_us,
                     catalog.sensor_start_us,
                     catalog.sensor_end_us
-                ));
+                ))
             } else if catalog.chunks.len() != self.catalog.chunks.len() {
-                self.index
-                    .fail("chunk count changed during indexing".to_owned());
+                Some("chunk count changed during indexing".to_owned())
             } else {
-                self.info.indexed_event_count = catalog.event_count.unwrap_or(0);
-                self.info.indexed_trigger_count = catalog.trigger_count.unwrap_or(0);
-                self.info.indexed_message_count = catalog.message_count.unwrap_or(0);
+                None
+            };
+            if let Some(message) = failure {
+                if let Err(error) = self.index.fail(message) {
+                    let metrics = self.info.index_state.metrics().clone();
+                    self.info.index_state = ReplayIndexState::Failed {
+                        metrics,
+                        failure: error.to_string(),
+                    };
+                    return true;
+                }
+            } else {
+                self.info.indexed_event_count = match catalog.event_count {
+                    Some(count) => count,
+                    None => 0,
+                };
+                self.info.indexed_trigger_count = match catalog.trigger_count {
+                    Some(count) => count,
+                    None => 0,
+                };
+                self.info.indexed_message_count = match catalog.message_count {
+                    Some(count) => count,
+                    None => 0,
+                };
                 self.info.seek_strategy = catalog.seek_strategy;
                 self.info.index_bytes = catalog.index_bytes;
                 self.info.sensor_bounds_complete = catalog.sensor_bounds_complete;
@@ -173,7 +203,16 @@ impl NativeReplayReader {
                 self.catalog = catalog;
             }
         }
-        self.info.index_state = self.index.state();
+        self.info.index_state = match self.index.state() {
+            Ok(state) => state,
+            Err(error) => {
+                let metrics = self.info.index_state.metrics().clone();
+                ReplayIndexState::Failed {
+                    metrics,
+                    failure: error.to_string(),
+                }
+            }
+        };
         if self.info.index_state.is_complete() && self.info.activity_on.is_empty() {
             self.info.activity_complete = false;
         }
@@ -184,9 +223,9 @@ impl NativeReplayReader {
         match std::mem::replace(&mut self.index_worker, IndexWorker::Completed) {
             IndexWorker::Background(handle) => {
                 if handle.join().is_err() {
-                    self.index.fail("replay index worker panicked".to_owned());
+                    self.index.fail("replay index worker panicked".to_owned())?;
                 }
-                self.index.wait();
+                self.index.wait()?;
             }
             IndexWorker::Inline(job) => {
                 index::run_inline(&self.index, *job);
@@ -267,7 +306,7 @@ impl NativeReplayReader {
             return ReplayStepTargets {
                 previous_us: lower
                     .checked_sub(1)
-                    .map(|index| self.catalog.sensor_end_by_order[index]),
+                    .and_then(|index| self.catalog.sensor_end_by_order.get(index).copied()),
                 next_us: self.catalog.sensor_end_by_order.get(upper).copied(),
             };
         }
@@ -366,11 +405,19 @@ impl NativeReplayReader {
                     }
                 };
                 if take_event {
-                    let event = active.events[active.event_cursor];
+                    let Some(event) = active.events.get(active.event_cursor).copied() else {
+                        return Err(NativeReplayError::InvalidSource(
+                            "replay event cursor is out of range".to_owned(),
+                        ));
+                    };
                     active.event_cursor += 1;
                     batch.events.push(event);
                 } else {
-                    let trigger = active.triggers[active.trigger_cursor];
+                    let Some(trigger) = active.triggers.get(active.trigger_cursor).copied() else {
+                        return Err(NativeReplayError::InvalidSource(
+                            "replay trigger cursor is out of range".to_owned(),
+                        ));
+                    };
                     active.trigger_cursor += 1;
                     batch.triggers.push(trigger);
                 }
@@ -431,7 +478,12 @@ impl NativeReplayReader {
             self.observe_retained_bytes();
             return Ok(false);
         }
-        batch.sensor_clock_us = last_sensor_us.unwrap_or(0);
+        let Some(sensor_clock_us) = last_sensor_us else {
+            return Err(NativeReplayError::InvalidSource(
+                "replay batch has no sensor timestamp".to_owned(),
+            ));
+        };
+        batch.sensor_clock_us = sensor_clock_us;
         batch.received_at = Instant::now();
         self.counters.batches = self.counters.batches.saturating_add(1);
         self.counters.events = self

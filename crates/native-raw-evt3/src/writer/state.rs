@@ -1,13 +1,14 @@
 use std::{
     collections::VecDeque,
     io,
-    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Condvar, Mutex, MutexGuard},
 };
 
+use crate::RawEvt3Error;
 use crate::format::{CompletionMarker, Crc32};
 use crate::writer::{
     HostReceipt, IncompleteReason, RawEvt3Outcome, RawEvt3PoolConfig as PoolConfig, RawEvt3Receipt,
-    RawEvt3WriterPhase, RawEvt3WriterStats,
+    RawEvt3WriterPhase, RawEvt3WriterStats, SinkError,
 };
 
 pub(super) struct Slot {
@@ -94,13 +95,7 @@ impl State {
             kind: error.kind(),
             message: error.to_string(),
         };
-        self.latch(IncompleteReason::SinkFailure {
-            operation: operation.to_owned(),
-            message: error.to_string(),
-        });
-        while let Some(index) = self.ready.pop_front() {
-            self.free.push_back(index);
-        }
+        self.latch_sink_failure(operation, error);
         self.phase = RawEvt3WriterPhase::Finished;
         let receipt = self.receipt_from_state();
         self.receipt = Some(receipt);
@@ -123,6 +118,7 @@ impl State {
         self.outcome = CompletionOutcome::Incomplete(IncompleteReason::SinkFailure {
             operation: operation.to_owned(),
             message: error.to_string(),
+            source: SinkError::from_io(error),
         });
         while let Some(index) = self.ready.pop_front() {
             self.free.push_back(index);
@@ -135,8 +131,10 @@ impl State {
         sequence: u64,
         receipt: HostReceipt,
         bytes: &[u8],
-    ) {
-        let slot = &mut self.slots[index];
+    ) -> Result<(), IncompleteReason> {
+        let Some(slot) = self.slots.get_mut(index) else {
+            return Err(IncompleteReason::WriterPanicked);
+        };
         slot.buffer.clear();
         slot.buffer.extend_from_slice(bytes);
         slot.sequence = sequence;
@@ -144,14 +142,19 @@ impl State {
         self.ready.push_back(index);
         self.accepted_blocks = self.accepted_blocks.saturating_add(1);
         self.last_receipt_monotonic_ns = Some(receipt.monotonic_ns);
+        Ok(())
     }
 
     pub(super) fn completion_marker(&self) -> CompletionMarker {
+        let completed_unix_ns = match self.completion_unix_ns {
+            Some(completed_unix_ns) => completed_unix_ns,
+            None => 0,
+        };
         CompletionMarker {
             block_count: self.written_blocks,
             payload_bytes: self.payload_bytes_written,
             payload_crc32: self.payload_crc.finish(),
-            completed_unix_ns: self.completion_unix_ns.unwrap_or_default(),
+            completed_unix_ns,
         }
     }
 
@@ -203,6 +206,21 @@ impl State {
     }
 }
 
-pub(super) fn lock_state(shared: &WriterShared) -> MutexGuard<'_, State> {
-    shared.state.lock().unwrap_or_else(PoisonError::into_inner)
+pub(super) fn lock_state(
+    shared: &WriterShared,
+) -> Result<MutexGuard<'_, State>, RawEvt3Error> {
+    match shared.state.lock() {
+        Ok(guard) => Ok(guard),
+        Err(_) => Err(RawEvt3Error::WriterPoisoned),
+    }
+}
+
+pub(super) fn wait_state<'a>(
+    shared: &'a WriterShared,
+    guard: MutexGuard<'a, State>,
+) -> Result<MutexGuard<'a, State>, RawEvt3Error> {
+    match shared.wake.wait(guard) {
+        Ok(guard) => Ok(guard),
+        Err(_) => Err(RawEvt3Error::WriterPoisoned),
+    }
 }

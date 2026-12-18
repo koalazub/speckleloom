@@ -15,9 +15,10 @@ pub use diagnostics::{
     DiagnosticsTicket, WakeCounters,
 };
 pub use export::{
-    ReplayClipMode, ReplayExportCompletion, ReplayExportLifecycle, ReplayExportRequest,
+    ReplayClipMode, ReplayExportChildError, ReplayExportCompletion, ReplayExportLifecycle,
+    ReplayExportRequest,
 };
-pub use filters::{FilterChange, FilterState};
+pub use filters::{FilterChange, FilterState, ReplayFilterError};
 pub use output::{OutputError, OutputLimits, OutputPacket, OutputPacketKind, OutputQueue};
 pub use preview::{PreviewRuntime, ReplayFrame, ReplayPreviewStats};
 pub use time::{ReplayTime, frame_interval, pacing_delay};
@@ -30,7 +31,7 @@ pub use wait::{
     synthetic_wait_plan,
 };
 pub use worker::{
-    ReplayBatch, ReplayBatchStep, ReplayControlAction, ReplayControlEvent, ReplayCore,
-    ReplayCoreInit, ReplayError, ReplayIndexPoll, ReplayPacingDecision, ReplayPort,
-    ReplayRelocationProbe,
+    ReplayBatch, ReplayBatchStep, ReplayCommandError, ReplayControlAction, ReplayControlEvent,
+    ReplayCore, ReplayCoreInit, ReplayError, ReplayIndexPoll, ReplayPacingDecision, ReplayPort,
+    ReplayPortCause, ReplayPortError, ReplayRelocationProbe,
 };

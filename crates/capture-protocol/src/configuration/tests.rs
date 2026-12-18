@@ -3,7 +3,7 @@ use crate::configuration::capabilities::{
     build_attribute, decode_capability_value, decode_capability_value_expected,
     validate_absent_bounds_tags,
 };
-use crate::pixel_profile::HotPixelProfileState;
+use crate::pixel_profile::{HotPixelProfileState, PixelProfileError};
 use crate::wire;
 use flatbuffers::FlatBufferBuilder;
 use native_stream_types::{EVK4_HOT_PIXEL_PROFILE, EVK4_PIXEL_MASK_PROFILE, PixelMaskProfile};
@@ -17,7 +17,7 @@ fn encode_capabilities_with_profiles(
         u32,
     )>,
     detection: Option<native_stream_types::HotPixelDetectionProfile>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ConfigurationError> {
     encode_capabilities_with_raw_profiles(
         descriptor,
         mask.map(|(profile, support, encoding, index_offset)| {
@@ -36,15 +36,14 @@ fn encode_capabilities_with_raw_profiles(
         u32,
     )>,
     detection: Option<native_stream_types::HotPixelDetectionProfile>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ConfigurationError> {
     let mut builder = FlatBufferBuilder::new();
     let driver_name = builder.create_string(&descriptor.driver_name);
     let driver_version = builder.create_string(&descriptor.driver_version);
-    let attributes = descriptor
-        .attributes
-        .iter()
-        .map(|attribute| build_attribute(&mut builder, attribute).unwrap())
-        .collect::<Vec<_>>();
+    let mut attributes = Vec::with_capacity(descriptor.attributes.len());
+    for attribute in &descriptor.attributes {
+        attributes.push(build_attribute(&mut builder, attribute)?);
+    }
     let attributes = builder.create_vector(&attributes);
     let features = descriptor
         .features
@@ -112,46 +111,53 @@ fn encode_capabilities_with_raw_profiles(
         },
     );
     builder.finish_size_prefixed(envelope, Some("PCAP"));
-    builder.finished_data().to_vec()
+    Ok(builder.finished_data().to_vec())
 }
 
 #[test]
-fn evk4_capabilities_carry_the_named_hot_pixel_profile() {
-    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+fn evk4_capabilities_carry_the_named_hot_pixel_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     assert_eq!(
         descriptor.hot_pixel_profile,
         HotPixelProfileState::Active(EVK4_HOT_PIXEL_PROFILE)
     );
-    let packet = encode_device_capabilities(&descriptor).unwrap();
-    assert_eq!(decode_device_capabilities(&packet).unwrap(), descriptor);
+    let packet = encode_device_capabilities(&descriptor)?;
+    assert_eq!(decode_device_capabilities(&packet)?, descriptor);
+    Ok(())
 }
 
 #[test]
-fn evk3_capabilities_carry_an_explicit_unsupported_mask_profile() {
-    let descriptor = evk3_hd_device_capabilities(NATIVE_DRIVER_VERSION).unwrap();
+fn evk3_capabilities_carry_an_explicit_unsupported_mask_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    let descriptor = evk3_hd_device_capabilities(NATIVE_DRIVER_VERSION)?;
     assert!(matches!(
         descriptor.hot_pixel_profile,
         HotPixelProfileState::Unsupported { .. }
     ));
-    let packet = encode_device_capabilities(&descriptor).unwrap();
-    assert_eq!(decode_device_capabilities(&packet).unwrap(), descriptor);
+    let packet = encode_device_capabilities(&descriptor)?;
+    assert_eq!(decode_device_capabilities(&packet)?, descriptor);
+    Ok(())
 }
 
 #[test]
-fn legacy_capabilities_without_profiles_decode_as_legacy() {
-    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
-    let packet = encode_capabilities_with_profiles(&descriptor, None, None);
-    let decoded = decode_device_capabilities(&packet).unwrap();
+fn legacy_capabilities_without_profiles_decode_as_legacy()
+-> Result<(), Box<dyn std::error::Error>> {
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
+    let packet = encode_capabilities_with_profiles(&descriptor, None, None)?;
+    let decoded = decode_device_capabilities(&packet)?;
     assert_eq!(decoded.hot_pixel_profile, HotPixelProfileState::Legacy);
     assert_eq!(decoded.attributes, descriptor.attributes);
     assert_eq!(decoded.features, descriptor.features);
     assert_eq!(decoded.width, descriptor.width);
     assert_eq!(decoded.height, descriptor.height);
+    Ok(())
 }
 
 #[test]
-fn capabilities_reject_unpaired_or_inconsistent_profiles() {
-    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+fn capabilities_reject_unpaired_or_inconsistent_profiles()
+-> Result<(), Box<dyn std::error::Error>> {
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     let mask = EVK4_PIXEL_MASK_PROFILE;
     let detection = EVK4_HOT_PIXEL_PROFILE.detection;
     let missing_detection = encode_capabilities_with_profiles(
@@ -163,10 +169,12 @@ fn capabilities_reject_unpaired_or_inconsistent_profiles() {
             1,
         )),
         None,
-    );
+    )?;
     assert_eq!(
         decode_device_capabilities(&missing_detection),
-        Err(ConfigurationError::InvalidField("hot-pixel profile"))
+        Err(ConfigurationError::PixelProfile(
+            PixelProfileError::UnpairedProfiles
+        ))
     );
     let support_mismatch = encode_capabilities_with_profiles(
         &descriptor,
@@ -177,10 +185,12 @@ fn capabilities_reject_unpaired_or_inconsistent_profiles() {
             1,
         )),
         Some(detection),
-    );
+    )?;
     assert_eq!(
         decode_device_capabilities(&support_mismatch),
-        Err(ConfigurationError::InvalidField("hot-pixel profile"))
+        Err(ConfigurationError::PixelProfile(
+            PixelProfileError::SupportEncodingMismatch
+        ))
     );
     let geometry_mismatch = encode_capabilities_with_profiles(
         &descriptor,
@@ -194,18 +204,20 @@ fn capabilities_reject_unpaired_or_inconsistent_profiles() {
             1,
         )),
         Some(detection),
-    );
+    )?;
     assert_eq!(
         decode_device_capabilities(&geometry_mismatch),
         Err(ConfigurationError::InvalidField(
             "hot-pixel profile geometry"
         ))
     );
+    Ok(())
 }
 
 #[test]
-fn capabilities_decode_propagates_unknown_pixel_profile_discriminants() {
-    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+fn capabilities_decode_propagates_unknown_pixel_profile_discriminants()
+-> Result<(), Box<dyn std::error::Error>> {
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     let mask = EVK4_PIXEL_MASK_PROFILE;
     let detection = EVK4_HOT_PIXEL_PROFILE.detection;
     for (support, encoding, expected_enum) in [
@@ -224,7 +236,7 @@ fn capabilities_decode_propagates_unknown_pixel_profile_discriminants() {
             &descriptor,
             Some((mask, support, encoding, 1)),
             Some(detection),
-        );
+        )?;
         assert_eq!(
             decode_device_capabilities(&packet),
             Err(ConfigurationError::Field(FieldError::new(
@@ -236,10 +248,12 @@ fn capabilities_decode_propagates_unknown_pixel_profile_discriminants() {
             )))
         );
     }
+    Ok(())
 }
 
 #[test]
-fn capability_value_comparison_rejects_wrong_and_unknown_union_tags() {
+fn capability_value_comparison_rejects_wrong_and_unknown_union_tags()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut builder = FlatBufferBuilder::new();
     let minimum = wire::UInt64Value::create(&mut builder, &wire::UInt64ValueArgs { value: 0 });
     let maximum = wire::UInt64Value::create(
@@ -263,14 +277,13 @@ fn capability_value_comparison_rejects_wrong_and_unknown_union_tags() {
         },
     );
     builder.finish(bounds, None);
-    let bounds = flatbuffers::root::<wire::AttributeBounds<'_>>(builder.finished_data()).unwrap();
+    let bounds = flatbuffers::root::<wire::AttributeBounds<'_>>(builder.finished_data())?;
     assert_eq!(
         decode_capability_value(
             FieldIdentity::BoundsMinimum,
             bounds.minimum_type(),
             bounds.minimum(),
-        )
-        .unwrap(),
+        )?,
         CapabilityValue::UInt64(0)
     );
     assert_eq!(
@@ -278,8 +291,7 @@ fn capability_value_comparison_rejects_wrong_and_unknown_union_tags() {
             FieldIdentity::BoundsMaximum,
             bounds.maximum_type(),
             bounds.maximum(),
-        )
-        .unwrap(),
+        )?,
         CapabilityValue::UInt64(u64::from(u8::MAX))
     );
     assert_eq!(
@@ -319,10 +331,12 @@ fn capability_value_comparison_rejects_wrong_and_unknown_union_tags() {
             FieldProblem::MissingUnionPayload(wire::AttributeValue::Int16Value),
         )))
     );
+    Ok(())
 }
 
 #[test]
-fn capability_values_encode_decode_every_union_kind_and_reject_wrong_or_unknown_tags() {
+fn capability_values_encode_decode_every_union_kind_and_reject_wrong_or_unknown_tags()
+-> Result<(), Box<dyn std::error::Error>> {
     let samples = [
         CapabilityValue::Int16(-7),
         CapabilityValue::UInt16(7),
@@ -355,7 +369,7 @@ fn capability_values_encode_decode_every_union_kind_and_reject_wrong_or_unknown_
             CapabilityValueKind::ALL
                 .iter()
                 .position(|item| *item == kind)
-                .unwrap()
+                .ok_or("capability value kind missing from ALL")?
                 + 1
         );
         let bounds = CapabilityBounds {
@@ -381,13 +395,12 @@ fn capability_values_encode_decode_every_union_kind_and_reject_wrong_or_unknown_
             wire::ChangeMode::ReadOnly,
             wire::ReadbackMode::Unavailable,
             None,
-        )
-        .unwrap();
+        )?;
         let mut builder = FlatBufferBuilder::new();
-        let attribute = build_attribute(&mut builder, &descriptor).unwrap();
+        let attribute = build_attribute(&mut builder, &descriptor)?;
         builder.finish(attribute, None);
         let table =
-            flatbuffers::root::<wire::AttributeCapability<'_>>(builder.finished_data()).unwrap();
+            flatbuffers::root::<wire::AttributeCapability<'_>>(builder.finished_data())?;
         assert_eq!(table.value_type(), kind.wire_type());
         assert_eq!(table.default_value_type(), kind.union_tag());
         assert_eq!(
@@ -396,11 +409,10 @@ fn capability_values_encode_decode_every_union_kind_and_reject_wrong_or_unknown_
                 kind,
                 table.default_value_type(),
                 table.default_value(),
-            )
-            .unwrap(),
+            )?,
             *value
         );
-        let bounds = table.bounds().unwrap();
+        let bounds = table.bounds().ok_or("bounds fixture")?;
         for (field, tag, payload, expected) in [
             (
                 FieldIdentity::BoundsMinimum,
@@ -415,10 +427,12 @@ fn capability_values_encode_decode_every_union_kind_and_reject_wrong_or_unknown_
                 value,
             ),
         ] {
-            let decoded = decode_capability_value_expected(field, kind, tag, payload).unwrap();
+            let decoded = decode_capability_value_expected(field, kind, tag, payload)?;
             assert_eq!(&decoded, expected);
         }
-        let wrong = CapabilityValueKind::ALL[(index + 1) % CapabilityValueKind::ALL.len()];
+        let wrong = *CapabilityValueKind::ALL
+            .get((index + 1) % CapabilityValueKind::ALL.len())
+            .ok_or("capability value kind fixture")?;
         assert_eq!(
             decode_capability_value_expected(
                 FieldIdentity::BoundsMinimum,
@@ -461,10 +475,12 @@ fn capability_values_encode_decode_every_union_kind_and_reject_wrong_or_unknown_
             },
         )))
     );
+    Ok(())
 }
 
 #[test]
-fn capability_descriptors_reject_nonfinite_floats_oversized_strings_and_wrong_types() {
+fn capability_descriptors_reject_nonfinite_floats_oversized_strings_and_wrong_types()
+-> Result<(), Box<dyn std::error::Error>> {
     let bounds = CapabilityBounds {
         knowledge: wire::ConstraintKnowledge::Unknown,
         provenance: wire::ConstraintProvenance::Unknown,
@@ -546,7 +562,7 @@ fn capability_descriptors_reject_nonfinite_floats_oversized_strings_and_wrong_ty
             },
         )))
     );
-    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     for (value, id, field, problem) in [
         (
             CapabilityValue::Float64(f64::NAN),
@@ -569,7 +585,7 @@ fn capability_descriptors_reject_nonfinite_floats_oversized_strings_and_wrong_ty
             .attributes
             .iter_mut()
             .find(|attribute| attribute.id == id)
-            .unwrap();
+            .ok_or("attribute fixture")?;
         attribute.default_value = Some(value);
         let expected = ConfigurationError::Field(FieldError::new(field, problem));
         assert_eq!(
@@ -583,7 +599,7 @@ fn capability_descriptors_reject_nonfinite_floats_oversized_strings_and_wrong_ty
         .attributes
         .iter_mut()
         .find(|attribute| attribute.id == wire::AttributeId::DeviceSerial)
-        .unwrap();
+        .ok_or("attribute fixture")?;
     attribute.default_value = Some(CapabilityValue::Boolean(true));
     assert_eq!(
         validate_device_capabilities(&invalid),
@@ -595,10 +611,12 @@ fn capability_descriptors_reject_nonfinite_floats_oversized_strings_and_wrong_ty
             },
         )))
     );
+    Ok(())
 }
 
 #[test]
-fn attribute_descriptor_constructor_and_setters_enforce_consistency_invariants() {
+fn attribute_descriptor_constructor_and_setters_enforce_consistency_invariants()
+-> Result<(), Box<dyn std::error::Error>> {
     let unknown_bounds = CapabilityBounds {
         knowledge: wire::ConstraintKnowledge::Unknown,
         provenance: wire::ConstraintProvenance::Unknown,
@@ -784,8 +802,7 @@ fn attribute_descriptor_constructor_and_setters_enforce_consistency_invariants()
         wire::ChangeMode::ReadOnly,
         wire::ReadbackMode::Unavailable,
         None,
-    )
-    .unwrap();
+    )?;
     let original = descriptor.clone();
     assert_eq!(
         descriptor.set_default(
@@ -812,38 +829,36 @@ fn attribute_descriptor_constructor_and_setters_enforce_consistency_invariants()
         )))
     );
     assert_eq!(descriptor, original);
-    descriptor
-        .set_default(
-            wire::DefaultProvenance::DriverFactory,
-            Some(CapabilityValue::String("ok".into())),
-        )
-        .unwrap();
+    descriptor.set_default(
+        wire::DefaultProvenance::DriverFactory,
+        Some(CapabilityValue::String("ok".into())),
+    )?;
     assert!(!descriptor.default_is_absent);
     assert_eq!(
         descriptor.default_provenance,
         wire::DefaultProvenance::DriverFactory
     );
-    descriptor
-        .set_bounds(known_bounds(
-            Some(CapabilityValue::String("a".into())),
-            Some(CapabilityValue::String("z".into())),
-        ))
-        .unwrap();
+    descriptor.set_bounds(known_bounds(
+        Some(CapabilityValue::String("a".into())),
+        Some(CapabilityValue::String("z".into())),
+    ))?;
     assert_eq!(
         descriptor.bounds.knowledge,
         wire::ConstraintKnowledge::Known
     );
+    Ok(())
 }
 
 #[test]
-fn device_capabilities_reject_nonfinite_and_oversized_bounds() {
-    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+fn device_capabilities_reject_nonfinite_and_oversized_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     let mut nonfinite = descriptor.clone();
     nonfinite
         .attributes
         .iter_mut()
         .find(|attribute| attribute.id == wire::AttributeId::IteratorTimeout)
-        .unwrap()
+        .ok_or("attribute fixture")?
         .bounds = CapabilityBounds {
         knowledge: wire::ConstraintKnowledge::Known,
         provenance: wire::ConstraintProvenance::DeviceReadback,
@@ -867,7 +882,7 @@ fn device_capabilities_reject_nonfinite_and_oversized_bounds() {
     long.attributes
         .iter_mut()
         .find(|attribute| attribute.id == wire::AttributeId::DeviceSerial)
-        .unwrap()
+        .ok_or("attribute fixture")?
         .bounds = CapabilityBounds {
         knowledge: wire::ConstraintKnowledge::Known,
         provenance: wire::ConstraintProvenance::DeviceReadback,
@@ -886,39 +901,47 @@ fn device_capabilities_reject_nonfinite_and_oversized_bounds() {
     ));
     assert_eq!(validate_device_capabilities(&long), Err(expected.clone()));
     assert_eq!(encode_device_capabilities(&long), Err(expected));
+    Ok(())
 }
 
 #[test]
-fn capability_values_reject_unknown_clock_and_connection_inner_discriminants() {
-    for (tag, kind, expected_enum_name) in [
+fn capability_values_reject_unknown_clock_and_connection_inner_discriminants()
+-> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Clone, Copy)]
+    enum UnknownInnerTag {
+        Clock,
+        Connection,
+    }
+    for (inner, tag, kind, expected_enum_name) in [
         (
+            UnknownInnerTag::Clock,
             wire::AttributeValue::ClockValueData,
             CapabilityValueKind::Clock,
             "ClockValue",
         ),
         (
+            UnknownInnerTag::Connection,
             wire::AttributeValue::ConnectionValue,
             CapabilityValueKind::Connection,
             "ConnectionKind",
         ),
     ] {
         let mut builder = FlatBufferBuilder::new();
-        let payload = match tag {
-            wire::AttributeValue::ClockValueData => wire::ClockValueData::create(
+        let payload = match inner {
+            UnknownInnerTag::Clock => wire::ClockValueData::create(
                 &mut builder,
                 &wire::ClockValueDataArgs {
                     value: wire::raw::ClockValue(250),
                 },
             )
             .as_union_value(),
-            wire::AttributeValue::ConnectionValue => wire::ConnectionValue::create(
+            UnknownInnerTag::Connection => wire::ConnectionValue::create(
                 &mut builder,
                 &wire::ConnectionValueArgs {
                     value: wire::raw::ConnectionKind(250),
                 },
             )
             .as_union_value(),
-            _ => unreachable!(),
         };
         let attribute = wire::AttributeCapability::create(
             &mut builder,
@@ -930,7 +953,7 @@ fn capability_values_reject_unknown_clock_and_connection_inner_discriminants() {
         );
         builder.finish(attribute, None);
         let table =
-            flatbuffers::root::<wire::AttributeCapability<'_>>(builder.finished_data()).unwrap();
+            flatbuffers::root::<wire::AttributeCapability<'_>>(builder.finished_data())?;
         assert_eq!(
             decode_capability_value_expected(
                 FieldIdentity::DefaultValue,
@@ -947,12 +970,14 @@ fn capability_values_reject_unknown_clock_and_connection_inner_discriminants() {
             )))
         );
     }
+    Ok(())
 }
 
 #[test]
-fn device_capabilities_decode_rejects_wrong_and_absent_bounds_tags() {
-    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
-    let wrong_tag = encode_capabilities_with_first_bounds(&descriptor, BoundsOverride::Wrong);
+fn device_capabilities_decode_rejects_wrong_and_absent_bounds_tags()
+-> Result<(), Box<dyn std::error::Error>> {
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
+    let wrong_tag = encode_capabilities_with_first_bounds(&descriptor, BoundsOverride::Wrong)?;
     assert_eq!(
         decode_device_capabilities(&wrong_tag),
         Err(ConfigurationError::Field(FieldError::new(
@@ -963,7 +988,7 @@ fn device_capabilities_decode_rejects_wrong_and_absent_bounds_tags() {
             },
         )))
     );
-    let unknown_tag = encode_capabilities_with_first_bounds(&descriptor, BoundsOverride::Unknown);
+    let unknown_tag = encode_capabilities_with_first_bounds(&descriptor, BoundsOverride::Unknown)?;
     assert_eq!(
         decode_device_capabilities(&unknown_tag),
         Err(ConfigurationError::Field(FieldError::new(
@@ -971,7 +996,7 @@ fn device_capabilities_decode_rejects_wrong_and_absent_bounds_tags() {
             FieldProblem::UnknownUnionTag(wire::AttributeValue(250)),
         )))
     );
-    let absent_tag = encode_capabilities_with_first_bounds(&descriptor, BoundsOverride::Absent);
+    let absent_tag = encode_capabilities_with_first_bounds(&descriptor, BoundsOverride::Absent)?;
     assert_eq!(
         decode_device_capabilities(&absent_tag),
         Err(ConfigurationError::Field(FieldError::new(
@@ -983,7 +1008,7 @@ fn device_capabilities_decode_rejects_wrong_and_absent_bounds_tags() {
         )))
     );
     let wrong_default =
-        encode_capabilities_with_first_default_tag(&descriptor, wire::AttributeValue::UInt64Value);
+        encode_capabilities_with_first_default_tag(&descriptor, wire::AttributeValue::UInt64Value)?;
     assert_eq!(
         decode_device_capabilities(&wrong_default),
         Err(ConfigurationError::Field(FieldError::new(
@@ -1036,6 +1061,7 @@ fn device_capabilities_decode_rejects_wrong_and_absent_bounds_tags() {
             FieldProblem::Invalid,
         )))
     );
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1054,7 +1080,7 @@ enum FirstAttributeOverride {
 fn encode_capabilities_with_first_bounds(
     descriptor: &DeviceCapabilities,
     bounds_override: BoundsOverride,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     encode_capabilities_with_first_override(
         descriptor,
         FirstAttributeOverride::Bounds(bounds_override),
@@ -1064,7 +1090,7 @@ fn encode_capabilities_with_first_bounds(
 fn encode_capabilities_with_first_default_tag(
     descriptor: &DeviceCapabilities,
     tag: wire::AttributeValue,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     encode_capabilities_with_first_override(
         descriptor,
         FirstAttributeOverride::WrongDefaultTag(tag),
@@ -1074,8 +1100,11 @@ fn encode_capabilities_with_first_default_tag(
 fn encode_capabilities_with_first_override(
     descriptor: &DeviceCapabilities,
     override_values: FirstAttributeOverride,
-) -> Vec<u8> {
-    let first = &descriptor.attributes[0];
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let first = descriptor
+        .attributes
+        .first()
+        .ok_or("fixture first attribute missing")?;
     let mut builder = FlatBufferBuilder::new();
     let driver_name = builder.create_string(&descriptor.driver_name);
     let driver_version = builder.create_string(&descriptor.driver_version);
@@ -1141,20 +1170,32 @@ fn encode_capabilities_with_first_override(
             )
         }
         FirstAttributeOverride::WrongDefaultTag(_) => {
-            let minimum = first.bounds.minimum.as_ref().map(|value| match value {
-                CapabilityValue::Int16(value) => {
-                    wire::Int16Value::create(&mut builder, &wire::Int16ValueArgs { value: *value })
-                        .as_union_value()
+            let minimum = match first.bounds.minimum.as_ref() {
+                Some(CapabilityValue::Int16(value)) => Some(
+                    wire::Int16Value::create(
+                        &mut builder,
+                        &wire::Int16ValueArgs { value: *value },
+                    )
+                    .as_union_value(),
+                ),
+                Some(_) => {
+                    return Err("fixture first attribute bounds must be Int16".into());
                 }
-                _ => panic!("fixture first attribute bounds must be Int16"),
-            });
-            let maximum = first.bounds.maximum.as_ref().map(|value| match value {
-                CapabilityValue::Int16(value) => {
-                    wire::Int16Value::create(&mut builder, &wire::Int16ValueArgs { value: *value })
-                        .as_union_value()
+                None => None,
+            };
+            let maximum = match first.bounds.maximum.as_ref() {
+                Some(CapabilityValue::Int16(value)) => Some(
+                    wire::Int16Value::create(
+                        &mut builder,
+                        &wire::Int16ValueArgs { value: *value },
+                    )
+                    .as_union_value(),
+                ),
+                Some(_) => {
+                    return Err("fixture first attribute bounds must be Int16".into());
                 }
-                _ => panic!("fixture first attribute bounds must be Int16"),
-            });
+                None => None,
+            };
             wire::AttributeBounds::create(
                 &mut builder,
                 &wire::AttributeBoundsArgs {
@@ -1186,18 +1227,21 @@ fn encode_capabilities_with_first_override(
             wire::UInt64Value::create(&mut builder, &wire::UInt64ValueArgs { value: 0 })
                 .as_union_value(),
         )),
-        FirstAttributeOverride::Bounds(_) => {
-            first.default_value.as_ref().map(|value| match value {
-                CapabilityValue::Int16(value) => (
-                    wire::AttributeValue::Int16Value,
-                    wire::Int16Value::create(&mut builder, &wire::Int16ValueArgs { value: *value })
-                        .as_union_value(),
-                ),
-                _ => panic!("fixture first attribute must carry an Int16 default"),
-            })
-        }
+        FirstAttributeOverride::Bounds(_) => match first.default_value.as_ref() {
+            Some(CapabilityValue::Int16(value)) => Some((
+                wire::AttributeValue::Int16Value,
+                wire::Int16Value::create(
+                    &mut builder,
+                    &wire::Int16ValueArgs { value: *value },
+                )
+                .as_union_value(),
+            )),
+            _ => {
+                return Err("fixture first attribute must carry an Int16 default".into());
+            }
+        },
     };
-    let mut attributes = vec![wire::AttributeCapability::create(
+    let first_attribute = wire::AttributeCapability::create(
         &mut builder,
         &wire::AttributeCapabilityArgs {
             id: first.id.into(),
@@ -1217,12 +1261,11 @@ fn encode_capabilities_with_first_override(
             readback_mode: first.readback_mode.into(),
             dependency,
         },
-    )];
-    attributes.extend(
-        descriptor.attributes[1..]
-            .iter()
-            .map(|attribute| build_attribute(&mut builder, attribute).unwrap()),
     );
+    let mut attributes = vec![first_attribute];
+    for attribute in descriptor.attributes.iter().skip(1) {
+        attributes.push(build_attribute(&mut builder, attribute)?);
+    }
     let attributes = builder.create_vector(&attributes);
     let features = descriptor
         .features
@@ -1263,7 +1306,7 @@ fn encode_capabilities_with_first_override(
         },
     );
     builder.finish_size_prefixed(envelope, Some("PCAP"));
-    builder.finished_data().to_vec()
+    Ok(builder.finished_data().to_vec())
 }
 
 fn configuration_fixture() -> ConfigurationState {
@@ -1290,17 +1333,17 @@ fn configuration_fixture() -> ConfigurationState {
 }
 
 #[test]
-fn configuration_request_and_response_paths_validate_separately() {
+fn configuration_request_and_response_paths_validate_separately()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut invalid_sensor = configuration_fixture();
     invalid_sensor.requested.x_mask.pop();
     let packet = encode_configuration_state_with_versions(
         &invalid_sensor,
         PROTOCOL_VERSION,
         CONFIGURATION_SCHEMA_VERSION,
-    )
-    .unwrap();
+    )?;
     assert_eq!(
-        decode_configuration_state_request(&packet).unwrap(),
+        decode_configuration_state_request(&packet)?,
         invalid_sensor
     );
     assert_eq!(
@@ -1314,8 +1357,7 @@ fn configuration_request_and_response_paths_validate_separately() {
         &invalid_transport,
         PROTOCOL_VERSION,
         CONFIGURATION_SCHEMA_VERSION,
-    )
-    .unwrap();
+    )?;
     assert_eq!(
         decode_configuration_state_request(&packet),
         Err(ConfigurationError::InvalidField("ring configuration"))
@@ -1331,8 +1373,7 @@ fn configuration_request_and_response_paths_validate_separately() {
         &invalid_generation,
         PROTOCOL_VERSION,
         CONFIGURATION_SCHEMA_VERSION,
-    )
-    .unwrap();
+    )?;
     assert_eq!(
         decode_configuration_state_request(&packet),
         Err(ConfigurationError::InvalidGeneration)
@@ -1341,6 +1382,7 @@ fn configuration_request_and_response_paths_validate_separately() {
         decode_configuration_state(&packet, Some(41), Some(8), None),
         Err(ConfigurationError::InvalidGeneration)
     );
+    Ok(())
 }
 
 #[test]
@@ -1420,9 +1462,13 @@ fn bias_field_mappings_are_table_driven_for_every_variant() {
 }
 
 #[test]
-fn sensor_validation_rejects_y_mask_trailing_bits_and_rate_bounds() {
+fn sensor_validation_rejects_y_mask_trailing_bits_and_rate_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut invalid = DeviceSensorConfiguration::default();
-    invalid.y_mask[11] |= 1 << 16;
+    *invalid
+        .y_mask
+        .get_mut(11)
+        .ok_or("y_mask word 11 fixture")? |= 1 << 16;
     assert_eq!(
         validate_sensor_configuration(&invalid, None),
         Err(ConfigurationError::BoundsViolation(
@@ -1430,7 +1476,7 @@ fn sensor_validation_rejects_y_mask_trailing_bits_and_rate_bounds() {
         ))
     );
     let mut valid = DeviceSensorConfiguration::default();
-    valid.y_mask[11] = 0xFFFF;
+    *valid.y_mask.get_mut(11).ok_or("y_mask word 11 fixture")? = 0xFFFF;
     assert_eq!(validate_sensor_configuration(&valid, None), Ok(()));
     let invalid_rate = DeviceSensorConfiguration {
         rate_limiter: Some(RateLimiter {
@@ -1466,7 +1512,10 @@ fn sensor_validation_rejects_y_mask_trailing_bits_and_rate_bounds() {
         ..DeviceSensorConfiguration::default()
     };
     assert_eq!(validate_sensor_configuration(&maximum_rate, None), Ok(()));
-    let detailed = validate_sensor_configuration_detailed(&oversized_rate, None).unwrap_err();
+    let detailed = match validate_sensor_configuration_detailed(&oversized_rate, None) {
+        Err(error) => error,
+        Ok(()) => return Err("oversized rate fixture must fail validation".into()),
+    };
     assert_eq!(
         detailed,
         SensorConfigurationValidationError::RateLimiterEventCountOutOfBounds {
@@ -1474,6 +1523,7 @@ fn sensor_validation_rejects_y_mask_trailing_bits_and_rate_bounds() {
             maximum: MAX_RATE_LIMITER_EVENTS,
         }
     );
+    Ok(())
 }
 
 #[test]
@@ -1503,9 +1553,10 @@ fn bias_field_descriptors_and_unknown_identifiers_are_typed() {
 }
 
 #[test]
-fn bias_bounds_validate_with_field_identity_and_skip_missing_fields() {
+fn bias_bounds_validate_with_field_identity_and_skip_missing_fields()
+-> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(BiasBounds::new(2, 1), Err(BiasBoundsError));
-    let bounds = BiasBounds::new(-2, 2).unwrap();
+    let bounds = BiasBounds::new(-2, 2)?;
     assert!(bounds.contains(-2));
     assert!(bounds.contains(2));
     assert!(!bounds.contains(3));
@@ -1530,17 +1581,19 @@ fn bias_bounds_validate_with_field_identity_and_skip_missing_fields() {
             },
         )))
     );
+    Ok(())
 }
 
 #[test]
-fn bias_descriptor_validation_reports_typed_field_errors() {
-    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+fn bias_descriptor_validation_reports_typed_field_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     let mut invalid = descriptor.clone();
     invalid
         .attributes
         .iter_mut()
         .find(|attribute| attribute.id == wire::AttributeId::BiasDiffOn)
-        .unwrap()
+        .ok_or("attribute fixture")?
         .bounds
         .maximum = Some(CapabilityValue::Int16(254));
     assert_eq!(
@@ -1555,7 +1608,7 @@ fn bias_descriptor_validation_reports_typed_field_errors() {
         .attributes
         .iter_mut()
         .find(|attribute| attribute.id == wire::AttributeId::BiasFo)
-        .unwrap()
+        .ok_or("attribute fixture")?
         .bounds = CapabilityBounds {
         knowledge: wire::ConstraintKnowledge::Known,
         provenance: wire::ConstraintProvenance::DeviceReadback,
@@ -1573,18 +1626,20 @@ fn bias_descriptor_validation_reports_typed_field_errors() {
         )))
     );
     let mut conflicting = BiasBoundsTable::new();
-    conflicting.insert(BiasField::DiffOn, BiasBounds::new(0, 1).unwrap());
-    assert!(matches!(
+    conflicting.insert(BiasField::DiffOn, BiasBounds::new(0, 1)?);
+    assert_eq!(
         evk4_device_capabilities(NATIVE_DRIVER_VERSION, Some(&conflicting)),
-        Err(ConfigurationError::Field(FieldError {
-            field: FieldIdentity::Bias(BiasField::DiffOn),
-            problem: FieldProblem::InvalidBounds,
-        }))
-    ));
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::Bias(BiasField::DiffOn),
+            FieldProblem::InvalidBounds,
+        )))
+    );
+    Ok(())
 }
 
 #[test]
-fn native_driver_profile_constants_preserve_provenance_strings() {
+fn native_driver_profile_constants_preserve_provenance_strings()
+-> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(NATIVE_DRIVER_NAME, "neuromorphic_drivers");
     assert_eq!(NATIVE_DRIVER_VERSION, "0.17.0");
     assert_eq!(NATIVE_DECODER_IDENTITY, "neuromorphic-drivers-0.17.0-evt3");
@@ -1604,7 +1659,7 @@ fn native_driver_profile_constants_preserve_provenance_strings() {
             .count()
     );
     assert_eq!(DEVICE_CAPABILITY_FEATURE_COUNT, wire::FeatureId::ALL.len());
-    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None)?;
     assert_eq!(descriptor.driver_name, NATIVE_DRIVER_NAME);
     assert_eq!(descriptor.driver_version, NATIVE_DRIVER_VERSION);
     assert_eq!(
@@ -1612,4 +1667,5 @@ fn native_driver_profile_constants_preserve_provenance_strings() {
         DEVICE_CAPABILITY_ATTRIBUTE_COUNT
     );
     assert_eq!(descriptor.features.len(), DEVICE_CAPABILITY_FEATURE_COUNT);
+    Ok(())
 }

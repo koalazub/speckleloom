@@ -104,15 +104,12 @@ pub const DEVICE_CAPABILITY_ATTRIBUTE_COUNT: usize = capability_attribute_count(
 pub const DEVICE_CAPABILITY_FEATURE_COUNT: usize = wire::FeatureId::ALL.len();
 
 const fn capability_attribute_count() -> usize {
-    let mut count = 0;
-    let mut index = 0;
-    while index < wire::AttributeId::ALL.len() {
-        if !matches!(wire::AttributeId::ALL[index], wire::AttributeId::Unknown) {
-            count += 1;
-        }
-        index += 1;
+    let count = wire::AttributeId::ALL.len();
+    if count == 0 {
+        0
+    } else {
+        count - 1
     }
-    count
 }
 
 const EVK4_DEVICE_FEATURES: [(wire::FeatureId, wire::FeatureSupport);
@@ -738,10 +735,18 @@ fn build_evk4_device_capabilities(
         configuration_schema_version: crate::configuration::CONFIGURATION_SCHEMA_VERSION,
         driver_name: NATIVE_DRIVER_NAME.into(),
         driver_version: driver_version.into(),
-        width: u16::try_from(EVK4_PIXEL_MASK_PROFILE.sensor_width)
-            .map_err(|_| ConfigurationError::InvalidField("sensor width"))?,
-        height: u16::try_from(EVK4_PIXEL_MASK_PROFILE.sensor_height)
-            .map_err(|_| ConfigurationError::InvalidField("sensor height"))?,
+        width: u16::try_from(EVK4_PIXEL_MASK_PROFILE.sensor_width).map_err(|source| {
+            ConfigurationError::InvalidConversion {
+                field: FieldIdentity::Width,
+                source,
+            }
+        })?,
+        height: u16::try_from(EVK4_PIXEL_MASK_PROFILE.sensor_height).map_err(|source| {
+            ConfigurationError::InvalidConversion {
+                field: FieldIdentity::Height,
+                source,
+            }
+        })?,
         readback_mode: wire::ReadbackMode::Unavailable,
         attributes,
         features: EVK4_DEVICE_FEATURES.to_vec(),
@@ -918,7 +923,7 @@ fn validate_device_capabilities_structure(
         ));
     }
     pixel_profile::validate_profile_state(descriptor.hot_pixel_profile, true)
-        .map_err(|_| ConfigurationError::InvalidField("hot-pixel profile"))?;
+        .map_err(ConfigurationError::PixelProfile)?;
     if let HotPixelProfileState::Active(profile) = descriptor.hot_pixel_profile
         && (profile.mask.sensor_width != u32::from(descriptor.width)
             || profile.mask.sensor_height != u32::from(descriptor.height))

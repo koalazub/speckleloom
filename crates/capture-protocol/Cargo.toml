@@ -15,6 +15,7 @@ raw-wire = []
 [dependencies]
 flatbuffers = "=25.12.19"
 native-stream-types = { workspace = true }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true

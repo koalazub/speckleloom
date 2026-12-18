@@ -140,8 +140,9 @@ impl From<PiezoCodecError> for String {
 pub fn encode_piezo_batch(batch: &PiezoBatch) -> Result<Vec<u8>, PiezoCodecError> {
     let validated = batch.monotonic_samples()?;
     let samples = validated.as_slice();
-    let count = u32::try_from(samples.len())
-        .map_err(|_| PiezoCodecError::SampleCountExceedsU32(samples.len()))?;
+    let Ok(count) = u32::try_from(samples.len()) else {
+        return Err(PiezoCodecError::SampleCountExceedsU32(samples.len()));
+    };
     let first_device_us = samples.first().map_or(0, |sample| sample.device_us);
     let first_host_mono_ns = samples.first().map_or(0, |sample| sample.host_mono_ns);
     let mut encoded = Vec::with_capacity(
@@ -156,10 +157,14 @@ pub fn encode_piezo_batch(batch: &PiezoBatch) -> Result<Vec<u8>, PiezoCodecError
     encoded.extend_from_slice(&first_device_us.to_le_bytes());
     encoded.extend_from_slice(&first_host_mono_ns.to_le_bytes());
     for sample in samples {
-        let dt_us = u32::try_from(sample.device_us - first_device_us)
-            .map_err(|_| PiezoCodecError::DeviceDeltaExceedsU32)?;
-        let host_dt_us = u32::try_from((sample.host_mono_ns - first_host_mono_ns) / 1_000)
-            .map_err(|_| PiezoCodecError::HostDeltaExceedsU32)?;
+        let Ok(dt_us) = u32::try_from(sample.device_us - first_device_us) else {
+            return Err(PiezoCodecError::DeviceDeltaExceedsU32);
+        };
+        let Ok(host_dt_us) =
+            u32::try_from((sample.host_mono_ns - first_host_mono_ns) / 1_000)
+        else {
+            return Err(PiezoCodecError::HostDeltaExceedsU32);
+        };
         encoded.extend_from_slice(&dt_us.to_le_bytes());
         encoded.extend_from_slice(&sample.raw.to_le_bytes());
         encoded.extend_from_slice(&0u16.to_le_bytes());
@@ -168,39 +173,45 @@ pub fn encode_piezo_batch(batch: &PiezoBatch) -> Result<Vec<u8>, PiezoCodecError
     Ok(encoded)
 }
 
+fn read_array<const N: usize>(
+    data: &[u8],
+    offset: usize,
+    error: PiezoCodecError,
+) -> Result<[u8; N], PiezoCodecError> {
+    let end = offset.checked_add(N).ok_or(error)?;
+    let slice = data.get(offset..end).ok_or(error)?;
+    match <[u8; N]>::try_from(slice) {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => Err(error),
+    }
+}
+
 fn read_u16(data: &[u8], offset: usize, error: PiezoCodecError) -> Result<u16, PiezoCodecError> {
-    data.get(offset..offset + 2)
-        .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
-        .map(u16::from_le_bytes)
-        .ok_or(error)
+    read_array::<2>(data, offset, error).map(u16::from_le_bytes)
 }
 
 fn read_u32(data: &[u8], offset: usize, error: PiezoCodecError) -> Result<u32, PiezoCodecError> {
-    data.get(offset..offset + 4)
-        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-        .map(u32::from_le_bytes)
-        .ok_or(error)
+    read_array::<4>(data, offset, error).map(u32::from_le_bytes)
 }
 
 fn read_u64(data: &[u8], offset: usize, error: PiezoCodecError) -> Result<u64, PiezoCodecError> {
-    data.get(offset..offset + 8)
-        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-        .map(u64::from_le_bytes)
-        .ok_or(error)
+    read_array::<8>(data, offset, error).map(u64::from_le_bytes)
 }
 
 pub fn decode_piezo_batch(data: &[u8]) -> Result<PiezoBatch, PiezoCodecError> {
     if data.len() < mcap_contract::PIEZO_HEADER_BYTES {
         return Err(PiezoCodecError::TruncatedHeader);
     }
-    if &data[0..4] != b"PZO1" {
+    if data.get(..4) != Some(b"PZO1".as_slice()) {
         return Err(PiezoCodecError::InvalidMagic);
     }
     let count = read_u32(data, 4, PiezoCodecError::InvalidCountField)?;
     let first_device_us = read_u64(data, 8, PiezoCodecError::InvalidDeviceTimestamp)?;
     let first_host_mono_ns = read_u64(data, 16, PiezoCodecError::InvalidHostTimestamp)?;
-    let records_len = usize::try_from(count)
-        .map_err(|_| PiezoCodecError::LengthOverflow)?
+    let Ok(count_usize) = usize::try_from(count) else {
+        return Err(PiezoCodecError::LengthOverflow);
+    };
+    let records_len = count_usize
         .checked_mul(mcap_contract::PIEZO_RECORD_BYTES)
         .ok_or(PiezoCodecError::LengthOverflow)?;
     let expected_len = mcap_contract::PIEZO_HEADER_BYTES
@@ -209,10 +220,18 @@ pub fn decode_piezo_batch(data: &[u8]) -> Result<PiezoBatch, PiezoCodecError> {
     if data.len() != expected_len {
         return Err(PiezoCodecError::LengthMismatch);
     }
-    let mut samples = Vec::with_capacity(count as usize);
-    for index in 0..count as usize {
-        let offset = mcap_contract::PIEZO_HEADER_BYTES + index * mcap_contract::PIEZO_RECORD_BYTES;
-        let record = &data[offset..offset + mcap_contract::PIEZO_RECORD_BYTES];
+    let mut samples = Vec::with_capacity(count_usize);
+    for index in 0..count_usize {
+        let offset = index
+            .checked_mul(mcap_contract::PIEZO_RECORD_BYTES)
+            .and_then(|offset| mcap_contract::PIEZO_HEADER_BYTES.checked_add(offset))
+            .ok_or(PiezoCodecError::LengthOverflow)?;
+        let record_end = offset
+            .checked_add(mcap_contract::PIEZO_RECORD_BYTES)
+            .ok_or(PiezoCodecError::LengthOverflow)?;
+        let record = data
+            .get(offset..record_end)
+            .ok_or(PiezoCodecError::LengthMismatch)?;
         let dt_us = read_u32(record, 0, PiezoCodecError::InvalidDeviceDelta)?;
         let raw = read_u16(record, 4, PiezoCodecError::InvalidRawValue)?;
         let record_reserved = read_u16(record, 6, PiezoCodecError::InvalidReservedField)?;
@@ -242,8 +261,12 @@ mod tests {
         }
     }
 
+    fn test_error(message: &'static str) -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::other(message))
+    }
+
     #[test]
-    fn piezo_batch_round_trips_through_pzo1() {
+    fn piezo_batch_round_trips_through_pzo1() -> Result<(), Box<dyn std::error::Error>> {
         let batch = PiezoBatch {
             samples: vec![
                 sample(1_000, 400, 5_000_000),
@@ -251,25 +274,29 @@ mod tests {
                 sample(1_240, 18_356, 5_240_400),
             ],
         };
-        let encoded = encode_piezo_batch(&batch).unwrap();
+        let encoded = encode_piezo_batch(&batch)?;
         assert_eq!(encoded.len(), 24 + 3 * 12);
-        let decoded = decode_piezo_batch(&encoded).unwrap();
+        let decoded = decode_piezo_batch(&encoded)?;
         assert_eq!(decoded.samples.len(), 3);
-        assert_eq!(decoded.samples[0], batch.samples[0]);
-        assert_eq!(decoded.samples[1].device_us, 1_120);
-        assert_eq!(decoded.samples[1].raw, 401);
-        assert_eq!(decoded.samples[2].raw, 18_356);
-        assert_eq!(decoded.samples[2].host_mono_ns, 5_240_000);
+        let [first, second, third] = decoded.samples.as_slice() else {
+            return Err(test_error("expected three decoded piezo samples"));
+        };
+        assert_eq!(Some(first), batch.samples.first());
+        assert_eq!(second.device_us, 1_120);
+        assert_eq!(second.raw, 401);
+        assert_eq!(third.raw, 18_356);
+        assert_eq!(third.host_mono_ns, 5_240_000);
+        Ok(())
     }
 
     #[test]
-    fn piezo_empty_batch_round_trips() {
+    fn piezo_empty_batch_round_trips() -> Result<(), Box<dyn std::error::Error>> {
         let encoded = encode_piezo_batch(&PiezoBatch {
             samples: Vec::new(),
-        })
-        .unwrap();
+        })?;
         assert_eq!(encoded.len(), 24);
-        assert!(decode_piezo_batch(&encoded).unwrap().samples.is_empty());
+        assert!(decode_piezo_batch(&encoded)?.samples.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -284,38 +311,42 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_validated_samples_preserve_order() {
+    fn monotonic_validated_samples_preserve_order() -> Result<(), Box<dyn std::error::Error>> {
         let samples = [sample(100, 1, 200), sample(100, 2, 200)];
-        let validated = MonotonicPiezoSamples::new(&samples).unwrap();
+        let validated = MonotonicPiezoSamples::new(&samples)?;
         assert_eq!(validated.len(), 2);
         assert!(!validated.is_empty());
-        assert_eq!(validated.first(), Some(&samples[0]));
+        assert_eq!(validated.first(), samples.first());
         assert_eq!(validated.as_slice(), &samples);
+        Ok(())
     }
 
     #[test]
-    fn piezo_decode_rejects_truncated_and_reserved_payloads() {
+    fn piezo_decode_rejects_truncated_and_reserved_payloads(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             decode_piezo_batch(&[0u8; 10]),
             Err(PiezoCodecError::TruncatedHeader)
         );
         let mut encoded = encode_piezo_batch(&PiezoBatch {
             samples: vec![sample(10, 20, 30_000)],
-        })
-        .unwrap();
-        encoded.truncate(encoded.len() - 1);
+        })?;
+        encoded.truncate(encoded.len().saturating_sub(1));
         assert_eq!(
             decode_piezo_batch(&encoded),
             Err(PiezoCodecError::LengthMismatch)
         );
         let mut reserved = encode_piezo_batch(&PiezoBatch {
             samples: vec![sample(10, 20, 30_000)],
-        })
-        .unwrap();
-        reserved[30] = 1;
+        })?;
+        let reserved_byte = reserved
+            .get_mut(30)
+            .ok_or_else(|| test_error("encoded piezo record missing reserved field"))?;
+        *reserved_byte = 1;
         assert_eq!(
             decode_piezo_batch(&reserved),
             Err(PiezoCodecError::ReservedFieldNonZero)
         );
+        Ok(())
     }
 }

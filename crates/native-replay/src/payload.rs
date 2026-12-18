@@ -16,19 +16,43 @@ pub(crate) struct TriggerPayloadSummary {
     pub(crate) last_us: u64,
 }
 
+fn bytes_at<const N: usize>(data: &[u8], offset: usize) -> Option<[u8; N]> {
+    let end = offset.checked_add(N)?;
+    let slice = data.get(offset..end)?;
+    match <[u8; N]>::try_from(slice) {
+        Ok(array) => Some(array),
+        Err(_) => None,
+    }
+}
+
+fn u16_at(data: &[u8], offset: usize) -> Option<u16> {
+    bytes_at::<2>(data, offset).map(u16::from_le_bytes)
+}
+
+fn u32_at(data: &[u8], offset: usize) -> Option<u32> {
+    bytes_at::<4>(data, offset).map(u32::from_le_bytes)
+}
+
+fn u64_at(data: &[u8], offset: usize) -> Option<u64> {
+    bytes_at::<8>(data, offset).map(u64::from_le_bytes)
+}
+
 pub(crate) fn decode_event_payload(
     data: &[u8],
     geometry: SensorGeometry,
     mut push: impl FnMut(NativeEvent),
 ) -> NativeReplayResult<Option<EventPayloadSummary>> {
-    if data.len() < 16 || &data[..4] != b"EVB1" {
+    if data.len() < 16 || data.get(..4) != Some(b"EVB1".as_slice()) {
         return Err(NativeReplayError::InvalidSource(
             "invalid EVB1 event payload header".to_owned(),
         ));
     }
-    let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let count = usize::try_from(count).map_err(|error| {
-        NativeReplayError::InvalidSource(format!("event payload count is invalid: {error}"))
+    let count = u32_at(data, 4).ok_or_else(|| {
+        NativeReplayError::InvalidSource("EVB1 event payload count is truncated".to_owned())
+    })?;
+    let count = usize::try_from(count).map_err(|source| NativeReplayError::IntegerConversion {
+        context: "EVB1 event payload count",
+        source,
     })?;
     if count > MAX_NATIVE_BATCH_EVENTS {
         return Err(NativeReplayError::LimitExceeded(format!(
@@ -47,9 +71,9 @@ pub(crate) fn decode_event_payload(
             data.len()
         )));
     }
-    let base_us = u64::from_le_bytes([
-        data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
-    ]);
+    let base_us = u64_at(data, 8).ok_or_else(|| {
+        NativeReplayError::InvalidSource("EVB1 event timestamp base is truncated".to_owned())
+    })?;
     if count == 0 {
         if base_us != 0 {
             return Err(NativeReplayError::InvalidSource(
@@ -58,7 +82,9 @@ pub(crate) fn decode_event_payload(
         }
         return Ok(None);
     }
-    let records = &data[16..];
+    let records = data.get(16..).ok_or_else(|| {
+        NativeReplayError::InvalidSource("EVB1 event records are truncated".to_owned())
+    })?;
     if records.len() % 10 != 0 {
         return Err(NativeReplayError::InvalidSource(
             "EVB1 event records are not aligned to ten bytes".to_owned(),
@@ -68,11 +94,10 @@ pub(crate) fn decode_event_payload(
     let mut first_us = None;
     let mut last_us = 0_u64;
     for (ordinal, record) in records.as_chunks::<10>().0.iter().enumerate() {
-        let delta = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
-        let x = u16::from_le_bytes([record[4], record[5]]);
-        let y = u16::from_le_bytes([record[6], record[7]]);
-        let polarity = record[8];
-        let padding = record[9];
+        let &[d0, d1, d2, d3, x0, x1, y0, y1, polarity, padding] = record;
+        let delta = u32::from_le_bytes([d0, d1, d2, d3]);
+        let x = u16::from_le_bytes([x0, x1]);
+        let y = u16::from_le_bytes([y0, y1]);
         if polarity > 1 || padding != 0 {
             return Err(NativeReplayError::InvalidSource(
                 "EVB1 event has invalid polarity or a nonzero reserved byte".to_owned(),
@@ -121,14 +146,17 @@ pub(crate) fn decode_trigger_payload(
     data: &[u8],
     mut push: impl FnMut(NativeTrigger),
 ) -> NativeReplayResult<Option<TriggerPayloadSummary>> {
-    if data.len() < 8 || &data[..4] != b"TRG1" {
+    if data.len() < 8 || data.get(..4) != Some(b"TRG1".as_slice()) {
         return Err(NativeReplayError::InvalidSource(
             "invalid TRG1 trigger payload header".to_owned(),
         ));
     }
-    let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let count = usize::try_from(count).map_err(|error| {
-        NativeReplayError::InvalidSource(format!("trigger payload count is invalid: {error}"))
+    let count = u32_at(data, 4).ok_or_else(|| {
+        NativeReplayError::InvalidSource("TRG1 trigger payload count is truncated".to_owned())
+    })?;
+    let count = usize::try_from(count).map_err(|source| NativeReplayError::IntegerConversion {
+        context: "TRG1 trigger payload count",
+        source,
     })?;
     if count > MAX_NATIVE_BATCH_EVENTS {
         return Err(NativeReplayError::LimitExceeded(format!(
@@ -150,7 +178,9 @@ pub(crate) fn decode_trigger_payload(
     if count == 0 {
         return Ok(None);
     }
-    let records = &data[8..];
+    let records = data.get(8..).ok_or_else(|| {
+        NativeReplayError::InvalidSource("TRG1 trigger records are truncated".to_owned())
+    })?;
     if records.len() % 10 != 0 {
         return Err(NativeReplayError::InvalidSource(
             "TRG1 trigger records are not aligned to ten bytes".to_owned(),
@@ -160,11 +190,8 @@ pub(crate) fn decode_trigger_payload(
     let mut first_us = 0_u64;
     let mut last_us = 0_u64;
     for (ordinal, record) in records.as_chunks::<10>().0.iter().enumerate() {
-        let timestamp_us = u64::from_le_bytes([
-            record[0], record[1], record[2], record[3], record[4], record[5], record[6], record[7],
-        ]);
-        let id = record[8];
-        let rising = record[9];
+        let &[t0, t1, t2, t3, t4, t5, t6, t7, id, rising] = record;
+        let timestamp_us = u64::from_le_bytes([t0, t1, t2, t3, t4, t5, t6, t7]);
         if rising > 1 {
             return Err(NativeReplayError::InvalidSource(
                 "TRG1 trigger has an invalid rising edge value".to_owned(),
@@ -194,14 +221,17 @@ pub(crate) fn decode_trigger_payload(
 }
 
 pub(crate) fn validate_rate_payload(data: &[u8]) -> NativeReplayResult<()> {
-    if data.len() < 8 || &data[..4] != b"RTE1" {
+    if data.len() < 8 || data.get(..4) != Some(b"RTE1".as_slice()) {
         return Err(NativeReplayError::InvalidSource(
             "invalid RTE1 rate payload header".to_owned(),
         ));
     }
-    let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let count = usize::try_from(count).map_err(|error| {
-        NativeReplayError::InvalidSource(format!("rate payload count is invalid: {error}"))
+    let count = u32_at(data, 4).ok_or_else(|| {
+        NativeReplayError::InvalidSource("RTE1 rate payload count is truncated".to_owned())
+    })?;
+    let count = usize::try_from(count).map_err(|source| NativeReplayError::IntegerConversion {
+        context: "RTE1 rate payload count",
+        source,
     })?;
     if count > MAX_NATIVE_BATCH_EVENTS {
         return Err(NativeReplayError::LimitExceeded(format!(
@@ -220,14 +250,15 @@ pub(crate) fn validate_rate_payload(data: &[u8]) -> NativeReplayResult<()> {
             data.len()
         )));
     }
-    for record in data[8..].as_chunks::<24>().0 {
+    let records = data.get(8..).ok_or_else(|| {
+        NativeReplayError::InvalidSource("RTE1 rate records are truncated".to_owned())
+    })?;
+    for record in records.as_chunks::<24>().0 {
         for offset in [8, 12, 16, 20] {
-            let value = f32::from_le_bytes([
-                record[offset],
-                record[offset + 1],
-                record[offset + 2],
-                record[offset + 3],
-            ]);
+            let bytes = bytes_at::<4>(record, offset).ok_or_else(|| {
+                NativeReplayError::InvalidSource("RTE1 rate record is truncated".to_owned())
+            })?;
+            let value = f32::from_le_bytes(bytes);
             if !value.is_finite() || value < 0.0 {
                 return Err(NativeReplayError::InvalidSource(
                     "RTE1 rate contains an invalid value".to_owned(),
@@ -242,22 +273,25 @@ pub(crate) fn validate_frame_payload(
     data: &[u8],
     geometry: SensorGeometry,
 ) -> NativeReplayResult<()> {
-    if data.len() < 16 || &data[..4] != b"FRM1" {
+    if data.len() < 16 || data.get(..4) != Some(b"FRM1".as_slice()) {
         return Err(NativeReplayError::InvalidSource(
             "invalid FRM1 frame payload header".to_owned(),
         ));
     }
-    let width = u16::from_le_bytes([data[12], data[13]]);
-    let height = u16::from_le_bytes([data[14], data[15]]);
+    let width = u16_at(data, 12).ok_or_else(|| {
+        NativeReplayError::InvalidSource("FRM1 frame width is truncated".to_owned())
+    })?;
+    let height = u16_at(data, 14).ok_or_else(|| {
+        NativeReplayError::InvalidSource("FRM1 frame height is truncated".to_owned())
+    })?;
     let frame = SensorGeometry::new_bounded(
         u32::from(width),
         u32::from(height),
         native_stream_types::UINT16_SENSOR_BOUNDS,
     )
-    .map_err(|error| {
-        NativeReplayError::InvalidSource(format!(
-            "FRM1 frame geometry exceeds the sensor bounds: {error}"
-        ))
+    .map_err(|source| NativeReplayError::Geometry {
+        context: "FRM1 frame geometry",
+        source,
     })?;
     if !frame.fits_within(geometry) {
         return Err(NativeReplayError::InvalidSource(
@@ -266,10 +300,9 @@ pub(crate) fn validate_frame_payload(
     }
     let expected_len = frame
         .pixel_count_usize()
-        .map_err(|error| {
-            NativeReplayError::InvalidSource(format!(
-                "FRM1 payload length overflows usize: {error}"
-            ))
+        .map_err(|source| NativeReplayError::Geometry {
+            context: "FRM1 payload length",
+            source,
         })?
         .checked_mul(3)
         .and_then(|bytes| bytes.checked_add(16))
@@ -303,36 +336,104 @@ mod tests {
     }
 
     #[test]
-    fn event_payload_rejects_overflowing_timestamp_without_wrapping() {
+    fn event_payload_rejects_overflowing_timestamp_without_wrapping(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = overflowing_event_payload(u64::MAX, 1);
-        let error = decode_event_payload(&payload, SensorGeometry::new(8, 8).unwrap(), |_| {})
-            .expect_err("overflow must be rejected");
-        assert!(matches!(error, NativeReplayError::InvalidSource(_)));
+        let geometry = SensorGeometry::new(8, 8)?;
+        let error = match decode_event_payload(&payload, geometry, |_| {}) {
+            Ok(_) => {
+                return Err(std::io::Error::other("overflow must be rejected").into());
+            }
+            Err(error) => error,
+        };
+        match error {
+            NativeReplayError::InvalidSource(message) => {
+                assert!(message.contains("timestamp exceeds uint64 microseconds"));
+            }
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "unexpected event payload error: {other}"
+                ))
+                .into());
+            }
+        }
+        Ok(())
     }
 
     #[test]
-    fn event_payload_rejects_overflow_at_first_record() {
+    fn event_payload_rejects_overflow_at_first_record(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let payload = overflowing_event_payload(u64::MAX, 7);
-        let error = decode_event_payload(&payload, SensorGeometry::new(8, 8).unwrap(), |_| {})
-            .expect_err("overflow must be rejected");
-        assert!(matches!(error, NativeReplayError::InvalidSource(_)));
+        let geometry = SensorGeometry::new(8, 8)?;
+        let error = match decode_event_payload(&payload, geometry, |_| {}) {
+            Ok(_) => {
+                return Err(std::io::Error::other("overflow must be rejected").into());
+            }
+            Err(error) => error,
+        };
+        match error {
+            NativeReplayError::InvalidSource(message) => {
+                assert!(message.contains("timestamp exceeds uint64 microseconds"));
+            }
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "unexpected event payload error: {other}"
+                ))
+                .into());
+            }
+        }
+        Ok(())
     }
 
     fn frame_payload(width: u16, height: u16, pixel_bytes: usize) -> Vec<u8> {
-        let mut payload = vec![0_u8; 16 + pixel_bytes];
-        payload[..4].copy_from_slice(b"FRM1");
-        payload[12..14].copy_from_slice(&width.to_le_bytes());
-        payload[14..16].copy_from_slice(&height.to_le_bytes());
+        let mut payload = Vec::with_capacity(16 + pixel_bytes);
+        payload.extend_from_slice(b"FRM1");
+        payload.extend_from_slice(&[0_u8; 8]);
+        payload.extend_from_slice(&width.to_le_bytes());
+        payload.extend_from_slice(&height.to_le_bytes());
+        payload.resize(16 + pixel_bytes, 0);
         payload
     }
 
     #[test]
-    fn frame_payload_uses_checked_geometry_for_zero_bounds_and_length() {
-        let geometry = SensorGeometry::new(8, 8).unwrap();
-        assert!(validate_frame_payload(&frame_payload(0, 1, 0), geometry).is_err());
-        assert!(validate_frame_payload(&frame_payload(1, 0, 0), geometry).is_err());
-        assert!(validate_frame_payload(&frame_payload(9, 1, 27), geometry).is_err());
-        assert!(validate_frame_payload(&frame_payload(2, 2, 11), geometry).is_err());
-        assert!(validate_frame_payload(&frame_payload(2, 2, 12), geometry).is_ok());
+    fn frame_payload_uses_checked_geometry_for_zero_bounds_and_length(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let geometry = SensorGeometry::new(8, 8)?;
+        let zero_width = frame_payload(0, 1, 0);
+        assert!(matches!(
+            validate_frame_payload(&zero_width, geometry),
+            Err(NativeReplayError::Geometry {
+                context: "FRM1 frame geometry",
+                source: native_stream_types::SensorGeometryError::ZeroDimension {
+                    width: 0,
+                    height: 1,
+                },
+            })
+        ));
+        let zero_height = frame_payload(1, 0, 0);
+        assert!(matches!(
+            validate_frame_payload(&zero_height, geometry),
+            Err(NativeReplayError::Geometry {
+                context: "FRM1 frame geometry",
+                source: native_stream_types::SensorGeometryError::ZeroDimension {
+                    width: 1,
+                    height: 0,
+                },
+            })
+        ));
+        let outside_sensor = frame_payload(9, 1, 27);
+        assert!(matches!(
+            validate_frame_payload(&outside_sensor, geometry),
+            Err(NativeReplayError::InvalidSource(message))
+                if message.contains("exceeds the sensor bounds")
+        ));
+        let short_payload = frame_payload(2, 2, 11);
+        assert!(matches!(
+            validate_frame_payload(&short_payload, geometry),
+            Err(NativeReplayError::InvalidSource(message))
+                if message.contains("payload length mismatch")
+        ));
+        validate_frame_payload(&frame_payload(2, 2, 12), geometry)?;
+        Ok(())
     }
 }

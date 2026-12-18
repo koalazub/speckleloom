@@ -7,6 +7,32 @@ use crate::format::{
     RECORD_KIND_COMPLETION, RECORD_TRAILER_MAGIC, RawEvt3Attachment,
 };
 
+fn write_at(
+    target: &mut [u8],
+    offset: usize,
+    bytes: &[u8],
+) -> Result<(), RawEvt3Error> {
+    let end = offset.checked_add(bytes.len()).ok_or_else(|| {
+        RawEvt3Error::InvalidConfiguration("container field offset overflowed".into())
+    })?;
+    let slot = target.get_mut(offset..end).ok_or_else(|| {
+        RawEvt3Error::InvalidConfiguration("container field exceeds record capacity".into())
+    })?;
+    slot.copy_from_slice(bytes);
+    Ok(())
+}
+
+fn append_hashed(scratch: &mut Vec<u8>, crc: &mut Crc32, bytes: &[u8]) {
+    crc.update(bytes);
+    scratch.extend_from_slice(bytes);
+}
+
+fn overwrite_crc_field(scratch: &mut Vec<u8>, crc: u32) {
+    for (target, byte) in scratch.iter_mut().skip(12).zip(crc.to_le_bytes()) {
+        *target = byte;
+    }
+}
+
 pub(crate) fn encode_header(
     header: &ContainerHeader,
     manifest: &EvidenceManifest,
@@ -30,9 +56,9 @@ pub(crate) fn encode_header(
         ));
     }
     let mut fixed = [0u8; FILE_HEADER_FIXED_BYTES];
-    fixed[0..8].copy_from_slice(&FILE_MAGIC);
-    fixed[8..10].copy_from_slice(&header.version.to_le_bytes());
-    fixed[10..12].copy_from_slice(&header.encoding.code().to_le_bytes());
+    write_at(&mut fixed, 0, &FILE_MAGIC)?;
+    write_at(&mut fixed, 8, &header.version.to_le_bytes())?;
+    write_at(&mut fixed, 10, &header.encoding.code().to_le_bytes())?;
     let flags = if ContainerVersion::from_code(header.version)
         .is_some_and(ContainerVersion::supports_attachments)
     {
@@ -40,23 +66,26 @@ pub(crate) fn encode_header(
     } else {
         0
     };
-    fixed[12..14].copy_from_slice(&flags.to_le_bytes());
-    fixed[14..16].copy_from_slice(&0u16.to_le_bytes());
-    fixed[16..20].copy_from_slice(&header.geometry.width_px().to_le_bytes());
-    fixed[20..24].copy_from_slice(&header.geometry.height_px().to_le_bytes());
-    fixed[24..26].copy_from_slice(&header.source.kind.code().to_le_bytes());
-    fixed[26..28].copy_from_slice(&header.source.model.code().to_le_bytes());
-    fixed[28..36].copy_from_slice(&header.created_unix_ns.to_le_bytes());
-    fixed[36..52].copy_from_slice(&header.session_id);
-    fixed[52..54].copy_from_slice(&(name.len() as u16).to_le_bytes());
-    fixed[54..56].copy_from_slice(&(serial.len() as u16).to_le_bytes());
-    fixed[56..60].copy_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+    write_at(&mut fixed, 12, &flags.to_le_bytes())?;
+    write_at(&mut fixed, 14, &0u16.to_le_bytes())?;
+    write_at(&mut fixed, 16, &header.geometry.width_px().to_le_bytes())?;
+    write_at(&mut fixed, 20, &header.geometry.height_px().to_le_bytes())?;
+    write_at(&mut fixed, 24, &header.source.kind.code().to_le_bytes())?;
+    write_at(&mut fixed, 26, &header.source.model.code().to_le_bytes())?;
+    write_at(&mut fixed, 28, &header.created_unix_ns.to_le_bytes())?;
+    write_at(&mut fixed, 36, &header.session_id)?;
+    write_at(&mut fixed, 52, &(name.len() as u16).to_le_bytes())?;
+    write_at(&mut fixed, 54, &(serial.len() as u16).to_le_bytes())?;
+    write_at(&mut fixed, 56, &(manifest_bytes.len() as u32).to_le_bytes())?;
     let mut crc = Crc32::new();
-    crc.update(&fixed[..60]);
+    let prefix = fixed.get(..60).ok_or_else(|| {
+        RawEvt3Error::InvalidConfiguration("file header checksum span is unavailable".into())
+    })?;
+    crc.update(prefix);
     crc.update(name);
     crc.update(serial);
     crc.update(&manifest_bytes);
-    fixed[60..64].copy_from_slice(&crc.finish().to_le_bytes());
+    write_at(&mut fixed, 60, &crc.finish().to_le_bytes())?;
     let mut bytes = Vec::with_capacity(
         FILE_HEADER_FIXED_BYTES + name.len() + serial.len() + manifest_bytes.len(),
     );
@@ -81,16 +110,14 @@ pub(crate) fn encode_block_record(
     scratch.extend_from_slice(&0u16.to_le_bytes());
     scratch.extend_from_slice(&body_length.to_le_bytes());
     scratch.extend_from_slice(&0u32.to_le_bytes());
-    let body_start = scratch.len();
-    scratch.extend_from_slice(&sequence.to_le_bytes());
-    scratch.extend_from_slice(&host_receipt_unix_ns.to_le_bytes());
-    scratch.extend_from_slice(&host_receipt_monotonic_ns.to_le_bytes());
-    scratch.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    scratch.extend_from_slice(&0u32.to_le_bytes());
-    scratch.extend_from_slice(payload);
     let mut crc = Crc32::new();
-    crc.update(&scratch[body_start..]);
-    scratch[12..16].copy_from_slice(&crc.finish().to_le_bytes());
+    append_hashed(scratch, &mut crc, &sequence.to_le_bytes());
+    append_hashed(scratch, &mut crc, &host_receipt_unix_ns.to_le_bytes());
+    append_hashed(scratch, &mut crc, &host_receipt_monotonic_ns.to_le_bytes());
+    append_hashed(scratch, &mut crc, &(payload.len() as u32).to_le_bytes());
+    append_hashed(scratch, &mut crc, &0u32.to_le_bytes());
+    append_hashed(scratch, &mut crc, payload);
+    overwrite_crc_field(scratch, crc.finish());
     scratch.extend_from_slice(&RECORD_TRAILER_MAGIC.to_le_bytes());
 }
 
@@ -107,21 +134,23 @@ pub(crate) fn encode_attachment_record(scratch: &mut Vec<u8>, attachments: &[&Ra
     scratch.extend_from_slice(&0u16.to_le_bytes());
     scratch.extend_from_slice(&(body_length as u32).to_le_bytes());
     scratch.extend_from_slice(&0u32.to_le_bytes());
-    let body_start = scratch.len();
-    scratch.extend_from_slice(&(attachments.len() as u32).to_le_bytes());
-    for attachment in attachments {
-        scratch.extend_from_slice(&attachment.kind.code().to_le_bytes());
-        scratch.extend_from_slice(&0u16.to_le_bytes());
-        scratch.extend_from_slice(&(attachment.name.len() as u16).to_le_bytes());
-        scratch.extend_from_slice(&0u16.to_le_bytes());
-        scratch.extend_from_slice(&(attachment.payload.len() as u32).to_le_bytes());
-        scratch.extend_from_slice(&attachment.crc32.to_le_bytes());
-        scratch.extend_from_slice(attachment.name.as_bytes());
-        scratch.extend_from_slice(&attachment.payload);
-    }
     let mut crc = Crc32::new();
-    crc.update(&scratch[body_start..]);
-    scratch[12..16].copy_from_slice(&crc.finish().to_le_bytes());
+    append_hashed(scratch, &mut crc, &(attachments.len() as u32).to_le_bytes());
+    for attachment in attachments {
+        append_hashed(scratch, &mut crc, &attachment.kind.code().to_le_bytes());
+        append_hashed(scratch, &mut crc, &0u16.to_le_bytes());
+        append_hashed(scratch, &mut crc, &(attachment.name.len() as u16).to_le_bytes());
+        append_hashed(scratch, &mut crc, &0u16.to_le_bytes());
+        append_hashed(
+            scratch,
+            &mut crc,
+            &(attachment.payload.len() as u32).to_le_bytes(),
+        );
+        append_hashed(scratch, &mut crc, &attachment.crc32.to_le_bytes());
+        append_hashed(scratch, &mut crc, attachment.name.as_bytes());
+        append_hashed(scratch, &mut crc, &attachment.payload);
+    }
+    overwrite_crc_field(scratch, crc.finish());
     scratch.extend_from_slice(&RECORD_TRAILER_MAGIC.to_le_bytes());
 }
 
@@ -132,25 +161,30 @@ pub(crate) fn encode_completion_record(scratch: &mut Vec<u8>, marker: Completion
     scratch.extend_from_slice(&0u16.to_le_bytes());
     scratch.extend_from_slice(&(COMPLETION_BODY_BYTES as u32).to_le_bytes());
     scratch.extend_from_slice(&0u32.to_le_bytes());
-    let body_start = scratch.len();
-    scratch.extend_from_slice(&marker.block_count.to_le_bytes());
-    scratch.extend_from_slice(&marker.payload_bytes.to_le_bytes());
-    scratch.extend_from_slice(&marker.completed_unix_ns.to_le_bytes());
-    scratch.extend_from_slice(&marker.payload_crc32.to_le_bytes());
-    scratch.extend_from_slice(&0u32.to_le_bytes());
-    scratch.extend_from_slice(&COMPLETION_MARKER.to_le_bytes());
     let mut crc = Crc32::new();
-    crc.update(&scratch[body_start..]);
-    scratch[12..16].copy_from_slice(&crc.finish().to_le_bytes());
+    append_hashed(scratch, &mut crc, &marker.block_count.to_le_bytes());
+    append_hashed(scratch, &mut crc, &marker.payload_bytes.to_le_bytes());
+    append_hashed(scratch, &mut crc, &marker.completed_unix_ns.to_le_bytes());
+    append_hashed(scratch, &mut crc, &marker.payload_crc32.to_le_bytes());
+    append_hashed(scratch, &mut crc, &0u32.to_le_bytes());
+    append_hashed(scratch, &mut crc, &COMPLETION_MARKER.to_le_bytes());
+    overwrite_crc_field(scratch, crc.finish());
     scratch.extend_from_slice(&RECORD_TRAILER_MAGIC.to_le_bytes());
 }
 
 pub(crate) fn session_id_hex(session_id: &[u8; 16]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(32);
-    for byte in session_id {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0F) as usize] as char);
+    for &byte in session_id {
+        encoded.push(hex_digit(byte >> 4));
+        encoded.push(hex_digit(byte & 0x0F));
     }
     encoded
+}
+
+fn hex_digit(nibble: u8) -> char {
+    match nibble {
+        0..=9 => char::from(b'0' + nibble),
+        10..=15 => char::from(b'a' + nibble - 10),
+        _ => '?',
+    }
 }

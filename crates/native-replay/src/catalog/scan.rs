@@ -40,7 +40,10 @@ pub(super) fn scan_data_section(
     let mut signatures = Signatures::default();
     let mut metadata = BTreeMap::new();
     let mut attachment = None;
-    visit_records(&bytes[8..data_end], |record| {
+    let data = bytes.get(8..data_end).ok_or_else(|| {
+        NativeReplayError::InvalidSource("MCAP data section is out of bounds".to_owned())
+    })?;
+    visit_records(data, |record| {
         match record {
             Record::Header(_) | Record::Chunk { .. } | Record::DataEnd(_) => {}
             Record::Schema { header, data } => {
@@ -197,23 +200,38 @@ fn chunk_from_record(
     options: &ReplayOptions,
     has_message_indexes: bool,
 ) -> NativeReplayResult<ReplayChunk> {
-    let start = usize::try_from(raw.offset)
-        .map_err(|_| NativeReplayError::InvalidSource("chunk offset exceeds usize".to_owned()))?;
-    let end = usize::try_from(raw.length)
-        .ok()
-        .and_then(|length| start.checked_add(length))
+    let start = usize::try_from(raw.offset).map_err(|source| {
+        NativeReplayError::IntegerConversion {
+            context: "chunk offset",
+            source,
+        }
+    })?;
+    let length = usize::try_from(raw.length).map_err(|source| {
+        NativeReplayError::IntegerConversion {
+            context: "chunk length",
+            source,
+        }
+    })?;
+    let end = start
+        .checked_add(length)
         .ok_or_else(|| NativeReplayError::InvalidSource("chunk length overflows".to_owned()))?;
     if end > bytes.len() || end.saturating_sub(start) < RECORD_HEADER_BYTES as usize {
         return Err(NativeReplayError::InvalidSource(format!(
             "chunk {ordinal} points outside the source"
         )));
     }
-    if bytes[start] != op::CHUNK {
+    if bytes.get(start).copied() != Some(op::CHUNK) {
         return Err(NativeReplayError::InvalidSource(format!(
             "chunk {ordinal} is not an MCAP chunk"
         )));
     }
-    let record = mcap::parse_record(op::CHUNK, &bytes[start + 9..end])?;
+    let payload_start = start.checked_add(9).ok_or_else(|| {
+        NativeReplayError::InvalidSource(format!("chunk {ordinal} payload offset overflows"))
+    })?;
+    let payload = bytes.get(payload_start..end).ok_or_else(|| {
+        NativeReplayError::InvalidSource(format!("chunk {ordinal} points outside the source"))
+    })?;
+    let record = mcap::parse_record(op::CHUNK, payload)?;
     let Record::Chunk { header, data } = record else {
         return Err(NativeReplayError::InvalidSource(format!(
             "chunk {ordinal} is not an MCAP chunk"
@@ -244,9 +262,12 @@ fn chunk_from_record(
 }
 
 pub(super) fn chunk_times_monotonic(chunks: &[ReplayChunk]) -> bool {
-    chunks.windows(2).all(|pair| {
-        pair[0].message_start_time <= pair[1].message_start_time
-            && pair[0].message_end_time <= pair[1].message_end_time
+    chunks.windows(2).all(|pair| match pair {
+        [first, second] => {
+            first.message_start_time <= second.message_start_time
+                && first.message_end_time <= second.message_end_time
+        }
+        _ => false,
     })
 }
 
@@ -256,24 +277,31 @@ pub(super) fn projected_entry_bytes(
     chunks: &[ReplayChunk],
 ) -> usize {
     let entry_bytes = size_of::<super::ReplayEntry>() + 2 * size_of::<u32>() + size_of::<u64>();
-    let entries = summary
-        .as_deref()
-        .and_then(|summary| summary.stats.as_ref())
-        .map(|stats| {
-            signatures
+    let entries = match summary.as_deref().and_then(|summary| summary.stats.as_ref()) {
+        Some(stats) => {
+            let events = match signatures
                 .event_channel_id
                 .and_then(|id| stats.channel_message_counts.get(&id).copied())
-                .unwrap_or(0)
-                .saturating_add(
-                    signatures
-                        .trigger_channel_id
-                        .and_then(|id| stats.channel_message_counts.get(&id).copied())
-                        .unwrap_or(0),
-                )
-        })
-        .unwrap_or(0);
-    usize::try_from(entries)
-        .unwrap_or(usize::MAX)
+            {
+                Some(count) => count,
+                None => 0,
+            };
+            let triggers = match signatures
+                .trigger_channel_id
+                .and_then(|id| stats.channel_message_counts.get(&id).copied())
+            {
+                Some(count) => count,
+                None => 0,
+            };
+            events.saturating_add(triggers)
+        }
+        None => 0,
+    };
+    let entries = match usize::try_from(entries) {
+        Ok(entries) => entries,
+        Err(_) => usize::MAX,
+    };
+    entries
         .saturating_mul(entry_bytes)
         .saturating_add(chunks.len().saturating_mul(size_of::<ReplayChunk>()))
         .saturating_add(chunks.len().saturating_mul(2 * size_of::<(u32, u64)>()))
@@ -284,23 +312,38 @@ pub(crate) fn read_chunk_payload<'a>(
     chunk: &ReplayChunk,
     ordinal: usize,
 ) -> NativeReplayResult<(ChunkHeader, &'a [u8])> {
-    let start = usize::try_from(chunk.file_offset)
-        .map_err(|_| NativeReplayError::InvalidSource("chunk offset exceeds usize".to_owned()))?;
-    let end = usize::try_from(chunk.length)
-        .ok()
-        .and_then(|length| start.checked_add(length))
+    let start = usize::try_from(chunk.file_offset).map_err(|source| {
+        NativeReplayError::IntegerConversion {
+            context: "chunk offset",
+            source,
+        }
+    })?;
+    let length = usize::try_from(chunk.length).map_err(|source| {
+        NativeReplayError::IntegerConversion {
+            context: "chunk length",
+            source,
+        }
+    })?;
+    let end = start
+        .checked_add(length)
         .ok_or_else(|| NativeReplayError::InvalidSource("chunk length overflows".to_owned()))?;
     if end > bytes.len() || end.saturating_sub(start) < RECORD_HEADER_BYTES as usize {
         return Err(NativeReplayError::InvalidSource(format!(
             "chunk {ordinal} points outside the source"
         )));
     }
-    if bytes[start] != op::CHUNK {
+    if bytes.get(start).copied() != Some(op::CHUNK) {
         return Err(NativeReplayError::InvalidSource(format!(
             "chunk {ordinal} is not an MCAP chunk"
         )));
     }
-    let record = mcap::parse_record(op::CHUNK, &bytes[start + 9..end])?;
+    let payload_start = start.checked_add(9).ok_or_else(|| {
+        NativeReplayError::InvalidSource(format!("chunk {ordinal} payload offset overflows"))
+    })?;
+    let payload = bytes.get(payload_start..end).ok_or_else(|| {
+        NativeReplayError::InvalidSource(format!("chunk {ordinal} points outside the source"))
+    })?;
+    let record = mcap::parse_record(op::CHUNK, payload)?;
     let Record::Chunk { header, data } = record else {
         return Err(NativeReplayError::InvalidSource(format!(
             "chunk {ordinal} is not an MCAP chunk"
@@ -367,24 +410,23 @@ fn scan_raw_chunks(bytes: &[u8], data_end: usize) -> NativeReplayResult<Vec<RawC
                 "MCAP record header is truncated".to_owned(),
             ));
         }
-        let opcode = bytes[offset];
-        let length = u64::from_le_bytes([
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-            bytes[offset + 8],
-        ]);
-        let record_end = header_end
-            .checked_add(usize::try_from(length).map_err(|_| {
-                NativeReplayError::InvalidSource("MCAP record length exceeds usize".to_owned())
-            })?)
-            .ok_or_else(|| {
-                NativeReplayError::InvalidSource("MCAP record length overflows".to_owned())
-            })?;
+        let Some(&[opcode, b1, b2, b3, b4, b5, b6, b7, b8]) =
+            bytes.get(offset..header_end)
+        else {
+            return Err(NativeReplayError::InvalidSource(
+                "MCAP record header is truncated".to_owned(),
+            ));
+        };
+        let length = u64::from_le_bytes([b1, b2, b3, b4, b5, b6, b7, b8]);
+        let length = usize::try_from(length).map_err(|source| {
+            NativeReplayError::IntegerConversion {
+                context: "MCAP record length",
+                source,
+            }
+        })?;
+        let record_end = header_end.checked_add(length).ok_or_else(|| {
+            NativeReplayError::InvalidSource("MCAP record length overflows".to_owned())
+        })?;
         if record_end > data_end {
             return Err(NativeReplayError::InvalidSource(
                 "MCAP record extends past the data section".to_owned(),

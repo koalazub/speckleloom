@@ -4,13 +4,43 @@ use std::{
 };
 
 use native_stream_types::NativeRecordingConfiguration;
-use native_stream_types::recording_context::{CONTEXT_METADATA_PREFIX, RecordingContext};
+use native_stream_types::recording_context::{
+    CONTEXT_METADATA_PREFIX, RecordingContext, RecordingContextError,
+};
 
 use crate::{
     BUILTIN_ATTACHMENT_RESERVE_BYTES, BUILTIN_METADATA_RESERVE_BYTES, MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENT_COUNT, MAX_METADATA_FIELDS, MAX_METADATA_TEXT_BYTES, MAX_METADATA_TOTAL_BYTES,
     MAX_TEXT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES, RecordingSource, SOURCE_KIND_METADATA_KEY,
 };
+
+#[derive(Debug, thiserror::Error)]
+pub enum NativeRecordingConfigurationError {
+    #[error("recording configuration has too many metadata fields")]
+    TooManyMetadataFields,
+    #[error("recording configuration has too many attachments")]
+    TooManyAttachments,
+    #[error("recording configuration metadata keys cannot be empty")]
+    EmptyMetadataKey,
+    #[error("recording configuration metadata text exceeds {maximum} bytes")]
+    MetadataTextTooLong { maximum: usize },
+    #[error("duplicate recording configuration key {key:?}")]
+    DuplicateMetadataKey { key: String },
+    #[error("recording metadata exceeds the {maximum}-byte reader limit")]
+    MetadataExceedsLimit { maximum: usize },
+    #[error("recording attachment {name:?} has an invalid name or media type")]
+    InvalidAttachment { name: String },
+    #[error("duplicate recording attachment {name:?}")]
+    DuplicateAttachment { name: String },
+    #[error("recording attachment {name:?} exceeds {maximum} bytes")]
+    AttachmentTooLarge { name: String, maximum: usize },
+    #[error("recording attachments exceed the {maximum}-byte reader limit")]
+    AttachmentsExceedLimit { maximum: usize },
+    #[error("{SOURCE_KIND_METADATA_KEY} must be either camera or synthetic")]
+    InvalidSourceKind,
+    #[error(transparent)]
+    Context(#[from] RecordingContextError),
+}
 
 pub(crate) struct RecordingAttachment {
     pub(crate) name: String,
@@ -29,9 +59,12 @@ pub(crate) struct ValidatedRecordingConfiguration {
 impl ValidatedRecordingConfiguration {
     pub(crate) fn from_public(
         configuration: Option<&NativeRecordingConfiguration>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, NativeRecordingConfigurationError> {
         let empty = NativeRecordingConfiguration::default();
-        let configuration = configuration.unwrap_or(&empty);
+        let configuration = match configuration {
+            Some(configuration) => configuration,
+            None => &empty,
+        };
         let source = parse_source(&configuration.metadata)?;
         if configuration.metadata.len()
             > MAX_METADATA_FIELDS + native_stream_types::recording_context::MAX_CONTEXT_FIELDS
@@ -42,26 +75,30 @@ impl ValidatedRecordingConfiguration {
                 .count()
                 > MAX_METADATA_FIELDS
         {
-            return Err("recording configuration has too many metadata fields".into());
+            return Err(NativeRecordingConfigurationError::TooManyMetadataFields);
         }
         let context = configuration.recording_context()?;
         context.validate()?;
         let context_metadata = context.metadata()?;
         if configuration.attachments.len() + 2 > MAX_ATTACHMENT_COUNT {
-            return Err("recording configuration has too many attachments".into());
+            return Err(NativeRecordingConfigurationError::TooManyAttachments);
         }
         let mut metadata = BTreeMap::new();
         let mut seen_keys = BTreeSet::new();
         let mut metadata_bytes = 0usize;
         for (key, value) in &configuration.metadata {
             if key.is_empty() {
-                return Err("recording configuration metadata keys cannot be empty".into());
+                return Err(NativeRecordingConfigurationError::EmptyMetadataKey);
             }
             if key.len() > MAX_METADATA_TEXT_BYTES || value.len() > MAX_METADATA_TEXT_BYTES {
-                return Err("recording configuration metadata text exceeds 4096 bytes".into());
+                return Err(NativeRecordingConfigurationError::MetadataTextTooLong {
+                    maximum: MAX_METADATA_TEXT_BYTES,
+                });
             }
             if !seen_keys.insert(key.as_str()) {
-                return Err(format!("duplicate recording configuration key {key:?}"));
+                return Err(NativeRecordingConfigurationError::DuplicateMetadataKey {
+                    key: key.clone(),
+                });
             }
             metadata_bytes = metadata_bytes
                 .saturating_add(key.len())
@@ -72,7 +109,9 @@ impl ValidatedRecordingConfiguration {
         }
         if metadata_bytes.saturating_add(BUILTIN_METADATA_RESERVE_BYTES) > MAX_METADATA_TOTAL_BYTES
         {
-            return Err("recording metadata exceeds the 256 KiB reader limit".into());
+            return Err(NativeRecordingConfigurationError::MetadataExceedsLimit {
+                maximum: MAX_METADATA_TOTAL_BYTES,
+            });
         }
         let mut attachments = Vec::with_capacity(configuration.attachments.len());
         let mut attachment_names = BTreeSet::new();
@@ -84,13 +123,20 @@ impl ValidatedRecordingConfiguration {
                 || name == "device.pcapmsg"
                 || name == "completion.pcapmsg"
             {
-                return Err("recording attachment name or media type is invalid".into());
+                return Err(NativeRecordingConfigurationError::InvalidAttachment {
+                    name: name.clone(),
+                });
             }
             if !attachment_names.insert(name.as_str()) {
-                return Err(format!("duplicate recording attachment {name:?}"));
+                return Err(NativeRecordingConfigurationError::DuplicateAttachment {
+                    name: name.clone(),
+                });
             }
             if payload.len() > MAX_ATTACHMENT_BYTES {
-                return Err(format!("recording attachment {name:?} exceeds 4 MiB"));
+                return Err(NativeRecordingConfigurationError::AttachmentTooLarge {
+                    name: name.clone(),
+                    maximum: MAX_ATTACHMENT_BYTES,
+                });
             }
             attachment_bytes = attachment_bytes.saturating_add(payload.len());
             attachments.push(RecordingAttachment {
@@ -102,7 +148,9 @@ impl ValidatedRecordingConfiguration {
         if attachment_bytes.saturating_add(BUILTIN_ATTACHMENT_RESERVE_BYTES)
             > MAX_TOTAL_ATTACHMENT_BYTES
         {
-            return Err("recording attachments exceed the 8 MiB reader limit".into());
+            return Err(NativeRecordingConfigurationError::AttachmentsExceedLimit {
+                maximum: MAX_TOTAL_ATTACHMENT_BYTES,
+            });
         }
         Ok(Self {
             source,
@@ -114,18 +162,20 @@ impl ValidatedRecordingConfiguration {
     }
 }
 
-fn parse_source(metadata: &[(String, String)]) -> Result<RecordingSource, String> {
-    let source_kind = metadata
+fn parse_source(
+    metadata: &[(String, String)],
+) -> Result<RecordingSource, NativeRecordingConfigurationError> {
+    let source_kind = match metadata
         .iter()
         .find(|(key, _)| key == SOURCE_KIND_METADATA_KEY)
-        .map(|(_, value)| value.as_str())
-        .unwrap_or("camera");
+    {
+        Some((_, value)) => value.as_str(),
+        None => "camera",
+    };
     match source_kind {
         "camera" => Ok(RecordingSource::Camera),
         "synthetic" => Ok(RecordingSource::Synthetic),
-        _ => Err(format!(
-            "{SOURCE_KIND_METADATA_KEY} must be either camera or synthetic"
-        )),
+        _ => Err(NativeRecordingConfigurationError::InvalidSourceKind),
     }
 }
 

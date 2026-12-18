@@ -16,16 +16,25 @@ impl ReplayTime {
     }
 
     pub fn from_duration_saturating(duration: Duration) -> Self {
-        Self(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+        match u64::try_from(duration.as_nanos()) {
+            Ok(nanoseconds) => Self(nanoseconds),
+            Err(_) => Self(u64::MAX),
+        }
     }
 
     pub fn checked_add(self, duration: Duration) -> Option<Self> {
-        let nanos = u64::try_from(duration.as_nanos()).ok()?;
+        let nanos = match u64::try_from(duration.as_nanos()) {
+            Ok(nanos) => nanos,
+            Err(_) => return None,
+        };
         self.0.checked_add(nanos).map(Self)
     }
 
     pub fn saturating_add(self, duration: Duration) -> Self {
-        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let nanos = match u64::try_from(duration.as_nanos()) {
+            Ok(nanos) => nanos,
+            Err(_) => u64::MAX,
+        };
         Self(self.0.saturating_add(nanos))
     }
 

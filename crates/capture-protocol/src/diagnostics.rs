@@ -240,10 +240,10 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
             finalized: recording.is_some_and(|value| value.finalized()),
             error: recording.and_then(|value| value.error().map(str::to_owned)),
             error_category: recording.and_then(|value| value.error_category().map(str::to_owned)),
-            outcome: recording_outcome
-                .map(decode_wire_enum)
-                .transpose()?
-                .unwrap_or_default(),
+            outcome: match recording_outcome.map(decode_wire_enum).transpose()? {
+                Some(outcome) => outcome,
+                None => wire::RecordingOutcome::default(),
+            },
             raw_evidence: RawEvidenceDiagnostics {
                 phase: raw_evidence_phase.map(decode_wire_enum).transpose()?,
                 path: raw_evidence.and_then(|value| value.path().map(str::to_owned)),

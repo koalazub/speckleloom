@@ -19,7 +19,7 @@ use crate::format::{
     RawEvt3Spec, SensorClockStartMicros,
 };
 
-use state::{Slot, StartupState, State, WriterShared, lock_state};
+use state::{Slot, StartupState, State, WriterShared, lock_state, wait_state};
 pub use worker::EvidenceSink;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +84,88 @@ pub struct HostReceipt {
     pub monotonic_ns: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SinkError {
+    kind: io::ErrorKind,
+    message: String,
+}
+
+impl SinkError {
+    pub fn new(kind: io::ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn from_io(error: &io::Error) -> Self {
+        Self::new(error.kind(), error.to_string())
+    }
+
+    pub fn kind(&self) -> io::ErrorKind {
+        self.kind
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for SinkError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SinkError {}
+
+#[derive(Clone, Debug)]
+pub enum CompletionTimestampError {
+    BeforeUnixEpoch(std::time::SystemTimeError),
+    NanosecondsOverflow(std::num::TryFromIntError),
+    Unavailable,
+    Zero,
+}
+
+impl PartialEq for CompletionTimestampError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::BeforeUnixEpoch(left), Self::BeforeUnixEpoch(right)) => {
+                left.duration() == right.duration()
+            }
+            (Self::NanosecondsOverflow(_), Self::NanosecondsOverflow(_)) => true,
+            (Self::Unavailable, Self::Unavailable) => true,
+            (Self::Zero, Self::Zero) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for CompletionTimestampError {}
+
+impl std::fmt::Display for CompletionTimestampError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeUnixEpoch(error) => write!(formatter, "system clock predates the Unix epoch: {error}"),
+            Self::NanosecondsOverflow(error) => {
+                write!(formatter, "system clock duration exceeds uint64 nanoseconds: {error}")
+            }
+            Self::Unavailable => formatter.write_str("completion timestamp is unavailable"),
+            Self::Zero => formatter.write_str("completion timestamp is zero"),
+        }
+    }
+}
+
+impl std::error::Error for CompletionTimestampError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BeforeUnixEpoch(error) => Some(error),
+            Self::NanosecondsOverflow(error) => Some(error),
+            Self::Unavailable | Self::Zero => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum IncompleteReason {
     #[error("raw block pool with {slots} slots was exhausted")]
@@ -111,9 +193,14 @@ pub enum IncompleteReason {
     #[error("raw recording was cancelled")]
     Cancelled,
     #[error("raw container {operation} failed: {message}")]
-    SinkFailure { operation: String, message: String },
-    #[error("completion timestamp is unavailable")]
-    InvalidCompletionTimestamp,
+    SinkFailure {
+        operation: String,
+        message: String,
+        #[source]
+        source: SinkError,
+    },
+    #[error("completion timestamp is unavailable: {0}")]
+    InvalidCompletionTimestamp(#[source] CompletionTimestampError),
     #[error("raw writer thread panicked")]
     WriterPanicked,
 }
@@ -181,26 +268,40 @@ struct PreparedWriter {
     attachment_record: Vec<u8>,
 }
 
-struct CleanupGuard(Option<PathBuf>);
+struct CleanupGuard {
+    path: Option<PathBuf>,
+    shared: Arc<WriterShared>,
+}
 
 impl CleanupGuard {
     fn disarm(mut self) -> Option<PathBuf> {
-        self.0.take()
+        self.path.take()
     }
 }
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = remove_and_sync_container(&path);
+        if let Some(path) = self.path.take()
+            && let Err(error) = remove_and_sync_container(&path)
+        {
+            match lock_state(&self.shared) {
+                Ok(mut state) => {
+                    state.latch_sink_failure("cleanup", &error);
+                    let receipt = state.receipt_from_state();
+                    state.receipt = Some(receipt);
+                }
+                Err(_) => self.shared.wake.notify_all(),
+            }
+            self.shared.wake.notify_all();
         }
     }
 }
 
 fn parent_directory(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
@@ -296,7 +397,10 @@ impl RawEvt3Writer {
         });
         let thread_shared = Arc::clone(&shared);
         let scratch_capacity = BLOCK_RECORD_OVERHEAD_BYTES + pool.block_capacity_bytes;
-        let cleanup = CleanupGuard(cleanup_path);
+        let cleanup = CleanupGuard {
+            path: cleanup_path,
+            shared: Arc::clone(&shared),
+        };
         let thread = thread::Builder::new()
             .name("native-raw-evt3-writer".to_owned())
             .spawn(move || worker::run_writer(sink, thread_shared, scratch_capacity))?;
@@ -328,7 +432,10 @@ impl RawEvt3Writer {
         prepared.spec.evt3_initial_state = evt3_initial_state;
         let preamble = worker::encode_preamble(&prepared.spec, &prepared.attachment_record)?;
         {
-            let mut state = lock_state(&self.shared);
+            let mut state = match lock_state(&self.shared) {
+                Ok(state) => state,
+                Err(error) => return Err(error),
+            };
             state.preamble = Some(preamble);
             state.phase = RawEvt3WriterPhase::Accepting;
         }
@@ -341,7 +448,10 @@ impl RawEvt3Writer {
     pub fn ready_waiter(&self) -> Box<dyn FnOnce() -> Result<(), RawEvt3Error> + Send + 'static> {
         let shared = Arc::clone(&self.shared);
         Box::new(move || {
-            let mut state = lock_state(&shared);
+            let mut state = match lock_state(&shared) {
+                Ok(state) => state,
+                Err(error) => return Err(error),
+            };
             if state.phase == RawEvt3WriterPhase::Preparing {
                 return Err(RawEvt3Error::InvalidConfiguration(
                     "raw EVT3 writer has not been started".into(),
@@ -354,10 +464,10 @@ impl RawEvt3Writer {
                         return Err(RawEvt3Error::Io(io::Error::new(*kind, message.clone())));
                     }
                     StartupState::Pending => {
-                        state = shared
-                            .wake
-                            .wait(state)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state = match wait_state(&shared, state) {
+                            Ok(state) => state,
+                            Err(error) => return Err(error),
+                        };
                     }
                 }
             }
@@ -369,7 +479,12 @@ impl RawEvt3Writer {
     }
 
     pub fn admit_block(&self, receipt: HostReceipt, bytes: &[u8]) -> Result<u64, AdmissionError> {
-        let mut state = lock_state(&self.shared);
+        let mut state = match lock_state(&self.shared) {
+            Ok(state) => state,
+            Err(_) => {
+                return Err(AdmissionError::Incomplete(IncompleteReason::WriterPanicked));
+            }
+        };
         if let Some(reason) = state.incomplete_reason() {
             return Err(AdmissionError::Incomplete(reason.clone()));
         }
@@ -389,12 +504,12 @@ impl RawEvt3Writer {
             })
         } else if receipt.unix_ns == 0 {
             Some(IncompleteReason::InvalidReceiptTimestamp)
-        } else if state
+        } else if let Some(previous) = state
             .last_receipt_monotonic_ns
-            .is_some_and(|previous| receipt.monotonic_ns < previous)
+            .filter(|previous| receipt.monotonic_ns < *previous)
         {
             Some(IncompleteReason::NonMonotonicReceipt {
-                previous_monotonic_ns: state.last_receipt_monotonic_ns.unwrap_or_default(),
+                previous_monotonic_ns: previous,
                 monotonic_ns: receipt.monotonic_ns,
             })
         } else {
@@ -425,7 +540,13 @@ impl RawEvt3Writer {
             return Err(AdmissionError::Incomplete(reason));
         };
         state.next_sequence = next_sequence;
-        state.admit_into_slot(index, sequence, receipt, bytes);
+        if let Err(reason) = state.admit_into_slot(index, sequence, receipt, bytes) {
+            state.free.push_front(index);
+            state.latch(reason.clone());
+            drop(state);
+            self.shared.wake.notify_all();
+            return Err(AdmissionError::Incomplete(reason));
+        }
         state.queue_high_water_blocks = state
             .queue_high_water_blocks
             .max(state.ready.len().saturating_add(state.in_flight_blocks));
@@ -435,17 +556,24 @@ impl RawEvt3Writer {
     }
 
     pub fn cancel(&self) {
-        let mut state = lock_state(&self.shared);
-        if state.phase == RawEvt3WriterPhase::Accepting {
-            state.latch(IncompleteReason::Cancelled);
-            drop(state);
-            self.shared.wake.notify_all();
+        match lock_state(&self.shared) {
+            Ok(mut state) => {
+                if state.phase == RawEvt3WriterPhase::Accepting {
+                    state.latch(IncompleteReason::Cancelled);
+                    drop(state);
+                    self.shared.wake.notify_all();
+                }
+            }
+            Err(_) => self.shared.wake.notify_all(),
         }
     }
 
-    pub fn stats(&self) -> RawEvt3WriterStats {
-        let state = lock_state(&self.shared);
-        state.stats(&self.pool)
+    pub fn stats(&self) -> Result<RawEvt3WriterStats, RawEvt3Error> {
+        let state = match lock_state(&self.shared) {
+            Ok(state) => state,
+            Err(error) => return Err(error),
+        };
+        Ok(state.stats(&self.pool))
     }
 
     pub fn finish(mut self) -> RawEvt3Receipt {
@@ -454,72 +582,88 @@ impl RawEvt3Writer {
 
     fn shutdown(&mut self) -> RawEvt3Receipt {
         if self.prepared.is_some() {
-            {
-                let mut state = lock_state(&self.shared);
-                if state.phase == RawEvt3WriterPhase::Preparing {
-                    state.phase = RawEvt3WriterPhase::Finished;
-                    state.latch(IncompleteReason::Cancelled);
-                    let receipt = state.receipt_from_state();
-                    state.receipt = Some(receipt);
+            match lock_state(&self.shared) {
+                Ok(mut state) => {
+                    if state.phase == RawEvt3WriterPhase::Preparing {
+                        state.phase = RawEvt3WriterPhase::Finished;
+                        state.latch(IncompleteReason::Cancelled);
+                        let receipt = state.receipt_from_state();
+                        state.receipt = Some(receipt);
+                    }
                 }
+                Err(_) => self.shared.wake.notify_all(),
             }
             self.shared.wake.notify_all();
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
+            if let Some(thread) = self.thread.take()
+                && thread.join().is_err()
+                && let Ok(mut state) = lock_state(&self.shared)
+            {
+                state.latch(IncompleteReason::WriterPanicked);
+                state.phase = RawEvt3WriterPhase::Finished;
+                let receipt = state.receipt_from_state();
+                state.receipt = Some(receipt);
             }
             if let Some(path) = self.cleanup_path.take()
                 && let Err(error) = remove_and_sync_container(&path)
+                && let Ok(mut state) = lock_state(&self.shared)
             {
-                let mut state = lock_state(&self.shared);
-                let mut receipt = state
-                    .receipt
-                    .clone()
-                    .unwrap_or_else(|| state.receipt_from_state());
+                let mut receipt = receipt_or_from_state(&state);
                 receipt.outcome = RawEvt3Outcome::Incomplete(IncompleteReason::SinkFailure {
                     operation: "cleanup".to_owned(),
                     message: error.to_string(),
+                    source: SinkError::from_io(&error),
                 });
                 state.receipt = Some(receipt);
             }
             self.prepared = None;
-            let state = lock_state(&self.shared);
-            return state
-                .receipt
-                .clone()
-                .unwrap_or_else(|| state.receipt_from_state());
+            return match lock_state(&self.shared) {
+                Ok(state) => receipt_or_from_state(&state),
+                Err(_) => poisoned_receipt(self.pool),
+            };
         }
         let Some(thread) = self.thread.take() else {
-            let mut state = lock_state(&self.shared);
-            state.latch(IncompleteReason::WriterPanicked);
-            state.phase = RawEvt3WriterPhase::Finished;
-            return state.receipt_from_state();
-        };
-        {
-            let mut state = lock_state(&self.shared);
-            if state.phase == RawEvt3WriterPhase::Accepting {
-                let timestamp = unix_time_ns();
-                if timestamp.is_none() {
-                    state.latch(IncompleteReason::InvalidCompletionTimestamp);
+            return match lock_state(&self.shared) {
+                Ok(mut state) => {
+                    state.latch(IncompleteReason::WriterPanicked);
+                    state.phase = RawEvt3WriterPhase::Finished;
+                    state.receipt_from_state()
                 }
-                state.completion_unix_ns = timestamp;
-                state.phase = RawEvt3WriterPhase::Finishing;
+                Err(_) => poisoned_receipt(self.pool),
+            };
+        };
+        match lock_state(&self.shared) {
+            Ok(mut state) => {
+                if state.phase == RawEvt3WriterPhase::Accepting {
+                    match unix_time_ns() {
+                        Ok(timestamp) => state.completion_unix_ns = Some(timestamp),
+                        Err(source) => {
+                            state.latch(IncompleteReason::InvalidCompletionTimestamp(source));
+                            state.completion_unix_ns = None;
+                        }
+                    }
+                    state.phase = RawEvt3WriterPhase::Finishing;
+                }
+            }
+            Err(_) => {
+                self.shared.wake.notify_all();
+                std::mem::drop(thread.join());
+                return poisoned_receipt(self.pool);
             }
         }
         self.shared.wake.notify_all();
         match thread.join() {
-            Ok(()) => {
-                let state = lock_state(&self.shared);
-                state
-                    .receipt
-                    .clone()
-                    .unwrap_or_else(|| state.receipt_from_state())
-            }
-            Err(_) => {
-                let mut state = lock_state(&self.shared);
-                state.latch(IncompleteReason::WriterPanicked);
-                state.phase = RawEvt3WriterPhase::Finished;
-                state.receipt_from_state()
-            }
+            Ok(()) => match lock_state(&self.shared) {
+                Ok(state) => receipt_or_from_state(&state),
+                Err(_) => poisoned_receipt(self.pool),
+            },
+            Err(_) => match lock_state(&self.shared) {
+                Ok(mut state) => {
+                    state.latch(IncompleteReason::WriterPanicked);
+                    state.phase = RawEvt3WriterPhase::Finished;
+                    state.receipt_from_state()
+                }
+                Err(_) => poisoned_receipt(self.pool),
+            },
         }
     }
 }
@@ -527,13 +671,34 @@ impl RawEvt3Writer {
 impl Drop for RawEvt3Writer {
     fn drop(&mut self) {
         if self.prepared.is_some() {
-            let _ = self.shutdown();
+            self.shutdown();
             return;
         }
         if self.thread.is_some() {
             self.cancel();
-            let _ = self.shutdown();
+            self.shutdown();
         }
+    }
+}
+
+fn receipt_or_from_state(state: &State) -> RawEvt3Receipt {
+    match &state.receipt {
+        Some(receipt) => receipt.clone(),
+        None => state.receipt_from_state(),
+    }
+}
+
+fn poisoned_receipt(pool: RawEvt3PoolConfig) -> RawEvt3Receipt {
+    RawEvt3Receipt {
+        outcome: RawEvt3Outcome::Incomplete(IncompleteReason::WriterPanicked),
+        blocks_accepted: 0,
+        blocks_written: 0,
+        blocks_unwritten: 0,
+        payload_bytes_written: 0,
+        file_bytes_written: 0,
+        pool_slots: pool.slots,
+        pool_slot_capacity_bytes: pool.block_capacity_bytes,
+        queue_high_water_blocks: 0,
     }
 }
 
@@ -647,10 +812,15 @@ pub fn encode_evidence_completion_record(marker: CompletionMarker) -> Vec<u8> {
     record
 }
 
-fn unix_time_ns() -> Option<u64> {
-    SystemTime::now()
+fn unix_time_ns() -> Result<u64, CompletionTimestampError> {
+    let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
-        .filter(|timestamp| *timestamp != 0)
+        .map_err(CompletionTimestampError::BeforeUnixEpoch)?;
+    let nanoseconds = u64::try_from(elapsed.as_nanos())
+        .map_err(CompletionTimestampError::NanosecondsOverflow)?;
+    if nanoseconds == 0 {
+        Err(CompletionTimestampError::Zero)
+    } else {
+        Ok(nanoseconds)
+    }
 }

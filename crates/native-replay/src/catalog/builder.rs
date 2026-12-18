@@ -89,7 +89,9 @@ pub(super) fn build_full(input: FullBuildInput<'_>) -> NativeReplayResult<Catalo
     if let Some(summary) = summary {
         builder.seed_summary(summary)?;
     }
-    let data = &bytes[8..data_end];
+    let data = bytes.get(8..data_end).ok_or_else(|| {
+        NativeReplayError::InvalidSource("MCAP data section is out of bounds".to_owned())
+    })?;
     visit_records(data, |record| {
         builder.handle_record(record, summary, &summary_chunks)
     })?;
@@ -187,9 +189,7 @@ impl Builder<'_> {
             Record::DataEnd(_) => {
                 self.data_end_seen = true;
             }
-            Record::Statistics(stats) => {
-                let _ = stats;
-            }
+            Record::Statistics(_) => {}
             Record::Footer(_) => {}
             _ => {}
         }
@@ -339,7 +339,10 @@ impl Builder<'_> {
         }
         if let Some(indexes) = &message_indexes {
             for (channel_id, entries) in indexes {
-                let consumed = positions.get(channel_id).copied().unwrap_or(0);
+                let consumed = match positions.get(channel_id).copied() {
+                    Some(consumed) => consumed,
+                    None => 0,
+                };
                 if consumed != entries.len() {
                     return Err(NativeReplayError::InvalidSource(format!(
                         "chunk {ordinal} message index for channel {channel_id} has {} entries but {consumed} were consumed",
@@ -500,15 +503,17 @@ impl Builder<'_> {
                         sensor_end_us: summary.last_us,
                         chunk_ordinal: ordinal,
                         message_offset,
-                        event_offset: u32::try_from(counts.event_count).map_err(|_| {
-                            NativeReplayError::LimitExceeded(
-                                "chunk event offset exceeds uint32".to_owned(),
-                            )
+                        event_offset: u32::try_from(counts.event_count).map_err(|source| {
+                            NativeReplayError::IntegerConversion {
+                                context: "chunk event offset",
+                                source,
+                            }
                         })?,
-                        trigger_offset: u32::try_from(counts.trigger_count).map_err(|_| {
-                            NativeReplayError::LimitExceeded(
-                                "chunk trigger offset exceeds uint32".to_owned(),
-                            )
+                        trigger_offset: u32::try_from(counts.trigger_count).map_err(|source| {
+                            NativeReplayError::IntegerConversion {
+                                context: "chunk trigger offset",
+                                source,
+                            }
                         })?,
                         channel_id: header.channel_id,
                     });
@@ -539,15 +544,17 @@ impl Builder<'_> {
                         sensor_end_us: summary.last_us,
                         chunk_ordinal: ordinal,
                         message_offset,
-                        event_offset: u32::try_from(counts.event_count).map_err(|_| {
-                            NativeReplayError::LimitExceeded(
-                                "chunk event offset exceeds uint32".to_owned(),
-                            )
+                        event_offset: u32::try_from(counts.event_count).map_err(|source| {
+                            NativeReplayError::IntegerConversion {
+                                context: "chunk event offset",
+                                source,
+                            }
                         })?,
-                        trigger_offset: u32::try_from(counts.trigger_count).map_err(|_| {
-                            NativeReplayError::LimitExceeded(
-                                "chunk trigger offset exceeds uint32".to_owned(),
-                            )
+                        trigger_offset: u32::try_from(counts.trigger_count).map_err(|source| {
+                            NativeReplayError::IntegerConversion {
+                                context: "chunk trigger offset",
+                                source,
+                            }
                         })?,
                         channel_id: header.channel_id,
                     });
@@ -646,11 +653,10 @@ impl Builder<'_> {
                 ));
             }
             for (channel_id, expected) in &stats.channel_message_counts {
-                let decoded = self
-                    .channel_message_counts
-                    .get(channel_id)
-                    .copied()
-                    .unwrap_or(0);
+                let decoded = match self.channel_message_counts.get(channel_id).copied() {
+                    Some(decoded) => decoded,
+                    None => 0,
+                };
                 if decoded != *expected {
                     return Err(NativeReplayError::InvalidSource(format!(
                         "channel {channel_id} decoded {decoded} messages but summary declares {expected}"
@@ -676,28 +682,46 @@ impl Builder<'_> {
                 self.options.max_index_bytes
             )));
         }
-        let mut end_order = (0..self.entries.len() as u32).collect::<Vec<_>>();
-        end_order.sort_by_key(|&index| {
-            let entry = &self.entries[index as usize];
-            (entry.sensor_end_us, entry.sensor_start_us, index)
+        let entry_count = u32::try_from(self.entries.len()).map_err(|source| {
+            NativeReplayError::IntegerConversion {
+                context: "replay entry count",
+                source,
+            }
+        })?;
+        let mut end_order = (0..entry_count).collect::<Vec<_>>();
+        end_order.sort_by_key(|&index| match self.entries.get(index as usize) {
+            Some(entry) => (entry.sensor_end_us, entry.sensor_start_us, index),
+            None => (u64::MAX, u64::MAX, index),
         });
         let sensor_end_by_order = end_order
             .iter()
-            .map(|&index| self.entries[index as usize].sensor_end_us)
+            .filter_map(|&index| {
+                self.entries
+                    .get(index as usize)
+                    .map(|entry| entry.sensor_end_us)
+            })
             .collect::<Vec<_>>();
-        let mut event_start_order = (0..self.entries.len() as u32)
-            .filter(|&index| self.entries[index as usize].channel_id == event_channel_id)
+        let mut event_start_order = (0..entry_count)
+            .filter(|&index| {
+                self.entries
+                    .get(index as usize)
+                    .is_some_and(|entry| entry.channel_id == event_channel_id)
+            })
             .collect::<Vec<_>>();
-        event_start_order.sort_by_key(|&index| {
-            let entry = &self.entries[index as usize];
-            (entry.sensor_start_us, entry.sensor_end_us, index)
+        event_start_order.sort_by_key(|&index| match self.entries.get(index as usize) {
+            Some(entry) => (entry.sensor_start_us, entry.sensor_end_us, index),
+            None => (u64::MAX, u64::MAX, index),
         });
-        let mut trigger_start_order = (0..self.entries.len() as u32)
-            .filter(|&index| self.entries[index as usize].channel_id == trigger_channel_id)
+        let mut trigger_start_order = (0..entry_count)
+            .filter(|&index| {
+                self.entries
+                    .get(index as usize)
+                    .is_some_and(|entry| entry.channel_id == trigger_channel_id)
+            })
             .collect::<Vec<_>>();
-        trigger_start_order.sort_by_key(|&index| {
-            let entry = &self.entries[index as usize];
-            (entry.sensor_start_us, entry.sensor_end_us, index)
+        trigger_start_order.sort_by_key(|&index| match self.entries.get(index as usize) {
+            Some(entry) => (entry.sensor_start_us, entry.sensor_end_us, index),
+            None => (u64::MAX, u64::MAX, index),
         });
         let message_chunks = self
             .chunks
@@ -803,26 +827,28 @@ fn activity_bins(
         let offset = timestamp.saturating_sub(u128::from(sensor_start_us));
         let index = ((offset * ACTIVITY_BIN_COUNT as u128) / span) as usize;
         let index = index.min(ACTIVITY_BIN_COUNT - 1);
-        on[index] = on[index].saturating_add(bucket_on);
-        off[index] = off[index].saturating_add(bucket_off);
+        if let Some(slot) = on.get_mut(index) {
+            *slot = slot.saturating_add(bucket_on);
+        }
+        if let Some(slot) = off.get_mut(index) {
+            *slot = slot.saturating_add(bucket_off);
+        }
     }
     let on = on
         .into_iter()
         .map(|value| {
-            u32::try_from(value).map_err(|_| {
-                NativeReplayError::LimitExceeded(
-                    "ON activity exceeds the uint32 timeline range".to_owned(),
-                )
+            u32::try_from(value).map_err(|source| NativeReplayError::IntegerConversion {
+                context: "ON activity",
+                source,
             })
         })
         .collect::<NativeReplayResult<Vec<_>>>()?;
     let off = off
         .into_iter()
         .map(|value| {
-            u32::try_from(value).map_err(|_| {
-                NativeReplayError::LimitExceeded(
-                    "OFF activity exceeds the uint32 timeline range".to_owned(),
-                )
+            u32::try_from(value).map_err(|source| NativeReplayError::IntegerConversion {
+                context: "OFF activity",
+                source,
             })
         })
         .collect::<NativeReplayResult<Vec<_>>>()?;
@@ -859,5 +885,8 @@ fn message_offset_for(
     *position += 1;
     u32::try_from(entry.offset)
         .map(Some)
-        .map_err(|_| NativeReplayError::LimitExceeded("message offset exceeds uint32".to_owned()))
+        .map_err(|source| NativeReplayError::IntegerConversion {
+            context: "message offset",
+            source,
+        })
 }

@@ -38,18 +38,19 @@ fn map_envelope_error(error: ProtocolError) -> ConfigurationError {
             ConfigurationError::InvalidLength
         }
         ProtocolError::TooLarge => ConfigurationError::TooLarge,
-        ProtocolError::InvalidFlatbuffer(message) => ConfigurationError::InvalidFlatbuffer(message),
+        ProtocolError::InvalidFlatbuffer(source) => ConfigurationError::InvalidFlatbuffer(source),
+        ProtocolError::InvalidIdentifier => ConfigurationError::InvalidIdentifier,
         ProtocolError::UnsupportedVersion(version) => {
             ConfigurationError::UnsupportedProtocolVersion(version)
         }
-        other => ConfigurationError::InvalidFlatbuffer(other.to_string()),
+        other => ConfigurationError::Protocol(Box::new(other)),
     }
 }
 
 fn map_encode_error(error: ProtocolError) -> ConfigurationError {
     match error {
         ProtocolError::TooLarge => ConfigurationError::TooLarge,
-        other => ConfigurationError::InvalidFlatbuffer(other.to_string()),
+        other => ConfigurationError::Protocol(Box::new(other)),
     }
 }
 
@@ -133,7 +134,10 @@ fn build_state<'a>(
         builder,
         &wire::TransportOptionsArgs {
             iterator_timeout_seconds_present: state.transport.iterator_timeout_seconds.is_some(),
-            iterator_timeout_seconds: state.transport.iterator_timeout_seconds.unwrap_or(0.0),
+            iterator_timeout_seconds: match state.transport.iterator_timeout_seconds {
+                Some(value) => value,
+                None => 0.0,
+            },
             raw: state.transport.raw,
             serial_selector: serial,
             address_selector: address,
@@ -501,7 +505,7 @@ pub fn encode_device_capabilities_with_versions(
     let feature_vector = builder.create_vector(&features);
     let (mask_profile, detection_profile) =
         pixel_profile::build_profile_tables(&mut builder, descriptor.hot_pixel_profile)
-            .map_err(|_| ConfigurationError::InvalidField("hot-pixel profile"))?;
+            .map_err(ConfigurationError::PixelProfile)?;
     let payload = wire::DeviceCapabilities::create(
         &mut builder,
         &wire::DeviceCapabilitiesArgs {
@@ -662,7 +666,7 @@ pub fn decode_device_capabilities(
                         FieldProblem::UnknownEnum(error),
                     ))
                 }
-                _ => ConfigurationError::InvalidField("hot-pixel profile"),
+                other => ConfigurationError::PixelProfile(other),
             })?;
     if let HotPixelProfileState::Active(profile) = profile_state
         && (profile.mask.sensor_width != u32::from(table.width())
@@ -696,7 +700,14 @@ pub fn decode_device_capabilities(
         ));
     }
     for (index, actual) in raw_attributes.iter().enumerate() {
-        let wanted = &expected.attributes[index];
+        let wanted = match expected.attributes.get(index) {
+            Some(wanted) => wanted,
+            None => {
+                return Err(ConfigurationError::InvalidField(
+                    "attribute inventory mismatch",
+                ));
+            }
+        };
         let path = actual
             .field_path()
             .ok_or(ConfigurationError::InvalidField("missing field path"))?;

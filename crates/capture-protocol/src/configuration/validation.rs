@@ -180,7 +180,10 @@ fn pixel_mask_error(error: PixelMaskEntryError) -> SensorConfigurationValidation
                 actual,
             }
         }
-        PixelMaskEntryError::UnsupportedSupport | PixelMaskEntryError::InvalidProfile => {
+        PixelMaskEntryError::UnsupportedSupport => {
+            SensorConfigurationValidationError::PixelMaskProfileInvalid
+        }
+        PixelMaskEntryError::InvalidProfile(_) => {
             SensorConfigurationValidationError::PixelMaskProfileInvalid
         }
         PixelMaskEntryError::UnreadableEntry { slot } => {

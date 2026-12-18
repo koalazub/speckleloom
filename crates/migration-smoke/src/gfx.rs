@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::SmokeProbe;
+use crate::smoke::{PresentationFailure, SmokeProbe};
 use rune::compose::{Compositor, DeviceKey, Frame, GpuHandle};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -149,11 +149,12 @@ impl Engine {
             buffer(16, B::UNIFORM | B::COPY_DST),
             buffer(12, B::STORAGE | B::INDIRECT),
         );
+        let [size_width, size_height] = SIZE;
         let texture = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("pattern"),
             size: rune_gpu::Extent3d {
-                width: SIZE[0],
-                height: SIZE[1],
+                width: size_width,
+                height: size_height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -342,23 +343,25 @@ impl Compositor<crate::State> for Pattern {
                         match catch_unwind(AssertUnwindSafe(|| build_on(&gpu))) {
                             Ok(Some(engine)) if !gpu.is_lost() => match built.lock() {
                                 Ok(mut slot) => *slot = Some(engine),
-                                Err(poisoned) => *poisoned.into_inner() = Some(engine),
+                                Err(_) => {
+                                    if let Some(probe) = &probe {
+                                        probe.fail(PresentationFailure::ProbePoisoned);
+                                    }
+                                }
                             },
                             Ok(Some(_)) => {
                                 if let Some(probe) = &probe {
-                                    probe.fail(
-                                        "GPU device was lost before the pattern engine was ready",
-                                    );
+                                    probe.fail(PresentationFailure::GpuDeviceLost);
                                 }
                             }
                             Ok(None) => {
                                 if let Some(probe) = &probe {
-                                    probe.fail("GPU pattern engine could not be built");
+                                    probe.fail(PresentationFailure::GpuEngineNotBuilt);
                                 }
                             }
                             Err(_) => {
                                 if let Some(probe) = &probe {
-                                    probe.fail("GPU pattern engine panicked during initialization");
+                                    probe.fail(PresentationFailure::GpuInitializationPanicked);
                                 }
                             }
                         }
@@ -374,7 +377,12 @@ impl Compositor<crate::State> for Pattern {
         }
         let completed = match self.built.lock() {
             Ok(mut slot) => slot.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
+            Err(_) => {
+                if let Some(probe) = &self.probe {
+                    probe.fail(PresentationFailure::ProbePoisoned);
+                }
+                None
+            }
         };
         if let Some(engine) = completed
             && Some(engine.key) == self.key
@@ -389,8 +397,14 @@ impl Compositor<crate::State> for Pattern {
         };
         self.time += f.dt as f32;
         let mut params = [0u8; 16];
-        params[..8].copy_from_slice(bytemuck::cast_slice(&SIZE));
-        params[8..12].copy_from_slice(&self.time.to_le_bytes());
+        let mut size_chunks = bytemuck::cast_slice::<u32, u8>(&SIZE).chunks_exact(4);
+        let mut target_chunks = params.chunks_exact_mut(4);
+        for (target, source) in target_chunks.by_ref().take(2).zip(&mut size_chunks) {
+            target.copy_from_slice(source);
+        }
+        if let Some(time_target) = target_chunks.next() {
+            time_target.copy_from_slice(&self.time.to_le_bytes());
+        }
         f.write_buffer(&engine.params, 0, &params);
         {
             let mut pass = f.encoder.begin_compute_pass(&Default::default());
@@ -408,13 +422,15 @@ impl Compositor<crate::State> for Pattern {
                 return;
             }
             let [x, y, w, h] = site.instance.rect;
+            let [origin_x, origin_y] = site.origin;
+            let [site_width, site_height] = site.size;
             let place = [
-                x - site.origin[0],
-                y - site.origin[1],
+                x - origin_x,
+                y - origin_y,
                 w,
                 h,
-                site.size[0] as f32,
-                site.size[1] as f32,
+                site_width as f32,
+                site_height as f32,
                 if site.srgb_blend { 1.0 } else { 0.0 },
                 0.0,
             ];

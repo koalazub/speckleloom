@@ -60,6 +60,18 @@ pub enum NativeReplayError {
     SourceChanged,
     LimitExceeded(String),
     InvalidOption(String),
+    IntegerConversion {
+        context: &'static str,
+        source: std::num::TryFromIntError,
+    },
+    StatePoisoned {
+        context: &'static str,
+    },
+    Geometry {
+        context: &'static str,
+        source: native_stream_types::SensorGeometryError,
+    },
+    IndexScanPanicked,
     Cancelled,
 }
 
@@ -75,6 +87,16 @@ impl std::fmt::Display for NativeReplayError {
             Self::SourceChanged => write!(formatter, "replay source changed"),
             Self::LimitExceeded(error) => write!(formatter, "replay limit exceeded: {error}"),
             Self::InvalidOption(error) => write!(formatter, "invalid replay option: {error}"),
+            Self::IntegerConversion { context, source } => {
+                write!(formatter, "replay {context} exceeds its integer range: {source}")
+            }
+            Self::StatePoisoned { context } => {
+                write!(formatter, "replay state lock is poisoned: {context}")
+            }
+            Self::Geometry { context, source } => {
+                write!(formatter, "replay {context} geometry failed: {source}")
+            }
+            Self::IndexScanPanicked => formatter.write_str("replay chunk-start scan panicked"),
             Self::Cancelled => write!(formatter, "replay operation cancelled"),
         }
     }
@@ -85,11 +107,15 @@ impl std::error::Error for NativeReplayError {
         match self {
             Self::Io(error) => Some(error),
             Self::Mcap(error) => Some(error),
+            Self::IntegerConversion { source, .. } => Some(source),
+            Self::Geometry { source, .. } => Some(source),
             Self::InvalidSource(_)
             | Self::UnsupportedLayout(_)
             | Self::SourceChanged
             | Self::LimitExceeded(_)
             | Self::InvalidOption(_)
+            | Self::StatePoisoned { .. }
+            | Self::IndexScanPanicked
             | Self::Cancelled => None,
         }
     }
@@ -404,10 +430,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcap_error_keeps_its_source() {
-        let mcap_error = mcap::read::footer(&[]).expect_err("empty MCAP has no footer");
+    fn mcap_error_keeps_its_source() -> Result<(), Box<dyn std::error::Error>> {
+        let mcap_error = match mcap::read::footer(&[]) {
+            Ok(_) => return Err(std::io::Error::other("empty MCAP has no footer").into()),
+            Err(error) => error,
+        };
         let error = NativeReplayError::from(mcap_error);
-        assert!(matches!(error, NativeReplayError::Mcap(_)));
+        assert!(matches!(&error, NativeReplayError::Mcap(_)));
         assert!(std::error::Error::source(&error).is_some());
+        Ok(())
     }
 }

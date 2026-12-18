@@ -99,15 +99,17 @@ impl NativeReplayReader {
                                 sensor_end_us: summary.last_us,
                                 chunk_ordinal: ordinal,
                                 message_offset: None,
-                                event_offset: u32::try_from(event_offset).map_err(|_| {
-                                    NativeReplayError::LimitExceeded(
-                                        "chunk event offset exceeds uint32".to_owned(),
-                                    )
+                                event_offset: u32::try_from(event_offset).map_err(|source| {
+                                    NativeReplayError::IntegerConversion {
+                                        context: "chunk event offset",
+                                        source,
+                                    }
                                 })?,
-                                trigger_offset: u32::try_from(trigger_offset).map_err(|_| {
-                                    NativeReplayError::LimitExceeded(
-                                        "chunk trigger offset exceeds uint32".to_owned(),
-                                    )
+                                trigger_offset: u32::try_from(trigger_offset).map_err(|source| {
+                                    NativeReplayError::IntegerConversion {
+                                        context: "chunk trigger offset",
+                                        source,
+                                    }
                                 })?,
                                 channel_id: header.channel_id,
                             });
@@ -131,15 +133,17 @@ impl NativeReplayReader {
                                 sensor_end_us: summary.last_us,
                                 chunk_ordinal: ordinal,
                                 message_offset: None,
-                                event_offset: u32::try_from(event_offset).map_err(|_| {
-                                    NativeReplayError::LimitExceeded(
-                                        "chunk event offset exceeds uint32".to_owned(),
-                                    )
+                                event_offset: u32::try_from(event_offset).map_err(|source| {
+                                    NativeReplayError::IntegerConversion {
+                                        context: "chunk event offset",
+                                        source,
+                                    }
                                 })?,
-                                trigger_offset: u32::try_from(trigger_offset).map_err(|_| {
-                                    NativeReplayError::LimitExceeded(
-                                        "chunk trigger offset exceeds uint32".to_owned(),
-                                    )
+                                trigger_offset: u32::try_from(trigger_offset).map_err(|source| {
+                                    NativeReplayError::IntegerConversion {
+                                        context: "chunk trigger offset",
+                                        source,
+                                    }
                                 })?,
                                 channel_id: header.channel_id,
                             });

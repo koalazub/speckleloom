@@ -55,6 +55,7 @@ pub enum FilterError {
     ZeroNeighborWindow,
     InvalidNeighborRadius,
     InvalidNeighborCount { maximum: u32 },
+    EventCoordinateOutsideGeometry { x: u16, y: u16 },
     TemporalStateNotConfigured,
 }
 
@@ -97,6 +98,9 @@ impl Display for FilterError {
             ),
             Self::InvalidNeighborCount { maximum } => {
                 write!(formatter, "min_neighbors must be between 1 and {maximum}")
+            }
+            Self::EventCoordinateOutsideGeometry { x, y } => {
+                write!(formatter, "event coordinate ({x}, {y}) is outside sensor geometry")
             }
             Self::TemporalStateNotConfigured => {
                 formatter.write_str("temporal filter state is not configured")

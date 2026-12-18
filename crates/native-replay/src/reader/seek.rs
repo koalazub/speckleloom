@@ -32,26 +32,31 @@ impl NativeReplayReader {
 
     fn entry_candidate(&self, order: &[u32], position_us: u64) -> Option<(usize, ReplayEntry)> {
         let cover_start = order.partition_point(|&index| {
-            self.catalog.entries[index as usize].sensor_end_us < position_us
+            self.catalog
+                .entries
+                .get(index as usize)
+                .is_some_and(|entry| entry.sensor_end_us < position_us)
         });
         if let Some(&index) = order.get(cover_start) {
-            let entry = self.catalog.entries[index as usize];
+            let entry = *self.catalog.entries.get(index as usize)?;
             if entry.sensor_start_us <= position_us {
                 return Some((index as usize, entry));
             }
-            return cover_start.checked_sub(1).map(|previous| {
-                let index = order[previous] as usize;
-                (index, self.catalog.entries[index])
+            return cover_start.checked_sub(1).and_then(|previous| {
+                let index = *order.get(previous)? as usize;
+                let entry = *self.catalog.entries.get(index)?;
+                Some((index, entry))
             });
         }
         let index = *order.last()? as usize;
-        Some((index, self.catalog.entries[index]))
+        let entry = *self.catalog.entries.get(index)?;
+        Some((index, entry))
     }
 
     pub(super) fn seek_partial(&self, position_us: u64) -> NativeReplayResult<SeekSelection> {
         let mut event_candidate: Option<(usize, ReplayEntry)> = None;
         let mut trigger_candidate: Option<(usize, ReplayEntry)> = None;
-        if let Some((event_chunk, trigger_chunk)) = self.index.seek_chunk_hints(position_us) {
+        if let Some((event_chunk, trigger_chunk)) = self.index.seek_chunk_hints(position_us)? {
             let mut ordinals = BTreeSet::new();
             if let Some(ordinal) = event_chunk {
                 self.collect_hint_chain(

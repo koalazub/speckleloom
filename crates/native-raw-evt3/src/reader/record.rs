@@ -9,10 +9,31 @@ use crate::format::{
     MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS, MAX_BLOCK_PAYLOAD_BYTES, MAX_MANIFEST_BYTES,
     MAX_SOURCE_TEXT_BYTES, RECORD_HEADER_BYTES, RECORD_KIND_ATTACHMENTS, RECORD_KIND_BLOCK,
     RECORD_KIND_COMPLETION, RECORD_TRAILER_BYTES, RECORD_TRAILER_MAGIC, RawEvt3Attachment,
-    SensorGeometry, SourceIdentity, SourceKind, SourceModel,
+    SensorGeometry, SourceIdentity, SourceKind, SourceModel, TextContext,
 };
 
 use super::{RecoveredBlock, RecoveryIssue};
+
+fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
+    let end = offset.checked_add(N)?;
+    let slice = bytes.get(offset..end)?;
+    match <[u8; N]>::try_from(slice) {
+        Ok(array) => Some(array),
+        Err(_) => None,
+    }
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
+    array_at::<2>(bytes, offset).map(u16::from_le_bytes)
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    array_at::<4>(bytes, offset).map(u32::from_le_bytes)
+}
+
+fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
+    array_at::<8>(bytes, offset).map(u64::from_le_bytes)
+}
 
 pub(super) enum ParsedRecord {
     EndOfFile,
@@ -40,23 +61,27 @@ pub(super) fn read_header(
             ));
         }
     }
-    if fixed[0..8] != FILE_MAGIC {
+    let invalid = |detail: &str| RawEvt3Error::InvalidContainer(detail.to_owned());
+    let magic = fixed
+        .get(..8)
+        .ok_or_else(|| invalid("file header magic is truncated"))?;
+    if magic != FILE_MAGIC.as_slice() {
         return Err(RawEvt3Error::InvalidContainer(
             "file header magic does not match PCAPEV3E".into(),
         ));
     }
-    let version = u16::from_le_bytes([fixed[8], fixed[9]]);
+    let version = u16_at(&fixed, 8).ok_or_else(|| invalid("file header is truncated"))?;
     let container_version = ContainerVersion::from_code(version).ok_or_else(|| {
         RawEvt3Error::InvalidContainer(format!("unsupported container version {version}"))
     })?;
-    let encoding_code = u16::from_le_bytes([fixed[10], fixed[11]]);
+    let encoding_code = u16_at(&fixed, 10).ok_or_else(|| invalid("file header is truncated"))?;
     let encoding = Evt3Encoding::from_code(encoding_code).ok_or_else(|| {
         RawEvt3Error::InvalidContainer(format!(
             "unsupported EVT3 encoding identifier {encoding_code}"
         ))
     })?;
-    let flags = u16::from_le_bytes([fixed[12], fixed[13]]);
-    let reserved = u16::from_le_bytes([fixed[14], fixed[15]]);
+    let flags = u16_at(&fixed, 12).ok_or_else(|| invalid("file header is truncated"))?;
+    let reserved = u16_at(&fixed, 14).ok_or_else(|| invalid("file header is truncated"))?;
     let expected_flags = if container_version.supports_attachments() {
         HEADER_FLAG_ATTACHMENTS
     } else {
@@ -72,35 +97,39 @@ pub(super) fn read_header(
             "file header reserved field is nonzero".into(),
         ));
     }
-    let width_px = u32::from_le_bytes([fixed[16], fixed[17], fixed[18], fixed[19]]);
-    let height_px = u32::from_le_bytes([fixed[20], fixed[21], fixed[22], fixed[23]]);
+    let width_px = u32_at(&fixed, 16).ok_or_else(|| invalid("file header is truncated"))?;
+    let height_px = u32_at(&fixed, 20).ok_or_else(|| invalid("file header is truncated"))?;
     let geometry = SensorGeometry::from_header(width_px, height_px)?;
-    let kind_code = u16::from_le_bytes([fixed[24], fixed[25]]);
+    let kind_code = u16_at(&fixed, 24).ok_or_else(|| invalid("file header is truncated"))?;
     let kind = SourceKind::from_code(kind_code).ok_or_else(|| {
         RawEvt3Error::InvalidContainer(format!("unsupported source kind identifier {kind_code}"))
     })?;
-    let model_code = u16::from_le_bytes([fixed[26], fixed[27]]);
+    let model_code = u16_at(&fixed, 26).ok_or_else(|| invalid("file header is truncated"))?;
     let model = SourceModel::from_code(model_code).ok_or_else(|| {
         RawEvt3Error::InvalidContainer(format!("unsupported source model identifier {model_code}"))
     })?;
-    let created_unix_ns = u64::from_le_bytes([
-        fixed[28], fixed[29], fixed[30], fixed[31], fixed[32], fixed[33], fixed[34], fixed[35],
-    ]);
+    let created_unix_ns = u64_at(&fixed, 28).ok_or_else(|| invalid("file header is truncated"))?;
     if created_unix_ns == 0 {
         return Err(RawEvt3Error::InvalidContainer(
             "container creation timestamp is zero".into(),
         ));
     }
-    let mut session_id = [0u8; 16];
-    session_id.copy_from_slice(&fixed[36..52]);
+    let session_id = array_at::<16>(&fixed, 36).ok_or_else(|| invalid("file header is truncated"))?;
     if session_id == [0u8; 16] {
         return Err(RawEvt3Error::InvalidContainer(
             "container session identity is zero".into(),
         ));
     }
-    let name_length = u16::from_le_bytes([fixed[52], fixed[53]]) as usize;
-    let serial_length = u16::from_le_bytes([fixed[54], fixed[55]]) as usize;
-    let manifest_length = u32::from_le_bytes([fixed[56], fixed[57], fixed[58], fixed[59]]) as usize;
+    let name_length =
+        usize::from(u16_at(&fixed, 52).ok_or_else(|| invalid("file header is truncated"))?);
+    let serial_length =
+        usize::from(u16_at(&fixed, 54).ok_or_else(|| invalid("file header is truncated"))?);
+    let manifest_length_raw =
+        u32_at(&fixed, 56).ok_or_else(|| invalid("file header is truncated"))?;
+    let manifest_length = match usize::try_from(manifest_length_raw) {
+        Ok(value) => value,
+        Err(_) => return Err(invalid("manifest length exceeds usize")),
+    };
     if name_length == 0 || name_length > MAX_SOURCE_TEXT_BYTES {
         return Err(RawEvt3Error::InvalidContainer(
             "source name length is outside the supported bounds".into(),
@@ -133,18 +162,36 @@ pub(super) fn read_header(
         }
         Err(error) => return Err(error.into()),
     }
-    let name_bytes = &variable[..name_length];
-    let serial_bytes = &variable[name_length..name_length + serial_length];
-    let manifest_bytes = &variable[name_length + serial_length..];
+    let serial_end = name_length
+        .checked_add(serial_length)
+        .ok_or_else(|| RawEvt3Error::InvalidContainer("file header length overflowed".into()))?;
+    let name_bytes = variable
+        .get(..name_length)
+        .ok_or_else(|| invalid("source name is truncated"))?;
+    let serial_bytes = variable
+        .get(name_length..serial_end)
+        .ok_or_else(|| invalid("source serial is truncated"))?;
+    let manifest_bytes = variable
+        .get(serial_end..)
+        .ok_or_else(|| invalid("manifest is truncated"))?;
     let name = std::str::from_utf8(name_bytes)
-        .map_err(|_| RawEvt3Error::InvalidContainer("source name is not UTF-8".into()))?
+        .map_err(|source| RawEvt3Error::InvalidText {
+            context: TextContext::SourceName,
+            source,
+        })?
         .to_owned();
     let serial = std::str::from_utf8(serial_bytes)
-        .map_err(|_| RawEvt3Error::InvalidContainer("source serial is not UTF-8".into()))?
+        .map_err(|source| RawEvt3Error::InvalidText {
+            context: TextContext::SourceSerial,
+            source,
+        })?
         .to_owned();
-    let stored_crc = u32::from_le_bytes([fixed[60], fixed[61], fixed[62], fixed[63]]);
+    let stored_crc = u32_at(&fixed, 60).ok_or_else(|| invalid("file header is truncated"))?;
     let mut crc = Crc32::new();
-    crc.update(&fixed[..60]);
+    let header_prefix = fixed
+        .get(..60)
+        .ok_or_else(|| invalid("file header checksum span is truncated"))?;
+    crc.update(header_prefix);
     crc.update(name_bytes);
     crc.update(serial_bytes);
     crc.update(manifest_bytes);
@@ -160,9 +207,11 @@ pub(super) fn read_header(
         name,
         serial,
     };
-    source
-        .validate()
-        .map_err(|error| RawEvt3Error::InvalidContainer(error.to_string()))?;
+    if let Err(source) = source.validate() {
+        return Err(RawEvt3Error::InvalidContainerSource {
+            source: Box::new(source),
+        });
+    }
     let header = ContainerHeader {
         version,
         encoding,
@@ -193,26 +242,26 @@ pub(super) fn read_record(
         }
         Prefix::Full => {}
     }
-    let magic = u32::from_le_bytes([
-        record_header[0],
-        record_header[1],
-        record_header[2],
-        record_header[3],
-    ]);
-    let kind = u16::from_le_bytes([record_header[4], record_header[5]]);
-    let flags = u16::from_le_bytes([record_header[6], record_header[7]]);
-    let body_length = u32::from_le_bytes([
-        record_header[8],
-        record_header[9],
-        record_header[10],
-        record_header[11],
-    ]);
-    let stored_crc = u32::from_le_bytes([
-        record_header[12],
-        record_header[13],
-        record_header[14],
-        record_header[15],
-    ]);
+    let truncated = || {
+        Ok(ParsedRecord::Issue(RecoveryIssue::TruncatedRecord {
+            offset_bytes: offset,
+        }))
+    };
+    let Some(magic) = u32_at(&record_header, 0) else {
+        return truncated();
+    };
+    let Some(kind) = u16_at(&record_header, 4) else {
+        return truncated();
+    };
+    let Some(flags) = u16_at(&record_header, 6) else {
+        return truncated();
+    };
+    let Some(body_length) = u32_at(&record_header, 8) else {
+        return truncated();
+    };
+    let Some(stored_crc) = u32_at(&record_header, 12) else {
+        return truncated();
+    };
     if flags != 0 {
         return Ok(ParsedRecord::Issue(RecoveryIssue::InvalidRecordFlags {
             offset_bytes: offset,
@@ -291,52 +340,40 @@ fn parse_block(
             offset_bytes: offset,
         }));
     }
-    let sequence = u64::from_le_bytes([
-        metadata[0],
-        metadata[1],
-        metadata[2],
-        metadata[3],
-        metadata[4],
-        metadata[5],
-        metadata[6],
-        metadata[7],
-    ]);
-    let host_receipt_unix_ns = u64::from_le_bytes([
-        metadata[8],
-        metadata[9],
-        metadata[10],
-        metadata[11],
-        metadata[12],
-        metadata[13],
-        metadata[14],
-        metadata[15],
-    ]);
-    let host_receipt_monotonic_ns = u64::from_le_bytes([
-        metadata[16],
-        metadata[17],
-        metadata[18],
-        metadata[19],
-        metadata[20],
-        metadata[21],
-        metadata[22],
-        metadata[23],
-    ]);
-    let payload_length =
-        u32::from_le_bytes([metadata[24], metadata[25], metadata[26], metadata[27]]);
-    let reserved = u32::from_le_bytes([metadata[28], metadata[29], metadata[30], metadata[31]]);
+    let block_issue = |detail: &str| {
+        ParsedRecord::Issue(RecoveryIssue::InvalidBlockField {
+            offset_bytes: offset,
+            detail: detail.to_owned(),
+        })
+    };
+    let Some(sequence) = u64_at(&metadata, 0) else {
+        return Ok(block_issue("block metadata is truncated"));
+    };
+    let Some(host_receipt_unix_ns) = u64_at(&metadata, 8) else {
+        return Ok(block_issue("block metadata is truncated"));
+    };
+    let Some(host_receipt_monotonic_ns) = u64_at(&metadata, 16) else {
+        return Ok(block_issue("block metadata is truncated"));
+    };
+    let Some(payload_length) = u32_at(&metadata, 24) else {
+        return Ok(block_issue("block metadata is truncated"));
+    };
+    let Some(reserved) = u32_at(&metadata, 28) else {
+        return Ok(block_issue("block metadata is truncated"));
+    };
     if reserved != 0 {
-        return Ok(ParsedRecord::Issue(RecoveryIssue::InvalidBlockField {
-            offset_bytes: offset,
-            detail: "reserved field is nonzero".into(),
-        }));
+        return Ok(block_issue("reserved field is nonzero"));
     }
-    if usize::try_from(payload_length).ok() != body_bytes.checked_sub(BLOCK_BODY_BYTES) {
-        return Ok(ParsedRecord::Issue(RecoveryIssue::InvalidRecordLength {
-            offset_bytes: offset,
-            body_bytes: body_length,
-        }));
-    }
-    let payload_bytes = payload_length as usize;
+    let payload_bytes =
+        match (usize::try_from(payload_length), body_bytes.checked_sub(BLOCK_BODY_BYTES)) {
+            (Ok(value), Some(expected)) if value == expected => value,
+            _ => {
+                return Ok(ParsedRecord::Issue(RecoveryIssue::InvalidRecordLength {
+                    offset_bytes: offset,
+                    body_bytes: body_length,
+                }));
+            }
+        };
     if payload_bytes == 0 || payload_bytes > MAX_BLOCK_PAYLOAD_BYTES || payload_bytes % 2 != 0 {
         return Ok(ParsedRecord::Issue(RecoveryIssue::InvalidRecordLength {
             offset_bytes: offset,
@@ -436,20 +473,29 @@ fn parse_completion(
             offset_bytes: offset,
         }));
     }
-    let block_count = u64::from_le_bytes([
-        body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
-    ]);
-    let payload_bytes = u64::from_le_bytes([
-        body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
-    ]);
-    let completed_unix_ns = u64::from_le_bytes([
-        body[16], body[17], body[18], body[19], body[20], body[21], body[22], body[23],
-    ]);
-    let payload_crc32 = u32::from_le_bytes([body[24], body[25], body[26], body[27]]);
-    let reserved = u32::from_le_bytes([body[28], body[29], body[30], body[31]]);
-    let marker = u64::from_le_bytes([
-        body[32], body[33], body[34], body[35], body[36], body[37], body[38], body[39],
-    ]);
+    let completion_body = |detail: &str| {
+        ParsedRecord::Issue(RecoveryIssue::CompletionMismatch {
+            detail: detail.to_owned(),
+        })
+    };
+    let Some(block_count) = u64_at(&body, 0) else {
+        return Ok(completion_body("completion body is truncated"));
+    };
+    let Some(payload_bytes) = u64_at(&body, 8) else {
+        return Ok(completion_body("completion body is truncated"));
+    };
+    let Some(completed_unix_ns) = u64_at(&body, 16) else {
+        return Ok(completion_body("completion body is truncated"));
+    };
+    let Some(payload_crc32) = u32_at(&body, 24) else {
+        return Ok(completion_body("completion body is truncated"));
+    };
+    let Some(reserved) = u32_at(&body, 28) else {
+        return Ok(completion_body("completion body is truncated"));
+    };
+    let Some(marker) = u64_at(&body, 32) else {
+        return Ok(completion_body("completion body is truncated"));
+    };
     if marker != COMPLETION_MARKER {
         return Ok(ParsedRecord::Issue(RecoveryIssue::CompletionMismatch {
             detail: "completion marker constant is absent".into(),
@@ -482,14 +528,14 @@ fn parse_attachments(
     body_length: u32,
     stored_crc: u32,
 ) -> Result<ParsedRecord, RawEvt3Error> {
-    let Some(body_bytes) = usize::try_from(body_length)
-        .ok()
-        .filter(|bytes| *bytes >= 4 && *bytes <= MAX_ATTACHMENT_BODY_BYTES)
-    else {
-        return Ok(ParsedRecord::Issue(RecoveryIssue::InvalidRecordLength {
-            offset_bytes: offset,
-            body_bytes: body_length,
-        }));
+    let body_bytes = match usize::try_from(body_length) {
+        Ok(bytes) if (4..=MAX_ATTACHMENT_BODY_BYTES).contains(&bytes) => bytes,
+        _ => {
+            return Ok(ParsedRecord::Issue(RecoveryIssue::InvalidRecordLength {
+                offset_bytes: offset,
+                body_bytes: body_length,
+            }));
+        }
     };
     let mut body = vec![0u8; body_bytes];
     if !read_record_bytes(file, &mut body)? {
@@ -536,8 +582,14 @@ fn decode_attachments(body: &[u8], offset: u64) -> Result<Vec<RawEvt3Attachment>
     let count = body
         .get(..4)
         .ok_or_else(|| field_issue("attachment count field is truncated"))?;
-    let count = u32::from_le_bytes([count[0], count[1], count[2], count[3]]);
-    let count = usize::try_from(count).map_err(|_| field_issue("attachment count is invalid"))?;
+    let count = match <[u8; 4]>::try_from(count) {
+        Ok(bytes) => u32::from_le_bytes(bytes),
+        Err(_) => return Err(field_issue("attachment count field is truncated")),
+    };
+    let count = match usize::try_from(count) {
+        Ok(count) => count,
+        Err(_) => return Err(field_issue("attachment count is invalid")),
+    };
     if count > MAX_ATTACHMENTS {
         return Err(field_issue(
             "attachment count exceeds the supported maximum",
@@ -553,12 +605,23 @@ fn decode_attachments(body: &[u8], offset: u64) -> Result<Vec<RawEvt3Attachment>
             .get(cursor..header_end)
             .ok_or_else(|| field_issue("attachment entry header is truncated"))?;
         cursor = header_end;
-        let kind_code = u16::from_le_bytes([header[0], header[1]]);
-        let flags = u16::from_le_bytes([header[2], header[3]]);
-        let name_length = u16::from_le_bytes([header[4], header[5]]) as usize;
-        let reserved = u16::from_le_bytes([header[6], header[7]]);
-        let payload_length = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-        let payload_crc32 = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        let Some(kind_code) = u16_at(header, 0) else {
+            return Err(field_issue("attachment entry header is truncated"));
+        };
+        let Some(flags) = u16_at(header, 2) else {
+            return Err(field_issue("attachment entry header is truncated"));
+        };
+        let name_length =
+            usize::from(u16_at(header, 4).ok_or_else(|| field_issue("attachment entry header is truncated"))?);
+        let Some(reserved) = u16_at(header, 6) else {
+            return Err(field_issue("attachment entry header is truncated"));
+        };
+        let Some(payload_length_raw) = u32_at(header, 8) else {
+            return Err(field_issue("attachment entry header is truncated"));
+        };
+        let Some(payload_crc32) = u32_at(header, 12) else {
+            return Err(field_issue("attachment entry header is truncated"));
+        };
         if flags != 0 || reserved != 0 {
             return Err(field_issue("attachment entry flags are nonzero"));
         }
@@ -567,8 +630,10 @@ fn decode_attachments(body: &[u8], offset: u64) -> Result<Vec<RawEvt3Attachment>
         if name_length == 0 || name_length > MAX_ATTACHMENT_NAME_BYTES {
             return Err(field_issue("attachment name length is outside the bounds"));
         }
-        let payload_length = usize::try_from(payload_length)
-            .map_err(|_| field_issue("attachment payload length is invalid"))?;
+        let payload_length = match usize::try_from(payload_length_raw) {
+            Ok(value) => value,
+            Err(_) => return Err(field_issue("attachment payload length is invalid")),
+        };
         if payload_length == 0 || payload_length > MAX_ATTACHMENT_BYTES {
             return Err(field_issue(
                 "attachment payload length is outside the bounds",
@@ -588,9 +653,15 @@ fn decode_attachments(body: &[u8], offset: u64) -> Result<Vec<RawEvt3Attachment>
             .get(cursor..payload_end)
             .ok_or_else(|| field_issue("attachment payload is truncated"))?;
         cursor = payload_end;
-        let name = std::str::from_utf8(name)
-            .map_err(|_| field_issue("attachment name is not UTF-8"))?
-            .to_owned();
+        let name = match std::str::from_utf8(name) {
+            Ok(name) => name.to_owned(),
+            Err(source) => {
+                return Err(RecoveryIssue::AttachmentUtf8 {
+                    offset_bytes: offset,
+                    source,
+                });
+            }
+        };
         if !crate::format::is_valid_attachment_name(&name) {
             return Err(field_issue("attachment name is not a bounded identifier"));
         }
@@ -636,7 +707,12 @@ fn read_record_bytes(file: &mut impl Read, buffer: &mut [u8]) -> Result<bool, Ra
 fn read_prefix(file: &mut impl Read, buffer: &mut [u8]) -> Result<Prefix, RawEvt3Error> {
     let mut filled = 0;
     while filled < buffer.len() {
-        match file.read(&mut buffer[filled..]) {
+        let Some(target) = buffer.get_mut(filled..) else {
+            return Err(RawEvt3Error::InvalidContainer(
+                "read buffer cursor exceeded its capacity".into(),
+            ));
+        };
+        match file.read(target) {
             Ok(0) => {
                 return Ok(if filled == 0 {
                     Prefix::EndOfFile

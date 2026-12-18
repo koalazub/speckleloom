@@ -10,7 +10,8 @@ use std::{
 
 use capture_protocol_core::{recording_context as context_protocol, wire};
 use native_recording::{
-    NativeRecorder, NativeRecordingPhase, RecordingTopic, SOURCE_KIND_METADATA_KEY,
+    NativeRecorder, NativeRecordingError, NativeRecordingFinalizeError, NativeRecordingPhase,
+    RecordingTopic, SOURCE_KIND_METADATA_KEY,
 };
 use native_stream_types::{
     MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeDeviceInfo, NativeEvent,
@@ -20,22 +21,118 @@ use native_stream_types::{
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
+fn invalid_data(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
+
+fn payload_header<'a>(
+    data: &'a [u8],
+    magic: &[u8; 4],
+) -> Result<(usize, &'a [u8]), Box<dyn std::error::Error>> {
+    let Some(rest) = data.strip_prefix(magic.as_slice()) else {
+        return Err(invalid_data(format!("payload does not begin with {magic:?}")).into());
+    };
+    let Some((count_bytes, body)) = rest.split_first_chunk::<4>() else {
+        return Err(invalid_data("payload is missing its four-byte record count").into());
+    };
+    let count = usize::try_from(u32::from_le_bytes(*count_bytes))?;
+    Ok((count, body))
+}
+
+fn parse_events_payload(
+    data: &[u8],
+) -> Result<Vec<(u64, u16, u16, bool)>, Box<dyn std::error::Error>> {
+    let (count, body) = payload_header(data, b"EVB1")?;
+    let Some((base_bytes, records_data)) = body.split_first_chunk::<8>() else {
+        return Err(invalid_data("event payload is missing its eight-byte base timestamp").into());
+    };
+    let base = u64::from_le_bytes(*base_bytes);
+    let (records, remainder) = records_data.as_chunks::<10>();
+    if !remainder.is_empty() || records.len() != count {
+        return Err(invalid_data(format!(
+            "event payload expected {count} ten-byte records, found {} records and {} trailing bytes",
+            records.len(),
+            remainder.len()
+        ))
+        .into());
+    }
+    let mut events = Vec::with_capacity(count);
+    for record in records {
+        let [delta0, delta1, delta2, delta3, x0, x1, y0, y1, on, reserved] = *record;
+        if reserved != 0 {
+            return Err(invalid_data("event payload reserved byte is nonzero").into());
+        }
+        events.push((
+            base + u64::from(u32::from_le_bytes([delta0, delta1, delta2, delta3])),
+            u16::from_le_bytes([x0, x1]),
+            u16::from_le_bytes([y0, y1]),
+            on != 0,
+        ));
+    }
+    Ok(events)
+}
+
+fn parse_triggers_payload(
+    data: &[u8],
+) -> Result<Vec<(u64, u8, bool)>, Box<dyn std::error::Error>> {
+    let (count, body) = payload_header(data, b"TRG1")?;
+    let (records, remainder) = body.as_chunks::<10>();
+    if !remainder.is_empty() || records.len() != count {
+        return Err(invalid_data(format!(
+            "trigger payload expected {count} ten-byte records, found {} records and {} trailing bytes",
+            records.len(),
+            remainder.len()
+        ))
+        .into());
+    }
+    let mut triggers = Vec::with_capacity(count);
+    for record in records {
+        let [t0, t1, t2, t3, t4, t5, t6, t7, id, rising] = *record;
+        triggers.push((
+            u64::from_le_bytes([t0, t1, t2, t3, t4, t5, t6, t7]),
+            id,
+            rising != 0,
+        ));
+    }
+    Ok(triggers)
+}
+
+fn validate_rates_payload(data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let (count, body) = payload_header(data, b"RTE1")?;
+    assert!((1..=4096).contains(&count));
+    let expected_bytes = count
+        .checked_mul(24)
+        .ok_or_else(|| invalid_data("rate payload byte length overflows"))?;
+    if body.len() != expected_bytes {
+        return Err(invalid_data(format!(
+            "rate payload expected {expected_bytes} row bytes, found {}",
+            body.len()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 struct ScratchDirectory(PathBuf);
 
 impl ScratchDirectory {
-    fn new() -> Self {
-        let root = PathBuf::from(std::env::var_os("TMPDIR").expect("scratch TMPDIR"));
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock after Unix epoch")
-            .as_nanos();
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let Some(root_os) = std::env::var_os("TMPDIR") else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "scratch TMPDIR is not set",
+            )
+            .into());
+        };
+        let root = PathBuf::from(root_os);
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let sequence = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let path = root.join(format!(
             "native-recording-{}-{unique}-{sequence}",
             std::process::id()
         ));
-        fs::create_dir(&path).expect("create isolated recording test directory");
-        Self(path)
+        fs::create_dir(&path)?;
+        Ok(Self(path))
     }
 
     fn path(&self) -> &Path {
@@ -45,7 +142,16 @@ impl ScratchDirectory {
 
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        match fs::remove_dir_all(&self.0) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!(
+                    "cannot remove scratch directory {}: {error}",
+                    self.0.display()
+                );
+            }
+        }
     }
 }
 
@@ -110,29 +216,28 @@ fn declared_recording_context() -> context_protocol::RecordingContext {
 }
 
 #[test]
-fn recording_context_native_writer_snapshot_and_command_round_trip() {
+fn recording_context_native_writer_snapshot_and_command_round_trip(
+) -> Result<(), Box<dyn std::error::Error>> {
     use context_protocol::{
         CalibrationStatus, ContextQuantity, ContextUnit, ContextValue, LoadingMode,
         RecordingContext,
     };
-    let scratch = ScratchDirectory::new();
+    let scratch = ScratchDirectory::new()?;
     let path = scratch.path().join("context.mcap");
     let default_path = scratch.path().join("default.mcap");
     let expected = declared_recording_context();
     let default_recorder =
-        NativeRecorder::start(&default_path, &device(), Some(&configuration())).unwrap();
+        NativeRecorder::start(&default_path, &device(), Some(&configuration()))?;
     let default_bytes = default_recorder.stats().configuration_bytes;
-    default_recorder.finish().unwrap();
+    default_recorder.finish()?;
     let mut configuration = configuration();
-    configuration.set_recording_context(&expected).unwrap();
-    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration)).unwrap();
+    configuration.set_recording_context(&expected)?;
+    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration))?;
     let stats = recorder.stats();
     assert!(stats.configuration_bytes > default_bytes);
     assert!(stats.retained_bytes <= MAX_NATIVE_RECORDING_BYTES);
-    configuration
-        .set_recording_context(&context_protocol::RecordingContext::default())
-        .unwrap();
-    assert_ne!(configuration.recording_context().unwrap(), expected);
+    configuration.set_recording_context(&context_protocol::RecordingContext::default())?;
+    assert_ne!(configuration.recording_context()?, expected);
     recorder
         .submit(batch(
             vec![
@@ -155,9 +260,8 @@ fn recording_context_native_writer_snapshot_and_command_round_trip() {
                 rising: true,
             }],
             200,
-        ))
-        .unwrap();
-    recorder.finish().unwrap();
+        ))?;
+    recorder.finish()?;
     assert!(!path.with_extension("mcap.incomplete").exists());
     let mut parity_contexts = vec![
         RecordingContext::default(),
@@ -195,30 +299,30 @@ fn recording_context_native_writer_snapshot_and_command_round_trip() {
     }
     for (index, context) in parity_contexts.iter().enumerate() {
         let mut parity_configuration = configuration.clone();
-        parity_configuration.set_recording_context(context).unwrap();
+        parity_configuration.set_recording_context(context)?;
         NativeRecorder::start(
             &scratch.path().join(format!("parity-{index}.mcap")),
             &device(),
             Some(&parity_configuration),
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
+        )?
+        .finish()?;
     }
-    let packet = context_protocol::encode_start_recording("/fixture.mcap", 50, &expected).unwrap();
-    let envelope = wire::size_prefixed_root_as_envelope(&packet).unwrap();
-    assert_eq!(
-        context_protocol::command_context(envelope.payload_as_command().unwrap()).unwrap(),
-        expected
-    );
+    let packet = context_protocol::encode_start_recording("/fixture.mcap", 50, &expected)?;
+    let envelope = wire::size_prefixed_root_as_envelope(&packet)?;
+    let command = envelope
+        .payload_as_command()
+        .ok_or_else(|| invalid_data("encoded start recording envelope has no command payload"))?;
+    assert_eq!(context_protocol::command_context(command)?, expected);
     println!(
         "context_snapshot=immutable context_fields=26 command_round_trip=verified native_variants=10"
     );
+    Ok(())
 }
 
 #[test]
-fn recording_context_invalid_metadata_fails_before_file_creation() {
-    let scratch = ScratchDirectory::new();
+fn recording_context_invalid_metadata_fails_before_file_creation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new()?;
     for (index, (key, value)) in [
         ("schema_version", "2"),
         ("intent", "validated_research"),
@@ -232,17 +336,31 @@ fn recording_context_invalid_metadata_fails_before_file_creation() {
     {
         let path = scratch.path().join(format!("invalid-{index}.mcap"));
         let mut configuration = configuration();
-        configuration
-            .set_recording_context(&declared_recording_context())
-            .unwrap();
+        configuration.set_recording_context(&declared_recording_context())?;
         let field = format!("recording_context.{key}");
-        configuration
+        let Some((_, entry_value)) = configuration
             .metadata
             .iter_mut()
             .find(|(name, _)| name == &field)
-            .unwrap()
-            .1 = value.into();
-        assert!(NativeRecorder::start(&path, &device(), Some(&configuration)).is_err());
+        else {
+            return Err(format!("recording context metadata field {field} is missing").into());
+        };
+        *entry_value = value.into();
+        match NativeRecorder::start(&path, &device(), Some(&configuration)) {
+            Err(NativeRecordingError::Configuration(_)) => {}
+            Err(other) => {
+                return Err(format!(
+                    "expected configuration rejection for {field}, got {other:?}"
+                )
+                .into());
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "invalid recording context metadata {field} must be rejected"
+                )
+                .into());
+            }
+        }
         assert!(!path.exists());
         assert!(!path.with_extension("mcap.incomplete").exists());
     }
@@ -251,19 +369,27 @@ fn recording_context_invalid_metadata_fails_before_file_creation() {
     configuration
         .metadata
         .push(("recording_context.intent".into(), "bench".into()));
-    assert!(NativeRecorder::start(&path, &device(), Some(&configuration)).is_err());
+    match NativeRecorder::start(&path, &device(), Some(&configuration)) {
+        Err(NativeRecordingError::Configuration(_)) => {}
+        Err(other) => {
+            return Err(format!(
+                "expected configuration rejection for partial context, got {other:?}"
+            )
+            .into());
+        }
+        Ok(_) => return Err("partial recording context metadata must be rejected".into()),
+    }
     assert!(!path.exists());
+    Ok(())
 }
 
 #[test]
-fn actual_native_mcap_round_trips_through_the_native_reader() {
-    let scratch = ScratchDirectory::new();
+fn actual_native_mcap_round_trips_through_the_native_reader(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new()?;
     let path = match std::env::var_os("NATIVE_RECORDING_TEST_ARTIFACT_DIR") {
         Some(directory) => {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock after Unix epoch")
-                .as_nanos();
+            let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
             PathBuf::from(directory).join(format!(
                 "native-synthetic-fixture-{}-{unique}.mcap",
                 std::process::id()
@@ -343,26 +469,22 @@ fn actual_native_mcap_round_trips_through_the_native_reader() {
         ],
         second_far + 1,
     );
-    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))
-        .expect("start production native MCAP writer");
+    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))?;
     assert!(path.with_extension("mcap.incomplete").is_file());
-    recorder.submit(first).expect("admit first native batch");
-    recorder.submit(second).expect("admit second native batch");
+    recorder.submit(first)?;
+    recorder.submit(second)?;
     let live = recorder.stats();
     assert_eq!(live.phase, NativeRecordingPhase::Recording);
     assert!(live.queue_bytes <= live.queue_capacity_bytes);
     assert!(live.retained_bytes <= live.retained_limit_bytes);
     assert_eq!(live.retained_limit_bytes, MAX_NATIVE_RECORDING_BYTES);
-    let receipt = recorder.finish().expect("finalize and sync native MCAP");
+    let receipt = recorder.finish()?;
     assert!(!path.with_extension("mcap.incomplete").exists());
     assert!(!path.with_extension("mcap.incomplete.recovery").exists());
     assert_eq!(receipt.events_written, 6);
     assert_eq!(receipt.triggers_written, 4);
     assert!(receipt.bytes_written > 0);
-    assert_eq!(
-        fs::metadata(&path).expect("read finalized file size").len(),
-        receipt.bytes_written
-    );
+    assert_eq!(fs::metadata(&path)?.len(), receipt.bytes_written);
     println!(
         "rust_artifact={} events_written={} triggers_written={} bytes_written={}",
         path.display(),
@@ -370,12 +492,14 @@ fn actual_native_mcap_round_trips_through_the_native_reader() {
         receipt.triggers_written,
         receipt.bytes_written
     );
-    verify_native_readback(&path);
+    verify_native_readback(&path)?;
+    Ok(())
 }
 
 #[test]
-fn byte_overflow_is_sticky_and_cannot_return_a_success_receipt() {
-    let scratch = ScratchDirectory::new();
+fn byte_overflow_is_sticky_and_cannot_return_a_success_receipt(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new()?;
     let path = scratch.path().join("overflow-synthetic-fixture.mcap");
     let attachment_bytes = 7 * 1024 * 1024 / 2;
     let configuration = NativeRecordingConfiguration {
@@ -393,8 +517,7 @@ fn byte_overflow_is_sticky_and_cannot_return_a_success_receipt() {
         ],
         metadata: vec![(SOURCE_KIND_METADATA_KEY.into(), "synthetic".into())],
     };
-    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration))
-        .expect("start recorder with bounded attachment");
+    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration))?;
     let capacity = recorder.stats().queue_capacity_bytes;
     let event_count = capacity / std::mem::size_of::<NativeEvent>() + 1;
     let oversized = batch(
@@ -410,10 +533,19 @@ fn byte_overflow_is_sticky_and_cannot_return_a_success_receipt() {
         Vec::new(),
         1,
     );
-    let error = recorder
-        .submit(oversized)
-        .expect_err("oversized batch must be rejected without blocking");
-    assert!(error.contains("overflow"));
+    let error = match recorder.submit(oversized) {
+        Ok(()) => return Err("oversized batch must be rejected without blocking".into()),
+        Err(error) => error,
+    };
+    match &error {
+        NativeRecordingError::Admission { message } => assert!(message.contains("overflow")),
+        other => {
+            return Err(format!(
+                "expected Admission overflow error for oversized batch, got {other:?}"
+            )
+            .into());
+        }
+    }
     let stats = recorder.stats();
     assert_eq!(stats.phase, NativeRecordingPhase::Failed);
     assert!(
@@ -424,45 +556,92 @@ fn byte_overflow_is_sticky_and_cannot_return_a_success_receipt() {
     );
     assert_eq!(stats.queue_bytes, 0);
     assert!(stats.retained_bytes <= MAX_NATIVE_RECORDING_BYTES);
-    assert!(recorder.finish().is_err());
+    let finish_error = match recorder.finish() {
+        Ok(_) => return Err("failed recording must not produce a success receipt".into()),
+        Err(error) => error,
+    };
+    match finish_error {
+        NativeRecordingFinalizeError::Failed { .. } => {}
+        other => {
+            return Err(format!(
+                "expected failed finalization for overflowed recording, got {other:?}"
+            )
+            .into());
+        }
+    }
     assert!(path.with_extension("mcap.incomplete").is_file());
+    Ok(())
 }
 
 #[test]
-fn existing_destinations_and_missing_output_directories_fail_without_overwrite() {
-    let scratch = ScratchDirectory::new();
+fn existing_destinations_and_missing_output_directories_fail_without_overwrite(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new()?;
     let existing = scratch.path().join("existing.mcap");
-    fs::write(&existing, b"preserve-existing-bytes").expect("create protected destination");
+    fs::write(&existing, b"preserve-existing-bytes")?;
     let error = match NativeRecorder::start(&existing, &device(), None) {
-        Ok(recorder) => {
-            drop(recorder);
-            panic!("existing destination must be rejected");
-        }
+        Ok(_) => return Err("existing destination must be rejected".into()),
         Err(error) => error,
     };
-    assert!(error.contains("cannot create"));
-    assert_eq!(
-        fs::read(&existing).expect("read preserved destination"),
-        b"preserve-existing-bytes".to_vec()
-    );
+    match error {
+        NativeRecordingError::CreateFile { path, .. } => assert_eq!(path, existing),
+        other => {
+            return Err(format!(
+                "expected CreateFile error for existing destination, got {other:?}"
+            )
+            .into());
+        }
+    }
+    assert_eq!(fs::read(&existing)?, b"preserve-existing-bytes".to_vec());
 
     let missing_parent = scratch.path().join("missing").join("recording.mcap");
     let error = match NativeRecorder::start(&missing_parent, &device(), None) {
-        Ok(recorder) => {
-            drop(recorder);
-            panic!("missing parent must be reported");
-        }
+        Ok(_) => return Err("missing parent must be reported".into()),
         Err(error) => error,
     };
-    assert!(error.contains("cannot create"));
+    match error {
+        NativeRecordingError::CreateFile { path, .. } => assert_eq!(path, missing_parent),
+        other => {
+            return Err(format!(
+                "expected CreateFile error for missing parent, got {other:?}"
+            )
+            .into());
+        }
+    }
     assert!(!missing_parent.exists());
+    Ok(())
 }
 
-fn verify_native_readback(path: &Path) {
-    let bytes = fs::read(path).expect("read finalized native MCAP");
-    let summary = mcap::Summary::read(&bytes)
-        .expect("read native MCAP summary")
-        .expect("native MCAP summary");
+#[test]
+fn device_geometry_failure_preserves_sensor_geometry_source(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new()?;
+    let path = scratch.path().join("invalid-geometry.mcap");
+    let invalid = NativeDeviceInfo {
+        name: "device".into(),
+        serial: "serial".into(),
+        width: 0,
+        height: 720,
+    };
+    let error = match NativeRecorder::start(&path, &invalid, None) {
+        Ok(_) => return Err("zero-width device geometry must be rejected".into()),
+        Err(error) => error,
+    };
+    assert!(matches!(error, NativeRecordingError::DeviceGeometry(_)));
+    let Some(source) = std::error::Error::source(&error) else {
+        return Err("device geometry error must preserve its source".into());
+    };
+    assert!(source
+        .downcast_ref::<native_stream_types::SensorGeometryError>()
+        .is_some());
+    assert!(!path.exists());
+    Ok(())
+}
+
+fn verify_native_readback(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = fs::read(path)?;
+    let summary =
+        mcap::Summary::read(&bytes)?.ok_or_else(|| invalid_data("native MCAP summary is missing"))?;
     assert!(summary.stats.is_some());
     assert!(!summary.chunk_indexes.is_empty());
     assert!(summary.chunk_indexes.iter().any(|chunk| {
@@ -472,56 +651,45 @@ fn verify_native_readback(path: &Path) {
         .attachment_indexes
         .iter()
         .find(|index| index.name == "device.pcapmsg")
-        .expect("native MCAP device attachment");
-    let attachment =
-        mcap::read::attachment(&bytes, device_index).expect("read native MCAP device attachment");
-    let envelope = wire::size_prefixed_root_as_envelope(attachment.data.as_ref())
-        .expect("decode native device attachment");
+        .ok_or_else(|| invalid_data("native MCAP device attachment is missing"))?;
+    let attachment = mcap::read::attachment(&bytes, device_index)?;
+    let envelope = wire::size_prefixed_root_as_envelope(attachment.data.as_ref())?;
     let device = envelope
         .payload_as_session_ready()
-        .expect("native device attachment payload")
+        .ok_or_else(|| invalid_data("native device attachment has no session-ready payload"))?
         .device()
-        .expect("native device attachment identity");
+        .ok_or_else(|| invalid_data("native device attachment has no device identity"))?;
     assert_eq!(device.name(), Some("synthetic-labeled-fixture"));
     assert_eq!(device.serial(), Some("native-recording-test"));
     assert_eq!((device.width(), device.height()), (32, 24));
     let mut events = Vec::new();
     let mut triggers = Vec::new();
-    for message in mcap::MessageStream::new(&bytes).expect("open native MCAP messages") {
-        let message = message.expect("read native MCAP message");
+    for message in mcap::MessageStream::new(&bytes)? {
+        let message = message?;
         match RecordingTopic::from_topic(&message.channel.topic) {
             Some(RecordingTopic::Events) => {
                 let data = message.data.as_ref();
-                assert_eq!(&data[..4], b"EVB1");
-                let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-                assert_eq!(data.len(), 16 + 10 * count);
-                let base = u64::from_le_bytes(data[8..16].try_into().unwrap());
-                for record in data[16..].as_chunks::<10>().0 {
-                    assert_eq!(record[9], 0);
-                    events.push((
-                        base + u64::from(u32::from_le_bytes(record[..4].try_into().unwrap())),
-                        u16::from_le_bytes(record[4..6].try_into().unwrap()),
-                        u16::from_le_bytes(record[6..8].try_into().unwrap()),
-                        record[8] != 0,
-                    ));
-                }
+                events.extend(parse_events_payload(data)?);
             }
             Some(RecordingTopic::Triggers) => {
                 let data = message.data.as_ref();
-                assert_eq!(&data[..4], b"TRG1");
-                let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-                assert_eq!(data.len(), 8 + 10 * count);
-                for record in data[8..].as_chunks::<10>().0 {
-                    triggers.push((
-                        u64::from_le_bytes(record[..8].try_into().unwrap()),
-                        record[8],
-                        record[9] != 0,
-                    ));
-                }
+                triggers.extend(parse_triggers_payload(data)?);
             }
             Some(RecordingTopic::Rates) => {}
-            Some(topic) => panic!("unexpected native MCAP topic {}", topic.topic()),
-            None => panic!("unexpected native MCAP topic {}", message.channel.topic),
+            Some(topic) => {
+                return Err(invalid_data(format!(
+                    "unexpected native MCAP topic {}",
+                    topic.topic()
+                ))
+                .into());
+            }
+            None => {
+                return Err(invalid_data(format!(
+                    "unexpected native MCAP topic {}",
+                    message.channel.topic
+                ))
+                .into());
+            }
         }
     }
     let base = u64::from(u32::MAX) + 103;
@@ -551,14 +719,15 @@ fn verify_native_readback(path: &Path) {
         events.len(),
         triggers.len()
     );
+    Ok(())
 }
 
 #[test]
-fn piezo_samples_round_trip_through_native_mcap_reader() {
-    let scratch = ScratchDirectory::new();
+fn piezo_samples_round_trip_through_native_mcap_reader(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new()?;
     let path = scratch.path().join("piezo.mcap");
-    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))
-        .expect("start production native MCAP writer");
+    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))?;
     let first = PiezoBatch {
         samples: vec![
             PiezoSample {
@@ -598,18 +767,13 @@ fn piezo_samples_round_trip_through_native_mcap_reader() {
         .chain(second.samples.iter())
         .copied()
         .collect();
-    recorder
-        .submit_piezo(Arc::new(first))
-        .expect("admit first piezo batch");
-    recorder
-        .submit_piezo(Arc::new(second))
-        .expect("admit second piezo batch");
-    let receipt = recorder.finish().expect("finalize piezo recording");
+    recorder.submit_piezo(Arc::new(first))?;
+    recorder.submit_piezo(Arc::new(second))?;
+    let receipt = recorder.finish()?;
     assert_eq!(receipt.piezo_samples_written, 5);
-    let bytes = fs::read(&path).expect("read finished piezo MCAP");
-    let summary = mcap::Summary::read(&bytes)
-        .expect("read piezo MCAP summary")
-        .expect("piezo MCAP summary");
+    let bytes = fs::read(&path)?;
+    let summary = mcap::Summary::read(&bytes)?
+        .ok_or_else(|| invalid_data("piezo MCAP summary is missing"))?;
     assert!(
         summary
             .schemas
@@ -619,29 +783,26 @@ fn piezo_samples_round_trip_through_native_mcap_reader() {
     );
     let mut decoded = Vec::new();
     let mut piezo_messages = 0usize;
-    for message in mcap::MessageStream::new(&bytes).expect("open piezo MCAP messages") {
-        let message = message.expect("read piezo MCAP message");
+    for message in mcap::MessageStream::new(&bytes)? {
+        let message = message?;
         if RecordingTopic::from_topic(&message.channel.topic) == Some(RecordingTopic::Piezo) {
             piezo_messages += 1;
-            assert_eq!(&message.data[..4], b"PZO1".as_slice());
-            decoded.extend(
-                decode_piezo_batch(message.data.as_ref())
-                    .expect("decode piezo payload")
-                    .samples,
-            );
+            assert!(message.data.starts_with(b"PZO1"));
+            decoded.extend(decode_piezo_batch(message.data.as_ref())?.samples);
         }
     }
     assert_eq!(piezo_messages, 2);
     assert_eq!(decoded.len(), expected.len());
     assert_eq!(decoded, expected);
+    Ok(())
 }
 
 #[test]
-fn full_recording_carries_events_triggers_rates_and_piezo_samples() {
-    let scratch = ScratchDirectory::new();
+fn full_recording_carries_events_triggers_rates_and_piezo_samples(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new()?;
     let path = scratch.path().join("full-recording.mcap");
-    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))
-        .expect("start production native MCAP writer");
+    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))?;
     let expected_events = [
         (100u64, 2u16, 3u16, true),
         (120, 5, 8, false),
@@ -649,30 +810,38 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples() {
         (220, 11, 12, true),
     ];
     let expected_triggers = [(110u64, 3u8, true), (210, 7, false)];
-    recorder
-        .submit(batch(
-            vec![
-                NativeEvent {
-                    t_us: expected_events[0].0,
-                    x: expected_events[0].1,
-                    y: expected_events[0].2,
-                    on: expected_events[0].3,
-                },
-                NativeEvent {
-                    t_us: expected_events[1].0,
-                    x: expected_events[1].1,
-                    y: expected_events[1].2,
-                    on: expected_events[1].3,
-                },
-            ],
-            vec![NativeTrigger {
-                t_us: expected_triggers[0].0,
-                id: expected_triggers[0].1,
-                rising: expected_triggers[0].2,
-            }],
-            120,
-        ))
-        .expect("admit first camera batch");
+    let [
+        (event_t0, event_x0, event_y0, event_on0),
+        (event_t1, event_x1, event_y1, event_on1),
+        (event_t2, event_x2, event_y2, event_on2),
+        (event_t3, event_x3, event_y3, event_on3),
+    ] = expected_events;
+    let [
+        (trigger_t0, trigger_id0, trigger_rising0),
+        (trigger_t1, trigger_id1, trigger_rising1),
+    ] = expected_triggers;
+    recorder.submit(batch(
+        vec![
+            NativeEvent {
+                t_us: event_t0,
+                x: event_x0,
+                y: event_y0,
+                on: event_on0,
+            },
+            NativeEvent {
+                t_us: event_t1,
+                x: event_x1,
+                y: event_y1,
+                on: event_on1,
+            },
+        ],
+        vec![NativeTrigger {
+            t_us: trigger_t0,
+            id: trigger_id0,
+            rising: trigger_rising0,
+        }],
+        120,
+    ))?;
     let first_piezo = PiezoBatch {
         samples: vec![
             PiezoSample {
@@ -700,44 +869,37 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples() {
         .chain(second_piezo.samples.iter())
         .copied()
         .collect();
-    recorder
-        .submit_piezo(Arc::new(first_piezo))
-        .expect("admit first piezo batch");
-    recorder
-        .submit(batch(
-            vec![
-                NativeEvent {
-                    t_us: expected_events[2].0,
-                    x: expected_events[2].1,
-                    y: expected_events[2].2,
-                    on: expected_events[2].3,
-                },
-                NativeEvent {
-                    t_us: expected_events[3].0,
-                    x: expected_events[3].1,
-                    y: expected_events[3].2,
-                    on: expected_events[3].3,
-                },
-            ],
-            vec![NativeTrigger {
-                t_us: expected_triggers[1].0,
-                id: expected_triggers[1].1,
-                rising: expected_triggers[1].2,
-            }],
-            220,
-        ))
-        .expect("admit second camera batch");
-    recorder
-        .submit_piezo(Arc::new(second_piezo))
-        .expect("admit second piezo batch");
-    let receipt = recorder.finish().expect("finalize full recording");
+    recorder.submit_piezo(Arc::new(first_piezo))?;
+    recorder.submit(batch(
+        vec![
+            NativeEvent {
+                t_us: event_t2,
+                x: event_x2,
+                y: event_y2,
+                on: event_on2,
+            },
+            NativeEvent {
+                t_us: event_t3,
+                x: event_x3,
+                y: event_y3,
+                on: event_on3,
+            },
+        ],
+        vec![NativeTrigger {
+            t_us: trigger_t1,
+            id: trigger_id1,
+            rising: trigger_rising1,
+        }],
+        220,
+    ))?;
+    recorder.submit_piezo(Arc::new(second_piezo))?;
+    let receipt = recorder.finish()?;
     assert_eq!(receipt.events_written, expected_events.len() as u64);
     assert_eq!(receipt.triggers_written, expected_triggers.len() as u64);
     assert_eq!(receipt.piezo_samples_written, expected_piezo.len() as u64);
-    let bytes = fs::read(&path).expect("read finalized full recording");
-    let summary = mcap::Summary::read(&bytes)
-        .expect("read full recording summary")
-        .expect("full recording summary");
+    let bytes = fs::read(&path)?;
+    let summary = mcap::Summary::read(&bytes)?
+        .ok_or_else(|| invalid_data("full recording MCAP summary is missing"))?;
     let mut channels_by_id: Vec<_> = summary.channels.values().collect();
     channels_by_id.sort_by_key(|channel| channel.id);
     let registered_topics: Vec<&str> = channels_by_id
@@ -750,16 +912,17 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples() {
         .collect();
     assert_eq!(registered_topics, expected_registrations);
     for topic in RecordingTopic::ALL {
-        let channel = summary
+        let Some(channel) = summary
             .channels
             .values()
             .find(|channel| channel.topic == topic.topic())
-            .unwrap_or_else(|| panic!("missing channel for {}", topic.topic()));
+        else {
+            return Err(invalid_data(format!("missing channel for {}", topic.topic())).into());
+        };
         assert_eq!(channel.message_encoding, MESSAGE_ENCODING);
-        let schema = channel
-            .schema
-            .as_ref()
-            .unwrap_or_else(|| panic!("missing schema for {}", topic.topic()));
+        let Some(schema) = channel.schema.as_ref() else {
+            return Err(invalid_data(format!("missing schema for {}", topic.topic())).into());
+        };
         assert_eq!(schema.name, topic.schema_name());
         assert_eq!(schema.encoding, MESSAGE_ENCODING);
         assert_eq!(schema.data.as_ref(), topic.schema());
@@ -768,52 +931,33 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples() {
     let mut triggers = Vec::new();
     let mut piezo = Vec::new();
     let mut rates_messages = 0usize;
-    for message in mcap::MessageStream::new(&bytes).expect("open full recording messages") {
-        let message = message.expect("read full recording message");
+    for message in mcap::MessageStream::new(&bytes)? {
+        let message = message?;
         let data = message.data.as_ref();
         match RecordingTopic::from_topic(&message.channel.topic) {
-            Some(RecordingTopic::Events) => {
-                assert_eq!(&data[..4], b"EVB1");
-                let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-                assert_eq!(data.len(), 16 + 10 * count);
-                let base = u64::from_le_bytes(data[8..16].try_into().unwrap());
-                for record in data[16..].as_chunks::<10>().0 {
-                    events.push((
-                        base + u64::from(u32::from_le_bytes(record[..4].try_into().unwrap())),
-                        u16::from_le_bytes(record[4..6].try_into().unwrap()),
-                        u16::from_le_bytes(record[6..8].try_into().unwrap()),
-                        record[8] != 0,
-                    ));
-                }
-            }
-            Some(RecordingTopic::Triggers) => {
-                assert_eq!(&data[..4], b"TRG1");
-                let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-                assert_eq!(data.len(), 8 + 10 * count);
-                for record in data[8..].as_chunks::<10>().0 {
-                    triggers.push((
-                        u64::from_le_bytes(record[..8].try_into().unwrap()),
-                        record[8],
-                        record[9] != 0,
-                    ));
-                }
-            }
+            Some(RecordingTopic::Events) => events.extend(parse_events_payload(data)?),
+            Some(RecordingTopic::Triggers) => triggers.extend(parse_triggers_payload(data)?),
             Some(RecordingTopic::Rates) => {
-                assert_eq!(&data[..4], b"RTE1");
-                let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-                assert!((1..=4096).contains(&count));
-                assert_eq!(data.len(), 8 + 24 * count);
+                validate_rates_payload(data)?;
                 rates_messages += 1;
             }
             Some(RecordingTopic::Piezo) => {
-                piezo.extend(
-                    decode_piezo_batch(data)
-                        .expect("decode piezo payload")
-                        .samples,
-                );
+                piezo.extend(decode_piezo_batch(data)?.samples);
             }
-            Some(topic) => panic!("unexpected full recording topic {}", topic.topic()),
-            None => panic!("unexpected full recording topic {}", message.channel.topic),
+            Some(topic) => {
+                return Err(invalid_data(format!(
+                    "unexpected full recording topic {}",
+                    topic.topic()
+                ))
+                .into());
+            }
+            None => {
+                return Err(invalid_data(format!(
+                    "unexpected full recording topic {}",
+                    message.channel.topic
+                ))
+                .into());
+            }
         }
     }
     assert_eq!(events, expected_events);
@@ -821,4 +965,5 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples() {
     assert!(rates_messages > 0);
     assert_eq!(piezo.len(), expected_piezo.len());
     assert_eq!(piezo, expected_piezo);
+    Ok(())
 }

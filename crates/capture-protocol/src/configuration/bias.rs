@@ -62,7 +62,36 @@ impl BiasField {
     }
 
     pub fn descriptor(self) -> &'static BiasFieldDescriptor {
-        &BIAS_FIELD_DESCRIPTORS[self.index()]
+        let [
+            pr,
+            fo,
+            hpf,
+            diff_on,
+            diff,
+            diff_off,
+            inv,
+            refr,
+            reqpuy,
+            reqpux,
+            sendreqpdy,
+            unknown_1,
+            unknown_2,
+        ] = &BIAS_FIELD_DESCRIPTORS;
+        match self {
+            Self::Pr => pr,
+            Self::Fo => fo,
+            Self::Hpf => hpf,
+            Self::DiffOn => diff_on,
+            Self::Diff => diff,
+            Self::DiffOff => diff_off,
+            Self::Inv => inv,
+            Self::Refr => refr,
+            Self::Reqpuy => reqpuy,
+            Self::Reqpux => reqpux,
+            Self::Sendreqpdy => sendreqpdy,
+            Self::Unknown1 => unknown_1,
+            Self::Unknown2 => unknown_2,
+        }
     }
 
     pub fn id(self) -> wire::AttributeId {
@@ -106,15 +135,9 @@ impl BiasField {
     }
 
     pub fn from_attribute_id(id: wire::AttributeId) -> Option<Self> {
-        let mut index = 0;
-        while index < Self::ALL.len() {
-            let field = Self::ALL[index];
-            if field.id().raw_value() == id.raw_value() {
-                return Some(field);
-            }
-            index += 1;
-        }
-        None
+        Self::ALL
+            .into_iter()
+            .find(|field| field.id().raw_value() == id.raw_value())
     }
 
     pub fn from_attribute_number(number: u16) -> Option<Self> {
@@ -307,16 +330,25 @@ impl BiasBoundsTable {
         }
     }
 
-    pub const fn get(&self, field: BiasField) -> Option<BiasBounds> {
-        self.entries[field.index()]
+    pub fn get(&self, field: BiasField) -> Option<BiasBounds> {
+        match self.entries.get(field.index()) {
+            Some(entry) => *entry,
+            None => None,
+        }
     }
 
     pub fn insert(&mut self, field: BiasField, bounds: BiasBounds) -> Option<BiasBounds> {
-        self.entries[field.index()].replace(bounds)
+        match self.entries.get_mut(field.index()) {
+            Some(entry) => entry.replace(bounds),
+            None => None,
+        }
     }
 
     pub fn remove(&mut self, field: BiasField) -> Option<BiasBounds> {
-        self.entries[field.index()].take()
+        match self.entries.get_mut(field.index()) {
+            Some(entry) => entry.take(),
+            None => None,
+        }
     }
 }
 

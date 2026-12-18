@@ -52,11 +52,13 @@ impl SourceIdentity {
 }
 
 fn unix_ns(seconds: i64, nanos: i64) -> NativeReplayResult<u64> {
-    let seconds = u64::try_from(seconds).map_err(|_| {
-        NativeReplayError::InvalidSource("source timestamp precedes the Unix epoch".to_owned())
+    let seconds = u64::try_from(seconds).map_err(|source| NativeReplayError::IntegerConversion {
+        context: "source timestamp seconds",
+        source,
     })?;
-    let nanos = u64::try_from(nanos).map_err(|_| {
-        NativeReplayError::InvalidSource("source timestamp has negative nanoseconds".to_owned())
+    let nanos = u64::try_from(nanos).map_err(|source| NativeReplayError::IntegerConversion {
+        context: "source timestamp nanoseconds",
+        source,
     })?;
     seconds
         .checked_mul(1_000_000_000)
@@ -85,10 +87,14 @@ pub(crate) fn validate_file_crcs(bytes: &[u8]) -> NativeReplayResult<()> {
                     reader.notify_read(0);
                     continue;
                 }
-                reader
-                    .insert(take)
-                    .copy_from_slice(&bytes[cursor..cursor + take]);
-                cursor += take;
+                let end = cursor.checked_add(take).ok_or_else(|| {
+                    NativeReplayError::InvalidSource("MCAP read cursor overflows".to_owned())
+                })?;
+                let chunk = bytes.get(cursor..end).ok_or_else(|| {
+                    NativeReplayError::InvalidSource("MCAP read chunk is outside the source".to_owned())
+                })?;
+                reader.insert(take).copy_from_slice(chunk);
+                cursor = end;
                 reader.notify_read(take);
             }
             LinearReadEvent::Record { .. } => {}
@@ -118,10 +124,16 @@ pub(crate) fn visit_records(
                     reader.notify_read(0);
                     break;
                 }
-                reader
-                    .insert(take)
-                    .copy_from_slice(&data[cursor..cursor + take]);
-                cursor += take;
+                let end = cursor.checked_add(take).ok_or_else(|| {
+                    NativeReplayError::InvalidSource("MCAP record cursor overflows".to_owned())
+                })?;
+                let chunk = data.get(cursor..end).ok_or_else(|| {
+                    NativeReplayError::InvalidSource(
+                        "MCAP record chunk is outside the data section".to_owned(),
+                    )
+                })?;
+                reader.insert(take).copy_from_slice(chunk);
+                cursor = end;
                 reader.notify_read(take);
             }
             LinearReadEvent::Record { data, opcode } => {
@@ -347,11 +359,17 @@ pub(crate) fn read_metadata(
             let data_end = if footer.summary_start == 0 {
                 footer_start
             } else {
-                usize::try_from(footer.summary_start).map_err(|_| {
-                    NativeReplayError::InvalidSource("MCAP summary offset exceeds usize".to_owned())
+                usize::try_from(footer.summary_start).map_err(|source| {
+                    NativeReplayError::IntegerConversion {
+                        context: "MCAP summary offset",
+                        source,
+                    }
                 })?
             };
-            visit_records(&bytes[8..data_end], |record| {
+            let data = bytes.get(8..data_end).ok_or_else(|| {
+                NativeReplayError::InvalidSource("MCAP data section is out of bounds".to_owned())
+            })?;
+            visit_records(data, |record| {
                 if let mcap::records::Record::Metadata(record) = record {
                     insert_metadata(&mut metadata, record)?;
                 }

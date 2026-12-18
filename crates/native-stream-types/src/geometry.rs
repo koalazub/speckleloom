@@ -530,8 +530,13 @@ impl FrameGeometry {
 mod tests {
     use super::*;
 
+    fn test_error(message: &'static str) -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::other(message))
+    }
+
     #[test]
-    fn evk4_linear_masks_derive_word_counts_and_trailing_bit_limits() {
+    fn evk4_linear_masks_derive_word_counts_and_trailing_bit_limits(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(EVK4_X_MASK_PROFILE.bit_count(), 1280);
         assert_eq!(EVK4_X_MASK_PROFILE.word_count(), 20);
         assert_eq!(EVK4_X_MASK_PROFILE.trailing_bits(), 0);
@@ -542,12 +547,39 @@ mod tests {
         assert_eq!(EVK4_Y_MASK_PROFILE.last_word_valid_bits(), 16);
         assert_eq!(EVK4_Y_MASK_PROFILE.last_word_mask(), 0xFFFF);
         let mut x_words = [0_u64; EVK4_X_MASK_WORDS];
-        x_words[19] = u64::MAX;
+        {
+            let last_x = x_words
+                .last_mut()
+                .ok_or_else(|| test_error("x mask missing last word"))?;
+            *last_x = u64::MAX;
+        }
         assert_eq!(EVK4_X_MASK_PROFILE.validate_words(&x_words), Ok(()));
         let mut y_words = [0_u64; EVK4_Y_MASK_WORDS];
-        y_words[11] = 0xFFFF;
+        {
+            let short_y_words = y_words
+                .get(..EVK4_Y_MASK_WORDS.saturating_sub(1))
+                .ok_or_else(|| test_error("y mask missing prefix"))?;
+            assert_eq!(
+                EVK4_Y_MASK_PROFILE.validate_words(short_y_words),
+                Err(SensorMaskError::WordCount {
+                    expected: 12,
+                    actual: 11,
+                })
+            );
+        }
+        {
+            let last_y = y_words
+                .last_mut()
+                .ok_or_else(|| test_error("y mask missing last word"))?;
+            *last_y = 0xFFFF;
+        }
         assert_eq!(EVK4_Y_MASK_PROFILE.validate_words(&y_words), Ok(()));
-        y_words[11] = 1 << 16;
+        {
+            let last_y = y_words
+                .last_mut()
+                .ok_or_else(|| test_error("y mask missing last word"))?;
+            *last_y = 1 << 16;
+        }
         assert_eq!(
             EVK4_Y_MASK_PROFILE.validate_words(&y_words),
             Err(SensorMaskError::TrailingBitsOccupied {
@@ -555,20 +587,15 @@ mod tests {
                 allowed_mask: 0xFFFF,
             })
         );
-        assert_eq!(
-            EVK4_Y_MASK_PROFILE.validate_words(&y_words[..11]),
-            Err(SensorMaskError::WordCount {
-                expected: 12,
-                actual: 11,
-            })
-        );
+        Ok(())
     }
 
     #[test]
-    fn sensor_geometry_accepts_evk4_and_reports_structured_policy_errors() {
+    fn sensor_geometry_accepts_evk4_and_reports_structured_policy_errors(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             EVK4_SENSOR_GEOMETRY,
-            SensorGeometry::new(EVK4_SENSOR_WIDTH_PX, EVK4_SENSOR_HEIGHT_PX).unwrap()
+            SensorGeometry::new(EVK4_SENSOR_WIDTH_PX, EVK4_SENSOR_HEIGHT_PX)?
         );
         assert_eq!(
             (EVK4_SENSOR_GEOMETRY.width(), EVK4_SENSOR_GEOMETRY.height()),
@@ -599,9 +626,9 @@ mod tests {
                 max_pixels: MAX_SENSOR_PIXELS
             })
         );
-        let maximum = SensorGeometry::new(8000, 8000).unwrap();
+        let maximum = SensorGeometry::new(8000, 8000)?;
         assert_eq!(maximum.pixel_count(), MAX_SENSOR_PIXELS);
-        assert_eq!(maximum.pixel_count_usize().unwrap(), 64_000_000);
+        assert_eq!(maximum.pixel_count_usize()?, 64_000_000);
         assert_eq!(
             SensorGeometry::new(8001, 8000),
             Err(SensorGeometryError::PixelCountExceeded {
@@ -611,12 +638,14 @@ mod tests {
                 max_pixels: MAX_SENSOR_PIXELS
             })
         );
-        assert_eq!(SensorGeometry::new(65536, 1).unwrap().width(), 65_536);
+        assert_eq!(SensorGeometry::new(65536, 1)?.width(), 65_536);
+        Ok(())
     }
 
     #[test]
-    fn geometry_policies_keep_preview_uint16_raw_evt3_and_rerun_bounds_distinct() {
-        let preview = SensorGeometry::new_bounded(1280, 720, PREVIEW_SENSOR_BOUNDS).unwrap();
+    fn geometry_policies_keep_preview_uint16_raw_evt3_and_rerun_bounds_distinct(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let preview = SensorGeometry::new_bounded(1280, 720, PREVIEW_SENSOR_BOUNDS)?;
         assert_eq!(preview.pixel_count(), 921_600);
         assert_eq!(
             SensorGeometry::new_bounded(1281, 1, PREVIEW_SENSOR_BOUNDS),
@@ -633,7 +662,7 @@ mod tests {
                 height: 1
             })
         );
-        let uint16 = SensorGeometry::new_bounded(65_535, 65_535, UINT16_SENSOR_BOUNDS).unwrap();
+        let uint16 = SensorGeometry::new_bounded(65_535, 65_535, UINT16_SENSOR_BOUNDS)?;
         assert_eq!(uint16.pixel_count(), 4_294_836_225);
         assert_eq!(
             SensorGeometry::new_bounded(65_536, 1, UINT16_SENSOR_BOUNDS),
@@ -643,7 +672,7 @@ mod tests {
                 max_edge_px: MAX_UINT16_SENSOR_EDGE_PX
             })
         );
-        let raw = SensorGeometry::new_bounded(65_535, 256, RAW_EVT3_SENSOR_BOUNDS).unwrap();
+        let raw = SensorGeometry::new_bounded(65_535, 256, RAW_EVT3_SENSOR_BOUNDS)?;
         assert_eq!(raw.pixel_count(), 16_776_960);
         assert_eq!(
             SensorGeometry::new_bounded(65_535, 257, RAW_EVT3_SENSOR_BOUNDS),
@@ -663,8 +692,7 @@ mod tests {
             })
         );
         assert!(SensorGeometry::new_bounded(1024, 1024, RAW_EVT3_SENSOR_BOUNDS).is_ok());
-        let rerun =
-            SensorGeometry::new_bounded(1920, 1080, RERUN_PROJECTION_SENSOR_BOUNDS).unwrap();
+        let rerun = SensorGeometry::new_bounded(1920, 1080, RERUN_PROJECTION_SENSOR_BOUNDS)?;
         assert_eq!(rerun.pixel_count(), RERUN_PROJECTION_MAX_PIXELS);
         assert_eq!(
             SensorGeometry::new_bounded(1920, 1081, RERUN_PROJECTION_SENSOR_BOUNDS),
@@ -683,16 +711,17 @@ mod tests {
                 max_edge_px: MAX_SENSOR_EDGE_PX
             })
         );
+        Ok(())
     }
 
     #[test]
-    fn sensor_geometry_detects_byte_count_overflow_without_wrapping() {
+    fn sensor_geometry_detects_byte_count_overflow_without_wrapping(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let huge = SensorGeometry::new_bounded(
             u32::MAX,
             u32::MAX,
             SensorGeometryBounds::new(u32::MAX, u64::MAX),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             huge.pixel_count(),
             u64::from(u32::MAX) * u64::from(u32::MAX)
@@ -704,10 +733,12 @@ mod tests {
                 height: u32::MAX
             })
         );
+        Ok(())
     }
 
     #[test]
-    fn preview_edge_rejects_zero_and_values_above_the_wire_limit() {
+    fn preview_edge_rejects_zero_and_values_above_the_wire_limit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(PreviewEdge::new(0), Err(PreviewEdgeError::Zero));
         assert_eq!(
             PreviewEdge::new(1281),
@@ -716,18 +747,20 @@ mod tests {
                 max_edge_px: MAX_NATIVE_PREVIEW_EDGE
             })
         );
-        assert_eq!(PreviewEdge::new(1).unwrap().get(), 1);
-        assert_eq!(PreviewEdge::new(1280).unwrap().get(), 1280);
-        assert_eq!(PreviewEdge::try_from(2).unwrap().get(), 2);
-        assert_eq!(u32::from(PreviewEdge::new(3).unwrap()), 3);
+        assert_eq!(PreviewEdge::new(1)?.get(), 1);
+        assert_eq!(PreviewEdge::new(1280)?.get(), 1280);
+        assert_eq!(PreviewEdge::try_from(2)?.get(), 2);
+        assert_eq!(u32::from(PreviewEdge::new(3)?), 3);
+        Ok(())
     }
 
     #[test]
-    fn frame_geometry_reports_zero_bounds_mismatch_and_maximum_dimensions() {
-        let maximum = FrameGeometry::new(1280, 1280, 1280, 1280).unwrap();
+    fn frame_geometry_reports_zero_bounds_mismatch_and_maximum_dimensions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let maximum = FrameGeometry::new(1280, 1280, 1280, 1280)?;
         assert_eq!(maximum.width(), 1280);
         assert_eq!(maximum.height(), 1280);
-        assert_eq!(maximum.sensor(), SensorGeometry::new(1280, 1280).unwrap());
+        assert_eq!(maximum.sensor(), SensorGeometry::new(1280, 1280)?);
         assert_eq!(maximum.pixel_count(), 1_638_400);
         assert_eq!(maximum.validate_pixels(1_638_400), Ok(()));
         assert_eq!(
@@ -809,5 +842,6 @@ mod tests {
                 }
             })
         );
+        Ok(())
     }
 }

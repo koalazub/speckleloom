@@ -68,10 +68,13 @@ impl IndexShared {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, IndexProgress> {
-        self.progress
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock(&self) -> NativeReplayResult<std::sync::MutexGuard<'_, IndexProgress>> {
+        match self.progress.lock() {
+            Ok(progress) => Ok(progress),
+            Err(_) => Err(NativeReplayError::StatePoisoned {
+                context: "replay index progress",
+            }),
+        }
     }
 
     pub(crate) fn cancel(&self) {
@@ -82,24 +85,25 @@ impl IndexShared {
         self.cancel.load(Ordering::Acquire)
     }
 
-    pub(crate) fn mark_indexing(&self) {
-        let mut progress = self.lock();
+    pub(crate) fn mark_indexing(&self) -> NativeReplayResult<()> {
+        let mut progress = self.lock()?;
         if let ReplayIndexState::Pending(metrics) = &progress.state {
             progress.state = ReplayIndexState::Indexing(metrics.clone());
         }
+        Ok(())
     }
 
-    pub(crate) fn poll(&self) -> IndexPoll {
-        let mut progress = self.lock();
+    pub(crate) fn poll(&self) -> NativeReplayResult<IndexPoll> {
+        let mut progress = self.lock()?;
         let catalog = progress.catalog.take();
-        IndexPoll {
+        Ok(IndexPoll {
             state: progress.state.clone(),
             catalog,
-        }
+        })
     }
 
-    pub(crate) fn state(&self) -> ReplayIndexState {
-        self.lock().state.clone()
+    pub(crate) fn state(&self) -> NativeReplayResult<ReplayIndexState> {
+        Ok(self.lock()?.state.clone())
     }
 
     fn record_starts(
@@ -107,8 +111,8 @@ impl IndexShared {
         event_starts: Vec<(u32, u64)>,
         trigger_starts: Vec<(u32, u64)>,
         trusted: bool,
-    ) {
-        let mut progress = self.lock();
+    ) -> NativeReplayResult<()> {
+        let mut progress = self.lock()?;
         set_sensor_index_complete(&mut progress.state);
         progress.sensor_hints = Some(SensorIndexHints {
             event_starts,
@@ -116,55 +120,73 @@ impl IndexShared {
             trusted,
         });
         self.ready.notify_all();
+        Ok(())
     }
 
     pub(crate) fn seek_chunk_hints(
         &self,
         target_us: u64,
-    ) -> Option<(Option<usize>, Option<usize>)> {
-        let progress = self.lock();
-        let hints = progress.sensor_hints.as_ref()?;
+    ) -> NativeReplayResult<Option<(Option<usize>, Option<usize>)>> {
+        let progress = self.lock()?;
+        let Some(hints) = progress.sensor_hints.as_ref() else {
+            return Ok(None);
+        };
         if !hints.trusted {
-            return None;
+            return Ok(None);
         }
         let event = last_start_at_or_before(&hints.event_starts, target_us);
         let trigger = last_start_at_or_before(&hints.trigger_starts, target_us);
-        Some((event, trigger))
+        Ok(Some((event, trigger)))
     }
 
-    pub(crate) fn wait(&self) {
-        let mut progress = self.lock();
+    pub(crate) fn wait(&self) -> NativeReplayResult<()> {
+        let mut progress = self.lock()?;
         while matches!(
             progress.state.phase(),
             ReplayIndexPhase::Pending | ReplayIndexPhase::Indexing
         ) {
-            progress = self
-                .ready
-                .wait(progress)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            progress = match self.ready.wait(progress) {
+                Ok(progress) => progress,
+                Err(_) => {
+                    return Err(NativeReplayError::StatePoisoned {
+                        context: "replay index wait",
+                    });
+                }
+            };
         }
+        Ok(())
     }
 
-    fn complete(&self, catalog: Catalog) {
-        let mut progress = self.lock();
+    fn complete(&self, catalog: Catalog) -> NativeReplayResult<()> {
+        let mut progress = self.lock()?;
         let metrics = progress.state.metrics().clone();
         let completed = ReplayIndexMetrics {
             chunks_total: metrics.chunks_total,
             chunks_indexed: metrics.chunks_total,
-            messages_indexed: catalog.message_count.unwrap_or(0),
-            events_indexed: catalog.event_count.unwrap_or(0),
-            triggers_indexed: catalog.trigger_count.unwrap_or(0),
+            messages_indexed: match catalog.message_count {
+                Some(count) => count,
+                None => 0,
+            },
+            events_indexed: match catalog.event_count {
+                Some(count) => count,
+                None => 0,
+            },
+            triggers_indexed: match catalog.trigger_count {
+                Some(count) => count,
+                None => 0,
+            },
             sensor_index: metrics.sensor_index,
         };
         progress.state = ReplayIndexState::Complete(completed);
         progress.catalog = Some(catalog);
         self.ready.notify_all();
+        Ok(())
     }
 
-    pub(crate) fn fail(&self, message: String) {
-        let mut progress = self.lock();
+    pub(crate) fn fail(&self, message: String) -> NativeReplayResult<()> {
+        let mut progress = self.lock()?;
         if matches!(progress.state, ReplayIndexState::Cancelled { .. }) {
-            return;
+            return Ok(());
         }
         let metrics = progress.state.metrics().clone();
         progress.state = ReplayIndexState::Failed {
@@ -172,16 +194,18 @@ impl IndexShared {
             failure: message,
         };
         self.ready.notify_all();
+        Ok(())
     }
 
-    fn cancelled(&self) {
-        let mut progress = self.lock();
+    fn cancelled(&self) -> NativeReplayResult<()> {
+        let mut progress = self.lock()?;
         let metrics = progress.state.metrics().clone();
         progress.state = ReplayIndexState::Cancelled {
             metrics,
             failure: "replay index construction was cancelled".to_owned(),
         };
         self.ready.notify_all();
+        Ok(())
     }
 }
 
@@ -210,9 +234,9 @@ pub(crate) fn spawn(
         .name("replay-index".to_owned())
         .spawn(move || {
             let panic_shared = Arc::clone(&shared);
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&shared, job))).is_err()
-            {
-                panic_shared.fail("replay index worker panicked".to_owned());
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&shared, job))) {
+                Ok(()) => {}
+                Err(_) => fail_shared(&panic_shared, "replay index worker panicked".to_owned()),
             }
         })
         .map_err(NativeReplayError::Io)
@@ -222,22 +246,51 @@ pub(crate) fn run_inline(shared: &Arc<IndexShared>, job: IndexJob) {
     run(shared, job);
 }
 
+fn fail_shared(shared: &IndexShared, message: String) {
+    if let Err(error) = shared.fail(message) {
+        eprintln!("{error}");
+    }
+}
+
+fn cancel_shared(shared: &IndexShared) {
+    if let Err(error) = shared.cancelled() {
+        eprintln!("{error}");
+    }
+}
+
+fn source_matches(job: &IndexJob) -> NativeReplayResult<bool> {
+    Ok(SourceIdentity::from_path(&job.path)? == job.identity)
+}
+
 fn run(shared: &Arc<IndexShared>, job: IndexJob) {
-    shared.mark_indexing();
-    if shared.is_cancelled() {
-        shared.cancelled();
+    if let Err(error) = shared.mark_indexing() {
+        eprintln!("{error}");
         return;
     }
-    if SourceIdentity::from_path(&job.path).ok() != Some(job.identity) {
-        shared.fail("replay source changed before indexing started".to_owned());
+    if shared.is_cancelled() {
+        cancel_shared(shared);
         return;
+    }
+    match source_matches(&job) {
+        Ok(true) => {}
+        Ok(false) => {
+            fail_shared(
+                shared,
+                "replay source changed before indexing started".to_owned(),
+            );
+            return;
+        }
+        Err(error) => {
+            fail_shared(shared, error.to_string());
+            return;
+        }
     }
     if let Err(error) = scan_chunk_starts_safely(shared, &job) {
-        shared.fail(error);
+        fail_shared(shared, error.to_string());
         return;
     }
     if shared.is_cancelled() {
-        shared.cancelled();
+        cancel_shared(shared);
         return;
     }
     let bytes = job.bytes.bytes();
@@ -255,30 +308,44 @@ fn run(shared: &Arc<IndexShared>, job: IndexJob) {
             cancelled: &shared.cancel,
         })
     }));
-    if SourceIdentity::from_path(&job.path).ok() != Some(job.identity) {
-        shared.fail("replay source changed during indexing".to_owned());
-        return;
+    match source_matches(&job) {
+        Ok(true) => {}
+        Ok(false) => {
+            fail_shared(shared, "replay source changed during indexing".to_owned());
+            return;
+        }
+        Err(error) => {
+            fail_shared(shared, error.to_string());
+            return;
+        }
     }
     match result {
-        Ok(Ok(catalog)) => shared.complete(catalog),
-        Ok(Err(NativeReplayError::Cancelled)) => shared.cancelled(),
-        Ok(Err(error)) => shared.fail(format!("{error}")),
-        Err(_) => shared.fail("replay index worker panicked".to_owned()),
+        Ok(Ok(catalog)) => {
+            if let Err(error) = shared.complete(catalog) {
+                eprintln!("{error}");
+            }
+        }
+        Ok(Err(NativeReplayError::Cancelled)) => cancel_shared(shared),
+        Ok(Err(error)) => fail_shared(shared, error.to_string()),
+        Err(_) => fail_shared(shared, "replay index worker panicked".to_owned()),
     }
 }
 
-fn catch_scan(scan: impl FnOnce()) -> Result<(), String> {
+fn catch_scan<T>(scan: impl FnOnce() -> NativeReplayResult<T>) -> NativeReplayResult<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(scan)) {
-        Ok(()) => Ok(()),
-        Err(_) => Err("replay chunk-start scan panicked".to_owned()),
+        Ok(result) => result,
+        Err(_) => Err(NativeReplayError::IndexScanPanicked),
     }
 }
 
-fn scan_chunk_starts_safely(shared: &Arc<IndexShared>, job: &IndexJob) -> Result<(), String> {
+fn scan_chunk_starts_safely(
+    shared: &Arc<IndexShared>,
+    job: &IndexJob,
+) -> NativeReplayResult<()> {
     catch_scan(|| scan_chunk_starts(shared, job))
 }
 
-fn scan_chunk_starts(shared: &Arc<IndexShared>, job: &IndexJob) {
+fn scan_chunk_starts(shared: &Arc<IndexShared>, job: &IndexJob) -> NativeReplayResult<()> {
     let mut event_starts = Vec::new();
     let mut trigger_starts = Vec::new();
     let mut last_event = None;
@@ -287,35 +354,35 @@ fn scan_chunk_starts(shared: &Arc<IndexShared>, job: &IndexJob) {
     let bytes = job.bytes.bytes();
     for (ordinal, chunk) in job.chunks.iter().enumerate() {
         if shared.is_cancelled() {
-            return;
+            return Ok(());
         }
         let Ok(ordinal) = u32::try_from(ordinal) else {
-            return;
+            return Ok(());
         };
         let Ok((header, data)) = read_chunk_payload(bytes, chunk, ordinal as usize) else {
-            return;
+            return Ok(());
         };
         let Ok(mut reader) = mcap::read::ChunkReader::new(header, data) else {
-            return;
+            return Ok(());
         };
         let mut event = None;
         let mut trigger = None;
         for record in &mut reader {
             let Ok(record) = record else {
-                return;
+                return Ok(());
             };
             if let mcap::records::Record::Message { header, data } = record {
                 if header.channel_id == job.event_channel_id && event.is_none() {
                     match decode_event_payload(&data, job.geometry, |_| {}) {
                         Ok(Some(summary)) => event = Some(summary.first_us),
                         Ok(None) => {}
-                        Err(_) => return,
+                        Err(_) => return Ok(()),
                     }
                 } else if header.channel_id == job.trigger_channel_id && trigger.is_none() {
                     match decode_trigger_payload(&data, |_| {}) {
                         Ok(Some(summary)) => trigger = Some(summary.first_us),
                         Ok(None) => {}
-                        Err(_) => return,
+                        Err(_) => return Ok(()),
                     }
                 }
                 if event.is_some() && trigger.is_some() {
@@ -338,14 +405,14 @@ fn scan_chunk_starts(shared: &Arc<IndexShared>, job: &IndexJob) {
             trigger_starts.push((ordinal, value));
         }
     }
-    shared.record_starts(event_starts, trigger_starts, trusted);
+    shared.record_starts(event_starts, trigger_starts, trusted)
 }
 
 fn last_start_at_or_before(starts: &[(u32, u64)], target_us: u64) -> Option<usize> {
     let position = starts.partition_point(|(_, start_us)| *start_us <= target_us);
     position
         .checked_sub(1)
-        .map(|index| starts[index].0 as usize)
+        .and_then(|index| starts.get(index).map(|(ordinal, _)| *ordinal as usize))
 }
 
 #[cfg(test)]
@@ -353,20 +420,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guarded_chunk_scan_reports_panics_and_latches_failed_index_state() {
-        let error = catch_scan(|| panic!("synthetic chunk scan panic"))
-            .expect_err("panic must become a typed index failure");
-        assert_eq!(error, "replay chunk-start scan panicked");
+    fn guarded_chunk_scan_reports_panics_and_latches_failed_index_state(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let error = match catch_scan(|| -> NativeReplayResult<()> {
+            std::panic::panic_any("synthetic chunk scan panic")
+        }) {
+            Ok(()) => {
+                return Err(
+                    std::io::Error::other("panic must become a typed index failure").into(),
+                );
+            }
+            Err(error) => error,
+        };
+        assert!(matches!(&error, NativeReplayError::IndexScanPanicked));
+        assert_eq!(error.to_string(), "replay chunk-start scan panicked");
         let shared = Arc::new(IndexShared::new(4));
-        shared.fail(error);
-        let state = shared.state();
+        shared.fail(error.to_string())?;
+        let state = shared.state()?;
         assert_eq!(state.phase(), ReplayIndexPhase::Failed);
         assert!(
             state
                 .failure()
                 .is_some_and(|failure| failure.contains("chunk-start scan panicked"))
         );
-        shared.wait();
+        shared.wait()?;
         assert!(shared.is_cancelled() || state.phase() == ReplayIndexPhase::Failed);
+        Ok(())
     }
 }

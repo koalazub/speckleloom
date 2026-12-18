@@ -44,7 +44,12 @@ pub fn encode_hot_pixel_baseline_command(
         CommandKind::StopHotPixelBaseline => CommandSpec::StopHotPixelBaseline { generation },
         _ => return Err(ProtocolError::InvalidHotPixelCommand),
     };
-    crate::commands::encode_command_spec(&spec).map_err(|_| ProtocolError::InvalidHotPixelCommand)
+    match crate::commands::encode_command_spec(&spec) {
+        Ok(packet) => Ok(packet),
+        Err(source) => Err(ProtocolError::InvalidHotPixelCommandEncoding(Box::new(
+            source,
+        ))),
+    }
 }
 
 pub fn encode_hot_pixel_baseline_report(
@@ -59,7 +64,7 @@ pub fn encode_hot_pixel_baseline_report(
                 | pixel_profile::PixelProfileError::UnknownSupport(error) => {
                     ProtocolError::UnknownEnum(error)
                 }
-                _ => ProtocolError::InvalidHotPixelReport,
+                other => ProtocolError::HotPixelProfile(other),
             }
         })?;
     let candidates = report
@@ -138,7 +143,7 @@ pub fn decode_hot_pixel_baseline_report(
                 | pixel_profile::PixelProfileError::UnknownSupport(error) => {
                     ProtocolError::UnknownEnum(error)
                 }
-                _ => ProtocolError::InvalidHotPixelReport,
+                other => ProtocolError::HotPixelProfile(other),
             })?;
     let pixel_mask = value
         .pixel_mask()
@@ -191,7 +196,7 @@ fn validate_hot_pixel_report(report: &HotPixelBaselineReport) -> Result<(), Prot
         return Err(ProtocolError::InvalidHotPixelReport);
     }
     pixel_profile::validate_profile_state(report.profile, true)
-        .map_err(|_| ProtocolError::InvalidHotPixelReport)?;
+        .map_err(ProtocolError::HotPixelProfile)?;
     match report.profile {
         HotPixelProfileState::Legacy => {}
         HotPixelProfileState::Unsupported { mask, .. } => {

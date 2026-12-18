@@ -12,8 +12,16 @@ use crate::format::{
     MANIFEST_SOURCE_KIND, MANIFEST_SOURCE_MODEL, MANIFEST_SOURCE_NAME, MANIFEST_SOURCE_SERIAL,
     MAX_EVT3_SENSOR_TIME_US, MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES, MAX_MANIFEST_KEY_BYTES,
     MAX_MANIFEST_VALUE_BYTES, RawEvt3Spec, SensorClockStartMicros, SourceKind, SourceModel,
-    WRITER_NAME,
+    TextContext, WRITER_NAME,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ManifestFieldError {
+    #[error("manifest key {key:?} is not a bounded lowercase identifier")]
+    Key { key: String },
+    #[error("manifest value must contain 1 to {MAX_MANIFEST_VALUE_BYTES} bytes")]
+    ValueLength,
+}
 
 const RESERVED_MANIFEST_KEYS: [&str; 17] = [
     MANIFEST_SOURCE_KIND,
@@ -63,16 +71,18 @@ impl EvidenceManifest {
         let Some(value) = self.entries.get(MANIFEST_SENSOR_CLOCK_START) else {
             return Ok(None);
         };
-        value
-            .parse::<u64>()
-            .ok()
-            .and_then(SensorClockStartMicros::new)
-            .map(Some)
-            .ok_or_else(|| {
-                RawEvt3Error::InvalidContainer(
-                    "sensor clock start must be a positive decimal microsecond timestamp".into(),
-                )
-            })
+        let parsed = value.parse::<u64>().map_err(|source| {
+            RawEvt3Error::InvalidManifestInteger {
+                field: MANIFEST_SENSOR_CLOCK_START,
+                source,
+            }
+        })?;
+        match SensorClockStartMicros::new(parsed) {
+            Some(start) => Ok(Some(start)),
+            None => Err(RawEvt3Error::InvalidContainer(
+                "sensor clock start must be a positive decimal microsecond timestamp".into(),
+            )),
+        }
     }
 
     pub fn evt3_initial_state(&self) -> Result<Option<Evt3InitialState>, RawEvt3Error> {
@@ -85,8 +95,10 @@ impl EvidenceManifest {
     pub(crate) fn assemble(spec: &RawEvt3Spec) -> Result<Self, RawEvt3Error> {
         let mut entries = BTreeMap::new();
         for entry in &spec.manifest_entries {
-            validate_manifest_key(&entry.key)?;
-            validate_manifest_value(&entry.value)?;
+            validate_manifest_key(&entry.key)
+                .map_err(|source| RawEvt3Error::InvalidManifestConfiguration { source })?;
+            validate_manifest_value(&entry.value)
+                .map_err(|source| RawEvt3Error::InvalidManifestConfiguration { source })?;
             if RESERVED_MANIFEST_KEYS.contains(&entry.key.as_str()) {
                 return Err(RawEvt3Error::InvalidConfiguration(format!(
                     "manifest key {:?} is reserved by the container",
@@ -103,7 +115,7 @@ impl EvidenceManifest {
                 )));
             }
         }
-        for (key, value) in required_manifest_entries(&spec.header()) {
+        for (key, value) in required_manifest_entries(&spec.header())? {
             entries.insert(key.to_owned(), value);
         }
         if let Some(start) = spec.sensor_clock_start {
@@ -167,9 +179,9 @@ impl EvidenceManifest {
             let key = read_manifest_text(bytes, &mut cursor, key_length)?;
             let value = read_manifest_text(bytes, &mut cursor, value_length)?;
             validate_manifest_key(&key)
-                .map_err(|error| RawEvt3Error::InvalidContainer(error.to_string()))?;
+                .map_err(|source| RawEvt3Error::InvalidManifestContainer { source })?;
             validate_manifest_value(&value)
-                .map_err(|error| RawEvt3Error::InvalidContainer(error.to_string()))?;
+                .map_err(|source| RawEvt3Error::InvalidManifestContainer { source })?;
             if previous_key
                 .as_deref()
                 .is_some_and(|previous| previous >= key.as_str())
@@ -274,25 +286,41 @@ impl EvidenceManifest {
 }
 
 fn read_u16(bytes: &[u8], cursor: &mut usize) -> Result<u16, RawEvt3Error> {
-    let end = cursor
+    let end = (*cursor)
         .checked_add(2)
         .ok_or_else(|| RawEvt3Error::InvalidContainer("length cursor overflowed".into()))?;
     let slice = bytes
         .get(*cursor..end)
         .ok_or_else(|| RawEvt3Error::InvalidContainer("truncated integer field".into()))?;
+    let value = match <[u8; 2]>::try_from(slice) {
+        Ok(bytes) => u16::from_le_bytes(bytes),
+        Err(_) => {
+            return Err(RawEvt3Error::InvalidContainer(
+                "truncated integer field".into(),
+            ));
+        }
+    };
     *cursor = end;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+    Ok(value)
 }
 
 fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, RawEvt3Error> {
-    let end = cursor
+    let end = (*cursor)
         .checked_add(4)
         .ok_or_else(|| RawEvt3Error::InvalidContainer("length cursor overflowed".into()))?;
     let slice = bytes
         .get(*cursor..end)
         .ok_or_else(|| RawEvt3Error::InvalidContainer("truncated integer field".into()))?;
+    let value = match <[u8; 4]>::try_from(slice) {
+        Ok(bytes) => u32::from_le_bytes(bytes),
+        Err(_) => {
+            return Err(RawEvt3Error::InvalidContainer(
+                "truncated integer field".into(),
+            ));
+        }
+    };
     *cursor = end;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    Ok(value)
 }
 
 fn read_manifest_text(
@@ -300,19 +328,23 @@ fn read_manifest_text(
     cursor: &mut usize,
     length: usize,
 ) -> Result<String, RawEvt3Error> {
-    let end = cursor
+    let end = (*cursor)
         .checked_add(length)
         .ok_or_else(|| RawEvt3Error::InvalidContainer("manifest length overflowed".into()))?;
     let slice = bytes
         .get(*cursor..end)
         .ok_or_else(|| RawEvt3Error::InvalidContainer("truncated manifest field".into()))?;
-    *cursor = end;
-    std::str::from_utf8(slice)
+    let value = std::str::from_utf8(slice)
         .map(str::to_owned)
-        .map_err(|_| RawEvt3Error::InvalidContainer("manifest text is not UTF-8".into()))
+        .map_err(|source| RawEvt3Error::InvalidText {
+            context: TextContext::Manifest,
+            source,
+        })?;
+    *cursor = end;
+    Ok(value)
 }
 
-fn validate_manifest_key(key: &str) -> Result<(), RawEvt3Error> {
+fn validate_manifest_key(key: &str) -> Result<(), ManifestFieldError> {
     let valid = !key.is_empty()
         && key.len() <= MAX_MANIFEST_KEY_BYTES
         && key.bytes().all(|byte| {
@@ -321,24 +353,29 @@ fn validate_manifest_key(key: &str) -> Result<(), RawEvt3Error> {
     if valid {
         Ok(())
     } else {
-        Err(RawEvt3Error::InvalidConfiguration(format!(
-            "manifest key {key:?} is not a bounded lowercase identifier"
-        )))
+        Err(ManifestFieldError::Key {
+            key: key.to_owned(),
+        })
     }
 }
 
-fn validate_manifest_value(value: &str) -> Result<(), RawEvt3Error> {
+fn validate_manifest_value(value: &str) -> Result<(), ManifestFieldError> {
     if value.is_empty() || value.len() > MAX_MANIFEST_VALUE_BYTES {
-        Err(RawEvt3Error::InvalidConfiguration(format!(
-            "manifest value must contain 1 to {MAX_MANIFEST_VALUE_BYTES} bytes"
-        )))
+        Err(ManifestFieldError::ValueLength)
     } else {
         Ok(())
     }
 }
 
-fn required_manifest_entries(header: &ContainerHeader) -> Vec<(&'static str, String)> {
-    let version = ContainerVersion::from_code(header.version).unwrap_or(ContainerVersion::CURRENT);
+fn required_manifest_entries(
+    header: &ContainerHeader,
+) -> Result<Vec<(&'static str, String)>, RawEvt3Error> {
+    let version = ContainerVersion::from_code(header.version).ok_or_else(|| {
+        RawEvt3Error::InvalidConfiguration(format!(
+            "unsupported container version {}",
+            header.version
+        ))
+    })?;
     let mut entries = vec![
         (MANIFEST_SOURCE_KIND, header.source.kind.as_str().to_owned()),
         (
@@ -391,7 +428,7 @@ fn required_manifest_entries(header: &ContainerHeader) -> Vec<(&'static str, Str
             ATTACHMENT_LAYOUT_PROVENANCE.to_owned(),
         ));
     }
-    entries
+    Ok(entries)
 }
 
 fn manifest_mismatch(key: &str) -> RawEvt3Error {

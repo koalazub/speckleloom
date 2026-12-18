@@ -138,8 +138,14 @@ where
             CommonMessage::Frame(crate::message::decode_frame(frame, last_sequence)?)
         }
         MessagePayload::Error(error) => CommonMessage::Error {
-            category: error.category().unwrap_or_default().to_owned(),
-            message: error.message().unwrap_or_default().to_owned(),
+            category: match error.category() {
+                Some(category) => category.to_owned(),
+                None => String::new(),
+            },
+            message: match error.message() {
+                Some(message) => message.to_owned(),
+                None => String::new(),
+            },
         },
         MessagePayload::Finished(finished) => CommonMessage::Finished {
             total_events: finished.total_events(),

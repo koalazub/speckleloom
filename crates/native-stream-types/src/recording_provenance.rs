@@ -36,14 +36,14 @@ pub enum RecordingProvenanceMetadataError {
     },
     InvalidStatus {
         snapshot: ProvenanceSnapshotKind,
-        value: String,
+        source: InvalidProvenanceValue,
     },
     InvalidMissingReason {
         snapshot: ProvenanceSnapshotKind,
-        value: String,
+        source: InvalidProvenanceValue,
     },
     InvalidAcknowledgedApplicationStatus {
-        value: String,
+        source: InvalidProvenanceValue,
     },
 }
 
@@ -53,25 +53,37 @@ impl Display for RecordingProvenanceMetadataError {
             Self::MissingField { key } => {
                 write!(formatter, "recording provenance is missing {key}")
             }
-            Self::InvalidStatus { snapshot, value } => write!(
+            Self::InvalidStatus { snapshot, source } => write!(
                 formatter,
-                "{} provenance has an invalid status {value:?}",
-                snapshot.label()
+                "{} provenance has an invalid status {:?}",
+                snapshot.label(),
+                source.value
             ),
-            Self::InvalidMissingReason { snapshot, value } => write!(
+            Self::InvalidMissingReason { snapshot, source } => write!(
                 formatter,
-                "{} provenance has an invalid missing reason {value:?}",
-                snapshot.label()
+                "{} provenance has an invalid missing reason {:?}",
+                snapshot.label(),
+                source.value
             ),
-            Self::InvalidAcknowledgedApplicationStatus { value } => write!(
+            Self::InvalidAcknowledgedApplicationStatus { source } => write!(
                 formatter,
-                "acknowledged-application provenance has an invalid status {value:?}"
+                "acknowledged-application provenance has an invalid status {:?}",
+                source.value
             ),
         }
     }
 }
 
-impl Error for RecordingProvenanceMetadataError {}
+impl Error for RecordingProvenanceMetadataError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::MissingField { .. } => None,
+            Self::InvalidStatus { source, .. }
+            | Self::InvalidMissingReason { source, .. }
+            | Self::InvalidAcknowledgedApplicationStatus { source } => Some(source),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -387,14 +399,13 @@ impl SnapshotMetadata {
     }
 
     pub fn entries(&self, kind: ProvenanceSnapshotKind) -> [(RecordingProvenanceKey, String); 3] {
+        let sha256 = match &self.sha256 {
+            Some(sha256) => sha256.clone(),
+            None => UNAVAILABLE_SHA256_VALUE.to_owned(),
+        };
         [
             (kind.status_key(), self.status.as_str().to_owned()),
-            (
-                kind.sha256_key(),
-                self.sha256
-                    .clone()
-                    .unwrap_or_else(|| UNAVAILABLE_SHA256_VALUE.to_owned()),
-            ),
+            (kind.sha256_key(), sha256),
             (
                 kind.missing_reason_key(),
                 self.missing_reason.as_str().to_owned(),
@@ -482,10 +493,8 @@ impl RecordingProvenanceMetadata {
                 key: acknowledged_key,
             },
         )?;
-        let acknowledged = ProvenanceStatus::parse_declared(acknowledged_raw).map_err(|error| {
-            RecordingProvenanceMetadataError::InvalidAcknowledgedApplicationStatus {
-                value: error.value,
-            }
+        let acknowledged = ProvenanceStatus::parse_declared(acknowledged_raw).map_err(|source| {
+            RecordingProvenanceMetadataError::InvalidAcknowledgedApplicationStatus { source }
         })?;
         Ok(Self {
             configuration_state,
@@ -506,11 +515,8 @@ fn decode_snapshot(
             .ok_or(RecordingProvenanceMetadataError::MissingField {
                 key: status_key.key(),
             })?;
-    let status = ProvenanceStatus::parse_declared(status_raw).map_err(|error| {
-        RecordingProvenanceMetadataError::InvalidStatus {
-            snapshot: kind,
-            value: error.value,
-        }
+    let status = ProvenanceStatus::parse_declared(status_raw).map_err(|source| {
+        RecordingProvenanceMetadataError::InvalidStatus { snapshot: kind, source }
     })?;
     let sha256_key = kind.sha256_key();
     let sha256_raw =
@@ -521,11 +527,8 @@ fn decode_snapshot(
             })?;
     let missing_reason_key = kind.missing_reason_key();
     let missing_reason = match metadata.get(missing_reason_key.key()) {
-        Some(value) => SnapshotMissingReason::parse(value).map_err(|error| {
-            RecordingProvenanceMetadataError::InvalidMissingReason {
-                snapshot: kind,
-                value: error.value,
-            }
+        Some(value) => SnapshotMissingReason::parse(value).map_err(|source| {
+            RecordingProvenanceMetadataError::InvalidMissingReason { snapshot: kind, source }
         })?,
         None => SnapshotMissingReason::NotDeclared,
     };
@@ -549,8 +552,20 @@ mod tests {
         keys.map(RecordingProvenanceKey::key)
     }
 
+    fn invalid_value(enum_name: &'static str, value: &str) -> InvalidProvenanceValue {
+        InvalidProvenanceValue {
+            enum_name,
+            value: value.to_owned(),
+        }
+    }
+
+    fn test_error(message: &'static str) -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::other(message))
+    }
+
     #[test]
-    fn provenance_metadata_wire_contract_round_trips() {
+    fn provenance_metadata_wire_contract_round_trips(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let hash = "a".repeat(64);
         let metadata =
             RecordingProvenanceMetadata::from_snapshot_hashes(Some(hash.clone()), None, true);
@@ -576,7 +591,7 @@ mod tests {
                 ),
             ])
         );
-        let decoded = RecordingProvenanceMetadata::from_metadata(&encoded).unwrap();
+        let decoded = RecordingProvenanceMetadata::from_metadata(&encoded)?;
         assert_eq!(decoded, metadata);
         assert_eq!(
             decoded.configuration_state().status(),
@@ -600,10 +615,12 @@ mod tests {
             decoded.configuration_acknowledged_application_status(),
             ProvenanceStatus::Available
         );
+        Ok(())
     }
 
     #[test]
-    fn provenance_metadata_decodes_legacy_partial_declarations() {
+    fn provenance_metadata_decodes_legacy_partial_declarations(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let hash = "b".repeat(64);
         let fields = BTreeMap::from([
             ("configuration_state_status".into(), "available".into()),
@@ -623,7 +640,7 @@ mod tests {
             ("device_capabilities_status".into(), "unavailable".into()),
             ("device_capabilities_sha256".into(), "unavailable".into()),
         ]);
-        let decoded = RecordingProvenanceMetadata::from_metadata(&fields).unwrap();
+        let decoded = RecordingProvenanceMetadata::from_metadata(&fields)?;
         assert_eq!(
             decoded.configuration_state().missing_reason(),
             SnapshotMissingReason::NotDeclared
@@ -634,10 +651,12 @@ mod tests {
         );
         assert_eq!(decoded.configuration_state().sha256(), Some(hash.as_str()));
         assert_eq!(decoded.device_capabilities().sha256(), None);
+        Ok(())
     }
 
     #[test]
-    fn provenance_metadata_rejects_invalid_wire_values_and_missing_fields() {
+    fn provenance_metadata_rejects_invalid_wire_values_and_missing_fields(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let base =
             RecordingProvenanceMetadata::from_snapshot_hashes(None, None, false).to_metadata();
         for (key, value, expected) in [
@@ -646,7 +665,7 @@ mod tests {
                 "Available",
                 RecordingProvenanceMetadataError::InvalidStatus {
                     snapshot: ProvenanceSnapshotKind::ConfigurationState,
-                    value: "Available".into(),
+                    source: invalid_value("ProvenanceStatus", "Available"),
                 },
             ),
             (
@@ -654,7 +673,7 @@ mod tests {
                 "legacy_unknown",
                 RecordingProvenanceMetadataError::InvalidStatus {
                     snapshot: ProvenanceSnapshotKind::ConfigurationState,
-                    value: "legacy_unknown".into(),
+                    source: invalid_value("ProvenanceStatus", "legacy_unknown"),
                 },
             ),
             (
@@ -662,36 +681,46 @@ mod tests {
                 "missing",
                 RecordingProvenanceMetadataError::InvalidMissingReason {
                     snapshot: ProvenanceSnapshotKind::ConfigurationState,
-                    value: "missing".into(),
+                    source: invalid_value("SnapshotMissingReason", "missing"),
                 },
             ),
             (
                 "configuration_acknowledged_application_status",
                 "legacy_unknown",
                 RecordingProvenanceMetadataError::InvalidAcknowledgedApplicationStatus {
-                    value: "legacy_unknown".into(),
+                    source: invalid_value("ProvenanceStatus", "legacy_unknown"),
                 },
             ),
         ] {
             let mut fields = base.clone();
-            fields.insert(key.into(), value.into());
-            assert_eq!(
-                RecordingProvenanceMetadata::from_metadata(&fields),
-                Err(expected)
-            );
+            assert!(fields.insert(key.into(), value.into()).is_some());
+            let Err(error) = RecordingProvenanceMetadata::from_metadata(&fields) else {
+                return Err(test_error("expected provenance metadata rejection"));
+            };
+            assert_eq!(error, expected);
+            assert!(std::error::Error::source(&error).is_some());
         }
         let mut missing = base;
-        missing.remove("device_capabilities_sha256");
         assert_eq!(
-            RecordingProvenanceMetadata::from_metadata(&missing),
-            Err(RecordingProvenanceMetadataError::MissingField {
-                key: "device_capabilities_sha256"
-            })
+            missing.remove("device_capabilities_sha256"),
+            Some("unavailable".to_owned())
         );
+        let Err(missing_error) = RecordingProvenanceMetadata::from_metadata(&missing) else {
+            return Err(test_error("expected provenance missing-field rejection"));
+        };
+        assert_eq!(
+            missing_error,
+            RecordingProvenanceMetadataError::MissingField {
+                key: "device_capabilities_sha256"
+            }
+        );
+        assert!(std::error::Error::source(&missing_error).is_none());
+        Ok(())
     }
 
     #[test]
-    fn provenance_enum_wire_names_are_explicit_and_stable() {
+    fn provenance_enum_wire_names_are_explicit_and_stable(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             ProvenanceStatus::ALL.map(ProvenanceStatus::as_str),
             ["available", "unavailable", "legacy_unknown"]
@@ -709,24 +738,31 @@ mod tests {
             ["complete", "legacy_partial", "legacy_unknown"]
         );
         for status in ProvenanceStatus::ALL {
-            assert_eq!(ProvenanceStatus::parse(status.as_str()).unwrap(), status);
+            assert_eq!(ProvenanceStatus::parse(status.as_str())?, status);
         }
         for reason in SnapshotMissingReason::ALL {
-            assert_eq!(
-                SnapshotMissingReason::parse(reason.as_str()).unwrap(),
-                reason
-            );
+            assert_eq!(SnapshotMissingReason::parse(reason.as_str())?, reason);
         }
         for declaration in ProvenanceDeclaration::ALL {
-            assert_eq!(
-                ProvenanceDeclaration::parse(declaration.as_str()).unwrap(),
-                declaration
-            );
+            assert_eq!(ProvenanceDeclaration::parse(declaration.as_str())?, declaration);
         }
-        assert!(ProvenanceStatus::parse_declared("legacy_unknown").is_err());
-        assert!(ProvenanceStatus::parse("Available").is_err());
-        assert!(SnapshotMissingReason::parse("missing").is_err());
-        assert!(ProvenanceDeclaration::parse("Partial").is_err());
+        assert_eq!(
+            ProvenanceStatus::parse_declared("legacy_unknown"),
+            Err(invalid_value("ProvenanceStatus", "legacy_unknown"))
+        );
+        assert_eq!(
+            ProvenanceStatus::parse("Available"),
+            Err(invalid_value("ProvenanceStatus", "Available"))
+        );
+        assert_eq!(
+            SnapshotMissingReason::parse("missing"),
+            Err(invalid_value("SnapshotMissingReason", "missing"))
+        );
+        assert_eq!(
+            ProvenanceDeclaration::parse("Partial"),
+            Err(invalid_value("ProvenanceDeclaration", "Partial"))
+        );
+        Ok(())
     }
 
     #[test]

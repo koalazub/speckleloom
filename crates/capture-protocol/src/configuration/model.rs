@@ -504,15 +504,47 @@ impl CapabilityValueKind {
     }
 
     pub const fn from_wire_type(value: wire::AttributeValueType) -> Option<Self> {
-        let mut index = 0;
-        while index < Self::ALL.len() {
-            let kind = Self::ALL[index];
-            if kind.wire_type().raw_value() == value.raw_value() {
-                return Some(kind);
-            }
-            index += 1;
+        let [
+            int16,
+            uint16,
+            uint32,
+            uint64,
+            int64,
+            float64,
+            boolean,
+            clock,
+            uint64_vector,
+            rate_limiter,
+            string,
+            connection,
+        ] = Self::ALL;
+        if int16.wire_type().raw_value() == value.raw_value() {
+            Some(int16)
+        } else if uint16.wire_type().raw_value() == value.raw_value() {
+            Some(uint16)
+        } else if uint32.wire_type().raw_value() == value.raw_value() {
+            Some(uint32)
+        } else if uint64.wire_type().raw_value() == value.raw_value() {
+            Some(uint64)
+        } else if int64.wire_type().raw_value() == value.raw_value() {
+            Some(int64)
+        } else if float64.wire_type().raw_value() == value.raw_value() {
+            Some(float64)
+        } else if boolean.wire_type().raw_value() == value.raw_value() {
+            Some(boolean)
+        } else if clock.wire_type().raw_value() == value.raw_value() {
+            Some(clock)
+        } else if uint64_vector.wire_type().raw_value() == value.raw_value() {
+            Some(uint64_vector)
+        } else if rate_limiter.wire_type().raw_value() == value.raw_value() {
+            Some(rate_limiter)
+        } else if string.wire_type().raw_value() == value.raw_value() {
+            Some(string)
+        } else if connection.wire_type().raw_value() == value.raw_value() {
+            Some(connection)
+        } else {
+            None
         }
-        None
     }
 
     pub const fn union_tag(self) -> wire::AttributeValue {
@@ -533,15 +565,47 @@ impl CapabilityValueKind {
     }
 
     pub const fn from_union_tag(value: wire::AttributeValue) -> Option<Self> {
-        let mut index = 0;
-        while index < Self::ALL.len() {
-            let kind = Self::ALL[index];
-            if kind.union_tag().0 == value.0 {
-                return Some(kind);
-            }
-            index += 1;
+        let [
+            int16,
+            uint16,
+            uint32,
+            uint64,
+            int64,
+            float64,
+            boolean,
+            clock,
+            uint64_vector,
+            rate_limiter,
+            string,
+            connection,
+        ] = Self::ALL;
+        if int16.union_tag().0 == value.0 {
+            Some(int16)
+        } else if uint16.union_tag().0 == value.0 {
+            Some(uint16)
+        } else if uint32.union_tag().0 == value.0 {
+            Some(uint32)
+        } else if uint64.union_tag().0 == value.0 {
+            Some(uint64)
+        } else if int64.union_tag().0 == value.0 {
+            Some(int64)
+        } else if float64.union_tag().0 == value.0 {
+            Some(float64)
+        } else if boolean.union_tag().0 == value.0 {
+            Some(boolean)
+        } else if clock.union_tag().0 == value.0 {
+            Some(clock)
+        } else if uint64_vector.union_tag().0 == value.0 {
+            Some(uint64_vector)
+        } else if rate_limiter.union_tag().0 == value.0 {
+            Some(rate_limiter)
+        } else if string.union_tag().0 == value.0 {
+            Some(string)
+        } else if connection.union_tag().0 == value.0 {
+            Some(connection)
+        } else {
+            None
         }
-        None
     }
 }
 
@@ -562,7 +626,14 @@ pub enum ConfigurationError {
     WrongPayloadType,
     TooLarge,
     InvalidLength,
-    InvalidFlatbuffer(String),
+    InvalidFlatbuffer(flatbuffers::InvalidFlatbuffer),
+    InvalidIdentifier,
+    Protocol(Box<crate::ProtocolError>),
+    PixelProfile(crate::pixel_profile::PixelProfileError),
+    InvalidConversion {
+        field: FieldIdentity,
+        source: std::num::TryFromIntError,
+    },
 }
 
 impl Display for ConfigurationError {
@@ -622,14 +693,54 @@ impl Display for ConfigurationError {
             ConfigurationError::InvalidLength => formatter.write_str(
                 "The configuration payload is truncated or has an invalid length. Reconnect the camera, then retry.",
             ),
-            ConfigurationError::InvalidFlatbuffer(_) => formatter.write_str(
-                "The configuration payload could not be decoded. Reconnect the camera, then retry.",
+            ConfigurationError::InvalidFlatbuffer(_) | ConfigurationError::InvalidIdentifier => {
+                formatter.write_str(
+                    "The configuration payload could not be decoded. Reconnect the camera, then retry.",
+                )
+            }
+            ConfigurationError::Protocol(detail) => write!(
+                formatter,
+                "The camera configuration transport failed: {detail}. Reconnect the camera, then retry."
+            ),
+            ConfigurationError::PixelProfile(detail) => write!(
+                formatter,
+                "The camera hot-pixel profile is invalid: {detail}. Restart capture, then retry."
+            ),
+            ConfigurationError::InvalidConversion { field, .. } => write!(
+                formatter,
+                "The camera configuration field {} exceeds its bounded wire representation. Review the camera settings, then apply again.",
+                field.label()
             ),
         }
     }
 }
 
-impl Error for ConfigurationError {}
+impl Error for ConfigurationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidFlatbuffer(error) => Some(error),
+            Self::Protocol(error) => Some(error.as_ref()),
+            Self::PixelProfile(error) => Some(error),
+            Self::InvalidConversion { source, .. } => Some(source),
+            Self::InvalidField(_)
+            | Self::BoundsViolation(_)
+            | Self::Field(_)
+            | Self::UnsupportedProtocolVersion(_)
+            | Self::UnsupportedSchemaVersion(_)
+            | Self::UnsupportedModel
+            | Self::InvalidGeneration
+            | Self::InvalidRequestId
+            | Self::InvalidAcknowledgement
+            | Self::InvalidMaskLength(_)
+            | Self::PixelMaskEntryUnreadable { .. }
+            | Self::PixelMaskEntryInvalid { .. }
+            | Self::WrongPayloadType
+            | Self::TooLarge
+            | Self::InvalidLength
+            | Self::InvalidIdentifier => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CapabilityValue {

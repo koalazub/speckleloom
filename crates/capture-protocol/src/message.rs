@@ -110,15 +110,27 @@ pub enum CommonMessage {
 
 pub fn decode_device_identity(device: wire::Device<'_>) -> DeviceIdentity {
     DeviceIdentity {
-        model: device.name().unwrap_or_default().to_owned(),
-        serial: device.serial().unwrap_or_default().to_owned(),
+        model: match device.name() {
+            Some(name) => name.to_owned(),
+            None => String::new(),
+        },
+        serial: match device.serial() {
+            Some(serial) => serial.to_owned(),
+            None => String::new(),
+        },
     }
 }
 
 pub fn decode_device_descriptor(device: wire::Device<'_>) -> crate::DeviceDescriptor {
     crate::DeviceDescriptor {
-        name: device.name().unwrap_or_default().to_owned(),
-        serial: device.serial().unwrap_or_default().to_owned(),
+        name: match device.name() {
+            Some(name) => name.to_owned(),
+            None => String::new(),
+        },
+        serial: match device.serial() {
+            Some(serial) => serial.to_owned(),
+            None => String::new(),
+        },
         width: device.width(),
         height: device.height(),
         error: device
@@ -129,23 +141,22 @@ pub fn decode_device_descriptor(device: wire::Device<'_>) -> crate::DeviceDescri
 }
 
 pub fn decode_device_list(list: wire::DeviceList<'_>) -> Vec<DeviceStatus> {
-    list.devices()
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| {
-                    let identity = decode_device_identity(item);
-                    match item.error().filter(|error| !error.is_empty()) {
-                        Some(error) => DeviceStatus::Disconnected {
-                            identity,
-                            error: Some(error.to_owned()),
-                        },
-                        None => DeviceStatus::Connected(identity),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    match list.devices() {
+        Some(items) => items
+            .iter()
+            .map(|item| {
+                let identity = decode_device_identity(item);
+                match item.error().filter(|error| !error.is_empty()) {
+                    Some(error) => DeviceStatus::Disconnected {
+                        identity,
+                        error: Some(error.to_owned()),
+                    },
+                    None => DeviceStatus::Connected(identity),
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
 pub fn decode_frame(

@@ -5,9 +5,10 @@ use std::{
 };
 
 use flatbuffers::{FlatBufferBuilder, VerifierOptions, WIPOffset};
-use native_stream_types::FrameGeometryError;
+use native_stream_types::{FrameGeometryError, PiezoCodecError};
 
 use crate::configuration::ConfigurationError;
+use crate::pixel_profile::PixelProfileError;
 use crate::recording_context::RecordingContextCodecError;
 use crate::{UnknownWireEnum, wire};
 
@@ -25,7 +26,8 @@ pub enum ProtocolError {
     InvalidLength,
     TooLarge,
     LengthMismatch,
-    InvalidFlatbuffer(String),
+    InvalidFlatbuffer(flatbuffers::InvalidFlatbuffer),
+    InvalidIdentifier,
     UnsupportedVersion(u16),
     UnsupportedPayload(wire::Payload),
     UnknownUnion,
@@ -42,8 +44,11 @@ pub enum ProtocolError {
     InvalidDisplayAdjustment,
     InvalidAcquisitionWindow,
     InvalidHotPixelCommand,
+    InvalidHotPixelCommandEncoding(Box<ProtocolError>),
     InvalidHotPixelReport,
+    HotPixelProfile(PixelProfileError),
     InvalidPiezoBatch,
+    PiezoCodec(PiezoCodecError),
     Extension {
         payload_type: wire::Payload,
         message: String,
@@ -65,9 +70,11 @@ impl Display for ProtocolError {
             ProtocolError::LengthMismatch => formatter.write_str(
                 "The capture protocol message length does not match its payload. Restart capture and retry.",
             ),
-            ProtocolError::InvalidFlatbuffer(_) => formatter.write_str(
-                "The capture protocol message payload is invalid. Restart capture and retry.",
-            ),
+            ProtocolError::InvalidFlatbuffer(_) | ProtocolError::InvalidIdentifier => {
+                formatter.write_str(
+                    "The capture protocol message payload is invalid. Restart capture and retry.",
+                )
+            }
             ProtocolError::UnsupportedVersion(version) => write!(
                 formatter,
                 "Capture protocol version {version} is not supported. This app requires version {PROTOCOL_VERSION}; update or restart the app and worker together."
@@ -105,15 +112,20 @@ impl Display for ProtocolError {
             ProtocolError::InvalidAcquisitionWindow => formatter.write_str(
                 "The representative event window is invalid. Restart capture and retry.",
             ),
-            ProtocolError::InvalidHotPixelCommand => formatter.write_str(
+            ProtocolError::InvalidHotPixelCommand
+            | ProtocolError::InvalidHotPixelCommandEncoding(_) => formatter.write_str(
                 "The hot-pixel baseline command is invalid. Restart capture and retry.",
             ),
-            ProtocolError::InvalidHotPixelReport => formatter.write_str(
-                "The hot-pixel baseline report is invalid. Retry the baseline; if it persists, restart capture.",
-            ),
-            ProtocolError::InvalidPiezoBatch => formatter.write_str(
-                "The piezo sample batch is invalid. Check the piezo USB cable, then choose Reconnect Piezo.",
-            ),
+            ProtocolError::InvalidHotPixelReport | ProtocolError::HotPixelProfile(_) => {
+                formatter.write_str(
+                    "The hot-pixel baseline report is invalid. Retry the baseline; if it persists, restart capture.",
+                )
+            }
+            ProtocolError::InvalidPiezoBatch | ProtocolError::PiezoCodec(_) => {
+                formatter.write_str(
+                    "The piezo sample batch is invalid. Check the piezo USB cable, then choose Reconnect Piezo.",
+                )
+            }
             ProtocolError::Extension { message, .. } => formatter.write_str(message),
         }
     }
@@ -122,10 +134,31 @@ impl Display for ProtocolError {
 impl Error for ProtocolError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::InvalidFlatbuffer(error) => Some(error),
             Self::Configuration(error) => Some(error),
             Self::InvalidRecordingContext(error) => Some(error),
             Self::InvalidFrameGeometry(error) => Some(error),
-            _ => None,
+            Self::UnknownEnum(error) => Some(error),
+            Self::InvalidHotPixelCommandEncoding(error) => Some(error.as_ref()),
+            Self::HotPixelProfile(error) => Some(error),
+            Self::PiezoCodec(error) => Some(error),
+            Self::TruncatedPrefix
+            | Self::InvalidLength
+            | Self::TooLarge
+            | Self::LengthMismatch
+            | Self::InvalidIdentifier
+            | Self::UnsupportedVersion(_)
+            | Self::UnsupportedPayload(_)
+            | Self::UnknownUnion
+            | Self::InvalidFramePixels
+            | Self::InvalidSequence { .. }
+            | Self::InvalidCommand
+            | Self::InvalidDisplayAdjustment
+            | Self::InvalidAcquisitionWindow
+            | Self::InvalidHotPixelCommand
+            | Self::InvalidHotPixelReport
+            | Self::InvalidPiezoBatch
+            | Self::Extension { .. } => None,
         }
     }
 }
@@ -144,12 +177,10 @@ pub fn decode_envelope_with_options<'a>(
 ) -> Result<wire::Envelope<'a>, ProtocolError> {
     validate_packet_size_bounded(bytes, max_packet_bytes)?;
     if !flatbuffers::buffer_has_identifier(bytes, ENVELOPE_IDENTIFIER, true) {
-        return Err(ProtocolError::InvalidFlatbuffer(
-            "file identifier is not PCAP".into(),
-        ));
+        return Err(ProtocolError::InvalidIdentifier);
     }
     let envelope = wire::size_prefixed_root_as_envelope_with_opts(options, bytes)
-        .map_err(|error| ProtocolError::InvalidFlatbuffer(error.to_string()))?;
+        .map_err(ProtocolError::InvalidFlatbuffer)?;
     if envelope.version() != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion(envelope.version()));
     }
@@ -170,7 +201,16 @@ pub(crate) fn read_prefix<R: Read>(reader: &mut R) -> io::Result<PrefixFrame> {
     let mut prefix = [0_u8; ENVELOPE_PREFIX_BYTES];
     let mut got = 0;
     while got < prefix.len() {
-        match reader.read(&mut prefix[got..])? {
+        let target = match prefix.get_mut(got..) {
+            Some(target) => target,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "packet prefix cursor exceeded its capacity",
+                ));
+            }
+        };
+        match reader.read(target)? {
             0 if got == 0 => return Ok(PrefixFrame::Eof),
             0 => return Ok(PrefixFrame::Partial),
             count => got += count,
@@ -205,12 +245,16 @@ fn validate_packet_size_bounded(
     if packet.len() > max_packet_bytes.min(MAX_ENVELOPE_PACKET_BYTES) {
         return Err(ProtocolError::TooLarge);
     }
-    let prefix: [u8; ENVELOPE_PREFIX_BYTES] = packet
+    let prefix_bytes = packet
         .get(..ENVELOPE_PREFIX_BYTES)
-        .and_then(|bytes| bytes.try_into().ok())
         .ok_or(ProtocolError::InvalidLength)?;
+    let prefix: [u8; ENVELOPE_PREFIX_BYTES] = match <[u8; ENVELOPE_PREFIX_BYTES]>::try_from(prefix_bytes)
+    {
+        Ok(prefix) => prefix,
+        Err(_) => return Err(ProtocolError::InvalidLength),
+    };
     let declared = declared_packet_length(prefix)?;
-    if declared != packet.len() - ENVELOPE_PREFIX_BYTES {
+    if declared != packet.len().saturating_sub(ENVELOPE_PREFIX_BYTES) {
         return Err(ProtocolError::LengthMismatch);
     }
     Ok(())
@@ -230,14 +274,19 @@ impl ProtocolError {
             Err(error) => return Ok(Some(Err(error))),
         };
         let mut bytes = vec![0; length + ENVELOPE_PREFIX_BYTES];
-        bytes[..ENVELOPE_PREFIX_BYTES].copy_from_slice(&prefix);
-        if reader
-            .read_exact(&mut bytes[ENVELOPE_PREFIX_BYTES..])
-            .is_err()
-        {
-            return Ok(Some(Err(ProtocolError::LengthMismatch)));
+        for (target, byte) in bytes.iter_mut().take(ENVELOPE_PREFIX_BYTES).zip(prefix) {
+            *target = byte;
         }
-        Ok(Some(Ok(bytes)))
+        let Some(payload) = bytes.get_mut(ENVELOPE_PREFIX_BYTES..) else {
+            return Ok(Some(Err(ProtocolError::InvalidLength)));
+        };
+        match reader.read_exact(payload) {
+            Ok(()) => Ok(Some(Ok(bytes))),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                Ok(Some(Err(ProtocolError::LengthMismatch)))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -252,15 +301,19 @@ pub fn read_packet<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
         }
         PrefixFrame::Complete(prefix) => prefix,
     };
-    let length = declared_packet_length(prefix).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("packet length is outside protocol bounds: {error}"),
-        )
-    })?;
+    let length = declared_packet_length(prefix)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let mut bytes = vec![0_u8; length + ENVELOPE_PREFIX_BYTES];
-    bytes[..ENVELOPE_PREFIX_BYTES].copy_from_slice(&prefix);
-    reader.read_exact(&mut bytes[ENVELOPE_PREFIX_BYTES..])?;
+    for (target, byte) in bytes.iter_mut().take(ENVELOPE_PREFIX_BYTES).zip(prefix) {
+        *target = byte;
+    }
+    let Some(payload) = bytes.get_mut(ENVELOPE_PREFIX_BYTES..) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "packet payload exceeds allocated frame",
+        ));
+    };
+    reader.read_exact(payload)?;
     Ok(Some(bytes))
 }
 

@@ -1,18 +1,19 @@
 use capture_protocol_core::{
     AcquisitionReport, CommandKind, CommonMessage, DeviceDescriptor, DiagnosticsReport,
     DisplayAdjustmentReport, FramePacket, HotPixelBaselineReport, HotPixelCandidateReport,
-    HotPixelProfileState, PreviewReport, ProtocolError, RecordingReport, Source,
-    VisualizationReport, configuration, decode_hot_pixel_baseline_report, decode_size_prefixed,
-    encode_command, encode_device_list, encode_diagnostics, encode_frame_packet,
-    encode_hot_pixel_baseline_command, encode_hot_pixel_baseline_report, encode_piezo_batch,
-    encode_session_error, encode_session_finished, encode_session_ready, read_message, read_packet,
-    recording_context, wire,
+    HotPixelProfileState, PixelProfileError, PreviewReport, ProtocolError, RecordingReport,
+    Source, VisualizationReport, configuration, decode_hot_pixel_baseline_report,
+    decode_size_prefixed, encode_command, encode_device_list, encode_diagnostics,
+    encode_frame_packet, encode_hot_pixel_baseline_command, encode_hot_pixel_baseline_report,
+    encode_piezo_batch, encode_session_error, encode_session_finished, encode_session_ready,
+    read_message, read_packet, recording_context, wire,
 };
 use flatbuffers::FlatBufferBuilder;
 use native_stream_types::{
     EVK4_HOT_PIXEL_PROFILE, FrameGeometryError, GeometryAxis, HotPixelDetectionProfile,
     HotPixelProfile, MAX_NATIVE_PREVIEW_EDGE, MAX_SENSOR_EDGE_PX, MAX_SENSOR_PIXELS, PiezoBatch,
-    PiezoSample, PixelMaskEncoding, PixelMaskProfile, PreviewEdgeError, SensorGeometryError,
+    PiezoCodecError, PiezoSample, PixelMaskEncoding, PixelMaskProfile, PixelMaskProfileError,
+    PreviewEdgeError, SensorGeometryError,
 };
 use std::time::Duration;
 
@@ -153,11 +154,12 @@ fn diagnostics_report() -> DiagnosticsReport {
 }
 
 #[test]
-fn common_envelopes_round_trip_with_typed_fields() {
+fn common_envelopes_round_trip_with_typed_fields()
+-> Result<(), Box<dyn std::error::Error>> {
     let camera = device("Prophesee EVK4", "camera-serial");
-    let ready = encode_session_ready(Source::Camera, Some(&camera), 123).unwrap();
+    let ready = encode_session_ready(Source::Camera, Some(&camera), 123)?;
     assert_eq!(
-        decode_size_prefixed(&ready, &mut 0).unwrap(),
+        decode_size_prefixed(&ready, &mut 0)?,
         CommonMessage::Ready {
             source: Source::Camera,
             device: Some(camera.clone()),
@@ -171,10 +173,9 @@ fn common_envelopes_round_trip_with_typed_fields() {
             error: Some("open failed".to_owned()),
             ..device("Prophesee EVK4", "offline-serial")
         },
-    ])
-    .unwrap();
-    let CommonMessage::Devices(devices) = decode_size_prefixed(&list, &mut 0).unwrap() else {
-        panic!("device list expected");
+    ])?;
+    let CommonMessage::Devices(devices) = decode_size_prefixed(&list, &mut 0)? else {
+        return Err("device list expected".into());
     };
     assert_eq!(
         devices,
@@ -193,18 +194,18 @@ fn common_envelopes_round_trip_with_typed_fields() {
         ]
     );
 
-    let error = encode_session_error("acquisition", "camera failed").unwrap();
+    let error = encode_session_error("acquisition", "camera failed")?;
     assert_eq!(
-        decode_size_prefixed(&error, &mut 0).unwrap(),
+        decode_size_prefixed(&error, &mut 0)?,
         CommonMessage::Error {
             category: "acquisition".to_owned(),
             message: "camera failed".to_owned(),
         }
     );
 
-    let finished = encode_session_finished(42, 1.25, Some("stopped")).unwrap();
+    let finished = encode_session_finished(42, 1.25, Some("stopped"))?;
     assert_eq!(
-        decode_size_prefixed(&finished, &mut 0).unwrap(),
+        decode_size_prefixed(&finished, &mut 0)?,
         CommonMessage::Finished {
             total_events: 42,
             elapsed_seconds: 1.25,
@@ -212,9 +213,9 @@ fn common_envelopes_round_trip_with_typed_fields() {
         }
     );
 
-    let command = encode_command(CommandKind::StartRecording, "/tmp/run.mcap", 50).unwrap();
-    let CommonMessage::Command(command) = decode_size_prefixed(&command, &mut 0).unwrap() else {
-        panic!("command expected");
+    let command = encode_command(CommandKind::StartRecording, "/tmp/run.mcap", 50)?;
+    let CommonMessage::Command(command) = decode_size_prefixed(&command, &mut 0)? else {
+        return Err("command expected".into());
     };
     assert_eq!(command.kind, wire::CommandKind::StartRecording);
     assert_eq!(command.path, "/tmp/run.mcap");
@@ -222,17 +223,17 @@ fn common_envelopes_round_trip_with_typed_fields() {
     assert!(command.recording_context.is_none());
 
     let context = recording_context::RecordingContext::default();
-    let with_context = recording_context::encode_start_recording("/tmp/run.mcap", 50, &context)
-        .expect("context packet");
-    let CommonMessage::Command(command) = decode_size_prefixed(&with_context, &mut 0).unwrap()
-    else {
-        panic!("command expected");
+    let with_context = recording_context::encode_start_recording("/tmp/run.mcap", 50, &context)?;
+    let CommonMessage::Command(command) = decode_size_prefixed(&with_context, &mut 0)? else {
+        return Err("command expected".into());
     };
     assert_eq!(command.recording_context, Some(context));
+    Ok(())
 }
 
 #[test]
-fn command_kinds_and_labels_cover_every_wire_kind() {
+fn command_kinds_and_labels_cover_every_wire_kind()
+-> Result<(), Box<dyn std::error::Error>> {
     let covered = [
         (
             CommandKind::StartRecording,
@@ -297,17 +298,17 @@ fn command_kinds_and_labels_cover_every_wire_kind() {
         assert_eq!(CommandKind::from_wire(wire_kind), Some(kind));
         assert_eq!(kind.label(), label);
         let packet = match kind {
-            CommandKind::StartRecording => encode_command(kind, "/tmp/run.mcap", 50).unwrap(),
+            CommandKind::StartRecording => encode_command(kind, "/tmp/run.mcap", 50)?,
             CommandKind::StartHotPixelBaseline | CommandKind::StopHotPixelBaseline => {
-                encode_hot_pixel_baseline_command(kind, 7).unwrap()
+                encode_hot_pixel_baseline_command(kind, 7)?
             }
-            _ => encode_command(kind, "", 0).unwrap(),
+            _ => encode_command(kind, "", 0)?,
         };
-        let CommonMessage::Command(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
-            panic!("command expected");
+        let CommonMessage::Command(decoded) = decode_size_prefixed(&packet, &mut 0)? else {
+            return Err("command expected".into());
         };
         assert_eq!(decoded.semantic_kind(), Some(kind));
-        let spec = capture_protocol_core::CommandSpec::try_from(&decoded).unwrap();
+        let spec = capture_protocol_core::CommandSpec::try_from(&decoded)?;
         assert_eq!(spec.kind(), kind);
     }
     assert_eq!(CommandKind::from_wire(wire::raw::CommandKind(250)), None);
@@ -318,10 +319,12 @@ fn command_kinds_and_labels_cover_every_wire_kind() {
             raw: 250,
         })
     );
+    Ok(())
 }
 
 #[test]
-fn closed_command_spec_rejects_invalid_wire_combinations() {
+fn closed_command_spec_rejects_invalid_wire_combinations()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut builder = FlatBufferBuilder::new();
     let command = wire::Command::create(
         &mut builder,
@@ -331,31 +334,39 @@ fn closed_command_spec_rejects_invalid_wire_combinations() {
         },
     );
     builder.finish(command, None);
-    let command = flatbuffers::root::<wire::Command<'_>>(builder.finished_data()).unwrap();
+    let command = flatbuffers::root::<wire::Command<'_>>(builder.finished_data())?;
     assert_eq!(
         capture_protocol_core::CommandSpec::try_from(command),
         Err(ProtocolError::InvalidCommand)
     );
-    let invalid_path = encode_command(CommandKind::Shutdown, "/unexpected", 0).unwrap();
-    let envelope = capture_protocol_core::decode_envelope(&invalid_path).unwrap();
+    let invalid_path = encode_command(CommandKind::Shutdown, "/unexpected", 0)?;
+    let envelope = capture_protocol_core::decode_envelope(&invalid_path)?;
+    let command = envelope
+        .payload_as_command()
+        .ok_or("command payload expected")?;
     assert_eq!(
-        capture_protocol_core::decode_command(envelope.payload_as_command().unwrap()),
+        capture_protocol_core::decode_command(command),
         Err(ProtocolError::InvalidCommand)
     );
-    let zero_generation = encode_command(CommandKind::StartHotPixelBaseline, "", 0).unwrap();
-    let envelope = capture_protocol_core::decode_envelope(&zero_generation).unwrap();
+    let zero_generation = encode_command(CommandKind::StartHotPixelBaseline, "", 0)?;
+    let envelope = capture_protocol_core::decode_envelope(&zero_generation)?;
+    let command = envelope
+        .payload_as_command()
+        .ok_or("command payload expected")?;
     assert_eq!(
-        capture_protocol_core::decode_command(envelope.payload_as_command().unwrap()),
+        capture_protocol_core::decode_command(command),
         Err(ProtocolError::InvalidCommand)
     );
+    Ok(())
 }
 
 #[test]
-fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
+fn diagnostics_round_trip_preserves_availability_and_display_adjustment()
+-> Result<(), Box<dyn std::error::Error>> {
     let report = diagnostics_report();
-    let packet = encode_diagnostics(&report).unwrap();
-    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
-        panic!("diagnostics expected");
+    let packet = encode_diagnostics(&report)?;
+    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0)? else {
+        return Err("diagnostics expected".into());
     };
     assert_eq!(decoded.acquisition.sensor_clock_us, Some(1_000));
     assert_eq!(decoded.acquisition.total_events, Some(42));
@@ -367,7 +378,8 @@ fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
     let window = decoded
         .acquisition
         .representative_window
-        .expect("representative event window");
+        .as_ref()
+        .ok_or("representative event window")?;
     assert_eq!(window.bucket_duration_us, 200_000);
     assert_eq!(window.window_duration_us, 400_000);
     assert_eq!(window.total_events, 42);
@@ -375,8 +387,18 @@ fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
     assert_eq!(window.negative_events, 12);
     assert_eq!(window.total_rate_hz, 105_000.0);
     assert_eq!(window.buckets.len(), 2);
-    assert_eq!(window.buckets[0].start_us, 200_000);
-    assert_eq!(window.buckets[1].positive_events, 16);
+    assert_eq!(
+        window.buckets.first().ok_or("first bucket")?.start_us,
+        200_000
+    );
+    assert_eq!(
+        window
+            .buckets
+            .get(1)
+            .ok_or("second bucket")?
+            .positive_events,
+        16
+    );
     assert_eq!(
         decoded.recording.phase,
         Some(wire::RecordingPhase::Recording)
@@ -422,7 +444,8 @@ fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
     let adjustment = decoded
         .preview
         .display_adjustment
-        .expect("display adjustment");
+        .as_ref()
+        .ok_or("display adjustment")?;
     assert_eq!(adjustment.applied_accumulation_ms, 50);
     assert_eq!(adjustment.mode, wire::DisplayMode::Automatic);
     assert_eq!(
@@ -452,9 +475,9 @@ fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
     unavailable.acquisition.dropped_packets_available = false;
     unavailable.acquisition.representative_window = None;
     unavailable.preview.display_adjustment = None;
-    let packet = encode_diagnostics(&unavailable).unwrap();
-    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
-        panic!("diagnostics expected");
+    let packet = encode_diagnostics(&unavailable)?;
+    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0)? else {
+        return Err("diagnostics expected".into());
     };
     assert!(!decoded.acquisition.driver_status_available);
     assert_eq!(decoded.acquisition.backlog, None);
@@ -462,10 +485,12 @@ fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
     assert_eq!(decoded.acquisition.dropped_packets, None);
     assert_eq!(decoded.acquisition.representative_window, None);
     assert_eq!(decoded.preview.display_adjustment, None);
+    Ok(())
 }
 
 #[test]
-fn legacy_diagnostics_without_representative_window_decode_as_unknown() {
+fn legacy_diagnostics_without_representative_window_decode_as_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut builder = FlatBufferBuilder::new();
     let acquisition = wire::AcquisitionDiagnostics::create(
         &mut builder,
@@ -497,31 +522,39 @@ fn legacy_diagnostics_without_representative_window_decode_as_unknown() {
     );
     builder.finish_size_prefixed(envelope, Some("PCAP"));
     let packet = builder.finished_data().to_vec();
-    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
-        panic!("diagnostics expected");
+    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0)? else {
+        return Err("diagnostics expected".into());
     };
     assert_eq!(decoded.acquisition.total_events, Some(9));
     assert_eq!(decoded.acquisition.representative_window, None);
+    Ok(())
 }
 
 #[test]
-fn inconsistent_representative_window_counts_are_rejected() {
+fn inconsistent_representative_window_counts_are_rejected()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut report = diagnostics_report();
     let window = report
         .acquisition
         .representative_window
         .as_mut()
-        .expect("window fixture");
-    window.buckets[0].positive_events = 15;
-    let packet = encode_diagnostics(&report).unwrap();
+        .ok_or("window fixture")?;
+    window
+        .buckets
+        .first_mut()
+        .ok_or("first bucket")?
+        .positive_events = 15;
+    let packet = encode_diagnostics(&report)?;
     assert_eq!(
         decode_size_prefixed(&packet, &mut 0),
         Err(ProtocolError::InvalidAcquisitionWindow)
     );
+    Ok(())
 }
 
 #[test]
-fn piezo_batch_round_trips_and_rejects_regression() {
+fn piezo_batch_round_trips_and_rejects_regression()
+-> Result<(), Box<dyn std::error::Error>> {
     let batch = PiezoBatch {
         samples: vec![
             PiezoSample {
@@ -536,9 +569,9 @@ fn piezo_batch_round_trips_and_rejects_regression() {
             },
         ],
     };
-    let packet = encode_piezo_batch(&batch).unwrap();
-    let CommonMessage::Piezo(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
-        panic!("piezo batch expected");
+    let packet = encode_piezo_batch(&batch)?;
+    let CommonMessage::Piezo(decoded) = decode_size_prefixed(&packet, &mut 0)? else {
+        return Err("piezo batch expected".into());
     };
     assert_eq!(decoded.as_ref(), &batch);
     let regressing = PiezoBatch {
@@ -555,14 +588,16 @@ fn piezo_batch_round_trips_and_rejects_regression() {
             },
         ],
     };
-    assert!(matches!(
+    assert_eq!(
         encode_piezo_batch(&regressing),
-        Err(ProtocolError::InvalidPiezoBatch)
-    ));
+        Err(ProtocolError::PiezoCodec(PiezoCodecError::TimestampsRegress))
+    );
+    Ok(())
 }
 
 #[test]
-fn diagnostics_without_session_tags_remain_decodable_as_untagged() {
+fn diagnostics_without_session_tags_remain_decodable_as_untagged()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut builder = FlatBufferBuilder::new();
     let recording = wire::RecordingDiagnostics::create(
         &mut builder,
@@ -590,34 +625,37 @@ fn diagnostics_without_session_tags_remain_decodable_as_untagged() {
     );
     builder.finish_size_prefixed(envelope, Some("PCAP"));
     let packet = builder.finished_data().to_vec();
-    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
-        panic!("diagnostics expected");
+    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0)? else {
+        return Err("diagnostics expected".into());
     };
     assert_eq!(decoded.session_generation, 0);
     assert_eq!(decoded.diagnostic_sequence, 0);
     assert_eq!(decoded.recording.outcome, wire::RecordingOutcome::Unknown);
     assert!(!decoded.recording.retry_allowed());
+    Ok(())
 }
 
 #[test]
-fn configuration_state_round_trips_through_the_shared_envelope() {
+fn configuration_state_round_trips_through_the_shared_envelope()
+-> Result<(), Box<dyn std::error::Error>> {
     let state = configuration_state();
-    let packet = configuration::encode_configuration_state(&state).expect("configuration packet");
+    let packet = configuration::encode_configuration_state(&state)?;
     assert_eq!(
-        decode_size_prefixed(&packet, &mut 0).unwrap(),
+        decode_size_prefixed(&packet, &mut 0)?,
         CommonMessage::ConfigurationState(Box::new(state.clone()))
     );
     assert_eq!(
-        configuration::decode_configuration_state(&packet, None, None, None).unwrap(),
+        configuration::decode_configuration_state(&packet, None, None, None)?,
         state
     );
-    let reencoded =
-        configuration::encode_configuration_state(&state).expect("configuration packet");
+    let reencoded = configuration::encode_configuration_state(&state)?;
     assert_eq!(packet, reencoded, "configuration encoding is not stable");
+    Ok(())
 }
 
 #[test]
-fn closed_wire_enums_match_generated_discriminants_and_reject_unknown_values() {
+fn closed_wire_enums_match_generated_discriminants_and_reject_unknown_values()
+-> Result<(), Box<dyn std::error::Error>> {
     macro_rules! verify {
         ($closed:path, $raw:path) => {
             assert_eq!(<$closed>::ENUM_VALUES.len(), <$raw>::ENUM_VALUES.len());
@@ -625,7 +663,11 @@ fn closed_wire_enums_match_generated_discriminants_and_reject_unknown_values() {
                 assert_eq!(value.raw_value() as usize, index);
                 assert_eq!(
                     value.name(),
-                    <$raw>::ENUM_VALUES[index].variant_name().unwrap()
+                    <$raw>::ENUM_VALUES
+                        .get(index)
+                        .ok_or("raw enum variant missing")?
+                        .variant_name()
+                        .ok_or("raw enum variant name missing")?
                 );
                 assert_eq!((*value).wire().0, value.raw_value());
                 assert_eq!(<$raw>::from(*value), (*value).wire());
@@ -636,13 +678,35 @@ fn closed_wire_enums_match_generated_discriminants_and_reject_unknown_values() {
                     stringify!($closed)
                 );
             }
-            let next = <$closed>::ENUM_VALUES.last().unwrap().raw_value() + 1;
-            assert!(<$closed>::from_raw(next).is_none());
+            let next = <$closed>::ENUM_VALUES
+                .last()
+                .ok_or("closed enum empty")?
+                .raw_value()
+                + 1;
+            assert_eq!(<$closed>::from_raw(next), None);
         };
     }
-    assert!(wire::RecordingPhase::try_from(wire::raw::RecordingPhase(6)).is_err());
-    assert!(wire::AttributeId::try_from(wire::raw::AttributeId(44)).is_err());
-    assert!(wire::ConnectionKind::try_from(wire::raw::ConnectionKind(8)).is_err());
+    assert_eq!(
+        wire::RecordingPhase::try_from(wire::raw::RecordingPhase(6)),
+        Err(capture_protocol_core::UnknownWireEnum {
+            enum_name: "RecordingPhase",
+            raw: 6,
+        })
+    );
+    assert_eq!(
+        wire::AttributeId::try_from(wire::raw::AttributeId(44)),
+        Err(capture_protocol_core::UnknownWireEnum {
+            enum_name: "AttributeId",
+            raw: 44,
+        })
+    );
+    assert_eq!(
+        wire::ConnectionKind::try_from(wire::raw::ConnectionKind(8)),
+        Err(capture_protocol_core::UnknownWireEnum {
+            enum_name: "ConnectionKind",
+            raw: 8,
+        })
+    );
     assert_eq!(
         wire::Source::try_from(wire::raw::Source(3)),
         Err(capture_protocol_core::UnknownWireEnum {
@@ -707,6 +771,7 @@ fn closed_wire_enums_match_generated_discriminants_and_reject_unknown_values() {
         wire::PixelMaskEncodingKind,
         wire::raw::PixelMaskEncodingKind
     );
+    Ok(())
 }
 
 #[test]
@@ -740,41 +805,40 @@ fn session_ready_decode_rejects_unknown_wire_source() {
 }
 
 #[test]
-fn exact_camera_ready_packet_bytes_are_stable() {
+fn exact_camera_ready_packet_bytes_are_stable()
+-> Result<(), Box<dyn std::error::Error>> {
     let packet = encode_session_ready(
         Source::Camera,
         Some(&device("Prophesee EVK4", "fixture-serial")),
         0,
-    )
-    .unwrap();
+    )?;
     assert_eq!(hex(&packet), CAMERA_READY_HEX);
     let replay = encode_session_ready(
         Source::Replay,
         Some(&device("Prophesee EVK4", "fixture-serial")),
         0,
-    )
-    .unwrap();
+    )?;
     assert_eq!(hex(&replay), REPLAY_READY_HEX);
+    Ok(())
 }
 
 #[test]
-fn exact_command_and_error_packet_bytes_are_stable() {
-    let packet = encode_command(CommandKind::Shutdown, "", 0).unwrap();
+fn exact_command_and_error_packet_bytes_are_stable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let packet = encode_command(CommandKind::Shutdown, "", 0)?;
     assert_eq!(hex(&packet), SHUTDOWN_COMMAND_HEX);
-    let packet = encode_session_error("acquisition", "camera failed").unwrap();
+    let packet = encode_session_error("acquisition", "camera failed")?;
     assert_eq!(hex(&packet), SESSION_ERROR_HEX);
-    let packet = encode_session_finished(42, 1.25, None).unwrap();
+    let packet = encode_session_finished(42, 1.25, None)?;
     assert_eq!(hex(&packet), SESSION_FINISHED_HEX);
+    Ok(())
 }
 
-fn hot_pixel_report() -> HotPixelBaselineReport {
+fn hot_pixel_report() -> Result<HotPixelBaselineReport, Box<dyn std::error::Error>> {
     let profile = EVK4_HOT_PIXEL_PROFILE;
     let mut pixel_mask = vec![0_u64; profile.mask.word_count];
-    profile
-        .mask
-        .place_pixel(&mut pixel_mask, 0, 17, 23)
-        .unwrap();
-    HotPixelBaselineReport {
+    profile.mask.place_pixel(&mut pixel_mask, 0, 17, 23)?;
+    Ok(HotPixelBaselineReport {
         status: wire::HotPixelBaselineStatus::Completed,
         generation: 12,
         sensor_width: profile.mask.sensor_width,
@@ -795,7 +859,7 @@ fn hot_pixel_report() -> HotPixelBaselineReport {
         }],
         profile: HotPixelProfileState::Active(profile),
         pixel_mask,
-    }
+    })
 }
 
 fn alternate_profile() -> HotPixelProfile {
@@ -818,18 +882,12 @@ fn alternate_profile() -> HotPixelProfile {
     }
 }
 
-fn alternate_hot_pixel_report() -> HotPixelBaselineReport {
+fn alternate_hot_pixel_report() -> Result<HotPixelBaselineReport, Box<dyn std::error::Error>> {
     let profile = alternate_profile();
     let mut pixel_mask = vec![0_u64; profile.mask.word_count];
-    profile
-        .mask
-        .place_pixel(&mut pixel_mask, 0, 300, 200)
-        .unwrap();
-    profile
-        .mask
-        .place_pixel(&mut pixel_mask, 1, 10, 20)
-        .unwrap();
-    HotPixelBaselineReport {
+    profile.mask.place_pixel(&mut pixel_mask, 0, 300, 200)?;
+    profile.mask.place_pixel(&mut pixel_mask, 1, 10, 20)?;
+    Ok(HotPixelBaselineReport {
         status: wire::HotPixelBaselineStatus::Completed,
         generation: 9,
         sensor_width: 320,
@@ -858,10 +916,13 @@ fn alternate_hot_pixel_report() -> HotPixelBaselineReport {
         ],
         profile: HotPixelProfileState::Active(profile),
         pixel_mask,
-    }
+    })
 }
 
-fn encode_legacy_report(report: &HotPixelBaselineReport, word_count: usize) -> Vec<u8> {
+fn encode_legacy_report(
+    report: &HotPixelBaselineReport,
+    word_count: usize,
+) -> Result<Vec<u8>, ProtocolError> {
     let mut builder = FlatBufferBuilder::new();
     let candidates = report
         .candidates
@@ -906,18 +967,18 @@ fn encode_legacy_report(report: &HotPixelBaselineReport, word_count: usize) -> V
         wire::Payload::HotPixelBaselineReport,
         report.as_union_value(),
     )
-    .unwrap()
 }
 
 #[test]
-fn hot_pixel_baseline_commands_carry_their_generation() {
+fn hot_pixel_baseline_commands_carry_their_generation()
+-> Result<(), Box<dyn std::error::Error>> {
     for (kind, generation) in [
         (CommandKind::StartHotPixelBaseline, 21),
         (CommandKind::StopHotPixelBaseline, 22),
     ] {
-        let packet = encode_hot_pixel_baseline_command(kind, generation).unwrap();
-        let CommonMessage::Command(command) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
-            panic!("command expected");
+        let packet = encode_hot_pixel_baseline_command(kind, generation)?;
+        let CommonMessage::Command(command) = decode_size_prefixed(&packet, &mut 0)? else {
+            return Err("command expected".into());
         };
         assert_eq!(command.baseline_generation, generation);
         assert_eq!(command.semantic_kind(), Some(kind));
@@ -930,21 +991,20 @@ fn hot_pixel_baseline_commands_carry_their_generation() {
         encode_hot_pixel_baseline_command(CommandKind::Shutdown, 3),
         Err(ProtocolError::InvalidHotPixelCommand)
     );
-    let CommonMessage::Command(command) = decode_size_prefixed(
-        &encode_command(CommandKind::Shutdown, "", 0).unwrap(),
-        &mut 0,
-    )
-    .unwrap() else {
-        panic!("command expected");
+    let packet = encode_command(CommandKind::Shutdown, "", 0)?;
+    let CommonMessage::Command(command) = decode_size_prefixed(&packet, &mut 0)? else {
+        return Err("command expected".into());
     };
     assert_eq!(command.baseline_generation, 0);
+    Ok(())
 }
 
 #[test]
-fn hot_pixel_baseline_report_round_trips_evk4_profile_and_mask() {
-    let report = hot_pixel_report();
-    let packet = encode_hot_pixel_baseline_report(&report).unwrap();
-    let decoded = decode_hot_pixel_baseline_report(&packet).unwrap();
+fn hot_pixel_baseline_report_round_trips_evk4_profile_and_mask()
+-> Result<(), Box<dyn std::error::Error>> {
+    let report = hot_pixel_report()?;
+    let packet = encode_hot_pixel_baseline_report(&report)?;
+    let decoded = decode_hot_pixel_baseline_report(&packet)?;
     assert_eq!(decoded, report);
     assert_eq!(
         decoded.profile.mask_profile(),
@@ -960,18 +1020,21 @@ fn hot_pixel_baseline_report_round_trips_evk4_profile_and_mask() {
             wire::Payload::HotPixelBaselineReport
         ))
     );
+    let command = encode_command(CommandKind::Shutdown, "", 0)?;
     assert_eq!(
-        decode_hot_pixel_baseline_report(&encode_command(CommandKind::Shutdown, "", 0).unwrap()),
+        decode_hot_pixel_baseline_report(&command),
         Err(ProtocolError::UnsupportedPayload(wire::Payload::Command))
     );
+    Ok(())
 }
 
 #[test]
-fn hot_pixel_baseline_report_round_trips_alternate_profile_and_mask() {
+fn hot_pixel_baseline_report_round_trips_alternate_profile_and_mask()
+-> Result<(), Box<dyn std::error::Error>> {
     let profile = alternate_profile();
-    let report = alternate_hot_pixel_report();
-    let packet = encode_hot_pixel_baseline_report(&report).unwrap();
-    let decoded = decode_hot_pixel_baseline_report(&packet).unwrap();
+    let report = alternate_hot_pixel_report()?;
+    let packet = encode_hot_pixel_baseline_report(&report)?;
+    let decoded = decode_hot_pixel_baseline_report(&packet)?;
     assert_eq!(decoded, report);
     assert_eq!(decoded.profile.active(), Some(profile));
     assert_eq!(decoded.pixel_mask.len(), profile.mask.word_count);
@@ -979,17 +1042,19 @@ fn hot_pixel_baseline_report_round_trips_alternate_profile_and_mask() {
         let code = profile
             .mask
             .read_entry(&decoded.pixel_mask, ordinal)
-            .unwrap();
+            .ok_or("pixel mask entry fixture")?;
         assert_eq!(
             profile.mask.pixel_from_code(code),
             Some((candidate.x, candidate.y))
         );
     }
+    Ok(())
 }
 
 #[test]
-fn hot_pixel_baseline_report_round_trips_an_explicit_unsupported_mask() {
-    let mut report = hot_pixel_report();
+fn hot_pixel_baseline_report_round_trips_an_explicit_unsupported_mask()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut report = hot_pixel_report()?;
     report.profile = HotPixelProfileState::Unsupported {
         mask: PixelMaskProfile {
             sensor_width: 1280,
@@ -1006,8 +1071,9 @@ fn hot_pixel_baseline_report_round_trips_an_explicit_unsupported_mask() {
     report.candidate_count = 0;
     report.overflow_count = 0;
     report.pixel_mask.clear();
-    let packet = encode_hot_pixel_baseline_report(&report).unwrap();
-    assert_eq!(decode_hot_pixel_baseline_report(&packet).unwrap(), report);
+    let packet = encode_hot_pixel_baseline_report(&report)?;
+    assert_eq!(decode_hot_pixel_baseline_report(&packet)?, report);
+    Ok(())
 }
 
 #[test]
@@ -1041,46 +1107,53 @@ fn hot_pixel_baseline_report_decode_rejects_unknown_wire_status() {
 }
 
 #[test]
-fn hot_pixel_baseline_report_decoder_reads_missing_profiles_as_legacy() {
+fn hot_pixel_baseline_report_decoder_reads_missing_profiles_as_legacy()
+-> Result<(), Box<dyn std::error::Error>> {
     for word_count in [21, 20, 3] {
-        let source = hot_pixel_report();
-        let packet = encode_legacy_report(&source, word_count);
-        let decoded = decode_hot_pixel_baseline_report(&packet).unwrap();
+        let source = hot_pixel_report()?;
+        let packet = encode_legacy_report(&source, word_count)?;
+        let decoded = decode_hot_pixel_baseline_report(&packet)?;
         assert_eq!(decoded.profile, HotPixelProfileState::Legacy);
         assert!(decoded.profile.mask_profile().is_none());
         assert_eq!(decoded.pixel_mask, vec![0; word_count]);
         assert_eq!(decoded.candidates, source.candidates);
         assert_eq!(decoded.candidate_count, source.candidate_count);
     }
+    Ok(())
 }
 
 #[test]
-fn hot_pixel_baseline_report_rejects_inconsistent_or_unbounded_payloads() {
-    let mut report = hot_pixel_report();
+fn hot_pixel_baseline_report_rejects_inconsistent_or_unbounded_payloads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut report = hot_pixel_report()?;
     report.candidate_count = 2;
     assert_eq!(
         encode_hot_pixel_baseline_report(&report),
         Err(ProtocolError::InvalidHotPixelReport)
     );
-    let mut report = hot_pixel_report();
-    report.candidates[0].x = 1280;
+    let mut report = hot_pixel_report()?;
+    report
+        .candidates
+        .first_mut()
+        .ok_or("candidate fixture")?
+        .x = 1280;
     assert_eq!(
         encode_hot_pixel_baseline_report(&report),
         Err(ProtocolError::InvalidHotPixelReport)
     );
-    let mut report = hot_pixel_report();
+    let mut report = hot_pixel_report()?;
     report.window_duration_us = 0;
     assert_eq!(
         encode_hot_pixel_baseline_report(&report),
         Err(ProtocolError::InvalidHotPixelReport)
     );
-    let mut report = hot_pixel_report();
+    let mut report = hot_pixel_report()?;
     report.threshold_rate_hz = 99.0;
     assert_eq!(
         encode_hot_pixel_baseline_report(&report),
         Err(ProtocolError::InvalidHotPixelReport)
     );
-    let mut report = alternate_hot_pixel_report();
+    let mut report = alternate_hot_pixel_report()?;
     report.candidates = (0..=alternate_profile().detection.candidate_limit)
         .map(|index| HotPixelCandidateReport {
             x: index as u16,
@@ -1094,36 +1167,42 @@ fn hot_pixel_baseline_report_rejects_inconsistent_or_unbounded_payloads() {
         encode_hot_pixel_baseline_report(&report),
         Err(ProtocolError::InvalidHotPixelReport)
     );
-    let mut report = alternate_hot_pixel_report();
-    report.pixel_mask.pop();
+    let mut report = alternate_hot_pixel_report()?;
+    report.pixel_mask.pop().ok_or("pixel mask word fixture")?;
     assert_eq!(
         encode_hot_pixel_baseline_report(&report),
         Err(ProtocolError::InvalidHotPixelReport)
     );
-    let mut report = alternate_hot_pixel_report();
-    report.pixel_mask[0] |= 130_000;
+    let mut report = alternate_hot_pixel_report()?;
+    *report
+        .pixel_mask
+        .first_mut()
+        .ok_or("pixel mask word fixture")? |= 130_000;
     assert_eq!(
         encode_hot_pixel_baseline_report(&report),
         Err(ProtocolError::InvalidHotPixelReport)
     );
-    let mut report = alternate_hot_pixel_report();
+    let mut report = alternate_hot_pixel_report()?;
     report.sensor_width = 640;
     assert_eq!(
         encode_hot_pixel_baseline_report(&report),
         Err(ProtocolError::InvalidHotPixelReport)
     );
-    let mut report = alternate_hot_pixel_report();
+    let mut report = alternate_hot_pixel_report()?;
     report.sampled_event_count = alternate_profile().detection.minimum_events - 1;
     assert_eq!(
         encode_hot_pixel_baseline_report(&report),
         Err(ProtocolError::InvalidHotPixelReport)
     );
-    let mut report = hot_pixel_report();
+    let mut report = hot_pixel_report()?;
     report.profile = HotPixelProfileState::Legacy;
     assert_eq!(
         encode_hot_pixel_baseline_report(&report),
-        Err(ProtocolError::InvalidHotPixelReport)
+        Err(ProtocolError::HotPixelProfile(
+            PixelProfileError::LegacyStateCannotBeEncoded
+        ))
     );
+    Ok(())
 }
 
 fn wire_profile_tables_raw<'a>(
@@ -1169,14 +1248,17 @@ fn wire_profile_tables_raw<'a>(
     (mask, detection)
 }
 
-fn profile_report(profile: HotPixelProfileState, mask_len: usize) -> HotPixelBaselineReport {
-    let mut report = hot_pixel_report();
+fn profile_report(
+    profile: HotPixelProfileState,
+    mask_len: usize,
+) -> Result<HotPixelBaselineReport, Box<dyn std::error::Error>> {
+    let mut report = hot_pixel_report()?;
     report.profile = profile;
     report.candidates.clear();
     report.candidate_count = 0;
     report.overflow_count = 0;
     report.pixel_mask = vec![0; mask_len];
-    report
+    Ok(report)
 }
 
 fn encode_report_with_profiles(
@@ -1189,7 +1271,7 @@ fn encode_report_with_profiles(
     )>,
     detection: Option<HotPixelDetectionProfile>,
     mask_len: usize,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ProtocolError> {
     encode_report_with_raw_profiles(
         report,
         mask.map(|(profile, support, encoding, index_offset)| {
@@ -1210,7 +1292,7 @@ fn encode_report_with_raw_profiles(
     )>,
     detection: Option<HotPixelDetectionProfile>,
     mask_len: usize,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ProtocolError> {
     let mut builder = FlatBufferBuilder::new();
     let (mask_profile, detection_profile) = wire_profile_tables_raw(&mut builder, mask, detection);
     let candidates =
@@ -1242,13 +1324,13 @@ fn encode_report_with_raw_profiles(
         wire::Payload::HotPixelBaselineReport,
         value.as_union_value(),
     )
-    .unwrap()
 }
 
 #[test]
-fn hot_pixel_baseline_report_decoder_propagates_unknown_profile_discriminants() {
+fn hot_pixel_baseline_report_decoder_propagates_unknown_profile_discriminants()
+-> Result<(), Box<dyn std::error::Error>> {
     let evk4 = EVK4_HOT_PIXEL_PROFILE;
-    let report = profile_report(HotPixelProfileState::Active(evk4), evk4.mask.word_count);
+    let report = profile_report(HotPixelProfileState::Active(evk4), evk4.mask.word_count)?;
     for (support, encoding, expected_enum) in [
         (
             wire::raw::PixelMaskSupport::Supported,
@@ -1266,7 +1348,7 @@ fn hot_pixel_baseline_report_decoder_propagates_unknown_profile_discriminants() 
             Some((evk4.mask, support, encoding, 1)),
             Some(evk4.detection),
             evk4.mask.word_count,
-        );
+        )?;
         assert_eq!(
             decode_hot_pixel_baseline_report(&packet),
             Err(ProtocolError::UnknownEnum(
@@ -1277,12 +1359,14 @@ fn hot_pixel_baseline_report_decoder_propagates_unknown_profile_discriminants() 
             ))
         );
     }
+    Ok(())
 }
 
 #[test]
-fn hot_pixel_baseline_report_decoder_rejects_inconsistent_profiles() {
+fn hot_pixel_baseline_report_decoder_rejects_inconsistent_profiles()
+-> Result<(), Box<dyn std::error::Error>> {
     let evk4 = EVK4_HOT_PIXEL_PROFILE;
-    let report = profile_report(HotPixelProfileState::Active(evk4), evk4.mask.word_count);
+    let report = profile_report(HotPixelProfileState::Active(evk4), evk4.mask.word_count)?;
     let missing_detection = encode_report_with_profiles(
         &report,
         Some((
@@ -1293,10 +1377,12 @@ fn hot_pixel_baseline_report_decoder_rejects_inconsistent_profiles() {
         )),
         None,
         evk4.mask.word_count,
-    );
+    )?;
     assert_eq!(
         decode_hot_pixel_baseline_report(&missing_detection),
-        Err(ProtocolError::InvalidHotPixelReport)
+        Err(ProtocolError::HotPixelProfile(
+            PixelProfileError::UnpairedProfiles
+        ))
     );
 
     let support_mismatch = encode_report_with_profiles(
@@ -1309,10 +1395,12 @@ fn hot_pixel_baseline_report_decoder_rejects_inconsistent_profiles() {
         )),
         Some(evk4.detection),
         evk4.mask.word_count,
-    );
+    )?;
     assert_eq!(
         decode_hot_pixel_baseline_report(&support_mismatch),
-        Err(ProtocolError::InvalidHotPixelReport)
+        Err(ProtocolError::HotPixelProfile(
+            PixelProfileError::SupportEncodingMismatch
+        ))
     );
 
     let offset_mismatch = encode_report_with_profiles(
@@ -1325,10 +1413,12 @@ fn hot_pixel_baseline_report_decoder_rejects_inconsistent_profiles() {
         )),
         Some(evk4.detection),
         evk4.mask.word_count,
-    );
+    )?;
     assert_eq!(
         decode_hot_pixel_baseline_report(&offset_mismatch),
-        Err(ProtocolError::InvalidHotPixelReport)
+        Err(ProtocolError::HotPixelProfile(
+            PixelProfileError::UnexpectedIndexOffset
+        ))
     );
 
     let mask_length_mismatch = encode_report_with_profiles(
@@ -1341,7 +1431,7 @@ fn hot_pixel_baseline_report_decoder_rejects_inconsistent_profiles() {
         )),
         Some(evk4.detection),
         evk4.mask.word_count - 1,
-    );
+    )?;
     assert_eq!(
         decode_hot_pixel_baseline_report(&mask_length_mismatch),
         Err(ProtocolError::InvalidHotPixelReport)
@@ -1361,10 +1451,15 @@ fn hot_pixel_baseline_report_decoder_rejects_inconsistent_profiles() {
         )),
         Some(evk4.detection),
         evk4.mask.word_count,
-    );
+    )?;
     assert_eq!(
         decode_hot_pixel_baseline_report(&invalid_code_width),
-        Err(ProtocolError::InvalidHotPixelReport)
+        Err(ProtocolError::HotPixelProfile(
+            PixelProfileError::InvalidMaskProfile(PixelMaskProfileError::InvalidCodeBits {
+                code_bits: 65,
+                word_bits: 64,
+            })
+        ))
     );
 
     let overfull = PixelMaskProfile {
@@ -1381,10 +1476,17 @@ fn hot_pixel_baseline_report_decoder_rejects_inconsistent_profiles() {
         )),
         Some(evk4.detection),
         evk4.mask.word_count,
-    );
+    )?;
     assert_eq!(
         decode_hot_pixel_baseline_report(&invalid_capacity),
-        Err(ProtocolError::InvalidHotPixelReport)
+        Err(ProtocolError::HotPixelProfile(
+            PixelProfileError::InvalidMaskProfile(
+                PixelMaskProfileError::InsufficientCapacity {
+                    capacity_entries: 64,
+                    maximum_entries: 1_000,
+                }
+            )
+        ))
     );
 
     let mut builder = FlatBufferBuilder::new();
@@ -1424,76 +1526,86 @@ fn hot_pixel_baseline_report_decoder_rejects_inconsistent_profiles() {
         &mut builder,
         wire::Payload::HotPixelBaselineReport,
         report.as_union_value(),
-    )
-    .unwrap();
+    )?;
     assert_eq!(
         decode_hot_pixel_baseline_report(&packet),
         Err(ProtocolError::InvalidHotPixelReport)
     );
+    Ok(())
 }
 
 #[test]
-fn envelope_payload_and_packet_boundaries_are_enforced_consistently() {
+fn envelope_payload_and_packet_boundaries_are_enforced_consistently()
+-> Result<(), Box<dyn std::error::Error>> {
     use capture_protocol_core::{MAX_ENVELOPE_BYTES, MAX_ENVELOPE_PACKET_BYTES};
-    fn sized(payload_len: usize, declared: usize) -> Vec<u8> {
+    fn sized(
+        payload_len: usize,
+        declared: usize,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let mut packet = vec![0_u8; payload_len + capture_protocol_core::ENVELOPE_PREFIX_BYTES];
-        packet[..capture_protocol_core::ENVELOPE_PREFIX_BYTES]
-            .copy_from_slice(&(declared as u32).to_le_bytes());
-        packet
+        let prefix = packet
+            .get_mut(..capture_protocol_core::ENVELOPE_PREFIX_BYTES)
+            .ok_or("packet prefix fixture")?;
+        prefix.copy_from_slice(&(declared as u32).to_le_bytes());
+        Ok(packet)
     }
     assert_eq!(
         capture_protocol_core::validate_packet_size(&sized(
             MAX_ENVELOPE_BYTES - 1,
             MAX_ENVELOPE_BYTES - 1
-        )),
+        )?),
         Ok(())
     );
     assert_eq!(
-        capture_protocol_core::validate_packet_size(&sized(MAX_ENVELOPE_BYTES, MAX_ENVELOPE_BYTES)),
+        capture_protocol_core::validate_packet_size(&sized(
+            MAX_ENVELOPE_BYTES,
+            MAX_ENVELOPE_BYTES
+        )?),
         Ok(())
     );
     assert_eq!(
         capture_protocol_core::validate_packet_size(&sized(
             MAX_ENVELOPE_BYTES + 1,
             MAX_ENVELOPE_BYTES + 1
-        )),
+        )?),
         Err(ProtocolError::TooLarge)
     );
     assert_eq!(
         capture_protocol_core::validate_packet_size(&sized(
             MAX_ENVELOPE_BYTES - 1,
             MAX_ENVELOPE_BYTES
-        )),
+        )?),
         Err(ProtocolError::LengthMismatch)
     );
     assert_eq!(
         capture_protocol_core::validate_packet_size(&sized(
             MAX_ENVELOPE_BYTES,
             MAX_ENVELOPE_BYTES - 1
-        )),
+        )?),
         Err(ProtocolError::LengthMismatch)
     );
     assert_eq!(
         capture_protocol_core::validate_packet_size(&sized(
             MAX_ENVELOPE_BYTES + 1,
             MAX_ENVELOPE_BYTES
-        )),
+        )?),
         Err(ProtocolError::TooLarge)
     );
     assert_eq!(
         MAX_ENVELOPE_PACKET_BYTES,
         MAX_ENVELOPE_BYTES + capture_protocol_core::ENVELOPE_PREFIX_BYTES
     );
-    let boundary = sized(MAX_ENVELOPE_BYTES, MAX_ENVELOPE_BYTES);
+    let boundary = sized(MAX_ENVELOPE_BYTES, MAX_ENVELOPE_BYTES)?;
     let mut reader = std::io::Cursor::new(boundary.clone());
-    assert_eq!(read_packet(&mut reader).unwrap(), Some(boundary));
-    assert_eq!(read_packet(&mut reader).unwrap(), None);
+    assert_eq!(read_packet(&mut reader)?, Some(boundary));
+    assert_eq!(read_packet(&mut reader)?, None);
     let mut over_prefix =
         std::io::Cursor::new(((MAX_ENVELOPE_BYTES + 1) as u32).to_le_bytes().to_vec());
-    assert_eq!(
-        read_packet(&mut over_prefix).unwrap_err().kind(),
-        std::io::ErrorKind::InvalidData
-    );
+    let prefix_error = match read_packet(&mut over_prefix) {
+        Err(error) => error,
+        Ok(_) => return Err("oversized packet prefix must fail".into()),
+    };
+    assert_eq!(prefix_error.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(
         decode_size_prefixed(&vec![0; MAX_ENVELOPE_PACKET_BYTES + 1], &mut 0),
         Err(ProtocolError::TooLarge)
@@ -1501,15 +1613,17 @@ fn envelope_payload_and_packet_boundaries_are_enforced_consistently() {
     let oversized_command =
         encode_command(CommandKind::Shutdown, &"x".repeat(MAX_ENVELOPE_BYTES), 0);
     assert_eq!(oversized_command, Err(ProtocolError::TooLarge));
+    Ok(())
 }
 
 #[test]
-fn shared_bounded_envelope_decode_enforces_packet_limit_and_verifier_options() {
+fn shared_bounded_envelope_decode_enforces_packet_limit_and_verifier_options()
+-> Result<(), Box<dyn std::error::Error>> {
     use capture_protocol_core::{MAX_ENVELOPE_PACKET_BYTES, decode_envelope_with_options};
-    let fixture = encode_command(CommandKind::Shutdown, "", 0).unwrap();
+    let fixture = encode_command(CommandKind::Shutdown, "", 0)?;
     let defaults = flatbuffers::VerifierOptions::default();
     let decoded =
-        decode_envelope_with_options(&fixture, MAX_ENVELOPE_PACKET_BYTES, &defaults).unwrap();
+        decode_envelope_with_options(&fixture, MAX_ENVELOPE_PACKET_BYTES, &defaults)?;
     assert_eq!(decoded.version(), capture_protocol_core::PROTOCOL_VERSION);
     assert_eq!(
         decode_envelope_with_options(&fixture, fixture.len() - 1, &defaults).err(),
@@ -1523,10 +1637,12 @@ fn shared_bounded_envelope_decode_enforces_packet_limit_and_verifier_options() {
         decode_envelope_with_options(&fixture, MAX_ENVELOPE_PACKET_BYTES, &bounded_tables),
         Err(ProtocolError::InvalidFlatbuffer(_))
     ));
+    Ok(())
 }
 
 #[test]
-fn configuration_state_decode_rejects_unknown_wire_enums_at_the_boundary() {
+fn configuration_state_decode_rejects_unknown_wire_enums_at_the_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
     fn packet(clock: wire::raw::ClockValue) -> Vec<u8> {
         let mut builder = FlatBufferBuilder::new();
         let defaults = configuration::DeviceSensorConfiguration::default();
@@ -1590,15 +1706,13 @@ fn configuration_state_decode_rejects_unknown_wire_enums_at_the_boundary() {
         builder.finish_size_prefixed(envelope, Some("PCAP"));
         builder.finished_data().to_vec()
     }
-    assert!(
-        configuration::decode_configuration_state(
-            &packet(wire::raw::ClockValue::Internal),
-            None,
-            None,
-            None
-        )
-        .is_ok()
-    );
+    let decoded = configuration::decode_configuration_state(
+        &packet(wire::raw::ClockValue::Internal),
+        None,
+        None,
+        None,
+    )?;
+    assert_eq!(decoded.requested.clock, wire::ClockValue::Internal);
     assert_eq!(
         configuration::decode_configuration_state(
             &packet(wire::raw::ClockValue(3)),
@@ -1616,20 +1730,27 @@ fn configuration_state_decode_rejects_unknown_wire_enums_at_the_boundary() {
             )
         ))
     );
+    Ok(())
 }
 
 #[test]
-fn rejects_wrong_identifier_version_length_and_oversize() {
-    let fixture = encode_command(CommandKind::Shutdown, "", 0).unwrap();
+fn rejects_wrong_identifier_version_length_and_oversize()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = encode_command(CommandKind::Shutdown, "", 0)?;
     let mut wrong_identifier = fixture.clone();
-    wrong_identifier[8..12].copy_from_slice(b"NOPE");
-    assert!(matches!(
+    wrong_identifier
+        .get_mut(8..12)
+        .ok_or("identifier fixture range")?
+        .copy_from_slice(b"NOPE");
+    assert_eq!(
         decode_size_prefixed(&wrong_identifier, &mut 0),
-        Err(ProtocolError::InvalidFlatbuffer(_))
-    ));
+        Err(ProtocolError::InvalidIdentifier)
+    );
 
     let mut wrong_length = fixture.clone();
-    wrong_length[0] = wrong_length[0].wrapping_add(1);
+    let first = wrong_length.first_mut().ok_or("packet prefix fixture")?;
+    let length_byte = *first;
+    *first = length_byte.wrapping_add(1);
     assert_eq!(
         decode_size_prefixed(&wrong_length, &mut 0),
         Err(ProtocolError::LengthMismatch)
@@ -1638,7 +1759,10 @@ fn rejects_wrong_identifier_version_length_and_oversize() {
     for length in 0..12 {
         let mut bytes = vec![0; length];
         if length >= 4 {
-            bytes[..4].copy_from_slice(&((length - 4) as u32).to_le_bytes());
+            bytes
+                .get_mut(..4)
+                .ok_or("short length fixture prefix")?
+                .copy_from_slice(&((length - 4) as u32).to_le_bytes());
         }
         assert_eq!(
             decode_size_prefixed(&bytes, &mut 0),
@@ -1674,6 +1798,7 @@ fn rejects_wrong_identifier_version_length_and_oversize() {
         decode_size_prefixed(builder.finished_data(), &mut 0),
         Err(ProtocolError::UnsupportedVersion(2))
     );
+    Ok(())
 }
 
 fn raw_frame_packet(
@@ -1683,7 +1808,7 @@ fn raw_frame_packet(
     sensor_width: u32,
     sensor_height: u32,
     pixels: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ProtocolError> {
     let mut builder = FlatBufferBuilder::new();
     let pixels = builder.create_vector(pixels);
     let value = wire::Frame::create(
@@ -1699,17 +1824,16 @@ fn raw_frame_packet(
         },
     );
     capture_protocol_core::encode_packet(&mut builder, wire::Payload::Frame, value.as_union_value())
-        .unwrap()
 }
 
 #[test]
-fn frame_pixel_bounds_and_monotonic_sequence_are_enforced() {
+fn frame_pixel_bounds_and_monotonic_sequence_are_enforced()
+-> Result<(), Box<dyn std::error::Error>> {
     let valid = [1_u8, 2];
     let mut sequence = 0;
-    let packet = encode_frame_packet(&frame_packet(1, 2, 1, &valid)).unwrap();
-    let CommonMessage::Frame(decoded) = decode_size_prefixed(&packet, &mut sequence).unwrap()
-    else {
-        panic!("frame expected");
+    let packet = encode_frame_packet(&frame_packet(1, 2, 1, &valid))?;
+    let CommonMessage::Frame(decoded) = decode_size_prefixed(&packet, &mut sequence)? else {
+        return Err("frame expected".into());
     };
     assert_eq!((decoded.sequence, decoded.width, decoded.height), (1, 2, 1));
     assert_eq!(decoded.pixels, vec![1, 2]);
@@ -1722,11 +1846,11 @@ fn frame_pixel_bounds_and_monotonic_sequence_are_enforced() {
         })
     );
     assert_eq!(
-        decode_size_prefixed(&raw_frame_packet(2, 1, 1, 1_280, 720, &[3]), &mut sequence),
+        decode_size_prefixed(&raw_frame_packet(2, 1, 1, 1_280, 720, &[3])?, &mut sequence),
         Err(ProtocolError::InvalidFramePixels)
     );
     assert_eq!(
-        decode_size_prefixed(&raw_frame_packet(2, 2, 2, 1_280, 720, &[1]), &mut sequence),
+        decode_size_prefixed(&raw_frame_packet(2, 2, 2, 1_280, 720, &[1])?, &mut sequence),
         Err(ProtocolError::InvalidFrameGeometry(
             FrameGeometryError::PixelLengthMismatch {
                 expected: 4,
@@ -1771,15 +1895,28 @@ fn frame_pixel_bounds_and_monotonic_sequence_are_enforced() {
         ))
     );
     let mut sequence = 0;
-    let packet = encode_frame_packet(&frame_packet(3, 1, 1, &[0])).unwrap();
-    assert!(decode_size_prefixed(&packet, &mut sequence).is_ok());
+    let packet = encode_frame_packet(&frame_packet(3, 1, 1, &[0]))?;
+    assert_eq!(
+        decode_size_prefixed(&packet, &mut sequence)?,
+        CommonMessage::Frame(capture_protocol_core::FrameData {
+            sequence: 3,
+            width: 1,
+            height: 1,
+            sensor_width: 1_280,
+            sensor_height: 720,
+            sensor_clock_us: 77,
+            pixels: vec![0],
+        })
+    );
+    Ok(())
 }
 
 #[test]
-fn frame_geometry_boundaries_report_structured_zero_overflow_sensor_and_maximum_errors() {
+fn frame_geometry_boundaries_report_structured_zero_overflow_sensor_and_maximum_errors()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut sequence = 0;
     assert_eq!(
-        decode_size_prefixed(&raw_frame_packet(1, 1, 1, 0, 720, &[0]), &mut sequence),
+        decode_size_prefixed(&raw_frame_packet(1, 1, 1, 0, 720, &[0])?, &mut sequence),
         Err(ProtocolError::InvalidFrameGeometry(
             FrameGeometryError::Sensor(SensorGeometryError::ZeroDimension {
                 width: 0,
@@ -1789,7 +1926,7 @@ fn frame_geometry_boundaries_report_structured_zero_overflow_sensor_and_maximum_
     );
     assert_eq!(
         decode_size_prefixed(
-            &raw_frame_packet(1, 1, 1, MAX_SENSOR_EDGE_PX + 1, 1, &[0]),
+            &raw_frame_packet(1, 1, 1, MAX_SENSOR_EDGE_PX + 1, 1, &[0])?,
             &mut sequence
         ),
         Err(ProtocolError::InvalidFrameGeometry(
@@ -1801,7 +1938,7 @@ fn frame_geometry_boundaries_report_structured_zero_overflow_sensor_and_maximum_
         ))
     );
     assert_eq!(
-        decode_size_prefixed(&raw_frame_packet(1, 1, 1, 65_536, 977, &[0]), &mut sequence),
+        decode_size_prefixed(&raw_frame_packet(1, 1, 1, 65_536, 977, &[0])?, &mut sequence),
         Err(ProtocolError::InvalidFrameGeometry(
             FrameGeometryError::Sensor(SensorGeometryError::PixelCountExceeded {
                 width: 65_536,
@@ -1813,7 +1950,7 @@ fn frame_geometry_boundaries_report_structured_zero_overflow_sensor_and_maximum_
     );
     assert_eq!(
         decode_size_prefixed(
-            &raw_frame_packet(1, u32::MAX, u32::MAX, 1_280, 720, &[0]),
+            &raw_frame_packet(1, u32::MAX, u32::MAX, 1_280, 720, &[0])?,
             &mut sequence
         ),
         Err(ProtocolError::InvalidFrameGeometry(
@@ -1827,7 +1964,7 @@ fn frame_geometry_boundaries_report_structured_zero_overflow_sensor_and_maximum_
         ))
     );
     assert_eq!(
-        decode_size_prefixed(&raw_frame_packet(1, 1, 1, 65_536, 1, &[0]), &mut sequence).unwrap(),
+        decode_size_prefixed(&raw_frame_packet(1, 1, 1, 65_536, 1, &[0])?, &mut sequence)?,
         CommonMessage::Frame(capture_protocol_core::FrameData {
             sequence: 1,
             width: 1,
@@ -1848,11 +1985,9 @@ fn frame_geometry_boundaries_report_structured_zero_overflow_sensor_and_maximum_
         sensor_height: MAX_NATIVE_PREVIEW_EDGE,
         sensor_clock_us: 78,
         pixels: &maximum_pixels,
-    })
-    .expect("maximum preview frame fits the envelope");
-    let CommonMessage::Frame(decoded) = decode_size_prefixed(&packet, &mut sequence).unwrap()
-    else {
-        panic!("frame expected");
+    })?;
+    let CommonMessage::Frame(decoded) = decode_size_prefixed(&packet, &mut sequence)? else {
+        return Err("frame expected".into());
     };
     assert_eq!(decoded.sequence, 2);
     assert_eq!(
@@ -1873,7 +2008,7 @@ fn frame_geometry_boundaries_report_structured_zero_overflow_sensor_and_maximum_
                 1_280,
                 720,
                 &maximum_pixels
-            ),
+            )?,
             &mut sequence
         ),
         Err(ProtocolError::InvalidFrameGeometry(
@@ -1885,52 +2020,55 @@ fn frame_geometry_boundaries_report_structured_zero_overflow_sensor_and_maximum_
             }
         ))
     );
+    Ok(())
 }
 
 #[test]
-fn stream_reader_preserves_size_prefix_and_rejects_truncation() {
-    let mut encoded = encode_command(CommandKind::PausePreview, "", 0).unwrap();
-    encoded.extend(encode_command(CommandKind::ResumePreview, "", 0).unwrap());
+fn stream_reader_preserves_size_prefix_and_rejects_truncation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut encoded = encode_command(CommandKind::PausePreview, "", 0)?;
+    encoded.extend(encode_command(CommandKind::ResumePreview, "", 0)?);
     let mut reader = std::io::Cursor::new(encoded);
     for expected in [
         wire::CommandKind::PausePreview,
         wire::CommandKind::ResumePreview,
     ] {
-        let message = read_message(&mut reader, &mut 0).unwrap().unwrap().unwrap();
+        let message = read_message(&mut reader, &mut 0)?.ok_or("message expected")?;
+        let message = message?;
         let CommonMessage::Command(command) = message else {
-            panic!("command expected");
+            return Err("command expected".into());
         };
         assert_eq!(command.kind, expected);
     }
-    assert!(read_message(&mut reader, &mut 0).unwrap().is_none());
+    assert!(read_message(&mut reader, &mut 0)?.is_none());
 
     let mut sequence = 0;
     let mut prefix = std::io::Cursor::new(vec![1, 2]);
-    assert!(matches!(
-        read_message(&mut prefix, &mut sequence).unwrap(),
+    assert_eq!(
+        read_message(&mut prefix, &mut sequence)?,
         Some(Err(ProtocolError::TruncatedPrefix))
-    ));
-    let mut encoded = encode_command(CommandKind::Shutdown, "", 0).unwrap();
-    encoded.pop();
+    );
+    let mut encoded = encode_command(CommandKind::Shutdown, "", 0)?;
+    encoded.pop().ok_or("packet byte to truncate")?;
     let mut truncated = std::io::Cursor::new(encoded);
-    assert!(matches!(
-        read_message(&mut truncated, &mut sequence).unwrap(),
+    assert_eq!(
+        read_message(&mut truncated, &mut sequence)?,
         Some(Err(ProtocolError::LengthMismatch))
-    ));
+    );
     let mut short_length = std::io::Cursor::new(7_u32.to_le_bytes().to_vec());
-    assert!(matches!(
-        read_message(&mut short_length, &mut sequence).unwrap(),
+    assert_eq!(
+        read_message(&mut short_length, &mut sequence)?,
         Some(Err(ProtocolError::InvalidLength))
-    ));
+    );
     let mut oversized_prefix = std::io::Cursor::new(
         ((capture_protocol_core::MAX_ENVELOPE_BYTES as u32) + 1)
             .to_le_bytes()
             .to_vec(),
     );
-    assert!(matches!(
-        read_message(&mut oversized_prefix, &mut sequence).unwrap(),
+    assert_eq!(
+        read_message(&mut oversized_prefix, &mut sequence)?,
         Some(Err(ProtocolError::TooLarge))
-    ));
+    );
     struct FailingReader;
     impl std::io::Read for FailingReader {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
@@ -1940,27 +2078,40 @@ fn stream_reader_preserves_size_prefix_and_rejects_truncation() {
             ))
         }
     }
-    let source_error =
-        read_message(&mut FailingReader, &mut sequence).expect_err("source failure must propagate");
+    let source_error = match read_message(&mut FailingReader, &mut sequence) {
+        Err(error) => error,
+        Ok(_) => return Err("source failure must propagate".into()),
+    };
     assert_eq!(source_error.kind(), std::io::ErrorKind::BrokenPipe);
+    Ok(())
 }
 
 #[test]
-fn control_packet_reader_matches_envelope_bounds() {
-    let packet = encode_command(CommandKind::Shutdown, "", 0).unwrap();
+fn control_packet_reader_matches_envelope_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let packet = encode_command(CommandKind::Shutdown, "", 0)?;
     let mut reader = std::io::Cursor::new(packet.clone());
-    assert_eq!(read_packet(&mut reader).unwrap(), Some(packet));
-    assert_eq!(read_packet(&mut reader).unwrap(), None);
+    assert_eq!(read_packet(&mut reader)?, Some(packet));
+    assert_eq!(read_packet(&mut reader)?, None);
 
     let mut short = std::io::Cursor::new(vec![1, 2]);
-    assert!(read_packet(&mut short).is_err());
+    let short_error = match read_packet(&mut short) {
+        Err(error) => error,
+        Ok(_) => return Err("truncated packet prefix must fail".into()),
+    };
+    assert_eq!(short_error.kind(), std::io::ErrorKind::UnexpectedEof);
 
     let mut oversized_prefix = std::io::Cursor::new(
         (capture_protocol_core::MAX_ENVELOPE_BYTES as u32 + 1)
             .to_le_bytes()
             .to_vec(),
     );
-    assert!(read_packet(&mut oversized_prefix).is_err());
+    let oversized_error = match read_packet(&mut oversized_prefix) {
+        Err(error) => error,
+        Ok(_) => return Err("oversized packet prefix must fail".into()),
+    };
+    assert_eq!(oversized_error.kind(), std::io::ErrorKind::InvalidData);
+    Ok(())
 }
 
 #[test]
@@ -2001,8 +2152,9 @@ fn envelope_union_mismatch_and_default_unhandled_payloads_are_rejected() {
 }
 
 #[test]
-fn extension_hook_receives_unhandled_payloads_once() {
-    let packet = encode_command(CommandKind::Shutdown, "", 0).unwrap();
+fn extension_hook_receives_unhandled_payloads_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let packet = encode_command(CommandKind::Shutdown, "", 0)?;
     let mut calls = 0;
     let result = capture_protocol_core::decode_size_prefixed_ext(
         &packet,
@@ -2012,7 +2164,11 @@ fn extension_hook_receives_unhandled_payloads_once() {
             Err::<CommonMessage, ProtocolError>(ProtocolError::UnsupportedPayload(payload_type))
         },
     );
-    assert!(result.is_ok());
+    let message = result?;
+    let CommonMessage::Command(command) = message else {
+        return Err("command expected".into());
+    };
+    assert_eq!(command.kind, CommandKind::Shutdown);
     assert_eq!(calls, 0);
 
     let mut builder = FlatBufferBuilder::new();
@@ -2035,12 +2191,19 @@ fn extension_hook_receives_unhandled_payloads_once() {
             Err::<CommonMessage, ProtocolError>(ProtocolError::UnsupportedPayload(payload_type))
         },
     );
-    assert!(result.is_err());
+    assert_eq!(
+        result,
+        Err(ProtocolError::UnsupportedPayload(
+            wire::Payload::ReplayAnalysisReady
+        ))
+    );
     assert_eq!(calls, 1);
+    Ok(())
 }
 
 #[test]
-fn diagnostics_round_trip_preserves_recording_error_categories() {
+fn diagnostics_round_trip_preserves_recording_error_categories()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut report = diagnostics_report();
     report.recording.error = Some("raw failed".into());
     report.recording.error_category = Some("recording_raw_finalize".into());
@@ -2048,9 +2211,9 @@ fn diagnostics_round_trip_preserves_recording_error_categories() {
     report.recording.raw_evidence.error_category = Some("recording_raw_finalize".into());
     report.recording.derived_mcap.error = Some("derived failed".into());
     report.recording.derived_mcap.error_category = Some("recording_derived_output".into());
-    let packet = encode_diagnostics(&report).unwrap();
-    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
-        panic!("diagnostics expected");
+    let packet = encode_diagnostics(&report)?;
+    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0)? else {
+        return Err("diagnostics expected".into());
     };
     assert_eq!(
         decoded.recording.error_category.as_deref(),
@@ -2064,6 +2227,7 @@ fn diagnostics_round_trip_preserves_recording_error_categories() {
         decoded.recording.derived_mcap.error_category.as_deref(),
         Some("recording_derived_output")
     );
+    Ok(())
 }
 
 fn configuration_state() -> configuration::ConfigurationState {

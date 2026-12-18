@@ -60,16 +60,15 @@ impl Default for FixtureConfig {
 impl FixtureConfig {
     fn geometry(&self) -> NativeReplayResult<SensorGeometry> {
         SensorGeometry::new_bounded(self.width, self.height, UINT16_SENSOR_BOUNDS).map_err(
-            |error| {
-                NativeReplayError::InvalidOption(format!(
-                    "fixture geometry is outside the uint16 sensor bounds: {error}"
-                ))
+            |source| NativeReplayError::Geometry {
+                context: "fixture",
+                source,
             },
         )
     }
 
     pub fn validate(&self) -> NativeReplayResult<()> {
-        let _ = self.geometry()?;
+        drop(self.geometry()?);
         self.validate_fields()
     }
 

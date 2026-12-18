@@ -47,12 +47,13 @@ pub struct DiagnosticsScheduler {
 
 impl DiagnosticsScheduler {
     fn open_at(&self, now: ReplayTime) -> ReplayTime {
-        self.last_published.map_or(now, |previous| {
-            previous
-                .checked_add(DIAGNOSTICS_MIN_INTERVAL)
-                .unwrap_or(now)
-                .max(now)
-        })
+        match self.last_published {
+            Some(previous) => match previous.checked_add(DIAGNOSTICS_MIN_INTERVAL) {
+                Some(deadline) => deadline.max(now),
+                None => now,
+            },
+            None => now,
+        }
     }
 
     pub fn request(&mut self, now: ReplayTime, priority: DiagnosticsPriority) {

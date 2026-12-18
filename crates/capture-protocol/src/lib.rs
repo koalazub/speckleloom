@@ -91,7 +91,7 @@ pub use packets::{
     encode_session_error, encode_session_finished, encode_session_ready,
 };
 pub use piezo::{MAX_PIEZO_BATCH_SAMPLES, decode_piezo_batch, encode_piezo_batch};
-pub use pixel_profile::HotPixelProfileState;
+pub use pixel_profile::{HotPixelProfileState, PixelProfileError};
 pub use reports::{
     AcquisitionReport, DerivedMcapReport, DeviceDescriptor, DiagnosticsReport,
     DisplayAdjustmentReport, PiezoReport, PreviewReport, RawEvidenceReport, RecordingReport,

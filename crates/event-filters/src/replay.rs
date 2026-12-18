@@ -306,8 +306,9 @@ mod tests {
     use native_stream_types::SensorGeometry;
 
     #[test]
-    fn shared_time_domain_preserves_half_open_bounds_and_selection_transitions() {
-        let range = SensorTimeRange::new(u64::MAX - 1, SENSOR_TIME_END_EXCLUSIVE_MAX).unwrap();
+    fn shared_time_domain_preserves_half_open_bounds_and_selection_transitions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let range = SensorTimeRange::new(u64::MAX - 1, SENSOR_TIME_END_EXCLUSIVE_MAX)?;
         assert!(range.contains(u64::MAX));
         assert!(range.contains_boundary(SENSOR_TIME_END_EXCLUSIVE_MAX));
         assert_eq!(range.last_sensor_time_us(), u64::MAX);
@@ -324,16 +325,16 @@ mod tests {
                 end_us_exclusive: 250,
             })
         );
-        let selection = PlaybackSelection::from_endpoints(Some(250), Some(750)).unwrap();
+        let selection = PlaybackSelection::from_endpoints(Some(250), Some(750))?;
         assert_eq!(
-            selection.with_in_point(300).unwrap().committed(),
-            Some(SensorTimeRange::new(300, 750).unwrap())
+            selection.with_in_point(300)?.committed(),
+            Some(SensorTimeRange::new(300, 750)?)
         );
         assert_eq!(
-            selection.with_out_point_exclusive(800).unwrap().committed(),
-            Some(SensorTimeRange::new(250, 800).unwrap())
+            selection.with_out_point_exclusive(800)?.committed(),
+            Some(SensorTimeRange::new(250, 800)?)
         );
-        let bounds = SensorTimeBounds::new(100, 1_000).unwrap();
+        let bounds = SensorTimeBounds::new(100, 1_000)?;
         assert!(selection.validate(bounds).is_ok());
         assert_eq!(
             PlaybackSelection::InPoint { in_point_us: 99 }.validate(bounds),
@@ -343,12 +344,14 @@ mod tests {
             bounds.sensor_time_at_fraction(f32::NAN),
             Err(PlaybackSelectionError::NonFiniteFraction)
         );
+        Ok(())
     }
 
     #[test]
-    fn shared_filter_validation_enforces_replay_bounds_identity_and_byte_budget() {
-        let geometry = SensorGeometry::new(1280, 720).unwrap();
-        let bounds = SensorTimeRange::new(100, 301).unwrap();
+    fn shared_filter_validation_enforces_replay_bounds_identity_and_byte_budget(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let geometry = SensorGeometry::new(1280, 720)?;
+        let bounds = SensorTimeRange::new(100, 301)?;
         let temporal = FilterSpec::TemporalRange {
             start_us: 120,
             end_us_exclusive: 300,
@@ -384,7 +387,7 @@ mod tests {
                 crate::FilterKind::Polarity
             ))
         );
-        let large = SensorGeometry::new(2048, 1024).unwrap();
+        let large = SensorGeometry::new(2048, 1024)?;
         assert_eq!(
             validate_filter_chain(
                 &[
@@ -403,12 +406,13 @@ mod tests {
         assert_eq!(
             validate_filter_chain(
                 &[FilterSpec::PerPixelRefractory { refractory_us: 25 }],
-                SensorGeometry::new(2049, 1024).unwrap(),
+                SensorGeometry::new(2049, 1024)?,
                 None,
             ),
             Err(FilterError::SensorStateLimitExceeded)
         );
         assert_eq!(MAX_STATE_SENSOR_PIXELS, 2_097_152);
         assert_eq!(MAX_FILTER_STATE_BYTES, 48 * 1024 * 1024);
+        Ok(())
     }
 }

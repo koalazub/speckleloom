@@ -452,15 +452,23 @@ impl QuantityField {
     }
 
     pub const fn accepts_unit(self, unit: ContextUnit) -> bool {
-        let units = self.units();
-        let mut index = 0;
-        while index < units.len() {
-            if units[index] as u8 == unit as u8 {
-                return true;
-            }
-            index += 1;
+        match (self, unit) {
+            (
+                Self::DriftRate,
+                ContextUnit::MicrometersPerSecond
+                | ContextUnit::MillimetersPerSecond
+                | ContextUnit::NewtonsPerSecond,
+            )
+            | (
+                Self::ContactForce,
+                ContextUnit::Newtons | ContextUnit::Millinewtons | ContextUnit::RawCounts,
+            )
+            | (
+                Self::ContactTiming,
+                ContextUnit::Seconds | ContextUnit::Milliseconds | ContextUnit::Microseconds,
+            ) => true,
+            _ => false,
         }
-        false
     }
 
     pub const fn requires_non_negative(self) -> bool {
@@ -619,18 +627,17 @@ impl ContextFieldDescriptor {
     }
 }
 
-const fn context_field_schema() -> [ContextFieldDescriptor; ContextField::COUNT] {
-    let mut descriptors = [ContextField::ALL[0].descriptor(); ContextField::COUNT];
-    let mut index = 0;
-    while index < ContextField::COUNT {
-        descriptors[index] = ContextField::ALL[index].descriptor();
-        index += 1;
-    }
-    descriptors
-}
-
-pub const CONTEXT_FIELD_SCHEMA: [ContextFieldDescriptor; ContextField::COUNT] =
-    context_field_schema();
+pub const CONTEXT_FIELD_SCHEMA: [ContextFieldDescriptor; ContextField::COUNT] = [
+    ContextField::Text(TextField::SkinSample).descriptor(),
+    ContextField::Quantity(QuantityField::DriftRate).descriptor(),
+    ContextField::Quantity(QuantityField::ContactForce).descriptor(),
+    ContextField::Quantity(QuantityField::ContactTiming).descriptor(),
+    ContextField::Text(TextField::CalibrationReference).descriptor(),
+    ContextField::Text(TextField::ReferenceChannel).descriptor(),
+    ContextField::Text(TextField::RigIdentity).descriptor(),
+    ContextField::Text(TextField::ProfileIdentity).descriptor(),
+    ContextField::Text(TextField::ProfileSha256).descriptor(),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextMetadataPart {
@@ -687,13 +694,34 @@ impl BaseMetadataField {
 }
 
 const fn max_context_fields() -> usize {
-    let mut count = BaseMetadataField::ALL.len();
-    let mut index = 0;
-    while index < CONTEXT_FIELD_SCHEMA.len() {
-        count += CONTEXT_FIELD_SCHEMA[index].metadata_key_count();
-        index += 1;
-    }
-    count
+    BaseMetadataField::ALL.len()
+        + ContextField::Text(TextField::SkinSample)
+            .descriptor()
+            .metadata_key_count()
+        + ContextField::Quantity(QuantityField::DriftRate)
+            .descriptor()
+            .metadata_key_count()
+        + ContextField::Quantity(QuantityField::ContactForce)
+            .descriptor()
+            .metadata_key_count()
+        + ContextField::Quantity(QuantityField::ContactTiming)
+            .descriptor()
+            .metadata_key_count()
+        + ContextField::Text(TextField::CalibrationReference)
+            .descriptor()
+            .metadata_key_count()
+        + ContextField::Text(TextField::ReferenceChannel)
+            .descriptor()
+            .metadata_key_count()
+        + ContextField::Text(TextField::RigIdentity)
+            .descriptor()
+            .metadata_key_count()
+        + ContextField::Text(TextField::ProfileIdentity)
+            .descriptor()
+            .metadata_key_count()
+        + ContextField::Text(TextField::ProfileSha256)
+            .descriptor()
+            .metadata_key_count()
 }
 
 pub const MAX_CONTEXT_FIELDS: usize = max_context_fields();
@@ -732,8 +760,8 @@ pub struct RecordingContext {
 }
 
 impl RecordingContext {
-    pub fn validate(&self) -> Result<(), String> {
-        self.validate_checked().map_err(String::from)
+    pub fn validate(&self) -> Result<(), RecordingContextError> {
+        self.validate_checked()
     }
 
     pub fn validate_checked(&self) -> Result<(), RecordingContextError> {
@@ -833,8 +861,8 @@ impl RecordingContext {
         Ok(metadata)
     }
 
-    pub fn from_metadata(metadata: &BTreeMap<String, String>) -> Result<Self, String> {
-        Self::from_metadata_checked(metadata).map_err(String::from)
+    pub fn from_metadata(metadata: &BTreeMap<String, String>) -> Result<Self, RecordingContextError> {
+        Self::from_metadata_checked(metadata)
     }
 
     pub fn from_metadata_checked(
@@ -962,8 +990,13 @@ impl crate::NativeRecordingConfiguration {
 mod tests {
     use super::*;
 
+    fn test_error(message: &'static str) -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::other(message))
+    }
+
     #[test]
-    fn context_metadata_preserves_unknown_and_not_applicable() {
+    fn context_metadata_preserves_unknown_and_not_applicable(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
             loading_mode: LoadingMode::NoContact,
@@ -975,9 +1008,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        let metadata = context.metadata().unwrap();
+        let metadata = context.metadata()?;
         assert_eq!(metadata.len(), MAX_CONTEXT_FIELDS);
-        assert_eq!(RecordingContext::from_metadata(&metadata).unwrap(), context);
+        assert_eq!(RecordingContext::from_metadata(&metadata)?, context);
         assert!(!context.missing_research_fields().contains(&"contact_force"));
         assert!(
             context
@@ -985,12 +1018,23 @@ mod tests {
                 .contains(&"contact_timing")
         );
         let mut invalid = metadata;
-        invalid.insert("contact_force.value".into(), "0".into());
-        assert!(RecordingContext::from_metadata(&invalid).is_err());
+        assert!(
+            invalid
+                .insert("contact_force.value".into(), "0".into())
+                .is_some()
+        );
+        assert_eq!(
+            RecordingContext::from_metadata(&invalid),
+            Err(RecordingContextError::InvalidQuantityState {
+                field: QuantityField::ContactForce,
+            })
+        );
+        Ok(())
     }
 
     #[test]
-    fn context_rejects_units_nonfinite_text_hash_and_false_calibration() {
+    fn context_rejects_units_nonfinite_text_hash_and_false_calibration(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         for value in [f64::NAN, f64::INFINITY, 1e13] {
             let context = RecordingContext {
                 contact_force: ContextValue::Known(ContextQuantity {
@@ -999,39 +1043,67 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            assert!(context.validate().is_err());
+            let expected = RecordingContextError::InvalidQuantityMagnitude {
+                field: QuantityField::ContactForce,
+            };
+            assert_eq!(context.validate(), Err(expected.clone()));
+            assert_eq!(context.validate_checked(), Err(expected));
         }
-        for context in [
-            RecordingContext {
-                contact_force: ContextValue::Known(ContextQuantity {
-                    value: 1.0,
-                    unit: ContextUnit::Seconds,
-                }),
-                ..Default::default()
-            },
-            RecordingContext {
-                skin_sample: ContextValue::Known("é".repeat(257)),
-                ..Default::default()
-            },
-            RecordingContext {
-                skin_sample: ContextValue::Known("a\0b".into()),
-                ..Default::default()
-            },
-            RecordingContext {
-                profile_sha256: ContextValue::Known("not a hash".into()),
-                ..Default::default()
-            },
-            RecordingContext {
-                calibration_status: CalibrationStatus::OperatorDeclaredCalibrated,
-                ..Default::default()
-            },
+        for (context, expected) in [
+            (
+                RecordingContext {
+                    contact_force: ContextValue::Known(ContextQuantity {
+                        value: 1.0,
+                        unit: ContextUnit::Seconds,
+                    }),
+                    ..Default::default()
+                },
+                RecordingContextError::IncompatibleUnit {
+                    field: QuantityField::ContactForce,
+                    unit: "s",
+                },
+            ),
+            (
+                RecordingContext {
+                    skin_sample: ContextValue::Known("é".repeat(257)),
+                    ..Default::default()
+                },
+                RecordingContextError::InvalidTextField {
+                    field: TextField::SkinSample,
+                },
+            ),
+            (
+                RecordingContext {
+                    skin_sample: ContextValue::Known("a\0b".into()),
+                    ..Default::default()
+                },
+                RecordingContextError::InvalidTextField {
+                    field: TextField::SkinSample,
+                },
+            ),
+            (
+                RecordingContext {
+                    profile_sha256: ContextValue::Known("not a hash".into()),
+                    ..Default::default()
+                },
+                RecordingContextError::InvalidSha256,
+            ),
+            (
+                RecordingContext {
+                    calibration_status: CalibrationStatus::OperatorDeclaredCalibrated,
+                    ..Default::default()
+                },
+                RecordingContextError::MissingCalibrationReference,
+            ),
         ] {
-            assert!(context.validate().is_err());
+            assert_eq!(context.validate(), Err(expected));
         }
+        Ok(())
     }
 
     #[test]
-    fn context_metadata_pins_exact_on_disk_contract() {
+    fn context_metadata_pins_exact_on_disk_contract(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let profile_sha256 = "a".repeat(64);
         let context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
@@ -1094,8 +1166,8 @@ mod tests {
             ("profile_sha256.value".to_owned(), profile_sha256.clone()),
         ]);
         assert_eq!(expected.len(), MAX_CONTEXT_FIELDS);
-        assert_eq!(context.metadata().unwrap(), expected);
-        let metadata = context.metadata().unwrap();
+        assert_eq!(context.metadata()?, expected);
+        let metadata = context.metadata()?;
         let ordered = metadata
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
@@ -1131,19 +1203,27 @@ mod tests {
                 ("skin_sample.value", "sample"),
             ]
         );
-        assert_eq!(RecordingContext::from_metadata(&expected).unwrap(), context);
+        assert_eq!(RecordingContext::from_metadata(&expected)?, context);
         assert_eq!(
             ContextValueState::ALL.map(ContextValueState::as_str),
             ["unknown", "not_applicable", "known"]
         );
         for state in ContextValueState::ALL {
-            assert_eq!(ContextValueState::parse(state.as_str()).unwrap(), state);
+            assert_eq!(ContextValueState::parse(state.as_str())?, state);
         }
-        assert!(ContextValueState::parse("Known").is_err());
+        assert_eq!(
+            ContextValueState::parse("Known"),
+            Err(RecordingContextError::InvalidEnumValue {
+                enum_name: "ContextValueState",
+                value: "Known".into(),
+            })
+        );
+        Ok(())
     }
 
     #[test]
-    fn context_schema_descriptors_cover_accessors_metadata_and_schema_version() {
+    fn context_schema_descriptors_cover_accessors_metadata_and_schema_version(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
             loading_mode: LoadingMode::Pressure,
@@ -1155,7 +1235,7 @@ mod tests {
             assert_eq!(field.index(), index);
             assert_eq!(ContextField::from_key(field.key()), Some(field));
             let descriptor = field.descriptor();
-            assert_eq!(CONTEXT_FIELD_SCHEMA[index], descriptor);
+            assert_eq!(CONTEXT_FIELD_SCHEMA.get(index), Some(&descriptor));
             assert_eq!(descriptor.key(), field.key());
             match (field, descriptor) {
                 (
@@ -1187,17 +1267,18 @@ mod tests {
                     assert_eq!(descriptor_field, quantity_field);
                     assert_eq!(quantity_field.units(), units);
                     assert_eq!(quantity_field.requires_non_negative(), non_negative);
-                    let value = ContextValue::Known(ContextQuantity {
-                        value: 1.0,
-                        unit: units[0],
-                    });
+                    let unit = units
+                        .first()
+                        .copied()
+                        .ok_or_else(|| test_error("quantity descriptor has no units"))?;
+                    let value = ContextValue::Known(ContextQuantity { value: 1.0, unit });
                     quantity_field.assign(&mut context, value.clone());
                     assert_eq!(quantity_field.value(&context), &value);
                 }
-                _ => panic!("field descriptor kind mismatch"),
+                _ => return Err(test_error("field descriptor kind mismatch")),
             }
         }
-        let metadata = context.metadata().unwrap();
+        let metadata = context.metadata()?;
         let expected_schema_version = CONTEXT_SCHEMA_VERSION.to_string();
         assert_eq!(metadata.len(), MAX_CONTEXT_FIELDS);
         assert_eq!(
@@ -1211,40 +1292,49 @@ mod tests {
                 assert!(metadata.contains_key(&format!("{}.unit", descriptor.key())));
             }
         }
-        assert_eq!(RecordingContext::from_metadata(&metadata).unwrap(), context);
+        assert_eq!(RecordingContext::from_metadata(&metadata)?, context);
         let mut unsupported = metadata.clone();
-        unsupported.insert(
-            "schema_version".into(),
-            (CONTEXT_SCHEMA_VERSION + 1).to_string(),
+        assert!(
+            unsupported
+                .insert(
+                    "schema_version".into(),
+                    (CONTEXT_SCHEMA_VERSION + 1).to_string(),
+                )
+                .is_some()
         );
         assert_eq!(
             RecordingContext::from_metadata_checked(&unsupported),
             Err(RecordingContextError::UnsupportedSchema)
         );
+        Ok(())
     }
 
     #[test]
-    fn context_field_validation_reports_typed_errors_and_missing_fields() {
+    fn context_field_validation_reports_typed_errors_and_missing_fields(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             TextField::SkinSample.validate(&ContextValue::Known("  ".into())),
             Err(RecordingContextError::InvalidTextField {
                 field: TextField::SkinSample
             })
         );
-        let sha_error = TextField::ProfileSha256
-            .validate(&ContextValue::Known("ABC".into()))
-            .unwrap_err();
+        let Err(sha_error) = TextField::ProfileSha256.validate(&ContextValue::Known("ABC".into()))
+        else {
+            return Err(test_error("expected sha256 validation failure"));
+        };
         assert_eq!(sha_error, RecordingContextError::InvalidSha256);
         assert_eq!(
             sha_error.context_field(),
             Some(ContextField::Text(TextField::ProfileSha256))
         );
-        let unit_error = QuantityField::ContactForce
-            .validate(&ContextValue::Known(ContextQuantity {
+        let Err(unit_error) =
+            QuantityField::ContactForce.validate(&ContextValue::Known(ContextQuantity {
                 value: 1.0,
                 unit: ContextUnit::Seconds,
             }))
-            .unwrap_err();
+        else {
+            return Err(test_error("expected incompatible unit validation failure"));
+        };
         assert_eq!(
             unit_error,
             RecordingContextError::IncompatibleUnit {
@@ -1274,5 +1364,6 @@ mod tests {
                 QuantityField::ContactForce
             )))
         );
+        Ok(())
     }
 }

@@ -12,10 +12,11 @@ pub use manifest::EvidenceManifest;
 pub(crate) use types::is_valid_attachment_name;
 pub use types::{
     AttachmentKind, CompletionMarker, ContainerHeader, ContainerVersion, Evt3Encoding,
-    Evt3InitialState, Evt3TimestampStateError, ManifestEntry, RawEvt3Attachment, RawEvt3Spec,
-    SensorClockStartMicros, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
-    validate_evt3_timestamp_state,
+    Evt3InitialState, Evt3TimestampStateError, GeometryErrorContext, InitialStateError,
+    ManifestEntry, RawEvt3Attachment, RawEvt3Spec, SensorClockStartMicros, SensorGeometry,
+    SourceIdentity, SourceKind, SourceModel, TextContext, validate_evt3_timestamp_state,
 };
+pub use manifest::ManifestFieldError;
 
 pub const CONTAINER_VERSION: u16 = ContainerVersion::CURRENT.code();
 pub const CONTAINER_NAME: &str = ContainerVersion::CURRENT.container_name();

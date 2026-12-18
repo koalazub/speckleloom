@@ -13,9 +13,10 @@ use crate::replay_protocol::{
 };
 
 use super::export::{
-    ReplayClipMode, ReplayExportCompletion, ReplayExportLifecycle, ReplayExportRequest,
+    ReplayClipMode, ReplayExportChildError, ReplayExportCompletion, ReplayExportLifecycle,
+    ReplayExportRequest,
 };
-use super::filters::{FilterChange, FilterState};
+use super::filters::{FilterChange, FilterState, ReplayFilterError};
 use super::preview::{PreviewRuntime, ReplayFrame, ReplayPreviewStats};
 use super::rate_window::{EventRateWindow, representative_window_report};
 use super::time::{ReplayTime, frame_interval};
@@ -64,32 +65,104 @@ pub struct ReplayRelocationProbe {
     pub source_label: String,
 }
 
+#[derive(Debug)]
+pub struct ReplayPortCause(Box<dyn std::error::Error + Send + Sync + 'static>);
+
+impl ReplayPortCause {
+    pub fn new(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self(Box::new(error))
+    }
+
+    pub fn message(message: impl Into<String>) -> Self {
+        Self(Box::new(ReplayPortMessage(message.into())))
+    }
+}
+
+impl std::fmt::Display for ReplayPortCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ReplayPortCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct ReplayPortMessage {
+    message: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReplayPortError {
+    #[error("replay source batch read failed: {0}")]
+    ReadBatch(#[source] ReplayPortCause),
+    #[error("replay index failed: {0}")]
+    Index(#[source] ReplayPortCause),
+    #[error("replay seek failed: {0}")]
+    Seek(#[source] ReplayPortCause),
+    #[error("replay relocation probe failed: {0}")]
+    ProbeRelocation(#[source] ReplayPortCause),
+    #[error("replay relocation seek failed: {0}")]
+    SeekRelocation(#[source] ReplayPortCause),
+    #[error("replay relocation commit failed: {0}")]
+    CommitRelocation(#[source] ReplayPortCause),
+    #[error("preview update failed: {0}")]
+    PreviewUpdate(#[source] ReplayPortCause),
+    #[error("preview frame failed: {0}")]
+    PreviewFrame(#[source] ReplayPortCause),
+    #[error("preview reset validation failed: {0}")]
+    ValidatePreviewReset(#[source] ReplayPortCause),
+    #[error("preview reset failed: {0}")]
+    ResetPreview(#[source] ReplayPortCause),
+    #[error("preview settings failed: {0}")]
+    PreviewSettings(#[source] ReplayPortCause),
+    #[error("export start failed: {0}")]
+    ExportStart(#[source] ReplayPortCause),
+    #[error("export join failed: {0}")]
+    ExportJoin(#[source] ReplayPortCause),
+    #[error("export poll failed: {0}")]
+    ExportPoll(#[source] ReplayPortCause),
+    #[error("control output failed: {0}")]
+    SendControl(#[source] ReplayPortCause),
+    #[error("frame output failed: {0}")]
+    SendFrame(#[source] ReplayPortCause),
+    #[error("piezo output failed: {0}")]
+    SendPiezo(#[source] ReplayPortCause),
+}
+
 pub trait ReplayPort {
     fn canonicalize_path(&mut self, path: &str) -> PathBuf;
-    fn read_batch(&mut self, batch: &mut ReplayBatch) -> Result<bool, String>;
+    fn read_batch(&mut self, batch: &mut ReplayBatch) -> Result<bool, ReplayPortError>;
     fn poll_index(&mut self) -> ReplayIndexPoll;
-    fn index_now(&mut self) -> Result<(), String>;
-    fn seek(&mut self, target_us: u64) -> Result<(), String>;
+    fn index_now(&mut self) -> Result<(), ReplayPortError>;
+    fn seek(&mut self, target_us: u64) -> Result<(), ReplayPortError>;
     fn step_targets(&self, cursor_us: u64) -> ReplayStepTargets;
     fn activity(&self) -> (&[u32], &[u32]);
-    fn probe_relocation(&mut self, requested_path: &str) -> Result<ReplayRelocationProbe, String>;
-    fn seek_relocation(&mut self, token: u64, cursor_us: u64) -> Result<(), String>;
-    fn commit_relocation(&mut self, token: u64) -> Result<(), String>;
+    fn probe_relocation(
+        &mut self,
+        requested_path: &str,
+    ) -> Result<ReplayRelocationProbe, ReplayPortError>;
+    fn seek_relocation(&mut self, token: u64, cursor_us: u64) -> Result<(), ReplayPortError>;
+    fn commit_relocation(&mut self, token: u64) -> Result<(), ReplayPortError>;
     fn abort_relocation(&mut self, token: u64);
-    fn preview_update(&mut self, batch: &mut ReplayBatch) -> Result<(), String>;
-    fn preview_frame(&mut self) -> Result<ReplayFrame, String>;
+    fn preview_update(&mut self, batch: &mut ReplayBatch) -> Result<(), ReplayPortError>;
+    fn preview_frame(&mut self) -> Result<ReplayFrame, ReplayPortError>;
     fn preview_stats(&self) -> ReplayPreviewStats;
-    fn validate_preview_reset(&self) -> Result<(), String>;
-    fn reset_preview(&mut self) -> Result<(), String>;
-    fn set_preview_accumulation_ms(&mut self, accumulation_ms: u32) -> Result<(), String>;
+    fn validate_preview_reset(&self) -> Result<(), ReplayPortError>;
+    fn reset_preview(&mut self) -> Result<(), ReplayPortError>;
+    fn set_preview_accumulation_ms(&mut self, accumulation_ms: u32) -> Result<(), ReplayPortError>;
     fn preview_retained_bytes(&self) -> usize;
-    fn start_export(&mut self, request: ReplayExportRequest) -> Result<(), String>;
+    fn start_export(&mut self, request: ReplayExportRequest) -> Result<(), ReplayPortError>;
     fn cancel_export(&mut self);
-    fn join_export(&mut self) -> Result<(), String>;
-    fn poll_export(&mut self) -> Result<Option<ReplayExportCompletion>, String>;
-    fn send_control(&mut self, packet: Vec<u8>) -> Result<(), String>;
-    fn send_frame(&mut self, packet: Vec<u8>) -> Result<(), String>;
-    fn send_piezo(&mut self, packet: Vec<u8>) -> Result<(), String>;
+    fn join_export(&mut self) -> Result<(), ReplayPortError>;
+    fn poll_export(&mut self) -> Result<Option<ReplayExportCompletion>, ReplayPortError>;
+    fn send_control(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError>;
+    fn send_frame(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError>;
+    fn send_piezo(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError>;
     fn discard_frame(&mut self);
     fn output_failure(&self) -> Option<String>;
     fn output_dropped_frames(&self) -> u64;
@@ -133,73 +206,47 @@ pub enum ReplayPacingDecision {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
+pub enum ReplayCommandError {
+    #[error("invalid replay range: {0}")]
+    InvalidRange(#[source] event_filters::PlaybackSelectionError),
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
-    Initial(String),
-    InitialSeek(String),
-    Filter(String),
-    PreviewUpdate(String),
-    PreviewFrame(String),
-    PreviewSettings(String),
-    PreviewReset(String),
-    LoopSeek(String),
-    ExportStart(String),
-    ExportChild(String),
-    ExportClose(String),
-    Output(String),
-    Protocol(String),
-    Command(String),
+    #[error("replay initialization failed: {0}")]
+    Initial(#[source] ReplayFilterError),
+    #[error("replay seek to playback start failed: {0}")]
+    InitialSeek(#[source] ReplayPortError),
+    #[error("replay filter failed: {0}")]
+    Filter(#[source] ReplayFilterError),
+    #[error("preview update failed: {0}")]
+    PreviewUpdate(#[source] ReplayPortError),
+    #[error("preview frame failed: {0}")]
+    PreviewFrame(#[source] ReplayPortError),
+    #[error("replay preview settings failed: {0}")]
+    PreviewSettings(#[source] ReplayPortError),
+    #[error("replay preview reset failed: {0}")]
+    PreviewReset(#[source] ReplayPortError),
+    #[error("replay loop seek failed: {0}")]
+    LoopSeek(#[source] ReplayPortError),
+    #[error("cannot start clip export: {0}")]
+    ExportStart(#[source] ReplayPortError),
+    #[error("clip export failed: {0}")]
+    ExportChild(#[source] ReplayExportChildError),
+    #[error("cannot poll clip export: {0}")]
+    ExportPoll(#[source] ReplayPortError),
+    #[error("cannot close clip export: {0}")]
+    ExportClose(#[source] ReplayPortError),
+    #[error("protocol output failed: {0}")]
+    Output(#[source] ReplayPortError),
+    #[error("replay protocol failed: {0}")]
+    Protocol(#[source] protocol::ReplayProtocolError),
+    #[error("{0}")]
+    Command(#[source] ReplayCommandError),
+    #[error("replay source read failed: {0}")]
+    ReadBatch(#[source] ReplayPortError),
 }
-
-impl ReplayError {
-    pub fn message(&self) -> &str {
-        match self {
-            Self::Initial(message)
-            | Self::InitialSeek(message)
-            | Self::Filter(message)
-            | Self::PreviewUpdate(message)
-            | Self::PreviewFrame(message)
-            | Self::PreviewSettings(message)
-            | Self::PreviewReset(message)
-            | Self::LoopSeek(message)
-            | Self::ExportStart(message)
-            | Self::ExportChild(message)
-            | Self::ExportClose(message)
-            | Self::Output(message)
-            | Self::Protocol(message)
-            | Self::Command(message) => message,
-        }
-    }
-}
-
-impl std::fmt::Display for ReplayError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Initial(message) | Self::Filter(message) | Self::Command(message) => {
-                formatter.write_str(message)
-            }
-            Self::InitialSeek(message) => {
-                write!(formatter, "replay seek to playback start failed: {message}")
-            }
-            Self::PreviewUpdate(message) => write!(formatter, "preview update failed: {message}"),
-            Self::PreviewFrame(message) => write!(formatter, "preview frame failed: {message}"),
-            Self::PreviewSettings(message) => {
-                write!(formatter, "replay preview settings failed: {message}")
-            }
-            Self::PreviewReset(message) => {
-                write!(formatter, "replay preview reset failed: {message}")
-            }
-            Self::LoopSeek(message) => write!(formatter, "replay loop seek failed: {message}"),
-            Self::ExportStart(message) => write!(formatter, "cannot start clip export: {message}"),
-            Self::ExportChild(message)
-            | Self::ExportClose(message)
-            | Self::Output(message)
-            | Self::Protocol(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for ReplayError {}
 
 pub struct ReplayCoreInit {
     pub generation: u64,
@@ -528,7 +575,10 @@ impl ReplayCore {
         let packet = protocol::diagnostics_packet(&ReplayDiagnostics {
             session_generation: self.generation,
             diagnostic_sequence: self.diagnostic_sequence,
-            sensor_clock_us: stats.sensor_clock_us.unwrap_or(self.timeline.cursor_us),
+            sensor_clock_us: match stats.sensor_clock_us {
+                Some(sensor_clock_us) => sensor_clock_us,
+                None => self.timeline.cursor_us,
+            },
             total_events: self.total_events,
             positive_events: self.positive_events,
             negative_events: self.negative_events,
@@ -993,7 +1043,7 @@ impl ReplayCore {
                 }
                 self.timeline.selection = protocol::PlaybackSelection::Committed(
                     SensorTimeRange::new(start_us, end_us_exclusive).map_err(|error| {
-                        ReplayError::Command(format!("invalid replay range: {error}"))
+                        ReplayError::Command(ReplayCommandError::InvalidRange(error))
                     })?,
                 );
                 self.send_applied(ports, now, request_id, false)
@@ -1015,7 +1065,7 @@ impl ReplayCore {
                 }
                 let selection = protocol::PlaybackSelection::Committed(
                     SensorTimeRange::new(start_us, end_us_exclusive).map_err(|error| {
-                        ReplayError::Command(format!("invalid replay range: {error}"))
+                        ReplayError::Command(ReplayCommandError::InvalidRange(error))
                     })?,
                 );
                 self.validate_position_reset(ports)?;
@@ -1434,7 +1484,7 @@ impl ReplayCore {
             Ok(polled) => polled,
             Err(error) => {
                 self.export = ReplayExportLifecycle::Idle;
-                return Err(ReplayError::ExportChild(error));
+                return Err(ReplayError::ExportPoll(error));
             }
         };
         match polled {
@@ -1762,10 +1812,11 @@ impl ReplayCore {
                 sensor_clock_us: frame.sensor_clock_us,
                 pixels: &frame.pixels,
             })
-            .map_err(|error| {
-                ReplayError::Protocol(format!(
-                    "preview frame is outside the capture protocol bounds: {error}"
-                ))
+            .map_err(|source| {
+                ReplayError::Protocol(protocol::ReplayProtocolError::Protocol {
+                    context: "preview frame",
+                    source,
+                })
             })?;
         ports.send_frame(packet).map_err(ReplayError::Output)?;
         self.emit_piezo(ports, frame.sensor_clock_us)?;
@@ -1806,11 +1857,13 @@ impl ReplayCore {
                 .saturating_mul(1_000),
         );
         let mut batch: Vec<PiezoSample> = Vec::new();
-        while self.piezo.index < self.piezo.samples.len()
-            && self.piezo.samples[self.piezo.index].host_mono_ns <= due_host_ns
-            && batch.len() < MAX_PIEZO_BATCH_SAMPLES
+        while batch.len() < MAX_PIEZO_BATCH_SAMPLES
+            && let Some(sample) = self.piezo.samples.get(self.piezo.index)
         {
-            batch.push(self.piezo.samples[self.piezo.index]);
+            if sample.host_mono_ns > due_host_ns {
+                break;
+            }
+            batch.push(*sample);
             self.piezo.index += 1;
         }
         if batch.is_empty() {
@@ -1819,7 +1872,12 @@ impl ReplayCore {
         let packet = capture_protocol_core::encode_piezo_batch(&native_stream_types::PiezoBatch {
             samples: batch,
         })
-        .map_err(|error| ReplayError::Protocol(format!("piezo packet failed: {error}")))?;
+        .map_err(|source| {
+            ReplayError::Protocol(protocol::ReplayProtocolError::Protocol {
+                context: "piezo packet",
+                source,
+            })
+        })?;
         ports.send_piezo(packet).map_err(ReplayError::Output)
     }
 

@@ -1,19 +1,20 @@
 macro_rules! closed_wire_enum {
-    ($name:ident, $repr:ty, [$($variant:ident = $value:expr),+ $(,)?]) => {
+    ($name:ident, $repr:ty, [$first:ident = $first_value:expr $(, $variant:ident = $value:expr)* $(,)?]) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[repr($repr)]
         pub enum $name {
-            $($variant),+
+            $first,
+            $($variant),*
         }
 
         impl Default for $name {
             fn default() -> Self {
-                Self::ALL[0]
+                Self::$first
             }
         }
 
         impl $name {
-            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+            pub const ALL: &'static [Self] = &[Self::$first, $(Self::$variant),*];
             pub const ENUM_VALUES: &'static [Self] = Self::ALL;
 
             pub const fn variant_name(self) -> Option<&'static str> {
@@ -22,19 +23,22 @@ macro_rules! closed_wire_enum {
 
             pub const fn name(self) -> &'static str {
                 match self {
-                    $(Self::$variant => stringify!($variant)),+
+                    Self::$first => stringify!($first),
+                    $(Self::$variant => stringify!($variant)),*
                 }
             }
 
             pub const fn raw_value(self) -> $repr {
                 match self {
-                    $(Self::$variant => $value),+
+                    Self::$first => $first_value,
+                    $(Self::$variant => $value),*
                 }
             }
 
             pub const fn from_raw(value: $repr) -> Option<Self> {
                 match value {
-                    $($value => Some(Self::$variant)),+,
+                    $first_value => Some(Self::$first),
+                    $($value => Some(Self::$variant)),*,
                     _ => None,
                 }
             }
@@ -85,11 +89,35 @@ pub struct UnknownWireEnum {
     pub raw: u16,
 }
 
+impl std::fmt::Display for UnknownWireEnum {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "unknown {} discriminant {}",
+            self.enum_name, self.raw
+        )
+    }
+}
+
+impl std::error::Error for UnknownWireEnum {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnknownMetadataName {
     pub enum_name: &'static str,
     pub value: String,
 }
+
+impl std::fmt::Display for UnknownMetadataName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "unknown {} metadata name {:?}",
+            self.enum_name, self.value
+        )
+    }
+}
+
+impl std::error::Error for UnknownMetadataName {}
 
 macro_rules! closed_wire_metadata_names {
     ($name:ident { $($variant:ident => ($wire:literal, $legacy:literal)),+ $(,)? }) => {
@@ -648,18 +676,27 @@ mod tests {
         parse_metadata_name: fn(&str) -> Result<T, UnknownMetadataName>,
         parse_recorded_metadata_name: fn(&str) -> Result<T, UnknownMetadataName>,
         metadata_name: fn(T) -> &'static str,
-    ) {
+        enum_name: &'static str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         for (value, wire, legacy) in values {
             assert_eq!(metadata_name(*value), *wire);
-            assert_eq!(parse_metadata_name(wire).unwrap(), *value);
-            assert_eq!(parse_recorded_metadata_name(wire).unwrap(), *value);
-            assert_eq!(parse_recorded_metadata_name(legacy).unwrap(), *value);
-            assert!(parse_metadata_name(legacy).is_err());
+            assert_eq!(parse_metadata_name(wire)?, *value);
+            assert_eq!(parse_recorded_metadata_name(wire)?, *value);
+            assert_eq!(parse_recorded_metadata_name(legacy)?, *value);
+            assert_eq!(
+                parse_metadata_name(legacy),
+                Err(UnknownMetadataName {
+                    enum_name,
+                    value: (*legacy).to_owned(),
+                })
+            );
         }
+        Ok(())
     }
 
     #[test]
-    fn recorded_metadata_names_parse_canonical_and_legacy_names_exhaustively() {
+    fn recorded_metadata_names_parse_canonical_and_legacy_names_exhaustively()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert_round_trip(
             &[
                 (RecordingPhase::Idle, "IDLE", "Idle"),
@@ -672,7 +709,8 @@ mod tests {
             RecordingPhase::parse_metadata_name,
             RecordingPhase::parse_recorded_metadata_name,
             RecordingPhase::metadata_name,
-        );
+            "RecordingPhase",
+        )?;
         assert_round_trip(
             &[
                 (ReadbackMode::Unknown, "UNKNOWN", "Unknown"),
@@ -691,7 +729,8 @@ mod tests {
             ReadbackMode::parse_metadata_name,
             ReadbackMode::parse_recorded_metadata_name,
             ReadbackMode::metadata_name,
-        );
+            "ReadbackMode",
+        )?;
         assert_round_trip(
             &[
                 (ValueOrigin::Unknown, "UNKNOWN", "Unknown"),
@@ -719,7 +758,8 @@ mod tests {
             ValueOrigin::parse_metadata_name,
             ValueOrigin::parse_recorded_metadata_name,
             ValueOrigin::metadata_name,
-        );
+            "ValueOrigin",
+        )?;
         assert_round_trip(
             &[
                 (ApplyStatus::NotRequested, "NOT_REQUESTED", "NotRequested"),
@@ -746,7 +786,8 @@ mod tests {
             ApplyStatus::parse_metadata_name,
             ApplyStatus::parse_recorded_metadata_name,
             ApplyStatus::metadata_name,
-        );
+            "ApplyStatus",
+        )?;
         assert_round_trip(
             &[
                 (
@@ -763,7 +804,8 @@ mod tests {
             SensorConfigurationPolicy::parse_metadata_name,
             SensorConfigurationPolicy::parse_recorded_metadata_name,
             SensorConfigurationPolicy::metadata_name,
-        );
+            "SensorConfigurationPolicy",
+        )?;
         assert_round_trip(
             &[
                 (HotPixelBaselineStatus::Idle, "IDLE", "Idle"),
@@ -799,7 +841,8 @@ mod tests {
             HotPixelBaselineStatus::parse_metadata_name,
             HotPixelBaselineStatus::parse_recorded_metadata_name,
             HotPixelBaselineStatus::metadata_name,
-        );
+            "HotPixelBaselineStatus",
+        )?;
         for invalid in ["", "applied_unverified", "APPLIED-UNVERIFIED", "unknown"] {
             assert_eq!(
                 ApplyStatus::parse_metadata_name(invalid),
@@ -809,6 +852,7 @@ mod tests {
                 })
             );
         }
+        Ok(())
     }
 
     #[test]

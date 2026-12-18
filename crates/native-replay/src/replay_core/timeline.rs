@@ -78,21 +78,28 @@ impl TimelineState {
         start_us: u64,
         end_us: u64,
     ) -> (u64, u64) {
-        let start_us = selection
-            .in_point_us()
-            .unwrap_or(self.playback_start_us)
-            .clamp(start_us, end_us);
-        let end_exclusive = selection
-            .out_point_us_exclusive()
-            .unwrap_or_else(|| u128::from(self.playback_end_us) + 1);
-        let end_inclusive = u64::try_from(end_exclusive.saturating_sub(1))
-            .unwrap_or(u64::MAX)
-            .clamp(start_us, end_us);
+        let start_us = match selection.in_point_us() {
+            Some(in_point_us) => in_point_us,
+            None => self.playback_start_us,
+        }
+        .clamp(start_us, end_us);
+        let end_exclusive = match selection.out_point_us_exclusive() {
+            Some(out_point_us_exclusive) => out_point_us_exclusive,
+            None => u128::from(self.playback_end_us) + 1,
+        };
+        let end_inclusive = match u64::try_from(end_exclusive.saturating_sub(1)) {
+            Ok(end_inclusive) => end_inclusive,
+            Err(_) => u64::MAX,
+        }
+        .clamp(start_us, end_us);
         (start_us, end_inclusive)
     }
 
     pub fn reset_pacing(&mut self, now: ReplayTime) {
-        self.pacing_anchor_us = self.delivered_endpoint_us.unwrap_or(self.cursor_us);
+        self.pacing_anchor_us = match self.delivered_endpoint_us {
+            Some(delivered_endpoint_us) => delivered_endpoint_us,
+            None => self.cursor_us,
+        };
         self.pacing_anchor_at = now;
     }
 

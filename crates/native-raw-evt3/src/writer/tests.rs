@@ -23,18 +23,17 @@ static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {
-    fn new() -> Self {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let unique = NEXT_DIRECTORY.fetch_add(1, Ordering::SeqCst);
         let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .duration_since(UNIX_EPOCH)?
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
             "native-raw-evt3-writer-{}-{unique}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        fs::create_dir(&path)?;
+        Ok(Self(path))
     }
 
     fn path(&self) -> &Path {
@@ -44,24 +43,30 @@ impl TestDirectory {
 
 impl Drop for TestDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        match fs::remove_dir_all(&self.0) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "failed to remove test directory {}: {error}",
+                self.0.display()
+            ),
+        }
     }
 }
 
-fn spec() -> RawEvt3Spec {
+fn spec() -> Result<RawEvt3Spec, Box<dyn std::error::Error>> {
     let source = SourceIdentity::new(
         SourceKind::Camera,
         SourceModel::PropheseeEvk4,
         "EVK4",
         "serial",
-    )
-    .unwrap();
-    RawEvt3Spec::new(
+    )?;
+    Ok(RawEvt3Spec::new(
         source,
-        SensorGeometry::new(1280, 720).unwrap(),
+        SensorGeometry::new(1280, 720)?,
         1_700_000_000_000_000_000,
         [0x22; 16],
-    )
+    ))
 }
 
 struct FailingPreambleSink {
@@ -98,16 +103,17 @@ impl EvidenceSink for FailingPreambleSink {
 }
 
 #[test]
-fn create_removes_partial_container_when_preamble_write_or_sync_fails() {
+fn create_removes_partial_container_when_preamble_write_or_sync_fails(
+) -> Result<(), Box<dyn std::error::Error>> {
     for (name, fail_write, fail_sync, expected_message) in [
         ("write", true, false, "injected preamble write failure"),
         ("sync", false, true, "injected preamble sync failure"),
     ] {
-        let directory = TestDirectory::new();
+        let directory = TestDirectory::new()?;
         let path = directory.path().join(format!("{name}.evt3"));
         let error = match create_with_sink_factory(
             &path,
-            spec(),
+            spec()?,
             RawEvt3PoolConfig::default(),
             move |file| {
                 Box::new(FailingPreambleSink {
@@ -117,7 +123,9 @@ fn create_removes_partial_container_when_preamble_write_or_sync_fails() {
                 })
             },
         ) {
-            Ok(_) => panic!("{name} failure must fail create"),
+            Ok(_) => {
+                return Err(io::Error::other(format!("{name} failure must fail create")).into());
+            }
             Err(error) => error,
         };
         assert!(
@@ -129,21 +137,42 @@ fn create_removes_partial_container_when_preamble_write_or_sync_fails() {
         );
         assert!(!path.exists(), "{name}: partial container must be removed");
     }
+    Ok(())
 }
 
 #[test]
-fn create_preserves_pre_existing_container_when_open_is_refused() {
-    let directory = TestDirectory::new();
+fn create_preserves_pre_existing_container_when_open_is_refused(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
     let path = directory.path().join("existing.evt3");
-    fs::write(&path, b"existing evidence").unwrap();
-    let error = create_with_sink_factory(&path, spec(), RawEvt3PoolConfig::default(), |_| {
-        panic!("existing path must never reach the sink factory")
-    })
-    .err()
-    .expect("existing container must be refused");
+    fs::write(&path, b"existing evidence")?;
+    let factory_calls = Arc::new(AtomicU64::new(0));
+    let calls = Arc::clone(&factory_calls);
+    let error = match create_with_sink_factory(
+        &path,
+        spec()?,
+        RawEvt3PoolConfig::default(),
+        move |file| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::new(FailingPreambleSink {
+                file,
+                fail_write: true,
+                fail_sync: true,
+            })
+        },
+    ) {
+        Ok(_) => return Err(io::Error::other("existing container must be refused").into()),
+        Err(error) => error,
+    };
+    assert_eq!(
+        factory_calls.load(Ordering::SeqCst),
+        0,
+        "existing path must never reach the sink factory"
+    );
     assert!(matches!(error, crate::RawEvt3Error::AlreadyExists(_)));
-    assert_eq!(fs::read(&path).unwrap(), b"existing evidence");
-    assert!(OpenOptions::new().write(true).open(&path).is_ok());
+    assert_eq!(fs::read(&path)?, b"existing evidence");
+    drop(OpenOptions::new().write(true).open(&path)?);
+    Ok(())
 }
 
 struct GatedPreambleSink {
@@ -173,12 +202,21 @@ impl EvidenceSink for GatedPreambleSink {
     fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.records.fetch_add(1, Ordering::SeqCst) == 0 {
             let (entered_lock, entered_signal) = &*self.entered;
-            *entered_lock.lock().unwrap() = true;
+            match entered_lock.lock() {
+                Ok(mut entered) => *entered = true,
+                Err(_) => return Err(io::Error::other("test mutex poisoned")),
+            }
             entered_signal.notify_all();
             let (release_lock, release_signal) = &*self.release;
-            let mut released = release_lock.lock().unwrap();
+            let mut released = match release_lock.lock() {
+                Ok(released) => released,
+                Err(_) => return Err(io::Error::other("test mutex poisoned")),
+            };
             while !*released {
-                released = release_signal.wait(released).unwrap();
+                released = match release_signal.wait(released) {
+                    Ok(released) => released,
+                    Err(_) => return Err(io::Error::other("test mutex poisoned")),
+                };
             }
         }
         self.file.write_all(bytes)
@@ -194,24 +232,32 @@ impl EvidenceSink for GatedPreambleSink {
     }
 }
 
-fn wait_for_flag(flag: &Arc<(Mutex<bool>, Condvar)>) {
+fn wait_for_flag(
+    flag: &Arc<(Mutex<bool>, Condvar)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (lock, signal) = &**flag;
-    let guard = lock.lock().unwrap();
-    let (guard, _) = signal
-        .wait_timeout_while(guard, Duration::from_secs(5), |entered| !*entered)
-        .unwrap();
+    let guard = match lock.lock() {
+        Ok(guard) => guard,
+        Err(_) => return Err("test mutex poisoned".into()),
+    };
+    let (guard, _) =
+        match signal.wait_timeout_while(guard, Duration::from_secs(5), |entered| !*entered) {
+            Ok(result) => result,
+            Err(_) => return Err("test mutex poisoned".into()),
+        };
     assert!(*guard, "expected sink operation to start");
+    Ok(())
 }
 
 #[test]
-fn prepared_writer_start_returns_before_preamble_io_and_accepts_blocks() {
-    let directory = TestDirectory::new();
+fn prepared_writer_start_returns_before_preamble_io_and_accepts_blocks(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
     let path = directory.path().join("deferred-preamble.evt3");
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
-        .unwrap();
+        .open(&path)?;
     let entered = Arc::new((Mutex::new(false), Condvar::new()));
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let records = Arc::new(AtomicU64::new(0));
@@ -222,66 +268,74 @@ fn prepared_writer_start_returns_before_preamble_io_and_accepts_blocks() {
         Arc::clone(&records),
     );
     let prepared = RawEvt3Writer::prepare_with_sink_for_test(
-        spec(),
+        spec()?,
         RawEvt3PoolConfig::default(),
         Box::new(sink),
-    )
-    .unwrap();
+    )?;
     let started = Instant::now();
-    let writer = prepared.start(None, None).unwrap();
+    let writer = prepared.start(None, None)?;
     assert!(
         started.elapsed() < Duration::from_millis(250),
         "start blocked on preamble I/O"
     );
-    wait_for_flag(&entered);
-    writer
-        .admit_block(
-            super::HostReceipt {
-                unix_ns: 1_700_000_001_000_000_000,
-                monotonic_ns: 1_000_000,
-            },
-            &[0x11, 0x22, 0x33, 0x44],
-        )
-        .unwrap();
-    writer
-        .admit_block(
-            super::HostReceipt {
-                unix_ns: 1_700_000_001_000_100_000,
-                monotonic_ns: 2_000_000,
-            },
-            &[0x55, 0x66],
-        )
-        .unwrap();
-    assert_eq!(writer.stats().ready_blocks, 2);
+    wait_for_flag(&entered)?;
+    writer.admit_block(
+        super::HostReceipt {
+            unix_ns: 1_700_000_001_000_000_000,
+            monotonic_ns: 1_000_000,
+        },
+        &[0x11, 0x22, 0x33, 0x44],
+    )?;
+    writer.admit_block(
+        super::HostReceipt {
+            unix_ns: 1_700_000_001_000_100_000,
+            monotonic_ns: 2_000_000,
+        },
+        &[0x55, 0x66],
+    )?;
+    assert_eq!(writer.stats()?.ready_blocks, 2);
     {
         let (lock, signal) = &*release;
-        *lock.lock().unwrap() = true;
+        match lock.lock() {
+            Ok(mut released) => *released = true,
+            Err(_) => return Err("test mutex poisoned".into()),
+        }
         signal.notify_all();
     }
-    writer.wait_ready().unwrap();
+    writer.wait_ready()?;
     let receipt = writer.finish();
     assert!(matches!(receipt.outcome, RawEvt3Outcome::Complete(_)));
     assert_eq!(receipt.blocks_accepted, 2);
     assert_eq!(receipt.blocks_written, 2);
     assert_eq!(records.load(Ordering::SeqCst), 4);
-    let recovered = crate::RecoveredRecording::read(&path).unwrap();
+    let recovered = crate::RecoveredRecording::read(&path)?;
     assert_eq!(recovered.blocks.len(), 2);
-    assert_eq!(recovered.blocks[0].payload, vec![0x11, 0x22, 0x33, 0x44]);
-    assert_eq!(recovered.blocks[1].payload, vec![0x55, 0x66]);
+    let first = recovered
+        .blocks
+        .first()
+        .ok_or_else(|| io::Error::other("expected the first recovered block"))?;
+    let second = recovered
+        .blocks
+        .get(1)
+        .ok_or_else(|| io::Error::other("expected the second recovered block"))?;
+    assert_eq!(first.payload, vec![0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(second.payload, vec![0x55, 0x66]);
+    Ok(())
 }
 
 #[test]
-fn prepared_writer_failure_and_unstarted_drop_remove_partial_container() {
-    let directory = TestDirectory::new();
+fn prepared_writer_failure_and_unstarted_drop_remove_partial_container(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
     let unstarted = directory.path().join("unstarted.evt3");
     let prepared =
-        RawEvt3Writer::prepare(&unstarted, spec(), RawEvt3PoolConfig::default()).unwrap();
+        RawEvt3Writer::prepare(&unstarted, spec()?, RawEvt3PoolConfig::default())?;
     assert!(unstarted.exists());
     drop(prepared);
     assert!(!unstarted.exists());
 
     let invalid = directory.path().join("invalid-start.evt3");
-    let prepared = RawEvt3Writer::prepare(&invalid, spec(), RawEvt3PoolConfig::default()).unwrap();
+    let prepared = RawEvt3Writer::prepare(&invalid, spec()?, RawEvt3PoolConfig::default())?;
     let state = Evt3InitialState {
         sensor_time_us: 1,
         overflows: 0,
@@ -291,15 +345,18 @@ fn prepared_writer_failure_and_unstarted_drop_remove_partial_container() {
         y: 0,
         polarity_on: false,
     };
-    let error = prepared
-        .start(None, Some(state))
-        .err()
-        .expect("invalid initial state must be refused");
+    let error = match prepared.start(None, Some(state)) {
+        Ok(_) => return Err(io::Error::other("invalid initial state must be refused").into()),
+        Err(error) => error,
+    };
     assert!(matches!(
         error,
-        crate::RawEvt3Error::InvalidConfiguration(_)
+        crate::RawEvt3Error::InvalidTimestampState(
+            crate::Evt3TimestampStateError::TimestampFieldsOutOfRange
+        )
     ));
     assert!(!invalid.exists());
+    Ok(())
 }
 
 struct RecordingSink {
@@ -308,61 +365,72 @@ struct RecordingSink {
 }
 
 impl RecordingSink {
-    fn record(&self, event: &'static str) {
-        self.events.lock().unwrap().push(event);
+    fn record(&self, event: &'static str) -> io::Result<()> {
+        let mut events = match self.events.lock() {
+            Ok(events) => events,
+            Err(_) => return Err(io::Error::other("test mutex poisoned")),
+        };
+        events.push(event);
+        Ok(())
     }
 }
 
 impl EvidenceSink for RecordingSink {
     fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.record("write");
+        self.record("write")?;
         self.file.write_all(bytes)
     }
 
     fn sync_all(&mut self) -> io::Result<()> {
-        self.record("sync_all");
+        self.record("sync_all")?;
         self.file.sync_all()
     }
 
     fn sync_directory(&mut self) -> io::Result<()> {
-        self.record("sync_directory");
+        self.record("sync_directory")?;
         Ok(())
     }
 
     fn truncate_tail(&mut self, bytes: u64) -> io::Result<()> {
-        self.record("truncate_tail");
+        self.record("truncate_tail")?;
         let length = self.file.metadata()?.len().saturating_sub(bytes);
         self.file.set_len(length)
     }
 }
 
 #[test]
-fn create_and_finish_sync_file_content_before_parent_directory() {
-    let directory = TestDirectory::new();
+fn create_and_finish_sync_file_content_before_parent_directory(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
     let path = directory.path().join("ordered.evt3");
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink_events = Arc::clone(&events);
-    let writer =
-        create_with_sink_factory(&path, spec(), RawEvt3PoolConfig::default(), move |file| {
+    let writer = create_with_sink_factory(
+        &path,
+        spec()?,
+        RawEvt3PoolConfig::default(),
+        move |file| {
             Box::new(RecordingSink {
                 file,
                 events: sink_events,
             })
-        })
-        .unwrap();
-    writer
-        .admit_block(
-            super::HostReceipt {
-                unix_ns: 1_700_000_001_000_000_000,
-                monotonic_ns: 1_000_000,
-            },
-            &[0x11, 0x22],
-        )
-        .unwrap();
+        },
+    )?;
+    writer.admit_block(
+        super::HostReceipt {
+            unix_ns: 1_700_000_001_000_000_000,
+            monotonic_ns: 1_000_000,
+        },
+        &[0x11, 0x22],
+    )?;
     let receipt = writer.finish();
     assert!(matches!(receipt.outcome, RawEvt3Outcome::Complete(_)));
+    let recorded = match events.lock() {
+        Ok(events) => events.clone(),
+        Err(_) => return Err("test mutex poisoned".into()),
+    };
     assert_eq!(
-        events.lock().unwrap().clone(),
+        recorded,
         vec![
             "write",
             "sync_all",
@@ -375,7 +443,9 @@ fn create_and_finish_sync_file_content_before_parent_directory() {
         ]
     );
     assert!(path.is_file());
-    assert!(crate::RecoveredRecording::read(&path).is_ok());
+    let recovered = crate::RecoveredRecording::read(&path)?;
+    assert_eq!(recovered.blocks.len(), 1);
+    Ok(())
 }
 
 struct FailingDirectorySink {
@@ -410,18 +480,29 @@ impl EvidenceSink for FailingDirectorySink {
 }
 
 #[test]
-fn startup_directory_sync_failure_removes_partial_container() {
-    let directory = TestDirectory::new();
+fn startup_directory_sync_failure_removes_partial_container(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
     let path = directory.path().join("startup-directory-failure.evt3");
-    let error = create_with_sink_factory(&path, spec(), RawEvt3PoolConfig::default(), |file| {
-        Box::new(FailingDirectorySink {
-            file,
-            directory_calls: 0,
-            fail_on_directory_call: 1,
-        })
-    })
-    .err()
-    .expect("startup directory sync failure must fail create");
+    let error = match create_with_sink_factory(
+        &path,
+        spec()?,
+        RawEvt3PoolConfig::default(),
+        |file| {
+            Box::new(FailingDirectorySink {
+                file,
+                directory_calls: 0,
+                fail_on_directory_call: 1,
+            })
+        },
+    ) {
+        Ok(_) => {
+            return Err(
+                io::Error::other("startup directory sync failure must fail create").into(),
+            );
+        }
+        Err(error) => error,
+    };
     assert!(
         matches!(
             &error,
@@ -431,51 +512,69 @@ fn startup_directory_sync_failure_removes_partial_container() {
         "{error}"
     );
     assert!(!path.exists());
+    Ok(())
 }
 
 #[test]
-fn finalization_directory_sync_failure_latches_incomplete_without_completion_marker() {
-    let directory = TestDirectory::new();
+fn finalization_directory_sync_failure_latches_incomplete_without_completion_marker(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
     let path = directory.path().join("final-directory-failure.evt3");
-    let writer = create_with_sink_factory(&path, spec(), RawEvt3PoolConfig::default(), |file| {
-        Box::new(FailingDirectorySink {
-            file,
-            directory_calls: 0,
-            fail_on_directory_call: 2,
-        })
-    })
-    .unwrap();
-    writer
-        .admit_block(
-            super::HostReceipt {
-                unix_ns: 1_700_000_001_000_000_000,
-                monotonic_ns: 1_000_000,
-            },
-            &[0x11, 0x22],
-        )
-        .unwrap();
+    let writer = create_with_sink_factory(
+        &path,
+        spec()?,
+        RawEvt3PoolConfig::default(),
+        |file| {
+            Box::new(FailingDirectorySink {
+                file,
+                directory_calls: 0,
+                fail_on_directory_call: 2,
+            })
+        },
+    )?;
+    writer.admit_block(
+        super::HostReceipt {
+            unix_ns: 1_700_000_001_000_000_000,
+            monotonic_ns: 1_000_000,
+        },
+        &[0x11, 0x22],
+    )?;
     let receipt = writer.finish();
     match receipt.outcome {
-        RawEvt3Outcome::Incomplete(crate::IncompleteReason::SinkFailure { operation, message }) => {
+        RawEvt3Outcome::Incomplete(crate::IncompleteReason::SinkFailure {
+            operation,
+            message,
+            source,
+        }) => {
             assert_eq!(operation, "sync_directory");
+            assert_eq!(source.kind(), io::ErrorKind::Other);
+            assert_eq!(source.message(), message.as_str());
             assert!(message.contains("injected directory sync failure"));
         }
-        other => panic!("unexpected finalization outcome: {other:?}"),
+        other => {
+            return Err(io::Error::other(format!(
+                "unexpected finalization outcome: {other:?}"
+            ))
+            .into());
+        }
     }
-    let recovered = crate::RecoveredRecording::read(&path).unwrap();
+    let recovered = crate::RecoveredRecording::read(&path)?;
     assert_eq!(recovered.blocks.len(), 1);
     assert!(matches!(
         recovered.outcome,
         crate::RecoveryOutcome::Incomplete(crate::RecoveryIssue::MissingCompletion)
     ));
+    Ok(())
 }
 
 #[test]
-fn prepare_syncs_parent_directory_and_drop_cleanup_removes_container() {
-    let directory = TestDirectory::new();
+fn prepare_syncs_parent_directory_and_drop_cleanup_removes_container(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
     let path = directory.path().join("prepared-sync.evt3");
-    let prepared = RawEvt3Writer::prepare(&path, spec(), RawEvt3PoolConfig::default()).unwrap();
+    let prepared = RawEvt3Writer::prepare(&path, spec()?, RawEvt3PoolConfig::default())?;
     assert!(path.is_file());
     drop(prepared);
     assert!(!path.exists());
+    Ok(())
 }

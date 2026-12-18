@@ -43,25 +43,20 @@ impl Counts {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RateError {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RateError {
+    #[error("event timestamps regressed within or across batches")]
     EventRegression,
+    #[error("trigger timestamps regressed within or across batches")]
     TriggerRegression,
+    #[error("rate sample arrived in an already finalized bin")]
     FinalizedBin,
+    #[error("rate-bin count exceeds uint64 range")]
     CountOverflow,
+    #[error("rate accumulator is already finished")]
     Finished,
-}
-
-impl RateError {
-    fn message(self) -> &'static str {
-        match self {
-            Self::EventRegression => "event timestamps regressed within or across batches",
-            Self::TriggerRegression => "trigger timestamps regressed within or across batches",
-            Self::FinalizedBin => "rate sample arrived in an already finalized bin",
-            Self::CountOverflow => "rate-bin count exceeds uint64 range",
-            Self::Finished => "rate accumulator is already finished",
-        }
-    }
+    #[error("rate payload header is truncated")]
+    PayloadHeaderTruncated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,16 +198,19 @@ impl EncodedRates {
         self.counts = self.counts.plus(bin.counts);
     }
 
-    fn flush(
+    fn flush<E: From<RateError>>(
         &mut self,
         payload: &mut Vec<u8>,
         published: &mut Counts,
-        publish: &mut impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+        publish: &mut impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.rows == 0 {
             return Ok(());
         }
-        payload[4..8].copy_from_slice(&(self.rows as u32).to_le_bytes());
+        let Some(row_count) = payload.get_mut(4..8) else {
+            return Err(RateError::PayloadHeaderTruncated.into());
+        };
+        row_count.copy_from_slice(&(self.rows as u32).to_le_bytes());
         publish(payload)?;
         *published = published.plus(self.counts);
         *self = Self::new(payload);
@@ -229,20 +227,14 @@ pub(crate) struct DerivedRates {
     error: Option<RateError>,
 }
 
-impl From<RateError> for String {
-    fn from(error: RateError) -> Self {
-        error.message().into()
-    }
-}
-
 impl DerivedRates {
-    pub(crate) fn add(
+    pub(crate) fn add<E: From<RateError>>(
         &mut self,
         events: &[NativeEvent],
         triggers: &[NativeTrigger],
         payload: &mut Vec<u8>,
-        mut publish: impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+        mut publish: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let on = events.iter().filter(|v| v.on).count() as u128;
         let counts = Counts {
             on,
@@ -264,16 +256,16 @@ impl DerivedRates {
             if encoded.rows == MAX_ROWS {
                 encoded.flush(payload, &mut self.published, &mut publish)?;
             }
-            Ok::<(), String>(())
+            Ok::<(), E>(())
         })?;
         encoded.flush(payload, &mut self.published, &mut publish)
     }
 
-    pub(crate) fn finish(
+    pub(crate) fn finish<E: From<RateError>>(
         &mut self,
         payload: &mut Vec<u8>,
-        mut publish: impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+        mut publish: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.error.is_some() || self.accumulator.finished {
             return Ok(());
         }
@@ -293,7 +285,10 @@ impl DerivedRates {
         );
         metadata.insert(
             "derived_rate_error".into(),
-            self.error.map_or("", RateError::message).into(),
+            match self.error {
+                Some(error) => error.to_string(),
+                None => String::new(),
+            },
         );
         for (name, counts) in [
             ("seen", self.seen),

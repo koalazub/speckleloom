@@ -39,10 +39,28 @@ pub struct ReplayExportRequest {
     pub filters: Vec<FilterSpec>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct ReplayExportChildError {
+    message: String,
+}
+
+impl ReplayExportChildError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayExportCompletion {
     pub request_id: u64,
-    pub result: Result<(), String>,
+    pub result: Result<(), ReplayExportChildError>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

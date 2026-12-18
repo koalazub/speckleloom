@@ -414,7 +414,10 @@ pub fn bounded_text(value: &str, limit: usize) -> String {
     while !value.is_char_boundary(length) {
         length -= 1;
     }
-    value[..length].to_owned()
+    match value.get(..length) {
+        Some(prefix) => prefix.to_owned(),
+        None => value.to_owned(),
+    }
 }
 
 fn encode_device<'a>(

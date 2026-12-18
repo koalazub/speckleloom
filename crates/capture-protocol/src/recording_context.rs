@@ -194,7 +194,10 @@ fn context_value_state(
 fn decode_text(
     text: wire::ContextText<'_>,
 ) -> Result<ContextValue<String>, RecordingContextCodecError> {
-    let value = text.value().unwrap_or_default();
+    let value = match text.value() {
+        Some(value) => value,
+        None => "",
+    };
     match context_value_state(text.state())? {
         wire::ContextValueState::Unknown if value.is_empty() => Ok(ContextValue::Unknown),
         wire::ContextValueState::Unknown => Err(RecordingContextCodecError::InvalidTextValue),
@@ -302,8 +305,10 @@ pub fn command_context_typed(
     }
 }
 
-pub fn command_context(command: wire::Command<'_>) -> Result<RecordingContext, String> {
-    command_context_typed(command).map_err(String::from)
+pub fn command_context(
+    command: wire::Command<'_>,
+) -> Result<RecordingContext, RecordingContextCodecError> {
+    command_context_typed(command)
 }
 
 #[cfg(test)]
@@ -311,37 +316,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn typed_recording_context_rejects_unknown_enums_and_non_start_commands() {
-        for (intent, kind, quantity_state, unit) in [
+    fn typed_recording_context_rejects_unknown_enums_and_non_start_commands()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (intent, kind, quantity_state, unit, expected) in [
             (
                 wire::RecordingIntent(255),
                 wire::CommandKind::StartRecording,
                 wire::raw::ContextValueState::Unknown,
                 wire::ContextUnit::Unspecified,
+                RecordingContextCodecError::Context(
+                    RecordingContextError::InvalidEnumDiscriminant {
+                        enum_name: "RecordingIntent",
+                        value: 255,
+                    },
+                ),
             ),
             (
                 wire::RecordingIntent::Bench,
                 wire::CommandKind::StopRecording,
                 wire::raw::ContextValueState::Unknown,
                 wire::ContextUnit::Unspecified,
+                RecordingContextCodecError::ContextOnNonStartCommand,
             ),
             (
                 wire::RecordingIntent::Bench,
                 wire::CommandKind::StartRecording,
                 wire::raw::ContextValueState(255),
                 wire::ContextUnit::Unspecified,
+                RecordingContextCodecError::Context(
+                    RecordingContextError::InvalidEnumDiscriminant {
+                        enum_name: "ContextValueState",
+                        value: 255,
+                    },
+                ),
             ),
             (
                 wire::RecordingIntent::Bench,
                 wire::CommandKind::StartRecording,
                 wire::raw::ContextValueState::Known,
                 wire::ContextUnit(255),
+                RecordingContextCodecError::Context(
+                    RecordingContextError::InvalidEnumDiscriminant {
+                        enum_name: "ContextUnit",
+                        value: 255,
+                    },
+                ),
             ),
             (
                 wire::RecordingIntent::Bench,
                 wire::CommandKind::StartRecording,
                 wire::raw::ContextValueState::Unknown,
                 wire::ContextUnit::Seconds,
+                RecordingContextCodecError::InvalidQuantityValue,
             ),
         ] {
             let mut builder = FlatBufferBuilder::new();
@@ -357,6 +383,7 @@ mod tests {
             let context = wire::RecordingContext::create(
                 &mut builder,
                 &wire::RecordingContextArgs {
+                    schema_version: CONTEXT_SCHEMA_VERSION,
                     intent,
                     skin_sample: Some(text),
                     calibration_reference: Some(text),
@@ -379,13 +406,15 @@ mod tests {
                 },
             );
             builder.finish(command, None);
-            let command = flatbuffers::root::<wire::Command<'_>>(builder.finished_data()).unwrap();
-            assert!(command_context(command).is_err());
+            let command = flatbuffers::root::<wire::Command<'_>>(builder.finished_data())?;
+            assert_eq!(command_context(command), Err(expected));
         }
+        Ok(())
     }
 
     #[test]
-    fn typed_recording_context_round_trips_and_legacy_start_defaults_to_bench() {
+    fn typed_recording_context_round_trips_and_legacy_start_defaults_to_bench()
+    -> Result<(), Box<dyn std::error::Error>> {
         let context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
             loading_mode: LoadingMode::Shear,
@@ -397,24 +426,23 @@ mod tests {
             contact_timing: ContextValue::NotApplicable,
             ..Default::default()
         };
-        let bytes = encode_start_recording("/recording.mcap", 50, &context).unwrap();
-        let envelope = wire::size_prefixed_root_as_envelope(&bytes).unwrap();
-        assert_eq!(
-            command_context(envelope.payload_as_command().unwrap()).unwrap(),
-            context
-        );
+        let bytes = encode_start_recording("/recording.mcap", 50, &context)?;
+        let envelope = wire::size_prefixed_root_as_envelope(&bytes)?;
+        let command = envelope
+            .payload_as_command()
+            .ok_or("command payload expected")?;
+        assert_eq!(command_context(command)?, context);
         let mut builder = FlatBufferBuilder::new();
         let command = wire::Command::create(&mut builder, &wire::CommandArgs::default());
         builder.finish(command, None);
-        let command = flatbuffers::root::<wire::Command<'_>>(builder.finished_data()).unwrap();
-        assert_eq!(
-            command_context(command).unwrap(),
-            RecordingContext::default()
-        );
+        let command = flatbuffers::root::<wire::Command<'_>>(builder.finished_data())?;
+        assert_eq!(command_context(command)?, RecordingContext::default());
+        Ok(())
     }
 
     #[test]
-    fn typed_recording_context_round_trips_every_descriptor_field() {
+    fn typed_recording_context_round_trips_every_descriptor_field()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
             loading_mode: LoadingMode::Combined,
@@ -432,22 +460,23 @@ mod tests {
                     field.assign(&mut context, ContextValue::Known(value));
                 }
                 ContextFieldDescriptor::Quantity { field, units, .. } => {
+                    let unit = *units.first().ok_or("quantity units fixture")?;
                     field.assign(
                         &mut context,
                         ContextValue::Known(ContextQuantity {
                             value: 2.5,
-                            unit: units[0],
+                            unit,
                         }),
                     );
                 }
             }
         }
-        let bytes = encode_start_recording("/recording.mcap", 50, &context).unwrap();
-        let envelope = wire::size_prefixed_root_as_envelope(&bytes).unwrap();
-        assert_eq!(
-            command_context(envelope.payload_as_command().unwrap()).unwrap(),
-            context
-        );
+        let bytes = encode_start_recording("/recording.mcap", 50, &context)?;
+        let envelope = wire::size_prefixed_root_as_envelope(&bytes)?;
+        let command = envelope
+            .payload_as_command()
+            .ok_or("command payload expected")?;
+        assert_eq!(command_context(command)?, context);
         let mut builder = FlatBufferBuilder::new();
         let text = wire::ContextText::create(&mut builder, &wire::ContextTextArgs::default());
         let quantity =
@@ -470,15 +499,17 @@ mod tests {
         );
         builder.finish(invalid, None);
         let invalid =
-            flatbuffers::root::<wire::RecordingContext<'_>>(builder.finished_data()).unwrap();
+            flatbuffers::root::<wire::RecordingContext<'_>>(builder.finished_data())?;
         assert_eq!(
             decode_context(invalid),
             Err(RecordingContextCodecError::UnsupportedSchemaVersion)
         );
+        Ok(())
     }
 
     #[test]
-    fn typed_recording_context_reports_unknown_state_discriminants() {
+    fn typed_recording_context_reports_unknown_state_discriminants()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut builder = FlatBufferBuilder::new();
         let value = builder.create_string("value");
         let text = wire::ContextText::create(
@@ -489,7 +520,7 @@ mod tests {
             },
         );
         builder.finish(text, None);
-        let text = flatbuffers::root::<wire::ContextText<'_>>(builder.finished_data()).unwrap();
+        let text = flatbuffers::root::<wire::ContextText<'_>>(builder.finished_data())?;
         let expected_error = || {
             RecordingContextCodecError::Context(RecordingContextError::InvalidEnumDiscriminant {
                 enum_name: "ContextValueState",
@@ -507,7 +538,8 @@ mod tests {
         );
         builder.finish(quantity, None);
         let quantity =
-            flatbuffers::root::<wire::ContextQuantity<'_>>(builder.finished_data()).unwrap();
+            flatbuffers::root::<wire::ContextQuantity<'_>>(builder.finished_data())?;
         assert_eq!(decode_quantity(quantity), Err(expected_error()));
+        Ok(())
     }
 }

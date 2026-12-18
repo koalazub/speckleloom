@@ -151,8 +151,11 @@ pub(crate) fn open(source: &SourceFile, options: &ReplayOptions) -> NativeReplay
         ));
     }
     let data_end = if has_summary {
-        usize::try_from(footer.summary_start).map_err(|_| {
-            NativeReplayError::InvalidSource("MCAP summary offset exceeds usize".to_owned())
+        usize::try_from(footer.summary_start).map_err(|source| {
+            NativeReplayError::IntegerConversion {
+                context: "MCAP summary offset",
+                source,
+            }
         })?
     } else {
         footer_start

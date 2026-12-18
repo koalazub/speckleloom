@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::{
+    collections::BTreeSet,
+    fmt::{Display, Formatter},
+    num::{NonZeroU64, ParseIntError, TryFromIntError},
+};
 
 use crate::RawEvt3Error;
 use crate::format::{
@@ -6,6 +10,69 @@ use crate::format::{
     MAX_EVT3_SENSOR_TIME_US, MAX_SOURCE_TEXT_BYTES,
 };
 use native_stream_types::{RAW_EVT3_SENSOR_BOUNDS, SensorGeometryError};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextContext {
+    Manifest,
+    SourceName,
+    SourceSerial,
+    AttachmentName,
+}
+
+impl Display for TextContext {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Manifest => "manifest",
+            Self::SourceName => "source name",
+            Self::SourceSerial => "source serial",
+            Self::AttachmentName => "attachment name",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeometryErrorContext {
+    Configuration,
+    Container,
+}
+
+impl Display for GeometryErrorContext {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Configuration => "configuration",
+            Self::Container => "container",
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InitialStateError {
+    #[error("EVT3 initial state has an unsupported encoding version")]
+    UnsupportedVersion,
+    #[error("EVT3 initial state is missing {name}")]
+    MissingField { name: &'static str },
+    #[error("EVT3 initial state {name} is not an unsigned integer")]
+    InvalidInteger {
+        name: &'static str,
+        #[source]
+        source: ParseIntError,
+    },
+    #[error("EVT3 initial state {name} exceeds {maximum}")]
+    Overflow {
+        name: &'static str,
+        maximum: &'static str,
+        #[source]
+        source: TryFromIntError,
+    },
+    #[error("EVT3 initial state has trailing fields")]
+    TrailingFields,
+    #[error("EVT3 initial state polarity must be 0 or 1")]
+    InvalidPolarity,
+    #[error("EVT3 initial state coordinates exceed 11 bits")]
+    CoordinatesOutOfRange,
+    #[error(transparent)]
+    Timestamp(#[from] Evt3TimestampStateError),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Evt3TimestampStateError {
@@ -95,67 +162,85 @@ impl Evt3InitialState {
     pub fn decode(value: &str) -> Result<Self, RawEvt3Error> {
         let mut fields = value.split(',');
         if fields.next() != Some("v1") {
-            return Err(RawEvt3Error::InvalidContainer(
-                "EVT3 initial state has an unsupported encoding version".into(),
-            ));
+            return Err(InitialStateError::UnsupportedVersion.into());
         }
-        let parse = |name: &str, text: Option<&str>| -> Result<u64, RawEvt3Error> {
-            text.ok_or_else(|| {
-                RawEvt3Error::InvalidContainer(format!("EVT3 initial state is missing {name}"))
-            })?
-            .parse::<u64>()
-            .map_err(|_| {
-                RawEvt3Error::InvalidContainer(format!(
-                    "EVT3 initial state {name} is not an unsigned integer"
-                ))
-            })
-        };
+        let parse =
+            |name: &'static str, text: Option<&str>| -> Result<u64, InitialStateError> {
+                let text = text.ok_or(InitialStateError::MissingField { name })?;
+                text.parse::<u64>().map_err(|source| {
+                    InitialStateError::InvalidInteger { name, source }
+                })
+            };
         let sensor_time_us = parse("sensor time", fields.next())?;
-        let overflows = u32::try_from(parse("overflow count", fields.next())?).map_err(|_| {
-            RawEvt3Error::InvalidContainer(
-                "EVT3 initial state overflow count exceeds uint32".into(),
-            )
-        })?;
-        let previous_msb_t =
-            u16::try_from(parse("previous MSB time", fields.next())?).map_err(|_| {
-                RawEvt3Error::InvalidContainer(
-                    "EVT3 initial state previous MSB time exceeds uint16".into(),
-                )
-            })?;
-        let previous_lsb_t =
-            u16::try_from(parse("previous LSB time", fields.next())?).map_err(|_| {
-                RawEvt3Error::InvalidContainer(
-                    "EVT3 initial state previous LSB time exceeds uint16".into(),
-                )
-            })?;
-        let x = u16::try_from(parse("x coordinate", fields.next())?).map_err(|_| {
-            RawEvt3Error::InvalidContainer("EVT3 initial state x exceeds uint16".into())
-        })?;
-        let y = u16::try_from(parse("y coordinate", fields.next())?).map_err(|_| {
-            RawEvt3Error::InvalidContainer("EVT3 initial state y exceeds uint16".into())
-        })?;
+        let overflows = match u32::try_from(parse("overflow count", fields.next())?) {
+            Ok(value) => value,
+            Err(source) => {
+                return Err(InitialStateError::Overflow {
+                    name: "overflow count",
+                    maximum: "uint32",
+                    source,
+                }
+                .into());
+            }
+        };
+        let previous_msb_t = match u16::try_from(parse("previous MSB time", fields.next())?) {
+            Ok(value) => value,
+            Err(source) => {
+                return Err(InitialStateError::Overflow {
+                    name: "previous MSB time",
+                    maximum: "uint16",
+                    source,
+                }
+                .into());
+            }
+        };
+        let previous_lsb_t = match u16::try_from(parse("previous LSB time", fields.next())?) {
+            Ok(value) => value,
+            Err(source) => {
+                return Err(InitialStateError::Overflow {
+                    name: "previous LSB time",
+                    maximum: "uint16",
+                    source,
+                }
+                .into());
+            }
+        };
+        let x = match u16::try_from(parse("x coordinate", fields.next())?) {
+            Ok(value) => value,
+            Err(source) => {
+                return Err(InitialStateError::Overflow {
+                    name: "x coordinate",
+                    maximum: "uint16",
+                    source,
+                }
+                .into());
+            }
+        };
+        let y = match u16::try_from(parse("y coordinate", fields.next())?) {
+            Ok(value) => value,
+            Err(source) => {
+                return Err(InitialStateError::Overflow {
+                    name: "y coordinate",
+                    maximum: "uint16",
+                    source,
+                }
+                .into());
+            }
+        };
         let polarity = parse("polarity", fields.next())?;
         if fields.next().is_some() {
-            return Err(RawEvt3Error::InvalidContainer(
-                "EVT3 initial state has trailing fields".into(),
-            ));
+            return Err(InitialStateError::TrailingFields.into());
         }
         let polarity_on = match polarity {
             0 => false,
             1 => true,
-            _ => {
-                return Err(RawEvt3Error::InvalidContainer(
-                    "EVT3 initial state polarity must be 0 or 1".into(),
-                ));
-            }
+            _ => return Err(InitialStateError::InvalidPolarity.into()),
         };
         if x >= 1 << 11 || y >= 1 << 11 {
-            return Err(RawEvt3Error::InvalidContainer(
-                "EVT3 initial state coordinates exceed 11 bits".into(),
-            ));
+            return Err(InitialStateError::CoordinatesOutOfRange.into());
         }
         validate_evt3_timestamp_state(sensor_time_us, overflows, previous_msb_t, previous_lsb_t)
-            .map_err(|error| RawEvt3Error::InvalidContainer(error.to_string()))?;
+            .map_err(InitialStateError::Timestamp)?;
         Ok(Self {
             sensor_time_us,
             overflows,
@@ -174,11 +259,9 @@ impl Evt3InitialState {
             self.previous_msb_t,
             self.previous_lsb_t,
         )
-        .map_err(|error| RawEvt3Error::InvalidConfiguration(error.to_string()))?;
+        .map_err(|source| RawEvt3Error::InvalidTimestampState { source })?;
         if self.x >= 1 << 11 || self.y >= 1 << 11 {
-            return Err(RawEvt3Error::InvalidConfiguration(
-                "EVT3 initial state coordinates exceed 11 bits".into(),
-            ));
+            return Err(InitialStateError::CoordinatesOutOfRange.into());
         }
         Ok(())
     }
@@ -455,21 +538,27 @@ impl From<SensorGeometry> for native_stream_types::SensorGeometry {
 fn invalid_configuration_geometry(
     width_px: u32,
     height_px: u32,
-    error: SensorGeometryError,
+    source: SensorGeometryError,
 ) -> RawEvt3Error {
-    RawEvt3Error::InvalidConfiguration(format!(
-        "sensor geometry {width_px}x{height_px} is outside the supported bounds: {error}"
-    ))
+    RawEvt3Error::InvalidGeometry {
+        context: GeometryErrorContext::Configuration,
+        width_px,
+        height_px,
+        source,
+    }
 }
 
 fn invalid_container_geometry(
     width_px: u32,
     height_px: u32,
-    error: SensorGeometryError,
+    source: SensorGeometryError,
 ) -> RawEvt3Error {
-    RawEvt3Error::InvalidContainer(format!(
-        "sensor geometry {width_px}x{height_px} is outside the supported bounds: {error}"
-    ))
+    RawEvt3Error::InvalidGeometry {
+        context: GeometryErrorContext::Container,
+        width_px,
+        height_px,
+        source,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 pub const REPLAY_INDEX_MAGIC: [u8; 8] = *b"PCAPRIDX";
 pub const REPLAY_INDEX_VERSION: u32 = 3;
@@ -11,33 +11,45 @@ pub const REPLAY_INDEX_ACTIVITY_BYTES: usize =
     REPLAY_INDEX_ACTIVITY_BINS * 2 * std::mem::size_of::<u64>();
 
 const CRC32_POLYNOMIAL: u32 = 0xEDB8_8320;
-const CRC32_TABLE: [u32; 256] = crc32_table();
+static CRC32_TABLE: LazyLock<[u32; 256]> = LazyLock::new(crc32_table);
 
-const fn crc32_table() -> [u32; 256] {
+fn crc32_table() -> [u32; 256] {
     let mut table = [0_u32; 256];
-    let mut index = 0_usize;
-    while index < 256 {
+    for (index, slot) in table.iter_mut().enumerate() {
         let mut value = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
+        for _ in 0..8 {
             value = if value & 1 != 0 {
                 CRC32_POLYNOMIAL ^ (value >> 1)
             } else {
                 value >> 1
             };
-            bit += 1;
         }
-        table[index] = value;
-        index += 1;
+        *slot = value;
     }
     table
+}
+
+fn crc32_step(state: u32, byte: u8) -> u32 {
+    let mut value = state ^ u32::from(byte);
+    for _ in 0..8 {
+        value = if value & 1 != 0 {
+            CRC32_POLYNOMIAL ^ (value >> 1)
+        } else {
+            value >> 1
+        };
+    }
+    value
 }
 
 pub fn replay_index_crc32(bytes: &[u8]) -> u32 {
     let mut state = u32::MAX;
     for byte in bytes {
         let slot = ((state ^ u32::from(*byte)) & 0xff) as usize;
-        state = CRC32_TABLE[slot] ^ (state >> 8);
+        let table_entry = match CRC32_TABLE.get(slot).copied() {
+            Some(entry) => entry,
+            None => crc32_step(0, *byte),
+        };
+        state = table_entry ^ (state >> 8);
     }
     !state
 }
@@ -166,26 +178,34 @@ pub struct ReplayIndexHeaderFields {
     pub channel_count: u32,
 }
 
-fn header_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+fn header_array<const N: usize>(
+    bytes: &[u8],
+    offset: usize,
+) -> Result<[u8; N], ReplayIndexCodecError> {
+    let end = offset
+        .checked_add(N)
+        .ok_or(ReplayIndexCodecError::SectionLengthOverflow)?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or(ReplayIndexCodecError::TruncatedHeader {
+            bytes: bytes.len(),
+            minimum: REPLAY_INDEX_HEADER_BYTES,
+        })?;
+    match <[u8; N]>::try_from(slice) {
+        Ok(array) => Ok(array),
+        Err(_) => Err(ReplayIndexCodecError::TruncatedHeader {
+            bytes: bytes.len(),
+            minimum: REPLAY_INDEX_HEADER_BYTES,
+        }),
+    }
 }
 
-fn header_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-        bytes[offset + 4],
-        bytes[offset + 5],
-        bytes[offset + 6],
-        bytes[offset + 7],
-    ])
+fn header_u32(bytes: &[u8], offset: usize) -> Result<u32, ReplayIndexCodecError> {
+    header_array::<4>(bytes, offset).map(u32::from_le_bytes)
+}
+
+fn header_u64(bytes: &[u8], offset: usize) -> Result<u64, ReplayIndexCodecError> {
+    header_array::<8>(bytes, offset).map(u64::from_le_bytes)
 }
 
 pub fn decode_replay_index_header(
@@ -197,7 +217,7 @@ pub fn decode_replay_index_header(
             minimum: REPLAY_INDEX_HEADER_BYTES,
         });
     }
-    if bytes[..8] != REPLAY_INDEX_MAGIC[..] {
+    if bytes.get(..8) != Some(REPLAY_INDEX_MAGIC.as_slice()) {
         return Err(ReplayIndexCodecError::InvalidMagic);
     }
     if bytes.len() < REPLAY_INDEX_HEADER_BYTES {
@@ -206,11 +226,11 @@ pub fn decode_replay_index_header(
             minimum: REPLAY_INDEX_HEADER_BYTES,
         });
     }
-    let version = header_u32(bytes, 8);
+    let version = header_u32(bytes, 8)?;
     if version != REPLAY_INDEX_VERSION {
         return Err(ReplayIndexCodecError::UnsupportedVersion { actual: version });
     }
-    let header_bytes = header_u32(bytes, 12);
+    let header_bytes = header_u32(bytes, 12)?;
     if header_bytes as usize != REPLAY_INDEX_HEADER_BYTES {
         return Err(ReplayIndexCodecError::InvalidHeaderLength {
             actual: header_bytes,
@@ -220,25 +240,25 @@ pub fn decode_replay_index_header(
     Ok(ReplayIndexHeader {
         version,
         header_bytes,
-        source_size: header_u64(bytes, 16),
-        source_mtime_ns: header_u64(bytes, 24),
-        source_ctime_ns: header_u64(bytes, 32),
-        source_device: header_u64(bytes, 40),
-        source_inode: header_u64(bytes, 48),
-        data_end_offset: header_u64(bytes, 56),
-        declared_crc: header_u32(bytes, 64),
-        calculated_crc: header_u32(bytes, 68),
-        declared_crc_present: header_u32(bytes, 72) != 0,
-        chunk_count: header_u32(bytes, 76),
-        entry_count: header_u64(bytes, 80),
-        message_count: header_u64(bytes, 88),
-        event_count: header_u64(bytes, 96),
-        trigger_count: header_u64(bytes, 104),
-        sensor_start_us: header_u64(bytes, 112),
-        sensor_end_us: header_u64(bytes, 120),
-        channel_count: header_u32(bytes, 128),
-        entries_crc: header_u32(bytes, 132),
-        activity_crc: header_u32(bytes, 136),
+        source_size: header_u64(bytes, 16)?,
+        source_mtime_ns: header_u64(bytes, 24)?,
+        source_ctime_ns: header_u64(bytes, 32)?,
+        source_device: header_u64(bytes, 40)?,
+        source_inode: header_u64(bytes, 48)?,
+        data_end_offset: header_u64(bytes, 56)?,
+        declared_crc: header_u32(bytes, 64)?,
+        calculated_crc: header_u32(bytes, 68)?,
+        declared_crc_present: header_u32(bytes, 72)? != 0,
+        chunk_count: header_u32(bytes, 76)?,
+        entry_count: header_u64(bytes, 80)?,
+        message_count: header_u64(bytes, 88)?,
+        event_count: header_u64(bytes, 96)?,
+        trigger_count: header_u64(bytes, 104)?,
+        sensor_start_us: header_u64(bytes, 112)?,
+        sensor_end_us: header_u64(bytes, 120)?,
+        channel_count: header_u32(bytes, 128)?,
+        entries_crc: header_u32(bytes, 132)?,
+        activity_crc: header_u32(bytes, 136)?,
     })
 }
 
@@ -294,7 +314,9 @@ impl ReplayIndexHeader {
         bytes.extend_from_slice(&self.entries_crc.to_le_bytes());
         bytes.extend_from_slice(&self.activity_crc.to_le_bytes());
         let mut header = [0_u8; REPLAY_INDEX_HEADER_BYTES];
-        header.copy_from_slice(&bytes);
+        for (slot, byte) in header.iter_mut().zip(bytes.iter().copied()) {
+            *slot = byte;
+        }
         header
     }
 
@@ -351,14 +373,26 @@ pub fn validate_replay_index_bytes(
             actual: bytes.len().saturating_sub(channels_end),
         });
     }
-    let entries_crc = replay_index_crc32(&bytes[entries_start..entries_end]);
+    let entries_bytes = bytes
+        .get(entries_start..entries_end)
+        .ok_or(ReplayIndexCodecError::EntriesLengthMismatch {
+            expected: entries_len,
+            actual: bytes.len().saturating_sub(entries_start),
+        })?;
+    let entries_crc = replay_index_crc32(entries_bytes);
     if entries_crc != header.entries_crc {
         return Err(ReplayIndexCodecError::EntriesCrcMismatch {
             declared: header.entries_crc,
             calculated: entries_crc,
         });
     }
-    let activity_crc = replay_index_crc32(&bytes[channels_end..activity_end]);
+    let activity_bytes = bytes
+        .get(channels_end..activity_end)
+        .ok_or(ReplayIndexCodecError::ActivityLengthMismatch {
+            expected: REPLAY_INDEX_ACTIVITY_BYTES,
+            actual: bytes.len().saturating_sub(channels_end),
+        })?;
+    let activity_crc = replay_index_crc32(activity_bytes);
     if activity_crc != header.activity_crc {
         return Err(ReplayIndexCodecError::ActivityCrcMismatch {
             declared: header.activity_crc,
@@ -407,8 +441,12 @@ pub fn encode_replay_index_channel(
     message_count: u64,
 ) -> [u8; REPLAY_INDEX_CHANNEL_BYTES] {
     let mut channel = [0_u8; REPLAY_INDEX_CHANNEL_BYTES];
-    channel[..2].copy_from_slice(&channel_id.to_le_bytes());
-    channel[2..].copy_from_slice(&message_count.to_le_bytes());
+    for (target, byte) in channel.iter_mut().take(2).zip(channel_id.to_le_bytes()) {
+        *target = byte;
+    }
+    for (target, byte) in channel.iter_mut().skip(2).zip(message_count.to_le_bytes()) {
+        *target = byte;
+    }
     channel
 }
 
@@ -431,8 +469,12 @@ pub fn activity_bins(
         let offset = timestamp.saturating_sub(sensor_start_us) as u128;
         let index = ((offset * REPLAY_INDEX_ACTIVITY_BINS as u128) / span as u128) as usize;
         let index = index.min(REPLAY_INDEX_ACTIVITY_BINS - 1);
-        on[index] = on[index].saturating_add(bucket_on);
-        off[index] = off[index].saturating_add(bucket_off);
+        if let Some(slot) = on.get_mut(index) {
+            *slot = slot.saturating_add(bucket_on);
+        }
+        if let Some(slot) = off.get_mut(index) {
+            *slot = slot.saturating_add(bucket_off);
+        }
     }
     (on, off)
 }
@@ -459,7 +501,9 @@ pub fn pad_replay_index_entries(payload: &[u8]) -> Vec<u8> {
     let entry_count = payload.len().div_ceil(REPLAY_INDEX_ENTRY_BYTES);
     let entries_len = entry_count * REPLAY_INDEX_ENTRY_BYTES;
     let mut entries = vec![0_u8; entries_len];
-    entries[..payload.len()].copy_from_slice(payload);
+    for (slot, byte) in entries.iter_mut().zip(payload.iter().copied()) {
+        *slot = byte;
+    }
     entries
 }
 
@@ -490,7 +534,28 @@ mod tests {
         encode_replay_index_artifact, encode_replay_index_channel, pad_replay_index_entries,
         replay_index_crc32, validate_replay_index_bytes,
     };
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap,
+        io,
+        ops::Range,
+    };
+
+    fn bytes_at(bytes: &[u8], range: Range<usize>) -> Result<&[u8], io::Error> {
+        bytes
+            .get(range)
+            .ok_or_else(|| io::Error::other("fixture byte range is unavailable"))
+    }
+
+    fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, io::Error> {
+        let end = offset
+            .checked_add(8)
+            .ok_or_else(|| io::Error::other("fixture offset overflowed"))?;
+        let slice = bytes_at(bytes, offset..end)?;
+        match <[u8; 8]>::try_from(slice) {
+            Ok(array) => Ok(u64::from_le_bytes(array)),
+            Err(_) => Err(io::Error::other("fixture integer field is truncated")),
+        }
+    }
 
     fn sample_fields() -> ReplayIndexHeaderFields {
         ReplayIndexHeaderFields {
@@ -522,36 +587,51 @@ mod tests {
     }
 
     #[test]
-    fn header_round_trips_and_rejects_invalid_layout() {
+    fn header_round_trips_and_rejects_invalid_layout() -> Result<(), Box<dyn std::error::Error>> {
         let entries = pad_replay_index_entries(b"entry-payload");
         let activity = encode_replay_index_activity_bins(&BTreeMap::new(), 0, 0);
         let header = ReplayIndexHeader::from_fields(sample_fields(), &entries, &activity);
         assert_eq!(header.version, REPLAY_INDEX_VERSION);
         assert_eq!(header.header_bytes, REPLAY_INDEX_HEADER_BYTES as u32);
         let bytes = header.encode();
-        assert_eq!(&bytes[..8], &REPLAY_INDEX_MAGIC);
+        assert_eq!(
+            bytes_at(&bytes, 0..8)?,
+            REPLAY_INDEX_MAGIC.as_slice()
+        );
         assert!(matches!(
             ReplayIndexHeader::decode(&bytes),
             Ok(decoded) if decoded == header
         ));
-        assert_eq!(decode_replay_index_header(&bytes).ok(), Some(header));
+        assert!(matches!(
+            decode_replay_index_header(&bytes),
+            Ok(decoded) if decoded == header
+        ));
 
         let mut bad_magic = bytes;
-        bad_magic[0] ^= 0xff;
+        let first = bad_magic
+            .get_mut(0)
+            .ok_or_else(|| io::Error::other("magic byte is unavailable"))?;
+        *first ^= 0xff;
         assert!(matches!(
             ReplayIndexHeader::decode(&bad_magic),
             Err(ReplayIndexCodecError::InvalidMagic)
         ));
 
         let mut bad_version = bytes;
-        bad_version[8..12].copy_from_slice(&99_u32.to_le_bytes());
+        let version_field = bad_version
+            .get_mut(8..12)
+            .ok_or_else(|| io::Error::other("version field is unavailable"))?;
+        version_field.copy_from_slice(&99_u32.to_le_bytes());
         assert!(matches!(
             ReplayIndexHeader::decode(&bad_version),
             Err(ReplayIndexCodecError::UnsupportedVersion { actual: 99 })
         ));
 
         let mut bad_length = bytes;
-        bad_length[12..16].copy_from_slice(&71_u32.to_le_bytes());
+        let length_field = bad_length
+            .get_mut(12..16)
+            .ok_or_else(|| io::Error::other("header length field is unavailable"))?;
+        length_field.copy_from_slice(&71_u32.to_le_bytes());
         assert!(matches!(
             ReplayIndexHeader::decode(&bad_length),
             Err(ReplayIndexCodecError::InvalidHeaderLength {
@@ -560,17 +640,20 @@ mod tests {
             })
         ));
 
+        let truncated = bytes_at(&bytes, 0..8)?;
         assert!(matches!(
-            ReplayIndexHeader::decode(&bytes[..8]),
+            ReplayIndexHeader::decode(truncated),
             Err(ReplayIndexCodecError::TruncatedHeader {
                 bytes: 8,
                 minimum: REPLAY_INDEX_HEADER_BYTES,
             })
         ));
+        Ok(())
     }
 
     #[test]
-    fn validation_accepts_encoded_layout_and_rejects_crc_and_length_drift() {
+    fn validation_accepts_encoded_layout_and_rejects_crc_and_length_drift(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let entries = pad_replay_index_entries(b"entry-payload");
         let activity = encode_replay_index_activity_bins(&BTreeMap::new(), 0, 0);
         let fields = ReplayIndexHeaderFields {
@@ -580,34 +663,49 @@ mod tests {
         };
         let expected = ReplayIndexHeader::from_fields(fields, &entries, &activity).encode();
         let bytes = encode_replay_index_artifact(fields, &entries, &[], &activity);
-        assert_eq!(&bytes[..REPLAY_INDEX_HEADER_BYTES], &expected[..]);
-        let summary = validate_replay_index_bytes(&bytes).expect("valid index");
+        assert_eq!(
+            bytes_at(&bytes, 0..REPLAY_INDEX_HEADER_BYTES)?,
+            expected.as_slice()
+        );
+        let summary = validate_replay_index_bytes(&bytes)?;
         assert_eq!(summary.file_bytes, bytes.len() as u64);
         assert_eq!(summary.header.entries_crc, replay_index_crc32(&entries));
 
         let mut bad_entries = bytes.clone();
-        bad_entries[REPLAY_INDEX_HEADER_BYTES] ^= 0x01;
+        let entry_byte = bad_entries
+            .get_mut(REPLAY_INDEX_HEADER_BYTES)
+            .ok_or_else(|| io::Error::other("entries field is unavailable"))?;
+        *entry_byte ^= 0x01;
         assert!(matches!(
             validate_replay_index_bytes(&bad_entries),
             Err(ReplayIndexCodecError::EntriesCrcMismatch { .. })
         ));
 
         let mut bad_activity = bytes.clone();
-        let last = bad_activity.len() - 1;
-        bad_activity[last] ^= 0x01;
+        let last = bad_activity
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("fixture is empty"))?;
+        let activity_byte = bad_activity
+            .get_mut(last)
+            .ok_or_else(|| io::Error::other("activity byte is unavailable"))?;
+        *activity_byte ^= 0x01;
         assert!(matches!(
             validate_replay_index_bytes(&bad_activity),
             Err(ReplayIndexCodecError::ActivityCrcMismatch { .. })
         ));
 
         let mut truncated = bytes.clone();
-        truncated.truncate(truncated.len() - 1);
+        truncated.truncate(truncated.len().saturating_sub(1));
         assert!(matches!(
             validate_replay_index_bytes(&truncated),
             Err(ReplayIndexCodecError::ActivityLengthMismatch { .. })
         ));
 
-        let missing_entries = &bytes[..REPLAY_INDEX_HEADER_BYTES + REPLAY_INDEX_ENTRY_BYTES / 2];
+        let missing_entries = bytes_at(
+            &bytes,
+            0..REPLAY_INDEX_HEADER_BYTES + REPLAY_INDEX_ENTRY_BYTES / 2,
+        )?;
         assert!(matches!(
             validate_replay_index_bytes(missing_entries),
             Err(ReplayIndexCodecError::EntriesLengthMismatch { .. })
@@ -615,10 +713,12 @@ mod tests {
 
         assert_eq!(REPLAY_INDEX_ACTIVITY_BYTES, 4096);
         assert_eq!(REPLAY_INDEX_ACTIVITY_BINS, 256);
+        Ok(())
     }
 
     #[test]
-    fn entry_channel_and_activity_encoders_follow_fixed_layout() {
+    fn entry_channel_and_activity_encoders_follow_fixed_layout(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let entry = ReplayIndexEntry {
             sensor_start_us: 1,
             sensor_end_us: 2,
@@ -635,22 +735,22 @@ mod tests {
         let mut encoded = Vec::new();
         entry.encode_into(&mut encoded);
         assert_eq!(encoded.len(), REPLAY_INDEX_ENTRY_BYTES);
-        assert_eq!(&encoded[0..8], &1_u64.to_le_bytes());
-        assert_eq!(&encoded[8..16], &2_u64.to_le_bytes());
-        assert_eq!(&encoded[16..24], &3_u64.to_le_bytes());
-        assert_eq!(&encoded[24..28], &4_u32.to_le_bytes());
-        assert_eq!(&encoded[28..32], &5_u32.to_le_bytes());
-        assert_eq!(&encoded[32..36], &6_u32.to_le_bytes());
-        assert_eq!(&encoded[36..40], &7_u32.to_le_bytes());
-        assert_eq!(&encoded[40..42], &8_u16.to_le_bytes());
-        assert_eq!(encoded[42], 9);
-        assert_eq!(&encoded[43..47], &10_u32.to_le_bytes());
-        assert_eq!(&encoded[47..51], &11_u32.to_le_bytes());
+        assert_eq!(bytes_at(&encoded, 0..8)?, 1_u64.to_le_bytes().as_slice());
+        assert_eq!(bytes_at(&encoded, 8..16)?, 2_u64.to_le_bytes().as_slice());
+        assert_eq!(bytes_at(&encoded, 16..24)?, 3_u64.to_le_bytes().as_slice());
+        assert_eq!(bytes_at(&encoded, 24..28)?, 4_u32.to_le_bytes().as_slice());
+        assert_eq!(bytes_at(&encoded, 28..32)?, 5_u32.to_le_bytes().as_slice());
+        assert_eq!(bytes_at(&encoded, 32..36)?, 6_u32.to_le_bytes().as_slice());
+        assert_eq!(bytes_at(&encoded, 36..40)?, 7_u32.to_le_bytes().as_slice());
+        assert_eq!(bytes_at(&encoded, 40..42)?, 8_u16.to_le_bytes().as_slice());
+        assert_eq!(encoded.get(42), Some(&9));
+        assert_eq!(bytes_at(&encoded, 43..47)?, 10_u32.to_le_bytes().as_slice());
+        assert_eq!(bytes_at(&encoded, 47..51)?, 11_u32.to_le_bytes().as_slice());
 
         let channel = encode_replay_index_channel(8, 42);
         assert_eq!(channel.len(), 10);
-        assert_eq!(&channel[..2], &8_u16.to_le_bytes());
-        assert_eq!(&channel[2..], &42_u64.to_le_bytes());
+        assert_eq!(bytes_at(&channel, 0..2)?, 8_u16.to_le_bytes().as_slice());
+        assert_eq!(bytes_at(&channel, 2..10)?, 42_u64.to_le_bytes().as_slice());
 
         let mut activity = BTreeMap::new();
         activity.insert(0, (3, 4));
@@ -658,22 +758,25 @@ mod tests {
         let (on, off) = activity_bins(&activity, 0, 1_999_999);
         assert_eq!(on.iter().sum::<u64>(), 8);
         assert_eq!(off.iter().sum::<u64>(), 10);
-        assert!(on[0] > 0);
-        assert!(on[REPLAY_INDEX_ACTIVITY_BINS - 1] > 0);
+        let first_on = on
+            .first()
+            .copied()
+            .ok_or_else(|| io::Error::other("first activity bin is unavailable"))?;
+        let last_on = on
+            .get(REPLAY_INDEX_ACTIVITY_BINS - 1)
+            .copied()
+            .ok_or_else(|| io::Error::other("last activity bin is unavailable"))?;
+        assert!(first_on > 0);
+        assert!(last_on > 0);
         let encoded = encode_replay_index_activity_bins(&activity, 0, 1_999_999);
         assert_eq!(encoded.len(), REPLAY_INDEX_ACTIVITY_BYTES);
-        assert_eq!(
-            u64::from_le_bytes(encoded[0..8].try_into().expect("first activity bin")),
-            on[0]
-        );
+        assert_eq!(u64_at(&encoded, 0)?, first_on);
         let last_start = REPLAY_INDEX_ACTIVITY_BINS * 8;
-        assert_eq!(
-            u64::from_le_bytes(
-                encoded[last_start..last_start + 8]
-                    .try_into()
-                    .expect("first offset activity bin")
-            ),
-            off[0]
-        );
+        let first_off = off
+            .first()
+            .copied()
+            .ok_or_else(|| io::Error::other("first offset activity bin is unavailable"))?;
+        assert_eq!(u64_at(&encoded, last_start)?, first_off);
+        Ok(())
     }
 }

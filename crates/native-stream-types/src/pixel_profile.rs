@@ -355,7 +355,8 @@ impl PixelMaskProfile {
         if slot < whole_entries {
             let word = slot / entries_per_word;
             let shift = (slot % entries_per_word) as u32 * self.code_bits;
-            let code = (mask[word] >> shift) & code_mask(self.code_bits);
+            let word_value = *mask.get(word)?;
+            let code = (word_value >> shift) & code_mask(self.code_bits);
             return Some(code);
         }
         let spare_bits = self.tail_bits_per_word() as usize;
@@ -372,7 +373,8 @@ impl PixelMaskProfile {
                 return None;
             }
             let shift = base_shift + (lane_bit % spare_bits) as u32;
-            code |= ((mask[word] >> shift) & 1) << bit;
+            let word_value = *mask.get(word)?;
+            code |= ((word_value >> shift) & 1) << bit;
         }
         Some(code)
     }
@@ -405,7 +407,15 @@ impl PixelMaskProfile {
         if slot < whole_entries {
             let word = slot / entries_per_word;
             let shift = (slot % entries_per_word) as u32 * self.code_bits;
-            mask[word] |= code << shift;
+            match mask.get_mut(word) {
+                Some(word_value) => *word_value |= code << shift,
+                None => {
+                    return Err(PixelMaskProfileError::MaskWordCount {
+                        expected: self.word_count,
+                        actual: mask.len(),
+                    });
+                }
+            }
             return Ok(());
         }
         let spare_bits = self.tail_bits_per_word() as usize;
@@ -427,7 +437,15 @@ impl PixelMaskProfile {
                 });
             }
             let shift = base_shift + (lane_bit % spare_bits) as u32;
-            mask[word] |= ((code >> bit) & 1) << shift;
+            match mask.get_mut(word) {
+                Some(word_value) => *word_value |= ((code >> bit) & 1) << shift,
+                None => {
+                    return Err(PixelMaskProfileError::MaskWordCount {
+                        expected: self.word_count,
+                        actual: mask.len(),
+                    });
+                }
+            }
         }
         Ok(())
     }

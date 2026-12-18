@@ -1,5 +1,19 @@
-use event_filters::{EventFilterPipeline, FilterCounts, FilterSpec};
-use native_stream_types::{NativeEvent, SensorGeometry};
+use event_filters::{EventFilterPipeline, FilterCounts, FilterError, FilterSpec};
+use native_stream_types::{NativeEvent, SensorGeometry, SensorGeometryError};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReplayFilterError {
+    #[error("replay filter geometry failed: {0}")]
+    Geometry(#[source] SensorGeometryError),
+    #[error("replay filter pipeline failed: {0}")]
+    Pipeline(#[source] FilterError),
+}
+
+impl From<FilterError> for ReplayFilterError {
+    fn from(error: FilterError) -> Self {
+        Self::Pipeline(error)
+    }
+}
 
 pub enum FilterChange {
     Set(Vec<FilterSpec>),
@@ -25,11 +39,11 @@ pub struct FilterState {
 }
 
 impl FilterState {
-    pub fn new(width: u32, height: u32) -> Result<Self, String> {
-        let geometry = SensorGeometry::new(width, height)
-            .map_err(|error| format!("replay filter geometry: {error}"))?;
-        let pipeline = EventFilterPipeline::new(geometry.width(), geometry.height(), Vec::new())
-            .map_err(|error| format!("replay filter pipeline: {error}"))?;
+    pub fn new(width: u32, height: u32) -> Result<Self, ReplayFilterError> {
+        let geometry = SensorGeometry::new(width, height).map_err(ReplayFilterError::Geometry)?;
+        let pipeline =
+            EventFilterPipeline::new(geometry.width(), geometry.height(), Vec::new())
+                .map_err(ReplayFilterError::Pipeline)?;
         Ok(Self {
             geometry,
             status: FilterStatus::Active {
@@ -40,7 +54,7 @@ impl FilterState {
         })
     }
 
-    pub fn prepare(&self, change: FilterChange) -> Result<Self, String> {
+    pub fn prepare(&self, change: FilterChange) -> Result<Self, ReplayFilterError> {
         let (filters, bypassed) = match change {
             FilterChange::Set(filters) => (filters, false),
             FilterChange::Bypass(bypassed) => (self.filters().to_vec(), bypassed),
@@ -68,13 +82,13 @@ impl FilterState {
         })
     }
 
-    pub fn set_filters(&mut self, filters: Vec<FilterSpec>) -> Result<(), String> {
+    pub fn set_filters(&mut self, filters: Vec<FilterSpec>) -> Result<(), ReplayFilterError> {
         let prepared = self.prepare(FilterChange::Set(filters))?;
         *self = prepared;
         Ok(())
     }
 
-    pub fn set_bypass(&mut self, bypassed: bool) -> Result<(), String> {
+    pub fn set_bypass(&mut self, bypassed: bool) -> Result<(), ReplayFilterError> {
         let prepared = self.prepare(FilterChange::Bypass(bypassed))?;
         *self = prepared;
         Ok(())
@@ -88,7 +102,11 @@ impl FilterState {
         }
     }
 
-    pub fn apply(&mut self, events: &mut Vec<NativeEvent>, generation: u64) -> Result<(), String> {
+    pub fn apply(
+        &mut self,
+        events: &mut Vec<NativeEvent>,
+        generation: u64,
+    ) -> Result<(), ReplayFilterError> {
         match &mut self.status {
             FilterStatus::Active {
                 pipeline, counts, ..
@@ -98,7 +116,9 @@ impl FilterState {
                 Ok(())
             }
             FilterStatus::Bypassed { pipeline, .. } => {
-                pipeline.apply(events, generation, false)?;
+                pipeline
+                    .apply(events, generation, false)
+                    .map_err(ReplayFilterError::from)?;
                 Ok(())
             }
         }

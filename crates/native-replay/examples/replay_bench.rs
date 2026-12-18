@@ -134,8 +134,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
     }
     seek_latencies.sort_by(f64::total_cmp);
-    let p50 = percentile(&seek_latencies, 50.0);
-    let p95 = percentile(&seek_latencies, 95.0);
+    let p50 = percentile(&seek_latencies, 50.0)?;
+    let p95 = percentile(&seek_latencies, 95.0)?;
     let sequential_seconds = sequential_elapsed.as_secs_f64();
     let sequential_events_per_second = if sequential_seconds > 0.0 {
         event_count as f64 / sequential_seconds
@@ -217,7 +217,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     );
     println!("}}");
     if temporary_fixture && let Some(path) = fixture_path.as_deref() {
-        let _ = fs::remove_file(path);
+        fs::remove_file(path)?;
     }
     Ok(())
 }
@@ -291,12 +291,15 @@ fn temporary_path() -> PathBuf {
     ))
 }
 
-fn percentile(values: &[f64], percentile: f64) -> f64 {
+fn percentile(values: &[f64], percentile: f64) -> Result<f64, &'static str> {
     if values.is_empty() {
-        return 0.0;
+        return Ok(0.0);
     }
     let rank = ((percentile / 100.0) * values.len() as f64).ceil() as usize;
-    values[rank.saturating_sub(1).min(values.len() - 1)]
+    let index = rank
+        .saturating_sub(1)
+        .min(values.len().saturating_sub(1));
+    values.get(index).copied().ok_or("percentile index is out of range")
 }
 
 fn json_string(text: &str) -> String {

@@ -52,10 +52,16 @@ pub fn read_piezo_samples_with_options(
                     reader.notify_read(0);
                     break;
                 }
-                reader
-                    .insert(take)
-                    .copy_from_slice(&bytes[cursor..cursor + take]);
-                cursor += take;
+                let end = cursor.checked_add(take).ok_or_else(|| {
+                    NativeReplayError::InvalidSource("piezo read cursor overflows".to_owned())
+                })?;
+                let chunk = bytes.get(cursor..end).ok_or_else(|| {
+                    NativeReplayError::InvalidSource(
+                        "piezo read chunk is outside the source".to_owned(),
+                    )
+                })?;
+                reader.insert(take).copy_from_slice(chunk);
+                cursor = end;
                 reader.notify_read(take);
             }
             LinearReadEvent::Record { data, opcode } => match parse_record(opcode, data)? {
@@ -141,43 +147,40 @@ mod tests {
 
     use super::*;
 
-    fn write_piezo_fixture(path: &Path, samples: Vec<PiezoSample>) {
+    fn write_piezo_fixture(
+        path: &Path,
+        samples: Vec<PiezoSample>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(path)
-            .expect("create piezo fixture");
-        let mut writer = Writer::new(std::io::BufWriter::new(file)).expect("mcap writer");
-        let schema = writer
-            .add_schema(PIEZO_SCHEMA_NAME, "speckle-bin-v1", PIEZO_SCHEMA)
-            .expect("piezo schema");
-        let channel = writer
-            .add_channel(schema, PIEZO_TOPIC, "speckle-bin-v1", &BTreeMap::new())
-            .expect("piezo channel");
-        writer
-            .write_metadata(&Metadata {
-                name: "bench".to_owned(),
-                metadata: BTreeMap::from([("schema_version".to_owned(), "1".to_owned())]),
-            })
-            .expect("metadata");
-        let payload = encode_piezo_batch(&PiezoBatch { samples }).expect("encode piezo");
-        writer
-            .write_to_known_channel(
-                &MessageHeader {
-                    channel_id: channel,
-                    sequence: 0,
-                    log_time: 1_000,
-                    publish_time: 1_000,
-                },
-                &payload,
-            )
-            .expect("write piezo");
-        writer.finish().expect("finish piezo fixture");
+            .open(path)?;
+        let mut writer = Writer::new(std::io::BufWriter::new(file))?;
+        let schema = writer.add_schema(PIEZO_SCHEMA_NAME, "speckle-bin-v1", PIEZO_SCHEMA)?;
+        let channel =
+            writer.add_channel(schema, PIEZO_TOPIC, "speckle-bin-v1", &BTreeMap::new())?;
+        writer.write_metadata(&Metadata {
+            name: "bench".to_owned(),
+            metadata: BTreeMap::from([("schema_version".to_owned(), "1".to_owned())]),
+        })?;
+        let payload = encode_piezo_batch(&PiezoBatch { samples })?;
+        writer.write_to_known_channel(
+            &MessageHeader {
+                channel_id: channel,
+                sequence: 0,
+                log_time: 1_000,
+                publish_time: 1_000,
+            },
+            &payload,
+        )?;
+        writer.finish()?;
+        Ok(())
     }
 
     #[test]
-    fn piezo_scan_rejects_limit_plus_one_and_accepts_exact_limit() {
-        let directory = tempfile::tempdir().expect("tempdir");
+    fn piezo_scan_rejects_limit_plus_one_and_accepts_exact_limit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
         let path = directory.path().join("piezo-limit.mcap");
         write_piezo_fixture(
             &path,
@@ -193,18 +196,25 @@ mod tests {
                     host_mono_ns: 9_000_120_000,
                 },
             ],
-        );
-        assert_eq!(
-            read_piezo_samples_with_limit(&path, 2)
-                .expect("exact limit")
-                .len(),
-            2
-        );
-        let error = read_piezo_samples_with_limit(&path, 1).expect_err("limit plus one");
-        assert!(
-            matches!(error, NativeReplayError::LimitExceeded(_)),
-            "{error}"
-        );
+        )?;
+        let samples = read_piezo_samples_with_limit(&path, 2)?;
+        assert_eq!(samples.len(), 2);
+        let error = match read_piezo_samples_with_limit(&path, 1) {
+            Ok(_) => return Err(std::io::Error::other("limit plus one must be rejected").into()),
+            Err(error) => error,
+        };
+        match error {
+            NativeReplayError::LimitExceeded(message) => {
+                assert!(message.contains("piezo replay exceeds 1 samples"));
+            }
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "unexpected piezo replay error: {other}"
+                ))
+                .into());
+            }
+        }
+        Ok(())
     }
 
     fn read_piezo_samples_with_limit(

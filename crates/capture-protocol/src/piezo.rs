@@ -18,7 +18,7 @@ pub fn decode_piezo_batch(batch: wire::PiezoBatch<'_>) -> Result<PiezoBatch, Pro
             host_mono_ns: sample.host_mono_ns(),
         })
         .collect::<Vec<_>>();
-    MonotonicPiezoSamples::new(&decoded).map_err(|_| ProtocolError::InvalidPiezoBatch)?;
+    MonotonicPiezoSamples::new(&decoded).map_err(ProtocolError::PiezoCodec)?;
     Ok(PiezoBatch { samples: decoded })
 }
 
@@ -27,7 +27,7 @@ pub fn encode_piezo_batch(batch: &PiezoBatch) -> Result<Vec<u8>, ProtocolError> 
         return Err(ProtocolError::InvalidPiezoBatch);
     }
     let validated =
-        MonotonicPiezoSamples::new(&batch.samples).map_err(|_| ProtocolError::InvalidPiezoBatch)?;
+        MonotonicPiezoSamples::new(&batch.samples).map_err(ProtocolError::PiezoCodec)?;
     let mut builder = FlatBufferBuilder::new();
     let samples = validated
         .as_slice()

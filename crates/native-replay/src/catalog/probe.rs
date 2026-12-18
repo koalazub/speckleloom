@@ -64,9 +64,14 @@ pub(super) fn probe_sensor_bounds(
     } else {
         let mut last = None;
         for ordinal in (first_ordinal + 1..chunks.len()).rev() {
+            let Some(chunk) = chunks.get(ordinal) else {
+                return Err(NativeReplayError::InvalidSource(
+                    "replay chunk ordinal is out of range".to_owned(),
+                ));
+            };
             let probed = probe_chunk(
                 bytes,
-                &chunks[ordinal],
+                chunk,
                 ordinal,
                 geometry,
                 event_channel_id,
@@ -74,8 +79,7 @@ pub(super) fn probe_sensor_bounds(
                 signatures,
             )?;
             chunks_decoded += 1;
-            bytes_decompressed =
-                bytes_decompressed.saturating_add(chunks[ordinal].uncompressed_size);
+            bytes_decompressed = bytes_decompressed.saturating_add(chunk.uncompressed_size);
             if let Some(sensor) = probed {
                 last = Some(sensor);
                 break;
