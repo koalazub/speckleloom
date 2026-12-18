@@ -159,6 +159,7 @@ impl std::error::Error for SimulationCause {
             Self::Protocol(error) => Some(error),
             Self::RecordingConfiguration(error) => Some(error),
             Self::Recording(error) => Some(error),
+            Self::RecordingStorage(error) => Some(error),
             Self::HotPixelGeometry(error) => Some(error),
             Self::SensorGeometry(error) => Some(error),
             Self::Path(error) => Some(error),
@@ -171,7 +172,6 @@ impl std::error::Error for SimulationCause {
             Self::Acquisition(error) => Some(error),
             Self::CameraReopen(_)
             | Self::RecordingStart(_)
-            | Self::RecordingStorage(_)
             | Self::LedgerViolation(_) => None,
         }
     }
@@ -1244,6 +1244,24 @@ mod tests {
     use crate::plan::{FaultSpec, PlanError, PlanField, ScenarioId, ScenarioPlan, TraceLimits};
     use crate::rng::SimSeed;
     use crate::trace::{BuildRevision, TraceEventKind, TraceRecord};
+    use native_acquisition::{
+        RecordingStorageError, RecordingStorageFailure, RecordingStorageOperation,
+        RecordingStorageSourceError,
+    };
+    use std::fmt;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct StorageLeaf {
+        code: u32,
+    }
+
+    impl fmt::Display for StorageLeaf {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "storage leaf {}", self.code)
+        }
+    }
+
+    impl std::error::Error for StorageLeaf {}
 
     fn default_plan() -> ScenarioPlan {
         ScenarioPlan::default_for(ScenarioId::ProtocolPipeline)
@@ -1271,6 +1289,42 @@ mod tests {
         }
         if !error.to_string().contains("simulation invariant 4") {
             return Err(format!("missing invariant context: {error}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn simulation_cause_delegates_typed_recording_storage_source() -> Result<(), String> {
+        let leaf = StorageLeaf { code: 17 };
+        let storage_error = RecordingStorageError::new(
+            RecordingStorageOperation::RemovePiezoSpool,
+            RecordingStorageFailure::Finalization {
+                source: RecordingStorageSourceError::new(leaf.clone()),
+            },
+        );
+        let cause = SimulationCause::RecordingStorage(storage_error.clone());
+        let cause_source = std::error::Error::source(&cause)
+            .ok_or_else(|| "recording storage source missing".to_owned())?;
+        let typed = cause_source
+            .downcast_ref::<RecordingStorageError>()
+            .ok_or_else(|| format!("unexpected cause source: {cause_source:?}"))?;
+        if typed != &storage_error {
+            return Err("recording storage source mismatch".to_owned());
+        }
+        let failure = std::error::Error::source(typed)
+            .and_then(|source| source.downcast_ref::<RecordingStorageFailure>())
+            .ok_or_else(|| "recording storage failure source missing".to_owned())?;
+        if !matches!(failure, RecordingStorageFailure::Finalization { .. }) {
+            return Err(format!("unexpected failure source: {failure:?}"));
+        }
+        let wrapper = std::error::Error::source(failure)
+            .and_then(|source| source.downcast_ref::<RecordingStorageSourceError>())
+            .ok_or_else(|| "recording storage leaf wrapper missing".to_owned())?;
+        let leaf_source = std::error::Error::source(wrapper)
+            .and_then(|source| source.downcast_ref::<StorageLeaf>())
+            .ok_or_else(|| "recording storage leaf source missing".to_owned())?;
+        if leaf_source != &leaf {
+            return Err(format!("unexpected storage leaf source: {leaf_source:?}"));
         }
         Ok(())
     }
