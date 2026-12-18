@@ -43,10 +43,12 @@ mod tests {
 
     fn runtime_state() -> AppState {
         let mut state = AppState::default();
-        assert!(state
-            .plots
-            .timeline
-            .set_bounds(SensorBounds::new(0, 1_000_000).expect("bounds")));
+        assert!(
+            state
+                .plots
+                .timeline
+                .set_bounds(SensorBounds::new(0, 1_000_000).expect("bounds"))
+        );
         state
     }
 

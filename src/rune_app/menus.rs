@@ -420,7 +420,10 @@ pub enum MenuSyncError {
 impl fmt::Debug for MenuSyncError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidShortcut { accelerator, source } => formatter
+            Self::InvalidShortcut {
+                accelerator,
+                source,
+            } => formatter
                 .debug_struct("InvalidShortcut")
                 .field("accelerator", accelerator)
                 .field("source", source)
@@ -433,7 +436,10 @@ impl fmt::Debug for MenuSyncError {
 impl fmt::Display for MenuSyncError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidShortcut { accelerator, source } => {
+            Self::InvalidShortcut {
+                accelerator,
+                source,
+            } => {
                 write!(formatter, "invalid menu shortcut {accelerator}: {source}")
             }
             Self::Native(error) => write!(formatter, "{error}"),
@@ -551,7 +557,10 @@ pub fn menu_items(state: &MenuState) -> Result<Vec<MenuItem<AppState>>, MenuSync
     items.push(build_action(state, MenuCommand::OpenOutputFolder)?);
     items.push(separator(MenuSection::File));
     items.push(build_action(state, MenuCommand::OpenRecordingContext)?);
-    items.push(build_action(state, MenuCommand::InspectRecordingProvenance)?);
+    items.push(build_action(
+        state,
+        MenuCommand::InspectRecordingProvenance,
+    )?);
     items.push(separator(MenuSection::File));
     items.push(build_action(state, MenuCommand::CloseWindow)?);
     items.push(build_action(state, MenuCommand::CopyDiagnostics)?);
@@ -576,16 +585,17 @@ pub fn menu_items(state: &MenuState) -> Result<Vec<MenuItem<AppState>>, MenuSync
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MenuCommand, MenuState, PreviewToggle, RerunAvailability, WindowMode, menu_items,
-    };
+    use super::{MenuCommand, MenuState, PreviewToggle, RerunAvailability, WindowMode, menu_items};
     use crate::rune_app::menus::RecentRecording;
     use crate::rune_app::state::AppState;
     use rune::{MenuItem, Shortcut};
     use std::collections::HashSet;
     use std::path::PathBuf;
 
-    fn item<'a>(items: &'a [MenuItem<AppState>], id: &str) -> Result<&'a MenuItem<AppState>, String> {
+    fn item<'a>(
+        items: &'a [MenuItem<AppState>],
+        id: &str,
+    ) -> Result<&'a MenuItem<AppState>, String> {
         items
             .iter()
             .find(|item| item.item_id() == id)
@@ -613,10 +623,22 @@ mod tests {
         assert_eq!(settings.title(), "Settings…");
         assert_eq!(settings.location(), &rune::MenuLocation::App);
         let open = item(&items, MenuCommand::OpenRecording.id())?;
-        assert_eq!(open.location(), &rune::MenuLocation::Named("File".to_owned()));
-        assert_eq!(item(&items, MenuCommand::CopyDiagnostics.id())?.location(), &rune::MenuLocation::Named("Edit".to_owned()));
-        assert_eq!(item(&items, MenuCommand::TogglePreview.id())?.location(), &rune::MenuLocation::Named("View".to_owned()));
-        assert_eq!(item(&items, MenuCommand::MinimizeWindow.id())?.location(), &rune::MenuLocation::Named("Window".to_owned()));
+        assert_eq!(
+            open.location(),
+            &rune::MenuLocation::Named("File".to_owned())
+        );
+        assert_eq!(
+            item(&items, MenuCommand::CopyDiagnostics.id())?.location(),
+            &rune::MenuLocation::Named("Edit".to_owned())
+        );
+        assert_eq!(
+            item(&items, MenuCommand::TogglePreview.id())?.location(),
+            &rune::MenuLocation::Named("View".to_owned())
+        );
+        assert_eq!(
+            item(&items, MenuCommand::MinimizeWindow.id())?.location(),
+            &rune::MenuLocation::Named("Window".to_owned())
+        );
         Ok(())
     }
 
@@ -710,7 +732,9 @@ mod tests {
         let items = menu_items(&state)?;
         let recent = item(&items, "dock.recent")?;
         assert_eq!(recent.location(), &rune::MenuLocation::Dock);
-        let children = recent.children().ok_or("recent dock entry is not a submenu")?;
+        let children = recent
+            .children()
+            .ok_or("recent dock entry is not a submenu")?;
         assert_eq!(children.len(), 1);
         let first = children.first().ok_or("missing recent dock child")?;
         assert_eq!(first.title(), "trial.mcap");

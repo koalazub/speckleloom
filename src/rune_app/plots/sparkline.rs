@@ -337,7 +337,11 @@ fn paint_quantile_band(
         shape = push_rect(
             shape,
             x,
-            clamp_f32(band_top, plot.top, (plot.bottom() - band_height).max(plot.top)),
+            clamp_f32(
+                band_top,
+                plot.top,
+                (plot.bottom() - band_height).max(plot.top),
+            ),
             column_width,
             band_height.min(plot.height),
             accent.alpha(0.18),
@@ -362,14 +366,7 @@ fn paint_quantile_band(
             plot.top,
             (plot.bottom() - median_height).max(plot.top),
         );
-        shape = push_rect(
-            shape,
-            x,
-            median_top,
-            column_width,
-            median_height,
-            accent,
-        );
+        shape = push_rect(shape, x, median_top, column_width, median_height, accent);
     }
     shape
 }
@@ -417,8 +414,7 @@ pub fn sparkline_view(
     } else {
         let empty_key = format!("{key}-empty");
         surface.child(
-            el()
-                .key(empty_key)
+            el().key(empty_key)
                 .w_full()
                 .h(height)
                 .center()
@@ -429,8 +425,8 @@ pub fn sparkline_view(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::style::assert_shape_finite_bounded;
+    use super::*;
 
     #[test]
     fn stacked_and_quantile_scales_normalize_and_handle_empty_inputs() {
@@ -450,11 +446,13 @@ mod tests {
         assert_eq!(scale.fractions(buckets[0]), (0.6, 0.4));
         assert_eq!(scale.fractions(buckets[1]), (0.2, 0.1));
         assert!(StackedSparklineScale::measure(&[]).is_empty());
-        assert!(StackedSparklineScale::measure(&[StackedSparklineBucket {
-            positive: 0,
-            negative: 0,
-        }])
-        .is_empty());
+        assert!(
+            StackedSparklineScale::measure(&[StackedSparklineBucket {
+                positive: 0,
+                negative: 0,
+            }])
+            .is_empty()
+        );
         let quantile = [
             QuantileBandBucket {
                 min: 10.0,
@@ -509,7 +507,12 @@ mod tests {
         assert!(state.set_stacked(&buckets));
         assert_eq!(state.data().stacked.len(), MAX_PLOT_BUCKETS);
         assert_eq!(
-            state.data().stacked.first().expect("first retained").positive,
+            state
+                .data()
+                .stacked
+                .first()
+                .expect("first retained")
+                .positive,
             44
         );
         assert_eq!(

@@ -1,14 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
-use rune::{
-    AppHandle, Cx, El, MenuError, QuitReason, SharedWindowSpec, Tx, WindowHandle,
-};
+use rune::{AppHandle, Cx, El, MenuError, QuitReason, SharedWindowSpec, Tx, WindowHandle};
 
 use crate::rune_app::{
     about, device_controls,
     dialogs::{DialogError, DialogPurpose},
-    menus::{self, MenuState, MenuSyncError, RecentRecording, MAX_RECENT_RECORDINGS},
+    menus::{self, MAX_RECENT_RECORDINGS, MenuState, MenuSyncError, RecentRecording},
     platform, recording_context, settings,
     state::AppState,
 };
@@ -98,7 +96,9 @@ impl WindowSlot {
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|slot| slot.key().as_str() == key)
+        Self::ALL
+            .into_iter()
+            .find(|slot| slot.key().as_str() == key)
     }
 }
 
@@ -130,16 +130,11 @@ pub fn shared_window_spec(slot: WindowSlot) -> Option<SharedWindowSpec<AppState>
         WindowSlot::About => about::view,
     };
     let surface = surface_spec(slot);
-    let mut spec = SharedWindowSpec::new(
-        surface.key.as_str(),
-        surface.title,
-        surface.size,
-        view,
-    )
-    .keep_running()
-    .poll(AppState::poll)
-    .on_key(AppState::on_key)
-    .on_close(on_secondary_closed);
+    let mut spec = SharedWindowSpec::new(surface.key.as_str(), surface.title, surface.size, view)
+        .keep_running()
+        .poll(AppState::poll)
+        .on_key(AppState::on_key)
+        .on_close(on_secondary_closed);
     if let Some(min_size) = surface.min_size {
         spec = spec.min_size(min_size);
     }
@@ -396,8 +391,14 @@ pub enum CloseGateAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseGateError {
-    StaleGeneration { expected: u64, received: u64 },
-    InvalidTransition { phase: CloseGatePhase, action: CloseGateAction },
+    StaleGeneration {
+        expected: u64,
+        received: u64,
+    },
+    InvalidTransition {
+        phase: CloseGatePhase,
+        action: CloseGateAction,
+    },
 }
 
 impl std::fmt::Display for CloseGateError {
@@ -506,8 +507,10 @@ impl CloseQuitGate {
 
     pub fn set_recording_phase(&mut self, phase: RecordingGatePhase) {
         self.recording = phase;
-        if matches!(self.phase, CloseGatePhase::Record | CloseGatePhase::Starting)
-            && phase == RecordingGatePhase::Stopping
+        if matches!(
+            self.phase,
+            CloseGatePhase::Record | CloseGatePhase::Starting
+        ) && phase == RecordingGatePhase::Stopping
         {
             self.phase = CloseGatePhase::Stopping;
         }
@@ -566,9 +569,7 @@ impl CloseQuitGate {
 
     pub fn begin_cleanup(&mut self, now: f64) -> Result<u64, CloseGateError> {
         match self.phase {
-            CloseGatePhase::Record
-            | CloseGatePhase::Starting
-            | CloseGatePhase::Stopping => {
+            CloseGatePhase::Record | CloseGatePhase::Starting | CloseGatePhase::Stopping => {
                 self.bump_generation();
                 self.phase = CloseGatePhase::CleaningUp;
                 self.deadline = Some(now + CLEANUP_DEADLINE_SECS);
@@ -582,10 +583,7 @@ impl CloseQuitGate {
         }
     }
 
-    pub fn complete_cleanup(
-        &mut self,
-        generation: u64,
-    ) -> Result<CloseGatePhase, CloseGateError> {
+    pub fn complete_cleanup(&mut self, generation: u64) -> Result<CloseGatePhase, CloseGateError> {
         if generation != self.generation {
             return Err(CloseGateError::StaleGeneration {
                 expected: self.generation,
@@ -763,9 +761,7 @@ impl WindowsState {
         !matches!(self.gate.recording_phase(), RecordingGatePhase::Idle)
             || matches!(
                 self.gate.phase(),
-                CloseGatePhase::Starting
-                    | CloseGatePhase::Stopping
-                    | CloseGatePhase::CleaningUp
+                CloseGatePhase::Starting | CloseGatePhase::Stopping | CloseGatePhase::CleaningUp
             )
     }
 
@@ -1096,7 +1092,12 @@ mod tests {
     #[test]
     fn shared_specs_only_build_for_secondary_slots() {
         assert!(shared_window_spec(WindowSlot::Primary).is_none());
-        for slot in [WindowSlot::Settings, WindowSlot::CameraControls, WindowSlot::RecordingContext, WindowSlot::About] {
+        for slot in [
+            WindowSlot::Settings,
+            WindowSlot::CameraControls,
+            WindowSlot::RecordingContext,
+            WindowSlot::About,
+        ] {
             let spec = shared_window_spec(slot);
             assert!(spec.is_some());
             if let Some(spec) = spec {
@@ -1228,13 +1229,13 @@ mod tests {
     fn cleanup_failure_rejects_until_retry_and_cancel_clears_intent() {
         let mut gate = CloseQuitGate::default();
         gate.set_recording_phase(RecordingGatePhase::Recording);
-        assert!(gate.request_close(2.0, CloseIntent::CloseWindow).is_deferred());
+        assert!(
+            gate.request_close(2.0, CloseIntent::CloseWindow)
+                .is_deferred()
+        );
         let generation = gate.begin_cleanup(2.5);
         assert_eq!(generation, Ok(2));
-        assert_eq!(
-            gate.reject_cleanup(2, GateRejection::CleanupFailed),
-            Ok(())
-        );
+        assert_eq!(gate.reject_cleanup(2, GateRejection::CleanupFailed), Ok(()));
         assert_eq!(gate.phase(), CloseGatePhase::Rejected);
         assert_eq!(gate.rejection(), Some(GateRejection::CleanupFailed));
         assert_eq!(gate.retry(), Ok(()));
@@ -1256,7 +1257,8 @@ mod tests {
     }
 
     #[test]
-    fn dropped_and_opened_files_route_into_bounded_commands() -> Result<(), Box<dyn std::error::Error>> {
+    fn dropped_and_opened_files_route_into_bounded_commands()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut state = WindowsState::default();
         state.set_file_drag_active(true);
         state.route_dropped_files(&[PathBuf::from("/tmp/a.mcap")])?;
@@ -1308,14 +1310,23 @@ mod tests {
         }
         assert_eq!(state.menu.recent_recordings.len(), MAX_RECENT_RECORDINGS);
         assert_eq!(
-            state.menu.recent_recordings.first().map(|entry| entry.label.clone()),
+            state
+                .menu
+                .recent_recordings
+                .first()
+                .map(|entry| entry.label.clone()),
             Some(format!("trial-{}.mcap", MAX_RECENT_RECORDINGS + 2))
         );
         let newest_path = PathBuf::from("/tmp/trial-6.mcap");
         state.remember_recent_recording(newest_path.clone());
         let first = state.menu.recent_recordings.first();
         assert_eq!(first.map(|entry| entry.path.clone()), Some(newest_path));
-        let repeated = state.menu.recent_recordings.iter().filter(|entry| entry.path == PathBuf::from("/tmp/trial-6.mcap")).count();
+        let repeated = state
+            .menu
+            .recent_recordings
+            .iter()
+            .filter(|entry| entry.path == PathBuf::from("/tmp/trial-6.mcap"))
+            .count();
         assert_eq!(repeated, 1);
     }
 
@@ -1355,9 +1366,11 @@ mod tests {
         state.note_clipboard_result(Ok(()));
         assert!(state.clipboard_failure().is_none());
         state.note_clipboard_result(Err(rune::CopyError::Superseded));
-        assert!(state
-            .clipboard_failure()
-            .is_some_and(|failure| matches!(failure, super::ClipboardFailure::Superseded)));
+        assert!(
+            state
+                .clipboard_failure()
+                .is_some_and(|failure| matches!(failure, super::ClipboardFailure::Superseded))
+        );
         state.note_clipboard_result(Err(rune::CopyError::Failed("denied".to_owned())));
         assert_eq!(
             state.clipboard_failure(),

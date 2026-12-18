@@ -94,8 +94,14 @@ mod tests {
 
     #[test]
     fn seconds_parsing_clamps_bounds_and_preserves_parse_source() {
-        assert_eq!(parse_seconds_us("1.5", 2_000_000).expect("seconds"), 1_500_000);
-        assert_eq!(parse_seconds_us("2", 2_000_000).expect("max bounds"), 2_000_000);
+        assert_eq!(
+            parse_seconds_us("1.5", 2_000_000).expect("seconds"),
+            1_500_000
+        );
+        assert_eq!(
+            parse_seconds_us("2", 2_000_000).expect("max bounds"),
+            2_000_000
+        );
         assert!(matches!(
             parse_seconds_us("", 100).expect_err("empty"),
             PlotError::EmptyTimecode

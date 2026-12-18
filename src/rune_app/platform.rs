@@ -5,11 +5,7 @@ use rune::{
     WindowHandle,
 };
 
-use crate::rune_app::{
-    menus::RecentRecording,
-    state::AppState,
-    windows::AppCommand,
-};
+use crate::rune_app::{menus::RecentRecording, state::AppState, windows::AppCommand};
 
 pub const DEFAULT_LOGICAL_DISPLAY_SIZE: (f32, f32) = (1280.0, 800.0);
 
@@ -284,8 +280,14 @@ mod tests {
 
     #[test]
     fn taskbar_progress_reflects_recording_and_failure() {
-        assert_eq!(recording_taskbar(true, false), Taskbar::new().progress(TaskbarProgress::Busy));
-        assert_eq!(recording_taskbar(false, true), Taskbar::new().progress(TaskbarProgress::Error));
+        assert_eq!(
+            recording_taskbar(true, false),
+            Taskbar::new().progress(TaskbarProgress::Busy)
+        );
+        assert_eq!(
+            recording_taskbar(false, true),
+            Taskbar::new().progress(TaskbarProgress::Error)
+        );
         assert_eq!(recording_taskbar(false, false), Taskbar::new());
     }
 

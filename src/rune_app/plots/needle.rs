@@ -13,11 +13,11 @@ use super::math::{
 };
 use super::needle_math::{
     AppliedWaveform, CalibrationDirection, CalibrationDomain, CalibrationPoint,
-    DEFAULT_PREVIEW_WINDOW_S, LVDT_HISTORY_CAPACITY, LvdtObservation, LvdtTrace,
+    DEFAULT_PREVIEW_WINDOW_S, LVDT_HISTORY_CAPACITY, LimitProximity, LvdtObservation, LvdtTrace,
     MAX_PREVIEW_WINDOW_S, MIN_CALIBRATION_SEPARATION_MM, MIN_PREVIEW_WINDOW_S, MechanicsGeometry,
     NeedleCalibration, NeedleMotion, NeedleSoftLimits, NeedleTravelRange, StrokeEnvelope,
-    TARGET_NUDGE_STEP_MM, LimitProximity, calibration_direction_for_positions,
-    calibration_from_points, limit_color, limit_proximity, needle_position_mm, resolve_motion,
+    TARGET_NUDGE_STEP_MM, calibration_direction_for_positions, calibration_from_points,
+    limit_color, limit_proximity, needle_position_mm, resolve_motion,
 };
 use super::style::{
     HAIRLINE_REM, NEEDLE_BALL_MIN_RADIUS_REM, NEEDLE_BAND_INSET_REM, NEEDLE_BAND_RADIUS_REM,
@@ -26,13 +26,13 @@ use super::style::{
     NEEDLE_CALIBRATION_GRAPH_HEIGHT_REM, NEEDLE_CALIBRATION_HANDLE_SIZE_REM,
     NEEDLE_CALIBRATION_LIMIT_DASH_GAP_REM, NEEDLE_CALIBRATION_LIMIT_DASH_REM,
     NEEDLE_CALIBRATION_LIVE_DASH_GAP_REM, NEEDLE_CALIBRATION_LIVE_DASH_REM,
-    NEEDLE_CALIBRATION_POINT_RADIUS_REM, NEEDLE_CANVAS_HEIGHT_REM, NEEDLE_CURRENT_VALUE_DASH_GAP_REM,
-    NEEDLE_CURRENT_VALUE_DASH_REM, NEEDLE_DOT_RADIUS_REM, NEEDLE_FINE_STROKE_WIDTH_REM,
-    NEEDLE_GRID_LINE_WIDTH_REM, NEEDLE_HANDLE_DOT_MIN_RADIUS_REM, NEEDLE_HANDLE_MIN_HEIGHT_REM,
-    NEEDLE_HANDLE_WIDTH_REM, NEEDLE_LIVE_DOT_RADIUS_REM, NEEDLE_LIVE_MARKER_INSET_REM,
-    NEEDLE_MARKER_MIN_RADIUS_REM, NEEDLE_MEMBRANE_STROKE_WIDTH_REM, NEEDLE_MEMBRANE_WOBBLE_REM,
-    NEEDLE_PLAYHEAD_DASH_GAP_REM, NEEDLE_PLAYHEAD_DASH_REM, NEEDLE_PLOT_PAD_REM,
-    NEEDLE_RAIL_DASH_GAP_REM, NEEDLE_RAIL_DASH_REM, NEEDLE_SHAFT_OVERLAP_REM,
+    NEEDLE_CALIBRATION_POINT_RADIUS_REM, NEEDLE_CANVAS_HEIGHT_REM,
+    NEEDLE_CURRENT_VALUE_DASH_GAP_REM, NEEDLE_CURRENT_VALUE_DASH_REM, NEEDLE_DOT_RADIUS_REM,
+    NEEDLE_FINE_STROKE_WIDTH_REM, NEEDLE_GRID_LINE_WIDTH_REM, NEEDLE_HANDLE_DOT_MIN_RADIUS_REM,
+    NEEDLE_HANDLE_MIN_HEIGHT_REM, NEEDLE_HANDLE_WIDTH_REM, NEEDLE_LIVE_DOT_RADIUS_REM,
+    NEEDLE_LIVE_MARKER_INSET_REM, NEEDLE_MARKER_MIN_RADIUS_REM, NEEDLE_MEMBRANE_STROKE_WIDTH_REM,
+    NEEDLE_MEMBRANE_WOBBLE_REM, NEEDLE_PLAYHEAD_DASH_GAP_REM, NEEDLE_PLAYHEAD_DASH_REM,
+    NEEDLE_PLOT_PAD_REM, NEEDLE_RAIL_DASH_GAP_REM, NEEDLE_RAIL_DASH_REM, NEEDLE_SHAFT_OVERLAP_REM,
     NEEDLE_STROKE_WIDTH_REM, NEEDLE_THRESHOLD_DASH_GAP_REM, NEEDLE_THRESHOLD_DASH_REM,
     NEEDLE_TRACE_END_RADIUS_REM, NEEDLE_WAVEFORM_HEIGHT_REM, NEEDLE_ZERO_LINE_DASH_GAP_REM,
     NEEDLE_ZERO_LINE_DASH_REM, push_dashed_horizontal, push_dashed_vertical, push_disc, push_line,
@@ -78,12 +78,20 @@ impl NeedleGesture {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NeedleAction {
     SyncRange(NeedleTravelRange),
-    SetTargetMm { mm: f64 },
-    BeginTargetDrag { axis_fraction: f64 },
-    UpdateTargetDrag { axis_fraction: f64 },
+    SetTargetMm {
+        mm: f64,
+    },
+    BeginTargetDrag {
+        axis_fraction: f64,
+    },
+    UpdateTargetDrag {
+        axis_fraction: f64,
+    },
     FinishTargetDrag,
     CancelGesture,
-    NudgeTarget { delta_mm: f64 },
+    NudgeTarget {
+        delta_mm: f64,
+    },
     BeginCalibrationDrag {
         slot: CaptureSlot,
         x: f32,
@@ -263,12 +271,12 @@ impl NeedlePlotState {
         } else {
             0.0
         };
-        let new_gesture = if !new_range.calibrated && matches!(self.gesture, NeedleGesture::TargetDrag)
-        {
-            NeedleGesture::Idle
-        } else {
-            self.gesture
-        };
+        let new_gesture =
+            if !new_range.calibrated && matches!(self.gesture, NeedleGesture::TargetDrag) {
+                NeedleGesture::Idle
+            } else {
+                self.gesture
+            };
         let new_phase = if observation.phase.is_finite() {
             observation.phase
         } else {
@@ -332,11 +340,8 @@ impl NeedlePlotState {
             return false;
         }
         self.limits = limits;
-        let range = NeedleTravelRange::derive(
-            self.calibration.as_ref(),
-            self.scope_half_travel_mm,
-            limits,
-        );
+        let range =
+            NeedleTravelRange::derive(self.calibration.as_ref(), self.scope_half_travel_mm, limits);
         let changed = self.apply(NeedleAction::SyncRange(range));
         if !changed {
             self.revision = self.revision.wrapping_add(1);
@@ -426,14 +431,8 @@ impl NeedlePlotState {
             Err(_) => None,
         };
         let (point, default_position) = match slot {
-            CaptureSlot::A => (
-                self.point_a,
-                positions.map(|pair| pair.0).unwrap_or(-0.5),
-            ),
-            CaptureSlot::B => (
-                self.point_b,
-                positions.map(|pair| pair.1).unwrap_or(0.5),
-            ),
+            CaptureSlot::A => (self.point_a, positions.map(|pair| pair.0).unwrap_or(-0.5)),
+            CaptureSlot::B => (self.point_b, positions.map(|pair| pair.1).unwrap_or(0.5)),
         };
         let position_mm = point
             .map(|point| point.position_mm)
@@ -463,7 +462,8 @@ impl NeedlePlotState {
         let radius = rem * NEEDLE_CALIBRATION_HANDLE_SIZE_REM;
         let mut best: Option<(CaptureSlot, f32)> = None;
         for slot in [CaptureSlot::A, CaptureSlot::B] {
-            let Some([center_x, _]) = self.calibration_handle_center(slot, width, height, rem) else {
+            let Some([center_x, _]) = self.calibration_handle_center(slot, width, height, rem)
+            else {
                 continue;
             };
             let dx = (x - center_x).abs();
@@ -635,8 +635,12 @@ impl NeedlePlotState {
                     return false;
                 };
                 if self.separation_mm.to_bits() == separation_mm.to_bits()
-                    && self.point_a.is_none_or(|point| point.position_mm.to_bits() == a_mm.to_bits())
-                    && self.point_b.is_none_or(|point| point.position_mm.to_bits() == b_mm.to_bits())
+                    && self
+                        .point_a
+                        .is_none_or(|point| point.position_mm.to_bits() == a_mm.to_bits())
+                    && self
+                        .point_b
+                        .is_none_or(|point| point.position_mm.to_bits() == b_mm.to_bits())
                 {
                     return false;
                 }
@@ -742,19 +746,17 @@ impl NeedlePlotState {
         }
     }
 
-    pub fn draft_calibration(&self, calibrated_unix_ms: u64) -> Result<NeedleCalibration, PlotError> {
+    pub fn draft_calibration(
+        &self,
+        calibrated_unix_ms: u64,
+    ) -> Result<NeedleCalibration, PlotError> {
         let point_a = self.point_a.ok_or(PlotError::MissingPointA)?;
         let point_b = self.point_b.ok_or(PlotError::MissingPointB)?;
         calibration_from_points(point_a, point_b, calibrated_unix_ms)
     }
 }
 
-fn push_needle_grid(
-    mut shape: Shape,
-    plot: PlotRect,
-    rem: f32,
-    color: Color,
-) -> Shape {
+fn push_needle_grid(mut shape: Shape, plot: PlotRect, rem: f32, color: Color) -> Shape {
     let line_width = (rem * NEEDLE_GRID_LINE_WIDTH_REM).max(rem * HAIRLINE_REM * 0.5);
     for index in 0..=4 {
         let fraction = index as f32 / 4.0;
@@ -826,9 +828,8 @@ pub fn needle_mechanism_shape(
     for index in 0..25 {
         let fraction = index as f32 / 24.0;
         let y = height * 0.12 + fraction * height * 0.78;
-        let wobble = (fraction * std::f32::consts::TAU * 2.4).sin()
-            * rem
-            * NEEDLE_MEMBRANE_WOBBLE_REM;
+        let wobble =
+            (fraction * std::f32::consts::TAU * 2.4).sin() * rem * NEEDLE_MEMBRANE_WOBBLE_REM;
         membrane_points.push([zero_x + wobble, y]);
     }
     shape = shape.stroke(
@@ -1051,12 +1052,7 @@ pub fn needle_waveform_shape(
     let height = sanitize_dimension(height, rem);
     let mut shape = surface_shape(width, height, rem, palette);
     let plot = PlotRect::from_canvas(0.0, 0.0, width, height, rem, NEEDLE_PLOT_PAD_REM);
-    shape = push_needle_grid(
-        shape,
-        plot,
-        rem,
-        Palette::color(palette.border).alpha(0.32),
-    );
+    shape = push_needle_grid(shape, plot, rem, Palette::color(palette.border).alpha(0.32));
     let waveform = state.waveform.sanitized();
     let window_seconds = if state.window_seconds.is_finite() && state.window_seconds > 0.0 {
         state.window_seconds
@@ -1114,8 +1110,14 @@ pub fn needle_waveform_shape(
     if state.calibration.is_some() {
         for (value, color) in [
             (0.0_f64, Palette::color(palette.secondary).alpha(0.45)),
-            (state.limits.min_mm, Palette::color(palette.warning).alpha(0.35)),
-            (state.limits.max_mm, Palette::color(palette.warning).alpha(0.35)),
+            (
+                state.limits.min_mm,
+                Palette::color(palette.warning).alpha(0.35),
+            ),
+            (
+                state.limits.max_mm,
+                Palette::color(palette.warning).alpha(0.35),
+            ),
         ] {
             shape = push_dashed_horizontal(
                 shape,
@@ -1132,10 +1134,7 @@ pub fn needle_waveform_shape(
     let mut lvdt_points = Vec::with_capacity(LVDT_HISTORY_CAPACITY);
     for &(fraction, value) in state.trace.as_slice() {
         if fraction.is_finite() && value.is_finite() {
-            lvdt_points.push([
-                plot.x(fraction),
-                lvdt_axis.y(plot, value),
-            ]);
+            lvdt_points.push([plot.x(fraction), lvdt_axis.y(plot, value)]);
         }
     }
     if let Some(path) = trace_path(&lvdt_points) {
@@ -1191,12 +1190,7 @@ pub fn needle_calibration_shape(
     let height = sanitize_dimension(height, rem);
     let mut shape = surface_shape(width, height, rem, palette);
     let plot = PlotRect::from_canvas(0.0, 0.0, width, height, rem, NEEDLE_PLOT_PAD_REM);
-    shape = push_needle_grid(
-        shape,
-        plot,
-        rem,
-        Palette::color(palette.border).alpha(0.32),
-    );
+    shape = push_needle_grid(shape, plot, rem, Palette::color(palette.border).alpha(0.32));
     let domain = state.calibration_domain();
     let hairline = rem * HAIRLINE_REM;
     let fine = rem * NEEDLE_FINE_STROKE_WIDTH_REM;
@@ -1340,7 +1334,9 @@ pub fn needle_calibration_shape(
         (CaptureSlot::A, Palette::color(palette.accent)),
         (CaptureSlot::B, Palette::color(palette.warning)),
     ] {
-        if let Some([center_x, center_y]) = state.calibration_handle_center(slot, width, height, rem) {
+        if let Some([center_x, center_y]) =
+            state.calibration_handle_center(slot, width, height, rem)
+        {
             shape = push_rounded_rect(
                 shape,
                 center_x - handle_size * 0.5,
@@ -1437,28 +1433,27 @@ pub fn needle_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         };
         app.plots.needle.apply(action);
     })
-    .on_key(move |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
-        let Some(action) = NeedleKeyAction::from_key_event(event) else {
-            return false;
-        };
-        match action {
-            NeedleKeyAction::NudgeLeft => app
-                .plots
-                .needle
-                .apply(NeedleAction::NudgeTarget {
+    .on_key(
+        move |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
+            let Some(action) = NeedleKeyAction::from_key_event(event) else {
+                return false;
+            };
+            match action {
+                NeedleKeyAction::NudgeLeft => app.plots.needle.apply(NeedleAction::NudgeTarget {
                     delta_mm: -TARGET_NUDGE_STEP_MM,
                 }),
-            NeedleKeyAction::NudgeRight => app
-                .plots
-                .needle
-                .apply(NeedleAction::NudgeTarget {
+                NeedleKeyAction::NudgeRight => app.plots.needle.apply(NeedleAction::NudgeTarget {
                     delta_mm: TARGET_NUDGE_STEP_MM,
                 }),
-            NeedleKeyAction::Home => app.plots.needle.apply(NeedleAction::SetTargetMm { mm: 0.0 }),
-            NeedleKeyAction::Escape => app.plots.needle.apply(NeedleAction::CancelGesture),
-        };
-        true
-    });
+                NeedleKeyAction::Home => app
+                    .plots
+                    .needle
+                    .apply(NeedleAction::SetTargetMm { mm: 0.0 }),
+                NeedleKeyAction::Escape => app.plots.needle.apply(NeedleAction::CancelGesture),
+            };
+            true
+        },
+    );
     let waveform_canvas = canvas_with(move |size, _| {
         let width = size.first().copied().unwrap_or(0.0);
         let height = size.get(1).copied().unwrap_or(0.0);
@@ -1480,8 +1475,8 @@ pub fn needle_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
     .w_full()
     .h(rem * NEEDLE_CALIBRATION_GRAPH_HEIGHT_REM)
     .focusable(true)
-    .on_drag(move |app: &mut AppState, drag: &mut Drag, _tx: &mut Tx| {
-        match drag.phase {
+    .on_drag(
+        move |app: &mut AppState, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
             Phase::Down => {
                 if let Some(slot) = app
                     .plots
@@ -1512,8 +1507,8 @@ pub fn needle_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
                     app.plots.needle.apply(NeedleAction::FinishCalibrationDrag);
                 }
             }
-        }
-    });
+        },
+    );
     col()
         .key("needle-pane")
         .role("group")
@@ -1536,9 +1531,9 @@ pub fn needle_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::needle_math::WaveformFunction;
     use super::super::style::assert_shape_finite_bounded;
+    use super::*;
 
     fn calibration() -> NeedleCalibration {
         calibration_from_points(
@@ -1570,18 +1565,17 @@ mod tests {
         assert!(state.gesture.is_target_dragging());
         assert!(state.apply(NeedleAction::UpdateTargetDrag { axis_fraction: 3.0 }));
         assert!((state.target_mm() - 2.0).abs() < 1e-12);
-        assert!(state.apply(NeedleAction::UpdateTargetDrag { axis_fraction: -3.0 }));
+        assert!(state.apply(NeedleAction::UpdateTargetDrag {
+            axis_fraction: -3.0
+        }));
         assert!((state.target_mm() + 2.0).abs() < 1e-12);
         assert!(state.apply(NeedleAction::FinishTargetDrag));
         assert!(!state.gesture.is_target_dragging());
         assert!(state.apply(NeedleAction::NudgeTarget { delta_mm: 0.05 }));
         assert!((state.target_mm() + 1.95).abs() < 1e-12);
         assert!(state.apply(NeedleAction::SetTargetMm { mm: 0.25 }));
-        let tighter = NeedleTravelRange::derive(
-            Some(&calibration()),
-            Some(0.8),
-            NeedleSoftLimits::default(),
-        );
+        let tighter =
+            NeedleTravelRange::derive(Some(&calibration()), Some(0.8), NeedleSoftLimits::default());
         assert!(state.apply(NeedleAction::SyncRange(tighter)));
         assert!((state.target_mm() - 0.25).abs() < 1e-12);
         assert!(state.apply(NeedleAction::SetTargetMm { mm: 1.2 }));
@@ -1696,8 +1690,7 @@ mod tests {
         }));
         let second = state.point_b.expect("point B");
         assert!(
-            (second.position_mm - first.position_mm).abs()
-                >= MIN_CALIBRATION_SEPARATION_MM - 1e-9
+            (second.position_mm - first.position_mm).abs() >= MIN_CALIBRATION_SEPARATION_MM - 1e-9
         );
     }
 
@@ -1748,9 +1741,14 @@ mod tests {
         waveform.function = WaveformFunction::Ramp;
         assert!(state.set_waveform(waveform));
         assert!(!state.set_waveform(waveform));
-        assert!(state.set_soft_limits(NeedleSoftLimits { min_mm: -1.0, max_mm: 1.0 }));
+        assert!(state.set_soft_limits(NeedleSoftLimits {
+            min_mm: -1.0,
+            max_mm: 1.0
+        }));
         assert!((state.range.max_mm - 0.8).abs() < 1e-12);
-        let draft = state.draft_calibration(3_000).expect_err("no calibration points");
+        let draft = state
+            .draft_calibration(3_000)
+            .expect_err("no calibration points");
         assert!(matches!(draft, PlotError::MissingPointA));
     }
 
@@ -1798,7 +1796,9 @@ mod tests {
         };
         assert!(state.observe(&observation));
         assert!(state.apply(NeedleAction::SetTargetMm { mm: 0.6 }));
-        assert!(state.apply(NeedleAction::BeginTargetDrag { axis_fraction: 0.25 }));
+        assert!(state.apply(NeedleAction::BeginTargetDrag {
+            axis_fraction: 0.25
+        }));
         let mechanism = needle_mechanism_shape(&state, 640.0, 260.0, 16.0, palette);
         assert_shape_finite_bounded(&mechanism, 640.0, 260.0);
         let waveform = needle_waveform_shape(&state, 640.0, 220.0, 16.0, palette);
@@ -1819,7 +1819,10 @@ mod tests {
             .expect("axis fraction");
         assert!(fraction.is_finite());
         assert!((-1.0..=1.0).contains(&fraction));
-        assert_eq!(state.target_axis_fraction_at(f32::NAN, 640.0, 260.0, 16.0), None);
+        assert_eq!(
+            state.target_axis_fraction_at(f32::NAN, 640.0, 260.0, 16.0),
+            None
+        );
         assert_eq!(state.target_axis_fraction_at(320.0, 0.0, 260.0, 16.0), None);
         assert_eq!(
             NeedleKeyAction::from_key_event(&KeyEvent::from(Key::Left)),

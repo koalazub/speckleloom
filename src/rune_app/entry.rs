@@ -2,9 +2,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use rune::{
-    App, AppSpec, CloseResponse, Cx, El, KeyEvent, QuitReason, QuitResponse, Tx, Waker,
-};
+use rune::{App, AppSpec, CloseResponse, Cx, El, KeyEvent, QuitReason, QuitResponse, Tx, Waker};
 
 use crate::rune_app::{
     menus::{self, MenuState, MenuSyncError},
@@ -29,9 +27,7 @@ pub fn spec() -> AppSpec<AppState> {
 }
 
 pub fn app() -> App<AppState> {
-    let base = preview::attach(
-        App::new(spec()).window_key(windows::WindowKey::CAPTURE.as_str()),
-    );
+    let base = preview::attach(App::new(spec()).window_key(windows::WindowKey::CAPTURE.as_str()));
     let handle = base.handle();
     let startup_error: Rc<Cell<Option<MenuSyncError>>> = Rc::new(Cell::new(None));
     let base = match menus::menu_items(&MenuState::default()) {
@@ -87,13 +83,11 @@ fn app_on_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
-    shell::view(state, cx).on_drop_files(
-        |state: &mut AppState, paths: &[PathBuf], _tx: &mut Tx| {
-            if let Err(error) = state.windows.route_dropped_files(paths) {
-                state.windows.note_command_overflow(error);
-            }
-        },
-    )
+    shell::view(state, cx).on_drop_files(|state: &mut AppState, paths: &[PathBuf], _tx: &mut Tx| {
+        if let Err(error) = state.windows.route_dropped_files(paths) {
+            state.windows.note_command_overflow(error);
+        }
+    })
 }
 
 fn on_close_request(state: &mut AppState, tx: &mut Tx) -> CloseResponse {

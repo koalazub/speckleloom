@@ -92,7 +92,9 @@ impl Default for PiezoSelection {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PiezoPointerGesture {
-    Idle { hover_us: Option<u64> },
+    Idle {
+        hover_us: Option<u64>,
+    },
     Panning {
         origin_x: f32,
         last_x: f32,
@@ -205,7 +207,8 @@ impl PiezoPlotState {
         window_end_us: u64,
         buckets: &[PiezoBucket],
     ) -> bool {
-        let snapshot = PiezoPlotSnapshot::from_buckets(sequence, window_start_us, window_end_us, buckets);
+        let snapshot =
+            PiezoPlotSnapshot::from_buckets(sequence, window_start_us, window_end_us, buckets);
         if let Some(current) = self.snapshot.as_deref()
             && current.sequence == snapshot.sequence
             && current.window_start_us == snapshot.window_start_us
@@ -423,9 +426,7 @@ impl PiezoPlotState {
                         };
                         return true;
                     }
-                    let final_current = self
-                        .time_at_x(x, geometry)
-                        .unwrap_or(current_us);
+                    let final_current = self.time_at_x(x, geometry).unwrap_or(current_us);
                     let range = TimeSpan::normalized(anchor_us, final_current);
                     if range.span_us() >= PiezoViewport::MIN_SELECTION_US {
                         if self.viewport_before_magnify.is_none() {
@@ -474,9 +475,7 @@ impl PiezoPlotState {
                     true
                 }
             },
-            PiezoAction::ZoomBy { fraction, factor } => {
-                self.zoom_at_fraction(fraction, factor)
-            }
+            PiezoAction::ZoomBy { fraction, factor } => self.zoom_at_fraction(fraction, factor),
             PiezoAction::Key(action) => self.apply_key(action),
         }
     }
@@ -544,14 +543,7 @@ pub fn piezo_shape(
     let width = sanitize_dimension(width, rem);
     let height = sanitize_dimension(height, rem);
     let mut shape = surface_shape(width, height, rem, palette);
-    let plot = PlotRect::from_canvas(
-        0.0,
-        0.0,
-        width,
-        height,
-        rem,
-        PIEZO_PLOT_PAD_REM,
-    );
+    let plot = PlotRect::from_canvas(0.0, 0.0, width, height, rem, PIEZO_PLOT_PAD_REM);
     let grid_width = rem * HAIRLINE_REM;
     let border = Palette::color(palette.border);
     for fraction in [0.25_f32, 0.5, 0.75] {
@@ -592,7 +584,10 @@ pub fn piezo_shape(
         return shape;
     }
     let range_pad = (data_max - data_min).max(1.0) * 0.12;
-    let axis = ValueAxis::new(f64::from(data_min - range_pad), f64::from(data_max + range_pad));
+    let axis = ValueAxis::new(
+        f64::from(data_min - range_pad),
+        f64::from(data_max + range_pad),
+    );
     let visible_span = visible_end.saturating_sub(visible_start) as f32;
     let bucket_width = plot.width * PIEZO_BUCKET_US as f32 / visible_span;
     if !bucket_width.is_finite() || bucket_width <= 0.0 {
@@ -729,11 +724,7 @@ pub fn piezo_shape(
         }
         let fraction = fraction_between(visible_start, visible_end, bucket.start_us);
         let x = plot.x(fraction);
-        let left = clamp_f32(
-            x,
-            plot.left,
-            (plot.right() - tick_width).max(plot.left),
-        );
+        let left = clamp_f32(x, plot.left, (plot.right() - tick_width).max(plot.left));
         shape = push_rect(shape, left, plot.top, tick_width, tick_height, danger);
     }
     shape
@@ -775,34 +766,40 @@ pub fn piezo_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         };
         app.plots.piezo.apply(action, geometry);
     })
-    .on_wheel(move |app: &mut AppState, event: WheelEvent, _tx: &mut Tx| -> bool {
-        let factor = (-event.dy * 0.01).exp2();
-        app.plots.piezo.apply(
-            PiezoAction::ZoomBy {
-                fraction: 0.5,
-                factor,
-            },
-            PlotGeometry::default(),
-        )
-    })
-    .on_magnify(move |app: &mut AppState, event: MagnifyEvent, _tx: &mut Tx| -> bool {
-        let factor = (1.0 + event.delta).max(0.1);
-        app.plots.piezo.apply(
-            PiezoAction::ZoomBy {
-                fraction: 0.5,
-                factor,
-            },
-            PlotGeometry::default(),
-        )
-    })
-    .on_key(move |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
-        let Some(action) = PiezoKeyAction::from_key_event(event) else {
-            return false;
-        };
-        app.plots
-            .piezo
-            .apply(PiezoAction::Key(action), PlotGeometry::default())
-    });
+    .on_wheel(
+        move |app: &mut AppState, event: WheelEvent, _tx: &mut Tx| -> bool {
+            let factor = (-event.dy * 0.01).exp2();
+            app.plots.piezo.apply(
+                PiezoAction::ZoomBy {
+                    fraction: 0.5,
+                    factor,
+                },
+                PlotGeometry::default(),
+            )
+        },
+    )
+    .on_magnify(
+        move |app: &mut AppState, event: MagnifyEvent, _tx: &mut Tx| -> bool {
+            let factor = (1.0 + event.delta).max(0.1);
+            app.plots.piezo.apply(
+                PiezoAction::ZoomBy {
+                    fraction: 0.5,
+                    factor,
+                },
+                PlotGeometry::default(),
+            )
+        },
+    )
+    .on_key(
+        move |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
+            let Some(action) = PiezoKeyAction::from_key_event(event) else {
+                return false;
+            };
+            app.plots
+                .piezo
+                .apply(PiezoAction::Key(action), PlotGeometry::default())
+        },
+    );
     col()
         .key("piezo-contact-pane")
         .role("group")
@@ -822,8 +819,8 @@ pub fn piezo_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::style::assert_shape_finite_bounded;
+    use super::*;
 
     fn buckets(count: usize) -> Vec<PiezoBucket> {
         (0..count)
@@ -844,12 +841,7 @@ mod tests {
 
     fn populated_state() -> PiezoPlotState {
         let mut state = PiezoPlotState::default();
-        assert!(state.ingest_buckets(
-            1,
-            0,
-            PIEZO_GRAPH_WINDOW_US,
-            &buckets(100),
-        ));
+        assert!(state.ingest_buckets(1, 0, PIEZO_GRAPH_WINDOW_US, &buckets(100),));
         state
     }
 
@@ -857,14 +849,12 @@ mod tests {
     fn snapshot_caps_buckets_and_ingests_idempotently() {
         let mut large = buckets(1_200);
         large[1_199].start_us = PIEZO_GRAPH_WINDOW_US;
-        let snapshot = PiezoPlotSnapshot::from_buckets(
-            7,
-            0,
-            PIEZO_GRAPH_WINDOW_US,
-            &large,
-        );
+        let snapshot = PiezoPlotSnapshot::from_buckets(7, 0, PIEZO_GRAPH_WINDOW_US, &large);
         assert_eq!(snapshot.bucket_count(), PIEZO_BUCKET_COUNT);
-        assert_eq!(snapshot.buckets.first().expect("first").start_us, 200 * PIEZO_BUCKET_US);
+        assert_eq!(
+            snapshot.buckets.first().expect("first").start_us,
+            200 * PIEZO_BUCKET_US
+        );
         assert!(snapshot.onset_count() <= snapshot.bucket_count());
         assert_eq!(snapshot.stats.samples, PIEZO_BUCKET_COUNT * 10);
         let mut state = PiezoPlotState::default();
@@ -880,17 +870,26 @@ mod tests {
         let mut state = populated_state();
         let geometry = PlotGeometry::new(800.0, 240.0, 16.0);
         assert_eq!(state.time_at_x(10.0, geometry), Some(0));
-        assert_eq!(state.time_at_x(790.0, geometry), Some(PIEZO_GRAPH_WINDOW_US));
+        assert_eq!(
+            state.time_at_x(790.0, geometry),
+            Some(PIEZO_GRAPH_WINDOW_US)
+        );
         assert_eq!(state.time_at_x(f32::NAN, geometry), None);
         assert!(state.apply(
-            PiezoAction::PointerDown { x: 100.0, shift: true },
+            PiezoAction::PointerDown {
+                x: 100.0,
+                shift: true
+            },
             geometry
         ));
         assert!(state.apply(PiezoAction::PointerMove { x: 500.0 }, geometry));
         let draft = state.overlay_range().expect("draft selection");
         assert!(draft.span_us() >= PiezoViewport::MIN_SELECTION_US);
         assert!(state.apply(
-            PiezoAction::PointerUp { x: 500.0, cancelled: false },
+            PiezoAction::PointerUp {
+                x: 500.0,
+                cancelled: false
+            },
             geometry
         ));
         let committed = state.committed_selection().expect("committed selection");
@@ -913,21 +912,33 @@ mod tests {
         let mut state = populated_state();
         let geometry = PlotGeometry::new(800.0, 240.0, 16.0);
         assert!(state.apply(
-            PiezoAction::PointerDown { x: 200.0, shift: false },
+            PiezoAction::PointerDown {
+                x: 200.0,
+                shift: false
+            },
             geometry
         ));
         assert!(state.apply(
-            PiezoAction::PointerUp { x: 200.0, cancelled: false },
+            PiezoAction::PointerUp {
+                x: 200.0,
+                cancelled: false
+            },
             geometry
         ));
         assert_eq!(state.selection, PiezoSelection::Empty);
         assert!(state.apply(
-            PiezoAction::PointerDown { x: 100.0, shift: false },
+            PiezoAction::PointerDown {
+                x: 100.0,
+                shift: false
+            },
             geometry
         ));
         assert!(state.apply(PiezoAction::PointerMove { x: 600.0 }, geometry));
         assert!(state.apply(
-            PiezoAction::PointerUp { x: 600.0, cancelled: false },
+            PiezoAction::PointerUp {
+                x: 600.0,
+                cancelled: false
+            },
             geometry
         ));
         assert!(matches!(
@@ -945,7 +956,10 @@ mod tests {
         state.zoom_at_fraction(0.5, 2.0);
         let start_viewport = state.viewport;
         assert!(state.apply(
-            PiezoAction::PointerDown { x: 400.0, shift: false },
+            PiezoAction::PointerDown {
+                x: 400.0,
+                shift: false
+            },
             geometry
         ));
         assert!(matches!(state.pointer, PiezoPointerGesture::Panning { .. }));
@@ -953,26 +967,41 @@ mod tests {
         let moved_viewport = state.viewport;
         assert_ne!(moved_viewport, start_viewport);
         assert!(state.apply(
-            PiezoAction::PointerUp { x: 480.0, cancelled: true },
+            PiezoAction::PointerUp {
+                x: 480.0,
+                cancelled: true
+            },
             geometry
         ));
         assert_eq!(state.viewport, start_viewport);
         assert!(state.apply(
-            PiezoAction::PointerDown { x: 100.0, shift: true },
+            PiezoAction::PointerDown {
+                x: 100.0,
+                shift: true
+            },
             geometry
         ));
         assert!(state.apply(PiezoAction::PointerMove { x: 500.0 }, geometry));
         assert!(state.apply(
-            PiezoAction::PointerUp { x: 500.0, cancelled: false },
+            PiezoAction::PointerUp {
+                x: 500.0,
+                cancelled: false
+            },
             geometry
         ));
         assert!(matches!(state.selection, PiezoSelection::Committed { .. }));
         assert!(state.apply(
-            PiezoAction::PointerDown { x: 400.0, shift: false },
+            PiezoAction::PointerDown {
+                x: 400.0,
+                shift: false
+            },
             geometry
         ));
         assert!(state.apply(
-            PiezoAction::PointerUp { x: 401.0, cancelled: false },
+            PiezoAction::PointerUp {
+                x: 401.0,
+                cancelled: false
+            },
             geometry
         ));
         assert_eq!(state.selection, PiezoSelection::Empty);
@@ -983,13 +1012,19 @@ mod tests {
         let mut state = populated_state();
         let geometry = PlotGeometry::new(800.0, 240.0, 16.0);
         assert!(state.apply(
-            PiezoAction::PointerDown { x: 100.0, shift: true },
+            PiezoAction::PointerDown {
+                x: 100.0,
+                shift: true
+            },
             geometry
         ));
         assert!(state.apply(PiezoAction::PointerMove { x: 400.0 }, geometry));
         assert!(state.overlay_range().is_some());
         assert!(state.apply(
-            PiezoAction::PointerUp { x: 400.0, cancelled: true },
+            PiezoAction::PointerUp {
+                x: 400.0,
+                cancelled: true
+            },
             geometry
         ));
         assert!(state.overlay_range().is_none());
@@ -1043,12 +1078,18 @@ mod tests {
         assert_shape_finite_bounded(&empty_shape, 320.0, 120.0);
         let geometry = PlotGeometry::new(640.0, 240.0, 16.0);
         assert!(state.apply(
-            PiezoAction::PointerDown { x: 70.0, shift: true },
+            PiezoAction::PointerDown {
+                x: 70.0,
+                shift: true
+            },
             geometry
         ));
         assert!(state.apply(PiezoAction::PointerMove { x: 100.0 }, geometry));
         assert!(state.apply(
-            PiezoAction::PointerUp { x: 100.0, cancelled: false },
+            PiezoAction::PointerUp {
+                x: 100.0,
+                cancelled: false
+            },
             geometry
         ));
         let shape = piezo_shape(&state, 640.0, 240.0, 16.0, palette);

@@ -314,7 +314,7 @@ pub fn bucket_onsets(buckets: &[PiezoBucket]) -> Vec<usize> {
     onsets
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PiezoViewport {
     Live { zoom: f32 },
     Anchored { zoom: f32, end_us: u64 },
@@ -413,7 +413,11 @@ impl PiezoViewport {
             (frame_end_us, frame_end_us)
         };
         let next = (end as i128 + i128::from(delta_us)).clamp(low as i128, high as i128);
-        let end_us = if next > 0 { next.min(u64::MAX as i128) as u64 } else { 0 };
+        let end_us = if next > 0 {
+            next.min(u64::MAX as i128) as u64
+        } else {
+            0
+        };
         if self.zoom() <= 1.0 {
             *self = Self::Live { zoom: 1.0 };
         } else {
@@ -435,15 +439,8 @@ impl PiezoViewport {
 
     pub fn show_range(&mut self, start_us: u64, end_us: u64) {
         let span = end_us.saturating_sub(start_us).max(1) as f32;
-        let zoom = clamp_f32(
-            PIEZO_GRAPH_WINDOW_US as f32 / span,
-            1.0,
-            Self::MAX_ZOOM,
-        );
-        *self = Self::Anchored {
-            zoom,
-            end_us,
-        };
+        let zoom = clamp_f32(PIEZO_GRAPH_WINDOW_US as f32 / span, 1.0, Self::MAX_ZOOM);
+        *self = Self::Anchored { zoom, end_us };
     }
 
     pub fn reset(&mut self) {
@@ -490,14 +487,7 @@ impl PlotGeometry {
     }
 
     pub fn plot_rect(&self, pad_rem: f32) -> PlotRect {
-        PlotRect::from_canvas(
-            0.0,
-            0.0,
-            self.width,
-            self.height,
-            self.rem,
-            pad_rem,
-        )
+        PlotRect::from_canvas(0.0, 0.0, self.width, self.height, self.rem, pad_rem)
     }
 }
 

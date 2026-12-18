@@ -76,7 +76,10 @@ impl CalibrationDirection {
     }
 }
 
-pub fn calibration_direction_for_positions(point_a_mm: f64, point_b_mm: f64) -> CalibrationDirection {
+pub fn calibration_direction_for_positions(
+    point_a_mm: f64,
+    point_b_mm: f64,
+) -> CalibrationDirection {
     if point_b_mm >= point_a_mm {
         CalibrationDirection::AToBExtends
     } else {
@@ -200,7 +203,8 @@ impl NeedleTravelRange {
         } else {
             NeedleSoftLimits::default()
         };
-        let Some(calibration) = calibration.filter(|calibration| calibration.validate().is_ok())
+        let Some(_validated_calibration) =
+            calibration.filter(|calibration| calibration.validate().is_ok())
         else {
             return Self {
                 soft_limits: soft,
@@ -407,15 +411,19 @@ impl MechanicsGeometry {
         } else {
             plot.height
         };
-        let rem = if rem.is_finite() && rem > 0.0 { rem } else { MIN_REM };
+        let rem = if rem.is_finite() && rem > 0.0 {
+            rem
+        } else {
+            MIN_REM
+        };
         let center_y = origin_y + height * 0.54;
         let half_height = height * 0.5;
         let body_left = plot.left;
         let body_width = plot.width * 0.28;
         let body_right = body_left + body_width;
         let zero_x = plot.left + plot.width * 0.66;
-        let half_travel = ((zero_x - body_right).max(0.0) * 0.72)
-            .min((plot.right() - zero_x).max(0.0) * 0.82);
+        let half_travel =
+            ((zero_x - body_right).max(0.0) * 0.72).min((plot.right() - zero_x).max(0.0) * 0.82);
         Self {
             origin_y,
             height,
@@ -453,11 +461,7 @@ impl MechanicsGeometry {
     pub fn x_for_mm(&self, mm: f64, range: NeedleTravelRange) -> f32 {
         let fraction = range.axis_fraction_for_mm(mm);
         let x = self.zero_x + fraction as f32 * self.half_travel;
-        if x.is_finite() {
-            x
-        } else {
-            self.zero_x
-        }
+        if x.is_finite() { x } else { self.zero_x }
     }
 }
 
@@ -592,9 +596,8 @@ pub enum ReadingFreshness {
     Stale,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NeedleMotion {
-    #[default]
     Uncalibrated {
         raw_mean_voltage_v: Option<f64>,
     },
@@ -608,6 +611,14 @@ pub enum NeedleMotion {
         amplitude_mm: f64,
     },
     Failed,
+}
+
+impl Default for NeedleMotion {
+    fn default() -> Self {
+        Self::Uncalibrated {
+            raw_mean_voltage_v: None,
+        }
+    }
 }
 
 impl NeedleMotion {
@@ -884,10 +895,7 @@ impl AppliedWaveform {
             let fraction = index as f32 / WAVEFORM_TRACE_SEGMENTS as f32;
             let time_s = f64::from(fraction) * window_seconds;
             let voltage = self.value_at_time_v(time_s);
-            points.push([
-                plot.x(fraction),
-                axis.y(plot, voltage),
-            ]);
+            points.push([plot.x(fraction), axis.y(plot, voltage)]);
         }
         points
     }
@@ -944,9 +952,7 @@ impl LvdtTrace {
         } else {
             DEFAULT_PREVIEW_WINDOW_S * 1_000.0
         };
-        let skip = observations
-            .len()
-            .saturating_sub(LVDT_HISTORY_CAPACITY);
+        let skip = observations.len().saturating_sub(LVDT_HISTORY_CAPACITY);
         let mut trace = Self::empty();
         for observation in observations.iter().skip(skip) {
             if trace.count >= LVDT_HISTORY_CAPACITY {
@@ -956,10 +962,12 @@ impl LvdtTrace {
                 continue;
             }
             let value = match calibration {
-                Some(calibration) => match calibration.displacement_mm(observation.mean_voltage_v) {
-                    Ok(value) => value,
-                    Err(_) => continue,
-                },
+                Some(calibration) => {
+                    match calibration.displacement_mm(observation.mean_voltage_v) {
+                        Ok(value) => value,
+                        Err(_) => continue,
+                    }
+                }
                 None => observation.mean_voltage_v,
             };
             if !value.is_finite() {
@@ -1047,8 +1055,8 @@ pub fn limit_color(proximity: LimitProximity, palette: Palette) -> rune::Color {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::math::ValueAxis;
+    use super::*;
 
     fn calibration() -> NeedleCalibration {
         calibration_from_points(
@@ -1076,11 +1084,15 @@ mod tests {
         assert!((calibration.peak_to_peak_mm(0.5).expect("peak") - 0.5).abs() < 1e-12);
         assert!((calibration.voltage_for_mm(0.25) - 0.25).abs() < 1e-12);
         assert!(matches!(
-            calibration.displacement_mm(f64::NAN).expect_err("nan voltage"),
+            calibration
+                .displacement_mm(f64::NAN)
+                .expect_err("nan voltage"),
             PlotError::NonFiniteField { .. }
         ));
         assert!(matches!(
-            calibration.peak_to_peak_mm(-1.0).expect_err("negative peak"),
+            calibration
+                .peak_to_peak_mm(-1.0)
+                .expect_err("negative peak"),
             PlotError::NonFiniteField { .. }
         ));
         let overlap = calibration_from_points(
@@ -1125,15 +1137,24 @@ mod tests {
     fn limits_directions_and_travel_ranges_clamp_predictably() {
         assert!(NeedleSoftLimits::default().validate().is_ok());
         assert!(matches!(
-            NeedleSoftLimits { min_mm: 1.0, max_mm: 2.0 }.validate().expect_err("bracket"),
+            NeedleSoftLimits {
+                min_mm: 1.0,
+                max_mm: 2.0
+            }
+            .validate()
+            .expect_err("bracket"),
             PlotError::InvalidSoftLimits
         ));
         assert_eq!(
-            CalibrationDirection::AToBExtends.positions_mm(1.0).expect("positions"),
+            CalibrationDirection::AToBExtends
+                .positions_mm(1.0)
+                .expect("positions"),
             (-0.5, 0.5)
         );
         assert_eq!(
-            CalibrationDirection::AToBRetracts.positions_mm(1.0).expect("positions"),
+            CalibrationDirection::AToBRetracts
+                .positions_mm(1.0)
+                .expect("positions"),
             (0.5, -0.5)
         );
         assert!(CalibrationDirection::AToBExtends.positions_mm(0.0).is_err());
@@ -1164,7 +1185,8 @@ mod tests {
     fn calibration_domain_and_geometry_transforms_are_finite_and_clamped() {
         let limits = NeedleSoftLimits::default();
         let calibration = calibration();
-        let domain = CalibrationDomain::derive(limits, None, None, Some(&calibration), None, Some(0.2));
+        let domain =
+            CalibrationDomain::derive(limits, None, None, Some(&calibration), None, Some(0.2));
         assert!((domain.fraction_x(0.0) - 0.5).abs() < 1e-6);
         assert!(domain.fraction_y(0.0) < 0.6 && domain.fraction_y(0.0) > 0.4);
         assert_eq!(domain.fraction_x(f64::NAN), 0.5);
@@ -1220,10 +1242,7 @@ mod tests {
         assert_eq!(axis.fraction(max + 10.0), 0.0);
         assert_eq!(axis.fraction(min - 10.0), 1.0);
         let _window = plot_window_seconds(&waveform, Some(0.001));
-        assert_eq!(
-            plot_window_seconds(&waveform, Some(0.001)),
-            0.5
-        );
+        assert_eq!(plot_window_seconds(&waveform, Some(0.001)), 0.5);
         assert_eq!(plot_window_seconds(&waveform, None), 0.5);
         let calibration = calibration();
         let mut observations = Vec::new();
@@ -1234,17 +1253,14 @@ mod tests {
                 peak_to_peak_voltage_v: None,
             });
         }
-        let trace = LvdtTrace::from_observations(
-            &observations,
-            Some(&calibration),
-            1_000,
-            1_000.0,
-        );
+        let trace = LvdtTrace::from_observations(&observations, Some(&calibration), 1_000, 1_000.0);
         assert_eq!(trace.len(), LVDT_HISTORY_CAPACITY);
-        assert!(trace
-            .as_slice()
-            .iter()
-            .all(|&(fraction, value)| (0.0..=1.0).contains(&fraction) && value.is_finite()));
+        assert!(
+            trace
+                .as_slice()
+                .iter()
+                .all(|&(fraction, value)| (0.0..=1.0).contains(&fraction) && value.is_finite())
+        );
         let empty = LvdtTrace::from_observations(&observations, None, 10_000, 100.0);
         assert!(empty.is_empty());
         let limits = NeedleSoftLimits::default();
@@ -1253,7 +1269,8 @@ mod tests {
         assert!(min < limits.min_mm);
         assert!(max > limits.max_mm);
         assert!(lvdt_plot_bounds(false, limits, -2.0, 2.0, 1).0 < -2.0);
-        let stale = LvdtTrace::from_observations(&observations[..2], Some(&calibration), 1_000, 100.0);
+        let stale =
+            LvdtTrace::from_observations(&observations[..2], Some(&calibration), 1_000, 100.0);
         assert_eq!(stale.len(), 2);
     }
 
@@ -1311,7 +1328,10 @@ mod tests {
             2_000,
             2_000,
         );
-        assert!(matches!(estimate, NeedleMotion::AppliedWaveformEstimate { .. }));
+        assert!(matches!(
+            estimate,
+            NeedleMotion::AppliedWaveformEstimate { .. }
+        ));
         let uncalibrated = resolve_motion(None, Some(0.3), None, limits, &waveform, 1, 1);
         assert!(matches!(uncalibrated, NeedleMotion::Uncalibrated { .. }));
         assert_eq!(uncalibrated.raw_mean_voltage_v(), Some(0.3));

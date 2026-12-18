@@ -76,7 +76,11 @@ impl SensorBounds {
         } else {
             0
         };
-        Some(self.start_us.saturating_add(offset).min(self.end_us_inclusive))
+        Some(
+            self.start_us
+                .saturating_add(offset)
+                .min(self.end_us_inclusive),
+        )
     }
 }
 
@@ -133,7 +137,10 @@ impl TimelineActivityBuffer {
     }
 
     pub fn len(&self) -> usize {
-        self.on.len().min(self.off.len()).min(MAX_TIMELINE_ACTIVITY_BINS)
+        self.on
+            .len()
+            .min(self.off.len())
+            .min(MAX_TIMELINE_ACTIVITY_BINS)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -166,7 +173,9 @@ pub enum TimelineDragMode {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TimelineGesture {
-    Idle { hover_us: Option<u64> },
+    Idle {
+        hover_us: Option<u64>,
+    },
     Scrub {
         original_cursor_us: u64,
         current_us: u64,
@@ -342,10 +351,9 @@ fn resized_span(
 impl TimelinePlotState {
     pub fn set_bounds(&mut self, bounds: SensorBounds) -> bool {
         let cursor_us = bounds.clamp_time(self.cursor_us);
-        let selection = self
-            .selection
-            .and_then(|span| clamp_span(span, bounds));
-        let changed = self.bounds != bounds || self.cursor_us != cursor_us || self.selection != selection;
+        let selection = self.selection.and_then(|span| clamp_span(span, bounds));
+        let changed =
+            self.bounds != bounds || self.cursor_us != cursor_us || self.selection != selection;
         if changed {
             self.bounds = bounds;
             self.cursor_us = cursor_us;
@@ -465,12 +473,14 @@ impl TimelinePlotState {
                 i128::from(current_us) - i128::from(anchor_us),
                 self.bounds,
             ),
-            TimelineGesture::ResizeStart { original, current_us } => {
-                resized_span(original, current_us, self.bounds, true)
-            }
-            TimelineGesture::ResizeEnd { original, current_us } => {
-                resized_span(original, current_us, self.bounds, false)
-            }
+            TimelineGesture::ResizeStart {
+                original,
+                current_us,
+            } => resized_span(original, current_us, self.bounds, true),
+            TimelineGesture::ResizeEnd {
+                original,
+                current_us,
+            } => resized_span(original, current_us, self.bounds, false),
             TimelineGesture::Idle { .. } | TimelineGesture::Scrub { .. } => self.selection,
         }
     }
@@ -665,7 +675,10 @@ impl TimelinePlotState {
                         }
                         true
                     }
-                    TimelineGesture::ResizeStart { original, current_us } => {
+                    TimelineGesture::ResizeStart {
+                        original,
+                        current_us,
+                    } => {
                         if !cancelled {
                             let final_current = time.unwrap_or(current_us);
                             if let Some(span) =
@@ -678,7 +691,10 @@ impl TimelinePlotState {
                         }
                         true
                     }
-                    TimelineGesture::ResizeEnd { original, current_us } => {
+                    TimelineGesture::ResizeEnd {
+                        original,
+                        current_us,
+                    } => {
                         if !cancelled {
                             let final_current = time.unwrap_or(current_us);
                             if let Some(span) =
@@ -729,8 +745,7 @@ impl TimelinePlotState {
                 }
                 self.cursor_us = next;
                 if let TimelineGesture::Scrub {
-                    original_cursor_us,
-                    ..
+                    original_cursor_us, ..
                 } = self.gesture
                 {
                     self.gesture = TimelineGesture::Scrub {
@@ -821,8 +836,8 @@ pub fn timeline_shape(
                 };
                 let x = plot.left + index as f32 * slot_width + (slot_width - bar_width) * 0.5;
                 if on_value > 0 {
-                    let height_px = max_height
-                        * ((f64::from(on_value) + 1.0).ln() / log_max) as f32;
+                    let height_px =
+                        max_height * ((f64::from(on_value) + 1.0).ln() / log_max) as f32;
                     let height_px = clamp_f32(height_px, rem * HAIRLINE_REM, max_height);
                     shape = push_rect(
                         shape,
@@ -834,8 +849,8 @@ pub fn timeline_shape(
                     );
                 }
                 if off_value > 0 {
-                    let height_px = max_height
-                        * ((f64::from(off_value) + 1.0).ln() / log_max) as f32;
+                    let height_px =
+                        max_height * ((f64::from(off_value) + 1.0).ln() / log_max) as f32;
                     let height_px = clamp_f32(height_px, rem * HAIRLINE_REM, max_height);
                     shape = push_rect(shape, x, center_y, bar_width, height_px, off_color);
                 }
@@ -903,7 +918,11 @@ pub fn timeline_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
     let rem = rem_size_for_width(cx.window_width());
     let palette = Palette::for_dark(cx.system_dark());
     let paint_state = app.plots.timeline.clone();
-    let elapsed = app.plots.timeline.bounds.elapsed_us(app.plots.timeline.cursor_us);
+    let elapsed = app
+        .plots
+        .timeline
+        .bounds
+        .elapsed_us(app.plots.timeline.cursor_us);
     let span = app.plots.timeline.bounds.span_us().max(1);
     let canvas = canvas_with(move |size, _| {
         let width = size.first().copied().unwrap_or(0.0);
@@ -932,20 +951,22 @@ pub fn timeline_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         };
         app.plots.timeline.apply(action, drag.w);
     })
-    .on_wheel(move |app: &mut AppState, event: WheelEvent, _tx: &mut Tx| -> bool {
-        app.plots
-            .timeline
-            .apply(TimelineAction::Wheel { delta_y: event.dy }, 0.0)
-    })
-    .on_key(move |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
-        let Some(action) = TimelineKeyAction::from_key_event(event) else {
-            return false;
-        };
-        app.plots
-            .timeline
-            .apply(TimelineAction::Key(action), 0.0);
-        true
-    });
+    .on_wheel(
+        move |app: &mut AppState, event: WheelEvent, _tx: &mut Tx| -> bool {
+            app.plots
+                .timeline
+                .apply(TimelineAction::Wheel { delta_y: event.dy }, 0.0)
+        },
+    )
+    .on_key(
+        move |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
+            let Some(action) = TimelineKeyAction::from_key_event(event) else {
+                return false;
+            };
+            app.plots.timeline.apply(TimelineAction::Key(action), 0.0);
+            true
+        },
+    );
     col()
         .key("timeline-pane")
         .role("group")
@@ -964,8 +985,8 @@ pub fn timeline_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::style::assert_shape_finite_bounded;
+    use super::*;
 
     fn bounds() -> SensorBounds {
         SensorBounds::new(0, 1_000_000).expect("bounds")
@@ -992,7 +1013,10 @@ mod tests {
         assert_eq!(bounds.time_at_fraction(2.0), Some(1_000_000));
         assert_eq!(bounds.clamp_time(5_000_000), 1_000_000);
         assert_eq!(bounds.elapsed_us(250_000), 250_000);
-        assert_eq!(SensorBounds::new(10, 10).expect("point bounds").span_us(), 0);
+        assert_eq!(
+            SensorBounds::new(10, 10).expect("point bounds").span_us(),
+            0
+        );
         assert_eq!(
             SensorBounds::new(10, 10)
                 .expect("point bounds")
@@ -1034,38 +1058,56 @@ mod tests {
         let mut state = state();
         let width = 1_000.0;
         assert!(state.apply(
-            TimelineAction::PointerDown { x: 250.0, shift: false },
+            TimelineAction::PointerDown {
+                x: 250.0,
+                shift: false
+            },
             width
         ));
         assert_eq!(state.cursor_us, 250_000);
         assert!(state.apply(TimelineAction::PointerMove { x: 500.0 }, width));
         assert_eq!(state.cursor_us, 500_000);
         assert!(state.apply(
-            TimelineAction::PointerUp { x: 500.0, cancelled: false },
+            TimelineAction::PointerUp {
+                x: 500.0,
+                cancelled: false
+            },
             width
         ));
         assert_eq!(state.cursor_us, 500_000);
         assert!(state.gesture.is_idle());
         assert!(state.apply(
-            TimelineAction::PointerDown { x: 250.0, shift: false },
+            TimelineAction::PointerDown {
+                x: 250.0,
+                shift: false
+            },
             width
         ));
         assert!(state.apply(TimelineAction::PointerMove { x: 400.0 }, width));
         assert_eq!(state.cursor_us, 400_000);
         assert!(state.apply(
-            TimelineAction::PointerUp { x: 400.0, cancelled: true },
+            TimelineAction::PointerUp {
+                x: 400.0,
+                cancelled: true
+            },
             width
         ));
         assert_eq!(state.cursor_us, 500_000);
         assert!(state.apply(
-            TimelineAction::PointerDown { x: 200.0, shift: true },
+            TimelineAction::PointerDown {
+                x: 200.0,
+                shift: true
+            },
             width
         ));
         assert!(state.apply(TimelineAction::PointerMove { x: 600.0 }, width));
         let draft = state.overlay_selection().expect("draft range");
         assert_eq!((draft.start_us, draft.end_us), (200_000, 600_000));
         assert!(state.apply(
-            TimelineAction::PointerUp { x: 600.0, cancelled: false },
+            TimelineAction::PointerUp {
+                x: 600.0,
+                cancelled: false
+            },
             width
         ));
         assert_eq!(
@@ -1076,14 +1118,20 @@ mod tests {
             })
         );
         assert!(state.apply(
-            TimelineAction::PointerDown { x: 400.0, shift: false },
+            TimelineAction::PointerDown {
+                x: 400.0,
+                shift: false
+            },
             width
         ));
         assert!(state.apply(TimelineAction::PointerMove { x: 500.0 }, width));
         let moved = state.overlay_selection().expect("moved range");
         assert_eq!((moved.start_us, moved.end_us), (300_000, 700_000));
         assert!(state.apply(
-            TimelineAction::PointerUp { x: 500.0, cancelled: false },
+            TimelineAction::PointerUp {
+                x: 500.0,
+                cancelled: false
+            },
             width
         ));
         assert_eq!(
@@ -1094,12 +1142,18 @@ mod tests {
             })
         );
         assert!(state.apply(
-            TimelineAction::PointerDown { x: 300.0, shift: false },
+            TimelineAction::PointerDown {
+                x: 300.0,
+                shift: false
+            },
             width
         ));
         assert!(state.apply(TimelineAction::PointerMove { x: 350.0 }, width));
         assert!(state.apply(
-            TimelineAction::PointerUp { x: 350.0, cancelled: false },
+            TimelineAction::PointerUp {
+                x: 350.0,
+                cancelled: false
+            },
             width
         ));
         assert_eq!(
@@ -1110,12 +1164,18 @@ mod tests {
             })
         );
         assert!(state.apply(
-            TimelineAction::PointerDown { x: 700.0, shift: false },
+            TimelineAction::PointerDown {
+                x: 700.0,
+                shift: false
+            },
             width
         ));
         assert!(state.apply(TimelineAction::PointerMove { x: 800.0 }, width));
         assert!(state.apply(
-            TimelineAction::PointerUp { x: 800.0, cancelled: false },
+            TimelineAction::PointerUp {
+                x: 800.0,
+                cancelled: false
+            },
             width
         ));
         assert_eq!(
@@ -1132,25 +1192,13 @@ mod tests {
         let mut state = state();
         assert!(state.apply(TimelineAction::Wheel { delta_y: -100.0 }, 0.0));
         assert!(state.cursor_us > 0);
-        assert!(state.apply(
-            TimelineAction::Key(TimelineKeyAction::JumpStart),
-            0.0
-        ));
+        assert!(state.apply(TimelineAction::Key(TimelineKeyAction::JumpStart), 0.0));
         assert_eq!(state.cursor_us, 0);
-        assert!(state.apply(
-            TimelineAction::Key(TimelineKeyAction::StepForward),
-            0.0
-        ));
+        assert!(state.apply(TimelineAction::Key(TimelineKeyAction::StepForward), 0.0));
         assert_eq!(state.cursor_us, 10_000);
-        assert!(state.apply(
-            TimelineAction::Key(TimelineKeyAction::StepBackward),
-            0.0
-        ));
+        assert!(state.apply(TimelineAction::Key(TimelineKeyAction::StepBackward), 0.0));
         assert_eq!(state.cursor_us, 0);
-        assert!(state.apply(
-            TimelineAction::Key(TimelineKeyAction::JumpEnd),
-            0.0
-        ));
+        assert!(state.apply(TimelineAction::Key(TimelineKeyAction::JumpEnd), 0.0));
         assert_eq!(state.cursor_us, 1_000_000);
         assert!(state.apply(
             TimelineAction::SetSelection {
@@ -1165,15 +1213,9 @@ mod tests {
                 end_us: 800_000,
             })
         );
-        assert!(state.apply(
-            TimelineAction::Key(TimelineKeyAction::ClearSelection),
-            0.0
-        ));
+        assert!(state.apply(TimelineAction::Key(TimelineKeyAction::ClearSelection), 0.0));
         assert_eq!(state.selection, None);
-        assert!(!state.apply(
-            TimelineAction::Key(TimelineKeyAction::ClearSelection),
-            0.0
-        ));
+        assert!(!state.apply(TimelineAction::Key(TimelineKeyAction::ClearSelection), 0.0));
         assert!(state.apply(
             TimelineAction::SetSelection {
                 selection: Some(TimeSpan {
@@ -1233,12 +1275,18 @@ mod tests {
         let palette = Palette::DARK;
         let mut state = state();
         assert!(state.apply(
-            TimelineAction::PointerDown { x: 200.0, shift: true },
+            TimelineAction::PointerDown {
+                x: 200.0,
+                shift: true
+            },
             1_000.0
         ));
         assert!(state.apply(TimelineAction::PointerMove { x: 700.0 }, 1_000.0));
         assert!(state.apply(
-            TimelineAction::PointerUp { x: 700.0, cancelled: false },
+            TimelineAction::PointerUp {
+                x: 700.0,
+                cancelled: false
+            },
             1_000.0
         ));
         let shape = timeline_shape(&state, 900.0, 80.0, 16.0, palette);

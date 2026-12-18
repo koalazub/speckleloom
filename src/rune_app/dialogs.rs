@@ -114,10 +114,9 @@ pub fn open_recording_dialog(_state: &mut AppState, tx: &mut Tx) {
             Ok(None) => state
                 .windows
                 .note_dialog_cancelled(DialogPurpose::OpenRecording),
-            Err(error) => state.windows.note_dialog_failed(
-                DialogPurpose::OpenRecording,
-                DialogError::FileDialog(error),
-            ),
+            Err(error) => state
+                .windows
+                .note_dialog_failed(DialogPurpose::OpenRecording, DialogError::FileDialog(error)),
         },
     );
 }
@@ -139,11 +138,7 @@ pub fn inspect_provenance_dialog(_state: &mut AppState, tx: &mut Tx) {
     );
 }
 
-pub fn save_recording_dialog(
-    _state: &mut AppState,
-    tx: &mut Tx,
-    suggested_name: Option<String>,
-) {
+pub fn save_recording_dialog(_state: &mut AppState, tx: &mut Tx, suggested_name: Option<String>) {
     let options = save_recording_options(default_directory(), suggested_name);
     tx.save_file(
         options,
@@ -152,10 +147,9 @@ pub fn save_recording_dialog(
             Ok(None) => state
                 .windows
                 .note_dialog_cancelled(DialogPurpose::SaveRecording),
-            Err(error) => state.windows.note_dialog_failed(
-                DialogPurpose::SaveRecording,
-                DialogError::FileDialog(error),
-            ),
+            Err(error) => state
+                .windows
+                .note_dialog_failed(DialogPurpose::SaveRecording, DialogError::FileDialog(error)),
         },
     );
 }
@@ -213,13 +207,14 @@ mod tests {
         assert_eq!(provenance.title, "Inspect Recording File");
         assert_eq!(provenance.confirm_label.as_deref(), Some("Inspect"));
         assert_eq!(provenance.filters.len(), 1);
-        let filter = provenance.filters.first().ok_or("missing provenance filter")?;
+        let filter = provenance
+            .filters
+            .first()
+            .ok_or("missing provenance filter")?;
         assert_eq!(filter.1, vec!["mcap".to_owned()]);
 
-        let save = save_recording_options(
-            Some(PathBuf::from("/tmp")),
-            Some("trial.mcap".to_owned()),
-        );
+        let save =
+            save_recording_options(Some(PathBuf::from("/tmp")), Some("trial.mcap".to_owned()));
         assert_eq!(save.title, "Save Recording");
         assert_eq!(save.file_name.as_deref(), Some("trial.mcap"));
         assert_eq!(save.name_field_label.as_deref(), Some("Save As:"));
@@ -230,7 +225,8 @@ mod tests {
 
     #[test]
     fn folder_options_carry_title_directory_and_confirm_label() {
-        let options = folder_choice_options("Choose Recordings Folder", Some(PathBuf::from("/data")));
+        let options =
+            folder_choice_options("Choose Recordings Folder", Some(PathBuf::from("/data")));
         assert_eq!(options.title, "Choose Recordings Folder");
         assert_eq!(options.directory, Some(PathBuf::from("/data")));
         assert_eq!(options.confirm_label.as_deref(), Some("Choose"));

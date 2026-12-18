@@ -88,11 +88,7 @@ pub fn view(_app: &AppState, cx: &mut Cx<AppState>) -> El {
         .padding(24.0)
         .gap(16.0)
         .fill(background)
-        .child(
-            text(APPLICATION_NAME)
-                .font(type_::TITLE)
-                .color(text_color),
-        )
+        .child(text(APPLICATION_NAME).font(type_::TITLE).color(text_color))
         .child(
             text(format!("Version {}", env!("CARGO_PKG_VERSION")))
                 .font(type_::BODY)
@@ -112,11 +108,7 @@ pub fn view(_app: &AppState, cx: &mut Cx<AppState>) -> El {
                         .w_full()
                         .gap(12.0)
                         .child(text("Platform").font(type_::LABEL).color(secondary))
-                        .child(
-                            text(platform_label())
-                                .font(type_::LABEL)
-                                .color(text_color),
-                        ),
+                        .child(text(platform_label()).font(type_::LABEL).color(text_color)),
                 )
                 .child(
                     row()
@@ -147,9 +139,7 @@ mod tests {
     fn credits_include_rune_and_forks_without_gpui() {
         let rune = CREDITS.iter().find(|credit| credit.project == "Rune");
         assert!(rune.is_some());
-        let forks = CREDITS
-            .iter()
-            .find(|credit| credit.project == "Rune forks");
+        let forks = CREDITS.iter().find(|credit| credit.project == "Rune forks");
         assert!(forks.is_some());
         for credit in CREDITS {
             let fields = [credit.project, credit.attribution, credit.license];

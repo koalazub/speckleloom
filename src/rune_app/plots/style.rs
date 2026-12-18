@@ -87,28 +87,34 @@ pub fn surface_shape(width: f32, height: f32, rem: f32, palette: Palette) -> Sha
     let rem = sanitize_rem(rem);
     let width = sanitize_dimension(width, rem);
     let height = sanitize_dimension(height, rem);
-    let radius = rem_units(rem, PLOT_SURFACE_RADIUS_REM).min(width * 0.5).min(height * 0.5);
-    Shape::new()
-        .view_box(width, height)
-        .rounded_rect([0.0, 0.0, width, height], radius, Palette::color(palette.inset))
+    let radius = rem_units(rem, PLOT_SURFACE_RADIUS_REM)
+        .min(width * 0.5)
+        .min(height * 0.5);
+    Shape::new().view_box(width, height).rounded_rect(
+        [0.0, 0.0, width, height],
+        radius,
+        Palette::color(palette.inset),
+    )
 }
 
 pub fn chart_surface_shape(width: f32, height: f32, rem: f32, palette: Palette) -> Shape {
     let rem = sanitize_rem(rem);
     let width = sanitize_dimension(width, rem);
     let height = sanitize_dimension(height, rem);
-    let radius = rem_units(rem, PLOT_SURFACE_RADIUS_REM).min(width * 0.5).min(height * 0.5);
-    let hairline = rem_units(rem, HAIRLINE_REM).min(width * 0.5).min(height * 0.5);
+    let radius = rem_units(rem, PLOT_SURFACE_RADIUS_REM)
+        .min(width * 0.5)
+        .min(height * 0.5);
+    let hairline = rem_units(rem, HAIRLINE_REM)
+        .min(width * 0.5)
+        .min(height * 0.5);
     let inner_w = (width - 2.0 * hairline).max(0.0);
     let inner_h = (height - 2.0 * hairline).max(0.0);
     let inner_radius = (radius - hairline).max(0.0);
-    let mut shape = Shape::new()
-        .view_box(width, height)
-        .rounded_rect(
-            [0.0, 0.0, width, height],
-            radius,
-            Palette::color(palette.border).alpha(0.5),
-        );
+    let mut shape = Shape::new().view_box(width, height).rounded_rect(
+        [0.0, 0.0, width, height],
+        radius,
+        Palette::color(palette.border).alpha(0.5),
+    );
     if inner_w > 0.0 && inner_h > 0.0 {
         shape = shape.rounded_rect(
             [hairline, hairline, inner_w, inner_h],
@@ -195,8 +201,16 @@ pub fn push_dashed_vertical(
     {
         return shape;
     }
-    let dash = if dash.is_finite() && dash > 0.0 { dash } else { return shape };
-    let gap = if gap.is_finite() && gap >= 0.0 { gap } else { 0.0 };
+    let dash = if dash.is_finite() && dash > 0.0 {
+        dash
+    } else {
+        return shape;
+    };
+    let gap = if gap.is_finite() && gap >= 0.0 {
+        gap
+    } else {
+        0.0
+    };
     let (start, end) = if y_start <= y_end {
         (y_start, y_end)
     } else {
@@ -235,8 +249,16 @@ pub fn push_dashed_horizontal(
     {
         return shape;
     }
-    let dash = if dash.is_finite() && dash > 0.0 { dash } else { return shape };
-    let gap = if gap.is_finite() && gap >= 0.0 { gap } else { 0.0 };
+    let dash = if dash.is_finite() && dash > 0.0 {
+        dash
+    } else {
+        return shape;
+    };
+    let gap = if gap.is_finite() && gap >= 0.0 {
+        gap
+    } else {
+        0.0
+    };
     let (start, end) = if x_start <= x_end {
         (x_start, x_end)
     } else {
@@ -258,11 +280,7 @@ pub fn push_dashed_horizontal(
 }
 
 pub fn push_disc(shape: Shape, center_x: f32, center_y: f32, radius: f32, color: Color) -> Shape {
-    if !center_x.is_finite()
-        || !center_y.is_finite()
-        || !radius.is_finite()
-        || radius <= 0.0
-    {
+    if !center_x.is_finite() || !center_y.is_finite() || !radius.is_finite() || radius <= 0.0 {
         return shape;
     }
     let mut points = Vec::with_capacity(DISC_SEGMENTS);
