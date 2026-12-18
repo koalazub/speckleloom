@@ -45,10 +45,10 @@ pub(crate) struct DeviceIdentity {
 }
 
 pub(crate) fn trial_geometry(meta: &TrialMeta) -> SensorGeometry {
-    match meta.sensor.as_ref().and_then(|sensor| sensor.geometry) {
-        Some(geometry) => geometry,
-        None => SensorGeometry::EVK4,
-    }
+    meta.sensor
+        .as_ref()
+        .and_then(|sensor| sensor.geometry)
+        .unwrap_or(SensorGeometry::EVK4)
 }
 
 fn validate_bounded_metadata(
@@ -201,16 +201,20 @@ pub(crate) fn bench_metadata(
     Ok(bench)
 }
 
+fn parse_loading_mode(value: &str) -> NativeLoadingMode {
+    let Ok(mode) = NativeLoadingMode::parse(value) else {
+        return NativeLoadingMode::Unknown;
+    };
+    mode
+}
+
 pub(crate) fn recording_context_metadata(
     meta: &TrialMeta,
 ) -> Result<BTreeMap<String, String>, TrialIoError> {
     let loading_mode = match &meta.loading_mode {
         Some(LoadingMode::Pressure) => NativeLoadingMode::Pressure,
         Some(LoadingMode::Shear) => NativeLoadingMode::Shear,
-        Some(LoadingMode::Custom(value)) => match NativeLoadingMode::parse(value) {
-            Ok(mode) => mode,
-            Err(_) => NativeLoadingMode::Unknown,
-        },
+        Some(LoadingMode::Custom(value)) => parse_loading_mode(value),
         None => NativeLoadingMode::Unknown,
     };
     let skin_sample = match &meta.skin_sample {
@@ -283,7 +287,7 @@ pub(crate) fn parse_device_attachment(data: &[u8]) -> Result<DeviceIdentity, Tri
     let envelope = decode_envelope(data).map_err(|source| {
         TrialIoError::InvalidAttachmentEnvelope {
             name: DEVICE_ATTACHMENT_NAME.to_owned(),
-            source,
+            source: Box::new(source),
         }
     })?;
     if envelope.payload_type() != wire::Payload::SessionReady {
@@ -338,7 +342,7 @@ pub(crate) fn parse_completion_attachment(data: &[u8]) -> Result<u64, TrialIoErr
     let envelope = decode_envelope(data).map_err(|source| {
         TrialIoError::InvalidAttachmentEnvelope {
             name: COMPLETION_ATTACHMENT_NAME.to_owned(),
-            source,
+            source: Box::new(source),
         }
     })?;
     if envelope.payload_type() != wire::Payload::SessionFinished {
@@ -353,7 +357,7 @@ pub(crate) fn parse_completion_attachment(data: &[u8]) -> Result<u64, TrialIoErr
             expected: "SessionFinished",
         }
     })?;
-    let error = finished.error().map_or("", |value| value);
+    let error = finished.error().unwrap_or("");
     if !error.is_empty() {
         return Err(TrialIoError::IncompleteRecording {
             error: error.to_owned(),
@@ -369,7 +373,7 @@ pub(crate) fn parse_completion_attachment(data: &[u8]) -> Result<u64, TrialIoErr
 pub(crate) fn validate_flatbuffer_attachment(name: &str, data: &[u8]) -> Result<(), TrialIoError> {
     decode_envelope(data).map_err(|source| TrialIoError::InvalidAttachmentEnvelope {
         name: name.to_owned(),
-        source,
+        source: Box::new(source),
     })?;
     Ok(())
 }
@@ -570,10 +574,11 @@ pub(crate) fn trial_meta_from_native(
         meta.software = software.clone();
     }
     meta.notes = legacy_setting(bench, NOTES_KEY);
-    let evt_format = match bench.get(EVT_FORMAT_KEY) {
-        Some(value) => Some(parse_evt_format(value)?),
-        None => None,
-    };
+    let evt_format = bench
+        .get(EVT_FORMAT_KEY)
+        .map(String::as_str)
+        .map(parse_evt_format)
+        .transpose()?;
     meta.sensor = Some(SensorConfig {
         name: (!device.name.is_empty()).then(|| device.name.clone()),
         serial: (!device.serial.is_empty()).then(|| device.serial.clone()),
@@ -733,9 +738,8 @@ mod tests {
 
     #[test]
     fn attachment_and_bounds_failures_are_typed() -> TestResult {
-        let error = match parse_device_attachment(b"not-a-flatbuffer-envelope") {
-            Ok(_) => return Err("invalid device attachment must fail".into()),
-            Err(error) => error,
+        let Err(error) = parse_device_attachment(b"not-a-flatbuffer-envelope") else {
+            return Err("invalid device attachment must fail".into());
         };
         let TrialIoError::InvalidAttachmentEnvelope { name, .. } = &error else {
             return Err(format!("unexpected attachment error: {error}").into());

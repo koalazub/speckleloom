@@ -449,7 +449,7 @@ pub enum TrialIoError {
     AttachmentEnvelope {
         name: String,
         #[source]
-        source: capture_protocol_core::ProtocolError,
+        source: Box<capture_protocol_core::ProtocolError>,
     },
     #[error("output already exists: {}", .path.display())]
     OutputExists { path: std::path::PathBuf },
@@ -583,7 +583,7 @@ pub enum TrialIoError {
     InvalidAttachmentEnvelope {
         name: String,
         #[source]
-        source: capture_protocol_core::ProtocolError,
+        source: Box<capture_protocol_core::ProtocolError>,
     },
     #[error("MCAP {name} payload is not {expected}")]
     UnexpectedAttachmentPayload {
@@ -964,13 +964,15 @@ pub fn read_trial_bytes(data: &[u8]) -> Result<Trial, TrialIoError> {
         .get(BENCH_METADATA_NAME)
         .ok_or(TrialIoError::MissingBenchMetadata)?;
     let meta = trial_meta_from_native(bench, context.as_ref(), &device)?;
-    let stats_json = match metadata.get(RUN_STATS_METADATA_NAME) {
-        Some(stats) => Some(match stats.get("json") {
-            Some(json) => json.clone(),
-            None => serde_json::to_string(stats)?,
-        }),
-        None => None,
-    };
+    let stats_json = metadata
+        .get(RUN_STATS_METADATA_NAME)
+        .map(|stats| -> Result<String, TrialIoError> {
+            match stats.get("json") {
+                Some(json) => Ok(json.clone()),
+                None => serde_json::to_string(stats).map_err(TrialIoError::MetaJson),
+            }
+        })
+        .transpose()?;
 
     let mut events = vec![];
     let mut triggers = vec![];
@@ -1463,7 +1465,7 @@ mod tests {
                 t_sensor_us: 1_000 + i * 37,
                 x: (i * 11) as u16,
                 y: (i * 7) as u16,
-                polarity: i % 2 == 0,
+                polarity: i.is_multiple_of(2),
             })
             .collect();
         let packed = pack_events(&evs)?;
@@ -1488,7 +1490,7 @@ mod tests {
 
     #[test]
     fn unpackers_reject_nonmonotonic_timestamps() -> TestResult {
-        let events = vec![
+        let events = [
             EventCd {
                 t_sensor_us: 100,
                 x: 1,
@@ -1516,7 +1518,7 @@ mod tests {
             Err(BatchError::NonMonotonicEvents)
         ));
 
-        let triggers = vec![
+        let triggers = [
             TriggerEvent {
                 t_sensor_us: 20,
                 id: 0,
@@ -1533,7 +1535,7 @@ mod tests {
             Err(BatchError::NonMonotonicTriggers)
         ));
 
-        let rates = vec![
+        let rates = [
             RateRecord {
                 window_center_sensor_us: 20,
                 total_hz: 1.0,
@@ -1743,9 +1745,8 @@ mod tests {
     fn truncated_file_reports_malformed_summary_with_source() -> TestResult {
         let (dir, path) = tmp_path("truncated.mcap")?;
         std::fs::write(&path, b"\x89MCAP0\r\n\x1F")?;
-        let error = match read_trial(&path) {
-            Ok(_) => return Err("truncated file must fail".into()),
-            Err(error) => error,
+        let Err(error) = read_trial(&path) else {
+            return Err("truncated file must fail".into());
         };
         assert!(error.to_string().contains("summary"));
         assert!(matches!(&error, TrialIoError::MalformedSummary { .. }));
@@ -1758,9 +1759,8 @@ mod tests {
     fn output_and_metadata_failures_are_typed() -> TestResult {
         let (dir, path) = tmp_path("existing.mcap")?;
         std::fs::write(&path, b"existing")?;
-        let error = match TrialWriter::create(&path, &sample_meta()) {
-            Ok(_) => return Err("existing output must be rejected".into()),
-            Err(error) => error,
+        let Err(error) = TrialWriter::create(&path, &sample_meta()) else {
+            return Err("existing output must be rejected".into());
         };
         assert!(matches!(
             &error,
@@ -1769,9 +1769,8 @@ mod tests {
 
         let invalid_meta = TrialMeta::new("", "2026-08-23T00:00:00Z");
         let fresh = dir.path().join("invalid.mcap");
-        let error = match TrialWriter::create(&fresh, &invalid_meta) {
-            Ok(_) => return Err("invalid metadata must be rejected".into()),
-            Err(error) => error,
+        let Err(error) = TrialWriter::create(&fresh, &invalid_meta) else {
+            return Err("invalid metadata must be rejected".into());
         };
         assert!(matches!(
             &error,
@@ -1789,9 +1788,8 @@ mod tests {
             serial: "serial".into(),
             geometry: SensorGeometry::EVK4,
         };
-        let error = match super::metadata::trial_meta_from_native(&bench, None, &device) {
-            Ok(_) => return Err("invalid bench integer must fail".into()),
-            Err(error) => error,
+        let Err(error) = super::metadata::trial_meta_from_native(&bench, None, &device) else {
+            return Err("invalid bench integer must fail".into());
         };
         let TrialIoError::MetadataInvalidInteger {
             name,

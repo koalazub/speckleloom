@@ -201,7 +201,7 @@ fn research_writer_mcap_reads_through_native_reader_and_back() -> TestResult {
             t_sensor_us: 1_000 + index * 37,
             x: (index * 3) as u16,
             y: (index * 2) as u16,
-            polarity: index % 2 == 0,
+            polarity: index.is_multiple_of(2),
         })
         .collect();
     let triggers = vec![
