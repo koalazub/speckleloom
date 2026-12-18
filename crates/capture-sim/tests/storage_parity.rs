@@ -18,9 +18,9 @@ use capture_sim::{
     recording_marker_paths, validate_replay_index, validate_settings_bytes,
 };
 use native_raw_evt3::{
-    CompletionMarker, Evt3InitialState, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec,
-    RawEvt3Writer, RecoveredRecording, RecoveryOutcome, SensorGeometry, SourceIdentity, SourceKind,
-    SourceModel, encode_evidence_block_record, encode_evidence_completion_record,
+    CompletionMarker, Evt3InitialState, Evt3TimestampStateError, RawEvt3Outcome, RawEvt3PoolConfig,
+    RawEvt3Spec, RawEvt3Writer, RecoveredRecording, RecoveryOutcome, SensorGeometry, SourceIdentity,
+    SourceKind, SourceModel, encode_evidence_block_record, encode_evidence_completion_record,
 };
 use native_recording::{
     INCOMPLETE_MARKER_CONTENT, NativeDeviceInfo, NativeRecorder, NativeRecordingConfiguration,
@@ -718,7 +718,9 @@ fn real_filesystem_artifact_chains_preserve_ordered_cleanup_and_no_overwrite()
     };
     assert!(matches!(
         prepared.start(None, Some(invalid_state)),
-        Err(native_raw_evt3::RawEvt3Error::InvalidInitialState(_))
+        Err(native_raw_evt3::RawEvt3Error::InvalidTimestampState(
+            Evt3TimestampStateError::TimestampFieldsOutOfRange
+        ))
     ));
     assert!(!invalid_path.exists());
     let mut raw_names = fs::read_dir(&raw_dir)?

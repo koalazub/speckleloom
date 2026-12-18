@@ -576,7 +576,7 @@ fn protocol_boundaries_and_decode_errors_preserve_typed_classification() -> Test
         "envelope without PCAP identifier must be rejected",
     )?;
     assert!(
-        matches!(&invalid_payload, ProtocolError::InvalidFlatbuffer(_)),
+        matches!(&invalid_payload, ProtocolError::InvalidIdentifier),
         "unexpected envelope error: {invalid_payload:?}"
     );
     assert_eq!(

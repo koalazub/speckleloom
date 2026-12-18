@@ -34,7 +34,7 @@ use native_raw_evt3::{
 };
 use native_recording::{
     INCOMPLETE_MARKER_CONTENT, NativeDeviceInfo, NativeRecorder, NativeRecordingConfiguration,
-    recording_marker_path, recovery_marker_path,
+    NativeRecordingError, recording_marker_path, recovery_marker_path,
 };
 use native_stream_types::{
     NativeBatch, NativeEvent, NativeTrigger, PiezoBatch, PiezoSample as ProductionPiezoSample,
@@ -598,7 +598,11 @@ fn typed_storage_error_parity_for_missing_and_colliding_paths()
     )
     .err()
     .ok_or_else(|| io::Error::other("existing production destination must be rejected"))?;
-    assert!(production_collision.contains("cannot create"));
+    assert!(matches!(
+        &production_collision,
+        NativeRecordingError::CreateFile { .. }
+    ));
+    assert!(production_collision.to_string().contains("cannot create"));
     assert_eq!(fs::read(&real_mcap_path)?, mcap_bytes);
     assert!(!recording_marker_path(&real_mcap_path).exists());
 

@@ -2866,7 +2866,7 @@ mod tests {
         let fault = expect_err(malformed.feed(&packet, &mut messages), "malformed frame")?;
         assert!(matches!(
             fault,
-            FramingFault::Protocol(capture_protocol_core::ProtocolError::InvalidFlatbuffer(_))
+            FramingFault::Protocol(capture_protocol_core::ProtocolError::InvalidIdentifier)
         ));
         Ok(())
     }
