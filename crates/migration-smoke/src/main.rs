@@ -65,7 +65,7 @@ fn spec() -> AppSpec<State> {
 #[derive(Debug)]
 enum SmokeFailure {
     MissingSwitch,
-    Presentation(#[source] PresentationFailure),
+    Presentation(PresentationFailure),
 }
 
 impl fmt::Display for SmokeFailure {
