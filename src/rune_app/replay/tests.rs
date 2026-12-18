@@ -6,12 +6,13 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use super::*;
 use crate::playback_shortcuts::{PLAYBACK_ACTIONS, PlaybackAction};
 use crate::replay_analysis::{
-    ClipExportMode, ClipExportProgress, DEFAULT_PLAYBACK_RATE, FilterParameter,
-    PlaybackSelection, ReplayAnalysisOutcome, ReplayAnalysisProgressEvent,
-    ReplayAnalysisRequest, ReplayAnalysisResult, ReplayFilterChain, ReplayFilterField,
-    ReplayFilterKind, ReplayFilterSpec, ReplayOperation, ReplayRate, ReplayRequestId,
-    ReplaySessionGeneration, ReplayTimelineDescriptor, SensorGeometry,
+    ClipExportMode, ClipExportProgress, DEFAULT_PLAYBACK_RATE, FilterParameter, PlaybackSelection,
+    ReplayAnalysisOutcome, ReplayAnalysisProgressEvent, ReplayAnalysisRequest,
+    ReplayAnalysisResult, ReplayFilterChain, ReplayFilterField, ReplayFilterKind, ReplayFilterSpec,
+    ReplayOperation, ReplayRate, ReplayRequestId, ReplaySessionGeneration,
+    ReplayTimelineDescriptor, SensorGeometry,
 };
+use crate::rune_app::state::AppState;
 
 const GENERATION: ReplaySessionGeneration = ReplaySessionGeneration(3);
 const SOURCE_GENERATION: u64 = 1;
@@ -48,6 +49,12 @@ fn snapshot_at(cursor_us: u64) -> Result<ReplayAnalysisSnapshot, String> {
     snapshot.timeline.next_step_target_us =
         (cursor_us < END_US).then_some((cursor_us + 1_000).min(END_US));
     Ok(snapshot)
+}
+
+fn app_with_replay(replay: ReplayState) -> AppState {
+    let mut app = AppState::default();
+    app.replay = replay;
+    app
 }
 
 fn ready_state() -> Result<ReplayState, String> {
@@ -115,19 +122,19 @@ fn boxed(message: String) -> Box<dyn std::error::Error> {
 }
 
 #[test]
-fn timecode_parse_and_format_preserve_bounds_and_uint64_limits(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn timecode_parse_and_format_preserve_bounds_and_uint64_limits()
+-> Result<(), Box<dyn std::error::Error>> {
     let bounds = SensorTimeBounds::new(100, 100_000_100)?;
     assert_eq!(
         parse_replay_timecode(" 00:01.250 ", bounds)?,
         100 + 1_250_000
     );
     assert_eq!(parse_replay_timecode("12.5", bounds)?, 100 + 12_500_000);
-    assert_eq!(parse_replay_timecode("1:02.000003", bounds)?, 100 + 62_000_003);
     assert_eq!(
-        parse_replay_timecode("00:00:02", bounds)?,
-        100 + 2_000_000
+        parse_replay_timecode("1:02.000003", bounds)?,
+        100 + 62_000_003
     );
+    assert_eq!(parse_replay_timecode("00:00:02", bounds)?, 100 + 2_000_000);
     assert_eq!(
         parse_replay_timecode("", bounds),
         Err(TimecodeParseError::Empty)
@@ -157,7 +164,7 @@ fn timecode_parse_and_format_preserve_bounds_and_uint64_limits(
         Err(TimecodeParseError::ComponentRange)
     );
     assert_eq!(
-        parse_replay_timecode("100", bounds),
+        parse_replay_timecode("100.000001", bounds),
         Err(TimecodeParseError::OutOfRange)
     );
     assert_eq!(
@@ -165,33 +172,27 @@ fn timecode_parse_and_format_preserve_bounds_and_uint64_limits(
         Err(TimecodeParseError::OutOfRange)
     );
     let max_bounds = SensorTimeBounds::new(u64::MAX - 100, u64::MAX)?;
-    assert_eq!(
-        parse_replay_timecode("0.000100", max_bounds)?,
-        u64::MAX
-    );
+    assert_eq!(parse_replay_timecode("0.000100", max_bounds)?, u64::MAX);
     assert_eq!(
         parse_replay_timecode("0.000101", max_bounds),
         Err(TimecodeParseError::OutOfRange)
     );
-    assert_eq!(
-        format_editable_timecode(1_250_000),
-        "00:01.250000"
-    );
-    assert_eq!(
-        format_editable_timecode(3_600_000_000),
-        "01:00:00.000000"
-    );
+    assert_eq!(format_editable_timecode(1_250_000), "00:01.250000");
+    assert_eq!(format_editable_timecode(3_600_000_000), "01:00:00.000000");
     assert_eq!(format_relative_time(1_250_000), "00:01.250");
     assert_eq!(ReplayTimeUnit::Clock.format(1_250_000), "00:01.250");
     assert_eq!(ReplayTimeUnit::Seconds.format(1_250_000), "1.250000 s");
-    assert_eq!(ReplayTimeUnit::Milliseconds.format(1_250_000), "1250.000 ms");
+    assert_eq!(
+        ReplayTimeUnit::Milliseconds.format(1_250_000),
+        "1250.000 ms"
+    );
     assert_eq!(ReplayTimeUnit::Microseconds.format(1_250_000), "1250000 µs");
     Ok(())
 }
 
 #[test]
-fn playback_shortcut_mapping_covers_defaults_and_persisted_bindings(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn playback_shortcut_mapping_covers_defaults_and_persisted_bindings()
+-> Result<(), Box<dyn std::error::Error>> {
     let shortcuts = PlaybackShortcuts::default();
     for action in PLAYBACK_ACTIONS {
         assert!(!shortcuts.bindings(action).is_empty());
@@ -274,10 +275,7 @@ fn playback_shortcut_mapping_covers_defaults_and_persisted_bindings(
         ("shortcut.toggle_playback".into(), "shift-space".into()),
         ("shortcut.seek_backward".into(), "h".into()),
     ])?;
-    assert_eq!(
-        action_for_key_event(&loaded, &space),
-        None
-    );
+    assert_eq!(action_for_key_event(&loaded, &space), None);
     assert_eq!(
         action_for_key_event(&loaded, &key_event(Key::Text(" ".into()), shifted)),
         Some(PlaybackAction::TogglePlayback)
@@ -294,10 +292,12 @@ fn playback_shortcut_mapping_covers_defaults_and_persisted_bindings(
 }
 
 #[test]
-fn filter_chain_editing_parameter_validation_apply_reset_and_bypass(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn filter_chain_editing_parameter_validation_apply_reset_and_bypass()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut state = ready_state().map_err(boxed)?;
-    state.activate(ReplayPanelAction::AddFilter(ReplayFilterKind::TemporalRange));
+    state.activate(ReplayPanelAction::AddFilter(
+        ReplayFilterKind::TemporalRange,
+    ));
     assert_eq!(
         state.draft_filters().map(|filters| filters.filters.len()),
         Some(1)
@@ -351,10 +351,7 @@ fn filter_chain_editing_parameter_validation_apply_reset_and_bypass(
         .ok_or("missing draft filters")?;
     assert_eq!(
         order,
-        vec![
-            ReplayFilterKind::Polarity,
-            ReplayFilterKind::TemporalRange
-        ]
+        vec![ReplayFilterKind::Polarity, ReplayFilterKind::TemporalRange]
     );
     state.activate(ReplayPanelAction::TogglePolarityOn(0));
     let polarity_toggled = matches!(
@@ -403,10 +400,7 @@ fn filter_chain_editing_parameter_validation_apply_reset_and_bypass(
     );
     let mut applied_snapshot = snapshot_base().map_err(boxed)?;
     applied_snapshot.filters = expected_filters;
-    assert!(state.intake_result(
-        applied_result(&request, applied_snapshot, true),
-        None
-    ));
+    assert!(state.intake_result(applied_result(&request, applied_snapshot, true), None));
     assert!(!state.filters_dirty());
     assert_eq!(
         state.snapshot().map(|snapshot| snapshot.filters.clone()),
@@ -423,10 +417,7 @@ fn filter_chain_editing_parameter_validation_apply_reset_and_bypass(
             reset_temporal_state: true
         }
     ));
-    assert!(state.mark_dispatched(
-        bypass_request.generation,
-        bypass_request.request_id
-    ));
+    assert!(state.mark_dispatched(bypass_request.generation, bypass_request.request_id));
     let mut bypassed_snapshot = state.snapshot().cloned().ok_or("missing snapshot")?;
     bypassed_snapshot.filters_bypassed = true;
     assert!(state.intake_result(
@@ -452,10 +443,7 @@ fn filter_chain_editing_parameter_validation_apply_reset_and_bypass(
     let mut reset_snapshot = state.snapshot().cloned().ok_or("missing snapshot")?;
     reset_snapshot.filters = ReplayFilterChain::empty();
     reset_snapshot.filters_bypassed = false;
-    assert!(state.intake_result(
-        applied_result(&reset_request, reset_snapshot, true),
-        None
-    ));
+    assert!(state.intake_result(applied_result(&reset_request, reset_snapshot, true), None));
     assert!(
         state
             .snapshot()
@@ -465,8 +453,8 @@ fn filter_chain_editing_parameter_validation_apply_reset_and_bypass(
 }
 
 #[test]
-fn clip_export_modes_validate_progress_cancel_and_destination(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn clip_export_modes_validate_progress_cancel_and_destination()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut state = ready_state().map_err(boxed)?;
     state.activate(ReplayPanelAction::ExportClip);
     assert!(
@@ -482,19 +470,15 @@ fn clip_export_modes_validate_progress_cancel_and_destination(
         .map_err(|error| error.to_string())?;
     let queued = dispatch_one(&mut state).map_err(boxed)?;
     assert_eq!(queued.request_id, select_request);
-    assert_eq!(
-        queued.operation,
-        ReplayOperation::SelectRange { range }
-    );
+    assert_eq!(queued.operation, ReplayOperation::SelectRange { range });
     let mut selected_snapshot = snapshot_at(BASE_CURSOR_US).map_err(boxed)?;
     selected_snapshot.timeline.playback = PlaybackSelection::Committed(range);
-    assert!(state.intake_result(
-        applied_result(&queued, selected_snapshot, true),
-        None
-    ));
+    assert!(state.intake_result(applied_result(&queued, selected_snapshot, true), None));
     assert_eq!(state.selected_range(), Some(range));
 
-    state.activate(ReplayPanelAction::SelectExportMode(ClipExportMode::OriginalEvents));
+    state.activate(ReplayPanelAction::SelectExportMode(
+        ClipExportMode::OriginalEvents,
+    ));
     assert!(state.export_enabled());
     state.activate(ReplayPanelAction::ExportClip);
     let export_request = take_one(&mut state).map_err(boxed)?;
@@ -511,7 +495,11 @@ fn clip_export_modes_validate_progress_cancel_and_destination(
     assert_eq!(mode, ClipExportMode::OriginalEvents);
     assert_eq!(output_path.parent(), Some(std::path::Path::new("/exports")));
     assert_ne!(output_path, export_request.input_path);
-    assert!(output_path.extension().is_some_and(|extension| extension == "mcap"));
+    assert!(
+        output_path
+            .extension()
+            .is_some_and(|extension| extension == "mcap")
+    );
     let mut prepared_snapshot = state.snapshot().cloned().ok_or("missing snapshot")?;
     prepared_snapshot.filters = state.draft_filters().cloned().ok_or("missing draft")?;
     let request_id = export_request.request_id;
@@ -573,7 +561,9 @@ fn clip_export_modes_validate_progress_cancel_and_destination(
             .is_some_and(|message| message.contains("cancelled"))
     );
 
-    state.activate(ReplayPanelAction::SelectExportMode(ClipExportMode::FilteredDerived));
+    state.activate(ReplayPanelAction::SelectExportMode(
+        ClipExportMode::FilteredDerived,
+    ));
     assert!(!state.export_enabled());
     state.activate(ReplayPanelAction::ExportClip);
     assert!(
@@ -585,26 +575,27 @@ fn clip_export_modes_validate_progress_cancel_and_destination(
 
     let mut derived_snapshot = snapshot_at(BASE_CURSOR_US).map_err(boxed)?;
     derived_snapshot.timeline.playback = PlaybackSelection::Committed(range);
-    derived_snapshot.filters.filters.push(ReplayFilterSpec::TemporalRange(
-        crate::replay_analysis::TemporalRangeFilter {
-            start_us: 200_000,
-            end_us_exclusive: 800_000,
-        },
-    ));
+    derived_snapshot
+        .filters
+        .filters
+        .push(ReplayFilterSpec::TemporalRange(
+            crate::replay_analysis::TemporalRangeFilter {
+                start_us: 200_000,
+                end_us_exclusive: 800_000,
+            },
+        ));
     state.activate(ReplayPanelAction::AddFilter(ReplayFilterKind::Polarity));
     assert!(state.export_mode_hint().is_some());
     assert!(!state.export_enabled());
     assert!(state.filters_dirty());
-    assert!(
-        derived_snapshot.validate().is_ok()
-    );
+    assert!(derived_snapshot.validate().is_ok());
     assert!(prepared_snapshot.validate().is_ok());
     Ok(())
 }
 
 #[test]
-fn scrub_paint_settles_only_on_matching_frame_and_rejects_stale_sequence(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn scrub_paint_settles_only_on_matching_frame_and_rejects_stale_sequence()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut state = ready_state().map_err(boxed)?;
     state.begin_scrub().map_err(|error| error.to_string())?;
     state
@@ -624,11 +615,7 @@ fn scrub_paint_settles_only_on_matching_frame_and_rejects_stale_sequence(
         }
     );
     assert!(state.intake_result(
-        applied_result(
-            &request,
-            snapshot_at(1_500_000).map_err(boxed)?,
-            true
-        ),
+        applied_result(&request, snapshot_at(1_500_000).map_err(boxed)?, true),
         None
     ));
     assert!(state.last_scrub_paint_latency().is_none());
@@ -642,8 +629,8 @@ fn scrub_paint_settles_only_on_matching_frame_and_rejects_stale_sequence(
 }
 
 #[test]
-fn stale_generation_and_unknown_request_results_are_rejected(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn stale_generation_and_unknown_request_results_are_rejected()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut state = ready_state().map_err(boxed)?;
     state.activate(ReplayPanelAction::TogglePlayback);
     let request = take_one(&mut state).map_err(boxed)?;
@@ -705,12 +692,13 @@ fn stale_generation_and_unknown_request_results_are_rejected(
 }
 
 #[test]
-fn request_deadline_expiry_clears_pending_state(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn request_deadline_expiry_clears_pending_state() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = ready_state().map_err(boxed)?;
     state.activate(ReplayPanelAction::TogglePlayback);
     let request = take_one(&mut state).map_err(boxed)?;
-    let deadline = state.request_deadline().ok_or("request must have a deadline")?;
+    let deadline = state
+        .request_deadline()
+        .ok_or("request must have a deadline")?;
     assert!(state.pending_request().is_some());
     assert!(!state.expire_request_at(Instant::now()));
     assert!(state.expire_request_at(deadline + Duration::from_secs(1)));
@@ -722,8 +710,7 @@ fn request_deadline_expiry_clears_pending_state(
 }
 
 #[test]
-fn wheel_and_pinch_coalesce_to_latest_seek_target(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn wheel_and_pinch_coalesce_to_latest_seek_target() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = ready_state().map_err(boxed)?;
     state.set_track_geometry(0.0, 100.0);
     assert!(state.scrub_by_scroll(100.0, 0.0, 100.0));
@@ -770,8 +757,8 @@ fn wheel_and_pinch_coalesce_to_latest_seek_target(
 }
 
 #[test]
-fn range_drag_selects_half_open_range_and_requests_loop(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn range_drag_selects_half_open_range_and_requests_loop() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut state = ready_state().map_err(boxed)?;
     state.set_track_geometry(0.0, 100.0);
     assert!(state.begin_range_drag(20.0, RangeDragMode::New, 100.0));
@@ -791,10 +778,8 @@ fn range_drag_selects_half_open_range_and_requests_loop(
         }
     );
     let mut selected = snapshot_at(BASE_CURSOR_US).map_err(boxed)?;
-    selected.timeline.playback = PlaybackSelection::Committed(SensorTimeRange::new(
-        400_000,
-        1_200_001,
-    )?);
+    selected.timeline.playback =
+        PlaybackSelection::Committed(SensorTimeRange::new(400_000, 1_200_001)?);
     assert!(state.intake_result(applied_result(&request, selected, true), None));
     assert_eq!(
         state.selected_range(),
@@ -809,13 +794,16 @@ fn range_drag_selects_half_open_range_and_requests_loop(
 }
 
 #[test]
-fn transport_journey_pause_then_deferred_step_speed_home_end_and_loop(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn transport_journey_pause_then_deferred_step_speed_home_end_and_loop()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut state = ready_state().map_err(boxed)?;
     let space = key_event(Key::Text(" ".into()), Mods::default());
     assert!(state.on_key(&space));
     let play = dispatch_one(&mut state).map_err(boxed)?;
-    assert_eq!(play.operation, ReplayOperation::SetPlayback { playing: true });
+    assert_eq!(
+        play.operation,
+        ReplayOperation::SetPlayback { playing: true }
+    );
     let mut playing = snapshot_at(BASE_CURSOR_US).map_err(boxed)?;
     playing.timeline.playing = true;
     assert!(state.intake_result(applied_result(&play, playing, false), None));
@@ -841,7 +829,11 @@ fn transport_journey_pause_then_deferred_step_speed_home_end_and_loop(
     );
     assert!(state.mark_dispatched(step.generation, step.request_id));
     assert!(state.intake_result(
-        applied_result(&step, snapshot_at(BASE_CURSOR_US - 1_000).map_err(boxed)?, true),
+        applied_result(
+            &step,
+            snapshot_at(BASE_CURSOR_US - 1_000).map_err(boxed)?,
+            true
+        ),
         None
     ));
 
@@ -909,8 +901,7 @@ fn transport_journey_pause_then_deferred_step_speed_home_end_and_loop(
 }
 
 #[test]
-fn set_in_out_clear_range_and_timecode_seek_boundaries(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn set_in_out_clear_range_and_timecode_seek_boundaries() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = ready_state().map_err(boxed)?;
     state.activate(ReplayPanelAction::SetOutPoint);
     let out_request = dispatch_one(&mut state).map_err(boxed)?;
@@ -1025,9 +1016,8 @@ fn set_in_out_clear_range_and_timecode_seek_boundaries(
 }
 
 #[test]
-fn rune_view_exposes_transport_timeline_filters_export_and_rerun_keys(
-) -> Result<(), String> {
-    let state = ready_state()?;
+fn rune_view_exposes_transport_timeline_filters_export_and_rerun_keys() -> Result<(), String> {
+    let state = app_with_replay(ready_state()?);
     let mut runtime = Runtime::new(state, view, (1100.0, 800.0), Env::new(true, 1.0));
     runtime.frame(0.0);
     for key in [
@@ -1085,7 +1075,10 @@ fn rune_view_exposes_transport_timeline_filters_export_and_rerun_keys(
     }
     runtime.click("replay-filter-add-toggle");
     runtime.frame(0.0);
-    if runtime.presented("replay-filter-add-temporal-range").is_none() {
+    if runtime
+        .presented("replay-filter-add-temporal-range")
+        .is_none()
+    {
         return Err("filter choices were not presented".into());
     }
     runtime.click("replay-filter-add-temporal-range");
@@ -1110,9 +1103,8 @@ fn rune_view_exposes_transport_timeline_filters_export_and_rerun_keys(
 }
 
 #[test]
-fn rune_view_click_and_key_wire_to_playback_and_compact_height(
-) -> Result<(), String> {
-    let state = ready_state()?;
+fn rune_view_click_and_key_wire_to_playback_and_compact_height() -> Result<(), String> {
+    let state = app_with_replay(ready_state()?);
     let mut runtime = Runtime::new(state, view, (1100.0, 800.0), Env::new(true, 1.0));
     runtime.frame(0.0);
     runtime.click("replay-play-pause");
@@ -1127,7 +1119,7 @@ fn rune_view_click_and_key_wire_to_playback_and_compact_height(
         return Err("play button did not queue playback".into());
     }
     let mut wide = Runtime::new(
-        ready_state()?,
+        app_with_replay(ready_state()?),
         view,
         (1100.0, 900.0),
         Env::new(true, 1.0),

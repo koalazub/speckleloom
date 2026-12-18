@@ -78,21 +78,11 @@ fn press_button(
     press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
     let node = button_node(key, label, enabled, active, palette);
-    if enabled {
-        node.on_press(press)
-    } else {
-        node
-    }
+    if enabled { node.on_press(press) } else { node }
 }
 
-fn status_text(
-    key: impl Into<String>,
-    label: &str,
-    content: String,
-    palette: Palette,
-) -> El {
-    el()
-        .key(key.into())
+fn status_text(key: impl Into<String>, label: &str, content: String, palette: Palette) -> El {
+    el().key(key.into())
         .role("status")
         .label(label.to_owned())
         .w_full()
@@ -101,14 +91,8 @@ fn status_text(
         .child(text(content).color(Palette::color(palette.secondary)))
 }
 
-fn detail_text(
-    key: impl Into<String>,
-    label: &str,
-    content: String,
-    palette: Palette,
-) -> El {
-    el()
-        .key(key.into())
+fn detail_text(key: impl Into<String>, label: &str, content: String, palette: Palette) -> El {
+    el().key(key.into())
         .role("text")
         .label(label.to_owned())
         .w_full()
@@ -182,18 +166,19 @@ fn time_controls(app: &AppState, palette: Palette) -> El {
                     .on_submit(|app: &mut AppState, _tx: &mut Tx| {
                         app.replay.submit_time_edit();
                     })
-                    .on_input_key(|app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
-                        if event.key == Key::Escape {
-                            app.replay.cancel_time_edit();
-                            true
-                        } else {
-                            false
-                        }
-                    }),
+                    .on_input_key(
+                        |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
+                            if event.key == Key::Escape {
+                                app.replay.cancel_time_edit();
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    ),
             )
             .children(app.replay.time_edit_error().map(|error| {
-                el()
-                    .key("replay-time-edit-error")
+                el().key("replay-time-edit-error")
                     .role("alert")
                     .label("Replay timecode error")
                     .w_full()
@@ -232,8 +217,7 @@ fn time_controls(app: &AppState, palette: Palette) -> El {
         .gap(6.0)
         .child(time_control)
         .child(
-            el()
-                .key("replay-duration")
+            el().key("replay-duration")
                 .role("text")
                 .label(format!("Replay duration {duration_label}"))
                 .px(4.0)
@@ -243,12 +227,7 @@ fn time_controls(app: &AppState, palette: Palette) -> El {
         .child(units)
 }
 
-fn transport_section(
-    app: &AppState,
-    compact: bool,
-    panel_width: f32,
-    palette: Palette,
-) -> El {
+fn transport_section(app: &AppState, compact: bool, panel_width: f32, palette: Palette) -> El {
     let timeline_available = app.replay.snapshot().is_some();
     let can_request = app.replay.can_request() && timeline_available;
     let selected_rate = app.replay.selected_rate_label();
@@ -372,8 +351,7 @@ fn transport_section(
             palette,
         ))
         .child(
-            el()
-                .key("replay-selected-range")
+            el().key("replay-selected-range")
                 .role("text")
                 .label("Replay range summary")
                 .child(
@@ -439,8 +417,7 @@ fn activity_bars(app: &AppState, palette: Palette) -> Vec<El> {
         let on_height = scale(*on_value);
         if on_height > 0.0 {
             bars.push(
-                el()
-                    .key(format!("replay-activity-on-{index}"))
+                el().key(format!("replay-activity-on-{index}"))
                     .role("img")
                     .label(format!("ON activity bin {index}"))
                     .size(3.0, on_height)
@@ -450,8 +427,7 @@ fn activity_bars(app: &AppState, palette: Palette) -> Vec<El> {
         let off_height = scale(*off_value);
         if off_height > 0.0 {
             bars.push(
-                el()
-                    .key(format!("replay-activity-off-{index}"))
+                el().key(format!("replay-activity-off-{index}"))
                     .role("img")
                     .label(format!("OFF activity bin {index}"))
                     .size(3.0, off_height)
@@ -467,8 +443,7 @@ fn range_controls(app: &AppState, palette: Palette) -> Vec<El> {
         return Vec::new();
     }
     vec![
-        el()
-            .key("replay-range-move-handle")
+        el().key("replay-range-move-handle")
             .role("button")
             .label("Move playback range")
             .size(96.0, 20.0)
@@ -483,8 +458,7 @@ fn range_controls(app: &AppState, palette: Palette) -> Vec<El> {
                     drag.w,
                 );
             }),
-        el()
-            .key("replay-range-handle-in")
+        el().key("replay-range-handle-in")
             .role("button")
             .label("Range in handle")
             .size(32.0, 20.0)
@@ -498,8 +472,7 @@ fn range_controls(app: &AppState, palette: Palette) -> Vec<El> {
                     drag.w,
                 );
             }),
-        el()
-            .key("replay-range-handle-out")
+        el().key("replay-range-handle-out")
             .role("button")
             .label("Range out handle")
             .size(32.0, 20.0)
@@ -524,11 +497,7 @@ fn range_controls(app: &AppState, palette: Palette) -> Vec<El> {
     ]
 }
 
-fn timeline_section(
-    app: &AppState,
-    panel_width: f32,
-    palette: Palette,
-) -> El {
+fn timeline_section(app: &AppState, panel_width: f32, palette: Palette) -> El {
     let wheel_width = panel_width;
     let magnify_width = panel_width;
     let scrubber = el()
@@ -544,34 +513,37 @@ fn timeline_section(
             app.replay
                 .handle_timeline_scrub_drag(drag.phase, drag.x, drag.w);
         })
-        .on_wheel(move |app: &mut AppState, event: WheelEvent, _tx: &mut Tx| -> bool {
-            let use_ticks = event.dx == 0.0 && event.dy == 0.0;
-            let dx = if use_ticks {
-                event.ticks_x.map_or(0.0, |ticks| ticks * 24.0)
-            } else {
-                event.dx
-            };
-            let dy = if use_ticks {
-                event.ticks.map_or(0.0, |ticks| ticks * 24.0)
-            } else {
-                event.dy
-            };
-            if dx == 0.0 && dy == 0.0 {
-                return false;
-            }
-            app.replay.scrub_by_scroll(dx, dy, wheel_width)
-        })
+        .on_wheel(
+            move |app: &mut AppState, event: WheelEvent, _tx: &mut Tx| -> bool {
+                let use_ticks = event.dx == 0.0 && event.dy == 0.0;
+                let dx = if use_ticks {
+                    event.ticks_x.map_or(0.0, |ticks| ticks * 24.0)
+                } else {
+                    event.dx
+                };
+                let dy = if use_ticks {
+                    event.ticks.map_or(0.0, |ticks| ticks * 24.0)
+                } else {
+                    event.dy
+                };
+                if dx == 0.0 && dy == 0.0 {
+                    return false;
+                }
+                app.replay.scrub_by_scroll(dx, dy, wheel_width)
+            },
+        )
         .on_magnify(
             move |app: &mut AppState, event: MagnifyEvent, _tx: &mut Tx| -> bool {
                 app.replay.scrub_by_pinch(event.delta, magnify_width)
             },
         )
-        .on_key(|app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
-            app.replay.on_key(event)
-        })
+        .on_key(
+            |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
+                app.replay.on_key(event)
+            },
+        )
         .child(
-            el()
-                .key("replay-timeline-cursor")
+            el().key("replay-timeline-cursor")
                 .role("img")
                 .label("Replay cursor")
                 .size(4.0, 16.0)
@@ -587,8 +559,7 @@ fn timeline_section(
     if let Some(snapshot) = app.replay.snapshot() {
         if snapshot.timeline.previous_step_target_us.is_some() {
             markers.push(
-                el()
-                    .key("replay-prev-step-target")
+                el().key("replay-prev-step-target")
                     .role("img")
                     .label("Previous event target")
                     .size(8.0, 8.0)
@@ -597,8 +568,7 @@ fn timeline_section(
         }
         if snapshot.timeline.next_step_target_us.is_some() {
             markers.push(
-                el()
-                    .key("replay-next-step-target")
+                el().key("replay-next-step-target")
                     .role("img")
                     .label("Next event target")
                     .size(8.0, 8.0)
@@ -680,14 +650,16 @@ fn filter_editor(app: &AppState, index: usize, palette: Palette) -> El {
                         .on_submit(|app: &mut AppState, _tx: &mut Tx| {
                             app.replay.submit_filter_edit();
                         })
-                        .on_input_key(|app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
-                            if event.key == Key::Escape {
-                                app.replay.cancel_filter_edit();
-                                true
-                            } else {
-                                false
-                            }
-                        }),
+                        .on_input_key(
+                            |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
+                                if event.key == Key::Escape {
+                                    app.replay.cancel_filter_edit();
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                        ),
                 )
             } else {
                 Some(press_button(
@@ -709,16 +681,14 @@ fn filter_editor(app: &AppState, index: usize, palette: Palette) -> El {
         .label("Selected filter parameters")
         .gap(4.0)
         .child(text(format!("Editing · {}", filter_kind_label(kind))))
-        .child(
-            action_button(
-                "replay-filter-editor-close",
-                "Close",
-                true,
-                false,
-                ReplayPanelAction::CloseFilterEditor,
-                palette,
-            ),
-        )
+        .child(action_button(
+            "replay-filter-editor-close",
+            "Close",
+            true,
+            false,
+            ReplayPanelAction::CloseFilterEditor,
+            palette,
+        ))
         .children(fields);
     if let ReplayFilterSpec::Polarity(polarity) = filter {
         editor = editor.child(
@@ -860,7 +830,14 @@ fn filter_section(app: &AppState, palette: Palette) -> El {
                     .gap(4.0)
                     .px(4.0)
                     .py(2.0)
-                    .border(1.0, if selected { Palette::color(palette.accent) } else { Palette::color(palette.border) })
+                    .border(
+                        1.0,
+                        if selected {
+                            Palette::color(palette.accent)
+                        } else {
+                            Palette::color(palette.border)
+                        },
+                    )
                     .radius(6.0)
                     .child(action_button(
                         format!("replay-filter-select-{index}"),
@@ -926,7 +903,11 @@ fn filter_section(app: &AppState, palette: Palette) -> El {
                 .child(detail_text(
                     format!("replay-filter-disabled-summary-{index}"),
                     "Turned-off filter summary",
-                    format!("Off · {} · {}", filter_kind_label(kind), filter_spec_summary(&disabled.spec)),
+                    format!(
+                        "Off · {} · {}",
+                        filter_kind_label(kind),
+                        filter_spec_summary(&disabled.spec)
+                    ),
                     palette,
                 ))
                 .child(action_button(
@@ -965,12 +946,14 @@ fn filter_section(app: &AppState, palette: Palette) -> El {
         .children(disabled_rows);
     if let Some(validation) = validation {
         chain = chain.child(
-            el()
-                .key("replay-filter-validation")
+            el().key("replay-filter-validation")
                 .role("alert")
                 .label("Filter validation")
                 .w_full()
-                .child(text(format!("Filter validation · {validation}")).color(Palette::color(palette.danger))),
+                .child(
+                    text(format!("Filter validation · {validation}"))
+                        .color(Palette::color(palette.danger)),
+                ),
         );
     }
     col()
@@ -1007,13 +990,11 @@ fn filter_section(app: &AppState, palette: Palette) -> El {
                 .key("replay-filter-state")
                 .gap(6.0)
                 .child(
-                    el()
-                        .key("replay-filter-applied-label")
+                    el().key("replay-filter-applied-label")
                         .child(text(applied_label).color(Palette::color(palette.secondary))),
                 )
                 .child(
-                    el()
-                        .key("replay-filter-draft-label")
+                    el().key("replay-filter-draft-label")
                         .child(text(draft_label).color(Palette::color(palette.secondary))),
                 ),
         )
@@ -1080,7 +1061,11 @@ fn rerun_section(app: &AppState, palette: Palette) -> El {
         ))
         .child(action_button(
             "replay-rerun-details-toggle",
-            if details_open { "Hide Details" } else { "Show Details" },
+            if details_open {
+                "Hide Details"
+            } else {
+                "Show Details"
+            },
             true,
             details_open,
             ReplayPanelAction::ToggleRerunDetails,
@@ -1088,12 +1073,13 @@ fn rerun_section(app: &AppState, palette: Palette) -> El {
         ));
     if details_open {
         section = section.child(
-            el()
-                .key("replay-rerun-details")
+            el().key("replay-rerun-details")
                 .role("group")
                 .label("Rerun details")
                 .w_full()
-                .child(text(app.replay.rerun_details_text()).color(Palette::color(palette.secondary))),
+                .child(
+                    text(app.replay.rerun_details_text()).color(Palette::color(palette.secondary)),
+                ),
         );
     }
     section.size(680.0, if details_open { 150.0 } else { 96.0 })
@@ -1273,9 +1259,11 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         .label("Replay timeline, filters and Rerun actions")
         .size(viewport_width, viewport_height)
         .gap(0.0)
-        .on_key(|app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
-            app.replay.on_key(event)
-        })
+        .on_key(
+            |app: &mut AppState, event: &KeyEvent, _tx: &mut Tx| -> bool {
+                app.replay.on_key(event)
+            },
+        )
         .child(
             col()
                 .key("replay-analysis-panel")

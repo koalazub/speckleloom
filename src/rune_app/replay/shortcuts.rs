@@ -1,8 +1,8 @@
-use app_service_core::{PlaybackAction as CorePlaybackAction, PlaybackShortcuts as CorePlaybackShortcuts};
-
-use crate::playback_shortcuts::{
-    KeyModifiers, PlaybackAction, PlaybackShortcuts, ShortcutKey,
+use app_service_core::{
+    PlaybackAction as CorePlaybackAction, PlaybackShortcuts as CorePlaybackShortcuts,
 };
+
+use crate::playback_shortcuts::{KeyModifiers, PlaybackAction, PlaybackShortcuts, ShortcutKey};
 use crate::rune_app::replay::ReplayUiError;
 
 use rune::{Key, KeyEvent, Mods};
@@ -85,13 +85,11 @@ pub fn action_for_key_event(
     shortcuts: &PlaybackShortcuts,
     event: &KeyEvent,
 ) -> Option<PlaybackAction> {
-    let direct = shortcut_key_from_event(event)
-        .and_then(|typed| shortcuts.action_for_key(&typed));
+    let direct = shortcut_key_from_event(event).and_then(|typed| shortcuts.action_for_key(&typed));
     if direct.is_some() {
         return direct;
     }
-    relaxed_shifted_key_from_event(event)
-        .and_then(|typed| shortcuts.action_for_key(&typed))
+    relaxed_shifted_key_from_event(event).and_then(|typed| shortcuts.action_for_key(&typed))
 }
 
 fn binding_list(value: &str) -> Vec<String> {
@@ -110,7 +108,9 @@ fn binding_list(value: &str) -> Vec<String> {
 pub fn load_shortcut_pairs(pairs: &[(String, String)]) -> Result<PlaybackShortcuts, ReplayUiError> {
     let mut core = CorePlaybackShortcuts::default();
     for (key, value) in pairs {
-        let config_key = key.strip_prefix("shortcut.").map_or(key.as_str(), |stripped| stripped);
+        let config_key = key
+            .strip_prefix("shortcut.")
+            .map_or(key.as_str(), |stripped| stripped);
         let Some(action) = CorePlaybackAction::from_config_key(config_key) else {
             continue;
         };

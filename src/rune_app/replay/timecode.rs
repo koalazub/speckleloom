@@ -70,18 +70,12 @@ impl std::fmt::Display for TimecodeParseError {
         match self {
             Self::Empty => formatter.write_str("Enter a timecode to seek."),
             Self::Negative => formatter.write_str("Enter a replay time of zero or more."),
-            Self::Malformed => formatter.write_str(
-                "Use [[HH:]MM:]SS[.fff], for example 00:01.250 or 12.5.",
-            ),
-            Self::FractionPrecision => {
-                formatter.write_str("Use at most six fractional digits.")
+            Self::Malformed => {
+                formatter.write_str("Use [[HH:]MM:]SS[.fff], for example 00:01.250 or 12.5.")
             }
-            Self::ComponentRange => {
-                formatter.write_str("Minutes and seconds must stay below 60.")
-            }
-            Self::OutOfRange => {
-                formatter.write_str("Choose a time inside this recording.")
-            }
+            Self::FractionPrecision => formatter.write_str("Use at most six fractional digits."),
+            Self::ComponentRange => formatter.write_str("Minutes and seconds must stay below 60."),
+            Self::OutOfRange => formatter.write_str("Choose a time inside this recording."),
         }
     }
 }
@@ -94,9 +88,7 @@ fn parse_decimal_u128(digits: &str) -> Option<u128> {
         if digit > 9 {
             return None;
         }
-        accumulator
-            .checked_mul(10)?
-            .checked_add(u128::from(digit))
+        accumulator.checked_mul(10)?.checked_add(u128::from(digit))
     })
 }
 

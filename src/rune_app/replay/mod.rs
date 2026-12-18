@@ -5,22 +5,19 @@ use rune::{KeyEvent, Phase, TextEdit};
 use crate::capture_protocol::Source;
 use crate::playback_shortcuts::{PlaybackAction, PlaybackShortcuts};
 use crate::replay_analysis::{
-    ClipExportMode, ClipExportProgress, FilterParameter, ReplayAnalysisController,
-    ReplayAnalysisProgressEvent, ReplayAnalysisRequest, ReplayAnalysisResult,
-    ReplayAnalysisSnapshot, ReplayControllerError, ReplayExportCancelRequest, ReplayFilterChain,
-    ReplayFilterField, ReplayFilterKind, ReplayFilterSpec, ReplayHostContext, ReplayOperation,
-    ReplayParameterError, ReplayRate, ReplayRequestId, ReplaySessionGeneration,
-    ReplayTransportGate, SensorTimeBounds, SensorTimeRange, DEFAULT_PLAYBACK_RATE,
-    MAX_FILTER_COUNT,
+    ClipExportMode, ClipExportProgress, DEFAULT_PLAYBACK_RATE, FilterParameter, MAX_FILTER_COUNT,
+    ReplayAnalysisController, ReplayAnalysisProgressEvent, ReplayAnalysisRequest,
+    ReplayAnalysisResult, ReplayAnalysisSnapshot, ReplayControllerError, ReplayExportCancelRequest,
+    ReplayFilterChain, ReplayFilterField, ReplayFilterKind, ReplayFilterSpec, ReplayHostContext,
+    ReplayOperation, ReplayParameterError, ReplayRate, ReplayRequestId, ReplaySessionGeneration,
+    ReplayTransportGate, SensorTimeBounds, SensorTimeRange,
 };
 
 pub mod shortcuts;
 pub mod timecode;
 mod view;
 
-pub use shortcuts::{
-    action_for_key_event, load_shortcut_pairs, shortcut_key_from_event,
-};
+pub use shortcuts::{action_for_key_event, load_shortcut_pairs, shortcut_key_from_event};
 pub use timecode::{
     ReplayTimeUnit, TimecodeParseError, format_bounds, format_duration_us,
     format_editable_timecode, format_range, format_relative_time, parse_replay_timecode,
@@ -134,10 +131,19 @@ pub enum RangeDragMode {
 
 #[derive(Clone, Copy, Debug)]
 enum RangeDragGesture {
-    Select { anchor_us: u64 },
-    ResizeIn { original: SensorTimeRange },
-    ResizeOut { original: SensorTimeRange },
-    Move { original: SensorTimeRange, anchor_us: u64 },
+    Select {
+        anchor_us: u64,
+    },
+    ResizeIn {
+        original: SensorTimeRange,
+    },
+    ResizeOut {
+        original: SensorTimeRange,
+    },
+    Move {
+        original: SensorTimeRange,
+        anchor_us: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,21 +153,15 @@ pub struct RangeDragState {
 }
 
 impl RangeDragState {
-    pub fn new(
-        mode: RangeDragMode,
-        at_us: u64,
-        original: Option<SensorTimeRange>,
-    ) -> Option<Self> {
+    pub fn new(mode: RangeDragMode, at_us: u64, original: Option<SensorTimeRange>) -> Option<Self> {
         let gesture = match (mode, original) {
             (RangeDragMode::New, _) => RangeDragGesture::Select { anchor_us: at_us },
             (RangeDragMode::MoveIn, Some(original)) => RangeDragGesture::ResizeIn { original },
             (RangeDragMode::MoveOut, Some(original)) => RangeDragGesture::ResizeOut { original },
-            (RangeDragMode::Move, Some(original)) => {
-                RangeDragGesture::Move {
-                    original,
-                    anchor_us: at_us,
-                }
-            }
+            (RangeDragMode::Move, Some(original)) => RangeDragGesture::Move {
+                original,
+                anchor_us: at_us,
+            },
             (RangeDragMode::MoveIn | RangeDragMode::MoveOut | RangeDragMode::Move, None) => {
                 return None;
             }
@@ -309,10 +309,7 @@ pub struct TrackGeometry {
 
 impl TrackGeometry {
     pub fn fraction(self, x: f32) -> Result<f32, ReplayControllerError> {
-        if !self.left.is_finite()
-            || !self.width.is_finite()
-            || self.width <= 0.0
-            || !x.is_finite()
+        if !self.left.is_finite() || !self.width.is_finite() || self.width <= 0.0 || !x.is_finite()
         {
             return Err(ReplayControllerError::InvalidParameters(
                 ReplayParameterError::TimelineLayoutUnavailable,
@@ -425,10 +422,9 @@ pub fn filter_parameter_label(parameter: FilterParameter) -> &'static str {
 
 pub fn filter_parameters_for_kind(kind: ReplayFilterKind) -> &'static [FilterParameter] {
     match kind {
-        ReplayFilterKind::TemporalRange => &[
-            FilterParameter::TemporalStart,
-            FilterParameter::TemporalEnd,
-        ],
+        ReplayFilterKind::TemporalRange => {
+            &[FilterParameter::TemporalStart, FilterParameter::TemporalEnd]
+        }
         ReplayFilterKind::SpatialRoi => &[
             FilterParameter::RoiXMin,
             FilterParameter::RoiYMin,
@@ -445,10 +441,7 @@ pub fn filter_parameters_for_kind(kind: ReplayFilterKind) -> &'static [FilterPar
     }
 }
 
-pub fn filter_field_value(
-    filters: &ReplayFilterChain,
-    field: ReplayFilterField,
-) -> Option<String> {
+pub fn filter_field_value(filters: &ReplayFilterChain, field: ReplayFilterField) -> Option<String> {
     let filter = filters.filters.get(field.index)?;
     Some(match (filter, field.parameter) {
         (ReplayFilterSpec::TemporalRange(filter), FilterParameter::TemporalStart) => {
@@ -472,18 +465,15 @@ pub fn filter_field_value(
         (ReplayFilterSpec::PerPixelRefractory(filter), FilterParameter::RefractoryUs) => {
             filter.refractory_us.to_string()
         }
-        (
-            ReplayFilterSpec::SpatiotemporalNeighbor(filter),
-            FilterParameter::NeighborWindowUs,
-        ) => filter.time_window_us.to_string(),
-        (
-            ReplayFilterSpec::SpatiotemporalNeighbor(filter),
-            FilterParameter::NeighborRadiusPx,
-        ) => filter.radius_px.to_string(),
-        (
-            ReplayFilterSpec::SpatiotemporalNeighbor(filter),
-            FilterParameter::NeighborMinimum,
-        ) => filter.min_neighbors.to_string(),
+        (ReplayFilterSpec::SpatiotemporalNeighbor(filter), FilterParameter::NeighborWindowUs) => {
+            filter.time_window_us.to_string()
+        }
+        (ReplayFilterSpec::SpatiotemporalNeighbor(filter), FilterParameter::NeighborRadiusPx) => {
+            filter.radius_px.to_string()
+        }
+        (ReplayFilterSpec::SpatiotemporalNeighbor(filter), FilterParameter::NeighborMinimum) => {
+            filter.min_neighbors.to_string()
+        }
         _ => return None,
     })
 }
@@ -815,9 +805,9 @@ impl ReplayState {
         export_request_id: ReplayRequestId,
         message: String,
     ) -> bool {
-        let accepted = self
-            .controller
-            .cancel_delivery_failed(generation, export_request_id, message);
+        let accepted =
+            self.controller
+                .cancel_delivery_failed(generation, export_request_id, message);
         if accepted {
             self.message = self.controller.last_message().map(str::to_owned);
         }
@@ -1023,11 +1013,7 @@ impl ReplayState {
     pub fn out_point_marker(&self) -> Option<f32> {
         let timeline = &self.controller.snapshot()?.timeline;
         let out_point = timeline.out_point_us_exclusive()?;
-        Some(
-            timeline
-                .sensor_time_range
-                .fraction_at(out_point) as f32,
-        )
+        Some(timeline.sensor_time_range.fraction_at(out_point) as f32)
     }
 
     fn sensor_time_at_x(&self, x: f32) -> Result<u64, ReplayUiError> {
@@ -1046,9 +1032,7 @@ impl ReplayState {
     }
 
     pub fn begin_scrub(&mut self) -> Result<(), ReplayUiError> {
-        self.controller
-            .begin_scrub()
-            .map_err(ReplayUiError::from)?;
+        self.controller.begin_scrub().map_err(ReplayUiError::from)?;
         self.scroll_seek.clear();
         self.message = self.controller.last_message().map(str::to_owned);
         self.drain_outbox();
@@ -1226,14 +1210,18 @@ impl ReplayState {
         let current_us = drag.current_us();
         let range = drag.range(bounds);
         let result = match range {
-            Some(range) => self.controller.request_select_range(range).map(|id| (id, true)),
-            None => self.controller.request_seek(current_us).map(|id| (id, false)),
+            Some(range) => self
+                .controller
+                .request_select_range(range)
+                .map(|id| (id, true)),
+            None => self
+                .controller
+                .request_seek(current_us)
+                .map(|id| (id, false)),
         };
         match result {
             Ok((request_id, selected)) => {
-                if selected
-                    && let Err(error) = self.controller.request_set_playback_loop(true)
-                {
+                if selected && let Err(error) = self.controller.request_set_playback_loop(true) {
                     self.message = Some(error.to_string());
                 }
                 self.drain_outbox();
@@ -1726,9 +1714,7 @@ impl ReplayState {
             .snapshot()
             .map(|snapshot| (snapshot.timeline.sensor_time_range, snapshot.timeline.rate));
         let result = match action {
-            PlaybackAction::TogglePlayback => {
-                self.controller.request_toggle_playback().map(|_| ())
-            }
+            PlaybackAction::TogglePlayback => self.controller.request_toggle_playback().map(|_| ()),
             PlaybackAction::SeekBackward => self
                 .controller
                 .request_relative_seek(-SEEK_STEP_US)
@@ -2032,11 +2018,7 @@ impl ReplayState {
                     .snapshot()
                     .map(|snapshot| snapshot.filters_bypassed)
                     .ok_or(ReplayControllerError::NoTimeline)
-                    .and_then(|bypassed| {
-                        self.controller
-                            .request_set_bypass(!bypassed)
-                            .map(|_| ())
-                    });
+                    .and_then(|bypassed| self.controller.request_set_bypass(!bypassed).map(|_| ()));
                 ActionOutcome::Request(result)
             }
             ReplayPanelAction::ToggleSecondaryTools => {
@@ -2051,9 +2033,11 @@ impl ReplayState {
                 self.toggle_overlay(PanelOverlay::FilterChoices);
                 ActionOutcome::Local
             }
-            ReplayPanelAction::ExportClip => {
-                ActionOutcome::Request(self.controller.request_export_clip(self.export_mode).map(|_| ()))
-            }
+            ReplayPanelAction::ExportClip => ActionOutcome::Request(
+                self.controller
+                    .request_export_clip(self.export_mode)
+                    .map(|_| ()),
+            ),
             ReplayPanelAction::CancelExport => {
                 ActionOutcome::Cancel(self.controller.request_cancel_export())
             }
@@ -2206,7 +2190,9 @@ impl ReplayState {
         if !self.can_request() {
             return false;
         }
-        if self.selected_range().is_none() || self.host_context().export_directory.as_os_str().is_empty() {
+        if self.selected_range().is_none()
+            || self.host_context().export_directory.as_os_str().is_empty()
+        {
             return false;
         }
         match self.export_mode {
@@ -2236,9 +2222,9 @@ impl ReplayState {
     }
 
     pub fn export_pending(&self) -> bool {
-        self.controller.pending_request().is_some_and(|request| {
-            matches!(request.operation, ReplayOperation::ExportClip { .. })
-        })
+        self.controller
+            .pending_request()
+            .is_some_and(|request| matches!(request.operation, ReplayOperation::ExportClip { .. }))
     }
 
     pub fn export_destination_text(&self) -> String {
@@ -2253,12 +2239,8 @@ impl ReplayState {
     pub fn gate_text(&self) -> String {
         match self.controller.gate() {
             ReplayTransportGate::ReplayOnly => "Replay controls need a replay recording.".into(),
-            ReplayTransportGate::LiveSession => {
-                "Replay is unavailable during live capture.".into()
-            }
-            ReplayTransportGate::LiveRecording => {
-                "Replay is unavailable while recording.".into()
-            }
+            ReplayTransportGate::LiveSession => "Replay is unavailable during live capture.".into(),
+            ReplayTransportGate::LiveRecording => "Replay is unavailable while recording.".into(),
             ReplayTransportGate::Inactive if self.controller.host_context().replay_completed => {
                 "Replay finished. Replay from Start to watch it again.".into()
             }
@@ -2315,7 +2297,10 @@ impl ReplayState {
         ReplayRate::ALL
             .iter()
             .find(|candidate| (rate - candidate.value()).abs() <= f64::EPSILON)
-            .map_or_else(|| format!("{rate}x"), |candidate| candidate.label().to_owned())
+            .map_or_else(
+                || format!("{rate}x"),
+                |candidate| candidate.label().to_owned(),
+            )
     }
 
     pub fn playback_loop_enabled(&self) -> bool {
@@ -2358,9 +2343,8 @@ impl ReplayState {
                     self.time_unit.format(
                         bounds.map_or(start_us, |bounds| bounds.elapsed_boundary_us(start_us))
                     ),
-                    self.time_unit.format(
-                        bounds.map_or(end_us, |bounds| bounds.elapsed_boundary_us(end_us))
-                    ),
+                    self.time_unit
+                        .format(bounds.map_or(end_us, |bounds| bounds.elapsed_boundary_us(end_us))),
                     self.time_unit.format(end_us.saturating_sub(start_us))
                 )
             },
@@ -2514,8 +2498,14 @@ impl ReplayState {
         let total = format!(
             "Applied counts · input {} · retained {} · rejected {}",
             crate::rune_ui::format_count(Some(counts.input_count), crate::rune_ui::CountUnit::None),
-            crate::rune_ui::format_count(Some(counts.retained_count), crate::rune_ui::CountUnit::None),
-            crate::rune_ui::format_count(Some(counts.rejected_count), crate::rune_ui::CountUnit::None)
+            crate::rune_ui::format_count(
+                Some(counts.retained_count),
+                crate::rune_ui::CountUnit::None
+            ),
+            crate::rune_ui::format_count(
+                Some(counts.rejected_count),
+                crate::rune_ui::CountUnit::None
+            )
         );
         let stages = counts
             .stages
@@ -2524,8 +2514,14 @@ impl ReplayState {
                 format!(
                     "{} · {} kept · {} rejected",
                     filter_kind_label(stage.filter),
-                    crate::rune_ui::format_count(Some(stage.retained_count), crate::rune_ui::CountUnit::None),
-                    crate::rune_ui::format_count(Some(stage.rejected_count), crate::rune_ui::CountUnit::None)
+                    crate::rune_ui::format_count(
+                        Some(stage.retained_count),
+                        crate::rune_ui::CountUnit::None
+                    ),
+                    crate::rune_ui::format_count(
+                        Some(stage.rejected_count),
+                        crate::rune_ui::CountUnit::None
+                    )
                 )
             })
             .collect();
@@ -2536,10 +2532,22 @@ impl ReplayState {
         let progress = self.controller.export_progress()?;
         Some(format!(
             "Clip export · input {} / {} · selected {} / {} · {} decoded · {} payload",
-            crate::rune_ui::format_count(Some(progress.input_events), crate::rune_ui::CountUnit::Events),
-            crate::rune_ui::format_count(Some(progress.input_triggers), crate::rune_ui::CountUnit::Triggers),
-            crate::rune_ui::format_count(Some(progress.selected_events), crate::rune_ui::CountUnit::Events),
-            crate::rune_ui::format_count(Some(progress.selected_triggers), crate::rune_ui::CountUnit::Triggers),
+            crate::rune_ui::format_count(
+                Some(progress.input_events),
+                crate::rune_ui::CountUnit::Events
+            ),
+            crate::rune_ui::format_count(
+                Some(progress.input_triggers),
+                crate::rune_ui::CountUnit::Triggers
+            ),
+            crate::rune_ui::format_count(
+                Some(progress.selected_events),
+                crate::rune_ui::CountUnit::Events
+            ),
+            crate::rune_ui::format_count(
+                Some(progress.selected_triggers),
+                crate::rune_ui::CountUnit::Triggers
+            ),
             crate::rune_ui::format_binary_bytes(Some(progress.decoded_sensor_bytes)),
             crate::rune_ui::format_binary_bytes(Some(progress.output_payload_bytes))
         ))
