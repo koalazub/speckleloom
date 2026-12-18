@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -6,6 +7,7 @@ use rune::{App, AppSpec, CloseResponse, Cx, El, KeyEvent, QuitReason, QuitRespon
 
 use crate::rune_app::{
     bridge::ShutdownIntent,
+    headless,
     menus::{self, MenuState, MenuSyncError},
     preview, settings, shell,
     state::AppState,
@@ -18,6 +20,7 @@ pub fn spec() -> AppSpec<AppState> {
         setup: Some(app_setup),
         poll: Some(app_poll),
         on_key: Some(app_on_key),
+        scenes: headless::SCENES,
         ..AppSpec::new(
             windows::PRIMARY_TITLE,
             windows::PRIMARY_SIZE,
@@ -28,6 +31,24 @@ pub fn spec() -> AppSpec<AppState> {
 }
 
 pub fn app() -> App<AppState> {
+    build_app(
+        || {
+            let mut state = AppState::default();
+            let preferences_path = settings::preferences_file_path();
+            if let Err(error) = state.settings.load_from_path(preferences_path) {
+                state.settings.note(error.to_string());
+            }
+            state
+        },
+        true,
+    )
+}
+
+pub fn headless_app(state: AppState) -> App<AppState> {
+    build_app(move || state, false)
+}
+
+fn build_app(init: impl FnOnce() -> AppState + 'static, attach_handle: bool) -> App<AppState> {
     let base = preview::attach(App::new(spec()).window_key(windows::WindowKey::CAPTURE.as_str()));
     let handle = base.handle();
     let startup_error: Rc<Cell<Option<MenuSyncError>>> = Rc::new(Cell::new(None));
@@ -43,14 +64,12 @@ pub fn app() -> App<AppState> {
     let init_handle = handle.clone();
     let init_error = Rc::clone(&startup_error);
     let app = base.init(move || {
-        let mut state = AppState::default();
-        state.windows.attach_app_handle(init_handle);
+        let mut state = init();
+        if attach_handle {
+            state.windows.attach_app_handle(init_handle);
+        }
         if let Some(error) = init_error.take() {
             state.windows.record_menu_error(error);
-        }
-        let preferences_path = settings::preferences_file_path();
-        if let Err(error) = state.settings.load_from_path(preferences_path) {
-            state.settings.note(error.to_string());
         }
         state
     });
@@ -65,26 +84,62 @@ pub fn app() -> App<AppState> {
     .on_quit(on_quit)
     .on_open_files(on_open_files)
     .on_file_drag(on_file_drag)
+    .on_focus(on_focus)
     .standard_menus()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliAction {
+    McpServer,
+    VoiceCommands,
+    BenchProbe,
+}
+
+fn cli_action(args: &[OsString]) -> Option<CliAction> {
+    if crate::mcp_server::invocation_requests_server(args) {
+        return Some(CliAction::McpServer);
+    }
+    if crate::voice_commands::invocation_requests_voice_commands(args) {
+        return Some(CliAction::VoiceCommands);
+    }
+    if args.iter().any(|arg| arg.to_str() == Some("--bench-probe")) {
+        return Some(CliAction::BenchProbe);
+    }
+    None
+}
+
 pub fn run() {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if let Some(action) = cli_action(&args) {
+        match action {
+            CliAction::McpServer => std::process::exit(crate::mcp_server::run()),
+            CliAction::VoiceCommands => std::process::exit(crate::voice_commands::run()),
+            CliAction::BenchProbe => {
+                for line in native_instruments::bench_probe::report() {
+                    println!("{line}");
+                }
+                std::process::exit(0);
+            }
+        }
+    }
     app().run();
 }
 
 fn app_setup(state: &mut AppState, waker: Waker) {
     AppState::setup(state, waker);
     state.windows.on_setup();
-    let usb_handle = state.windows.app_handle_for_platform();
-    if let Some(handle) = usb_handle {
-        let install_result = crate::native_usb::install(move |event| {
-            super::integration::record_usb_event(event);
-            handle.wake();
-        });
-        if let Err(error) = install_result {
-            state
-                .shell
-                .set_status(format!("USB watcher unavailable: {error}"));
+    if !rune::is_headless() {
+        let usb_handle = state.windows.app_handle_for_platform();
+        if let Some(handle) = usb_handle {
+            let install_result = crate::native_usb::install(move |event| {
+                super::integration::record_usb_event(event);
+                handle.wake();
+            });
+            if let Err(error) = install_result {
+                state
+                    .shell
+                    .set_status(format!("USB watcher unavailable: {error}"));
+            }
         }
     }
 }
@@ -92,11 +147,16 @@ fn app_setup(state: &mut AppState, waker: Waker) {
 fn app_poll(state: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     let state_changed = AppState::poll(state, clock, tx);
     let windows_changed = state.windows.poll(clock, tx);
-    state_changed || windows_changed
+    let scene_changed = headless::poll_scene_motion(state, clock, tx);
+    state_changed || windows_changed || scene_changed
 }
 
 fn app_on_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
     AppState::on_key(state, event, tx)
+}
+
+fn on_focus(state: &mut AppState, focused: bool, _tx: &mut Tx) {
+    state.set_voice_window_active(focused);
 }
 
 fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -165,7 +225,9 @@ fn on_file_drag(state: &mut AppState, active: bool, _tx: &mut Tx) {
 
 #[cfg(test)]
 mod tests {
-    use super::spec;
+    use std::ffi::OsString;
+
+    use super::{CliAction, cli_action, spec};
 
     #[test]
     fn primary_spec_registers_hooks_and_window_geometry() {
@@ -176,5 +238,32 @@ mod tests {
         assert!(spec.setup.is_some());
         assert!(spec.poll.is_some());
         assert!(spec.on_key.is_some());
+        assert_eq!(spec.scenes.len(), super::headless::HeadlessScene::ALL.len());
+    }
+
+    #[test]
+    fn cli_dispatch_parses_legacy_tool_flags_before_gui_startup() {
+        assert_eq!(cli_action(&[OsString::from("prophesee-capture")]), None);
+        assert_eq!(
+            cli_action(&[
+                OsString::from("prophesee-capture"),
+                OsString::from(crate::mcp_server::MCP_SERVER_FLAG),
+            ]),
+            Some(CliAction::McpServer)
+        );
+        assert_eq!(
+            cli_action(&[
+                OsString::from("prophesee-capture"),
+                OsString::from(crate::voice_commands::VOICE_COMMANDS_FLAG),
+            ]),
+            Some(CliAction::VoiceCommands)
+        );
+        assert_eq!(
+            cli_action(&[
+                OsString::from("prophesee-capture"),
+                OsString::from("--bench-probe"),
+            ]),
+            Some(CliAction::BenchProbe)
+        );
     }
 }
