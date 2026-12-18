@@ -258,8 +258,12 @@ impl SignalBin {
             .and_then(|row| row.checked_add(column))
             .filter(|index| *index < self.cells.len())
             .ok_or_else(|| "signal cell index exceeds the configured grid".to_string())?;
-        let polarity = usize::from(!event.on);
-        self.cells[index][polarity] = self.cells[index][polarity]
+        let Some(cell) = self.cells.get_mut(index) else {
+            return Err("signal cell index exceeds the configured grid".to_string());
+        };
+        let [on_count, off_count] = cell;
+        let count = if event.on { on_count } else { off_count };
+        *count = (*count)
             .checked_add(1)
             .ok_or_else(|| "signal cell event count exceeds uint32".to_string())?;
         self.total.add(event.x, event.y).and_then(|()| {
@@ -336,13 +340,15 @@ impl SignalFrame {
         if self.columns == 0 || self.rows == 0 || self.cells.len() != self.columns * self.rows {
             return empty;
         }
-        let mut balance = vec![None; self.cells.len()];
-        let mut counts = vec![0_u32; self.cells.len()];
-        for (index, [on, off]) in self.cells.iter().enumerate() {
+        let mut balance = Vec::with_capacity(self.cells.len());
+        let mut counts = Vec::with_capacity(self.cells.len());
+        for [on, off] in &self.cells {
             let total = on.saturating_add(*off);
-            counts[index] = total;
+            counts.push(total);
             if total >= self.min_cell_events {
-                balance[index] = Some((*on as f32 - *off as f32) / total as f32);
+                balance.push(Some((*on as f32 - *off as f32) / total as f32));
+            } else {
+                balance.push(None);
             }
         }
         let kernel = [[1.0_f32, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]];
@@ -363,15 +369,22 @@ impl SignalFrame {
                             continue;
                         }
                         let index = neighbor_row as usize * self.columns + neighbor_column as usize;
-                        if let Some(value) = balance[index] {
-                            let cell_weight = f64::from(counts[index]) * f64::from(kernel_weight);
-                            sum += f64::from(value) * cell_weight;
-                            weight += cell_weight;
-                        }
+                        let Some(Some(value)) = balance.get(index).copied() else {
+                            continue;
+                        };
+                        let Some(&cell_count) = counts.get(index) else {
+                            continue;
+                        };
+                        let cell_weight = f64::from(cell_count) * f64::from(kernel_weight);
+                        sum += f64::from(value) * cell_weight;
+                        weight += cell_weight;
                     }
                 }
                 if weight > 0.0 {
-                    smooth[column + row * self.columns] = Some((sum / weight) as f32);
+                    let index = row * self.columns + column;
+                    if let Some(slot) = smooth.get_mut(index) {
+                        *slot = Some((sum / weight) as f32);
+                    }
                 }
             }
         }
@@ -382,22 +395,55 @@ impl SignalFrame {
         for row in 0..self.rows {
             for column in 0..self.columns {
                 let index = row * self.columns + column;
-                let Some(center) = smooth[index] else {
+                let Some(center) = smooth.get(index).copied().flatten() else {
                     continue;
                 };
-                if counts[index] < self.min_cell_events {
+                let Some(&count) = counts.get(index) else {
+                    continue;
+                };
+                if count < self.min_cell_events {
                     continue;
                 }
-                let left = column.checked_sub(1).and_then(|_| smooth[index - 1]);
-                let right = (column + 1 < self.columns)
-                    .then(|| smooth[index + 1])
-                    .flatten();
-                let up = row
-                    .checked_sub(1)
-                    .and_then(|row| smooth[row * self.columns + column]);
-                let down = (row + 1 < self.rows)
-                    .then(|| smooth[(row + 1) * self.columns + column])
-                    .flatten();
+                let left = if column == 0 {
+                    None
+                } else {
+                    smooth
+                        .get(index.saturating_sub(1))
+                        .copied()
+                        .flatten()
+                };
+                let right = if column + 1 < self.columns {
+                    smooth
+                        .get(index.saturating_add(1))
+                        .copied()
+                        .flatten()
+                } else {
+                    None
+                };
+                let up = if row == 0 {
+                    None
+                } else {
+                    smooth
+                        .get(
+                            row.saturating_sub(1)
+                                .saturating_mul(self.columns)
+                                .saturating_add(column),
+                        )
+                        .copied()
+                        .flatten()
+                };
+                let down = if row + 1 < self.rows {
+                    smooth
+                        .get(
+                            (row + 1)
+                                .saturating_mul(self.columns)
+                                .saturating_add(column),
+                        )
+                        .copied()
+                        .flatten()
+                } else {
+                    None
+                };
                 let gx = match (left, right) {
                     (Some(left), Some(right)) => (right - left) / 2.0,
                     (Some(left), None) => center - left,
@@ -414,16 +460,15 @@ impl SignalFrame {
                 if magnitude <= 0.0 {
                     continue;
                 }
-                let events = counts[index];
                 samples.push(PolarityGradientSample {
                     column,
                     row,
                     gx,
                     gy,
                     magnitude,
-                    events,
+                    events: count,
                 });
-                let weight = f64::from(events);
+                let weight = f64::from(count);
                 mean_x += f64::from(gx) * weight;
                 mean_y += f64::from(gy) * weight;
                 mean_weight += weight;

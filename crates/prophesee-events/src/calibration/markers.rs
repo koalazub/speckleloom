@@ -364,11 +364,14 @@ fn parse_index(value: &str) -> Result<usize, CalibrationDecimalError> {
 
 fn validate_phases(phases: &[CalibrationPhase]) -> Result<(), CalibrationMarkerError> {
     for pair in phases.windows(2) {
-        if pair[1].start_sensor_us < pair[0].end_sensor_us {
+        let [previous, next] = pair else {
+            continue;
+        };
+        if next.start_sensor_us < previous.end_sensor_us {
             return Err(CalibrationMarkerError::OverlappingPhases {
-                previous_index: pair[0].index,
-                index: pair[1].index,
-                start: pair[1].start_sensor_us,
+                previous_index: previous.index,
+                index: next.index,
+                start: next.start_sensor_us,
             });
         }
     }

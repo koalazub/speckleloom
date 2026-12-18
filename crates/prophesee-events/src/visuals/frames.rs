@@ -69,21 +69,18 @@ impl EventVisualizer {
         let pixels = self.on_counts.len();
         let on_max = self.on_counts.iter().copied().max().unwrap_or(0);
         let off_max = self.off_counts.iter().copied().max().unwrap_or(0);
-        let mut on_image = vec![0_u8; pixels];
-        let mut off_image = vec![0_u8; pixels];
-        let mut polarity_image = vec![0_u8; pixels.saturating_mul(3)];
-        for index in 0..pixels {
-            let on = log_scaled(self.on_counts[index], on_max);
-            let off = log_scaled(self.off_counts[index], off_max);
-            on_image[index] = on;
-            off_image[index] = off;
+        let mut on_image = Vec::with_capacity(pixels);
+        let mut off_image = Vec::with_capacity(pixels);
+        let mut polarity_image = Vec::with_capacity(pixels.saturating_mul(3));
+        for (&on_count, &off_count) in self.on_counts.iter().zip(self.off_counts.iter()) {
+            let on = log_scaled(on_count, on_max);
+            let off = log_scaled(off_count, off_max);
+            on_image.push(on);
+            off_image.push(off);
             let red = on;
             let green = ((u32::from(on) * 165 + u32::from(off) * 220) / 255) as u8;
             let blue = off;
-            let offset = index.saturating_mul(3);
-            polarity_image[offset] = red;
-            polarity_image[offset + 1] = green;
-            polarity_image[offset + 2] = blue;
+            polarity_image.extend_from_slice(&[red, green, blue]);
         }
         let resolution = [self.geometry.width, self.geometry.height];
         rec.log(
@@ -141,26 +138,27 @@ impl EventVisualizer {
         }
         let pixels = self.on_counts.len();
         let tau = self.plan.surface_tau_us.max(1) as f32;
-        let mut on_image = vec![0_u8; pixels];
-        let mut off_image = vec![0_u8; pixels];
-        let mut combined = vec![0_u8; pixels.saturating_mul(3)];
+        let mut on_image = Vec::with_capacity(pixels);
+        let mut off_image = Vec::with_capacity(pixels);
+        let mut combined = Vec::with_capacity(pixels.saturating_mul(3));
         let mut active_on = 0_u64;
         let mut active_off = 0_u64;
-        for index in 0..pixels {
-            let on = surface_value(sample_us, self.last_on_us[index], tau);
-            let off = surface_value(sample_us, self.last_off_us[index], tau);
-            if self.last_on_us[index] != u64::MAX {
+        for (&last_on, &last_off) in self.last_on_us.iter().zip(self.last_off_us.iter()) {
+            let on = surface_value(sample_us, last_on, tau);
+            let off = surface_value(sample_us, last_off, tau);
+            if last_on != u64::MAX {
                 active_on = active_on.saturating_add(1);
             }
-            if self.last_off_us[index] != u64::MAX {
+            if last_off != u64::MAX {
                 active_off = active_off.saturating_add(1);
             }
-            on_image[index] = on;
-            off_image[index] = off;
-            let offset = index.saturating_mul(3);
-            combined[offset] = on;
-            combined[offset + 1] = ((u32::from(on) * 165 + u32::from(off) * 220) / 255) as u8;
-            combined[offset + 2] = off;
+            on_image.push(on);
+            off_image.push(off);
+            combined.extend_from_slice(&[
+                on,
+                ((u32::from(on) * 165 + u32::from(off) * 220) / 255) as u8,
+                off,
+            ]);
         }
         let resolution = [self.geometry.width, self.geometry.height];
         rec.log(
@@ -235,24 +233,44 @@ impl EventVisualizer {
                 let map_index = map_y
                     .saturating_mul(map_width as usize)
                     .saturating_add(map_x);
-                let last = match (self.last_on_us[index], self.last_off_us[index]) {
+                let (Some(&last_on), Some(&last_off), Some(&on_count), Some(&off_count)) = (
+                    self.last_on_us.get(index),
+                    self.last_off_us.get(index),
+                    self.on_counts.get(index),
+                    self.off_counts.get(index),
+                ) else {
+                    return Err(format!(
+                        "event age map pixel index {index} exceeds visualization buffers"
+                    ));
+                };
+                let last = match (last_on, last_off) {
                     (u64::MAX, u64::MAX) => u64::MAX,
                     (u64::MAX, off) => off,
                     (on, u64::MAX) => on,
                     (on, off) => on.max(off),
                 };
                 if last != u64::MAX {
-                    last_any[map_index] = if last_any[map_index] == u64::MAX {
+                    let Some(entry) = last_any.get_mut(map_index) else {
+                        return Err(format!(
+                            "event age map cell index {map_index} exceeds {map_width}×{map_height} map grid"
+                        ));
+                    };
+                    *entry = if *entry == u64::MAX {
                         last
                     } else {
-                        last_any[map_index].max(last)
+                        (*entry).max(last)
                     };
                 }
-                let count = self.on_counts[index].saturating_add(self.off_counts[index]);
+                let count = on_count.saturating_add(off_count);
                 if count == 0 {
                     continue;
                 }
-                density[map_index] = density[map_index].saturating_add(count);
+                let Some(entry) = density.get_mut(map_index) else {
+                    return Err(format!(
+                        "event rate map cell index {map_index} exceeds {map_width}×{map_height} map grid"
+                    ));
+                };
+                *entry = (*entry).saturating_add(count);
             }
         }
         let density_max = density.iter().copied().max().unwrap_or(0);
@@ -262,10 +280,11 @@ impl EventVisualizer {
             .saturating_mul(4)
             .max(self.plan.cadence_us)
             .min(1_000_000);
-        let mut age_image = vec![0_u8; cells.saturating_mul(3)];
+        let mut age_image: Vec<u8> = Vec::with_capacity(cells.saturating_mul(3));
         let mut clipped = 0_u64;
-        for (index, last) in last_any.iter().copied().enumerate() {
+        for last in last_any.iter().copied() {
             if last == u64::MAX {
+                age_image.extend_from_slice(&[0, 0, 0]);
                 continue;
             }
             let age = sample_us.saturating_sub(last);
@@ -274,10 +293,7 @@ impl EventVisualizer {
             }
             let freshness = 1.0 - (age as f32 / age_scale_us.max(1) as f32).min(1.0);
             let color = freshness_color(freshness);
-            let offset = index.saturating_mul(3);
-            age_image[offset] = color[0];
-            age_image[offset + 1] = color[1];
-            age_image[offset + 2] = color[2];
+            age_image.extend_from_slice(&color);
         }
         let resolution = [map_width, map_height];
         rec.log(
@@ -288,13 +304,13 @@ impl EventVisualizer {
         let mut charge = u64::try_from(cells).unwrap_or(u64::MAX).saturating_mul(3);
         let mut rate_max_hz = 0.0_f32;
         if has_events {
-            let mut density_image = vec![0_u8; cells];
-            let mut rate = vec![0.0_f32; cells];
+            let mut density_image = Vec::with_capacity(cells);
+            let mut rate = Vec::with_capacity(cells);
             let seconds = interval_us.max(1) as f32 / 1_000_000.0;
-            for index in 0..cells {
-                density_image[index] = log_scaled(density[index], density_max);
-                let value = density[index] as f32 / seconds;
-                rate[index] = value;
+            for &density_count in &density {
+                density_image.push(log_scaled(density_count, density_max));
+                let value = density_count as f32 / seconds;
+                rate.push(value);
                 rate_max_hz = rate_max_hz.max(value);
             }
             rec.log(
@@ -356,20 +372,22 @@ impl EventVisualizer {
         let mut indices = Vec::new();
         let mut values = Vec::new();
         let mut colors = Vec::new();
-        let mut combined = vec![0_u32; bins.saturating_mul(cells)];
+        let mut combined = Vec::with_capacity(bins.saturating_mul(cells));
         let mut maximum = 0_u32;
-        for slot in 0..bins.saturating_mul(cells) {
-            let total = self.voxel_on[slot].saturating_add(self.voxel_off[slot]);
-            maximum = maximum.max(total);
+        for (&on, &off) in self.voxel_on.iter().zip(self.voxel_off.iter()) {
+            maximum = maximum.max(on.saturating_add(off));
         }
-        for slot in 0..bins.saturating_mul(cells) {
-            let on = self.voxel_on[slot];
-            let off = self.voxel_off[slot];
+        for (slot, (&on, &off)) in self
+            .voxel_on
+            .iter()
+            .zip(self.voxel_off.iter())
+            .enumerate()
+        {
+            let total = on.saturating_add(off);
+            combined.push(total);
             if on == 0 && off == 0 {
                 continue;
             }
-            let total = on.saturating_add(off);
-            combined[slot] = total;
             let bin = slot / cells;
             let cell = slot % cells;
             let cell_x = (cell % self.plan.voxel_width as usize) as i32;
@@ -600,8 +618,11 @@ pub(super) fn freshness_color(freshness: f32) -> [u8; 3] {
     ];
     let value = freshness.clamp(0.0, 1.0);
     for pair in STOPS.windows(2) {
-        let (start, start_color) = pair[0];
-        let (end, end_color) = pair[1];
+        let [start_pair, end_pair] = pair else {
+            continue;
+        };
+        let (start, start_color) = *start_pair;
+        let (end, end_color) = *end_pair;
         if value <= end {
             let fraction = (value - start) / (end - start).max(f32::EPSILON);
             return [

@@ -341,15 +341,25 @@ impl EventVisualizer {
             .and_then(|row| row.checked_add(usize::from(event.x)))
             .ok_or_else(|| "event coordinate overflows visualization index".to_string())?;
         if event.on {
-            self.on_counts[index] = self.on_counts[index]
+            let (Some(count), Some(last)) =
+                (self.on_counts.get_mut(index), self.last_on_us.get_mut(index))
+            else {
+                return Err("event coordinate exceeds visualization buffers".to_string());
+            };
+            *count = count
                 .checked_add(1)
                 .ok_or_else(|| "ON accumulation count exceeds uint32".to_string())?;
-            self.last_on_us[index] = event.t_us;
+            *last = event.t_us;
         } else {
-            self.off_counts[index] = self.off_counts[index]
+            let (Some(count), Some(last)) =
+                (self.off_counts.get_mut(index), self.last_off_us.get_mut(index))
+            else {
+                return Err("event coordinate exceeds visualization buffers".to_string());
+            };
+            *count = count
                 .checked_add(1)
                 .ok_or_else(|| "OFF accumulation count exceeds uint32".to_string())?;
-            self.last_off_us[index] = event.t_us;
+            *last = event.t_us;
         }
         self.last_event_us = Some(
             self.last_event_us
@@ -377,11 +387,17 @@ impl EventVisualizer {
             .and_then(|offset| offset.checked_add(cell))
             .ok_or_else(|| "event coordinate overflows visualization voxel slot".to_string())?;
         if event.on {
-            self.voxel_on[slot] = self.voxel_on[slot]
+            let count = self.voxel_on.get_mut(slot).ok_or_else(|| {
+                "event coordinate exceeds visualization voxel buffers".to_string()
+            })?;
+            *count = count
                 .checked_add(1)
                 .ok_or_else(|| "ON voxel count exceeds uint32".to_string())?;
         } else {
-            self.voxel_off[slot] = self.voxel_off[slot]
+            let count = self.voxel_off.get_mut(slot).ok_or_else(|| {
+                "event coordinate exceeds visualization voxel buffers".to_string()
+            })?;
+            *count = count
                 .checked_add(1)
                 .ok_or_else(|| "OFF voxel count exceeds uint32".to_string())?;
         }

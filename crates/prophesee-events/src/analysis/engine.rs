@@ -851,11 +851,12 @@ impl AnalysisEngine {
             .and_then(|row| row.checked_add(usize::from(event.x)))
             .filter(|index| *index < self.pixels)
             .ok_or_else(|| "decoded event coordinate exceeds analysis geometry".to_string())?;
-        let counts = if event.on {
-            &mut self.window_on[index]
+        let counts = (if event.on {
+            self.window_on.get_mut(index)
         } else {
-            &mut self.window_off[index]
-        };
+            self.window_off.get_mut(index)
+        })
+        .ok_or_else(|| "decoded event coordinate exceeds analysis geometry".to_string())?;
         if *counts == 0 {
             if event.on {
                 self.window_on_cells.insert(index)?;
@@ -869,7 +870,11 @@ impl AnalysisEngine {
         if event.on {
             self.window_on_count += 1;
             self.seen_on_cells.insert(index)?;
-            self.last_event[index].last_on_us = event.t_us;
+            let last_event = self
+                .last_event
+                .get_mut(index)
+                .ok_or_else(|| "decoded event coordinate exceeds analysis geometry".to_string())?;
+            last_event.last_on_us = event.t_us;
             self.trailing_partial_on = self
                 .trailing_partial_on
                 .checked_add(1)
@@ -877,7 +882,11 @@ impl AnalysisEngine {
         } else {
             self.window_off_count += 1;
             self.seen_off_cells.insert(index)?;
-            self.last_event[index].last_off_us = event.t_us;
+            let last_event = self
+                .last_event
+                .get_mut(index)
+                .ok_or_else(|| "decoded event coordinate exceeds analysis geometry".to_string())?;
+            last_event.last_off_us = event.t_us;
             self.trailing_partial_off = self
                 .trailing_partial_off
                 .checked_add(1)
@@ -915,7 +924,7 @@ impl AnalysisEngine {
             if !eligible {
                 break;
             }
-            self.evict_window(boundary);
+            self.evict_window(boundary)?;
             if self.window_events.is_empty() {
                 let horizon = if inclusive {
                     limit_us
@@ -951,7 +960,7 @@ impl AnalysisEngine {
         Ok(())
     }
 
-    pub(super) fn evict_window(&mut self, boundary_us: u64) {
+    pub(super) fn evict_window(&mut self, boundary_us: u64) -> Result<(), String> {
         if boundary_us >= self.config.window_us {
             let cutoff = boundary_us - self.config.window_us;
             while self
@@ -962,23 +971,39 @@ impl AnalysisEngine {
                 let Some(event) = self.window_events.pop_front() else {
                     break;
                 };
-                let index =
-                    usize::from(event.y) * self.geometry.width as usize + usize::from(event.x);
+                let index = usize::from(event.y)
+                    .checked_mul(self.geometry.width as usize)
+                    .and_then(|row| row.checked_add(usize::from(event.x)))
+                    .filter(|index| *index < self.pixels)
+                    .ok_or_else(|| {
+                        "decoded event coordinate exceeds analysis geometry".to_string()
+                    })?;
                 if event.on {
-                    self.window_on[index] -= 1;
+                    let count = self.window_on.get_mut(index).ok_or_else(|| {
+                        "decoded event coordinate exceeds analysis geometry".to_string()
+                    })?;
+                    *count = (*count).checked_sub(1).ok_or_else(|| {
+                        "analysis window ON count underflow".to_string()
+                    })?;
                     self.window_on_count -= 1;
-                    if self.window_on[index] == 0 {
-                        self.window_on_cells.remove(index);
+                    if *count == 0 {
+                        self.window_on_cells.remove(index)?;
                     }
                 } else {
-                    self.window_off[index] -= 1;
+                    let count = self.window_off.get_mut(index).ok_or_else(|| {
+                        "decoded event coordinate exceeds analysis geometry".to_string()
+                    })?;
+                    *count = (*count).checked_sub(1).ok_or_else(|| {
+                        "analysis window OFF count underflow".to_string()
+                    })?;
                     self.window_off_count -= 1;
-                    if self.window_off[index] == 0 {
-                        self.window_off_cells.remove(index);
+                    if *count == 0 {
+                        self.window_off_cells.remove(index)?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     pub(super) fn flush_if_needed(&mut self) -> Result<(), String> {
@@ -1044,7 +1069,7 @@ impl AnalysisEngine {
             && self.spatial_cutoff_reason.is_none()
             && self.spatial_frames_logged < self.spatial_plan.frames_planned_max
         {
-            self.evict_window(end_us);
+            self.evict_window(end_us)?;
             self.log_spatial(
                 end_us,
                 relative_time(self.origin_us.unwrap_or(end_us), end_us)?,

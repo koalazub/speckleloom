@@ -5,7 +5,9 @@ use native_stream_types::{HotPixelProfile, PixelMaskEncoding, PixelMaskProfile};
 use crate::raw_evt3::RawEvt3Recording;
 
 use super::CalibrationAnalysisError;
-use super::accumulate::{CountAccumulation, PhaseCounts, accumulate_intervals, pixel_count};
+use super::accumulate::{
+    CountAccumulation, PhaseCounts, accumulate_intervals, pixel_count, pixel_coordinate_error,
+};
 use super::markers::{CalibrationPhase, CalibrationPhaseKind, CalibrationSchedule};
 
 pub(crate) const MAX_CALIBRATION_CANDIDATES: usize = 4096;
@@ -170,13 +172,15 @@ pub(crate) fn classify(
         ));
     }
     let mut dark_events_by_pixel = vec![0_u64; pixels];
-    for (index, role) in roles.iter().enumerate() {
+    for (role, phase) in roles.iter().zip(counts.phases.iter()) {
         if !role.dark {
             continue;
         }
-        let phase = &counts.phases[index];
-        for (pixel, total) in dark_events_by_pixel.iter_mut().enumerate() {
-            *total = total.saturating_add(phase.events(pixel));
+        for (total, (&on, &off)) in dark_events_by_pixel
+            .iter_mut()
+            .zip(phase.on.iter().zip(phase.off.iter()))
+        {
+            *total = total.saturating_add(u64::from(on) + u64::from(off));
         }
     }
     let mut active_dark_counts: Vec<u64> = dark_events_by_pixel
@@ -205,15 +209,17 @@ pub(crate) fn classify(
         let mut illuminated_events = 0_u64;
         let mut stuck_events = 0_u64;
         let mut persistence = 1.0_f64;
-        for (index, role) in roles.iter().enumerate() {
-            let counts = &counts.phases[index];
-            let on_events = counts.on_events(pixel);
-            let off_events = counts.off_events(pixel);
+        for ((role, phase_counts), &phase_seconds) in roles
+            .iter()
+            .zip(counts.phases.iter())
+            .zip(phase_seconds.iter())
+        {
+            let (on_events, off_events) = phase_counts_at(phase_counts, pixel, width, height)?;
             let events = on_events + off_events;
             total_events = total_events.saturating_add(events);
             if role.dark {
                 dark_events = dark_events.saturating_add(events);
-                let phase_rate_hz = events as f64 / phase_seconds[index];
+                let phase_rate_hz = events as f64 / phase_seconds;
                 persistence = persistence.min((phase_rate_hz / dark_threshold_rate_hz).min(1.0));
             }
             if role.illuminated {
@@ -252,7 +258,7 @@ pub(crate) fn classify(
                 height,
                 pixel,
                 MINIMUM_ISOLATION_RATIO,
-            )
+            )?
         {
             classification.hot_pixels = classification.hot_pixels.saturating_add(1);
             let margin = ((dark_events - dark_threshold_events) as f64
@@ -303,25 +309,24 @@ pub(crate) fn classify(
     let summaries = schedule
         .phases()
         .iter()
+        .zip(counts.totals.iter())
+        .zip(counts.phases.iter())
         .enumerate()
-        .map(|(index, phase)| {
-            let totals = counts.totals[index];
-            CalibrationPhaseSummary {
-                index,
-                kind: phase.kind,
-                start_sensor_us: phase.start_sensor_us,
-                end_sensor_us: phase.end_sensor_us,
-                settle_us: phase.settle_us,
-                count_start_sensor_us: phase.count_start_sensor_us(),
-                duration_us: phase.count_duration_us(),
-                illumination_lux: phase.illumination_lux,
-                led_current_ma: phase.led_current_ma,
-                events: totals.events,
-                on_events: totals.on_events,
-                off_events: totals.off_events,
-                observed_pixels: counts.phases[index].observed_pixels(),
-                event_rate_hz: event_rate(totals.events, phase.count_duration_us()),
-            }
+        .map(|(index, ((phase, totals), phase_counts))| CalibrationPhaseSummary {
+            index,
+            kind: phase.kind,
+            start_sensor_us: phase.start_sensor_us,
+            end_sensor_us: phase.end_sensor_us,
+            settle_us: phase.settle_us,
+            count_start_sensor_us: phase.count_start_sensor_us(),
+            duration_us: phase.count_duration_us(),
+            illumination_lux: phase.illumination_lux,
+            led_current_ma: phase.led_current_ma,
+            events: totals.events,
+            on_events: totals.on_events,
+            off_events: totals.off_events,
+            observed_pixels: phase_counts.observed_pixels(),
+            event_rate_hz: event_rate(totals.events, phase.count_duration_us()),
         })
         .collect();
     Ok(CountClassification {
@@ -388,6 +393,15 @@ pub(crate) fn build_candidates(
             .mask
             .pixel_code(x, y)
             .ok_or(CalibrationAnalysisError::MaskCodeUnavailable { x, y })?;
+        let start = slot
+            .checked_mul(phase_count)
+            .ok_or(CalibrationAnalysisError::IntervalOverflow)?;
+        let end = start
+            .checked_add(phase_count)
+            .ok_or(CalibrationAnalysisError::IntervalOverflow)?;
+        let slot_intervals = intervals
+            .get(start..end)
+            .ok_or(CalibrationAnalysisError::IntervalOverflow)?;
         let mut phases = Vec::with_capacity(phase_count);
         let mut dark_events = 0_u64;
         let mut dark_on_events = 0_u64;
@@ -397,19 +411,22 @@ pub(crate) fn build_candidates(
         let mut dead_check_events = 0_u64;
         let mut neighbour_dark_sum = 0_u64;
         let mut neighbour_dark_count = 0_u64;
-        for (index, phase) in schedule.phases().iter().enumerate() {
-            let counts = &counts.phases[index];
-            let on_events = counts.on_events(pixel);
-            let off_events = counts.off_events(pixel);
+        for (index, ((phase, counts), interval)) in schedule
+            .phases()
+            .iter()
+            .zip(counts.phases.iter())
+            .zip(slot_intervals.iter().copied())
+            .enumerate()
+        {
+            let (on_events, off_events) = phase_counts_at(counts, pixel, width, height)?;
             let events = on_events + off_events;
             let (neighbour_sum, neighbour_count) =
-                neighbour_phase_sum(counts, width, height, pixel);
+                neighbour_phase_sum(counts, width, height, pixel)?;
             let neighbour_rate_hz = if neighbour_count > 0 {
                 (neighbour_sum as f64 / neighbour_count as f64) / seconds(phase.count_duration_us())
             } else {
                 0.0
             };
-            let interval = intervals[slot * phase_count + index];
             phases.push(CalibrationCandidatePhase {
                 index,
                 kind: phase.kind,
@@ -549,11 +566,31 @@ fn phase_modulation(dark_rate_hz: f64, illuminated_rate_hz: f64) -> f64 {
     }
 }
 
-fn neighbour_phase_sum(counts: &PhaseCounts, width: u16, height: u16, pixel: usize) -> (u64, u64) {
-    let width = usize::from(width);
-    let height = usize::from(height);
-    let x = pixel % width;
-    let y = pixel / width;
+fn phase_counts_at(
+    counts: &PhaseCounts,
+    pixel: usize,
+    width: u16,
+    height: u16,
+) -> Result<(u64, u64), CalibrationAnalysisError> {
+    let Some(&on) = counts.on.get(pixel) else {
+        return Err(pixel_coordinate_error(pixel, width, height));
+    };
+    let Some(&off) = counts.off.get(pixel) else {
+        return Err(pixel_coordinate_error(pixel, width, height));
+    };
+    Ok((u64::from(on), u64::from(off)))
+}
+
+fn neighbour_phase_sum(
+    counts: &PhaseCounts,
+    width: u16,
+    height: u16,
+    pixel: usize,
+) -> Result<(u64, u64), CalibrationAnalysisError> {
+    let width_usize = usize::from(width);
+    let height_usize = usize::from(height);
+    let x = pixel % width_usize;
+    let y = pixel / width_usize;
     let mut sum = 0_u64;
     let mut neighbours = 0_u64;
     for dy in -1_i32..=1 {
@@ -565,17 +602,18 @@ fn neighbour_phase_sum(counts: &PhaseCounts, width: u16, height: u16, pixel: usi
             let neighbour_y = y as i32 + dy;
             if neighbour_x < 0
                 || neighbour_y < 0
-                || neighbour_x >= width as i32
-                || neighbour_y >= height as i32
+                || neighbour_x >= width_usize as i32
+                || neighbour_y >= height_usize as i32
             {
                 continue;
             }
-            let neighbour = neighbour_y as usize * width + neighbour_x as usize;
-            sum = sum.saturating_add(counts.events(neighbour));
+            let neighbour = neighbour_y as usize * width_usize + neighbour_x as usize;
+            let (on_events, off_events) = phase_counts_at(counts, neighbour, width, height)?;
+            sum = sum.saturating_add(on_events + off_events);
             neighbours += 1;
         }
     }
-    (sum, neighbours)
+    Ok((sum, neighbours))
 }
 
 fn spatially_isolated(
@@ -584,7 +622,7 @@ fn spatially_isolated(
     height: u16,
     pixel: usize,
     minimum_ratio: f64,
-) -> bool {
+) -> Result<bool, CalibrationAnalysisError> {
     let width_usize = usize::from(width);
     let height_usize = usize::from(height);
     let x = pixel % width_usize;
@@ -606,13 +644,19 @@ fn spatially_isolated(
                 continue;
             }
             let neighbour = neighbour_y as usize * width_usize + neighbour_x as usize;
-            neighbour_sum = neighbour_sum.saturating_add(dark_events_by_pixel[neighbour]);
+            let Some(&neighbour_events) = dark_events_by_pixel.get(neighbour) else {
+                return Err(pixel_coordinate_error(neighbour, width, height));
+            };
+            neighbour_sum = neighbour_sum.saturating_add(neighbour_events);
             neighbour_count += 1;
         }
     }
     if neighbour_count == 0 || neighbour_sum == 0 {
-        return true;
+        return Ok(true);
     }
-    let dark_events = dark_events_by_pixel[pixel] as f64;
-    dark_events * neighbour_count as f64 >= minimum_ratio * neighbour_sum as f64
+    let Some(&dark_events) = dark_events_by_pixel.get(pixel) else {
+        return Err(pixel_coordinate_error(pixel, width, height));
+    };
+    let dark_events = dark_events as f64;
+    Ok(dark_events * neighbour_count as f64 >= minimum_ratio * neighbour_sum as f64)
 }

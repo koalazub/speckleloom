@@ -3,7 +3,7 @@ use native_stream_types::NativeEvent;
 use crate::raw_evt3::{DEFAULT_CHECKPOINT_INTERVAL_BLOCKS, Evt3Decoder, RawEvt3Recording};
 
 use super::CalibrationAnalysisError;
-use super::markers::{CalibrationPhase, CalibrationSchedule};
+use super::markers::{CalibrationMarkerError, CalibrationPhase, CalibrationSchedule};
 
 pub(crate) const MAX_CALIBRATION_WORKSPACE_BYTES: u64 = 512 * 1024 * 1024;
 const PHASE_PIXEL_BYTES: u64 = 8;
@@ -27,18 +27,6 @@ impl PhaseCounts {
             on: vec![0; pixels],
             off: vec![0; pixels],
         }
-    }
-
-    pub fn events(&self, pixel: usize) -> u64 {
-        u64::from(self.on[pixel]) + u64::from(self.off[pixel])
-    }
-
-    pub fn on_events(&self, pixel: usize) -> u64 {
-        u64::from(self.on[pixel])
-    }
-
-    pub fn off_events(&self, pixel: usize) -> u64 {
-        u64::from(self.off[pixel])
     }
 
     pub fn observed_pixels(&self) -> u64 {
@@ -104,6 +92,20 @@ pub(crate) fn pixel_count(width: u16, height: u16) -> usize {
     usize::from(width) * usize::from(height)
 }
 
+pub(crate) fn pixel_coordinate_error(
+    pixel: usize,
+    width: u16,
+    height: u16,
+) -> CalibrationAnalysisError {
+    let width_usize = usize::from(width.max(1));
+    CalibrationAnalysisError::CoordinateOutOfBounds {
+        x: (pixel % width_usize).min(usize::from(u16::MAX)) as u16,
+        y: (pixel / width_usize).min(usize::from(u16::MAX)) as u16,
+        width,
+        height,
+    }
+}
+
 pub(crate) fn workspace_bytes(pixels: usize, phases: usize) -> Option<u64> {
     let Ok(pixels) = u64::try_from(pixels) else {
         return None;
@@ -152,10 +154,26 @@ pub(crate) fn accumulate(
             return Ok(());
         };
         let pixel = event_pixel(width, height, event)?;
-        let phase_totals = &mut totals[phase_index];
-        let counts = &mut phases[phase_index];
+        let Some(phase_totals) = totals.get_mut(phase_index) else {
+            return Err(CalibrationAnalysisError::Markers(
+                CalibrationMarkerError::MissingPhase { index: phase_index },
+            ));
+        };
+        let Some(counts) = phases.get_mut(phase_index) else {
+            return Err(CalibrationAnalysisError::Markers(
+                CalibrationMarkerError::MissingPhase { index: phase_index },
+            ));
+        };
         if event.on {
-            counts.on[pixel] = counts.on[pixel].checked_add(1).ok_or(
+            let Some(on_count) = counts.on.get_mut(pixel) else {
+                return Err(CalibrationAnalysisError::CoordinateOutOfBounds {
+                    x: event.x,
+                    y: event.y,
+                    width,
+                    height,
+                });
+            };
+            *on_count = (*on_count).checked_add(1).ok_or(
                 CalibrationAnalysisError::PixelCountOverflow {
                     phase: phase_index,
                     pixel,
@@ -163,7 +181,15 @@ pub(crate) fn accumulate(
             )?;
             phase_totals.on_events = phase_totals.on_events.saturating_add(1);
         } else {
-            counts.off[pixel] = counts.off[pixel].checked_add(1).ok_or(
+            let Some(off_count) = counts.off.get_mut(pixel) else {
+                return Err(CalibrationAnalysisError::CoordinateOutOfBounds {
+                    x: event.x,
+                    y: event.y,
+                    width,
+                    height,
+                });
+            };
+            *off_count = (*off_count).checked_add(1).ok_or(
                 CalibrationAnalysisError::PixelCountOverflow {
                     phase: phase_index,
                     pixel,
@@ -198,7 +224,10 @@ pub(crate) fn accumulate_intervals(
         .ok_or(CalibrationAnalysisError::IntervalOverflow)?;
     let mut slot_by_pixel = vec![u32::MAX; pixels];
     for (slot, pixel) in hot_pixels.iter().copied().enumerate() {
-        slot_by_pixel[pixel] = u32::try_from(slot).map_err(|source| {
+        let Some(slot_entry) = slot_by_pixel.get_mut(pixel) else {
+            return Err(pixel_coordinate_error(pixel, width, height));
+        };
+        *slot_entry = u32::try_from(slot).map_err(|source| {
             CalibrationAnalysisError::CandidateSlotOverflow {
                 candidate_limit: hot_pixels.len(),
                 source,
@@ -212,12 +241,25 @@ pub(crate) fn accumulate_intervals(
             return Ok(());
         };
         let pixel = event_pixel(width, height, event)?;
-        let slot = slot_by_pixel[pixel];
+        let Some(&slot) = slot_by_pixel.get(pixel) else {
+            return Err(CalibrationAnalysisError::CoordinateOutOfBounds {
+                x: event.x,
+                y: event.y,
+                width,
+                height,
+            });
+        };
         if slot == u32::MAX {
             return Ok(());
         }
-        let entry = slot as usize * phase_count + phase_index;
-        if let Some(previous_us) = last[entry] {
+        let entry = (slot as usize)
+            .checked_mul(phase_count)
+            .and_then(|offset| offset.checked_add(phase_index))
+            .ok_or(CalibrationAnalysisError::IntervalOverflow)?;
+        let previous_us = *last
+            .get(entry)
+            .ok_or(CalibrationAnalysisError::IntervalOverflow)?;
+        if let Some(previous_us) = previous_us {
             let interval_us = event.t_us.checked_sub(previous_us).ok_or(
                 CalibrationAnalysisError::SensorTimeRegression {
                     phase: phase_index,
@@ -225,9 +267,15 @@ pub(crate) fn accumulate_intervals(
                     current_us: event.t_us,
                 },
             )?;
-            intervals[entry].add(interval_us)?;
+            intervals
+                .get_mut(entry)
+                .ok_or(CalibrationAnalysisError::IntervalOverflow)?
+                .add(interval_us)?;
         }
-        last[entry] = Some(event.t_us);
+        let last_entry = last
+            .get_mut(entry)
+            .ok_or(CalibrationAnalysisError::IntervalOverflow)?;
+        *last_entry = Some(event.t_us);
         Ok(())
     })?;
     Ok(intervals)
@@ -299,11 +347,13 @@ fn event_pixel(
 pub(crate) fn count_phase_index(phases: &[CalibrationPhase], timestamp_us: u64) -> Option<usize> {
     let position = phases.partition_point(|phase| phase.count_start_sensor_us() <= timestamp_us);
     let index = position.checked_sub(1)?;
-    (timestamp_us < phases[index].end_sensor_us).then_some(index)
+    let phase = phases.get(index)?;
+    (timestamp_us < phase.end_sensor_us).then_some(index)
 }
 
 fn settle_phase_index(phases: &[CalibrationPhase], timestamp_us: u64) -> Option<usize> {
     let position = phases.partition_point(|phase| phase.start_sensor_us <= timestamp_us);
     let index = position.checked_sub(1)?;
-    (timestamp_us < phases[index].count_start_sensor_us()).then_some(index)
+    let phase = phases.get(index)?;
+    (timestamp_us < phase.count_start_sensor_us()).then_some(index)
 }

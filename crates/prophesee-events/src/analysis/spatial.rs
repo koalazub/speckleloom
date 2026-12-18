@@ -83,7 +83,12 @@ impl CellIndexSet {
     }
 
     pub(super) fn insert(&mut self, index: usize) -> Result<(), String> {
-        if self.slots[index] != NO_CELL_SLOT {
+        let Some(&existing) = self.slots.get(index) else {
+            return Err(format!(
+                "sensor cell index {index} exceeds cell index set bounds"
+            ));
+        };
+        if existing != NO_CELL_SLOT {
             return Ok(());
         }
         let index_u32 = u32::try_from(index)
@@ -91,24 +96,49 @@ impl CellIndexSet {
         let slot = u32::try_from(self.indices.len())
             .map_err(|error| format!("sensor cell index set exceeds uint32: {error}"))?;
         self.indices.push(index_u32);
-        self.slots[index] = slot;
+        let Some(slot_entry) = self.slots.get_mut(index) else {
+            return Err(format!(
+                "sensor cell index {index} exceeds cell index set bounds"
+            ));
+        };
+        *slot_entry = slot;
         Ok(())
     }
 
-    pub(super) fn remove(&mut self, index: usize) {
-        let slot = self.slots[index];
+    pub(super) fn remove(&mut self, index: usize) -> Result<(), String> {
+        let Some(&slot) = self.slots.get(index) else {
+            return Err(format!(
+                "sensor cell index {index} exceeds cell index set bounds"
+            ));
+        };
         if slot == NO_CELL_SLOT {
-            return;
+            return Ok(());
         }
         let slot = slot as usize;
-        self.slots[index] = NO_CELL_SLOT;
+        let Some(slot_entry) = self.slots.get_mut(index) else {
+            return Err(format!(
+                "sensor cell index {index} exceeds cell index set bounds"
+            ));
+        };
+        *slot_entry = NO_CELL_SLOT;
         let Some(last) = self.indices.pop() else {
-            return;
+            return Ok(());
         };
         if slot < self.indices.len() {
-            self.indices[slot] = last;
-            self.slots[last as usize] = slot as u32;
+            let Some(entry) = self.indices.get_mut(slot) else {
+                return Err(format!(
+                    "sensor cell slot {slot} exceeds cell index set bounds"
+                ));
+            };
+            *entry = last;
+            let Some(last_entry) = self.slots.get_mut(last as usize) else {
+                return Err(format!(
+                    "sensor cell index {last} exceeds cell index set bounds"
+                ));
+            };
+            *last_entry = slot as u32;
         }
+        Ok(())
     }
 
     pub(super) fn len(&self) -> usize {
@@ -209,7 +239,9 @@ mod tests {
         let sampled = sample_cell_indices(&cells, geometry, 1_000, true, 2);
         assert_eq!(sampled.len(), 2);
         assert!(sampled.windows(2).all(|pair| pair[0] < pair[1]));
-        cells.remove(7);
+        cells
+            .remove(7)
+            .expect("remove inserted spatial cell from index set");
         assert_eq!(cells.len(), 3);
     }
 }

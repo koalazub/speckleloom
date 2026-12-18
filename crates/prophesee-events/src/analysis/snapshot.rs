@@ -38,7 +38,7 @@ impl AnalysisEngine {
         boundary_us: u64,
         skipped_empty_windows: u64,
     ) -> Result<(), String> {
-        self.evict_window(boundary_us);
+        self.evict_window(boundary_us)?;
         if self.logged_windows >= MAX_SNAPSHOTS {
             return Err(format!(
                 "analysis exceeded the bounded {MAX_SNAPSHOTS}-snapshot output budget"
@@ -345,7 +345,12 @@ impl AnalysisEngine {
         self.age_off_unseen = u64::try_from(self.pixels.saturating_sub(self.seen_off_cells.len()))
             .unwrap_or(u64::MAX);
         for &index in &self.seen_on_cells.indices {
-            let age_us = boundary_us.saturating_sub(self.last_event[index as usize].last_on_us);
+            let Some(last_event) = self.last_event.get(index as usize) else {
+                return Err(format!(
+                    "spatial ON age cell index {index} exceeds analysis cell state"
+                ));
+            };
+            let age_us = boundary_us.saturating_sub(last_event.last_on_us);
             if age_us <= self.config.window_us {
                 self.age_on_fresh = self.age_on_fresh.saturating_add(1);
             } else {
@@ -353,7 +358,12 @@ impl AnalysisEngine {
             }
         }
         for &index in &self.seen_off_cells.indices {
-            let age_us = boundary_us.saturating_sub(self.last_event[index as usize].last_off_us);
+            let Some(last_event) = self.last_event.get(index as usize) else {
+                return Err(format!(
+                    "spatial OFF age cell index {index} exceeds analysis cell state"
+                ));
+            };
+            let age_us = boundary_us.saturating_sub(last_event.last_off_us);
             if age_us <= self.config.window_us {
                 self.age_off_fresh = self.age_off_fresh.saturating_add(1);
             } else {
@@ -372,11 +382,16 @@ impl AnalysisEngine {
             let y = (index / self.geometry.width as usize) as f32;
             let position = (x, y);
             let color = Color::from_rgb(255, 165, 0);
-            let radius = (self.window_on[index] as f32).sqrt().max(1.0);
+            let Some(&count) = self.window_on.get(index) else {
+                return Err(format!(
+                    "spatial ON cell index {index} exceeds analysis window counts"
+                ));
+            };
+            let radius = (count as f32).sqrt().max(1.0);
             on_positions.push(position);
             on_colors.push(color);
             on_radii.push(radius);
-            on_labels.push(format!("ON {}", self.window_on[index]));
+            on_labels.push(format!("ON {count}"));
             activity_positions.push(position);
             activity_colors.push(color);
             activity_radii.push(radius);
@@ -393,11 +408,16 @@ impl AnalysisEngine {
             let y = (index / self.geometry.width as usize) as f32;
             let position = (x, y);
             let color = Color::from_rgb(0, 210, 255);
-            let radius = (self.window_off[index] as f32).sqrt().max(1.0);
+            let Some(&count) = self.window_off.get(index) else {
+                return Err(format!(
+                    "spatial OFF cell index {index} exceeds analysis window counts"
+                ));
+            };
+            let radius = (count as f32).sqrt().max(1.0);
             off_positions.push(position);
             off_colors.push(color);
             off_radii.push(radius);
-            off_labels.push(format!("OFF {}", self.window_off[index]));
+            off_labels.push(format!("OFF {count}"));
             activity_positions.push(position);
             activity_colors.push(color);
             activity_radii.push(radius);
@@ -412,7 +432,12 @@ impl AnalysisEngine {
         for index in age_on_indices {
             let x = (index % self.geometry.width as usize) as f32;
             let y = (index / self.geometry.width as usize) as f32;
-            let age_us = boundary_us.saturating_sub(self.last_event[index].last_on_us);
+            let Some(last_event) = self.last_event.get(index) else {
+                return Err(format!(
+                    "spatial ON age cell index {index} exceeds analysis cell state"
+                ));
+            };
+            let age_us = boundary_us.saturating_sub(last_event.last_on_us);
             let position = (x, y);
             let color = if age_us <= self.config.window_us {
                 Color::from_rgb(255, 165, 0)
@@ -437,7 +462,12 @@ impl AnalysisEngine {
         for index in age_off_indices {
             let x = (index % self.geometry.width as usize) as f32;
             let y = (index / self.geometry.width as usize) as f32;
-            let age_us = boundary_us.saturating_sub(self.last_event[index].last_off_us);
+            let Some(last_event) = self.last_event.get(index) else {
+                return Err(format!(
+                    "spatial OFF age cell index {index} exceeds analysis cell state"
+                ));
+            };
+            let age_us = boundary_us.saturating_sub(last_event.last_off_us);
             let position = (x, y);
             let color = if age_us <= self.config.window_us {
                 Color::from_rgb(0, 210, 255)
