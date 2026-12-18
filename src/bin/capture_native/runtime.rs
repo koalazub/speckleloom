@@ -3,7 +3,9 @@ use std::{
     thread,
 };
 
-use native_acquisition::{RawSlotState, RecordEpoch, RecordingRuntimeCore};
+use native_acquisition::{
+    RawSlotState, RecordEpoch, RecordingMembership, RecordingRuntimeCore,
+};
 use native_camera::{NativeCamera, NativeRawMembership, NativeRawRecordingEpoch};
 
 use super::{
@@ -34,7 +36,21 @@ pub(super) struct RecordingRuntime {
     payload: Option<RawPayload>,
 }
 
+pub(super) fn recording_membership(membership: Option<NativeRawMembership>) -> RecordingMembership {
+    match membership {
+        None => RecordingMembership::Live,
+        Some(NativeRawMembership::Unrecorded) => RecordingMembership::Unrecorded,
+        Some(NativeRawMembership::RawRecording { epoch }) => {
+            RecordingMembership::RawEpoch(RecordEpoch::from_sequence(epoch.sequence()))
+        }
+    }
+}
+
 impl RecordingRuntime {
+    pub(super) fn core_mut(&mut self) -> &mut RecordingRuntimeCore {
+        &mut self.core
+    }
+
     pub(super) fn is_requested(&self) -> bool {
         self.core.is_requested()
     }
@@ -62,13 +78,7 @@ impl RecordingRuntime {
     }
 
     pub(super) fn accepts_membership(&self, membership: Option<NativeRawMembership>) -> bool {
-        match membership {
-            None => self.core.accepts_membership(None),
-            Some(NativeRawMembership::Unrecorded) => false,
-            Some(NativeRawMembership::RawRecording { epoch }) => self
-                .core
-                .accepts_membership(Some(RecordEpoch::from_sequence(epoch.sequence()))),
-        }
+        recording_membership(membership).accepted_by(&self.core)
     }
 
     pub(super) fn begin_raw(

@@ -59,9 +59,12 @@ pub use piezo::{
     parse_sample_line,
 };
 pub use pipeline::{
-    AcquisitionCore, AcquisitionCounters, BatchRouting, DIAGNOSTIC_INTERVAL_US, PiezoDrainOutcome,
-    RERUN_QUEUE_BYTES_LIMIT, RawRecordingCompletion, RerunActor, RerunCommand, RerunLifecycle,
-    VisualizationState,
+    AcceptedBatch, AcquisitionCore, AcquisitionCounters, BatchRejection, BatchRouting,
+    BatchRoutingState, ChannelFailureTransition, DIAGNOSTIC_INTERVAL_US, PiezoBatchOutcome,
+    PiezoBatchRoute, PiezoBatchSink, PiezoDrainOutcome, PiezoStatus, PiezoStatusUpdate,
+    RERUN_QUEUE_BYTES_LIMIT, RawRecordingCompletion, RecordingBatchOutcome, RecordingBatchRoute,
+    RecordingBatchSink, RecordingMembership, RerunActor, RerunCommand, RerunLifecycle,
+    RerunSubmission, RoutingBatch, VisualizationState, route_piezo_batch, route_recording_batch,
 };
 pub use ports::{
     AcquisitionFailure, AcquisitionFailureKind, CameraBlock, CameraConfigurationResult,

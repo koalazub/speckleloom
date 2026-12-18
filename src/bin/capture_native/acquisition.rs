@@ -3,11 +3,16 @@ use std::{
     thread,
 };
 
-use capture_protocol_core::wire;
-use native_acquisition::{AcquisitionFailure, AcquisitionFailureKind, DIAGNOSTIC_INTERVAL_US};
-use native_camera::{NativeAcquisitionError, NativeCameraRead, NativeRawMembership};
-use native_piezo::{PiezoPhase, PiezoReader};
-use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch, PiezoBatch};
+use native_acquisition::{
+    AcceptedBatch, AcquisitionCounters, AcquisitionFailure, AcquisitionFailureKind, BatchRejection,
+    BatchRoutingState, ChannelFailureTransition, PiezoBatchSink, PiezoStatus, RecordEpoch,
+    RecordingBatchSink, RerunSubmission, route_piezo_batch, route_recording_batch,
+};
+use native_camera::{
+    NativeAcquisitionError, NativeCameraRead, NativeRawMembership, NativeRawRecordingEpoch,
+};
+use native_piezo::PiezoReader;
+use native_stream_types::{NativeBatch, PiezoBatch};
 
 use crate::diagnostic_category::DiagnosticCategory;
 
@@ -17,8 +22,8 @@ use super::{
     output::OutputBus,
     preview::{LatestSlot, PreviewInput, PreviewSettings, update_preview_slot},
     recorder_queue::RecorderQueue,
-    runtime::RecordingRuntime,
-    state::{StreamStats, publish_recording_failure, record_batch_stats},
+    runtime::{RecordingRuntime, recording_membership},
+    state::{AcquisitionStats, StreamStats, publish_recording_failure},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +66,127 @@ pub(super) fn acquisition_category(error: &NativeAcquisitionError) -> Diagnostic
     DiagnosticCategory::from_wire(AcquisitionFailure::new(kind, "").category().as_str())
 }
 
+fn acquisition_counters(acquisition: &AcquisitionStats) -> AcquisitionCounters {
+    AcquisitionCounters {
+        sensor_clock_us: acquisition.sensor_clock_us,
+        first_sensor_clock_us: acquisition.first_sensor_clock_us,
+        total_events: acquisition.total_events,
+        positive_events: acquisition.positive_events,
+        negative_events: acquisition.negative_events,
+        backlog: acquisition.backlog,
+        dropped_packets: acquisition.dropped_packets,
+        dropped_packets_available: acquisition.dropped_packets_available,
+        driver_status_available: acquisition.driver_status_available,
+        delivery_latency_ms_bits: acquisition.delivery_latency_ms.to_bits(),
+    }
+}
+
+fn apply_accepted_batch_stats(
+    status: &mut StreamStats,
+    batch: &NativeBatch,
+    accepted: AcceptedBatch,
+    counters: AcquisitionCounters,
+) {
+    let mut newest_event_us = None;
+    for event in &batch.events {
+        newest_event_us =
+            Some(newest_event_us.map_or(event.t_us, |current: u64| current.max(event.t_us)));
+        status
+            .acquisition
+            .rate_window
+            .observe_event(event.t_us, event.on);
+    }
+    let latest_sensor_clock_us = newest_event_us
+        .map_or(batch.sensor_clock_us, |newest| batch.sensor_clock_us.max(newest));
+    status
+        .acquisition
+        .rate_window
+        .advance_to(latest_sensor_clock_us);
+    let rates = status.acquisition.rate_window.rates();
+    let acquisition = &mut status.acquisition;
+    acquisition.sensor_clock_us = counters.sensor_clock_us;
+    acquisition.first_sensor_clock_us = counters.first_sensor_clock_us;
+    acquisition.total_events = counters.total_events;
+    acquisition.positive_events = counters.positive_events;
+    acquisition.negative_events = counters.negative_events;
+    acquisition.session_events = acquisition.session_events.saturating_add(accepted.event_count);
+    acquisition.session_positive_events = acquisition
+        .session_positive_events
+        .saturating_add(accepted.positive_events);
+    acquisition.session_negative_events = acquisition
+        .session_negative_events
+        .saturating_add(accepted.negative_events);
+    acquisition.total_rate_hz = rates.total_hz;
+    acquisition.positive_rate_hz = rates.positive_hz;
+    acquisition.negative_rate_hz = rates.negative_hz;
+    acquisition.backlog = counters.backlog;
+    acquisition.dropped_packets = counters.dropped_packets;
+    acquisition.dropped_packets_available = counters.dropped_packets_available;
+    acquisition.driver_status_available = counters.driver_status_available;
+    acquisition.delivery_latency_ms = counters.delivery_latency_ms();
+}
+
+fn batch_rejection_failure(rejection: BatchRejection) -> CameraReadFailure {
+    match rejection {
+        BatchRejection::InvalidBatch { limit, .. } => CameraReadFailure::decode(format!(
+            "camera batch exceeded the {limit}-event contract"
+        )),
+        BatchRejection::ClockRegression {
+            previous_us,
+            current_us,
+        } => CameraReadFailure::decode(format!(
+            "sensor clock regressed from {previous_us} to {current_us} microseconds"
+        )),
+    }
+}
+
+fn publish_channel_failure(bus: &OutputBus, failure: &ChannelFailureTransition) {
+    publish_recording_failure(
+        bus,
+        DiagnosticCategory::from_wire(failure.category.as_str()),
+        &failure.message,
+    );
+}
+
+struct RecorderQueueSink<'a> {
+    queue: &'a RecorderQueue,
+}
+
+impl RecordingBatchSink<NativeBatch> for RecorderQueueSink<'_> {
+    fn admit_recording_batch(&mut self, batch: &Arc<NativeBatch>) -> Result<(), String> {
+        self.queue.push_batch(Arc::clone(batch))
+    }
+
+    fn take_unreported_admission_failure(&mut self) -> Option<String> {
+        self.queue.take_unreported_failure()
+    }
+}
+
+impl PiezoBatchSink for RecorderQueueSink<'_> {
+    fn admit_raw_piezo(
+        &mut self,
+        epoch: RecordEpoch,
+        batch: &Arc<PiezoBatch>,
+    ) -> Result<(), String> {
+        self.queue.push_raw_piezo(
+            NativeRawRecordingEpoch::from_sequence(epoch.sequence()),
+            Arc::clone(batch),
+        )
+    }
+
+    fn admit_derived_piezo(&mut self, batch: &Arc<PiezoBatch>) -> Result<(), String> {
+        self.queue.push_piezo(Arc::clone(batch))
+    }
+
+    fn report_raw_piezo_fatal(&mut self, message: String) {
+        self.queue.request_raw_fatal_failure(message);
+    }
+
+    fn take_unreported_admission_failure(&mut self) -> Option<String> {
+        self.queue.take_unreported_failure()
+    }
+}
+
 pub(super) struct CameraReadPipeline<'a> {
     pub(super) stats: &'a Arc<Mutex<StreamStats>>,
     pub(super) bus: &'a Arc<OutputBus>,
@@ -92,29 +218,27 @@ impl CameraReadPipeline<'_> {
                 });
             }
         };
-        if batch.events.len() > MAX_NATIVE_BATCH_EVENTS {
-            return Err(CameraReadFailure::decode(format!(
-                "camera batch exceeded the {}-event contract",
-                MAX_NATIVE_BATCH_EVENTS
-            )));
-        }
-        {
+        let preview_paused = self.preview_settings.paused;
+        let last_diagnostic_clock_us = *self.last_diagnostic_clock_us;
+        let (accepted, routed_diagnostic_clock_us) = {
             let mut status = self
                 .stats
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if status.acquisition.first_sensor_clock_us.is_some()
-                && batch.sensor_clock_us < status.acquisition.sensor_clock_us
-            {
-                return Err(CameraReadFailure::decode(format!(
-                    "sensor clock regressed from {} to {} microseconds",
-                    status.acquisition.sensor_clock_us, batch.sensor_clock_us
-                )));
-            }
-            record_batch_stats(&mut status, &batch);
-        }
+            let mut routing = BatchRoutingState::new(
+                acquisition_counters(&status.acquisition),
+                last_diagnostic_clock_us,
+            );
+            let accepted = match routing.route(batch.as_ref(), preview_paused) {
+                Ok(accepted) => accepted,
+                Err(rejection) => return Err(batch_rejection_failure(rejection)),
+            };
+            apply_accepted_batch_stats(&mut status, &batch, accepted, routing.counters());
+            (accepted, routing.last_diagnostic_clock_us())
+        };
+        *self.last_diagnostic_clock_us = routed_diagnostic_clock_us;
         self.hot_pixel.observe(&batch);
-        if !self.preview_settings.paused {
+        if accepted.preview_routed {
             update_preview_slot(
                 self.preview_slot,
                 self.stats,
@@ -131,12 +255,7 @@ impl CameraReadPipeline<'_> {
             self.recording,
             self.bus,
         );
-        if batch
-            .sensor_clock_us
-            .saturating_sub(*self.last_diagnostic_clock_us)
-            >= DIAGNOSTIC_INTERVAL_US
-        {
-            *self.last_diagnostic_clock_us = batch.sensor_clock_us;
+        if accepted.diagnostics_requested {
             self.bus.request_diagnostics();
         }
         Ok(CameraReadProgress::Continue)
@@ -205,16 +324,25 @@ fn route_recorded_native_batch(
     recording: &mut RecordingRuntime,
     bus: &OutputBus,
 ) {
-    if recording.accepts_membership(membership)
-        && recorder_queue.push_batch(Arc::clone(batch)).is_err()
-    {
-        recording.deactivate_request();
-        if let Some(error) = recorder_queue.take_unreported_failure() {
-            publish_recording_failure(bus, DiagnosticCategory::RecordingOverflow, &error);
-        }
+    let mut queue = RecorderQueueSink {
+        queue: recorder_queue,
+    };
+    let outcome = route_recording_batch(
+        recording.core_mut(),
+        recording_membership(membership),
+        batch,
+        &mut queue,
+    );
+    if let Some(failure) = outcome.failure_publication() {
+        publish_channel_failure(bus, failure);
     }
-    if let Some(session) = session {
-        session.submit(Arc::clone(batch));
+    match outcome.rerun {
+        RerunSubmission::Submit => {
+            if let Some(session) = session {
+                session.submit(Arc::clone(batch));
+            }
+        }
+        RerunSubmission::Skip => {}
     }
 }
 
@@ -232,20 +360,20 @@ pub(super) fn drain_piezo(
     while let Ok(batch) = receiver.try_recv() {
         received = received.saturating_add(batch.samples.len() as u64);
         let batch = Arc::new(batch);
-        if let Some(epoch) = recording.active_raw_epoch() {
-            if let Err(error) = recorder_queue.push_raw_piezo(epoch, Arc::clone(&batch)) {
-                recorder_queue.request_raw_fatal_failure(error.clone());
-                publish_recording_failure(bus, DiagnosticCategory::PiezoSpool, &error);
-            }
-        } else if recording.is_requested() && recorder_queue.push_piezo(Arc::clone(&batch)).is_err()
-        {
-            recording.deactivate_request();
-            if let Some(error) = recorder_queue.take_unreported_failure() {
-                publish_recording_failure(bus, DiagnosticCategory::RecordingOverflow, &error);
-            }
+        let mut queue = RecorderQueueSink {
+            queue: recorder_queue,
+        };
+        let outcome = route_piezo_batch(recording.core_mut(), &batch, &mut queue);
+        if let Some(failure) = outcome.failure_publication() {
+            publish_channel_failure(bus, failure);
         }
-        if let Some(session) = rerun {
-            session.submit_piezo(Arc::clone(&batch));
+        match outcome.rerun {
+            RerunSubmission::Submit => {
+                if let Some(session) = rerun {
+                    session.submit_piezo(Arc::clone(&batch));
+                }
+            }
+            RerunSubmission::Skip => {}
         }
         latest = Some(batch);
     }
@@ -261,38 +389,21 @@ pub(super) fn drain_piezo(
             ),
         }
     }
+    let phase = reader.phase();
     let mut state = stats
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let previous_phase = state.piezo.phase;
-    let previous_port = state.piezo.port.clone();
-    let previous_message = state.piezo.message.clone();
     state.piezo.samples_received = state.piezo.samples_received.saturating_add(received);
-    match reader.phase() {
-        PiezoPhase::Absent => {
-            state.piezo.phase = wire::PiezoPhase::Absent;
-            state.piezo.port = None;
-            state.piezo.message = None;
-        }
-        PiezoPhase::Connecting { port } => {
-            state.piezo.phase = wire::PiezoPhase::Connecting;
-            state.piezo.port = Some(port);
-            state.piezo.message = None;
-        }
-        PiezoPhase::Streaming { port } => {
-            state.piezo.phase = wire::PiezoPhase::Streaming;
-            state.piezo.port = Some(port);
-            state.piezo.message = None;
-        }
-        PiezoPhase::Failed { port, message } => {
-            state.piezo.phase = wire::PiezoPhase::Failed;
-            state.piezo.port = Some(port);
-            state.piezo.message = Some(message);
-        }
-    }
-    let status_changed = state.piezo.phase != previous_phase
-        || state.piezo.port != previous_port
-        || state.piezo.message != previous_message;
+    let update = PiezoStatus::transition(
+        state.piezo.phase,
+        state.piezo.port.as_deref(),
+        state.piezo.message.as_deref(),
+        &phase,
+    );
+    let status_changed = update.changed;
+    state.piezo.phase = update.status.phase;
+    state.piezo.port = update.status.port;
+    state.piezo.message = update.status.message;
     drop(state);
     if status_changed {
         bus.force_diagnostics();
