@@ -1141,7 +1141,7 @@ fn production_recording_storage_adapter_isolates_handles_and_cleanup(
     storage.finish_mcap(second)?;
     assert!(first_destination.exists());
     assert!(second_destination.exists());
-    storage.remove_piezo_spool(&second_destination.to_string_lossy().as_ref())?;
+    storage.remove_piezo_spool(second_destination.to_string_lossy().as_ref())?;
     assert!(!piezo_spool_path(&second_destination).exists());
     assert!(first_destination.exists());
     Ok(())

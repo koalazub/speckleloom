@@ -29,7 +29,7 @@ use super::{
         DerivedOutputFailure, RawFinalizeFailure, RawFinalizeFailureKind, RecordingLifecycleError,
     },
     recording_storage::{
-        RawSpecRequest, build_raw_evt3_spec, recover_derived_mcap_paths,
+        RawSpecRequest, build_raw_evt3_spec, raw_evt3_initial_state, recover_derived_mcap_paths,
         remove_piezo_spool_path, validate_raw_destination, validate_recording_destination,
     },
     state::{RawTrialState, StreamStats, lock_stream_stats_observable, publish_lock_poison},

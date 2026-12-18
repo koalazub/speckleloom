@@ -1,4 +1,5 @@
 use super::*;
+use native_acquisition::RecordingStorage as _;
 use crate::{
     acquisition::{CameraReadProgress, CaptureWorkers},
     camera_configuration::{

@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fmt, fs, io,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -25,20 +25,30 @@ use native_raw_evt3::{
 use native_recording::NativeRecorder;
 use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch};
 use prophesee_events::raw_evt3::{
-    DerivationError, DerivationOptions, checkpoint_sidecar_path,
-    derive_raw_evt3_container_with_piezo,
+    DerivationOptions, checkpoint_sidecar_path, derive_raw_evt3_container_with_piezo,
 };
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RawEvidencePathError {
-    #[error(
-        "the recording destination already uses the raw EVT3 evidence extension; choose an MCAP destination"
-    )]
     DestinationUsesEvidenceExtension,
-    #[error("the raw EVT3 evidence path collides with the recording destination")]
     PathCollision,
 }
+
+impl fmt::Display for RawEvidencePathError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DestinationUsesEvidenceExtension => formatter.write_str(
+                "the recording destination already uses the raw EVT3 evidence extension; choose an MCAP destination",
+            ),
+            Self::PathCollision => formatter.write_str(
+                "the raw EVT3 evidence path collides with the recording destination",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RawEvidencePathError {}
 
 pub(super) fn raw_evidence_path(recording_path: &Path) -> Result<PathBuf, RawEvidencePathError> {
     if recording_path
@@ -54,21 +64,40 @@ pub(super) fn raw_evidence_path(recording_path: &Path) -> Result<PathBuf, RawEvi
     Ok(raw_path)
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub(super) enum RecordingDestinationError {
-    #[error("the recording destination must use the .mcap extension")]
     ExtensionNotMcap,
-    #[error(
-        "recording destination already exists and will not be overwritten: {}",
-        .path.display()
-    )]
     AlreadyExists { path: PathBuf },
-    #[error("could not inspect the recording destination {}: {source}", .path.display())]
-    Inspect {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    Inspect { path: PathBuf, source: io::Error },
+}
+
+impl fmt::Display for RecordingDestinationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExtensionNotMcap => {
+                formatter.write_str("the recording destination must use the .mcap extension")
+            }
+            Self::AlreadyExists { path } => write!(
+                formatter,
+                "recording destination already exists and will not be overwritten: {}",
+                path.display()
+            ),
+            Self::Inspect { path, source } => write!(
+                formatter,
+                "could not inspect the recording destination {}: {source}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RecordingDestinationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Inspect { source, .. } => Some(source),
+            Self::ExtensionNotMcap | Self::AlreadyExists { .. } => None,
+        }
+    }
 }
 
 pub(super) fn validate_recording_destination(
@@ -93,22 +122,36 @@ pub(super) fn validate_recording_destination(
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub(super) enum RawDestinationError {
-    #[error(
-        "raw EVT3 evidence already exists and will not be overwritten: {}",
-        .path.display()
-    )]
     AlreadyExists { path: PathBuf },
-    #[error(
-        "could not inspect the raw EVT3 evidence destination {}: {source}",
-        .path.display()
-    )]
-    Inspect {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    Inspect { path: PathBuf, source: io::Error },
+}
+
+impl fmt::Display for RawDestinationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyExists { path } => write!(
+                formatter,
+                "raw EVT3 evidence already exists and will not be overwritten: {}",
+                path.display()
+            ),
+            Self::Inspect { path, source } => write!(
+                formatter,
+                "could not inspect the raw EVT3 evidence destination {}: {source}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RawDestinationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Inspect { source, .. } => Some(source),
+            Self::AlreadyExists { .. } => None,
+        }
+    }
 }
 
 pub(super) fn validate_raw_destination(raw_path: &Path) -> Result<(), RawDestinationError> {
@@ -124,29 +167,68 @@ pub(super) fn validate_raw_destination(raw_path: &Path) -> Result<(), RawDestina
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub(super) enum RawSpecError {
-    #[error(transparent)]
-    Path(#[from] RawEvidencePathError),
-    #[error(
-        "system clock is before the UNIX epoch; raw evidence timestamps are unavailable: {source}"
-    )]
-    ClockBeforeUnix {
-        #[source]
-        source: std::time::SystemTimeError,
-    },
-    #[error(
-        "system clock exceeds the raw evidence timestamp range; raw evidence timestamps are unavailable"
-    )]
+    Path(RawEvidencePathError),
+    ClockBeforeUnix { source: std::time::SystemTimeError },
     ClockRange,
-    #[error("system clock returned the UNIX epoch; raw evidence timestamps are unavailable")]
     ClockEpoch,
-    #[error(transparent)]
-    Raw(#[from] native_raw_evt3::RawEvt3Error),
-    #[error("recording configuration metadata {key:?} exceeds the raw EVT3 manifest value bound")]
+    Raw(native_raw_evt3::RawEvt3Error),
     ManifestValueTooLong { key: String },
-    #[error("recording configuration attachment {name:?} has no raw EVT3 evidence kind")]
     UnsupportedAttachment { name: String },
+}
+
+impl fmt::Display for RawSpecError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(source) => fmt::Display::fmt(source, formatter),
+            Self::ClockBeforeUnix { source } => write!(
+                formatter,
+                "system clock is before the UNIX epoch; raw evidence timestamps are unavailable: {source}"
+            ),
+            Self::ClockRange => formatter.write_str(
+                "system clock exceeds the raw evidence timestamp range; raw evidence timestamps are unavailable",
+            ),
+            Self::ClockEpoch => formatter.write_str(
+                "system clock returned the UNIX epoch; raw evidence timestamps are unavailable",
+            ),
+            Self::Raw(source) => fmt::Display::fmt(source, formatter),
+            Self::ManifestValueTooLong { key } => write!(
+                formatter,
+                "recording configuration metadata {key:?} exceeds the raw EVT3 manifest value bound"
+            ),
+            Self::UnsupportedAttachment { name } => write!(
+                formatter,
+                "recording configuration attachment {name:?} has no raw EVT3 evidence kind"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RawSpecError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Path(source) => std::error::Error::source(source),
+            Self::ClockBeforeUnix { source } => Some(source),
+            Self::Raw(source) => std::error::Error::source(source),
+            Self::ClockRange
+            | Self::ClockEpoch
+            | Self::ManifestValueTooLong { .. }
+            | Self::UnsupportedAttachment { .. } => None,
+        }
+    }
+}
+
+impl From<RawEvidencePathError> for RawSpecError {
+    fn from(source: RawEvidencePathError) -> Self {
+        Self::Path(source)
+    }
+}
+
+impl From<native_raw_evt3::RawEvt3Error> for RawSpecError {
+    fn from(source: native_raw_evt3::RawEvt3Error) -> Self {
+        Self::Raw(source)
+    }
 }
 
 pub(super) struct RawSpecRequest<'a> {
@@ -244,7 +326,7 @@ fn raw_attachments(
     Ok(attachments)
 }
 
-fn raw_evt3_initial_state(
+pub(super) fn raw_evt3_initial_state(
     state: Option<NativeEvt3State>,
 ) -> (Option<SensorClockStartMicros>, Option<Evt3InitialState>) {
     let Some(state) = state else {
@@ -290,14 +372,38 @@ pub(super) fn build_raw_evt3_spec(
     Ok((raw_path, spec))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StoragePathError {
-    #[error("recording path is empty")]
     Empty,
-    #[error("recording path contains a parent-directory component")]
     ParentComponent,
-    #[error("{0}")]
-    RawEvidencePath(#[from] RawEvidencePathError),
+    RawEvidencePath(RawEvidencePathError),
+}
+
+impl fmt::Display for StoragePathError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("recording path is empty"),
+            Self::ParentComponent => {
+                formatter.write_str("recording path contains a parent-directory component")
+            }
+            Self::RawEvidencePath(source) => fmt::Display::fmt(source, formatter),
+        }
+    }
+}
+
+impl std::error::Error for StoragePathError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::RawEvidencePath(source) => Some(source),
+            Self::Empty | Self::ParentComponent => None,
+        }
+    }
+}
+
+impl From<RawEvidencePathError> for StoragePathError {
+    fn from(source: RawEvidencePathError) -> Self {
+        Self::RawEvidencePath(source)
+    }
 }
 
 fn parse_storage_path(
@@ -335,16 +441,38 @@ fn invalid_path_error(
     )
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub(super) enum PiezoSpoolRemovalError {
-    #[error("cannot inspect piezo spool {}: {source}", .path.display())]
-    Inspect {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error(transparent)]
-    Spool(#[from] PiezoSpoolError),
+    Inspect { path: PathBuf, source: io::Error },
+    Spool(PiezoSpoolError),
+}
+
+impl fmt::Display for PiezoSpoolRemovalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inspect { path, source } => write!(
+                formatter,
+                "cannot inspect piezo spool {}: {source}",
+                path.display()
+            ),
+            Self::Spool(source) => fmt::Display::fmt(source, formatter),
+        }
+    }
+}
+
+impl std::error::Error for PiezoSpoolRemovalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Inspect { source, .. } => Some(source),
+            Self::Spool(source) => std::error::Error::source(source),
+        }
+    }
+}
+
+impl From<PiezoSpoolError> for PiezoSpoolRemovalError {
+    fn from(source: PiezoSpoolError) -> Self {
+        Self::Spool(source)
+    }
 }
 
 fn remove_piezo_spool_file(recording_path: &Path) -> Result<(), PiezoSpoolRemovalError> {
@@ -360,11 +488,22 @@ fn remove_piezo_spool_file(recording_path: &Path) -> Result<(), PiezoSpoolRemova
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub(super) enum ProductionStorageStateError {
-    #[error("raw EVT3 evidence is still open and must be finalized before deriving the MCAP")]
     RawRecordingStillOpen,
 }
+
+impl fmt::Display for ProductionStorageStateError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RawRecordingStillOpen => formatter.write_str(
+                "raw EVT3 evidence is still open and must be finalized before deriving the MCAP",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProductionStorageStateError {}
 
 fn finalization_error<E>(
     operation: RecordingStorageOperation,
