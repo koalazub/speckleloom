@@ -170,7 +170,10 @@ impl ScopeReadback {
     }
 
     pub fn measurable_half_travel_mm(&self, calibration: &NeedleCalibration) -> Option<f64> {
-        calibration.validate().ok()?;
+        match calibration.validate() {
+            Ok(()) => {}
+            Err(_) => return None,
+        }
         if !self.has_scale_and_timebase() {
             return None;
         }

@@ -7,8 +7,8 @@ use super::model::{
     PlaybackIntent, REQUEST_CANCEL_DEADLINE, REQUEST_DISPATCH_DEADLINE, REQUEST_RESULT_DEADLINE,
     ReplayAnalysisOutcome, ReplayAnalysisProgressEvent, ReplayAnalysisRequest,
     ReplayAnalysisResult, ReplayAnalysisSnapshot, ReplayControllerError, ReplayExportCancelRequest,
-    ReplayHostContext, ReplayOperation, ReplayRequestId, ReplaySessionGeneration,
-    ReplayTransportGate, validate_playback_rate,
+    ReplayHostContext, ReplayOperation, ReplayParameterError, ReplayRangeError, ReplayRequestId,
+    ReplaySessionGeneration, ReplaySnapshotError, ReplayTransportGate, validate_playback_rate,
 };
 use super::timeline::{PlaybackCursorClock, SensorTimeRange, format_duration_us};
 use crate::capture_protocol::Source;
@@ -764,7 +764,7 @@ impl ReplayAnalysisController {
                     snapshot.timeline.source_path == current_snapshot.timeline.source_path;
                 if !same_source {
                     return Err(ReplayControllerError::InvalidSnapshot(
-                        "Stop replay before opening another recording.".into(),
+                        ReplaySnapshotError::StopReplayBeforeOpeningAnother,
                     ));
                 }
                 let preserve_dirty_draft = self.filters_dirty();
@@ -864,18 +864,18 @@ impl ReplayAnalysisController {
             .sensor_time_range;
         if !range.contains(sensor_time_us) {
             return Err(ReplayControllerError::InvalidRange(
-                "The play position is outside the recording.".into(),
+                ReplayRangeError::PlayPositionOutsideRecording,
             ));
         }
         match &self.scrub {
             ScrubState::Idle => {
                 return Err(ReplayControllerError::InvalidParameters(
-                    "Drag the timeline to choose a position.".into(),
+                    ReplayParameterError::ScrubNotActive,
                 ));
             }
             ScrubState::Released(_) | ScrubState::Settling { .. } | ScrubState::Resuming => {
                 return Err(ReplayControllerError::InvalidParameters(
-                    "The timeline drag has already been released.".into(),
+                    ReplayParameterError::ScrubReleased,
                 ));
             }
             ScrubState::Dragging(_) => {}
@@ -1250,7 +1250,7 @@ impl ReplayAnalysisController {
         &mut self,
         request_id: ReplayRequestId,
         operation: &ReplayOperation,
-        preview_sequence: Option<u64>,
+        _preview_sequence: Option<u64>,
         now: Instant,
     ) {
         match operation {
@@ -1301,8 +1301,12 @@ impl ReplayAnalysisController {
                             .is_some_and(|snapshot| !snapshot.timeline.playing)
                     {
                         let last_message = self.last_message.clone();
-                        let _ = self.queue_at(ReplayOperation::SetPlayback { playing: true }, now);
-                        self.last_message = last_message;
+                        let queued = self
+                            .queue_at(ReplayOperation::SetPlayback { playing: true }, now);
+                        self.last_message = match queued {
+                            Ok(_) => last_message,
+                            Err(error) => Some(error.to_string()),
+                        };
                     }
                 }
             }
@@ -1311,7 +1315,6 @@ impl ReplayAnalysisController {
             }
             _ => {}
         }
-        let _ = preview_sequence;
     }
 
     pub fn request_seek(
@@ -1335,7 +1338,7 @@ impl ReplayAnalysisController {
             .sensor_time_range;
         if !range.contains(sensor_time_us) {
             return Err(ReplayControllerError::InvalidRange(
-                "Choose a position inside the recording.".into(),
+                ReplayRangeError::PositionInsideRecording,
             ));
         }
         self.scrub = ScrubState::Idle;
@@ -1420,19 +1423,18 @@ impl ReplayAnalysisController {
         if self.connected.is_none() || self.request.is_blocking() {
             return;
         }
-        if self
-            .queue_at(ReplayOperation::RelocateSource { path }, now)
-            .is_ok()
-        {
-            self.pending_relocation = None;
+        match self.queue_at(ReplayOperation::RelocateSource { path }, now) {
+            Ok(_) => self.pending_relocation = None,
+            Err(error) => self.last_message = Some(error.to_string()),
         }
     }
 
     pub fn request_rate(&mut self, rate: f64) -> Result<ReplayRequestId, ReplayControllerError> {
         let now = self.now();
         self.ensure_action_available()?;
-        validate_playback_rate(rate)
-            .map_err(|error| ReplayControllerError::InvalidParameters(error.to_string()))?;
+        validate_playback_rate(rate).map_err(|source| {
+            ReplayControllerError::InvalidParameters(ReplayParameterError::PlaybackRate { source })
+        })?;
         self.queue_at(ReplayOperation::SetRate { rate }, now)
     }
 
@@ -1476,9 +1478,9 @@ impl ReplayAnalysisController {
         }
         let target = target.ok_or_else(|| {
             ReplayControllerError::InvalidRange(if forward {
-                "No later event to step to.".into()
+                ReplayRangeError::NoLaterEvent
             } else {
-                "No earlier event to step to.".into()
+                ReplayRangeError::NoEarlierEvent
             })
         })?;
         let operation = if forward {
@@ -1511,7 +1513,7 @@ impl ReplayAnalysisController {
             .is_some_and(|end| u128::from(timeline.cursor_us) >= end)
         {
             return Err(ReplayControllerError::InvalidRange(
-                "The in point must come before the out point.".into(),
+                ReplayRangeError::InPointBeforeOutPoint,
             ));
         }
         let sensor_time_us = timeline.cursor_us;
@@ -1531,7 +1533,7 @@ impl ReplayAnalysisController {
             || timeline.cursor_us == timeline.sensor_time_range.start_us
         {
             return Err(ReplayControllerError::InvalidRange(
-                "The out point must come after the in point and the start of the recording.".into(),
+                ReplayRangeError::OutPointAfterInPointAndStart,
             ));
         }
         let end_us_exclusive = u128::from(timeline.cursor_us);
@@ -1576,11 +1578,9 @@ impl ReplayAnalysisController {
             self.pending_playback_loop = None;
             return;
         }
-        if self
-            .queue_at(ReplayOperation::SetPlaybackLoop { enabled }, now)
-            .is_ok()
-        {
-            self.pending_playback_loop = None;
+        match self.queue_at(ReplayOperation::SetPlaybackLoop { enabled }, now) {
+            Ok(_) => self.pending_playback_loop = None,
+            Err(error) => self.last_message = Some(error.to_string()),
         }
     }
 
@@ -1596,7 +1596,7 @@ impl ReplayAnalysisController {
         SensorTimeRange::new(range.start_us, range.end_us_exclusive)?;
         if !bounds.includes(range) {
             return Err(ReplayControllerError::InvalidRange(
-                "Choose a range inside the recording.".into(),
+                ReplayRangeError::RangeInsideRecording,
             ));
         }
         Ok(())
@@ -1649,10 +1649,11 @@ impl ReplayAnalysisController {
             .clone()
             .ok_or(ReplayControllerError::NoTimeline)?;
         if filters.filters.iter().any(|filter| filter.kind() == kind) {
-            return Err(ReplayControllerError::InvalidParameters(format!(
-                "{} is already in the filter chain.",
-                kind.label()
-            )));
+            return Err(ReplayControllerError::InvalidParameters(
+                ReplayParameterError::FilterAlreadyInChain {
+                    kind_label: kind.label(),
+                },
+            ));
         }
         let filter = match kind {
             ReplayFilterKind::TemporalRange => {
@@ -1707,7 +1708,7 @@ impl ReplayAnalysisController {
             .ok_or(ReplayControllerError::NoTimeline)?;
         if index >= filters.filters.len() {
             return Err(ReplayControllerError::InvalidParameters(
-                "The selected filter is no longer in the chain.".into(),
+                ReplayParameterError::FilterNotInChain,
             ));
         }
         filters.filters.remove(index);
@@ -1727,14 +1728,12 @@ impl ReplayAnalysisController {
         } else {
             None
         }
-        .ok_or_else(|| {
-            ReplayControllerError::InvalidParameters(
-                "The filter is already at that end of the chain.".into(),
-            )
-        })?;
+        .ok_or(ReplayControllerError::InvalidParameters(
+            ReplayParameterError::FilterAlreadyAtEnd,
+        ))?;
         if index >= filters.filters.len() {
             return Err(ReplayControllerError::InvalidParameters(
-                "The selected filter is no longer in the chain.".into(),
+                ReplayParameterError::FilterNotInChain,
             ));
         }
         filters.filters.swap(index, target);
@@ -1770,7 +1769,7 @@ impl ReplayAnalysisController {
             filters.filters.get_mut(index)
         else {
             return Err(ReplayControllerError::InvalidParameters(
-                "The selected filter is not a polarity filter.".into(),
+                ReplayParameterError::NotPolarityFilter,
             ));
         };
         if include_on {
@@ -1901,7 +1900,10 @@ impl ReplayAnalysisController {
             return None;
         }
         let (generation, snapshot) = self.connected.as_ref()?;
-        let range = snapshot.timeline.selection().ok().flatten()?;
+        let range = match snapshot.timeline.selection() {
+            Ok(Some(range)) => range,
+            Ok(None) | Err(_) => return None,
+        };
         let request_id = ReplayRequestId(self.next_request_id.checked_add(1)?);
         Some(clip_output_path(
             &snapshot.timeline.source_path,

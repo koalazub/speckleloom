@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn fit_is_centered_and_preserves_aspect() {
-        let fit = aspect_fit(16, 9, 900.0, 600.0).unwrap();
+        let fit = aspect_fit(16, 9, 900.0, 600.0).expect("valid 16:9 aspect fit");
         assert!((fit.x - 0.0).abs() < 0.01);
         assert!((fit.y - 46.875).abs() < 0.01);
         assert!((fit.width - 900.0).abs() < 0.01);
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn zoom_keeps_the_cursor_anchor_and_clamps_pan_inside_the_image() {
-        let base = aspect_fit(100, 50, 1000.0, 1000.0).unwrap();
+        let base = aspect_fit(100, 50, 1000.0, 1000.0).expect("valid 2:1 aspect fit");
         let centered = navigated_rect(base, 1000.0, 1000.0, 2.0, 0.0, 0.0);
         assert!((centered.width - 2000.0).abs() < 0.01);
         assert!((centered.height - 1000.0).abs() < 0.01);
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn fit_mode_stretches_to_bounds_and_zoom_stays_centered_at_one() {
-        let stretched = base_rect(100, 50, 400.0, 800.0, false).unwrap();
+        let stretched = base_rect(100, 50, 400.0, 800.0, false).expect("valid aspect rect");
         assert_eq!(
             stretched,
             FitRect {

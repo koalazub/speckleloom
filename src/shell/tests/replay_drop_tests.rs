@@ -23,7 +23,7 @@ impl Fixture {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        fs::create_dir_all(&path).unwrap();
+        fs::create_dir_all(&path).expect("replay drop test operation");
         Self(path)
     }
 
@@ -79,7 +79,9 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!("replay drop fixture cleanup failed: {error}");
+        }
     }
 }
 
@@ -190,7 +192,7 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
             })
         })
         .await
-        .unwrap();
+        .expect("replay drop test operation");
     let fixture = Fixture::new();
     root.update(cx, |view, _, cx| {
         view.close_state
@@ -204,7 +206,7 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
         assert!(view.status.contains("cleanup"));
         *view.close_state.borrow_mut() = ShutdownCoordinator::default();
     })
-    .unwrap();
+    .expect("replay drop test operation");
 
     let active_snapshot = {
         use crate::capture_protocol::{self, wire};
@@ -236,11 +238,15 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
             },
         );
         builder.finish_size_prefixed(envelope, Some("PCAP"));
-        let capture_protocol::Message::Diagnostics(diagnostics) =
-            capture_protocol::decode_size_prefixed(builder.finished_data(), &mut 0).unwrap()
-        else {
-            panic!("fixture diagnostics failed to decode");
-        };
+        let diagnostics = match capture_protocol::decode_size_prefixed(
+            builder.finished_data(),
+            &mut 0,
+        ) {
+            Ok(capture_protocol::Message::Diagnostics(diagnostics)) => Ok(diagnostics),
+            Ok(_) => Err("unexpected fixture message variant".to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
+        .expect("fixture diagnostics failed to decode");
         super::Snapshot {
             phase: Phase::Running,
             source: Some(Source::Synthetic),
@@ -256,23 +262,34 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
         view.close_state
             .borrow_mut()
             .force_requested_for_test(ShutdownIntent::CloseWindow);
-        assert!(view.start_recording(cx).is_err());
+        assert_eq!(
+            view.start_recording(cx),
+            Err("Capture is closing.".to_owned())
+        );
         view.toggle_rerun(cx);
-        assert!(command_receiver.try_recv().is_err());
+        assert!(matches!(
+            command_receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
         assert!(!view.command_state.recording_pending());
         assert!(!view.command_state.rerun_pending());
         assert!(view.output_path.as_os_str().is_empty());
         *view.close_state.borrow_mut() = ShutdownCoordinator::default();
-        assert!(view.start_recording(cx).is_ok());
+        assert!(
+            !view
+                .start_recording(cx)
+                .expect("recording start accepted after close state clears")
+                .is_empty()
+        );
         view.toggle_rerun(cx);
         assert!(view.command_state.recording_pending());
         assert!(view.command_state.rerun_pending());
         assert!(matches!(
-            command_receiver.try_recv().unwrap(),
+            command_receiver.try_recv().expect("replay drop test operation"),
             crate::process_supervisor::Control::StartRecording(_)
         ));
         assert!(matches!(
-            command_receiver.try_recv().unwrap(),
+            command_receiver.try_recv().expect("replay drop test operation"),
             crate::process_supervisor::Control::Command(
                 crate::capture_protocol::UiCommand::EnableRerun,
                 _,
@@ -282,7 +299,7 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
         view.command_state = Default::default();
         view.output_path = PathBuf::new();
     })
-    .unwrap();
+    .expect("replay drop test operation");
     drop(command_receiver);
 
     let close_receiver = supervisor.install_test_control_channel(super::Snapshot {
@@ -303,16 +320,16 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
         assert!(view.close_state.borrow().blocks_actions());
         assert!(!jobs.can_start());
     })
-    .unwrap();
+    .expect("replay drop test operation");
     cx.run_until_parked();
     root.update(cx, |view, _, cx| {
         assert!(!view.close_state.borrow().blocks_actions());
         assert!(view.replay_analysis.read(cx).native_jobs().can_start());
         assert_eq!(supervisor.snapshot().phase, Phase::Running);
     })
-    .unwrap();
+    .expect("replay drop test operation");
     drop(close_receiver);
-    let _ = supervisor.install_test_control_channel(super::Snapshot::default());
+    drop(supervisor.install_test_control_channel(super::Snapshot::default()));
     let recording = fixture.mcap("Replay with spaces 事件.mcap");
     let ready_subscription = supervisor.subscribe();
     supervisor
@@ -326,7 +343,7 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
             output: PathBuf::new(),
             telemetry: false,
         })
-        .unwrap();
+        .expect("replay drop test operation");
     loop {
         let snapshot = supervisor.snapshot();
         if snapshot.phase == Phase::Running {
@@ -354,19 +371,19 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
             cx,
         );
     })
-    .unwrap();
-    let status = root.read_with(cx, |view, _| view.status.clone()).unwrap();
+    .expect("replay drop test operation");
+    let status = root.read_with(cx, |view, _| view.status.clone()).expect("replay drop test operation");
     assert_eq!(status, "Opening the recording…");
     cx.run_until_parked();
     let pending_swap = root
         .read_with(cx, |view, _| view.pending_launch.is_some())
-        .unwrap();
+        .expect("replay drop test operation");
     assert!(
         pending_swap,
         "a drop while the preview is running must queue the replay swap"
     );
     root.update(cx, |view, _, _| view.pending_launch = None)
-        .unwrap();
+        .expect("replay drop test operation");
     supervisor.stop();
     assert!(wait_for_supervisor_terminal(&supervisor, &ready_subscription).await);
     let replay_subscription = supervisor.subscribe();
@@ -387,7 +404,7 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
             cx,
         );
     })
-    .unwrap();
+    .expect("replay drop test operation");
     loop {
         let snapshot = supervisor.snapshot();
         if snapshot.source == Some(Source::Replay) {
@@ -409,7 +426,7 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
     }
     assert_eq!(
         root.read_with(cx, |view, _| view.source_mode.session_source())
-            .unwrap(),
+            .expect("replay drop test operation"),
         Source::Replay
     );
     let first_generation = supervisor
@@ -437,17 +454,17 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
             cx,
         );
     })
-    .unwrap();
+    .expect("replay drop test operation");
     loop {
         let snapshot = supervisor.snapshot();
         let pending_swap = root
             .read_with(cx, |view, _| view.pending_launch.is_some())
-            .unwrap();
+            .expect("replay drop test operation");
         if snapshot.phase == Phase::Completed && pending_swap {
             root.update(cx, |view, _, cx| {
                 view.start_pending_launch(cx);
             })
-            .unwrap();
+            .expect("replay drop test operation");
             continue;
         }
         if snapshot.phase == Phase::Running
@@ -469,19 +486,19 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
                 .path()
                 .map(std::path::Path::to_path_buf)
         })
-        .unwrap(),
+        .expect("replay drop test operation"),
         Some(second_replay)
     );
     assert_eq!(
         root.read_with(cx, |view, _| view.source_mode.session_source())
-            .unwrap(),
+            .expect("replay drop test operation"),
         Source::Replay
     );
     supervisor.stop();
     assert!(wait_for_supervisor_terminal(&supervisor, &replay_subscription).await);
     assert_eq!(supervisor.snapshot().phase, Phase::Completed);
     cx.update_window(root.into(), |_, window, _| window.remove_window())
-        .unwrap();
+        .expect("replay drop test operation");
 }
 
 #[gpui::test]
@@ -489,9 +506,9 @@ async fn open_recording_prompt_validates_the_selected_file_off_the_ui_thread(
     cx: &mut TestAppContext,
 ) {
     cx.executor().allow_parking();
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().expect("replay drop test operation");
     let invalid = directory.path().join("source.mcap");
-    fs::write(&invalid, b"not an MCAP").unwrap();
+    fs::write(&invalid, b"not an MCAP").expect("replay drop test operation");
     let supervisor = Supervisor::new();
     let preferences = Arc::new(Mutex::new(settings::Settings::default()));
     let window_supervisor = supervisor.clone();

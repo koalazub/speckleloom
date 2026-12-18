@@ -120,7 +120,7 @@ impl TextBuffer {
 
     pub fn selected_text(&self) -> Option<&str> {
         if self.has_selection() {
-            Some(&self.text[self.selection_range()])
+            self.text.get(self.selection_range())
         } else {
             None
         }
@@ -177,7 +177,10 @@ impl TextBuffer {
 
     fn previous_word(&self) -> usize {
         let cursor = self.cursor();
-        self.text[..cursor]
+        let Some(prefix) = self.text.get(..cursor) else {
+            return cursor;
+        };
+        prefix
             .split_word_bound_indices()
             .rev()
             .find_map(|(offset, segment)| {
@@ -222,15 +225,22 @@ impl TextBuffer {
         start..end
     }
 
+    fn utf16_len_to_boundary(&self, offset: usize) -> usize {
+        match self.text.get(..offset) {
+            Some(prefix) => prefix.encode_utf16().count(),
+            None => self.text.encode_utf16().count(),
+        }
+    }
+
     pub fn utf16_range_from_bytes(&self, range: Range<usize>) -> Range<usize> {
         let start = self.boundary_at_or_before(range.start);
         let end = self.boundary_at_or_before(range.end).max(start);
-        self.text[..start].encode_utf16().count()..self.text[..end].encode_utf16().count()
+        self.utf16_len_to_boundary(start)..self.utf16_len_to_boundary(end)
     }
 
     pub fn utf16_prefix_len(&self, byte_offset: usize) -> usize {
         let offset = self.boundary_at_or_before(byte_offset);
-        self.text[..offset].encode_utf16().count()
+        self.utf16_len_to_boundary(offset)
     }
 
     pub fn nearest_grapheme_boundary(&self, index: usize) -> usize {

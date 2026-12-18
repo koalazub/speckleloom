@@ -357,14 +357,25 @@ pub fn resolve_motion(
             peak_to_peak_voltage_v,
             measured_unix_ms,
         } => {
-            let center_mm = calibration.displacement_mm(*mean_voltage_v).unwrap_or(0.0);
+            let center_mm = match calibration.displacement_mm(*mean_voltage_v) {
+                Ok(center_mm) => center_mm,
+                Err(_) => return MotionResolution::Failed,
+            };
             let stale = now_unix_ms.saturating_sub(*measured_unix_ms) > STALE_READING_MS;
-            let peak_to_peak_mm =
-                peak_to_peak_voltage_v.and_then(|value| calibration.peak_to_peak_mm(value).ok());
+            let peak_to_peak_mm = match peak_to_peak_voltage_v {
+                Some(value) => match calibration.peak_to_peak_mm(value) {
+                    Ok(peak_to_peak_mm) => Some(peak_to_peak_mm),
+                    Err(_) => None,
+                },
+                None => None,
+            };
             let amplitude_mm = if stale {
                 0.0
             } else {
-                peak_to_peak_mm.map(|value| value / 2.0).unwrap_or(0.0)
+                match peak_to_peak_mm {
+                    Some(value) => value / 2.0,
+                    None => 0.0,
+                }
             };
             MotionResolution::MeasuredLvdt {
                 center_mm,

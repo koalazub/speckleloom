@@ -138,7 +138,7 @@ fn pump_needle_measurement<R>(
     mut request: R,
 ) -> bool
 where
-    R: FnMut(native_instruments::ScopeChannel) -> Result<(), String>,
+    R: FnMut(native_instruments::ScopeChannel) -> Result<(), needle_model::LvdtRequestError>,
 {
     needle.adopt_selected_channel(channel);
     needle.observe_bench(bench, calibration, active);
@@ -178,17 +178,29 @@ fn pump_bridge_tick(
         }
         queued.complete(accepted, message);
     }
-    if this.sync_voice_listener(VoiceListenerTrigger::Reconcile) {
-        changed = true;
+    match this.sync_voice_listener(VoiceListenerTrigger::Reconcile) {
+        Ok(true) => changed = true,
+        Ok(false) => {}
+        Err(error) => {
+            this.status = error.to_string();
+            changed = true;
+        }
     }
-    let voice_status = this
-        .voice_listener_status
-        .lock()
-        .map(|status| status.clone())
-        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-    if state.last_voice_status.as_ref() != Some(&voice_status) {
-        state.last_voice_status = Some(voice_status);
-        changed = true;
+    match try_lock_voice_listener_status(&this.voice_listener_status).map(|status| status.clone())
+    {
+        Ok(voice_status) => {
+            if state.last_voice_status.as_ref() != Some(&voice_status) {
+                state.last_voice_status = Some(voice_status);
+                changed = true;
+            }
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if this.status != message {
+                this.status = message;
+                changed = true;
+            }
+        }
     }
     let bridge_fault = this
         .agent_bridge
@@ -208,39 +220,51 @@ fn pump_bridge_tick(
     if this.expire_pending_bench_apply(bench_state.updated_unix_ms) {
         changed = true;
     }
-    let (calibration, channel, limits) = {
-        let preferences = this
-            .preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let preferences = match with_preferences(&this.preferences, |preferences| {
         (
             preferences.needle_calibration().cloned(),
             preferences.needle_scope_channel(),
             preferences.needle_soft_limits(),
         )
+    }) {
+        Ok(preferences) => Some(preferences),
+        Err(error) => {
+            let message = error.to_string();
+            if this.status != message {
+                this.status = message;
+                changed = true;
+            }
+            None
+        }
     };
-    let needle_active =
-        this.show_event_view && this.active_centre_panes().contains(CentrePaneKind::Needle);
-    let needle_state = this.piezo_view.borrow().needle.clone();
-    let request_changed = {
-        let supervisor = &this.supervisor;
-        let mut needle = needle_state.borrow_mut();
-        needle.set_soft_limits(limits);
-        pump_needle_measurement(
-            &mut needle,
-            &bench_state,
-            calibration.as_ref(),
-            needle_active,
-            channel,
-            &mut state.needle,
-            |channel| supervisor.request_lvdt_measurement(channel),
-        )
-    };
-    if request_changed {
-        changed = true;
-    }
-    if needle_view::NeedleViewState::prepare_ui(&needle_state, cx) {
-        changed = true;
+    if let Some((calibration, channel, limits)) = preferences {
+        let needle_active =
+            this.show_event_view && this.active_centre_panes().contains(CentrePaneKind::Needle);
+        let needle_state = this.piezo_view.borrow().needle.clone();
+        let request_changed = {
+            let supervisor = &this.supervisor;
+            let mut needle = needle_state.borrow_mut();
+            needle.set_soft_limits(limits);
+            pump_needle_measurement(
+                &mut needle,
+                &bench_state,
+                calibration.as_ref(),
+                needle_active,
+                channel,
+                &mut state.needle,
+                |channel| {
+                    supervisor
+                        .request_lvdt_measurement(channel)
+                        .map_err(needle_model::LvdtRequestError::rejected)
+                },
+            )
+        };
+        if request_changed {
+            changed = true;
+        }
+        if needle_view::NeedleViewState::prepare_ui(&needle_state, cx) {
+            changed = true;
+        }
     }
     if this.agent_bridge.is_some() {
         let paint = this.paint_evidence.get();
@@ -279,23 +303,30 @@ impl CaptureWindow {
         self.status = "Choose a recording to inspect…".into();
         cx.spawn(async move |this, cx| {
             let selection = selected.await;
-            let _ = this.update(cx, |this, cx| {
+            if let Err(error) = this.update(cx, |this, cx| {
                 if this.provenance.generation != generation
                     || this.close_state.borrow().blocks_actions()
                 {
                     return;
                 }
                 match selection {
-                    Ok(Ok(Some(paths))) if paths.len() == 1 => {
-                        this.inspect_recording_provenance(paths[0].clone(), cx);
-                    }
+                    Ok(Ok(Some(paths))) => match paths.as_slice() {
+                        [path] => this.inspect_recording_provenance(path.clone(), cx),
+                        _ => this.status = "Choose one recording to inspect.".into(),
+                    },
                     Ok(Ok(None)) => this.status = "No recording inspected.".into(),
-                    Ok(Ok(Some(_))) => this.status = "Choose one recording to inspect.".into(),
-                    Ok(Err(_)) => this.status = "Couldn't open the file picker. Try again.".into(),
-                    Err(_) => this.status = "The file picker closed. Try again.".into(),
+                    Ok(Err(error)) => {
+                        this.status =
+                            format!("Couldn't open the file picker: {error}. Try again.");
+                    }
+                    Err(error) => {
+                        this.status = format!("The file picker closed: {error}. Try again.");
+                    }
                 }
                 cx.notify();
-            });
+            }) {
+                report_detached_ui_update("recording provenance picker update", error);
+            }
         })
         .detach();
         cx.notify();
@@ -319,28 +350,32 @@ impl CaptureWindow {
                 .background_executor()
                 .spawn(async move { recording_provenance::load(&path, &token) })
                 .await;
-            let open_task = this
-                .update(cx, |this, cx| {
-                    if this.provenance.generation != generation
-                        || this.close_state.borrow().blocks_actions()
-                    {
-                        return None;
+            let open_task = match this.update(cx, |this, cx| {
+                if this.provenance.generation != generation
+                    || this.close_state.borrow().blocks_actions()
+                {
+                    return None;
+                }
+                match result {
+                    Ok(provenance) => {
+                        Some(recording_context_ui::open_inspector_task(provenance, cx))
                     }
-                    match result {
-                        Ok(provenance) => {
-                            Some(recording_context_ui::open_inspector_task(provenance, cx))
-                        }
-                        Err(_) => {
-                            this.provenance.finish_inspection();
-                            this.status =
-                                "Couldn't read that recording. Choose another MCAP file.".into();
-                            cx.notify();
-                            None
-                        }
+                    Err(error) => {
+                        this.provenance.finish_inspection();
+                        this.status = format!(
+                            "Couldn't read that recording: {error}. Choose another MCAP file."
+                        );
+                        cx.notify();
+                        None
                     }
-                })
-                .ok()
-                .flatten();
+                }
+            }) {
+                Ok(open_task) => open_task,
+                Err(error) => {
+                    report_detached_ui_update("recording provenance inspection update", error);
+                    return;
+                }
+            };
             let Some(open_task) = open_task else {
                 return;
             };
@@ -352,7 +387,14 @@ impl CaptureWindow {
                         || this.close_state.borrow().blocks_actions()
                     {
                         if let Ok(handle) = &opened {
-                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            if let Err(error) =
+                                handle.update(cx, |_, window, _| window.remove_window())
+                            {
+                                report_detached_ui_update(
+                                    "stale provenance window removal",
+                                    error,
+                                );
+                            }
                         }
                         return;
                     }
@@ -360,20 +402,33 @@ impl CaptureWindow {
                     match &opened {
                         Ok(handle) => {
                             if let Some(previous) = this.provenance.open(*handle) {
-                                let _ = previous.update(cx, |_, window, _| window.remove_window());
+                                if let Err(error) = previous
+                                    .update(cx, |_, window, _| window.remove_window())
+                                {
+                                    report_detached_ui_update(
+                                        "replaced provenance window removal",
+                                        error,
+                                    );
+                                }
                             }
                             this.status = "Recording details loaded.".into();
                         }
-                        Err(_) => {
-                            this.status = "Couldn't open the recording details. Try again.".into();
+                        Err(error) => {
+                            this.status = format!(
+                                "Couldn't open the recording details: {error}. Try again."
+                            );
                         }
                     }
                     cx.notify();
                 });
-                if handled.is_err()
-                    && let Ok(handle) = opened
-                {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                if let Err(error) = handled {
+                    report_detached_ui_update("provenance inspection UI update", error);
+                    if let Ok(handle) = opened
+                        && let Err(error) =
+                            handle.update(cx, |_, window, _| window.remove_window())
+                    {
+                        report_detached_ui_update("orphaned provenance window removal", error);
+                    }
                 }
             })
             .detach();
@@ -393,7 +448,9 @@ impl CaptureWindow {
             return;
         }
         if let Some(handle) = self.recording_context_handle.live_handle(cx) {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+                report_detached_ui_update("recording context activation", error);
+            }
             return;
         }
         let Some(ticket) = self.recording_context_handle.begin_opening() else {
@@ -401,18 +458,23 @@ impl CaptureWindow {
         };
         let supervisor = self.supervisor.clone();
         cx.spawn(async move |this, cx| {
-            let open_task = this
-                .update(cx, |this, cx| {
-                    (!this.close_state.borrow().blocks_actions()
-                        && this.recording_context_handle.is_ticket_active(ticket))
-                    .then(|| recording_context_ui::open_editor_task(supervisor, cx))
-                })
-                .ok()
-                .flatten();
+            let open_task = match this.update(cx, |this, cx| {
+                (!this.close_state.borrow().blocks_actions()
+                    && this.recording_context_handle.is_ticket_active(ticket))
+                .then(|| recording_context_ui::open_editor_task(supervisor, cx))
+            }) {
+                Ok(open_task) => open_task,
+                Err(error) => {
+                    report_detached_ui_update("recording context opening check", error);
+                    return;
+                }
+            };
             let Some(open_task) = open_task else {
-                let _ = this.update(cx, |this, _| {
-                    let _ = this.recording_context_handle.fail_opening(ticket);
-                });
+                if let Err(error) = this.update(cx, |this, _| {
+                    this.recording_context_handle.fail_opening(ticket);
+                }) {
+                    report_detached_ui_update("recording context ticket cleanup", error);
+                }
                 return;
             };
             let result = open_task.await;
@@ -424,22 +486,33 @@ impl CaptureWindow {
                                 .recording_context_handle
                                 .finish_opening(ticket, *handle)
                         {
-                            let _ = this.recording_context_handle.fail_opening(ticket);
-                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            this.recording_context_handle.fail_opening(ticket);
+                            if let Err(error) =
+                                handle.update(cx, |_, window, _| window.remove_window())
+                            {
+                                report_detached_ui_update(
+                                    "stale recording context window removal",
+                                    error,
+                                );
+                            }
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
                         if this.recording_context_handle.fail_opening(ticket) {
-                            this.status = "Couldn't open recording context. Try again.".into();
+                            this.status =
+                                format!("Couldn't open recording context: {error}. Try again.");
                         }
                     }
                 }
                 cx.notify();
             });
-            if handled.is_err()
-                && let Ok(handle) = result
-            {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            if let Err(error) = handled {
+                report_detached_ui_update("recording context UI update", error);
+                if let Ok(handle) = result
+                    && let Err(error) = handle.update(cx, |_, window, _| window.remove_window())
+                {
+                    report_detached_ui_update("orphaned recording context window removal", error);
+                }
             }
         })
         .detach();
@@ -492,7 +565,12 @@ impl CaptureWindow {
     }
 
     pub(crate) fn start_camera_discovery(&mut self, cx: &mut Context<'_, Self>) {
-        let _ = self.reconcile_hardware_connections(HardwareReconcileTrigger::Startup, cx);
+        if let Some(Err(error)) =
+            self.reconcile_hardware_connections(HardwareReconcileTrigger::Startup, cx)
+        {
+            self.status = error.to_string();
+            cx.notify();
+        }
         self.wake_event_loop();
     }
 
@@ -644,7 +722,14 @@ impl CaptureWindow {
                     .mark_active_identity(camera.identity());
             }
         }
-        let allow_auto_connect = self.hardware_requirements().auto_connect_camera;
+        let allow_auto_connect = match self.hardware_requirements() {
+            Ok(requirements) => requirements.auto_connect_camera,
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
         if !allow_auto_connect {
             self.camera_discovery.reset_auto_connect_attempt();
             return;
@@ -690,11 +775,13 @@ impl CaptureWindow {
         let remaining = deadline.saturating_duration_since(Instant::now());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(remaining).await;
-            let _ = this.update(cx, |this, cx| {
+            if let Err(error) = this.update(cx, |this, cx| {
                 if this.camera_discovery.clear_auto_connect_retry_wake(token) {
                     this.reconcile_camera_auto_connect(cx);
                 }
-            });
+            }) {
+                report_detached_ui_update("camera auto-connect retry update", error);
+            }
         })
         .detach();
     }
@@ -738,30 +825,35 @@ impl CaptureWindow {
                     cx.background_executor()
                         .timer(USB_TOPOLOGY_COALESCE_DELAY)
                         .await;
-                    let _ = this.update(cx, |this, cx| {
+                    if let Err(error) = this.update(cx, |this, cx| {
                         if !this.camera_usb_reconcile_pending
                             || this.camera_usb_reconcile_generation != generation
                         {
                             return;
                         }
                         this.camera_usb_reconcile_pending = false;
-                        let _ = this.reconcile_hardware_connections(
+                        if let Some(Err(reconcile_error)) = this.reconcile_hardware_connections(
                             HardwareReconcileTrigger::UsbTopologyChanged,
                             cx,
-                        );
+                        ) {
+                            this.status = reconcile_error.to_string();
+                        }
                         this.wake_event_loop();
-                    });
+                    }) {
+                        report_detached_ui_update("USB topology reconciliation update", error);
+                    }
                 })
                 .detach();
             }
         }
     }
 
-    pub(crate) fn hardware_requirements(&self) -> hardware_requirements::HardwareRequirements {
-        self.preferences
-            .lock()
-            .map(|preferences| preferences.hardware_requirements())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().hardware_requirements())
+    pub(crate) fn hardware_requirements(
+        &self,
+    ) -> Result<hardware_requirements::HardwareRequirements, UiStateLockError> {
+        with_preferences(&self.preferences, |preferences| {
+            preferences.hardware_requirements()
+        })
     }
 
     pub(crate) fn effective_bench_requirements(&self) -> hardware_requirements::BenchRequirements {
@@ -782,7 +874,12 @@ impl CaptureWindow {
     }
 
     pub(crate) fn recheck_bench_usb(&mut self, cx: &mut Context<'_, Self>) {
-        let _ = self.reconcile_hardware_connections(HardwareReconcileTrigger::BenchRecheck, cx);
+        if let Some(Err(error)) =
+            self.reconcile_hardware_connections(HardwareReconcileTrigger::BenchRecheck, cx)
+        {
+            self.status = error.to_string();
+            cx.notify();
+        }
         self.wake_event_loop();
     }
 
@@ -802,11 +899,14 @@ impl CaptureWindow {
             cx.notify();
             return;
         }
-        let preset = self
-            .preferences
-            .lock()
-            .map(|preferences| preferences.bench_preset())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().bench_preset());
+        let preset = match with_preferences(&self.preferences, settings::Settings::bench_preset) {
+            Ok(preset) => preset,
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
         let current = self.supervisor.bench_requirements().targets;
         let targets = match target {
             native_instruments::BenchInstrumentTargets::None => return,
@@ -879,34 +979,33 @@ impl CaptureWindow {
             cx.notify();
             return;
         }
-        let updated = {
-            let mut preferences = self
-                .preferences
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let preset = preferences.bench_preset();
-            let mut scope = preset.scope;
-            match axis {
-                needle_view::ScopeZoomAxis::VerticalScale => {
-                    scope.ch4_scale_v_per_div =
-                        needle_view::step_scope_ch4_scale(scope.ch4_scale_v_per_div, zoom_in);
+        let updated = match try_lock_preferences(&self.preferences) {
+            Ok(mut preferences) => {
+                let preset = preferences.bench_preset();
+                let mut scope = preset.scope;
+                match axis {
+                    needle_view::ScopeZoomAxis::VerticalScale => {
+                        scope.ch4_scale_v_per_div =
+                            needle_view::step_scope_ch4_scale(scope.ch4_scale_v_per_div, zoom_in);
+                    }
+                    needle_view::ScopeZoomAxis::Timebase => {
+                        scope.timebase_scale_s_per_div =
+                            needle_view::step_scope_timebase(scope.timebase_scale_s_per_div, zoom_in);
+                    }
                 }
-                needle_view::ScopeZoomAxis::Timebase => {
-                    scope.timebase_scale_s_per_div =
-                        needle_view::step_scope_timebase(scope.timebase_scale_s_per_div, zoom_in);
+                let next_preset = native_instruments::BenchPreset { scope, ..preset };
+                match preferences.changed(settings::SettingsChanges {
+                    bench_preset: Some(next_preset),
+                    ..Default::default()
+                }) {
+                    Ok(changed) => {
+                        *preferences = changed;
+                        Ok(scope)
+                    }
+                    Err(error) => Err(error),
                 }
             }
-            let next_preset = native_instruments::BenchPreset { scope, ..preset };
-            match preferences.changed(settings::SettingsChanges {
-                bench_preset: Some(next_preset),
-                ..Default::default()
-            }) {
-                Ok(changed) => {
-                    *preferences = changed;
-                    Ok(scope)
-                }
-                Err(error) => Err(error),
-            }
+            Err(error) => Err(error.to_string()),
         };
         match updated {
             Ok(scope) => {
@@ -919,11 +1018,15 @@ impl CaptureWindow {
                             settings::Settings::save_shared_to(&shared, &preferences_path)
                         })
                         .await;
-                    if result.is_err() {
-                        let _ = this.update(cx, |this, cx| {
-                            this.status = "Scope zoom changed, but settings could not be saved. Open Settings to review it.".into();
+                    if let Err(error) = result
+                        && let Err(update_error) = this.update(cx, |this, cx| {
+                            this.status = format!(
+                                "Scope zoom changed, but settings could not be saved: {error}. Open Settings to review it."
+                            );
                             cx.notify();
-                        });
+                        })
+                    {
+                        report_detached_ui_update("scope zoom save failure update", update_error);
                     }
                 })
                 .detach();
@@ -1027,14 +1130,23 @@ impl CaptureWindow {
             cx.notify();
             return;
         }
-        let preset = self
-            .preferences
-            .lock()
-            .map(|preferences| preferences.bench_preset())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().bench_preset());
+        let preset = match with_preferences(&self.preferences, settings::Settings::bench_preset) {
+            Ok(preset) => preset,
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
         self.supervisor
             .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
-        let _ = self.reconcile_hardware_connections(HardwareReconcileTrigger::ReconnectAll, cx);
+        if let Some(Err(error)) =
+            self.reconcile_hardware_connections(HardwareReconcileTrigger::ReconnectAll, cx)
+        {
+            self.status = error.to_string();
+            cx.notify();
+            return;
+        }
         self.wake_event_loop();
         self.status = "Reconnecting camera, piezo, wavegen and scope…".into();
         cx.notify();
@@ -1046,7 +1158,7 @@ impl CaptureWindow {
         {
             self.status = match result {
                 Ok(()) => "Looking for the piezo device on USB…".into(),
-                Err(error) => error,
+                Err(error) => error.to_string(),
             };
             cx.notify();
         }
@@ -1058,10 +1170,13 @@ impl CaptureWindow {
             && !self.camera_worker_active()
             && !self.close_state.borrow().blocks_actions()
         {
-            let _ = self.reconcile_hardware_connections(
+            if let Some(Err(error)) = self.reconcile_hardware_connections(
                 HardwareReconcileTrigger::PendingCameraDiscovery,
                 cx,
-            );
+            ) {
+                self.status = error.to_string();
+                cx.notify();
+            }
             self.wake_event_loop();
         }
     }
@@ -1083,38 +1198,60 @@ impl CaptureWindow {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let selection = selected.await;
-            let _ = this.update(cx, |this, cx| {
+            if let Err(error) = this.update(cx, |this, cx| {
                 match selection {
-                    Ok(Ok(Some(paths))) if paths.len() == 1 => {
-                        {
-                            let mut prefs = this
-                                .preferences
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if let Ok(changed) = prefs.changed(settings::SettingsChanges {
-                                output_dir: Some(paths[0].clone()),
-                                ..Default::default()
-                            }) {
-                                *prefs = changed;
+                    Ok(Ok(Some(paths))) => match paths.as_slice() {
+                        [path] => {
+                            let updated = match try_lock_preferences(&this.preferences) {
+                                Ok(mut preferences) => {
+                                    match preferences.changed(settings::SettingsChanges {
+                                        output_dir: Some(path.clone()),
+                                        ..Default::default()
+                                    }) {
+                                        Ok(changed) => {
+                                            *preferences = changed;
+                                            Ok(())
+                                        }
+                                        Err(error) => Err(error),
+                                    }
+                                }
+                                Err(error) => Err(error.to_string()),
+                            };
+                            match updated {
+                                Ok(()) => {
+                                    this.status = "Saving the new folder…".into();
+                                    let shared = this.preferences.clone();
+                                    let preferences_path = this.preferences_path.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let result = cx.background_executor().spawn(async move { settings::Settings::save_shared_to(&shared, &preferences_path) }).await;
+                                        if let Err(error) = this.update(cx, |this, cx| {
+                                            this.status = match result {
+                                                Ok(()) => "Recordings will be saved in the new folder.".into(),
+                                                Err(error) => format!("Folder changed, but the setting couldn't be saved: {error}. Open Settings to review it."),
+                                            };
+                                            cx.notify();
+                                        }) {
+                                            report_detached_ui_update("output folder save update", error);
+                                        }
+                                    }).detach();
+                                }
+                                Err(error) => {
+                                    this.status = format!("Folder was not changed: {error}");
+                                }
                             }
                         }
-                        this.status = "Saving the new folder…".into();
-                        let shared = this.preferences.clone();
-                        let preferences_path = this.preferences_path.clone();
-                        cx.spawn(async move |this, cx| {
-                            let result = cx.background_executor().spawn(async move { settings::Settings::save_shared_to(&shared, &preferences_path) }).await;
-                            let _ = this.update(cx, |this, cx| { this.status = match result { Ok(()) => "Recordings will be saved in the new folder.".into(), Err(_) => "Folder changed, but the setting couldn't be saved. Open Settings to review it.".into() }; cx.notify(); });
-                        }).detach();
-                    }
+                        _ => this.status = "Choose one folder.".into(),
+                    },
                     Ok(Ok(None)) => this.status = "No folder chosen.".into(),
-                    Ok(Err(_)) => {
-                        this.status = "Couldn't open the folder picker. Try again.".into()
+                    Ok(Err(error)) => {
+                        this.status = format!("Couldn't open the folder picker: {error}. Try again.");
                     }
-                    Err(_) => this.status = "The folder picker closed. Try again.".into(),
-                    _ => this.status = "Choose one folder.".into(),
+                    Err(error) => this.status = format!("The folder picker closed: {error}. Try again."),
                 }
                 cx.notify();
-            });
+            }) {
+                report_detached_ui_update("choose output update", error);
+            }
         })
         .detach();
     }
@@ -1127,16 +1264,33 @@ impl CaptureWindow {
         self.settings_subscription = Some(cx.subscribe(
             settings,
             |this, _, event: &settings::SettingsChanged, cx| {
-                let (theme, centre_view) = with_preferences(&this.preferences, |settings| {
-                    (settings.theme(), settings.default_centre_view())
-                });
+                let (theme, centre_view) =
+                    match with_preferences(&this.preferences, |settings| {
+                        (settings.theme(), settings.default_centre_view())
+                    }) {
+                        Ok(settings) => settings,
+                        Err(error) => {
+                            this.status = error.to_string();
+                            cx.notify();
+                            return;
+                        }
+                    };
                 cx.set_window_appearance(theme.appearance());
                 this.set_centre_view(centre_view);
                 this.sync_agent_bridge();
                 if event.bench_changed {
-                    this.sync_bench_setup();
+                    if let Err(error) = this.sync_bench_setup() {
+                        this.status = error.to_string();
+                        cx.notify();
+                    }
                 }
-                this.sync_voice_listener(VoiceListenerTrigger::Explicit);
+                match this.sync_voice_listener(VoiceListenerTrigger::Explicit) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        this.status = error.to_string();
+                        cx.notify();
+                    }
+                }
                 let snapshot = this.supervisor.snapshot();
                 this.sync_replay_panel(&snapshot, cx);
                 this.reconcile_camera_auto_connect_with_snapshot(&snapshot, cx);
@@ -1191,16 +1345,21 @@ impl CaptureWindow {
         handle: WindowHandle<SettingsShell>,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Ok(shell) = handle.read(cx) {
-            let settings = shell.settings.clone();
-            self.observe_settings(&settings, cx);
+        match handle.read(cx) {
+            Ok(shell) => {
+                let settings = shell.settings.clone();
+                self.observe_settings(&settings, cx);
+            }
+            Err(error) => report_detached_ui_update("settings observer read", error),
         }
         if let Some(group) = self.pending_settings_highlight.take() {
-            let _ = handle.update(cx, |shell, _, cx| {
+            if let Err(error) = handle.update(cx, |shell, _, cx| {
                 shell
                     .settings
                     .update(cx, |settings, cx| settings.highlight_group(group, cx));
-            });
+            }) {
+                report_detached_ui_update("settings highlight update", error);
+            }
         }
         if runtime_probe::enabled() {
             runtime_probe::notify();
@@ -1209,7 +1368,9 @@ impl CaptureWindow {
 
     pub(crate) fn show_settings(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(handle) = self.settings_handle.live_handle(cx) {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+                report_detached_ui_update("settings activation", error);
+            }
             if runtime_probe::enabled() {
                 runtime_probe::notify();
             }
@@ -1219,14 +1380,17 @@ impl CaptureWindow {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let open_task = this
-                .update(cx, |this, cx| {
-                    this.settings_handle
-                        .is_ticket_active(ticket)
-                        .then(|| this.build_settings_window_task(cx))
-                })
-                .ok()
-                .flatten();
+            let open_task = match this.update(cx, |this, cx| {
+                this.settings_handle
+                    .is_ticket_active(ticket)
+                    .then(|| this.build_settings_window_task(cx))
+            }) {
+                Ok(open_task) => open_task,
+                Err(error) => {
+                    report_detached_ui_update("settings opening task update", error);
+                    return;
+                }
+            };
             let Some(open_task) = open_task else {
                 return;
             };
@@ -1235,18 +1399,25 @@ impl CaptureWindow {
                 Ok(handle) => {
                     if this.settings_handle.finish_opening(ticket, *handle) {
                         this.attach_settings_observer(*handle, cx);
-                    } else {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    } else if let Err(error) =
+                        handle.update(cx, |_, window, _| window.remove_window())
+                    {
+                        report_detached_ui_update("stale settings window removal", error);
                     }
                 }
-                Err(_) => {
-                    let _ = this.settings_handle.fail_opening(ticket);
+                Err(error) => {
+                    this.settings_handle.fail_opening(ticket);
+                    this.status = format!("Couldn't open Settings: {error}. Try again.");
+                    cx.notify();
                 }
             });
-            if handled.is_err()
-                && let Ok(handle) = result
-            {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            if let Err(error) = handled {
+                report_detached_ui_update("settings UI update", error);
+                if let Ok(handle) = result
+                    && let Err(error) = handle.update(cx, |_, window, _| window.remove_window())
+                {
+                    report_detached_ui_update("orphaned settings window removal", error);
+                }
             }
         })
         .detach();
@@ -1254,7 +1425,9 @@ impl CaptureWindow {
 
     pub(crate) fn show_camera_controls(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(handle) = self.camera_controls_handle.live_handle(cx) {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+                report_detached_ui_update("camera controls activation", error);
+            }
             return;
         }
         let Some(ticket) = self.camera_controls_handle.begin_opening() else {
@@ -1262,14 +1435,17 @@ impl CaptureWindow {
         };
         let supervisor = self.supervisor.clone();
         cx.spawn(async move |this, cx| {
-            let open_task = this
-                .update(cx, |this, cx| {
-                    this.camera_controls_handle
-                        .is_ticket_active(ticket)
-                        .then(|| device_controls_ui::open_window_task(supervisor, cx))
-                })
-                .ok()
-                .flatten();
+            let open_task = match this.update(cx, |this, cx| {
+                this.camera_controls_handle
+                    .is_ticket_active(ticket)
+                    .then(|| device_controls_ui::open_window_task(supervisor, cx))
+            }) {
+                Ok(open_task) => open_task,
+                Err(error) => {
+                    report_detached_ui_update("camera controls opening task update", error);
+                    return;
+                }
+            };
             let Some(open_task) = open_task else {
                 return;
             };
@@ -1277,53 +1453,63 @@ impl CaptureWindow {
             let handled = this.update(cx, |this, cx| match &result {
                 Ok(handle) => {
                     if !this.camera_controls_handle.finish_opening(ticket, *handle) {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        if let Err(error) =
+                            handle.update(cx, |_, window, _| window.remove_window())
+                        {
+                            report_detached_ui_update("stale camera controls window removal", error);
+                        }
                     }
                 }
                 Err(error) => {
-                    let _ = this.camera_controls_handle.fail_opening(ticket);
-                    eprintln!("Could not open camera controls: {error}");
+                    this.camera_controls_handle.fail_opening(ticket);
+                    this.status = format!(
+                        "Could not open camera controls: {error}"
+                    );
+                    cx.notify();
                 }
             });
-            if handled.is_err()
-                && let Ok(handle) = result
-            {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            if let Err(error) = handled {
+                report_detached_ui_update("camera controls UI update", error);
+                if let Ok(handle) = result
+                    && let Err(error) = handle.update(cx, |_, window, _| window.remove_window())
+                {
+                    report_detached_ui_update("orphaned camera controls window removal", error);
+                }
             }
         })
         .detach();
     }
 
-    pub(crate) fn palette_bench_darkening(&self) -> bool {
-        self.preferences
-            .lock()
-            .map(|preferences| preferences.darken_bench_displays())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().darken_bench_displays())
+    pub(crate) fn palette_bench_darkening(&self) -> Result<bool, UiStateLockError> {
+        with_preferences(&self.preferences, |preferences| {
+            preferences.darken_bench_displays()
+        })
     }
 
-    pub(crate) fn palette_auto_setup_bench(&self) -> bool {
-        self.preferences
-            .lock()
-            .map(|preferences| preferences.auto_setup_bench())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().auto_setup_bench())
+    pub(crate) fn palette_auto_setup_bench(&self) -> Result<bool, UiStateLockError> {
+        with_preferences(&self.preferences, |preferences| {
+            preferences.auto_setup_bench()
+        })
     }
 
-    pub(crate) fn palette_context(&self) -> command_palette::PaletteContext {
-        command_palette::PaletteContext {
-            bench_darkening: self.palette_bench_darkening(),
-            auto_setup_bench: self.palette_auto_setup_bench(),
+    pub(crate) fn palette_context(
+        &self,
+    ) -> Result<command_palette::PaletteContext, UiStateLockError> {
+        Ok(command_palette::PaletteContext {
+            bench_darkening: self.palette_bench_darkening()?,
+            auto_setup_bench: self.palette_auto_setup_bench()?,
             recording: command_palette::CommandRecordingState::resolve(
                 self.supervisor.is_recording_preparation_active(),
                 self.command_state.recording_active() == Some(true),
             ),
-        }
+        })
     }
 
     pub(crate) fn palette_entries_for(
         &self,
         state: &command_palette::CommandPaletteState,
-    ) -> Vec<command_palette::PaletteEntry> {
-        command_palette::entries(&state.query, self.palette_context())
+    ) -> Result<Vec<command_palette::PaletteEntry>, UiStateLockError> {
+        Ok(command_palette::entries(&state.query, self.palette_context()?))
     }
 
     pub(crate) fn open_settings_group(
@@ -1334,11 +1520,13 @@ impl CaptureWindow {
         self.pending_settings_highlight = Some(group);
         self.show_settings(cx);
         if let Some(handle) = self.settings_handle.live_handle(cx) {
-            let _ = handle.update(cx, |shell, _, cx| {
+            if let Err(error) = handle.update(cx, |shell, _, cx| {
                 shell.settings.update(cx, |settings, cx| {
                     settings.highlight_group(group, cx);
                 });
-            });
+            }) {
+                report_detached_ui_update("settings group highlight update", error);
+            }
             self.pending_settings_highlight = None;
         }
     }
@@ -1395,8 +1583,9 @@ impl CaptureWindow {
                     self.cancel_recording_preparation(cx);
                 } else if self.command_state.recording_active() == Some(true) {
                     self.stop_recording(cx);
-                } else {
-                    let _ = self.start_recording(cx);
+                } else if let Err(message) = self.start_recording(cx) {
+                    self.status = message;
+                    cx.notify();
                 }
             }
             PaletteAction::TogglePreview => self.toggle_preview(cx),
@@ -1415,7 +1604,14 @@ impl CaptureWindow {
         let Some(state) = self.command_palette.clone() else {
             return;
         };
-        let palette_entries = self.palette_entries_for(&state);
+        let palette_entries = match self.palette_entries_for(&state) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
         if let Some(entry) = palette_entries.get(index) {
             let action = entry.action;
             self.activate_palette_entry(action, cx);
@@ -1424,7 +1620,9 @@ impl CaptureWindow {
 }
 
 impl CaptureWindow {
-    pub(crate) fn playback_shortcuts(&self) -> playback_shortcuts::PlaybackShortcuts {
+    pub(crate) fn playback_shortcuts(
+        &self,
+    ) -> Result<playback_shortcuts::PlaybackShortcuts, UiStateLockError> {
         with_preferences(&self.preferences, |settings| {
             settings.playback_shortcuts().clone()
         })
@@ -1455,17 +1653,25 @@ impl CaptureWindow {
 
     pub(crate) fn fit_preview(&mut self, cx: &mut Context<'_, Self>) {
         self.preview_view.borrow_mut().reset();
-        {
-            let mut preferences = self
-                .preferences
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Ok(changed) = preferences.changed(settings::SettingsChanges {
-                fit_to_window: Some(true),
-                ..Default::default()
-            }) {
-                *preferences = changed;
+        let updated = match try_lock_preferences(&self.preferences) {
+            Ok(mut preferences) => {
+                match preferences.changed(settings::SettingsChanges {
+                    fit_to_window: Some(true),
+                    ..Default::default()
+                }) {
+                    Ok(changed) => {
+                        *preferences = changed;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
             }
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = updated {
+            self.status = format!("Couldn't change the preview setting: {error}");
+            cx.notify();
+            return;
         }
         let shared = self.preferences.clone();
         let preferences_path = self.preferences_path.clone();
@@ -1476,12 +1682,15 @@ impl CaptureWindow {
                     async move { settings::Settings::save_shared_to(&shared, &preferences_path) },
                 )
                 .await;
-            if result.is_err() {
-                let _ = this.update(cx, |this, cx| {
-                    this.status =
-                        "Couldn't save the preview setting. Open Settings to review it.".into();
+            if let Err(error) = result
+                && let Err(update_error) = this.update(cx, |this, cx| {
+                    this.status = format!(
+                        "Couldn't save the preview setting: {error}. Open Settings to review it."
+                    );
                     cx.notify();
-                });
+                })
+            {
+                report_detached_ui_update("preview setting save failure update", update_error);
             }
         })
         .detach();
@@ -1539,10 +1748,10 @@ impl CaptureWindow {
     }
 
     pub(crate) fn output_folder(&mut self, cx: &mut Context<'_, Self>) {
-        let folder = match self.preferences.lock() {
+        let folder = match try_lock_preferences(&self.preferences) {
             Ok(preferences) => preferences.output_dir().to_path_buf(),
-            Err(_) => {
-                self.status = "Settings are unavailable. Open Settings to review them.".into();
+            Err(error) => {
+                self.status = error.to_string();
                 cx.notify();
                 return;
             }
@@ -1552,13 +1761,15 @@ impl CaptureWindow {
                 .background_executor()
                 .spawn(async move { output_folder::open(folder) })
                 .await;
-            if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| {
+            if let Err(error) = result
+                && let Err(update_error) = this.update(cx, |this, cx| {
                     this.status = format!(
                         "Couldn't open the recordings folder. {error} Check the destination in Settings."
                     );
                     cx.notify();
-                });
+                })
+            {
+                report_detached_ui_update("output folder open failure update", update_error);
             }
         })
         .detach();
@@ -1661,21 +1872,21 @@ impl CaptureWindow {
             .active_handle()
             .is_some_and(|handle| handle.window_id() == closed_id)
         {
-            let _ = self.settings_handle.close();
+            let _closed = self.settings_handle.close();
         }
         if self
             .camera_controls_handle
             .active_handle()
             .is_some_and(|handle| handle.window_id() == closed_id)
         {
-            let _ = self.camera_controls_handle.close();
+            let _closed = self.camera_controls_handle.close();
         }
         if self
             .recording_context_handle
             .active_handle()
             .is_some_and(|handle| handle.window_id() == closed_id)
         {
-            let _ = self.recording_context_handle.close();
+            let _closed = self.recording_context_handle.close();
         }
         if self
             .provenance
@@ -1691,10 +1902,11 @@ impl CaptureWindow {
         self.command_state.preview_paused() == Some(true)
     }
 
-    pub(crate) fn sync_bench_setup(&self) {
-        let requirements = self.hardware_requirements();
+    pub(crate) fn sync_bench_setup(&self) -> Result<(), UiStateLockError> {
+        let requirements = self.hardware_requirements()?;
         self.supervisor.sync_bench_requirements(requirements.bench);
         self.wake_event_loop();
+        Ok(())
     }
 
     pub(crate) fn active_centre_panes(&self) -> CentrePaneList {
@@ -1764,12 +1976,8 @@ impl CaptureWindow {
         channel: native_instruments::ScopeChannel,
         cx: &mut Context<'_, Self>,
     ) {
-        let updated = {
-            let mut preferences = self
-                .preferences
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match preferences.changed(settings::SettingsChanges {
+        let updated = match try_lock_preferences(&self.preferences) {
+            Ok(mut preferences) => match preferences.changed(settings::SettingsChanges {
                 needle_scope_channel: Some(channel),
                 ..Default::default()
             }) {
@@ -1778,7 +1986,8 @@ impl CaptureWindow {
                     Ok(())
                 }
                 Err(error) => Err(error),
-            }
+            },
+            Err(error) => Err(error.to_string()),
         };
         let channel_label = channel.label();
         self.wake_event_loop();
@@ -1799,20 +2008,22 @@ impl CaptureWindow {
                             settings::Settings::save_shared_to(&shared, &preferences_path)
                         })
                         .await;
-                    let _ = this.update(cx, |this, cx| {
+                    if let Err(error) = this.update(cx, |this, cx| {
                         let notice = match result {
                             Ok(()) => needle_view::NeedleNotice::info(format!(
                                 "LVDT source set to {channel_label} and saved."
                             )),
-                            Err(_) => needle_view::NeedleNotice::warning(format!(
-                                "LVDT source set to {channel_label}, but it could not be saved. Review Settings and retry."
+                            Err(error) => needle_view::NeedleNotice::warning(format!(
+                                "LVDT source set to {channel_label}, but it could not be saved: {error}. Review Settings and retry."
                             )),
                         };
                         if let Ok(mut state) = this.piezo_view.borrow().needle.try_borrow_mut() {
                             state.set_notice(notice);
                         }
                         cx.notify();
-                    });
+                    }) {
+                        report_detached_ui_update("needle scope save update", error);
+                    }
                 })
                 .detach();
             }
@@ -1853,12 +2064,8 @@ impl CaptureWindow {
         success_message: &'static str,
         cx: &mut Context<'_, Self>,
     ) {
-        let updated = {
-            let mut preferences = self
-                .preferences
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match preferences.changed(settings::SettingsChanges {
+        let updated = match try_lock_preferences(&self.preferences) {
+            Ok(mut preferences) => match preferences.changed(settings::SettingsChanges {
                 needle_calibration: Some(change),
                 ..Default::default()
             }) {
@@ -1867,7 +2074,8 @@ impl CaptureWindow {
                     Ok(())
                 }
                 Err(error) => Err(error),
-            }
+            },
+            Err(error) => Err(error.to_string()),
         };
         self.wake_event_loop();
         match updated {
@@ -1884,18 +2092,20 @@ impl CaptureWindow {
                             settings::Settings::save_shared_to(&shared, &preferences_path)
                         })
                         .await;
-                    let _ = this.update(cx, |this, cx| {
+                    if let Err(error) = this.update(cx, |this, cx| {
                         let notice = match result {
                             Ok(()) => needle_view::NeedleNotice::info(success_message),
-                            Err(_) => needle_view::NeedleNotice::warning(
-                                "Calibration active, but it could not be saved. Review Settings and retry.",
-                            ),
+                            Err(error) => needle_view::NeedleNotice::warning(format!(
+                                "Calibration active, but it could not be saved: {error}. Review Settings and retry."
+                            )),
                         };
                         if let Ok(mut state) = this.piezo_view.borrow().needle.try_borrow_mut() {
                             state.set_notice(notice);
                         }
                         cx.notify();
-                    });
+                    }) {
+                        report_detached_ui_update("needle calibration save update", error);
+                    }
                 })
                 .detach();
             }
@@ -1915,51 +2125,57 @@ impl CaptureWindow {
         section: BenchSectionToggle,
         cx: &mut Context<'_, Self>,
     ) {
-        let updated = {
-            let mut preferences = self
-                .preferences
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let changes = match section {
-                BenchSectionToggle::MasterAutoSetup => settings::SettingsChanges {
-                    auto_setup_bench: Some(!preferences.auto_setup_bench()),
-                    ..Default::default()
-                },
-                BenchSectionToggle::CameraConnect => settings::SettingsChanges {
-                    auto_setup_camera_connect: Some(!preferences.auto_setup_camera_connect()),
-                    ..Default::default()
-                },
-                BenchSectionToggle::HotPixelCalibration => settings::SettingsChanges {
-                    auto_setup_hot_pixel_calibration: Some(
-                        !preferences.auto_setup_hot_pixel_calibration(),
-                    ),
-                    ..Default::default()
-                },
-                BenchSectionToggle::Wavegen => settings::SettingsChanges {
-                    auto_setup_wavegen: Some(!preferences.auto_setup_wavegen()),
-                    ..Default::default()
-                },
-                BenchSectionToggle::Scope => settings::SettingsChanges {
-                    auto_setup_scope: Some(!preferences.auto_setup_scope()),
-                    ..Default::default()
-                },
-            };
-            match preferences.changed(changes) {
-                Ok(changed) => {
-                    *preferences = changed;
-                    true
+        let updated = match try_lock_preferences(&self.preferences) {
+            Ok(mut preferences) => {
+                let changes = match section {
+                    BenchSectionToggle::MasterAutoSetup => settings::SettingsChanges {
+                        auto_setup_bench: Some(!preferences.auto_setup_bench()),
+                        ..Default::default()
+                    },
+                    BenchSectionToggle::CameraConnect => settings::SettingsChanges {
+                        auto_setup_camera_connect: Some(!preferences.auto_setup_camera_connect()),
+                        ..Default::default()
+                    },
+                    BenchSectionToggle::HotPixelCalibration => settings::SettingsChanges {
+                        auto_setup_hot_pixel_calibration: Some(
+                            !preferences.auto_setup_hot_pixel_calibration(),
+                        ),
+                        ..Default::default()
+                    },
+                    BenchSectionToggle::Wavegen => settings::SettingsChanges {
+                        auto_setup_wavegen: Some(!preferences.auto_setup_wavegen()),
+                        ..Default::default()
+                    },
+                    BenchSectionToggle::Scope => settings::SettingsChanges {
+                        auto_setup_scope: Some(!preferences.auto_setup_scope()),
+                        ..Default::default()
+                    },
+                };
+                match preferences.changed(changes) {
+                    Ok(changed) => {
+                        *preferences = changed;
+                        true
+                    }
+                    Err(error) => {
+                        self.status = format!("Couldn't update bench setup setting: {error}");
+                        false
+                    }
                 }
-                Err(error) => {
-                    self.status = format!("Couldn't update bench setup setting: {error}");
-                    false
-                }
+            }
+            Err(error) => {
+                self.status = error.to_string();
+                false
             }
         };
         if !updated {
             cx.notify();
             return;
         }
-        self.sync_bench_setup();
+        if let Err(error) = self.sync_bench_setup() {
+            self.status = error.to_string();
+            cx.notify();
+            return;
+        }
         match section {
             BenchSectionToggle::CameraConnect => self.reconcile_camera_auto_connect(cx),
             BenchSectionToggle::MasterAutoSetup | BenchSectionToggle::HotPixelCalibration => {
@@ -1977,12 +2193,15 @@ impl CaptureWindow {
                     async move { settings::Settings::save_shared_to(&shared, &preferences_path) },
                 )
                 .await;
-            if result.is_err() {
-                let _ = this.update(cx, |this, cx| {
-                    this.status =
-                        "Couldn't save the bench setup setting. Open Settings to review it.".into();
+            if let Err(error) = result
+                && let Err(update_error) = this.update(cx, |this, cx| {
+                    this.status = format!(
+                        "Couldn't save the bench setup setting: {error}. Open Settings to review it."
+                    );
                     cx.notify();
-                });
+                })
+            {
+                report_detached_ui_update("bench setup save update", update_error);
             }
         })
         .detach();
@@ -1994,11 +2213,16 @@ impl CaptureWindow {
         snapshot: &Snapshot,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        let should_calibrate = self
-            .preferences
-            .lock()
-            .map(|preferences| preferences.should_auto_calibrate_hot_pixels())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().should_auto_calibrate_hot_pixels());
+        let should_calibrate = match with_preferences(&self.preferences, |preferences| {
+            preferences.should_auto_calibrate_hot_pixels()
+        }) {
+            Ok(should_calibrate) => should_calibrate,
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return false;
+            }
+        };
         let current_session_generation = snapshot
             .configuration_state
             .as_ref()
@@ -2068,11 +2292,17 @@ impl CaptureWindow {
                     }
                     return false;
                 }
-                let accumulation_ms = self
-                    .preferences
-                    .lock()
-                    .map(|preferences| preferences.accumulation_ms())
-                    .unwrap_or_else(|poisoned| poisoned.into_inner().accumulation_ms());
+                let accumulation_ms =
+                    match with_preferences(&self.preferences, |preferences| {
+                        preferences.accumulation_ms()
+                    }) {
+                        Ok(accumulation_ms) => accumulation_ms,
+                        Err(error) => {
+                            self.status = error.to_string();
+                            cx.notify();
+                            return false;
+                        }
+                    };
                 match self.supervisor.start_calibrated_recording(
                     "auto-calibration-preview".into(),
                     accumulation_ms,
@@ -2118,20 +2348,32 @@ impl CaptureWindow {
     }
 
     pub(crate) fn toggle_bench_displays(&mut self, cx: &mut Context<'_, Self>) {
-        {
-            let mut preferences = self
-                .preferences
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let next = !preferences.darken_bench_displays();
-            if let Ok(changed) = preferences.changed(settings::SettingsChanges {
-                darken_bench_displays: Some(next),
-                ..Default::default()
-            }) {
-                *preferences = changed;
+        let updated = match try_lock_preferences(&self.preferences) {
+            Ok(mut preferences) => {
+                let next = !preferences.darken_bench_displays();
+                match preferences.changed(settings::SettingsChanges {
+                    darken_bench_displays: Some(next),
+                    ..Default::default()
+                }) {
+                    Ok(changed) => {
+                        *preferences = changed;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
             }
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = updated {
+            self.status = format!("Couldn't update the bench display setting: {error}");
+            cx.notify();
+            return;
         }
-        self.sync_bench_setup();
+        if let Err(error) = self.sync_bench_setup() {
+            self.status = error.to_string();
+            cx.notify();
+            return;
+        }
         let shared = self.preferences.clone();
         let preferences_path = self.preferences_path.clone();
         cx.spawn(async move |this, cx| {
@@ -2141,13 +2383,15 @@ impl CaptureWindow {
                     async move { settings::Settings::save_shared_to(&shared, &preferences_path) },
                 )
                 .await;
-            if result.is_err() {
-                let _ = this.update(cx, |this, cx| {
-                    this.status =
-                        "Couldn't save the bench display setting. Open Settings to review it."
-                            .into();
+            if let Err(error) = result
+                && let Err(update_error) = this.update(cx, |this, cx| {
+                    this.status = format!(
+                        "Couldn't save the bench display setting: {error}. Open Settings to review it."
+                    );
                     cx.notify();
-                });
+                })
+            {
+                report_detached_ui_update("bench display save update", update_error);
             }
         })
         .detach();
@@ -2155,18 +2399,26 @@ impl CaptureWindow {
     }
 
     pub(crate) fn toggle_voice_commands(&mut self, cx: &mut Context<'_, Self>) {
-        {
-            let mut preferences = self
-                .preferences
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let next = !preferences.voice_commands();
-            if let Ok(changed) = preferences.changed(settings::SettingsChanges {
-                voice_commands: Some(next),
-                ..Default::default()
-            }) {
-                *preferences = changed;
+        let updated = match try_lock_preferences(&self.preferences) {
+            Ok(mut preferences) => {
+                let next = !preferences.voice_commands();
+                match preferences.changed(settings::SettingsChanges {
+                    voice_commands: Some(next),
+                    ..Default::default()
+                }) {
+                    Ok(changed) => {
+                        *preferences = changed;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
             }
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = updated {
+            self.status = format!("Couldn't update the voice commands setting: {error}");
+            cx.notify();
+            return;
         }
         let shared = self.preferences.clone();
         let preferences_path = self.preferences_path.clone();
@@ -2177,38 +2429,51 @@ impl CaptureWindow {
                     async move { settings::Settings::save_shared_to(&shared, &preferences_path) },
                 )
                 .await;
-            if result.is_err() {
-                let _ = this.update(cx, |this, cx| {
-                    this.status =
-                        "Couldn't save the voice commands setting. Open Settings to review it."
-                            .into();
+            if let Err(error) = result
+                && let Err(update_error) = this.update(cx, |this, cx| {
+                    this.status = format!(
+                        "Couldn't save the voice commands setting: {error}. Open Settings to review it."
+                    );
                     cx.notify();
-                });
+                })
+            {
+                report_detached_ui_update("voice commands save update", update_error);
             }
         })
         .detach();
-        self.sync_voice_listener(VoiceListenerTrigger::Explicit);
+        match self.sync_voice_listener(VoiceListenerTrigger::Explicit) {
+            Ok(_) => {}
+            Err(error) => {
+                self.status = error.to_string();
+            }
+        }
         cx.notify();
     }
 
-    pub(crate) fn sync_voice_listener(&mut self, trigger: VoiceListenerTrigger) -> bool {
-        let enabled = self
-            .preferences
-            .lock()
-            .map(|preferences| preferences.voice_commands())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().voice_commands());
+    pub(crate) fn sync_voice_listener(
+        &mut self,
+        trigger: VoiceListenerTrigger,
+    ) -> Result<bool, UiStateLockError> {
+        let enabled = with_preferences(&self.preferences, |preferences| {
+            preferences.voice_commands()
+        })?;
         let lifecycle = std::mem::replace(
             &mut self.voice_listener,
             VoiceListenerLifecycle::Stopped { next_generation: 1 },
         );
+        let fallback_next_generation = match &lifecycle {
+            VoiceListenerLifecycle::Stopped { next_generation } => *next_generation,
+            VoiceListenerLifecycle::Running { generation, .. }
+            | VoiceListenerLifecycle::Stopping { generation, .. } => generation.saturating_add(1),
+        };
         let mut changed = false;
-        self.voice_listener = match lifecycle {
+        let next = (|| match lifecycle {
             VoiceListenerLifecycle::Stopped { next_generation } => {
                 if enabled && trigger == VoiceListenerTrigger::Explicit {
                     changed = true;
                     self.spawn_voice_listener(next_generation)
                 } else {
-                    VoiceListenerLifecycle::Stopped { next_generation }
+                    Ok(VoiceListenerLifecycle::Stopped { next_generation })
                 }
             }
             VoiceListenerLifecycle::Running {
@@ -2223,28 +2488,28 @@ impl CaptureWindow {
                         VoiceListenerTrigger::Explicit if enabled => {
                             self.spawn_voice_listener(generation + 1)
                         }
-                        _ => VoiceListenerLifecycle::Stopped {
+                        _ => Ok(VoiceListenerLifecycle::Stopped {
                             next_generation: generation + 1,
-                        },
+                        }),
                     }
                 } else if enabled {
-                    VoiceListenerLifecycle::Running {
+                    Ok(VoiceListenerLifecycle::Running {
                         generation,
                         stop,
                         child_pid,
                         handle,
-                    }
+                    })
                 } else {
                     changed = true;
                     stop.store(true, std::sync::atomic::Ordering::SeqCst);
                     voice_commands::wake_voice_listener(&self.voice_window_gate);
                     voice_commands::kill_child_in_slot(&child_pid);
-                    VoiceListenerLifecycle::Stopping {
+                    Ok(VoiceListenerLifecycle::Stopping {
                         generation,
                         stop,
                         child_pid,
                         handle,
-                    }
+                    })
                 }
             }
             VoiceListenerLifecycle::Stopping {
@@ -2258,29 +2523,40 @@ impl CaptureWindow {
                     if enabled {
                         self.spawn_voice_listener(generation + 1)
                     } else {
-                        VoiceListenerLifecycle::Stopped {
+                        Ok(VoiceListenerLifecycle::Stopped {
                             next_generation: generation + 1,
-                        }
+                        })
                     }
                 } else {
-                    VoiceListenerLifecycle::Stopping {
+                    Ok(VoiceListenerLifecycle::Stopping {
                         generation,
                         stop,
                         child_pid,
                         handle,
-                    }
+                    })
                 }
             }
-        };
-        changed
+        })();
+        match next {
+            Ok(next) => {
+                self.voice_listener = next;
+                Ok(changed)
+            }
+            Err(error) => {
+                self.voice_listener = VoiceListenerLifecycle::Stopped {
+                    next_generation: fallback_next_generation,
+                };
+                Err(error)
+            }
+        }
     }
 
-    pub(crate) fn spawn_voice_listener(&mut self, generation: u64) -> VoiceListenerLifecycle {
+    pub(crate) fn spawn_voice_listener(
+        &mut self,
+        generation: u64,
+    ) -> Result<VoiceListenerLifecycle, UiStateLockError> {
         {
-            let mut status = self
-                .voice_listener_status
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut status = try_lock_voice_listener_status(&self.voice_listener_status)?;
             *status = voice_commands::VoiceListenerStatus::Listening;
         }
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2304,7 +2580,7 @@ impl CaptureWindow {
                     }
                 }
                 let _wake_guard = VoiceThreadWakeGuard(thread_wake.clone());
-                let _ = voice_commands::listen_loop(
+                let exit_code = voice_commands::listen_loop(
                     voice_commands::VoiceListenerContext {
                         hex_bin: &hex_binary,
                         stop: &thread_stop,
@@ -2314,41 +2590,58 @@ impl CaptureWindow {
                         wake: Some(thread_wake),
                     },
                     move |intent| {
-                        drop(queue.enqueue(intent.bridge_command().into()));
-                        Ok("queued".to_owned())
+                        let receiver = queue.enqueue(intent.bridge_command().into());
+                        match receiver.recv() {
+                            Ok(outcome) if outcome.accepted => Ok("queued".to_owned()),
+                            Ok(outcome) => Err(outcome.message),
+                            Err(error) => Err(format!("voice command outcome unavailable: {error}")),
+                        }
                     },
                     |_transcript| {},
                 );
+                if exit_code != 0 {
+                    match try_lock_voice_listener_status(&status) {
+                        Ok(mut status) => {
+                            *status = voice_commands::VoiceListenerStatus::Failed(format!(
+                                "voice listener exited with status {exit_code}"
+                            ));
+                        }
+                        Err(error) => {
+                            eprintln!("voice listener status update failed: {error}");
+                        }
+                    }
+                }
             });
         match spawned {
-            Ok(handle) => VoiceListenerLifecycle::Running {
+            Ok(handle) => Ok(VoiceListenerLifecycle::Running {
                 generation,
                 stop,
                 child_pid,
                 handle,
-            },
+            }),
             Err(error) => {
-                let mut status = self
-                    .voice_listener_status
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut status = try_lock_voice_listener_status(&self.voice_listener_status)?;
                 *status = voice_commands::VoiceListenerStatus::Failed(format!(
                     "failed to start voice listener: {error}"
                 ));
-                VoiceListenerLifecycle::Stopped {
+                Ok(VoiceListenerLifecycle::Stopped {
                     next_generation: generation + 1,
-                }
+                })
             }
         }
     }
 
     pub(crate) fn sync_agent_bridge(&mut self) {
+        let developer = match with_preferences(&self.preferences, |preferences| {
+            preferences.developer_mode()
+        }) {
+            Ok(developer) => developer,
+            Err(error) => {
+                self.status = error.to_string();
+                return;
+            }
+        };
         let socket_path = agent_bridge::socket_path_from_env().or_else(|| {
-            let developer = self
-                .preferences
-                .lock()
-                .map(|preferences| preferences.developer_mode())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().developer_mode());
             developer.then(|| {
                 std::env::temp_dir()
                     .join("prophesee-capture-agent")
@@ -2472,12 +2765,15 @@ impl CaptureWindow {
     pub(crate) fn spawn_bridge_pump(&mut self, cx: &mut Context<'_, Self>) {
         let queue = self.bridge_command_queue.clone();
         let subscription = self.supervisor.subscribe();
-        let last_voice_status = Some(
-            self.voice_listener_status
-                .lock()
-                .map(|status| status.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().clone()),
-        );
+        let last_voice_status =
+            match try_lock_voice_listener_status(&self.voice_listener_status) {
+                Ok(status) => Some(status.clone()),
+                Err(error) => {
+                    self.status = error.to_string();
+                    cx.notify();
+                    None
+                }
+            };
         let initial_needle_visibility =
             self.show_event_view && self.active_centre_panes().contains(CentrePaneKind::Needle);
         let needle_visibility =
@@ -2709,14 +3005,23 @@ impl CaptureWindow {
         self.idle_sleep_task = Some(cx.spawn(async move |this, cx| {
             let task = cx.update(|cx| cx.prevent_idle_sleep("Recording in progress"));
             let guard = task.await;
-            let _ = this.update(cx, |this, _| {
-                if let Ok(guard) = guard
-                    && this.command_state.recording_active() == Some(true)
-                {
-                    this.idle_sleep_guard = Some(guard);
+            if let Err(error) = this.update(cx, |this, cx| {
+                match guard {
+                    Ok(guard) if this.command_state.recording_active() == Some(true) => {
+                        this.idle_sleep_guard = Some(guard);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        this.status = format!(
+                            "Idle sleep could not be prevented during recording: {error:#}"
+                        );
+                    }
                 }
                 this.idle_sleep_task = None;
-            });
+                cx.notify();
+            }) {
+                report_detached_ui_update("idle sleep guard update", error);
+            }
         }));
     }
 
@@ -2739,7 +3044,13 @@ impl CaptureWindow {
             return Err(message);
         }
         let snapshot = self.supervisor.snapshot();
-        self.sync_command_service(&snapshot);
+        if let Err(error) = self.sync_command_service(&snapshot) {
+            let message = error.to_string();
+            self.command_state.reject_recording(&message);
+            self.status = message.clone();
+            cx.notify();
+            return Err(message);
+        }
         if !matches!(snapshot.phase, Phase::Running) || !self.command_state.recording_can_start() {
             let message = "Start the preview before recording.".to_owned();
             self.command_state.reject_recording(&message);
@@ -2747,11 +3058,16 @@ impl CaptureWindow {
             cx.notify();
             return Err(message);
         }
-        let prefs = self
-            .preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let prefs = match try_lock_preferences(&self.preferences) {
+            Ok(prefs) => prefs.clone(),
+            Err(error) => {
+                let message = error.to_string();
+                self.command_state.reject_recording(&message);
+                self.status = message.clone();
+                cx.notify();
+                return Err(message);
+            }
+        };
         let started_at = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(started_at) => started_at,
             Err(error) => {
@@ -2780,7 +3096,13 @@ impl CaptureWindow {
         let output_path = output.display().to_string();
         let outcome = match self.source_mode.session_source() {
             Source::Camera | Source::Synthetic => {
-                self.sync_bench_setup();
+                if let Err(error) = self.sync_bench_setup() {
+                    let message = error.to_string();
+                    self.command_state.reject_recording(&message);
+                    self.status = message.clone();
+                    cx.notify();
+                    return Err(message);
+                }
                 let requirements = prefs.hardware_requirements();
                 let bench = self.supervisor.bench_requirements();
                 let plan = RecordingPreparationPlan {
@@ -2814,7 +3136,13 @@ impl CaptureWindow {
                                 Ok("recording preparation started".into())
                             } else {
                                 let snapshot = self.supervisor.snapshot();
-                                self.sync_command_service(&snapshot);
+                                if let Err(error) = self.sync_command_service(&snapshot) {
+                                    let message = error.to_string();
+                                    self.command_state.reject_recording(&message);
+                                    self.status = message.clone();
+                                    cx.notify();
+                                    return Err(message);
+                                }
                                 self.command_state.complete_preparation_ready();
                                 if let Err(error) =
                                     self.command_state.request_recording_start(output_path)
@@ -2896,26 +3224,41 @@ impl CaptureWindow {
             cx.notify();
             return;
         }
-        let prefs = self
-            .preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let suggested = self
+        let prefs = match try_lock_preferences(&self.preferences) {
+            Ok(prefs) => prefs.clone(),
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        let suggested = match self
             .pending_recording_path
             .as_ref()
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| {
-                let started_at = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default();
-                recording_policy::session_stem(prefs.output_dir(), started_at)
-                    .with_extension("mcap")
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "recording.mcap".into())
-            });
+        {
+            Some(name) => name,
+            None => {
+                let started_at = match SystemTime::now().duration_since(UNIX_EPOCH) {
+                    Ok(started_at) => started_at,
+                    Err(error) => {
+                        self.status = format!(
+                            "Couldn't suggest a recording name because the system clock is invalid ({error}). Set the clock, then try again."
+                        );
+                        cx.notify();
+                        return;
+                    }
+                };
+                let stem =
+                    recording_policy::session_stem(prefs.output_dir(), started_at)
+                        .with_extension("mcap");
+                match stem.file_name() {
+                    Some(name) => name.to_string_lossy().into_owned(),
+                    None => "recording.mcap".into(),
+                }
+            }
+        };
         self.open_inline_name_edit(InlineNameTarget::NextRecording, suggested, window, cx);
     }
 
@@ -3030,11 +3373,13 @@ impl CaptureWindow {
                 }
             }
             InlineNameTarget::NextRecording => {
-                let prefs = self
-                    .preferences
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
+                let prefs = match try_lock_preferences(&self.preferences) {
+                    Ok(prefs) => prefs.clone(),
+                    Err(error) => {
+                        self.reject_inline_name(&input, error.to_string(), cx);
+                        return;
+                    }
+                };
                 let destination = match inline_name_edit::resolve_pending_destination(
                     prefs.output_dir(),
                     &typed,
@@ -3237,11 +3582,14 @@ impl CaptureWindow {
             cx.notify();
             return;
         }
-        let prefs = self
-            .preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let prefs = match try_lock_preferences(&self.preferences) {
+            Ok(prefs) => prefs.clone(),
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
         let started_at = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(started_at) => started_at,
             Err(error) => {
@@ -3355,13 +3703,15 @@ impl CaptureWindow {
             cx.background_executor()
                 .timer(remaining.max(Duration::from_millis(10)))
                 .await;
-            let _ = this.update(cx, |view, cx| {
+            if let Err(error) = this.update(cx, |view, cx| {
                 if view.supervisor.is_recording_preparation_active() {
-                    let _ = view.advance_recording_preparation(cx);
+                    view.advance_recording_preparation(cx);
                 } else {
                     view.advance_calibrated_recording(cx);
                 }
-            });
+            }) {
+                report_detached_ui_update("calibrated recording deadline update", error);
+            }
         }));
     }
 
@@ -3386,29 +3736,20 @@ impl CaptureWindow {
         }
     }
 
-    pub(crate) fn bench_setup_status(&self) -> Option<String> {
-        let (auto_setup_bench, requirements) = self
-            .preferences
-            .lock()
-            .map(|preferences| {
+    pub(crate) fn bench_setup_status(&self) -> Result<Option<String>, UiStateLockError> {
+        let (auto_setup_bench, requirements) =
+            with_preferences(&self.preferences, |preferences| {
                 (
                     preferences.auto_setup_bench(),
                     preferences.hardware_requirements(),
                 )
-            })
-            .unwrap_or_else(|poisoned| {
-                let preferences = poisoned.into_inner();
-                (
-                    preferences.auto_setup_bench(),
-                    preferences.hardware_requirements(),
-                )
-            });
+            })?;
         let bench = self.effective_bench_requirements();
         if !auto_setup_bench && !bench.active() {
-            return None;
+            return Ok(None);
         }
         if !bench.active() {
-            return Some("Bench instruments: wavegen off, scope off.".into());
+            return Ok(Some("Bench instruments: wavegen off, scope off.".into()));
         }
         let targets = bench.targets;
         let preset = requirements.bench.preset;
@@ -3423,11 +3764,11 @@ impl CaptureWindow {
         } else {
             "off".to_owned()
         };
-        Some(format!(
+        Ok(Some(format!(
             "Bench setup: wavegen {wavegen_text}, scope {scope_text}. Wavegen {}. Scope {}.",
             ensure_sentence_period(&preset.wavegen.summary()),
             ensure_sentence_period(&preset.scope.summary())
-        ))
+        )))
     }
 
     pub(crate) fn advance_recording_preparation(&mut self, cx: &mut Context<'_, Self>) -> bool {
@@ -3453,7 +3794,11 @@ impl CaptureWindow {
                     RecordingPreparationSnapshot::Idle => {
                         if let Some(destination) = prepared_destination {
                             let snapshot = self.supervisor.snapshot();
-                            self.sync_command_service(&snapshot);
+                            if let Err(error) = self.sync_command_service(&snapshot) {
+                                self.status = error.to_string();
+                                cx.notify();
+                                return true;
+                            }
                             self.command_state.complete_preparation_ready();
                             if let Err(error) =
                                 self.command_state.request_recording_start(destination)
@@ -3511,9 +3856,11 @@ impl CaptureWindow {
             .max(Duration::from_millis(10));
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(remaining).await;
-            let _ = this.update(cx, |view, cx| {
-                let _ = view.advance_recording_preparation(cx);
-            });
+            if let Err(error) = this.update(cx, |view, cx| {
+                view.advance_recording_preparation(cx);
+            }) {
+                report_detached_ui_update("recording preparation deadline update", error);
+            }
         });
         self.recording_preparation_deadline = Some(RecordingPreparationDeadline {
             target: deadline,
@@ -3555,7 +3902,11 @@ impl CaptureWindow {
 
     pub(crate) fn stop_recording(&mut self, cx: &mut Context<'_, Self>) {
         let snapshot = self.supervisor.snapshot();
-        self.sync_command_service(&snapshot);
+        if let Err(error) = self.sync_command_service(&snapshot) {
+            self.status = error.to_string();
+            cx.notify();
+            return;
+        }
         if self.command_state.recording_phase()
             != Some(capture_protocol::wire::RecordingPhase::Recording)
             || self.command_state.recording_pending()
@@ -3751,7 +4102,11 @@ impl CaptureWindow {
             return;
         }
         let paths = paths.paths().to_vec();
-        self.status = if paths.len() == 1 && replay_selection::is_raw_evt3(&paths[0]) {
+        let is_raw_evt3 = match paths.as_slice() {
+            [path] => replay_selection::is_raw_evt3(path),
+            _ => false,
+        };
+        self.status = if is_raw_evt3 {
             "Opening raw EVT3 recording…".into()
         } else {
             "Opening the recording…".into()
@@ -3809,9 +4164,11 @@ impl CaptureWindow {
                 .background_executor()
                 .spawn(async move { operation() })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            if let Err(error) = this.update(cx, |this, cx| {
                 this.finish_replay_selection(generation, result, cx)
-            });
+            }) {
+                report_detached_ui_update("replay selection update", error);
+            }
         })
         .detach();
     }
@@ -3837,13 +4194,14 @@ impl CaptureWindow {
         cx.spawn(async move |this, cx| {
             let selection = selected.await;
             if let Ok(Ok(Some(paths))) = &selection
-                && paths.len() == 1
-                && replay_selection::is_raw_evt3(&paths[0])
-            {
-                let _ = this.update(cx, |this, cx| {
+                && let [path] = paths.as_slice()
+                && replay_selection::is_raw_evt3(path)
+                && let Err(error) = this.update(cx, |this, cx| {
                     this.status = "Opening raw EVT3 recording…".into();
                     cx.notify();
-                });
+                })
+            {
+                report_detached_ui_update("raw EVT3 opening status update", error);
             }
             let result = cx
                 .background_executor()
@@ -3851,13 +4209,15 @@ impl CaptureWindow {
                     match selection {
                         Ok(Ok(paths)) => Ok(replay_selection::classify_prompt_selection(paths)),
                         Ok(Err(error)) => Err(error.to_string()),
-                        Err(_) => Err("The file picker closed.".to_owned()),
+                        Err(error) => Err(format!("The file picker closed: {error}")),
                     }
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            if let Err(error) = this.update(cx, |this, cx| {
                 this.finish_replay_selection(generation, result, cx)
-            });
+            }) {
+                report_detached_ui_update("open recording selection update", error);
+            }
         })
         .detach();
         cx.notify();
@@ -3931,12 +4291,11 @@ impl CaptureWindow {
         }
     }
 
-    pub(crate) fn sync_command_service(&mut self, snapshot: &Snapshot) {
-        let preferences = self
-            .preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+    pub(crate) fn sync_command_service(
+        &mut self,
+        snapshot: &Snapshot,
+    ) -> Result<(), UiStateLockError> {
+        let preferences = try_lock_preferences(&self.preferences)?.clone();
         self.command_state.sync_preferences(&preferences);
         let source = snapshot
             .source
@@ -3959,23 +4318,30 @@ impl CaptureWindow {
             .observe_destination(destination.map(|path| path.display().to_string()));
         self.command_state
             .observe_recording_preparation(&self.supervisor.recording_preparation());
+        Ok(())
     }
 
     pub(crate) fn sync_replay_panel(&mut self, snapshot: &Snapshot, cx: &mut Context<'_, Self>) {
-        self.sync_command_service(snapshot);
-        let (export_directory, playback_shortcuts, developer_mode) = match self.preferences.lock() {
-            Ok(settings) => (
-                settings.output_dir().to_path_buf(),
-                settings.playback_shortcuts().clone(),
-                settings.developer_mode(),
-            ),
-            Err(_) => {
-                self.status =
-                    "Settings are unavailable. Replay export destination cannot be updated.".into();
-                cx.notify();
-                return;
-            }
-        };
+        if let Err(error) = self.sync_command_service(snapshot) {
+            self.status = error.to_string();
+            cx.notify();
+            return;
+        }
+        let (export_directory, playback_shortcuts, developer_mode) =
+            match try_lock_preferences(&self.preferences) {
+                Ok(settings) => (
+                    settings.output_dir().to_path_buf(),
+                    settings.playback_shortcuts().clone(),
+                    settings.developer_mode(),
+                ),
+                Err(error) => {
+                    self.status = format!(
+                        "Replay export destination cannot be updated: {error}"
+                    );
+                    cx.notify();
+                    return;
+                }
+            };
         let session_source = self.source_mode.session_source();
         let host = replay_analysis_ui::ReplayHostContext {
             source: session_source,
@@ -4189,11 +4555,14 @@ impl CaptureWindow {
                 return;
             }
         };
-        let prefs = self
-            .preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let prefs = match try_lock_preferences(&self.preferences) {
+            Ok(prefs) => prefs.clone(),
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
         let output = if source != Source::Replay {
             recording_policy::session_stem(prefs.output_dir(), stamp).with_extension("mcap")
         } else {
@@ -4452,7 +4821,9 @@ mod tests {
             &mut pump,
             |_| {
                 requests += 1;
-                Err("Apply Scope Settings first.".to_owned())
+                Err(crate::needle_model::LvdtRequestError::rejected(
+                    "Apply Scope Settings first.",
+                ))
             },
         ));
         assert_eq!(requests, 1);
@@ -4538,7 +4909,7 @@ mod tests {
         let subscription = supervisor.subscribe();
         assert!(subscription.wait_timeout(Duration::ZERO));
         let before = supervisor.bench_state();
-        let _ = cached_bench_state(&supervisor);
+        drop(cached_bench_state(&supervisor));
         assert!(!subscription.wait_timeout(Duration::ZERO));
         assert!(supervisor.pending_bench_setup_present_for_test());
         assert_eq!(
@@ -4564,7 +4935,7 @@ mod tests {
     }
 
     #[test]
-    fn with_preferences_recovers_poisoned_settings_instead_of_defaulting() {
+    fn with_preferences_reports_poisoned_settings_and_preserves_valid_values() {
         use crate::playback_shortcuts::{PlaybackAction, PlaybackShortcuts};
         use crate::settings::{Settings, SettingsChanges};
 
@@ -4572,39 +4943,40 @@ mod tests {
         let mut shortcuts = PlaybackShortcuts::default();
         shortcuts
             .set_bindings(PlaybackAction::TogglePlayback, vec!["p".into()])
-            .unwrap();
+            .expect("valid playback shortcut");
         let changed = Settings::default()
             .changed(SettingsChanges {
                 playback_shortcuts: Some(shortcuts.clone()),
                 default_centre_view: Some(crate::CentreView::Needle),
                 ..Default::default()
             })
-            .unwrap();
-        *preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = changed;
-        let poison_preferences = std::sync::Arc::clone(&preferences);
-        assert!(
-            std::thread::spawn(move || {
-                let _guard = poison_preferences
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                panic!("poison preferences");
-            })
-            .join()
-            .is_err()
-        );
-        assert!(preferences.is_poisoned());
+            .expect("changed settings");
+        *preferences.lock().expect("lock preferences") = changed;
         let (actual_shortcuts, centre) = crate::with_preferences(&preferences, |settings| {
             (
                 settings.playback_shortcuts().clone(),
                 settings.default_centre_view(),
             )
-        });
+        })
+        .expect("valid preferences");
         assert_eq!(
             actual_shortcuts.bindings(PlaybackAction::TogglePlayback),
             &["p".to_owned()]
         );
         assert_eq!(centre, crate::CentreView::Needle);
+        let poison_preferences = std::sync::Arc::clone(&preferences);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = poison_preferences.lock().expect("lock preferences");
+            std::panic::resume_unwind(Box::new("poison preferences"));
+        });
+        assert!(matches!(
+            poisoned.join(),
+            Err(payload) if payload.downcast_ref::<&str>() == Some(&"poison preferences")
+        ));
+        assert!(preferences.is_poisoned());
+        assert_eq!(
+            crate::with_preferences(&preferences, Settings::default_centre_view),
+            Err(crate::UiStateLockError::PreferencesPoisoned)
+        );
     }
 }

@@ -104,12 +104,12 @@ impl StateFocus {
 }
 
 struct FieldInputs {
-    entries: [FieldInput; Field::COUNT],
+    entries: [Option<FieldInput>; Field::COUNT],
 }
 
 impl FieldInputs {
-    fn get(&self, field: Field) -> &FieldInput {
-        &self.entries[field.index()]
+    fn get(&self, field: Field) -> Option<&FieldInput> {
+        self.entries.get(field.index()).and_then(Option::as_ref)
     }
 }
 
@@ -182,19 +182,20 @@ impl RecordingContextWindow {
                 let next_locked = snapshot.recording_context_locked;
                 let lock_changed = next_locked != locked;
                 locked = next_locked;
-                if this
-                    .update_in(cx, |view, window, cx| {
-                        view.apply_locked(next_locked, cx);
-                        view.sync_edit_state(window, cx);
-                        if lock_changed {
-                            cx.defer_in(window, |view, window, cx| {
-                                window.focus(&view.focus, cx);
-                            });
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
+                if let Err(error) = this.update_in(cx, |view, window, cx| {
+                    view.apply_locked(next_locked, cx);
+                    view.sync_edit_state(window, cx);
+                    if lock_changed {
+                        cx.defer_in(window, |view, window, cx| {
+                            window.focus(&view.focus, cx);
+                        });
+                    }
+                    cx.notify();
+                }) {
+                    crate::shell::report_detached_ui_update(
+                        "recording context lock update",
+                        error,
+                    );
                     break;
                 }
                 if crate::runtime_probe::enabled() {
@@ -296,16 +297,19 @@ impl RecordingContextWindow {
             }),
         ];
         let fields = FieldInputs {
-            entries: std::array::from_fn(|index| {
-                let field = Field::ALL[index];
-                Self::build_field_input(
+            entries: Field::ALL.map(|field| {
+                let initial_text = match draft.value(field) {
+                    Some(value) => value.text.clone(),
+                    None => String::new(),
+                };
+                Some(Self::build_field_input(
                     field,
-                    draft.value(field).text.clone(),
+                    initial_text,
                     window,
                     cx,
                     &scroll,
                     &mut observers,
-                )
+                ))
             }),
         };
         let choice_focus = ChoiceFocus {
@@ -342,7 +346,7 @@ impl RecordingContextWindow {
         }
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| {
+            match weak.update(cx, |this, cx| {
                 if !this.draft_differs(cx) {
                     return true;
                 }
@@ -353,8 +357,10 @@ impl RecordingContextWindow {
                 window.focus(&this.keep_editing_focus, cx);
                 cx.notify();
                 false
-            })
-            .unwrap_or(true)
+            }) {
+                Ok(should_close) => should_close,
+                Err(_) => true,
+            }
         });
         Self {
             mode,
@@ -427,9 +433,11 @@ impl RecordingContextWindow {
 
     fn apply_locked(&mut self, locked: bool, cx: &mut Context<'_, Self>) {
         for field in Field::ALL {
-            self.fields.get(field).input.update(cx, |input, cx| {
-                input.set_read_only(locked, cx);
-            });
+            if let Some(entry) = self.fields.get(field) {
+                entry.input.update(cx, |input, cx| {
+                    input.set_read_only(locked, cx);
+                });
+            }
         }
     }
 
@@ -443,7 +451,9 @@ impl RecordingContextWindow {
 
     fn reveal_focused_field(&self, window: &Window, cx: &App) {
         for field in Field::ALL {
-            let input = self.fields.get(field);
+            let Some(input) = self.fields.get(field) else {
+                continue;
+            };
             if input.input.focus_handle(cx).is_focused(window)
                 || input
                     .unit_focus
@@ -481,7 +491,11 @@ impl RecordingContextWindow {
     fn collect_draft(&self, cx: &App) -> ContextDraft {
         let mut draft = self.draft.clone();
         for field in Field::ALL {
-            draft.value_mut(field).text = self.fields.get(field).input.read(cx).text().to_string();
+            if let (Some(value), Some(entry)) =
+                (draft.value_mut(field), self.fields.get(field))
+            {
+                value.text = entry.input.read(cx).text().to_string();
+            }
         }
         draft
     }
@@ -504,11 +518,18 @@ impl RecordingContextWindow {
             return;
         }
         if let Some(field) = Field::ALL.into_iter().find(|field| {
-            self.draft.value(*field).state == ValueState::Supplied
-                && self.fields.get(*field).input.read(cx).is_composing()
+            self.draft
+                .value(*field)
+                .is_some_and(|value| value.state == ValueState::Supplied)
+                && self
+                    .fields
+                    .get(*field)
+                    .is_some_and(|entry| entry.input.read(cx).is_composing())
         }) {
             self.message = "Finish composing the current text, then choose Save Context.".into();
-            window.focus(&self.fields.get(field).input.focus_handle(cx), cx);
+            if let Some(entry) = self.fields.get(field) {
+                window.focus(&entry.input.focus_handle(cx), cx);
+            }
             cx.notify();
             return;
         }
@@ -534,24 +555,30 @@ impl RecordingContextWindow {
                         .iter()
                         .find(|issue| issue.field == field)
                         .map(|issue| issue.message.clone());
-                    self.fields
-                        .get(field)
-                        .input
-                        .update(cx, |input, cx| input.set_error(error, cx));
+                    if let Some(entry) = self.fields.get(field) {
+                        entry
+                            .input
+                            .update(cx, |input, cx| input.set_error(error, cx));
+                    }
                 }
                 if let Some(issue) = self.issues.first() {
                     let field = issue.field;
                     self.expanded = Some(field);
                     scroll_to_anchor(&self.scroll, Anchor::Field(field));
-                    let handle = if self.draft.value(field).state == ValueState::Supplied {
-                        self.fields.get(field).input.focus_handle(cx)
-                    } else {
-                        self.fields
-                            .get(field)
-                            .state_focus
-                            .handle(ValueState::Supplied)
-                    };
-                    window.focus(&handle, cx);
+                    let handle = self.fields.get(field).map(|entry| {
+                        if self
+                            .draft
+                            .value(field)
+                            .is_some_and(|value| value.state == ValueState::Supplied)
+                        {
+                            entry.input.focus_handle(cx)
+                        } else {
+                            entry.state_focus.handle(ValueState::Supplied)
+                        }
+                    });
+                    if let Some(handle) = handle {
+                        window.focus(&handle, cx);
+                    }
                 }
             }
         }
@@ -565,19 +592,26 @@ impl RecordingContextWindow {
         }
         if self.expanded == Some(field) {
             self.expanded = None;
-            window.focus(&self.fields.get(field).toggle_focus, cx);
+            if let Some(entry) = self.fields.get(field) {
+                window.focus(&entry.toggle_focus, cx);
+            }
         } else {
             self.expanded = Some(field);
             self.issues.retain(|issue| issue.field != field);
-            let handle = if self.draft.value(field).state == ValueState::Supplied {
-                self.fields.get(field).input.focus_handle(cx)
-            } else {
-                self.fields
-                    .get(field)
-                    .state_focus
-                    .handle(ValueState::Unknown)
-            };
-            window.focus(&handle, cx);
+            let handle = self.fields.get(field).map(|entry| {
+                if self
+                    .draft
+                    .value(field)
+                    .is_some_and(|value| value.state == ValueState::Supplied)
+                {
+                    entry.input.focus_handle(cx)
+                } else {
+                    entry.state_focus.handle(ValueState::Unknown)
+                }
+            });
+            if let Some(handle) = handle {
+                window.focus(&handle, cx);
+            }
         }
         cx.notify();
     }
@@ -593,14 +627,17 @@ impl RecordingContextWindow {
             return;
         }
         self.expanded = Some(field);
-        self.draft.value_mut(field).state = state;
+        if let Some(value) = self.draft.value_mut(field) {
+            value.state = state;
+        }
         self.issues.retain(|issue| issue.field != field);
-        self.fields
-            .get(field)
-            .input
-            .update(cx, |input, cx| input.set_error(None, cx));
-        if state == ValueState::Supplied {
-            window.focus(&self.fields.get(field).input.focus_handle(cx), cx);
+        if let Some(entry) = self.fields.get(field) {
+            entry
+                .input
+                .update(cx, |input, cx| input.set_error(None, cx));
+            if state == ValueState::Supplied {
+                window.focus(&entry.input.focus_handle(cx), cx);
+            }
         }
         self.sync_edit_state(window, cx);
         cx.notify();
@@ -612,8 +649,17 @@ impl RecordingContextWindow {
         palette: Palette,
         cx: &Context<'_, Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let value = self.draft.value(field);
-        let inputs = self.fields.get(field);
+        let field_id = format!("context-field-{}", field.key());
+        let (Some(value), Some(inputs)) = (self.draft.value(field), self.fields.get(field)) else {
+            return design_controls::named_pane(
+                field_id,
+                field.label(),
+                format!("{} is unavailable.", field.label()),
+                palette,
+            )
+            .child(label(field.label(), palette))
+            .child(caption("This context field is unavailable.", palette));
+        };
         let expanded = self.expanded == Some(field);
         let (summary, reason) = draft_value_display(field, value);
         let state_line = match (&reason, value.state) {
@@ -623,7 +669,6 @@ impl RecordingContextWindow {
             (Some(reason), _) => format!("{}. {reason}", value.state.label()),
             (None, _) => format!("{}: {summary}", value.state.label()),
         };
-        let field_id = format!("context-field-{}", field.key());
         let mut card = design_controls::named_pane(
             field_id.clone(),
             field_id,
@@ -714,37 +759,47 @@ impl RecordingContextWindow {
                                     "Unit:"
                                 }),
                         )
-                        .children(field.units().iter().copied().enumerate().map(
-                            |(unit_index, unit)| {
-                                bind_control_activation(
-                                    choice_button_element(
-                                        format!("context-{}-unit-{unit_index}", field.key()),
-                                        unit_label(unit),
-                                        value.unit == unit,
-                                        palette,
+                        .children(
+                            field
+                                .units()
+                                .iter()
+                                .copied()
+                                .zip(inputs.unit_focus.iter())
+                                .enumerate()
+                                .map(|(unit_index, (unit, focus))| {
+                                    bind_control_activation(
+                                        choice_button_element(
+                                            format!("context-{}-unit-{unit_index}", field.key()),
+                                            unit_label(unit),
+                                            value.unit == unit,
+                                            palette,
+                                        )
+                                        .track_focus(focus)
+                                        .aria_label(format!(
+                                            "{} unit: {}",
+                                            field.label(),
+                                            unit_label(unit)
+                                        ))
+                                        .aria_description(format!(
+                                            "Selects {} as the unit for {}.",
+                                            unit_label(unit),
+                                            field.label()
+                                        )),
+                                        true,
+                                        cx.listener(move |this, _, window, cx| {
+                                            if !this.locked() {
+                                                if let Some(value) =
+                                                    this.draft.value_mut(field)
+                                                {
+                                                    value.unit = unit;
+                                                }
+                                                this.sync_edit_state(window, cx);
+                                                cx.notify();
+                                            }
+                                        }),
                                     )
-                                    .track_focus(&inputs.unit_focus[unit_index])
-                                    .aria_label(format!(
-                                        "{} unit: {}",
-                                        field.label(),
-                                        unit_label(unit)
-                                    ))
-                                    .aria_description(format!(
-                                        "Selects {} as the unit for {}.",
-                                        unit_label(unit),
-                                        field.label()
-                                    )),
-                                    true,
-                                    cx.listener(move |this, _, window, cx| {
-                                        if !this.locked() {
-                                            this.draft.value_mut(field).unit = unit;
-                                            this.sync_edit_state(window, cx);
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                            },
-                        )),
+                                }),
+                        ),
                 );
             }
         }
@@ -888,13 +943,14 @@ impl RecordingContextWindow {
                         "Research intent is an operator declaration. It does not qualify the trial.",
                         INTENT_CHOICES
                             .into_iter()
+                            .zip(self.choice_focus.intent.iter().cloned())
                             .enumerate()
-                            .map(|(index, value)| {
+                            .map(|(index, (value, focus))| {
                                 (
                                     format!("context-intent-{index}"),
                                     intent_label(value),
                                     self.draft.intent == value,
-                                    self.choice_focus.intent[index].clone(),
+                                    focus,
                                     ChoiceAction::Intent(value),
                                 )
                             })
@@ -910,13 +966,14 @@ impl RecordingContextWindow {
                         "Declare how the sample is loaded, or mark it Unknown or Not applicable.",
                         LOADING_CHOICES
                             .into_iter()
+                            .zip(self.choice_focus.loading.iter().cloned())
                             .enumerate()
-                            .map(|(index, value)| {
+                            .map(|(index, (value, focus))| {
                                 (
                                     format!("context-loading-{index}"),
                                     loading_label(value),
                                     self.draft.loading == value,
-                                    self.choice_focus.loading[index].clone(),
+                                    focus,
                                     ChoiceAction::Loading(value),
                                 )
                             })
@@ -932,13 +989,14 @@ impl RecordingContextWindow {
                         "Operator-declared calibration requires a calibration reference below.",
                         CALIBRATION_CHOICES
                             .into_iter()
+                            .zip(self.choice_focus.calibration.iter().cloned())
                             .enumerate()
-                            .map(|(index, value)| {
+                            .map(|(index, (value, focus))| {
                                 (
                                     format!("context-calibration-{index}"),
                                     calibration_label(value),
                                     self.draft.calibration == value,
-                                    self.choice_focus.calibration[index].clone(),
+                                    focus,
                                     ChoiceAction::Calibration(value),
                                 )
                             })
@@ -1731,7 +1789,7 @@ mod tests {
 
     fn keys(cx: &mut gpui::VisualTestContext, keys: &'static str) {
         for key in keys.split_whitespace() {
-            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            let keystroke = gpui::Keystroke::parse(key).expect("valid keystroke fixture");
             cx.simulate_event(gpui::KeyDownEvent {
                 keystroke: keystroke.clone(),
                 is_held: false,
@@ -1750,7 +1808,7 @@ mod tests {
         cx.update(|window, app| window.draw(app).clear(app));
         let bounds = cx
             .debug_bounds(id)
-            .unwrap_or_else(|| panic!("missing control {id}"));
+            .expect("missing control");
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         cx.update(|window, app| window.draw(app).clear(app));
     }
@@ -1821,8 +1879,8 @@ mod tests {
                     )
                 })
                 .join()
-                .unwrap()
-                .unwrap()
+                .expect("inspection thread joined")
+                .expect("recording provenance inspection")
         })
     }
 
@@ -1836,7 +1894,7 @@ mod tests {
 
         cx.executor().allow_parking();
         cx.update(crate::context_text_input::init);
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().expect("temporary directory");
         let recording_path = directory.path().join("context-ui-synthetic-試料.mcap");
         let supervisor = Supervisor::new();
         let subscription = supervisor.subscribe();
@@ -1850,7 +1908,7 @@ mod tests {
                 },
                 Some(Source::Synthetic),
             )
-            .unwrap();
+            .expect("start synthetic replay worker");
         wait_for_snapshot(&supervisor, &subscription, "source_ready", |snapshot| {
             snapshot.phase == Phase::Running
                 && snapshot.source == Some(Source::Synthetic)
@@ -1882,6 +1940,7 @@ mod tests {
             view.update(app, |view, cx| {
                 view.fields
                     .get(Field::Text(TextField::SkinSample))
+                    .expect("skin sample field")
                     .input
                     .update(cx, |input, cx| {
                         gpui::EntityInputHandler::replace_and_mark_text_in_range(
@@ -1907,6 +1966,7 @@ mod tests {
             view.update(app, |view, cx| {
                 view.fields
                     .get(Field::Text(TextField::SkinSample))
+                    .expect("skin sample field")
                     .input
                     .update(cx, |input, cx| {
                         gpui::EntityInputHandler::replace_text_in_range(
@@ -1928,7 +1988,12 @@ mod tests {
         window_cx.simulate_input("bad-number");
         keys(window_cx, "cmd-enter");
         assert_eq!(
-            view.read_with(window_cx, |view, _| view.issues[0].field),
+            view.read_with(window_cx, |view, _| {
+                view.issues
+                    .first()
+                    .expect("validation issue")
+                    .field
+            }),
             Field::Quantity(QuantityField::ContactForce)
         );
         assert_eq!(
@@ -1962,7 +2027,7 @@ mod tests {
         window_cx.simulate_input("next synthetic fixture Ω");
         supervisor
             .start_recording(recording_path.to_string_lossy().into_owned(), 50)
-            .unwrap();
+            .expect("start recording fixture");
         let recording = wait_for_snapshot(
             &supervisor,
             &subscription,
@@ -1974,10 +2039,14 @@ mod tests {
             },
         )
         .await;
-        let prior_events = recording.diagnostics.unwrap().acquisition.total_events;
+        let prior_events = recording
+            .diagnostics
+            .expect("recording diagnostics fixture")
+            .acquisition
+            .total_events;
         supervisor
             .command(UiCommand::ResumePreview, String::new(), 50)
-            .unwrap();
+            .expect("resume preview fixture");
         wait_for_snapshot(
             &supervisor,
             &subscription,
@@ -1992,7 +2061,7 @@ mod tests {
         .await;
         supervisor
             .command(UiCommand::ResumePreview, String::new(), 50)
-            .unwrap();
+            .expect("release synthetic batch fixture");
         wait_for_snapshot(
             &supervisor,
             &subscription,
@@ -2024,6 +2093,7 @@ mod tests {
             view.read_with(window_cx, |view, app| view
                 .fields
                 .get(Field::Text(TextField::SkinSample))
+                .expect("skin sample field")
                 .input
                 .read(app)
                 .text()
@@ -2032,7 +2102,7 @@ mod tests {
         );
         supervisor
             .command(UiCommand::StopRecording, String::new(), 50)
-            .unwrap();
+            .expect("stop recording fixture");
         let finalized = wait_for_snapshot(
             &supervisor,
             &subscription,
@@ -2050,10 +2120,10 @@ mod tests {
         assert!(finalized.frame.is_some());
         let recorded_events = finalized
             .diagnostics
-            .unwrap()
+            .expect("finalized diagnostics fixture")
             .recording
             .events_written
-            .unwrap();
+            .expect("recorded events count");
         window_cx.run_until_parked();
         window_cx.update(|window, app| window.draw(app).clear(app));
         click(window_cx, "context-save");
@@ -2068,7 +2138,9 @@ mod tests {
         })
         .await;
 
-        let original_hash = Sha256::digest(std::fs::read(&recording_path).unwrap());
+        let original_hash = Sha256::digest(
+            std::fs::read(&recording_path).expect("recorded fixture remains readable"),
+        );
         let original_hash_hex = original_hash
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -2088,13 +2160,25 @@ mod tests {
             );
         }
         click(inspector_cx, "context-copy-path");
-        let copied_path =
-            inspector_cx.update(|_, app| app.read_from_clipboard().unwrap().text().unwrap());
+        let copied_path = inspector_cx.update(|_, app| {
+            app.read_from_clipboard()
+                .expect("clipboard path fixture")
+                .text()
+                .expect("clipboard text fixture")
+        });
         assert_eq!(copied_path, inspected_path);
         click(inspector_cx, "context-copy");
-        let copied =
-            inspector_cx.update(|_, app| app.read_from_clipboard().unwrap().text().unwrap());
-        assert!(copied.contains(recording_path.to_str().unwrap()));
+        let copied = inspector_cx.update(|_, app| {
+            app.read_from_clipboard()
+                .expect("clipboard evidence fixture")
+                .text()
+                .expect("clipboard evidence text")
+        });
+        assert!(copied.contains(
+            recording_path
+                .to_str()
+                .expect("recording path is UTF-8")
+        ));
         assert!(copied.contains("試料 🧪"));
         assert!(copied.contains("12.5 Raw counts"));
         assert!(!copied.contains("next synthetic fixture"));
@@ -2102,7 +2186,9 @@ mod tests {
         assert!(inspector.read_with(inspector_cx, |view, _| view.locked()));
         assert!(inspector_cx.debug_bounds("context-save").is_none());
         assert_eq!(
-            Sha256::digest(std::fs::read(&recording_path).unwrap()),
+            Sha256::digest(
+                std::fs::read(&recording_path).expect("recorded fixture remains readable")
+            ),
             original_hash
         );
         println!(
@@ -2158,7 +2244,12 @@ mod tests {
         });
         keys(window_cx, "enter");
         assert_eq!(
-            view.read_with(window_cx, |view, _| view.issues[0].field),
+            view.read_with(window_cx, |view, _| {
+                view.issues
+                    .first()
+                    .expect("validation issue")
+                    .field
+            }),
             Field::Quantity(QuantityField::ContactForce)
         );
 
@@ -2168,6 +2259,7 @@ mod tests {
                     &view
                         .fields
                         .get(Field::Quantity(QuantityField::ContactForce))
+                        .expect("contact force field")
                         .state_focus
                         .not_applicable,
                     cx,
@@ -2179,6 +2271,7 @@ mod tests {
             view.read_with(window_cx, |view, _| view
                 .draft
                 .value(Field::Quantity(QuantityField::ContactForce))
+                .expect("contact force draft")
                 .state),
             ValueState::NotApplicable
         );
@@ -2193,7 +2286,13 @@ mod tests {
 
         window_cx.update(|window, app| {
             view.update(app, |view, cx| {
-                window.focus(&view.choice_focus.loading[3], cx)
+                window.focus(
+                    view.choice_focus
+                        .loading
+                        .get(3)
+                        .expect("loading choice focus"),
+                    cx,
+                )
             });
         });
         keys(window_cx, "enter");
@@ -2247,7 +2346,9 @@ mod tests {
             skin_sample: ContextValue::Known("saved sample".into()),
             ..Default::default()
         };
-        supervisor.update_recording_context(saved.clone()).unwrap();
+        supervisor
+            .update_recording_context(saved.clone())
+            .expect("save recorded context fixture");
         let worker = supervisor.clone();
         let (view, window_cx) =
             cx.add_window_view(move |window, cx| RecordingContextWindow::new(worker, window, cx));
@@ -2271,6 +2372,7 @@ mod tests {
             view.read_with(window_cx, |view, cx| view
                 .fields
                 .get(Field::Text(TextField::SkinSample))
+                .expect("skin sample field")
                 .input
                 .read(cx)
                 .text()
@@ -2320,13 +2422,21 @@ mod tests {
         keys(window_cx, "pagedown");
         assert!(view.read_with(window_cx, |view, _| view.scroll.offset().y < px(0.)));
         click(window_cx, "context-copy-path");
-        let copied_path =
-            window_cx.update(|_, app| app.read_from_clipboard().unwrap().text().unwrap());
+        let copied_path = window_cx.update(|_, app| {
+            app.read_from_clipboard()
+                .expect("clipboard path fixture")
+                .text()
+                .expect("clipboard path text")
+        });
         assert_eq!(copied_path, path.display().to_string());
         click(window_cx, "context-copy");
-        let clipboard =
-            window_cx.update(|_, app| app.read_from_clipboard().unwrap().text().unwrap());
-        assert!(clipboard.contains(path.to_str().unwrap()));
+        let clipboard = window_cx.update(|_, app| {
+            app.read_from_clipboard()
+                .expect("clipboard evidence fixture")
+                .text()
+                .expect("clipboard evidence text")
+        });
+        assert!(clipboard.contains(path.to_str().expect("inspection path is UTF-8")));
         assert!(clipboard.contains("recorded sample"));
         assert!(clipboard.contains("not scientific validation"));
         assert!(clipboard.contains("128 events and 16 trigger edges"));

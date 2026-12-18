@@ -4,6 +4,21 @@ use crate::*;
 
 pub(crate) const USB_TOPOLOGY_COALESCE_DELAY: Duration = Duration::from_millis(25);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HardwareReconcileError {
+    PiezoReconnect { detail: String },
+}
+
+impl std::fmt::Display for HardwareReconcileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PiezoReconnect { detail } => formatter.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for HardwareReconcileError {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HardwareReconcileTrigger {
     Startup,
@@ -128,7 +143,7 @@ impl CaptureWindow {
         &mut self,
         trigger: HardwareReconcileTrigger,
         cx: &mut Context<'_, Self>,
-    ) -> Option<Result<(), String>> {
+    ) -> Option<Result<(), HardwareReconcileError>> {
         if self.close_state.borrow().blocks_actions() {
             return None;
         }
@@ -157,12 +172,20 @@ impl CaptureWindow {
             PiezoReconcilePlan::None => None,
             PiezoReconcilePlan::IfCameraRunning => {
                 if state.camera_worker_active {
-                    Some(self.supervisor.reconnect_piezo())
+                    Some(
+                        self.supervisor
+                            .reconnect_piezo()
+                            .map_err(|detail| HardwareReconcileError::PiezoReconnect { detail }),
+                    )
                 } else {
                     None
                 }
             }
-            PiezoReconcilePlan::Force => Some(self.supervisor.reconnect_piezo()),
+            PiezoReconcilePlan::Force => Some(
+                self.supervisor
+                    .reconnect_piezo()
+                    .map_err(|detail| HardwareReconcileError::PiezoReconnect { detail }),
+            ),
         };
         match plan.camera {
             CameraReconcilePlan::None => {}
@@ -213,8 +236,9 @@ impl CaptureWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        BenchReconcilePlan, CameraReconcilePlan, HardwareReconcilePlan, HardwareReconcileState,
-        HardwareReconcileTrigger, PiezoReconcilePlan, hardware_reconcile_plan,
+        BenchReconcilePlan, CameraReconcilePlan, HardwareReconcileError, HardwareReconcilePlan,
+        HardwareReconcileState, HardwareReconcileTrigger, PiezoReconcilePlan,
+        hardware_reconcile_plan,
     };
 
     fn state(camera_worker_active: bool, bench_targets_active: bool) -> HardwareReconcileState {
@@ -324,5 +348,19 @@ mod tests {
                 camera: CameraReconcilePlan::None,
             }
         );
+    }
+
+    #[test]
+    fn piezo_reconcile_errors_preserve_their_operational_detail() {
+        let error = HardwareReconcileError::PiezoReconnect {
+            detail: "USB device unavailable".to_owned(),
+        };
+        assert!(matches!(
+            &error,
+            HardwareReconcileError::PiezoReconnect { detail }
+                if detail == "USB device unavailable"
+        ));
+        assert_eq!(error.to_string(), "USB device unavailable");
+        assert!(std::error::Error::source(&error).is_none());
     }
 }

@@ -167,12 +167,18 @@ impl CalibrationPanelModel {
     ) -> Self {
         let channel_label = channel.label();
         let has_calibration = calibration.is_some();
-        let status_label = if has_calibration {
+        let (positions, separation_error) = match direction.positions_mm(separation_mm) {
+            Ok(positions) => (positions, None),
+            Err(error) => ((0.0, 0.0), Some(error)),
+        };
+        let status_label = if separation_error.is_some() {
+            "Invalid separation"
+        } else if has_calibration {
             "Calibrated"
         } else {
             "Uncalibrated"
         };
-        let status_tone = if has_calibration {
+        let status_tone = if has_calibration && separation_error.is_none() {
             CalibrationTone::Success
         } else {
             CalibrationTone::Warning
@@ -186,12 +192,15 @@ impl CalibrationPanelModel {
             _ => false,
         };
         let candidate_dirty = candidate.is_some() && !saved_matches_candidate;
-        let summary_text = match calibration {
-            Some(calibration) => format!(
-                "Zero {:.6} V · {:.6} V/mm",
-                calibration.zero_voltage_v, calibration.volts_per_mm
-            ),
-            None => format!("Locked · drag A and B onto live {channel_label}"),
+        let summary_text = match separation_error {
+            Some(error) => error.to_string(),
+            None => match calibration {
+                Some(calibration) => format!(
+                    "Zero {:.6} V · {:.6} V/mm",
+                    calibration.zero_voltage_v, calibration.volts_per_mm
+                ),
+                None => format!("Locked · drag A and B onto live {channel_label}"),
+            },
         };
         let candidate_text = match candidate {
             Some(candidate) if candidate_dirty => format!(
@@ -208,7 +217,6 @@ impl CalibrationPanelModel {
             (Some(mean), None) => format!("Live {channel_label} {:.6} V", mean),
             (None, _) => format!("No live {channel_label} reading"),
         };
-        let positions = direction.positions_mm(separation_mm).unwrap_or((0.0, 0.0));
         let point_a_position_mm = point_a.map_or(positions.0, |point| point.position_mm);
         let point_b_position_mm = point_b.map_or(positions.1, |point| point.position_mm);
         let point_a_text = match point_a {
@@ -341,7 +349,10 @@ impl LvdtTrace {
     }
 
     pub(crate) fn as_slice(&self) -> &[(f32, f64)] {
-        &self.points[..self.count]
+        match self.points.get(..self.count.min(self.points.len())) {
+            Some(slice) => slice,
+            None => &[],
+        }
     }
 
     pub(crate) fn bounds(&self, calibrated: bool, limits: NeedleSoftLimits) -> (f64, f64) {
@@ -370,9 +381,10 @@ pub(crate) fn collect_lvdt_trace(
             continue;
         }
         let value = match calibration {
-            Some(calibration) => calibration
-                .displacement_mm(sample.mean_voltage_v)
-                .unwrap_or(f64::NAN),
+            Some(calibration) => match calibration.displacement_mm(sample.mean_voltage_v) {
+                Ok(value) => value,
+                Err(_) => continue,
+            },
             None => sample.mean_voltage_v,
         };
         if !value.is_finite() {
@@ -380,7 +392,10 @@ pub(crate) fn collect_lvdt_trace(
         }
         let fraction =
             ((sample.measured_unix_ms as f64 - start_ms) / window_ms).clamp(0.0, 1.0) as f32;
-        trace.points[trace.count] = (fraction, value);
+        let Some(slot) = trace.points.get_mut(trace.count) else {
+            break;
+        };
+        *slot = (fraction, value);
         trace.count += 1;
     }
     trace
@@ -632,7 +647,7 @@ fn scope_scale_steps() -> Vec<f64> {
             }
         }
     }
-    steps.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    steps.sort_by(|left, right| left.total_cmp(right));
     steps
 }
 
@@ -650,7 +665,7 @@ fn scope_timebase_steps() -> Vec<f64> {
             }
         }
     }
-    steps.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    steps.sort_by(|left, right| left.total_cmp(right));
     steps
 }
 
@@ -749,7 +764,7 @@ mod tests {
         assert_eq!(domain.fraction_x(f64::NAN), 0.5);
         assert_eq!(domain.fraction_y(f64::INFINITY), 0.5);
         let geometry = CalibrationGeometry::measure_local(plot, domain);
-        assert!((geometry.mm_at_x(x).unwrap()).abs() < 1e-6);
+        assert!((geometry.mm_at_x(x).expect("calibrated x mapping")).abs() < 1e-6);
         assert!(CalibrationGeometry::default().mm_at_x(0.0).is_none());
     }
 
@@ -794,8 +809,8 @@ mod tests {
         let axis = ValueAxis::new(min, max);
         let mut points = [(0.0_f32, 0.0_f32); 97];
         fill_waveform_trace(&waveform, 2.0, plot, axis, &mut points);
-        assert_eq!(points[0].0, 0.0);
-        assert_eq!(points[96].0, 96.0);
+        assert_eq!(points.first().expect("first waveform point").0, 0.0);
+        assert_eq!(points.get(96).expect("last waveform point").0, 96.0);
         assert!(points.iter().all(|(_, y)| (0.0..=100.0).contains(y)));
         assert_eq!(axis.fraction(max + 10.0), 0.0);
         assert_eq!(axis.fraction(min - 10.0), 1.0);

@@ -399,8 +399,9 @@ impl EntityInputHandler for ContextTextInput {
         _: &mut Context<'_, Self>,
     ) -> Option<String> {
         let range = self.buffer.byte_range_from_utf16(range);
-        *actual = Some(self.buffer.utf16_range_from_bytes(range.clone()));
-        Some(self.buffer.text()[range].to_owned())
+        let text = self.buffer.text().get(range.clone())?.to_owned();
+        *actual = Some(self.buffer.utf16_range_from_bytes(range));
+        Some(text)
     }
 
     fn selected_text_range(

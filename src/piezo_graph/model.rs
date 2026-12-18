@@ -59,9 +59,11 @@ fn median_sorted_f32(sorted: &[f32]) -> f32 {
     }
     let middle = len / 2;
     if len.is_multiple_of(2) {
-        (sorted[middle - 1] + sorted[middle]) / 2.0
+        let left = sorted.get(middle - 1).copied().unwrap_or(f32::NAN);
+        let right = sorted.get(middle).copied().unwrap_or(f32::NAN);
+        (left + right) / 2.0
     } else {
-        sorted[middle]
+        sorted.get(middle).copied().unwrap_or(f32::NAN)
     }
 }
 
@@ -72,9 +74,11 @@ fn median_sorted_f64(sorted: &[f64]) -> f64 {
     }
     let middle = len / 2;
     if len.is_multiple_of(2) {
-        (sorted[middle - 1] + sorted[middle]) / 2.0
+        let left = sorted.get(middle - 1).copied().unwrap_or(f64::NAN);
+        let right = sorted.get(middle).copied().unwrap_or(f64::NAN);
+        (left + right) / 2.0
     } else {
-        sorted[middle]
+        sorted.get(middle).copied().unwrap_or(f64::NAN)
     }
 }
 
@@ -84,7 +88,7 @@ fn quantile_sorted(sorted: &[f32], fraction: f32) -> f32 {
         return f32::NAN;
     }
     let index = (fraction * last as f32).round() as usize;
-    sorted[index.min(last)]
+    sorted.get(index.min(last)).copied().unwrap_or(f32::NAN)
 }
 
 pub(super) fn bucket_from_sorted(start_us: u64, sorted: &[f32]) -> PiezoBucket {
@@ -155,12 +159,12 @@ pub(super) fn bucket_onsets(buckets: &[PiezoBucket]) -> Vec<usize> {
     let mut onsets = Vec::new();
     let mut run_start: Option<usize> = None;
     let mut armed = true;
-    for (index, bucket) in buckets.iter().enumerate() {
+    for (index, (bucket, value)) in buckets.iter().zip(values.iter()).enumerate() {
         if bucket.start_us.saturating_sub(first_us) < ONSET_SETTLE_US {
             run_start = None;
             continue;
         }
-        let deviation = (values[index] - median).abs();
+        let deviation = (*value - median).abs();
         if deviation > threshold {
             if armed {
                 let start = match run_start {
@@ -248,7 +252,9 @@ mod tests {
             });
         }
         assert_eq!(bucket_onsets(&buckets), vec![30, 50]);
-        assert!(bucket_onsets(&buckets[..2]).is_empty());
+        assert!(
+            bucket_onsets(buckets.get(..2).expect("first two buckets")).is_empty()
+        );
         let mut flat = buckets.clone();
         for bucket in &mut flat {
             bucket.median_mv = 20.0;

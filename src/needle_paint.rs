@@ -67,9 +67,12 @@ fn paint_polyline(window: &mut Window, points: &[(f32, f32)], width: f32, color:
     if points.len() < 2 || width <= 0.0 {
         return;
     }
+    let Some((&(first_x, first_y), rest)) = points.split_first() else {
+        return;
+    };
     let mut builder = gpui::PathBuilder::stroke(px(width));
-    builder.move_to(point(px(points[0].0), px(points[0].1)));
-    for &(x, y) in &points[1..] {
+    builder.move_to(point(px(first_x), px(first_y)));
+    for &(x, y) in rest {
         builder.line_to(point(px(x), px(y)));
     }
     if let Ok(path) = builder.build() {
@@ -477,29 +480,34 @@ pub(crate) fn paint_combined_plot(
     }
     let trace = state.lvdt_trace.as_slice();
     let mut lvdt_points = [(0.0_f32, 0.0_f32); LVDT_HISTORY_CAPACITY];
-    for (index, &(fraction, value)) in trace.iter().enumerate() {
-        lvdt_points[index] = (plot.x(fraction), lvdt_axis.y(plot, value));
+    for (slot, &(fraction, value)) in lvdt_points.iter_mut().zip(trace.iter()) {
+        *slot = (plot.x(fraction), lvdt_axis.y(plot, value));
     }
-    if trace.len() >= 2 {
-        paint_polyline(
-            window,
-            &lvdt_points[..trace.len()],
-            (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.5),
-            rgb(p.success),
-        );
-    }
-    if let Some(&(x, y)) = lvdt_points[..trace.len()].last() {
-        paint_disc(
-            window,
-            x,
-            y,
-            rem * ui_design::NEEDLE_TRACE_END_RADIUS_REM,
-            rgb(p.success),
-        );
+    if let Some(points) = lvdt_points.get(..trace.len()) {
+        if points.len() >= 2 {
+            paint_polyline(
+                window,
+                points,
+                (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.5),
+                rgb(p.success),
+            );
+        }
+        if let Some(&(x, y)) = points.last() {
+            paint_disc(
+                window,
+                x,
+                y,
+                rem * ui_design::NEEDLE_TRACE_END_RADIUS_REM,
+                rgb(p.success),
+            );
+        }
     }
     if let Some(voltage) = state.motion.raw_mean_voltage_v() {
         let current_value = match state.calibration.as_ref() {
-            Some(calibration) => calibration.displacement_mm(voltage).ok(),
+            Some(calibration) => match calibration.displacement_mm(voltage) {
+                Ok(value) => Some(value),
+                Err(_) => None,
+            },
             None => Some(voltage),
         };
         if let Some(value) = current_value
@@ -603,25 +611,27 @@ pub(crate) fn paint_lvdt_plot(
     }
     let trace = state.lvdt_trace.as_slice();
     let mut points = [(0.0_f32, 0.0_f32); LVDT_HISTORY_CAPACITY];
-    for (index, &(fraction, value)) in trace.iter().enumerate() {
-        points[index] = (plot.x(fraction), axis.y(plot, value));
+    for (slot, &(fraction, value)) in points.iter_mut().zip(trace.iter()) {
+        *slot = (plot.x(fraction), axis.y(plot, value));
     }
-    if trace.len() >= 2 {
-        paint_polyline(
-            window,
-            &points[..trace.len()],
-            (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.5),
-            rgb(p.success),
-        );
-    }
-    if let Some(&(x, y)) = points[..trace.len()].last() {
-        paint_disc(
-            window,
-            x,
-            y,
-            rem * ui_design::NEEDLE_TRACE_END_RADIUS_REM,
-            rgb(p.success),
-        );
+    if let Some(painted) = points.get(..trace.len()) {
+        if painted.len() >= 2 {
+            paint_polyline(
+                window,
+                painted,
+                (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.5),
+                rgb(p.success),
+            );
+        }
+        if let Some(&(x, y)) = painted.last() {
+            paint_disc(
+                window,
+                x,
+                y,
+                rem * ui_design::NEEDLE_TRACE_END_RADIUS_REM,
+                rgb(p.success),
+            );
+        }
     }
     let playhead_x = plot.x(phase);
     paint_dashed_vertical(

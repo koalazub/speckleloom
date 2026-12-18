@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use event_filters::{FilterError, validate_filter_identity};
+use event_filters::{
+    FilterError, PlaybackRateError, PlaybackSelectionError, validate_filter_identity,
+};
+use native_stream_types::SensorGeometryError;
 
 use crate::{
     capture_protocol::{
@@ -13,66 +16,343 @@ use crate::{
         ClipExportMode, ClipExportProgress, ClipExportReceipt, ClipInputIdentity,
         DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, PlaybackSelection, ReplayAnalysisOutcome,
         ReplayAnalysisProgressEvent, ReplayAnalysisReady, ReplayAnalysisRequest,
-        ReplayAnalysisResult, ReplayAnalysisSnapshot, ReplayExportCancelRequest, ReplayFilterChain,
-        ReplayFilterCounts, ReplayFilterKind, ReplayFilterSpec, ReplayFilterStageCounts,
-        ReplayOperation, ReplayRequestId, ReplaySessionGeneration, ReplayTimelineDescriptor,
-        SensorGeometry, SensorTimeBounds, SensorTimeRange, validate_playback_rate,
+        ReplayAnalysisResult, ReplayAnalysisSnapshot, ReplayControllerError,
+        ReplayExportCancelRequest, ReplayFilterChain, ReplayFilterCounts, ReplayFilterKind,
+        ReplayFilterSpec, ReplayFilterStageCounts, ReplayOperation, ReplayRequestId,
+        ReplaySessionGeneration, ReplayTimelineDescriptor, SensorGeometry, SensorTimeBounds,
+        SensorTimeRange, validate_playback_rate,
     },
 };
 
-fn sensor_time_halves(value: u128, name: &str) -> Result<(u64, u64), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilterDecodeContext {
+    Chain,
+    Counts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplaySensorTimeBoundaryError {
+    source: replay_wire::SensorTimeBoundaryError,
+}
+
+impl std::fmt::Display for ReplaySensorTimeBoundaryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.source)
+    }
+}
+
+impl std::error::Error for ReplaySensorTimeBoundaryError {}
+
+impl From<replay_wire::SensorTimeBoundaryError> for ReplaySensorTimeBoundaryError {
+    fn from(source: replay_wire::SensorTimeBoundaryError) -> Self {
+        Self { source }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ReplayWireError {
+    SensorTimeBoundary {
+        name: &'static str,
+        source: ReplaySensorTimeBoundaryError,
+    },
+    PathNotUtf8 {
+        name: &'static str,
+    },
+    InvalidRange {
+        source: PlaybackSelectionError,
+    },
+    FilterEncoding {
+        source: FilterError,
+    },
+    FilterChainInvalid {
+        source: FilterError,
+    },
+    FilterDecode {
+        context: FilterDecodeContext,
+        error: ReplayFilterDecodeError,
+    },
+    GenerationRequestZero,
+    CancelGenerationRequestZero {
+        generation: u64,
+        request_id: u64,
+    },
+    InvalidPlaybackRate {
+        source: PlaybackRateError,
+    },
+    RequestContext {
+        generation: u64,
+        request_id: u64,
+        source: Box<ReplayWireError>,
+    },
+    GenerationContext {
+        generation: u64,
+        source: Box<ReplayWireError>,
+    },
+    PacketRejected {
+        detail: String,
+    },
+    RelocatedPathMismatch,
+    SnapshotMissingTimeline,
+    SnapshotMissingSourcePath,
+    InvalidSensorTimeBounds {
+        source: PlaybackSelectionError,
+    },
+    InvalidGeometry {
+        source: SensorGeometryError,
+    },
+    PlaybackSelectionMismatch {
+        source: PlaybackSelectionError,
+    },
+    InvalidSnapshot {
+        source: ReplayControllerError,
+    },
+    FilterCountsTooManyStages,
+    InvalidFilterCountTotals,
+    ReceiptDecode {
+        error: ReplayReceiptDecodeError,
+    },
+    UnexpectedPayload {
+        expected: &'static str,
+    },
+    ReadyGenerationZero,
+    ReadySnapshotMissing,
+    UnknownOutcome {
+        enum_name: &'static str,
+        raw: u16,
+    },
+    ExportProgressMissing,
+    InvalidExportProgress,
+    ResultIdsZero,
+    AppliedSnapshotMissing,
+    ExportedReceiptMissing,
+}
+
+impl std::fmt::Display for ReplayWireError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SensorTimeBoundary { name, .. } => write!(
+                formatter,
+                "{name} exceeds the 2^64 exclusive sensor-time boundary"
+            ),
+            Self::PathNotUtf8 { name } => write!(formatter, "{name} is not valid UTF-8"),
+            Self::InvalidRange { source } => {
+                write!(formatter, "invalid replay sensor-time range: {source}")
+            }
+            Self::FilterEncoding { source } => match source {
+                FilterError::InvalidTemporalRange => {
+                    write!(formatter, "invalid replay sensor-time range: {source}")
+                }
+                FilterError::InvalidSpatialRoi => formatter.write_str(
+                    "replay spatial ROI must have positive area inside coordinate bounds",
+                ),
+                FilterError::ZeroRefractory => {
+                    formatter.write_str("replay refractory duration must be positive")
+                }
+                FilterError::ZeroNeighborWindow | FilterError::InvalidNeighborRadius => {
+                    formatter.write_str("replay neighbor window or radius is outside bounds")
+                }
+                FilterError::InvalidNeighborCount { .. } => {
+                    formatter.write_str("replay neighbor count is outside its radius bound")
+                }
+                other => write!(formatter, "invalid replay filter: {other}"),
+            },
+            Self::FilterChainInvalid { source } => match source {
+                FilterError::FilterCountExceeded => {
+                    formatter.write_str("replay filter chain exceeds five filters")
+                }
+                FilterError::DuplicateFilterKind(_) => {
+                    formatter.write_str("replay filter chain contains a duplicate filter kind")
+                }
+                other => write!(formatter, "invalid replay filter chain: {other}"),
+            },
+            Self::FilterDecode { context, error } => match (*context, *error) {
+                (
+                    FilterDecodeContext::Chain,
+                    ReplayFilterDecodeError::UnknownKind(error),
+                ) => write!(
+                    formatter,
+                    "unknown replay filter kind {} discriminant {}",
+                    error.enum_name, error.raw
+                ),
+                (
+                    FilterDecodeContext::Counts,
+                    ReplayFilterDecodeError::UnknownKind(error),
+                ) => write!(
+                    formatter,
+                    "unknown replay filter count kind {} discriminant {}",
+                    error.enum_name, error.raw
+                ),
+                (_, ReplayFilterDecodeError::EndExceedsSensorBoundary) => formatter.write_str(
+                    "temporal range end exceeds the 2^64 exclusive sensor-time boundary",
+                ),
+                (FilterDecodeContext::Chain, ReplayFilterDecodeError::ChainTooLong) => {
+                    formatter.write_str("replay filter chain exceeds five filters")
+                }
+                (FilterDecodeContext::Counts, ReplayFilterDecodeError::ChainTooLong) => {
+                    formatter.write_str("replay filter counts exceed five stages")
+                }
+            },
+            Self::GenerationRequestZero => {
+                formatter.write_str("replay generation and request ID must be nonzero")
+            }
+            Self::CancelGenerationRequestZero {
+                generation,
+                request_id,
+            } => write!(
+                formatter,
+                "replay generation {generation}, request {request_id}: replay cancel generation and request ID must be nonzero"
+            ),
+            Self::InvalidPlaybackRate { source } => write!(formatter, "{source}"),
+            Self::RequestContext {
+                generation,
+                request_id,
+                source,
+            } => write!(
+                formatter,
+                "replay generation {generation}, request {request_id}: {source}"
+            ),
+            Self::GenerationContext { generation, source } => {
+                write!(formatter, "replay generation {generation}: {source}")
+            }
+            Self::PacketRejected { detail } => formatter.write_str(detail),
+            Self::RelocatedPathMismatch => {
+                formatter.write_str("relocated replay source path does not match the request path")
+            }
+            Self::SnapshotMissingTimeline => formatter.write_str("replay snapshot has no timeline"),
+            Self::SnapshotMissingSourcePath => {
+                formatter.write_str("replay snapshot has no source path")
+            }
+            Self::InvalidSensorTimeBounds { source } => {
+                write!(formatter, "invalid replay sensor-time bounds: {source}")
+            }
+            Self::InvalidGeometry { source } => {
+                write!(formatter, "invalid replay geometry: {source}")
+            }
+            Self::PlaybackSelectionMismatch { source } => {
+                write!(formatter, "mismatched replay in and out points: {source}")
+            }
+            Self::InvalidSnapshot { source } => {
+                write!(formatter, "invalid replay snapshot: {source}")
+            }
+            Self::FilterCountsTooManyStages => {
+                formatter.write_str("replay filter counts exceed five stages")
+            }
+            Self::InvalidFilterCountTotals => {
+                formatter.write_str("invalid replay filter count totals")
+            }
+            Self::ReceiptDecode { error } => match error {
+                ReplayReceiptDecodeError::InputIdentity => {
+                    formatter.write_str("clip receipt has no input identity")
+                }
+                ReplayReceiptDecodeError::InputPath => {
+                    formatter.write_str("clip receipt has no input path")
+                }
+                ReplayReceiptDecodeError::OutputPath => {
+                    formatter.write_str("clip receipt has no output path")
+                }
+                ReplayReceiptDecodeError::UnknownClipMode(error) => write!(
+                    formatter,
+                    "clip receipt has unknown clip export mode {} discriminant {}",
+                    error.enum_name, error.raw
+                ),
+            },
+            Self::UnexpectedPayload { expected } => {
+                write!(formatter, "expected {expected} payload")
+            }
+            Self::ReadyGenerationZero => {
+                formatter.write_str("replay-ready generation must be nonzero")
+            }
+            Self::ReadySnapshotMissing => {
+                formatter.write_str("replay-ready snapshot is missing")
+            }
+            Self::UnknownOutcome { enum_name, raw } => write!(
+                formatter,
+                "unknown replay-analysis outcome {enum_name} discriminant {raw}"
+            ),
+            Self::ExportProgressMissing => {
+                formatter.write_str("replay export progress is missing")
+            }
+            Self::InvalidExportProgress => formatter.write_str("invalid replay export progress"),
+            Self::ResultIdsZero => {
+                formatter.write_str("replay result generation and request ID must be nonzero")
+            }
+            Self::AppliedSnapshotMissing => {
+                formatter.write_str("applied replay result has no snapshot")
+            }
+            Self::ExportedReceiptMissing => {
+                formatter.write_str("exported replay result has no receipt")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReplayWireError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SensorTimeBoundary { source, .. } => Some(source),
+            Self::InvalidRange { source }
+            | Self::InvalidSensorTimeBounds { source }
+            | Self::PlaybackSelectionMismatch { source } => Some(source),
+            Self::FilterEncoding { source } | Self::FilterChainInvalid { source } => Some(source),
+            Self::InvalidPlaybackRate { source } => Some(source),
+            Self::InvalidGeometry { source } => Some(source),
+            Self::InvalidSnapshot { source } => Some(source),
+            Self::RequestContext { source, .. } | Self::GenerationContext { source, .. } => {
+                Some(source.as_ref())
+            }
+            _ => None,
+        }
+    }
+}
+
+impl From<ReplayWireError> for String {
+    fn from(error: ReplayWireError) -> Self {
+        error.to_string()
+    }
+}
+
+fn sensor_time_halves(value: u128, name: &'static str) -> Result<(u64, u64), ReplayWireError> {
     replay_wire::split_sensor_time_end(value)
-        .map_err(|_| format!("{name} exceeds the 2^64 exclusive sensor-time boundary"))
+        .map_err(ReplaySensorTimeBoundaryError::from)
+        .map_err(|source| ReplayWireError::SensorTimeBoundary { name, source })
 }
 
-fn sensor_time_from_halves(high: u64, low: u64, name: &str) -> Result<u128, String> {
+fn sensor_time_from_halves(
+    high: u64,
+    low: u64,
+    name: &'static str,
+) -> Result<u128, ReplayWireError> {
     replay_wire::join_sensor_time_end(high, low)
-        .map_err(|_| format!("{name} exceeds the 2^64 exclusive sensor-time boundary"))
+        .map_err(ReplaySensorTimeBoundaryError::from)
+        .map_err(|source| ReplayWireError::SensorTimeBoundary { name, source })
 }
 
-fn path_text<'a>(path: &'a std::path::Path, name: &str) -> Result<&'a str, String> {
+fn path_text<'a>(
+    path: &'a std::path::Path,
+    name: &'static str,
+) -> Result<&'a str, ReplayWireError> {
     path.to_str()
-        .ok_or_else(|| format!("{name} is not valid UTF-8"))
+        .ok_or(ReplayWireError::PathNotUtf8 { name })
 }
 
-fn validate_range(start_us: u64, end_us_exclusive: u128) -> Result<(), String> {
+fn validate_range(start_us: u64, end_us_exclusive: u128) -> Result<(), ReplayWireError> {
     SensorTimeRange::new(start_us, end_us_exclusive)
         .map(|_| ())
-        .map_err(|error| format!("invalid replay sensor-time range: {error}"))
+        .map_err(|source| ReplayWireError::InvalidRange { source })
 }
 
-fn filter_fields(filter: &ReplayFilterSpec) -> Result<event_filters::FilterSpec, String> {
+fn filter_fields(filter: &ReplayFilterSpec) -> Result<event_filters::FilterSpec, ReplayWireError> {
     let spec = filter.filter_spec();
-    spec.validate_encoding().map_err(|error| match error {
-        FilterError::InvalidTemporalRange => {
-            format!("invalid replay sensor-time range: {error}")
-        }
-        FilterError::InvalidSpatialRoi => {
-            "replay spatial ROI must have positive area inside coordinate bounds".into()
-        }
-        FilterError::ZeroRefractory => "replay refractory duration must be positive".into(),
-        FilterError::ZeroNeighborWindow | FilterError::InvalidNeighborRadius => {
-            "replay neighbor window or radius is outside bounds".into()
-        }
-        FilterError::InvalidNeighborCount { .. } => {
-            "replay neighbor count is outside its radius bound".into()
-        }
-        other => format!("invalid replay filter: {other}"),
-    })?;
+    spec.validate_encoding()
+        .map_err(|source| ReplayWireError::FilterEncoding { source })?;
     Ok(spec)
 }
 
-fn filter_decode_error_message(error: ReplayFilterDecodeError) -> String {
-    match error {
-        ReplayFilterDecodeError::UnknownKind(error) => format!(
-            "unknown replay filter kind {} discriminant {}",
-            error.enum_name, error.raw
-        ),
-        ReplayFilterDecodeError::EndExceedsSensorBoundary => {
-            "temporal range end exceeds the 2^64 exclusive sensor-time boundary".into()
-        }
-        ReplayFilterDecodeError::ChainTooLong => "replay filter chain exceeds five filters".into(),
-    }
+fn filter_decode_error(
+    context: FilterDecodeContext,
+    error: ReplayFilterDecodeError,
+) -> ReplayWireError {
+    ReplayWireError::FilterDecode { context, error }
 }
 
 fn encode_filter_chain<'a>(
@@ -84,20 +364,15 @@ fn encode_filter_chain<'a>(
             flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<wire::ReplayFilterSpec<'a>>>,
         >,
     >,
-    String,
+    ReplayWireError,
 > {
     let specs = chain
         .filters
         .iter()
         .map(ReplayFilterSpec::filter_spec)
         .collect::<Vec<_>>();
-    validate_filter_identity(&specs).map_err(|error| match error {
-        FilterError::FilterCountExceeded => "replay filter chain exceeds five filters".to_owned(),
-        FilterError::DuplicateFilterKind(_) => {
-            "replay filter chain contains a duplicate filter kind".to_owned()
-        }
-        other => format!("invalid replay filter chain: {other}"),
-    })?;
+    validate_filter_identity(&specs)
+        .map_err(|source| ReplayWireError::FilterChainInvalid { source })?;
     let mut fields = Vec::with_capacity(chain.filters.len());
     for filter in &chain.filters {
         fields.push(filter_fields(filter)?);
@@ -115,16 +390,11 @@ fn decode_filter_chain(
     values: Option<
         flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<wire::ReplayFilterSpec<'_>>>,
     >,
-) -> Result<ReplayFilterChain, String> {
-    let specs =
-        replay_wire::decode_replay_filter_chain(values).map_err(filter_decode_error_message)?;
-    validate_filter_identity(&specs).map_err(|error| match error {
-        FilterError::FilterCountExceeded => "replay filter chain exceeds five filters".to_owned(),
-        FilterError::DuplicateFilterKind(_) => {
-            "replay filter chain contains a duplicate filter kind".to_owned()
-        }
-        other => format!("invalid replay filter chain: {other}"),
-    })?;
+) -> Result<ReplayFilterChain, ReplayWireError> {
+    let specs = replay_wire::decode_replay_filter_chain(values)
+        .map_err(|error| filter_decode_error(FilterDecodeContext::Chain, error))?;
+    validate_filter_identity(&specs)
+        .map_err(|source| ReplayWireError::FilterChainInvalid { source })?;
     Ok(ReplayFilterChain {
         filters: specs
             .into_iter()
@@ -133,18 +403,17 @@ fn decode_filter_chain(
     })
 }
 
-pub(crate) fn encode_request(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, String> {
-    encode_request_payload(request).map_err(|error| {
-        format!(
-            "replay generation {}, request {}: {error}",
-            request.generation.0, request.request_id.0
-        )
+pub(crate) fn encode_request(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, ReplayWireError> {
+    encode_request_payload(request).map_err(|source| ReplayWireError::RequestContext {
+        generation: request.generation.0,
+        request_id: request.request_id.0,
+        source: Box::new(source),
     })
 }
 
-fn encode_request_payload(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, String> {
+fn encode_request_payload(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, ReplayWireError> {
     if request.generation.0 == 0 || request.request_id.0 == 0 {
-        return Err("replay generation and request ID must be nonzero".into());
+        return Err(ReplayWireError::GenerationRequestZero);
     }
     let mut builder = flatbuffers::FlatBufferBuilder::new();
     let input_path = builder.create_string(path_text(&request.input_path, "replay input path")?);
@@ -164,7 +433,8 @@ fn encode_request_payload(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, St
         }
         ReplayOperation::SetRate { rate } => {
             args.operation = wire::ReplayOperationKind::SetRate;
-            args.rate = validate_playback_rate(*rate).map_err(|error| error.to_string())?;
+            args.rate = validate_playback_rate(*rate)
+                .map_err(|source| ReplayWireError::InvalidPlaybackRate { source })?;
         }
         ReplayOperation::Seek {
             sensor_time_us,
@@ -267,7 +537,7 @@ fn encode_request_payload(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, St
         }
         ReplayOperation::RelocateSource { path } => {
             if *path != request.input_path {
-                return Err("relocated replay source path does not match the request path".into());
+                return Err(ReplayWireError::RelocatedPathMismatch);
             }
             args.operation = wire::ReplayOperationKind::RelocateSource;
         }
@@ -283,14 +553,17 @@ fn encode_request_payload(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, St
         request_offset.as_union_value(),
         "replay-analysis packet rejected",
     )
+    .map_err(|detail| ReplayWireError::PacketRejected { detail })
 }
 
-pub(crate) fn encode_cancel(request: &ReplayExportCancelRequest) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_cancel(
+    request: &ReplayExportCancelRequest,
+) -> Result<Vec<u8>, ReplayWireError> {
     if request.generation.0 == 0 || request.export_request_id.0 == 0 {
-        return Err(format!(
-            "replay generation {}, request {}: replay cancel generation and request ID must be nonzero",
-            request.generation.0, request.export_request_id.0
-        ));
+        return Err(ReplayWireError::CancelGenerationRequestZero {
+            generation: request.generation.0,
+            request_id: request.export_request_id.0,
+        });
     }
     let mut builder = flatbuffers::FlatBufferBuilder::new();
     let payload = wire::ReplayExportCancelRequest::create(
@@ -306,22 +579,23 @@ pub(crate) fn encode_cancel(request: &ReplayExportCancelRequest) -> Result<Vec<u
         payload.as_union_value(),
         "replay-analysis packet rejected",
     )
+    .map_err(|detail| ReplayWireError::PacketRejected { detail })
 }
 
 fn decode_snapshot(
     value: wire::ReplayAnalysisSnapshot<'_>,
-) -> Result<ReplayAnalysisSnapshot, String> {
+) -> Result<ReplayAnalysisSnapshot, ReplayWireError> {
     let timeline_wire = value
         .timeline()
-        .ok_or_else(|| "replay snapshot has no timeline".to_owned())?;
+        .ok_or(ReplayWireError::SnapshotMissingTimeline)?;
     let timeline = replay_wire::decode_replay_timeline(timeline_wire);
     let source_path = timeline
         .source_path
-        .ok_or_else(|| "replay snapshot has no source path".to_owned())?;
+        .ok_or(ReplayWireError::SnapshotMissingSourcePath)?;
     let sensor_time_range = SensorTimeBounds::new(timeline.start_us, timeline.end_us_inclusive)
-        .map_err(|error| format!("invalid replay sensor-time bounds: {error}"))?;
+        .map_err(|source| ReplayWireError::InvalidSensorTimeBounds { source })?;
     let geometry = SensorGeometry::new(timeline.width, timeline.height)
-        .map_err(|error| format!("invalid replay geometry: {error}"))?;
+        .map_err(|source| ReplayWireError::InvalidGeometry { source })?;
     let out_point = if timeline.has_out_point {
         Some(sensor_time_from_halves(
             timeline.out_point_us_exclusive_hi,
@@ -332,7 +606,7 @@ fn decode_snapshot(
         None
     };
     let playback = PlaybackSelection::from_endpoints(timeline.in_point_us, out_point)
-        .map_err(|error| format!("mismatched replay in and out points: {error}"))?;
+        .map_err(|source| ReplayWireError::PlaybackSelectionMismatch { source })?;
     let snapshot = ReplayAnalysisSnapshot {
         timeline: ReplayTimelineDescriptor {
             source_path: PathBuf::from(source_path),
@@ -357,29 +631,21 @@ fn decode_snapshot(
     };
     snapshot
         .validate()
-        .map_err(|error| format!("invalid replay snapshot: {error}"))?;
+        .map_err(|source| ReplayWireError::InvalidSnapshot { source })?;
     Ok(snapshot)
 }
 
-fn decode_filter_counts(value: wire::ReplayFilterCounts<'_>) -> Result<ReplayFilterCounts, String> {
+fn decode_filter_counts(
+    value: wire::ReplayFilterCounts<'_>,
+) -> Result<ReplayFilterCounts, ReplayWireError> {
     if value
         .stages()
         .is_some_and(|values| values.len() > MAX_FILTER_COUNT)
     {
-        return Err("replay filter counts exceed five stages".into());
+        return Err(ReplayWireError::FilterCountsTooManyStages);
     }
-    let fields = replay_wire::decode_replay_filter_counts(value).map_err(|error| match error {
-        ReplayFilterDecodeError::UnknownKind(error) => format!(
-            "unknown replay filter count kind {} discriminant {}",
-            error.enum_name, error.raw
-        ),
-        ReplayFilterDecodeError::EndExceedsSensorBoundary => {
-            "temporal range end exceeds the 2^64 exclusive sensor-time boundary".to_owned()
-        }
-        ReplayFilterDecodeError::ChainTooLong => {
-            "replay filter counts exceed five stages".to_owned()
-        }
-    })?;
+    let fields = replay_wire::decode_replay_filter_counts(value)
+        .map_err(|error| filter_decode_error(FilterDecodeContext::Counts, error))?;
     let counts = ReplayFilterCounts {
         input_count: fields.input_count,
         retained_count: fields.retained_count,
@@ -402,21 +668,14 @@ fn decode_filter_counts(value: wire::ReplayFilterCounts<'_>) -> Result<ReplayFil
                 || stage.input_count - stage.retained_count != stage.rejected_count
         })
     {
-        return Err("invalid replay filter count totals".into());
+        return Err(ReplayWireError::InvalidFilterCountTotals);
     }
     Ok(counts)
 }
 
-fn decode_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ClipExportReceipt, String> {
-    let fields = replay_wire::decode_replay_receipt(value).map_err(|error| match error {
-        ReplayReceiptDecodeError::InputIdentity => "clip receipt has no input identity".to_owned(),
-        ReplayReceiptDecodeError::InputPath => "clip receipt has no input path".to_owned(),
-        ReplayReceiptDecodeError::OutputPath => "clip receipt has no output path".to_owned(),
-        ReplayReceiptDecodeError::UnknownClipMode(error) => format!(
-            "clip receipt has unknown clip export mode {} discriminant {}",
-            error.enum_name, error.raw
-        ),
-    })?;
+fn decode_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ClipExportReceipt, ReplayWireError> {
+    let fields = replay_wire::decode_replay_receipt(value)
+        .map_err(|error| ReplayWireError::ReceiptDecode { error })?;
     let clip_type = match fields.clip_type {
         replay_wire::ReplayClipExportMode::OriginalEvents => ClipExportMode::OriginalEvents,
         replay_wire::ReplayClipExportMode::FilteredDerived => ClipExportMode::FilteredDerived,
@@ -452,24 +711,34 @@ fn decode_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ClipExportReceip
 pub(crate) fn decode_ready_envelope(
     envelope: &wire::Envelope<'_>,
 ) -> Result<ReplayAnalysisReady, String> {
+    decode_ready_envelope_typed(envelope).map_err(String::from)
+}
+
+pub(crate) fn decode_ready_envelope_typed(
+    envelope: &wire::Envelope<'_>,
+) -> Result<ReplayAnalysisReady, ReplayWireError> {
     let value = envelope
         .payload_as_replay_analysis_ready()
-        .ok_or_else(|| "expected ReplayAnalysisReady payload".to_owned())?;
-    decode_ready_payload(value)
-        .map_err(|error| format!("replay generation {}: {error}", value.generation()))
+        .ok_or(ReplayWireError::UnexpectedPayload {
+            expected: "ReplayAnalysisReady",
+        })?;
+    decode_ready_payload(value).map_err(|source| ReplayWireError::GenerationContext {
+        generation: value.generation(),
+        source: Box::new(source),
+    })
 }
 
 fn decode_ready_payload(
     value: wire::ReplayAnalysisReady<'_>,
-) -> Result<ReplayAnalysisReady, String> {
+) -> Result<ReplayAnalysisReady, ReplayWireError> {
     let generation = value.generation();
     if generation == 0 {
-        return Err("replay-ready generation must be nonzero".into());
+        return Err(ReplayWireError::ReadyGenerationZero);
     }
     let snapshot = decode_snapshot(
         value
             .snapshot()
-            .ok_or_else(|| "replay-ready snapshot is missing".to_owned())?,
+            .ok_or(ReplayWireError::ReadySnapshotMissing)?,
     )?;
     Ok(ReplayAnalysisReady {
         generation: ReplaySessionGeneration(generation),
@@ -480,24 +749,30 @@ fn decode_ready_payload(
 pub(crate) fn decode_progress_envelope(
     envelope: &wire::Envelope<'_>,
 ) -> Result<ReplayAnalysisProgressEvent, String> {
+    decode_progress_envelope_typed(envelope).map_err(String::from)
+}
+
+pub(crate) fn decode_progress_envelope_typed(
+    envelope: &wire::Envelope<'_>,
+) -> Result<ReplayAnalysisProgressEvent, ReplayWireError> {
     let value = envelope
         .payload_as_replay_analysis_progress_event()
-        .ok_or_else(|| "expected ReplayAnalysisProgressEvent payload".to_owned())?;
-    decode_progress_payload(value).map_err(|error| {
-        format!(
-            "replay generation {}, request {}: {error}",
-            value.generation(),
-            value.request_id()
-        )
+        .ok_or(ReplayWireError::UnexpectedPayload {
+            expected: "ReplayAnalysisProgressEvent",
+        })?;
+    decode_progress_payload(value).map_err(|source| ReplayWireError::RequestContext {
+        generation: value.generation(),
+        request_id: value.request_id(),
+        source: Box::new(source),
     })
 }
 
 fn decode_progress_payload(
     value: wire::ReplayAnalysisProgressEvent<'_>,
-) -> Result<ReplayAnalysisProgressEvent, String> {
+) -> Result<ReplayAnalysisProgressEvent, ReplayWireError> {
     let progress = value
         .progress()
-        .ok_or_else(|| "replay export progress is missing".to_owned())?;
+        .ok_or(ReplayWireError::ExportProgressMissing)?;
     let progress = ReplayExportProgressFields::from_wire(progress);
     let progress = ClipExportProgress {
         input_events: progress.input_events,
@@ -512,7 +787,7 @@ fn decode_progress_payload(
         || value.generation() == 0
         || value.request_id() == 0
     {
-        return Err("invalid replay export progress".into());
+        return Err(ReplayWireError::InvalidExportProgress);
     }
     Ok(ReplayAnalysisProgressEvent {
         generation: ReplaySessionGeneration(value.generation()),
@@ -524,37 +799,42 @@ fn decode_progress_payload(
 pub(crate) fn decode_result_envelope(
     envelope: &wire::Envelope<'_>,
 ) -> Result<ReplayAnalysisResult, String> {
+    decode_result_envelope_typed(envelope).map_err(String::from)
+}
+
+pub(crate) fn decode_result_envelope_typed(
+    envelope: &wire::Envelope<'_>,
+) -> Result<ReplayAnalysisResult, ReplayWireError> {
     let value = envelope
         .payload_as_replay_analysis_result()
-        .ok_or_else(|| "expected ReplayAnalysisResult payload".to_owned())?;
-    decode_result_payload(value).map_err(|error| {
-        format!(
-            "replay generation {}, request {}: {error}",
-            value.generation(),
-            value.request_id()
-        )
+        .ok_or(ReplayWireError::UnexpectedPayload {
+            expected: "ReplayAnalysisResult",
+        })?;
+    decode_result_payload(value).map_err(|source| ReplayWireError::RequestContext {
+        generation: value.generation(),
+        request_id: value.request_id(),
+        source: Box::new(source),
     })
 }
 
 fn decode_result_payload(
     value: wire::ReplayAnalysisResult<'_>,
-) -> Result<ReplayAnalysisResult, String> {
+) -> Result<ReplayAnalysisResult, ReplayWireError> {
     if value.generation() == 0 || value.request_id() == 0 {
-        return Err("replay result generation and request ID must be nonzero".into());
+        return Err(ReplayWireError::ResultIdsZero);
     }
-    let outcome =
-        replay_wire::ReplayAnalysisOutcomeKind::from_wire(value.outcome()).map_err(|error| {
-            format!(
-                "unknown replay-analysis outcome {} discriminant {}",
-                error.enum_name, error.raw
-            )
-        })?;
+    let outcome = replay_wire::ReplayAnalysisOutcomeKind::from_wire(value.outcome()).map_err(
+        |error| ReplayWireError::UnknownOutcome {
+            enum_name: error.enum_name,
+            raw: error.raw,
+        },
+    )?;
     let outcome = match outcome {
         replay_wire::ReplayAnalysisOutcomeKind::Applied => ReplayAnalysisOutcome::Applied {
             snapshot: decode_snapshot(
                 value
                     .snapshot()
-                    .ok_or_else(|| "applied replay result has no snapshot".to_owned())?,
+                    .ok_or(ReplayWireError::AppliedSnapshotMissing)?,
             )?,
             temporal_state_reset: value.temporal_state_reset(),
         },
@@ -565,7 +845,7 @@ fn decode_result_payload(
             ReplayAnalysisOutcome::Exported(decode_receipt(
                 value
                     .receipt()
-                    .ok_or_else(|| "exported replay result has no receipt".to_owned())?,
+                    .ok_or(ReplayWireError::ExportedReceiptMissing)?,
             )?)
         }
         replay_wire::ReplayAnalysisOutcomeKind::ExportFailed => {
@@ -592,13 +872,15 @@ fn decode_result_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error as _;
     use crate::replay_analysis_ui::{
         PerPixelRefractoryFilter, PolarityFilter, SpatialROIFilter, SpatiotemporalNeighborFilter,
         TemporalRangeFilter,
     };
+    use event_filters::FilterKind;
 
     #[test]
-    fn relocate_source_encodes_the_new_path() {
+    fn relocate_source_encodes_the_new_path() -> Result<(), Box<dyn std::error::Error>> {
         let path = PathBuf::from("/recordings/renamed.mcap");
         let request = ReplayAnalysisRequest {
             generation: ReplaySessionGeneration(3),
@@ -606,23 +888,25 @@ mod tests {
             input_path: path.clone(),
             operation: ReplayOperation::RelocateSource { path: path.clone() },
         };
-        let bytes = encode_request(&request).unwrap();
-        let envelope = capture_protocol_core::decode_envelope(&bytes).unwrap();
+        let bytes = encode_request(&request)?;
+        let envelope = capture_protocol_core::decode_envelope(&bytes)?;
         let decoded = envelope
             .payload_as_replay_analysis_request()
-            .expect("relocation request payload");
+            .ok_or("relocation request payload is missing")?;
         assert_eq!(
             decoded.operation(),
             wire::ReplayOperationKind::RelocateSource
         );
         assert_eq!(
             decoded.input_path(),
-            Some(path.to_str().expect("path text"))
+            Some(path.to_str().ok_or("relocation path is not UTF-8")?)
         );
+        Ok(())
     }
 
     #[test]
-    fn filter_chain_encodes_all_stages_and_rejects_duplicates() {
+    fn filter_chain_encodes_all_stages_and_rejects_duplicates()
+    -> Result<(), Box<dyn std::error::Error>> {
         let filters = ReplayFilterChain {
             filters: vec![
                 ReplayFilterSpec::TemporalRange(TemporalRangeFilter {
@@ -660,17 +944,21 @@ mod tests {
                 reset_temporal_state: true,
             },
         };
-        let bytes = encode_request(&request).expect("filter request");
-        let envelope = capture_protocol_core::decode_envelope(&bytes).expect("envelope");
+        let bytes = encode_request(&request)?;
+        let envelope = capture_protocol_core::decode_envelope(&bytes)?;
         let decoded = envelope
             .payload_as_replay_analysis_request()
-            .expect("request payload");
+            .ok_or("filter request payload is missing")?;
         assert_eq!(decoded.operation(), wire::ReplayOperationKind::SetFilters);
-        let stages =
-            replay_wire::decode_replay_filter_chain(decoded.filters()).expect("encoded filters");
+        let stages = replay_wire::decode_replay_filter_chain(decoded.filters())
+            .map_err(|error| filter_decode_error(FilterDecodeContext::Chain, error))?;
         assert_eq!(stages.len(), 5);
-        assert_eq!(stages[0], filter_fields(&filters.filters[0]).unwrap());
-        assert_eq!(stages[4], filter_fields(&filters.filters[4]).unwrap());
+        let first = filters.filters.first().ok_or("first filter is missing")?;
+        let last = filters.filters.get(4).ok_or("fifth filter is missing")?;
+        let first_spec = filter_fields(first)?;
+        let last_spec = filter_fields(last)?;
+        assert_eq!(stages.first(), Some(&first_spec));
+        assert_eq!(stages.get(4), Some(&last_spec));
 
         let duplicate = ReplayAnalysisRequest {
             generation: ReplaySessionGeneration(3),
@@ -693,12 +981,33 @@ mod tests {
                 reset_temporal_state: true,
             },
         };
-        let error = encode_request(&duplicate).expect_err("duplicate filter kind");
-        assert!(error.contains("duplicate filter kind"));
+        let error = match encode_request(&duplicate) {
+            Ok(_) => return Err("duplicate filter kind was accepted".into()),
+            Err(error) => error,
+        };
+        let ReplayWireError::RequestContext {
+            generation,
+            request_id,
+            source,
+        } = &error
+        else {
+            return Err(format!("expected request context error, got {error:?}").into());
+        };
+        assert_eq!((*generation, *request_id), (3, 5));
+        assert!(matches!(
+            source.as_ref(),
+            ReplayWireError::FilterChainInvalid {
+                source: FilterError::DuplicateFilterKind(FilterKind::Polarity)
+            }
+        ));
+        assert!(error.source().is_some());
+        assert!(error.to_string().contains("duplicate filter kind"));
+        Ok(())
     }
 
     #[test]
-    fn mismatched_in_and_out_points_are_rejected_at_decode() {
+    fn mismatched_in_and_out_points_are_rejected_at_decode()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut builder = flatbuffers::FlatBufferBuilder::new();
         let source = builder.create_string("/recordings/source.mcap");
         let timeline = wire::ReplayTimelineDescriptor::create(
@@ -740,9 +1049,34 @@ mod tests {
             ready.as_union_value(),
             "replay-analysis packet rejected",
         )
-        .expect("ready packet");
-        let envelope = capture_protocol_core::decode_envelope(&bytes).expect("envelope");
-        let error = decode_ready_envelope(&envelope).expect_err("mismatched points");
-        assert!(error.contains("mismatched replay in and out points"));
+        .map_err(|detail| ReplayWireError::PacketRejected { detail })?;
+        let envelope = capture_protocol_core::decode_envelope(&bytes)?;
+        let error = match decode_ready_envelope_typed(&envelope) {
+            Ok(_) => return Err("mismatched points were accepted".into()),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            &error,
+            ReplayWireError::GenerationContext {
+                generation: 1,
+                source,
+            } if matches!(
+                source.as_ref(),
+                ReplayWireError::PlaybackSelectionMismatch {
+                    source: PlaybackSelectionError::EmptyRange {
+                        start_us: 800,
+                        end_us_exclusive: 200
+                    }
+                }
+            )
+        ));
+        assert!(error.source().is_some());
+        assert!(error.to_string().contains("mismatched replay in and out points"));
+        let message = match decode_ready_envelope(&envelope) {
+            Ok(_) => return Err("string boundary accepted mismatched points".into()),
+            Err(message) => message,
+        };
+        assert!(message.contains("mismatched replay in and out points"));
+        Ok(())
     }
 }

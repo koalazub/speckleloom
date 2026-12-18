@@ -365,12 +365,17 @@ mod tests {
             models.iter().map(|menu| menu.title).collect::<Vec<_>>(),
             ["Prophesee Capture", "File", "Edit", "View", "Window"]
         );
-        let file = &models[1].items;
+        let file = &models.get(1).expect("file menu").items;
         assert!(item_enabled(file, MenuCommand::OpenRecording));
         assert!(!item_enabled(file, MenuCommand::OpenRerun));
-        let view = &models[3].items;
+        let view = &models.get(3).expect("view menu").items;
         assert!(!item_enabled(view, MenuCommand::TogglePreview));
-        let undo = &models[2].items[0];
+        let undo = models
+            .get(2)
+            .expect("edit menu")
+            .items
+            .first()
+            .expect("undo item");
         assert!(matches!(
             undo,
             MenuItemModel::Action {

@@ -168,7 +168,7 @@ fn draw(window_cx: &mut VisualTestContext) {
 }
 
 fn press(window_cx: &mut VisualTestContext, key: &'static str) {
-    let keystroke = Keystroke::parse(key).unwrap();
+    let keystroke = Keystroke::parse(key).expect("valid keystroke fixture");
     window_cx.simulate_event(KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,
@@ -185,7 +185,11 @@ fn space_on_focused_preview_toggles_pause_and_resume(cx: &mut TestAppContext) {
     let active = preview_snapshot(false, 1);
     let commands = supervisor.install_test_control_channel(active.clone());
     let (capture, window_cx) = mount_capture(cx, supervisor.clone());
-    let window_handle = window_cx.windows()[0];
+    let window_handle = window_cx
+        .windows()
+        .first()
+        .copied()
+        .expect("capture window");
     window_cx.simulate_window_resize(window_handle, size(px(1100.), px(800.)));
     capture.update(window_cx, |view, _| view.command_state.reconcile(&active));
     draw(window_cx);
@@ -223,7 +227,11 @@ fn repeated_capture_renders_reuse_cached_snapshot_and_view_model(cx: &mut TestAp
     let active = preview_snapshot(false, 1);
     let _commands = supervisor.install_test_control_channel(active);
     let (capture, window_cx) = mount_capture(cx, supervisor.clone());
-    let handle = window_cx.windows()[0];
+    let handle = window_cx
+        .windows()
+        .first()
+        .copied()
+        .expect("capture window");
     window_cx.simulate_window_resize(handle, size(px(1100.), px(800.)));
     draw(window_cx);
     let builds_after_first = crate::shell::capture_view_build_count_for_test();
@@ -303,7 +311,11 @@ async fn slash_opens_empty_command_palette_from_main_views_and_skips_inline_text
 ) {
     cx.update(|app| app.bind_keys(app_menu::key_bindings()));
     let (capture, window_cx) = mount_capture(cx, Supervisor::new());
-    let window_handle = window_cx.windows()[0];
+    let window_handle = window_cx
+        .windows()
+        .first()
+        .copied()
+        .expect("capture window");
     window_cx.simulate_window_resize(window_handle, size(px(1100.), px(800.)));
     for source in [Source::Camera, Source::Synthetic, Source::Replay] {
         capture.update(window_cx, |view, cx| {
@@ -328,16 +340,14 @@ async fn slash_opens_empty_command_palette_from_main_views_and_skips_inline_text
     let directory = tempfile::tempdir().expect("temporary directory");
     let output_dir = directory.path().to_path_buf();
     capture.update(window_cx, |view, _| {
-        let mut preferences = view
-            .preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Ok(changed) = preferences.changed(settings::SettingsChanges {
-            output_dir: Some(output_dir),
-            ..Default::default()
-        }) {
-            *preferences = changed;
-        }
+        let mut preferences = view.preferences.lock().expect("lock preferences");
+        let changed = preferences
+            .changed(settings::SettingsChanges {
+                output_dir: Some(output_dir),
+                ..Default::default()
+            })
+            .expect("changed output directory fixture");
+        *preferences = changed;
     });
     window_cx.update(|window, app| {
         capture.update(app, |view, cx| {
@@ -362,16 +372,14 @@ async fn pending_recording_name_opens_rejects_commits_and_cancels_inline(cx: &mu
     let directory = tempfile::tempdir().expect("temporary directory");
     let output_dir = directory.path().to_path_buf();
     capture.update(window_cx, |view, _| {
-        let mut preferences = view
-            .preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Ok(changed) = preferences.changed(settings::SettingsChanges {
-            output_dir: Some(output_dir.clone()),
-            ..Default::default()
-        }) {
-            *preferences = changed;
-        }
+        let mut preferences = view.preferences.lock().expect("lock preferences");
+        let changed = preferences
+            .changed(settings::SettingsChanges {
+                output_dir: Some(output_dir.clone()),
+                ..Default::default()
+            })
+            .expect("changed output directory fixture");
+        *preferences = changed;
     });
 
     window_cx.update(|window, app| {

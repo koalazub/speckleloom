@@ -1262,7 +1262,10 @@ mod tests {
         let pass = tracker.last_pass.expect("completed pass");
         assert_eq!(pass.events, 60);
         assert!((pass.seconds - 1.0).abs() < 1e-6);
-        assert_eq!(tracker.summary().unwrap(), "loop pass 60 events · 60.0 Hz");
+        assert_eq!(
+            tracker.summary().expect("loop pass summary"),
+            "loop pass 60 events · 60.0 Hz"
+        );
         tracker.observe(false, 0, None, started);
         assert!(tracker.summary().is_none());
     }
@@ -1308,21 +1311,28 @@ mod tests {
         adjustment.observed_batches = None;
         adjustment.median_events_per_us = None;
         let rows = display_adjustment_rows(Some(&adjustment));
-        assert_eq!(rows[2].2, "Waiting for event-batch statistics");
-        assert_eq!(rows[3].2, "Application display policy");
-        assert_eq!(rows[4].2, "Unavailable");
-        assert_eq!(rows[5].2, "Unavailable");
+        assert_eq!(
+            rows.get(2).expect("reason row").2,
+            "Waiting for event-batch statistics"
+        );
+        assert_eq!(rows.get(3).expect("provenance row").2, "Application display policy");
+        assert_eq!(rows.get(4).expect("observed batches row").2, "Unavailable");
+        assert_eq!(rows.get(5).expect("median rate row").2, "Unavailable");
         adjustment.observed_batches = Some(0);
         adjustment.median_events_per_us = Some(0.0);
         let rows = display_adjustment_rows(Some(&adjustment));
-        assert_eq!(rows[4].2, "0");
-        assert_eq!(rows[5].2, "0 Hz");
+        assert_eq!(rows.get(4).expect("observed batches row").2, "0");
+        assert_eq!(rows.get(5).expect("median rate row").2, "0 Hz");
     }
 
     #[test]
     fn dropped_packet_availability_distinguishes_unavailable_zero_and_nonzero() {
         let mut snapshot = sample(Instant::now());
-        let acquisition = &mut snapshot.diagnostics.as_mut().unwrap().acquisition;
+        let acquisition = &mut snapshot
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics fixture")
+            .acquisition;
         acquisition.dropped_packets = Some(0);
         assert_eq!(available_dropped_packets(Some(acquisition)), None);
         acquisition.dropped_packets_available = true;
@@ -1350,16 +1360,31 @@ mod tests {
         changed
             .diagnostics
             .as_mut()
-            .unwrap()
+            .expect("diagnostics fixture")
             .acquisition
             .total_events = Some(5_000);
-        changed.diagnostics.as_mut().unwrap().preview.fps = Some(99.0);
+        changed
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics fixture")
+            .preview
+            .fps = Some(99.0);
         let published = OwnedPublicationKey::from_snapshot(&snapshot);
         assert!(published.matches_snapshot(&changed));
-        changed.diagnostics.as_mut().unwrap().preview.paused = true;
+        changed
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics fixture")
+            .preview
+            .paused = true;
         assert!(!published.matches_snapshot(&changed));
         let mut materialized = snapshot.clone();
-        materialized.diagnostics.as_mut().unwrap().recording.error = Some("failed".into());
+        materialized
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics fixture")
+            .recording
+            .error = Some("failed".into());
         assert!(!published.matches_snapshot(&materialized));
     }
 
@@ -1370,25 +1395,52 @@ mod tests {
         let group_ids: Vec<_> = view.primary_groups.iter().map(|group| group.id).collect();
         assert_eq!(group_ids, ["events", "preview", "recording"]);
         assert_eq!(
-            view.primary_groups[0].metrics[0].value.as_ref(),
+            view.primary_groups
+                .first()
+                .and_then(|group| group.metrics.first())
+                .expect("events metric")
+                .value
+                .as_ref(),
             "1.0 k events"
         );
-        assert_eq!(view.primary_groups[1].metrics[1].value.as_ref(), "59.5 fps");
+        assert_eq!(
+            view.primary_groups
+                .get(1)
+                .and_then(|group| group.metrics.get(1))
+                .expect("preview fps metric")
+                .value
+                .as_ref(),
+            "59.5 fps"
+        );
         let recording = view
             .detail_sections
             .iter()
             .find(|section| section.id == "recording")
             .expect("recording section");
         assert_eq!(recording.rows.len(), 6);
-        assert_eq!(recording.rows[5].kind, TelemetryRowKind::Text);
+        assert_eq!(
+            recording.rows.get(5).expect("recording row 5").kind,
+            TelemetryRowKind::Text
+        );
         let artifacts = view
             .detail_sections
             .iter()
             .find(|section| section.id == "recording-artifacts")
             .expect("artifacts section");
         assert_eq!(artifacts.rows.len(), 14);
-        assert_eq!(artifacts.rows[9].label, "Derived MCAP time");
-        assert_eq!(artifacts.rows[9].value.as_ref(), "Not derived");
+        assert_eq!(
+            artifacts.rows.get(9).expect("derived MCAP time row").label,
+            "Derived MCAP time"
+        );
+        assert_eq!(
+            artifacts
+                .rows
+                .get(9)
+                .expect("derived MCAP time row")
+                .value
+                .as_ref(),
+            "Not derived"
+        );
         assert_eq!(
             compact_summary(&snapshot, None),
             "session 1.0 k events · 120 kHz"
@@ -1401,7 +1453,7 @@ mod tests {
         snapshot
             .diagnostics
             .as_mut()
-            .unwrap()
+            .expect("diagnostics fixture")
             .acquisition
             .representative_window = Some(RepresentativeEventWindowDiagnostics {
             bucket_duration_us: 200_000,

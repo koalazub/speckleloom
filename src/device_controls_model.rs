@@ -1,5 +1,5 @@
 use super::device_profile::NATIVE_DRIVER_PROFILE;
-use super::sensor_presets::{PresetDriver, SensorPreset};
+use super::sensor_presets::{PresetDriver, PresetError, SensorPreset};
 use crate::capture_protocol::{
     configuration::{
         self, AttributeCapabilityDescriptor, BiasBounds, BiasBoundsPolicy, BiasDescriptorBounds,
@@ -9,6 +9,385 @@ use crate::capture_protocol::{
     wire,
 };
 use crate::process_supervisor::{HotPixelMaskApplication, Phase, Snapshot};
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum CameraControlError {
+    Configuration {
+        source: configuration::ConfigurationError,
+    },
+    PresetDriverRejected {
+        source: PresetError,
+    },
+    PresetFileRejected {
+        source: PresetError,
+    },
+    SupervisorRejected {
+        detail: String,
+    },
+    UnrecognizedAttribute {
+        id: wire::AttributeId,
+    },
+    PresetWritesUnavailable,
+    PresetOperationPending,
+    CurrentConfigurationUnavailable,
+    CameraDraftUnavailable,
+    PresetSessionChanged,
+    CameraDescriptorsUnavailable,
+    DeviceDescriptorsUnavailable,
+    PresetDriverIdentityMismatch,
+    PresetReadOnlyBias {
+        field: BiasField,
+    },
+    PresetBiasOutOfRange {
+        field: BiasField,
+        minimum: i16,
+        maximum: i16,
+    },
+    PresetUndocumentedBias {
+        field: BiasField,
+    },
+    PresetUnavailableField {
+        field: &'static str,
+    },
+    CameraConfigurationUnavailable,
+    CameraConfigurationNotAvailable,
+    CameraConfigurationNotAvailableForReconnect,
+    BiasUnqualified {
+        field: BiasField,
+    },
+    BiasSharedReference {
+        field: BiasField,
+    },
+    RawBiasRegisterOutOfBounds,
+    BiasBoundsUnavailable,
+    BiasValueOutOfRange {
+        minimum: i16,
+        maximum: i16,
+    },
+    ExpertRawThresholdFieldOnly,
+    RawThresholdParse {
+        source: std::num::ParseIntError,
+    },
+    RawThresholdRegisterOutOfRange,
+    ConfigurationGenerationStale,
+    ConfigurationGenerationChanged,
+    OutstandingConfigurationOperationEditing,
+    OutstandingSubmissionBeforeDefaults,
+    OutstandingConfigurationOperationBeforeApply,
+    OutstandingConfigurationOperationBeforeReconnect,
+    DriverCallReturnRequiredForEdit,
+    RawThresholdDescriptorUnavailable,
+    NotMaskField,
+    MaskEditorTooLong,
+    MaskWordParse {
+        source: std::num::ParseIntError,
+    },
+    MaskWordCountMismatch {
+        expected: usize,
+        received: usize,
+    },
+    SensorWritesLocked,
+    NoConfirmedConfigurationToRevert,
+    DriverDefaultsRequireIdleCamera,
+    CameraAttributeDescriptorsUnavailable,
+    NoSupportedDescriptorDefaults,
+    CameraSensorWritesUnavailable,
+    DriverCallReturnRequiredBeforeSubmit,
+    WaitingForOutstandingConfigurationSubmission,
+    NoCameraControlChangesToApply,
+    OpenTimeChangesRequireReconnect,
+    CameraReopenUnavailable,
+    DriverCallReturnRequiredBeforeReconnect,
+    ApplyLiveSensorChangesFirst,
+    NativeReopenDescriptorsUnavailable,
+    DisplayRequiresActiveSource,
+    DisplayDriverCallReturnRequired,
+    DisplaySubmissionPending,
+    NoDisplayChangesToApply,
+    DisplayConfigurationUnavailable,
+    DisplaySettingsUnavailable,
+    NoConfirmedDisplaySettingsToRevert,
+    CameraReopenRequestRequired,
+    EditorOrPresetOperationActive,
+    InvalidBiasValue {
+        source: std::num::ParseIntError,
+    },
+    InvalidReferencePeriodText {
+        source: std::num::ParseIntError,
+    },
+    ReferencePeriodOutOfRange,
+    InvalidEventRateLimit {
+        source: std::num::ParseIntError,
+    },
+    EventRateLimitOutOfRange,
+    PresetSavePanelUnavailable {
+        detail: String,
+    },
+    PresetSavePanelClosed {
+        detail: String,
+    },
+    PresetLoadPanelUnavailable {
+        detail: String,
+    },
+    PresetLoadPanelClosed {
+        detail: String,
+    },
+    PresetSelectionRequiresOneFile,
+    HotPixelMaskPreparation {
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for CameraControlError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Configuration { source } => write!(formatter, "{source}"),
+            Self::PresetDriverRejected { source } | Self::PresetFileRejected { source } => {
+                write!(formatter, "{source}")
+            }
+            Self::SupervisorRejected { detail } => formatter.write_str(detail),
+            Self::HotPixelMaskPreparation { detail } => formatter.write_str(detail),
+            Self::UnrecognizedAttribute { id } => write!(
+                formatter,
+                "Attribute {} is not a recognized camera field.",
+                id.raw_value()
+            ),
+            Self::PresetWritesUnavailable => formatter.write_str(
+                "Preset save/load requires a ready camera with recording confirmed idle.",
+            ),
+            Self::PresetOperationPending => formatter.write_str(
+                "Wait for the pending camera operation before saving or loading a preset.",
+            ),
+            Self::CurrentConfigurationUnavailable => {
+                formatter.write_str("Wait for the current camera configuration.")
+            }
+            Self::CameraDraftUnavailable => formatter.write_str("Camera draft is unavailable."),
+            Self::PresetSessionChanged => formatter.write_str(
+                "The camera session or draft changed while loading. Load the preset again to review it against the current draft.",
+            ),
+            Self::CameraDescriptorsUnavailable => {
+                formatter.write_str("Camera descriptors are unavailable.")
+            }
+            Self::DeviceDescriptorsUnavailable => {
+                formatter.write_str("Device descriptors are unavailable.")
+            }
+            Self::CameraAttributeDescriptorsUnavailable => {
+                formatter.write_str("Camera attribute descriptors are unavailable.")
+            }
+            Self::PresetDriverIdentityMismatch => {
+                formatter.write_str("Preset driver identity does not match the current camera.")
+            }
+            Self::PresetReadOnlyBias { field } => {
+                write!(formatter, "Preset changes read-only bias {}.", field.label())
+            }
+            Self::PresetBiasOutOfRange {
+                field,
+                minimum,
+                maximum,
+            } => write!(
+                formatter,
+                "Preset {} is outside the documented range {}–{}.",
+                field.label(),
+                minimum,
+                maximum
+            ),
+            Self::PresetUndocumentedBias { field } => write!(
+                formatter,
+                "Preset changes {} without documented safe bounds. ON/OFF raw codes require explicit expert entry opt-in before loading.",
+                field.label()
+            ),
+            Self::PresetUnavailableField { field } => write!(
+                formatter,
+                "Preset changes unavailable or read-only field {field}."
+            ),
+            Self::CameraConfigurationUnavailable => {
+                formatter.write_str("Camera configuration is unavailable.")
+            }
+            Self::CameraConfigurationNotAvailable => {
+                formatter.write_str("Camera configuration is not available.")
+            }
+            Self::CameraConfigurationNotAvailableForReconnect => {
+                formatter.write_str("Camera configuration is not available for reconnect.")
+            }
+            Self::BiasUnqualified { field } => write!(
+                formatter,
+                "{} is omitted until its applicability to the detected sensor is verified.",
+                field.label()
+            ),
+            Self::BiasSharedReference { field } => write!(
+                formatter,
+                "{} is a shared threshold reference and stays read-only in this control surface.",
+                field.label()
+            ),
+            Self::RawBiasRegisterOutOfBounds => formatter.write_str(
+                "Raw driver bias registers are unsigned 8-bit values. Enter 0–255.",
+            ),
+            Self::BiasBoundsUnavailable => formatter.write_str(
+                "This bias is read-only until matching native-driver documentation supplies safe bounds.",
+            ),
+            Self::BiasValueOutOfRange { minimum, maximum } => write!(
+                formatter,
+                "Value must be within the reported range {minimum}–{maximum}."
+            ),
+            Self::ExpertRawThresholdFieldOnly => formatter.write_str(
+                "Expert raw entry is limited to the ON and OFF threshold registers.",
+            ),
+            Self::RawThresholdParse { .. } | Self::RawThresholdRegisterOutOfRange => {
+                formatter.write_str("Enter an unsigned 8-bit raw register code from 0 to 255.")
+            }
+            Self::ConfigurationGenerationStale => formatter.write_str(
+                "Camera configuration generation is stale. Wait for the fresh session state.",
+            ),
+            Self::ConfigurationGenerationChanged => formatter.write_str(
+                "Camera configuration generation changed. Wait for the fresh session state.",
+            ),
+            Self::OutstandingConfigurationOperationEditing => formatter.write_str(
+                "Wait for the outstanding camera configuration operation before editing.",
+            ),
+            Self::OutstandingSubmissionBeforeDefaults => formatter.write_str(
+                "Wait for the outstanding submission status before staging defaults.",
+            ),
+            Self::OutstandingConfigurationOperationBeforeApply => formatter.write_str(
+                "Wait for the outstanding camera configuration operation before another apply.",
+            ),
+            Self::OutstandingConfigurationOperationBeforeReconnect => formatter.write_str(
+                "Wait for the outstanding camera configuration operation before reconnecting.",
+            ),
+            Self::DriverCallReturnRequiredForEdit => formatter.write_str(
+                "A matching camera driver-call return is required before editing another request.",
+            ),
+            Self::RawThresholdDescriptorUnavailable => formatter.write_str(
+                "The native driver has not published a separate raw-register representation bound for this threshold.",
+            ),
+            Self::NotMaskField => formatter.write_str("Not a mask field."),
+            Self::MaskEditorTooLong => {
+                formatter.write_str("Mask editor is limited to 512 bytes.")
+            }
+            Self::MaskWordParse { .. } => {
+                formatter.write_str("Enter comma-separated unsigned 64-bit mask words.")
+            }
+            Self::MaskWordCountMismatch { expected, received } => write!(
+                formatter,
+                "Mask requires exactly {expected} words. Received {received}."
+            ),
+            Self::SensorWritesLocked => formatter.write_str(
+                "Sensor writes are locked by the active source or live recording state.",
+            ),
+            Self::NoConfirmedConfigurationToRevert => {
+                formatter.write_str("No confirmed configuration is available to revert to.")
+            }
+            Self::DriverDefaultsRequireIdleCamera => formatter.write_str(
+                "Driver defaults can only be staged for a ready camera while recording is confirmed idle.",
+            ),
+            Self::NoSupportedDescriptorDefaults => formatter.write_str(
+                "No supported descriptor defaults are available. Unqualified biases and open-time settings are excluded.",
+            ),
+            Self::CameraSensorWritesUnavailable => formatter.write_str(
+                "Camera sensor writes are unavailable for this source or while capture/recording is locked.",
+            ),
+            Self::DriverCallReturnRequiredBeforeSubmit => formatter.write_str(
+                "A matching camera driver-call return is required before submitting another request.",
+            ),
+            Self::WaitingForOutstandingConfigurationSubmission => formatter.write_str(
+                "Waiting for the outstanding configuration submission before another apply.",
+            ),
+            Self::NoCameraControlChangesToApply => {
+                formatter.write_str("There are no camera-control changes to apply.")
+            }
+            Self::OpenTimeChangesRequireReconnect => formatter.write_str(
+                "Open-time changes require Reconnect Camera. There are no live sensor changes to apply.",
+            ),
+            Self::CameraReopenUnavailable => formatter.write_str(
+                "Camera reopen requires a live camera with reopen support and recording confirmed idle.",
+            ),
+            Self::DriverCallReturnRequiredBeforeReconnect => {
+                formatter.write_str("A matching camera driver-call return is required before another request.")
+            }
+            Self::ApplyLiveSensorChangesFirst => formatter.write_str(
+                "Apply live sensor changes first. The open-time draft remains staged for reconnect.",
+            ),
+            Self::NativeReopenDescriptorsUnavailable => write!(
+                formatter,
+                "Open-time controls require native EVK4 driver {} descriptors.",
+                NATIVE_DRIVER_PROFILE.version
+            ),
+            Self::DisplayRequiresActiveSource => {
+                formatter.write_str("Display settings require an active capture source.")
+            }
+            Self::DisplayDriverCallReturnRequired => formatter.write_str(
+                "A matching display driver-call return is required before submitting another request.",
+            ),
+            Self::DisplaySubmissionPending => formatter.write_str(
+                "Wait for the outstanding display submission status before another apply.",
+            ),
+            Self::NoDisplayChangesToApply => {
+                formatter.write_str("There are no display changes to apply.")
+            }
+            Self::DisplayConfigurationUnavailable => formatter.write_str(
+                "Display settings are not available until the worker publishes its configuration.",
+            ),
+            Self::DisplaySettingsUnavailable => {
+                formatter.write_str("Display settings are unavailable.")
+            }
+            Self::NoConfirmedDisplaySettingsToRevert => formatter.write_str(
+                "No confirmed display settings are available to revert to.",
+            ),
+            Self::CameraReopenRequestRequired => {
+                formatter.write_str("Camera reopen requires a reopen request.")
+            }
+            Self::EditorOrPresetOperationActive => formatter.write_str(
+                "Finish the active editor or file operation before saving or loading a preset.",
+            ),
+            Self::InvalidBiasValue { .. } => {
+                formatter.write_str("Enter an integer bias value.")
+            }
+            Self::InvalidReferencePeriodText { .. } => {
+                formatter.write_str("Enter a 1–200 microsecond reference period.")
+            }
+            Self::ReferencePeriodOutOfRange => {
+                formatter.write_str("Reference period must be 1–200 microseconds.")
+            }
+            Self::InvalidEventRateLimit { .. } => {
+                formatter.write_str("Enter an ERC event limit from 0 to 4,194,303.")
+            }
+            Self::EventRateLimitOutOfRange => formatter.write_str(
+                "ERC event limit must fit the native 22-bit register (0–4,194,303).",
+            ),
+            Self::PresetSavePanelUnavailable { detail } => {
+                write!(formatter, "Cannot open preset save panel: {detail}")
+            }
+            Self::PresetSavePanelClosed { detail } => {
+                write!(formatter, "Preset save panel closed: {detail}")
+            }
+            Self::PresetLoadPanelUnavailable { detail } => {
+                write!(formatter, "Cannot open preset file panel: {detail}")
+            }
+            Self::PresetLoadPanelClosed { detail } => {
+                write!(formatter, "Preset file panel closed: {detail}")
+            }
+            Self::PresetSelectionRequiresOneFile => {
+                formatter.write_str("Select exactly one preset file.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CameraControlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Configuration { source } => Some(source),
+            Self::PresetDriverRejected { source } | Self::PresetFileRejected { source } => {
+                Some(source)
+            }
+            Self::RawThresholdParse { source }
+            | Self::MaskWordParse { source }
+            | Self::InvalidBiasValue { source }
+            | Self::InvalidReferencePeriodText { source }
+            | Self::InvalidEventRateLimit { source } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct PresetDraftCheckpoint {
@@ -204,18 +583,13 @@ impl AttributeKind {
     }
 }
 
-pub(super) fn attribute_label(id: wire::AttributeId) -> Result<&'static str, String> {
+pub(super) fn attribute_label(id: wire::AttributeId) -> Result<&'static str, CameraControlError> {
     if let Some(mask) = MaskKind::from_attribute_id(id) {
         return Ok(mask.label());
     }
     AttributeKind::from_id(id)
         .map(AttributeKind::label)
-        .ok_or_else(|| {
-            format!(
-                "Attribute {} is not a recognized camera field.",
-                id.raw_value()
-            )
-        })
+        .ok_or(CameraControlError::UnrecognizedAttribute { id })
 }
 
 pub(super) fn device_model_label(model: wire::DeviceModel) -> &'static str {
@@ -708,15 +1082,9 @@ fn correlate_configuration_snapshot<C: Clone + PartialEq>(
         } else if observation.apply_status == wire::ApplyStatus::Pending
             && session.pending() == Some(observation.identity)
             && observation.pending_from_snapshot != Some(observation.identity)
-            && observation.configuration_error.is_some()
+            && let Some(configuration_error) = observation.configuration_error
         {
-            session.fail(
-                observation.identity,
-                observation
-                    .configuration_error
-                    .unwrap_or_default()
-                    .to_owned(),
-            );
+            session.fail(observation.identity, configuration_error.to_owned());
         }
     }
     if session.pending().is_some()
@@ -1029,41 +1397,40 @@ impl DeviceControlsController {
         .is_ok()
     }
 
-    pub(super) fn preset_checkpoint_available(&self, snapshot: &Snapshot) -> Result<(), String> {
+    pub(super) fn preset_checkpoint_available(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Result<(), CameraControlError> {
         if !writes_allowed(snapshot) {
-            return Err(
-                "Preset save/load requires a ready camera with recording confirmed idle.".into(),
-            );
+            return Err(CameraControlError::PresetWritesUnavailable);
         }
         if snapshot.pending_camera_reopen
             || self.pending_for_ui(snapshot).is_some()
             || !self.may_submit_after_result(snapshot)
         {
-            return Err(
-                "Wait for the pending camera operation before saving or loading a preset.".into(),
-            );
+            return Err(CameraControlError::PresetOperationPending);
         }
         snapshot
             .configuration_state
             .as_ref()
             .filter(|state| self.generation() == Some(state.session_generation))
-            .ok_or_else(|| "Wait for the current camera configuration.".to_string())?;
+            .ok_or(CameraControlError::CurrentConfigurationUnavailable)?;
         self.session
             .draft()
-            .ok_or_else(|| "Camera draft is unavailable.".to_string())?;
+            .ok_or(CameraControlError::CameraDraftUnavailable)?;
         Ok(())
     }
 
     pub(super) fn preset_checkpoint(
         &self,
         snapshot: &Snapshot,
-    ) -> Result<PresetDraftCheckpoint, String> {
+    ) -> Result<PresetDraftCheckpoint, CameraControlError> {
         self.preset_checkpoint_available(snapshot)?;
         let state = snapshot
             .configuration_state
             .as_ref()
             .filter(|state| self.generation() == Some(state.session_generation))
-            .ok_or_else(|| "Wait for the current camera configuration.".to_string())?;
+            .ok_or(CameraControlError::CurrentConfigurationUnavailable)?;
         Ok(PresetDraftCheckpoint {
             session_generation: state.session_generation,
             request_id: state.request_id,
@@ -1071,7 +1438,7 @@ impl DeviceControlsController {
                 .session
                 .draft()
                 .cloned()
-                .ok_or_else(|| "Camera draft is unavailable.".to_string())?,
+                .ok_or(CameraControlError::CameraDraftUnavailable)?,
         })
     }
 
@@ -1081,51 +1448,49 @@ impl DeviceControlsController {
         checkpoint: &PresetDraftCheckpoint,
         snapshot: &Snapshot,
         expert_raw_thresholds: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), CameraControlError> {
         let current = self.preset_checkpoint(snapshot)?;
         if current.session_generation != checkpoint.session_generation
             || current.request_id != checkpoint.request_id
             || current.draft != checkpoint.draft
         {
-            return Err("The camera session or draft changed while loading. Load the preset again to review it against the current draft.".into());
+            return Err(CameraControlError::PresetSessionChanged);
         }
         let capabilities = snapshot
             .device_capabilities
             .as_ref()
-            .ok_or_else(|| "Camera descriptors are unavailable.".to_string())?;
-        if preset.driver() != &PresetDriver::from_capabilities(capabilities)? {
-            return Err("Preset driver identity does not match the current camera.".into());
+            .ok_or(CameraControlError::CameraDescriptorsUnavailable)?;
+        let driver = PresetDriver::from_capabilities(capabilities)
+            .map_err(|source| CameraControlError::PresetDriverRejected { source })?;
+        if preset.driver() != &driver {
+            return Err(CameraControlError::PresetDriverIdentityMismatch);
         }
         let candidate = preset.configuration();
         let baseline = &snapshot
             .configuration_state
             .as_ref()
-            .ok_or_else(|| "Camera configuration is unavailable.".to_string())?
+            .ok_or(CameraControlError::CameraConfigurationUnavailable)?
             .requested;
         for field in BiasField::ALL {
             if field.value(&candidate.biases) == field.value(&baseline.biases) {
                 continue;
             }
             if !field.writability().is_writable() {
-                return Err(format!("Preset changes read-only bias {}.", field.label()));
+                return Err(CameraControlError::PresetReadOnlyBias { field });
             }
             let value = field.value(&candidate.biases);
             if let Some(bounds) = bias_bounds(capabilities, field) {
                 if !bounds.contains(value) {
-                    return Err(format!(
-                        "Preset {} is outside the documented range {}–{}.",
-                        field.label(),
-                        bounds.minimum(),
-                        bounds.maximum()
-                    ));
+                    return Err(CameraControlError::PresetBiasOutOfRange {
+                        field,
+                        minimum: bounds.minimum(),
+                        maximum: bounds.maximum(),
+                    });
                 }
             } else if !(expert_raw_thresholds
                 && raw_threshold_descriptor(capabilities, field).is_some())
             {
-                return Err(format!(
-                    "Preset changes {} without documented safe bounds. ON/OFF raw codes require explicit expert entry opt-in before loading.",
-                    field.label()
-                ));
+                return Err(CameraControlError::PresetUndocumentedBias { field });
             }
         }
         for mask in MaskKind::ALL {
@@ -1141,10 +1506,9 @@ impl DeviceControlsController {
                     .iter()
                     .any(|attribute| attribute.id == id && descriptor_live_writable(attribute))
             {
-                return Err(format!(
-                    "Preset changes unavailable or read-only field {}.",
-                    attribute_label(id)?
-                ));
+                return Err(CameraControlError::PresetUnavailableField {
+                    field: attribute_label(id)?,
+                });
             }
         }
         for (id, changed) in [
@@ -1163,21 +1527,21 @@ impl DeviceControlsController {
                     .iter()
                     .any(|attribute| attribute.id == id && descriptor_live_writable(attribute))
             {
-                return Err(format!(
-                    "Preset changes unavailable or read-only field {}.",
-                    attribute_label(id)?
-                ));
+                return Err(CameraControlError::PresetUnavailableField {
+                    field: attribute_label(id)?,
+                });
             }
         }
         let mut reopen = baseline.clone();
         set_open_time_fields(&mut reopen, candidate);
         configuration::validate_reopen_sensor_configuration(baseline, &reopen, capabilities)
-            .map_err(|error| error.to_string())?;
+            .map_err(|source| CameraControlError::Configuration { source })?;
         SensorPreset::from_draft(
             preset.name().to_owned(),
             preset.driver().clone(),
             candidate.clone(),
-        )?;
+        )
+        .map_err(|source| CameraControlError::PresetDriverRejected { source })?;
         self.session.set_draft(candidate.clone());
         self.session.set_notice(None);
         Ok(())
@@ -1188,43 +1552,35 @@ impl DeviceControlsController {
         field: BiasField,
         value: i16,
         capabilities: &Evk4DeviceCapabilities,
-    ) -> Result<(), String> {
+    ) -> Result<(), CameraControlError> {
         match field.writability() {
             BiasWritability::Writable => {}
             BiasWritability::Unqualified => {
-                return Err(format!(
-                    "{} is omitted until its applicability to the detected sensor is verified.",
-                    field.label()
-                ));
+                return Err(CameraControlError::BiasUnqualified { field });
             }
             BiasWritability::SharedReference => {
-                return Err(format!(
-                    "{} is a shared threshold reference and stays read-only in this control surface.",
-                    field.label()
-                ));
+                return Err(CameraControlError::BiasSharedReference { field });
             }
         }
         if !BiasBounds::unsigned_byte().contains(value) {
-            return Err("Raw driver bias registers are unsigned 8-bit values. Enter 0–255.".into());
+            return Err(CameraControlError::RawBiasRegisterOutOfBounds);
         }
-        let bounds = bias_bounds(capabilities, field).ok_or_else(|| {
-            "This bias is read-only until matching native-driver documentation supplies safe bounds.".to_string()
-        })?;
+        let bounds =
+            bias_bounds(capabilities, field).ok_or(CameraControlError::BiasBoundsUnavailable)?;
         if !bounds.contains(value) {
-            return Err(format!(
-                "Value must be within the reported range {}–{}.",
-                bounds.minimum(),
-                bounds.maximum()
-            ));
+            return Err(CameraControlError::BiasValueOutOfRange {
+                minimum: bounds.minimum(),
+                maximum: bounds.maximum(),
+            });
         }
         let mut candidate = self
             .session
             .draft()
             .cloned()
-            .ok_or_else(|| "Camera configuration is not available.".to_string())?;
+            .ok_or(CameraControlError::CameraConfigurationNotAvailable)?;
         field.set(&mut candidate.biases, value);
         configuration::validate_sensor_configuration(&candidate, None)
-            .map_err(|error| error.to_string())?;
+            .map_err(|source| CameraControlError::Configuration { source })?;
         self.session.set_draft(candidate);
         self.session.set_notice(None);
         Ok(())
@@ -1235,55 +1591,49 @@ impl DeviceControlsController {
         snapshot: &Snapshot,
         field: BiasField,
         value: i16,
-    ) -> Result<(), String> {
+    ) -> Result<(), CameraControlError> {
         if field.bounds_policy() != BiasBoundsPolicy::NativeThresholdRepresentation {
-            return Err(
-                "Expert raw entry is limited to the ON and OFF threshold registers.".into(),
-            );
+            return Err(CameraControlError::ExpertRawThresholdFieldOnly);
         }
         if !BiasBounds::unsigned_byte().contains(value) {
-            return Err("Enter an unsigned 8-bit raw register code from 0 to 255.".into());
+            return Err(CameraControlError::RawThresholdRegisterOutOfRange);
         }
         if !snapshot
             .configuration_state
             .as_ref()
             .is_some_and(|state| self.generation() == Some(state.session_generation))
         {
-            return Err(
-                "Camera configuration generation is stale. Wait for the fresh session state."
-                    .into(),
-            );
+            return Err(CameraControlError::ConfigurationGenerationStale);
         }
         if snapshot.pending_camera_reopen || self.pending_for_ui(snapshot).is_some() {
-            return Err(
-                "Wait for the outstanding camera configuration operation before editing.".into(),
-            );
+            return Err(CameraControlError::OutstandingConfigurationOperationEditing);
         }
         if !self.may_submit_after_result(snapshot) {
-            return Err(
-                "A matching camera driver-call return is required before editing another request."
-                    .into(),
-            );
+            return Err(CameraControlError::DriverCallReturnRequiredForEdit);
         }
         let descriptor_available = snapshot
             .device_capabilities
             .as_ref()
             .is_some_and(|capabilities| raw_threshold_descriptor(capabilities, field).is_some());
         if !descriptor_available {
-            return Err("The native driver has not published a separate raw-register representation bound for this threshold.".into());
+            return Err(CameraControlError::RawThresholdDescriptorUnavailable);
         }
         self.update_when_writable(snapshot, |configuration| {
             field.set(&mut configuration.biases, value)
         })
     }
 
-    pub(super) fn set_mask(&mut self, target: EditTarget, text: &str) -> Result<(), String> {
-        let mask = target.mask_kind().ok_or("Not a mask field.")?;
+    pub(super) fn set_mask(
+        &mut self,
+        target: EditTarget,
+        text: &str,
+    ) -> Result<(), CameraControlError> {
+        let mask = target.mask_kind().ok_or(CameraControlError::NotMaskField)?;
         let mut candidate = self
             .session
             .draft()
             .cloned()
-            .ok_or_else(|| "Camera configuration is not available.".to_string())?;
+            .ok_or(CameraControlError::CameraConfigurationNotAvailable)?;
         let words = parse_mask_words(text, mask_length(mask.edit_target()))?;
         match mask {
             MaskKind::X => candidate.x_mask = words,
@@ -1291,7 +1641,7 @@ impl DeviceControlsController {
             MaskKind::Pixel => candidate.pixel_mask = words,
         }
         configuration::validate_sensor_configuration(&candidate, None)
-            .map_err(|error| error.to_string())?;
+            .map_err(|source| CameraControlError::Configuration { source })?;
         self.session.set_draft(candidate);
         self.session.set_notice(None);
         Ok(())
@@ -1300,15 +1650,15 @@ impl DeviceControlsController {
     pub(super) fn update(
         &mut self,
         update: impl FnOnce(&mut DeviceSensorConfiguration),
-    ) -> Result<(), String> {
+    ) -> Result<(), CameraControlError> {
         let mut candidate = self
             .session
             .draft()
             .cloned()
-            .ok_or_else(|| "Camera configuration is not available.".to_string())?;
+            .ok_or(CameraControlError::CameraConfigurationNotAvailable)?;
         update(&mut candidate);
         configuration::validate_sensor_configuration(&candidate, None)
-            .map_err(|error| error.to_string())?;
+            .map_err(|source| CameraControlError::Configuration { source })?;
         self.session.set_draft(candidate);
         self.session.set_notice(None);
         Ok(())
@@ -1318,43 +1668,42 @@ impl DeviceControlsController {
         &mut self,
         snapshot: &Snapshot,
         update: impl FnOnce(&mut DeviceSensorConfiguration),
-    ) -> Result<(), String> {
+    ) -> Result<(), CameraControlError> {
         if !writes_allowed(snapshot) {
-            return Err(
-                "Sensor writes are locked by the active source or live recording state.".into(),
-            );
+            return Err(CameraControlError::SensorWritesLocked);
         }
         self.update(update)
     }
 
-    pub(super) fn revert(&mut self) -> Result<(), String> {
+    pub(super) fn revert(&mut self) -> Result<(), CameraControlError> {
         let acknowledged = self
             .applied()
             .cloned()
-            .ok_or_else(|| "No confirmed configuration is available to revert to.".to_string())?;
+            .ok_or(CameraControlError::NoConfirmedConfigurationToRevert)?;
         self.session.set_draft(acknowledged);
         self.session.set_notice(None);
         Ok(())
     }
 
-    pub(super) fn stage_driver_defaults(&mut self, snapshot: &Snapshot) -> Result<(), String> {
+    pub(super) fn stage_driver_defaults(
+        &mut self,
+        snapshot: &Snapshot,
+    ) -> Result<(), CameraControlError> {
         if !writes_allowed(snapshot) {
-            return Err("Driver defaults can only be staged for a ready camera while recording is confirmed idle.".into());
+            return Err(CameraControlError::DriverDefaultsRequireIdleCamera);
         }
         if self.pending_for_ui(snapshot).is_some() {
-            return Err(
-                "Wait for the outstanding submission status before staging defaults.".into(),
-            );
+            return Err(CameraControlError::OutstandingSubmissionBeforeDefaults);
         }
         let capabilities = snapshot
             .device_capabilities
             .as_ref()
-            .ok_or_else(|| "Camera attribute descriptors are unavailable.".to_string())?;
+            .ok_or(CameraControlError::CameraAttributeDescriptorsUnavailable)?;
         let mut candidate = self
             .session
             .draft()
             .cloned()
-            .ok_or_else(|| "Camera configuration is not available.".to_string())?;
+            .ok_or(CameraControlError::CameraConfigurationNotAvailable)?;
         let previous = candidate.clone();
         let defaults = default_configuration_from_descriptors(capabilities);
         for field in BiasField::ALL {
@@ -1429,11 +1778,9 @@ impl DeviceControlsController {
             }
         }
         configuration::validate_sensor_configuration(&candidate, None)
-            .map_err(|error| error.to_string())?;
+            .map_err(|source| CameraControlError::Configuration { source })?;
         if candidate == previous {
-            return Err(
-                "No supported descriptor defaults are available. Unqualified biases and open-time settings are excluded.".into(),
-            );
+            return Err(CameraControlError::NoSupportedDescriptorDefaults);
         }
         self.session.set_draft(candidate);
         self.session.set_notice(None);
@@ -1443,7 +1790,7 @@ impl DeviceControlsController {
     pub(super) fn prepare_live_apply(
         &self,
         snapshot: &Snapshot,
-    ) -> Result<PreparedConfigurationAction, String> {
+    ) -> Result<PreparedConfigurationAction, CameraControlError> {
         self.prepare_apply(snapshot, None)
     }
 
@@ -1451,7 +1798,7 @@ impl DeviceControlsController {
         &self,
         snapshot: &Snapshot,
         application: HotPixelMaskApplication,
-    ) -> Result<PreparedConfigurationAction, String> {
+    ) -> Result<PreparedConfigurationAction, CameraControlError> {
         self.prepare_apply(snapshot, Some(application))
     }
 
@@ -1459,39 +1806,32 @@ impl DeviceControlsController {
         &self,
         snapshot: &Snapshot,
         calibration: Option<HotPixelMaskApplication>,
-    ) -> Result<PreparedConfigurationAction, String> {
+    ) -> Result<PreparedConfigurationAction, CameraControlError> {
         if !writes_allowed(snapshot) {
-            return Err("Camera sensor writes are unavailable for this source or while capture/recording is locked.".into());
+            return Err(CameraControlError::CameraSensorWritesUnavailable);
         }
         if self.submitted_request().is_some() && !self.may_submit_after_result(snapshot) {
-            return Err("A matching camera driver-call return is required before submitting another request.".into());
+            return Err(CameraControlError::DriverCallReturnRequiredBeforeSubmit);
         }
         if self.pending_for_ui(snapshot).is_some() {
-            return Err(
-                "Waiting for the outstanding configuration submission before another apply.".into(),
-            );
+            return Err(CameraControlError::WaitingForOutstandingConfigurationSubmission);
         }
         if snapshot.pending_camera_reopen {
-            return Err(
-                "Wait for the outstanding camera configuration operation before another apply."
-                    .into(),
-            );
+            return Err(CameraControlError::OutstandingConfigurationOperationBeforeApply);
         }
         if !self.dirty() {
-            return Err("There are no camera-control changes to apply.".into());
+            return Err(CameraControlError::NoCameraControlChangesToApply);
         }
         let mut state = snapshot
             .configuration_state
             .clone()
-            .ok_or_else(|| "Camera configuration is not available.".to_string())?;
+            .ok_or(CameraControlError::CameraConfigurationNotAvailable)?;
         if self.generation() != Some(state.session_generation) {
-            return Err(
-                "Camera configuration generation changed. Wait for the fresh session state.".into(),
-            );
+            return Err(CameraControlError::ConfigurationGenerationChanged);
         }
         let requested = self
             .requested_live_configuration(snapshot)
-            .ok_or_else(|| "Camera configuration is not available.".to_string())?;
+            .ok_or(CameraControlError::CameraConfigurationNotAvailable)?;
         let mut retry_baseline = if state.request_id > state.acknowledged_request_id
             && matches!(
                 state.apply_status,
@@ -1504,9 +1844,12 @@ impl DeviceControlsController {
         if let Some(baseline) = retry_baseline.as_mut() {
             set_open_time_fields(baseline, &state.requested);
         }
-        let comparison = retry_baseline.as_ref().unwrap_or(&state.requested);
+        let comparison = match retry_baseline.as_ref() {
+            Some(baseline) => baseline,
+            None => &state.requested,
+        };
         if requested == *comparison {
-            return Err("Open-time changes require Reconnect Camera. There are no live sensor changes to apply.".into());
+            return Err(CameraControlError::OpenTimeChangesRequireReconnect);
         }
         state.requested = requested;
         configuration::validate_configuration_state(
@@ -1515,7 +1858,7 @@ impl DeviceControlsController {
             None,
             None,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|source| CameraControlError::Configuration { source })?;
         let expected = ConfigurationRequest::new(
             state.session_generation,
             state.request_id.saturating_add(1).max(1),
@@ -1537,58 +1880,43 @@ impl DeviceControlsController {
     pub(super) fn prepare_reopen(
         &self,
         snapshot: &Snapshot,
-    ) -> Result<PreparedConfigurationAction, String> {
+    ) -> Result<PreparedConfigurationAction, CameraControlError> {
         if !writes_allowed(snapshot) {
-            return Err(
-                "Camera reopen requires a live camera with reopen support and recording confirmed idle.".into(),
-            );
+            return Err(CameraControlError::CameraReopenUnavailable);
         }
         if snapshot.pending_camera_reopen || self.pending_for_ui(snapshot).is_some() {
-            return Err(
-                "Wait for the outstanding camera configuration operation before reconnecting."
-                    .into(),
-            );
+            return Err(CameraControlError::OutstandingConfigurationOperationBeforeReconnect);
         }
         if self.submitted_request().is_some() && !self.may_submit_after_result(snapshot) {
-            return Err(
-                "A matching camera driver-call return is required before another request.".into(),
-            );
+            return Err(CameraControlError::DriverCallReturnRequiredBeforeReconnect);
         }
         let mut state = snapshot
             .configuration_state
             .clone()
-            .ok_or_else(|| "Camera configuration is not available.".to_string())?;
+            .ok_or(CameraControlError::CameraConfigurationNotAvailable)?;
         if self.generation() != Some(state.session_generation) {
-            return Err(
-                "Camera configuration generation is stale. Wait for the fresh session state."
-                    .into(),
-            );
+            return Err(CameraControlError::ConfigurationGenerationStale);
         }
         let live_requested = self
             .requested_live_configuration(snapshot)
-            .ok_or_else(|| "Camera configuration is not available.".to_string())?;
+            .ok_or(CameraControlError::CameraConfigurationNotAvailable)?;
         if live_requested != state.requested {
-            return Err("Apply live sensor changes first. The open-time draft remains staged for reconnect.".into());
+            return Err(CameraControlError::ApplyLiveSensorChangesFirst);
         }
         let capabilities = snapshot
             .device_capabilities
             .as_ref()
             .filter(|capabilities| native_reopen_profile_available(capabilities))
-            .ok_or_else(|| {
-                format!(
-                    "Open-time controls require native EVK4 driver {} descriptors.",
-                    NATIVE_DRIVER_PROFILE.version
-                )
-            })?;
+            .ok_or(CameraControlError::NativeReopenDescriptorsUnavailable)?;
         let requested = self
             .requested_reopen_configuration(snapshot)
-            .ok_or_else(|| "Camera configuration is not available for reconnect.".to_string())?;
+            .ok_or(CameraControlError::CameraConfigurationNotAvailableForReconnect)?;
         configuration::validate_reopen_sensor_configuration(
             &state.requested,
             &requested,
             capabilities,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|source| CameraControlError::Configuration { source })?;
         state.requested = requested;
         configuration::validate_configuration_state(
             &state,
@@ -1596,7 +1924,7 @@ impl DeviceControlsController {
             None,
             None,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|source| CameraControlError::Configuration { source })?;
         let expected = ConfigurationRequest::new(
             state.session_generation,
             state.request_id.saturating_add(1).max(1),
@@ -1684,30 +2012,28 @@ impl DisplayControlsController {
     pub(super) fn prepare_apply(
         &self,
         snapshot: &Snapshot,
-    ) -> Result<PreparedDisplayRequest, String> {
+    ) -> Result<PreparedDisplayRequest, CameraControlError> {
         if snapshot.phase != Phase::Running || snapshot.source.is_none() {
-            return Err("Display settings require an active capture source.".into());
+            return Err(CameraControlError::DisplayRequiresActiveSource);
         }
         if self.submitted_request().is_some() && !self.may_submit_after_result(snapshot) {
-            return Err("A matching display driver-call return is required before submitting another request.".into());
+            return Err(CameraControlError::DisplayDriverCallReturnRequired);
         }
         if self.pending_for_ui(snapshot).is_some() {
-            return Err(
-                "Wait for the outstanding display submission status before another apply.".into(),
-            );
+            return Err(CameraControlError::DisplaySubmissionPending);
         }
         if !self.dirty() {
-            return Err("There are no display changes to apply.".into());
+            return Err(CameraControlError::NoDisplayChangesToApply);
         }
-        let mut state = snapshot.configuration_state.clone().ok_or_else(|| {
-            "Display settings are not available until the worker publishes its configuration."
-                .to_string()
-        })?;
+        let mut state = snapshot
+            .configuration_state
+            .clone()
+            .ok_or(CameraControlError::DisplayConfigurationUnavailable)?;
         state.visualization = self
             .session
             .draft()
             .cloned()
-            .ok_or_else(|| "Display settings are unavailable.".to_string())?;
+            .ok_or(CameraControlError::DisplaySettingsUnavailable)?;
         let expected = ConfigurationRequest::new(
             state.session_generation,
             state.request_id.saturating_add(1).max(1),
@@ -1719,10 +2045,11 @@ impl DisplayControlsController {
         })
     }
 
-    pub(super) fn revert(&mut self) -> Result<(), String> {
-        let acknowledged = self.applied().cloned().ok_or_else(|| {
-            "No confirmed display settings are available to revert to.".to_string()
-        })?;
+    pub(super) fn revert(&mut self) -> Result<(), CameraControlError> {
+        let acknowledged = self
+            .applied()
+            .cloned()
+            .ok_or(CameraControlError::NoConfirmedDisplaySettingsToRevert)?;
         self.session.set_draft(acknowledged);
         self.session.set_notice(None);
         Ok(())
@@ -1784,7 +2111,10 @@ pub(super) fn bias_bounds(
     else {
         return None;
     };
-    let bounds = BiasBounds::new(*minimum, *maximum).ok()?;
+    let bounds = match BiasBounds::new(*minimum, *maximum) {
+        Ok(bounds) => bounds,
+        Err(_) => return None,
+    };
     bounds.is_within_unsigned_byte().then_some(bounds)
 }
 
@@ -1823,13 +2153,13 @@ pub(super) fn raw_threshold_descriptor(
     }
 }
 
-pub(super) fn parse_raw_threshold_code(text: &str) -> Result<i16, String> {
+pub(super) fn parse_raw_threshold_code(text: &str) -> Result<i16, CameraControlError> {
     let value = text
         .trim()
         .parse::<i16>()
-        .map_err(|_| "Enter an unsigned 8-bit raw register code from 0 to 255.".to_string())?;
+        .map_err(|source| CameraControlError::RawThresholdParse { source })?;
     if !BiasBounds::unsigned_byte().contains(value) {
-        return Err("Enter an unsigned 8-bit raw register code from 0 to 255.".into());
+        return Err(CameraControlError::RawThresholdRegisterOutOfRange);
     }
     Ok(value)
 }
@@ -1987,23 +2317,26 @@ pub(super) fn format_bias_draft(value: Option<i16>) -> String {
     }
 }
 
-pub(super) fn parse_mask_words(text: &str, expected_length: usize) -> Result<Vec<u64>, String> {
+pub(super) fn parse_mask_words(
+    text: &str,
+    expected_length: usize,
+) -> Result<Vec<u64>, CameraControlError> {
     if text.len() > 512 {
-        return Err("Mask editor is limited to 512 bytes.".into());
+        return Err(CameraControlError::MaskEditorTooLong);
     }
     let words = text
         .split(',')
         .map(|part| {
             part.trim()
                 .parse::<u64>()
-                .map_err(|_| "Enter comma-separated unsigned 64-bit mask words.".to_string())
+                .map_err(|source| CameraControlError::MaskWordParse { source })
         })
         .collect::<Result<Vec<_>, _>>()?;
     if words.len() != expected_length {
-        return Err(format!(
-            "Mask requires exactly {expected_length} words. Received {}.",
-            words.len()
-        ));
+        return Err(CameraControlError::MaskWordCountMismatch {
+            expected: expected_length,
+            received: words.len(),
+        });
     }
     Ok(words)
 }
@@ -2617,7 +2950,15 @@ mod tests {
         assert_eq!(AttributeKind::from_id(wire::AttributeId::Unknown), None);
         assert_eq!(
             attribute_label(wire::AttributeId::Unknown),
-            Err("Attribute 0 is not a recognized camera field.".into())
+            Err(CameraControlError::UnrecognizedAttribute {
+                id: wire::AttributeId::Unknown
+            })
+        );
+        assert_eq!(
+            attribute_label(wire::AttributeId::Unknown)
+                .expect_err("unknown attribute")
+                .to_string(),
+            "Attribute 0 is not a recognized camera field."
         );
         for id in wire::AttributeId::ENUM_VALUES {
             assert_eq!(
@@ -2650,7 +2991,8 @@ mod tests {
 
     #[test]
     fn preset_stage_reports_non_bias_fields_by_their_own_label() {
-        let capabilities = configuration::evk4_device_capabilities("0.17.0", None).unwrap();
+        let capabilities = configuration::evk4_device_capabilities("0.17.0", None)
+            .expect("EVK4 capabilities fixture");
         for (id, expected) in [
             (wire::AttributeId::XMask, "X mask"),
             (wire::AttributeId::YMask, "Y mask"),
@@ -2667,7 +3009,47 @@ mod tests {
             .attributes
             .iter()
             .find(|attribute| attribute.id == wire::AttributeId::MaskIntersectionOnly)
-            .unwrap();
+            .expect("mask intersection descriptor");
         assert!(descriptor_live_writable(mask));
+    }
+
+    #[test]
+    fn typed_control_errors_preserve_parse_sources_and_display_copy() {
+        let threshold_error = parse_raw_threshold_code("not-a-code")
+            .expect_err("invalid raw threshold code");
+        assert!(matches!(
+            &threshold_error,
+            CameraControlError::RawThresholdParse { .. }
+        ));
+        assert!(std::error::Error::source(&threshold_error).is_some());
+        assert_eq!(
+            threshold_error.to_string(),
+            "Enter an unsigned 8-bit raw register code from 0 to 255."
+        );
+        let mask_error = parse_mask_words("bad", 20).expect_err("invalid mask word");
+        assert!(matches!(
+            &mask_error,
+            CameraControlError::MaskWordParse { .. }
+        ));
+        assert!(std::error::Error::source(&mask_error).is_some());
+        assert_eq!(
+            mask_error.to_string(),
+            "Enter comma-separated unsigned 64-bit mask words."
+        );
+    }
+
+    #[test]
+    fn preset_control_errors_preserve_the_preset_source() {
+        let error = CameraControlError::PresetFileRejected {
+            source: PresetError::InvalidName,
+        };
+        assert!(matches!(
+            &error,
+            CameraControlError::PresetFileRejected {
+                source: PresetError::InvalidName
+            }
+        ));
+        assert!(std::error::Error::source(&error).is_some());
+        assert_eq!(error.to_string(), PresetError::InvalidName.to_string());
     }
 }

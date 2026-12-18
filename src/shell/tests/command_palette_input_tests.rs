@@ -33,7 +33,11 @@ async fn empty_query_overlays_caret_on_placeholder_and_typed_query_keeps_caret_a
     let (fixture, window_cx) = cx.add_window_view(|_, _| QueryFixture {
         query: String::new(),
     });
-    let handle = window_cx.windows()[0];
+    let handle = window_cx
+        .windows()
+        .first()
+        .copied()
+        .expect("palette window");
     window_cx.simulate_window_resize(handle, size(px(480.), px(200.)));
     draw(window_cx);
     let query = window_cx

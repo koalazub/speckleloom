@@ -118,7 +118,7 @@ impl TelemetryPanel {
         sequence: u64,
         _cx: &mut Context<'_, Self>,
     ) {
-        let _ = self.observe_painted_frame_at(source, sequence, Instant::now());
+        self.observe_painted_frame_at(source, sequence, Instant::now());
     }
 
     pub(crate) fn observe_painted_frame_at(
@@ -126,13 +126,13 @@ impl TelemetryPanel {
         source: Source,
         sequence: u64,
         now: Instant,
-    ) -> Option<f64> {
+    ) {
         if self.phase != Phase::Running || self.source != Some(source) {
-            return None;
+            return;
         }
-        let rate = self.rendered_cadence.observe(source, sequence, now)?;
-        self.pending_rendered_fps = Some(rate);
-        Some(rate)
+        if let Some(rate) = self.rendered_cadence.observe(source, sequence, now) {
+            self.pending_rendered_fps = Some(rate);
+        }
     }
 }
 
@@ -348,9 +348,9 @@ fn detail_row(row: &TelemetryRow, palette: Palette) -> gpui::Stateful<gpui::Div>
 mod tests {
     use super::*;
     use crate::capture_protocol::{
-        AcquisitionDiagnostics, Diagnostics, PreviewDiagnostics, RecordingDiagnostics,
-        RepresentativeEventWindowBucketDiagnostics, RepresentativeEventWindowDiagnostics,
-        VisualizationDiagnostics, decode_diagnostics, wire,
+        AcquisitionDiagnostics, Diagnostics, PreviewDiagnostics, ProtocolError,
+        RecordingDiagnostics, RepresentativeEventWindowBucketDiagnostics,
+        RepresentativeEventWindowDiagnostics, VisualizationDiagnostics, decode_diagnostics, wire,
     };
     use gpui::{AppContext, Entity, TestAppContext};
     use std::time::Duration;
@@ -471,10 +471,17 @@ mod tests {
                 },
             );
             builder.finish(diagnostics, None);
-            let accepted = flatbuffers::root::<wire::Diagnostics<'_>>(builder.finished_data())
-                .ok()
-                .is_some_and(|diagnostics| decode_diagnostics(diagnostics).is_ok());
-            assert!(!accepted, "raw recording phase {raw}");
+            let diagnostics = flatbuffers::root::<wire::Diagnostics<'_>>(builder.finished_data())
+                .expect("synthetic diagnostics flatbuffer");
+            let decoded = decode_diagnostics(diagnostics);
+            assert!(
+                matches!(
+                    &decoded,
+                    Err(ProtocolError::UnknownEnum(error))
+                        if error.enum_name == "RecordingPhase" && error.raw == u16::from(raw)
+                ),
+                "raw recording phase {raw}: {decoded:?}"
+            );
         }
         for raw in 4..=u8::MAX {
             let mut builder = flatbuffers::FlatBufferBuilder::new();
@@ -493,13 +500,23 @@ mod tests {
                 },
             );
             builder.finish(diagnostics, None);
-            let accepted = flatbuffers::root::<wire::Diagnostics<'_>>(builder.finished_data())
-                .ok()
-                .is_some_and(|diagnostics| decode_diagnostics(diagnostics).is_ok());
-            assert!(!accepted, "raw visualization phase {raw}");
+            let diagnostics = flatbuffers::root::<wire::Diagnostics<'_>>(builder.finished_data())
+                .expect("synthetic diagnostics flatbuffer");
+            let decoded = decode_diagnostics(diagnostics);
+            assert!(
+                matches!(
+                    &decoded,
+                    Err(ProtocolError::UnknownEnum(error))
+                        if error.enum_name == "VisualizationPhase" && error.raw == u16::from(raw)
+                ),
+                "raw visualization phase {raw}: {decoded:?}"
+            );
         }
         let mut snapshot = running_telemetry_snapshot();
-        let diagnostics = snapshot.diagnostics.as_mut().unwrap();
+        let diagnostics = snapshot
+            .diagnostics
+            .as_mut()
+            .expect("telemetry diagnostics fixture");
         diagnostics.recording.phase = None;
         diagnostics.visualization.phase = None;
         assert_eq!(
@@ -531,13 +548,19 @@ mod tests {
         for sequence in 2..34 {
             let before = panel.update(cx, |panel, _| {
                 (
-                    panel.snapshot_update_gate.last_published_at.unwrap(),
+                    panel
+                        .snapshot_update_gate
+                        .last_published_at
+                        .expect("published snapshot timestamp"),
                     panel.publication.clone(),
                     panel.rendered_fps,
                 )
             });
             incoming.elapsed += Duration::from_millis(1);
-            let diagnostics = incoming.diagnostics.as_mut().unwrap();
+            let diagnostics = incoming
+                .diagnostics
+                .as_mut()
+                .expect("telemetry diagnostics fixture");
             diagnostics.acquisition.total_events = Some(sequence * 1000);
             diagnostics.preview.sequence = Some(sequence);
             diagnostics.preview.fps = Some(30.0 + sequence as f64);
@@ -548,7 +571,10 @@ mod tests {
             host.update(cx, |_, cx| cx.notify());
             cx.update(|window, app| window.draw(app).clear(app));
             panel.update(cx, |panel, _| {
-                let published_at = panel.snapshot_update_gate.last_published_at.unwrap();
+                let published_at = panel
+                    .snapshot_update_gate
+                    .last_published_at
+                    .expect("published snapshot timestamp");
                 if published_at == before.0 {
                     suppressed_redraws += 1;
                     assert_eq!(panel.publication, before.1);
@@ -582,7 +608,11 @@ mod tests {
             published
         );
 
-        let acquisition = &mut incoming.diagnostics.as_mut().unwrap().acquisition;
+        let acquisition = &mut incoming
+            .diagnostics
+            .as_mut()
+            .expect("telemetry diagnostics fixture")
+            .acquisition;
         acquisition.total_events = Some(2000);
         acquisition.total_rate_hz = Some(42.6);
         acquisition.dropped_packets = Some(0);
@@ -612,7 +642,7 @@ mod tests {
         incoming
             .diagnostics
             .as_mut()
-            .unwrap()
+            .expect("telemetry diagnostics fixture")
             .acquisition
             .representative_window = Some(RepresentativeEventWindowDiagnostics {
             bucket_duration_us: 200_000,
@@ -644,7 +674,12 @@ mod tests {
         let (panel, cx) = cx.add_window_view(TelemetryPanel::new);
         let mut incoming = running_telemetry_snapshot();
         panel.update(cx, |panel, cx| panel.update_snapshot(&incoming, cx));
-        incoming.diagnostics.as_mut().unwrap().preview.paused = true;
+        incoming
+            .diagnostics
+            .as_mut()
+            .expect("telemetry diagnostics fixture")
+            .preview
+            .paused = true;
         panel.update(cx, |panel, cx| {
             panel.update_snapshot(&incoming, cx);
             assert!(panel.publication.matches_snapshot(&incoming));
@@ -659,7 +694,11 @@ mod tests {
                 Some("Paused")
             );
         });
-        let recording = &mut incoming.diagnostics.as_mut().unwrap().recording;
+        let recording = &mut incoming
+            .diagnostics
+            .as_mut()
+            .expect("telemetry diagnostics fixture")
+            .recording;
         recording.phase = Some(wire::RecordingPhase::Failed);
         recording.error = Some("Synthetic recording failure".into());
         recording.bytes_written = Some(8192);
@@ -677,7 +716,11 @@ mod tests {
                 Some("Synthetic recording failure")
             );
         });
-        let recording = &mut incoming.diagnostics.as_mut().unwrap().recording;
+        let recording = &mut incoming
+            .diagnostics
+            .as_mut()
+            .expect("telemetry diagnostics fixture")
+            .recording;
         recording.phase = Some(wire::RecordingPhase::Completed);
         recording.error = None;
         recording.bytes_written = Some(16_384);
@@ -744,7 +787,12 @@ mod tests {
             telemetry_view_derive_count_for_test(),
             derives_after_publish
         );
-        incoming.diagnostics.as_mut().unwrap().preview.paused = true;
+        incoming
+            .diagnostics
+            .as_mut()
+            .expect("telemetry diagnostics fixture")
+            .preview
+            .paused = true;
         panel.update(cx, |panel, cx| panel.update_snapshot(&incoming, cx));
         assert_eq!(
             crate::process_supervisor::snapshot_clone_count_for_test(),

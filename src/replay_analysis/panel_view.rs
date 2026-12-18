@@ -67,6 +67,7 @@ impl TimelineCursorView {
         snapshot: Option<&ReplayAnalysisSnapshot>,
         displayed_cursor_us: Option<u64>,
         range_drag_range: Option<SensorTimeRange>,
+        committed_selection: Option<SensorTimeRange>,
     ) -> Self {
         let Some(timeline) = snapshot.map(|snapshot| &snapshot.timeline) else {
             return Self {
@@ -80,14 +81,12 @@ impl TimelineCursorView {
         let bounds = timeline.sensor_time_range;
         let cursor_us = displayed_cursor_us.unwrap_or(timeline.cursor_us);
         let cursor_marker = Some(bounds.fraction_at(u128::from(cursor_us)) as f32);
-        let selection = range_drag_range
-            .or_else(|| timeline.selection().ok().flatten())
-            .map(|range| {
-                (
-                    bounds.fraction_at(u128::from(range.start_us)) as f32,
-                    bounds.fraction_at(range.end_us_exclusive) as f32,
-                )
-            });
+        let selection = range_drag_range.or(committed_selection).map(|range| {
+            (
+                bounds.fraction_at(u128::from(range.start_us)) as f32,
+                bounds.fraction_at(range.end_us_exclusive) as f32,
+            )
+        });
         let position_us = Some(bounds.elapsed_us(cursor_us));
         let duration_us = Some(bounds.span_us());
         Self {
@@ -187,7 +186,12 @@ impl<'a> ReplayPanelView<'a> {
         let filters_dirty = panel.controller.filters_dirty();
         let filters_can_apply = can_request && filters_dirty && filter_validation.is_none();
         let filter_count = draft_filters.map_or(0, |filters| filters.filters.len());
-        let selected_range = timeline.and_then(|timeline| timeline.selection().ok().flatten());
+        let (selected_range, selection_error) =
+            match timeline.map(ReplayTimelineDescriptor::selection) {
+                Some(Ok(selection)) => (selection, None),
+                Some(Err(error)) => (None, Some(error)),
+                None => (None, None),
+            };
         let derived_export_ready =
             snapshot.is_some_and(|snapshot| !snapshot.filters.filters.is_empty() && !filters_dirty);
         let export_enabled = can_request
@@ -212,9 +216,18 @@ impl<'a> ReplayPanelView<'a> {
         let range_drag_range = panel
             .timeline_bounds()
             .and_then(|bounds| panel.range_drag.and_then(|drag| drag.range(bounds)));
-        let cursor = TimelineCursorView::new(snapshot, displayed_cursor_us, range_drag_range);
+        let cursor = TimelineCursorView::new(
+            snapshot,
+            displayed_cursor_us,
+            range_drag_range,
+            selected_range,
+        );
         let gate_text = panel.gate_text();
-        let status_text = panel.message.clone().unwrap_or_else(|| gate_text.clone());
+        let status_text = match (&panel.message, selection_error.as_ref()) {
+            (Some(message), _) => message.clone(),
+            (None, Some(error)) => error.to_string(),
+            (None, None) => gate_text.clone(),
+        };
         let counts_empty = snapshot.map_or_else(
             || "Counts appear when replay connects.".to_owned(),
             |snapshot| {

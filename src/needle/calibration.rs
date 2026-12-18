@@ -2,6 +2,120 @@ use native_instruments::ScopeChannel;
 
 use super::readback::ScopeReadback;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationPointLabel {
+    A,
+    B,
+}
+
+impl CalibrationPointLabel {
+    fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NeedleCalibrationError {
+    SoftLimitsNotFinite,
+    SoftLimitsMustBracketZero,
+    SoftLimitsMinimumNotLessThanMaximum,
+    SeparationNotFinite,
+    SeparationNotNumber {
+        source: std::num::ParseFloatError,
+    },
+    SeparationEmpty,
+    CalibrationZeroNotFinite,
+    CalibrationSlopeInvalid,
+    CalibrationTimestampRequired,
+    CalibrationProvenanceRequired,
+    LvdtVoltageNotFinite,
+    LvdtDisplacementNotFinite,
+    LvdtPeakToPeakVoltageInvalid,
+    PointVoltageNotFinite {
+        point: CalibrationPointLabel,
+    },
+    PointPositionNotFinite {
+        point: CalibrationPointLabel,
+    },
+    PointsNotDistinct,
+    PointAMissing {
+        channel: ScopeChannel,
+    },
+    PointBMissing {
+        channel: ScopeChannel,
+    },
+}
+
+impl std::fmt::Display for NeedleCalibrationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SoftLimitsNotFinite => {
+                formatter.write_str("Needle soft limits must be finite numbers.")
+            }
+            Self::SoftLimitsMustBracketZero => {
+                formatter.write_str("Needle soft limits must bracket zero displacement.")
+            }
+            Self::SoftLimitsMinimumNotLessThanMaximum => formatter
+                .write_str("Needle soft limit minimum must be less than the maximum."),
+            Self::SeparationNotFinite => formatter
+                .write_str("Known separation must be a finite number greater than 0 mm."),
+            Self::SeparationNotNumber { .. } => {
+                formatter.write_str("Known separation must be a number in mm.")
+            }
+            Self::SeparationEmpty => formatter.write_str("Enter the known separation in mm."),
+            Self::CalibrationZeroNotFinite => {
+                formatter.write_str("Calibration zero voltage must be finite.")
+            }
+            Self::CalibrationSlopeInvalid => {
+                formatter.write_str("Calibration slope must be finite and nonzero.")
+            }
+            Self::CalibrationTimestampRequired => {
+                formatter.write_str("Calibration timestamp is required.")
+            }
+            Self::CalibrationProvenanceRequired => {
+                formatter.write_str("Calibration provenance is required.")
+            }
+            Self::LvdtVoltageNotFinite => formatter.write_str("LVDT voltage must be finite."),
+            Self::LvdtDisplacementNotFinite => {
+                formatter.write_str("LVDT displacement is not finite.")
+            }
+            Self::LvdtPeakToPeakVoltageInvalid => formatter
+                .write_str("LVDT peak-to-peak voltage must be finite and nonnegative."),
+            Self::PointVoltageNotFinite { point } => {
+                write!(formatter, "Point {} voltage must be finite.", point.label())
+            }
+            Self::PointPositionNotFinite { point } => {
+                write!(formatter, "Point {} position must be finite.", point.label())
+            }
+            Self::PointsNotDistinct => {
+                formatter.write_str("Calibration points need distinct positions.")
+            }
+            Self::PointAMissing { channel } => write!(
+                formatter,
+                "Set point A from live {} first.",
+                channel.label()
+            ),
+            Self::PointBMissing { channel } => write!(
+                formatter,
+                "Set point B from live {} first.",
+                channel.label()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NeedleCalibrationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SeparationNotNumber { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
 pub const DEFAULT_NEEDLE_SOFT_LIMIT_MIN_MM: f64 = -2.0;
 pub const DEFAULT_NEEDLE_SOFT_LIMIT_MAX_MM: f64 = 2.0;
 pub const DEFAULT_CALIBRATION_SEPARATION_MM: f64 = 1.0;
@@ -25,15 +139,15 @@ impl Default for NeedleSoftLimits {
 }
 
 impl NeedleSoftLimits {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), NeedleCalibrationError> {
         if !self.min_mm.is_finite() || !self.max_mm.is_finite() {
-            return Err("Needle soft limits must be finite numbers.".into());
+            return Err(NeedleCalibrationError::SoftLimitsNotFinite);
         }
         if self.min_mm >= 0.0 || self.max_mm <= 0.0 {
-            return Err("Needle soft limits must bracket zero displacement.".into());
+            return Err(NeedleCalibrationError::SoftLimitsMustBracketZero);
         }
         if self.min_mm >= self.max_mm {
-            return Err("Needle soft limit minimum must be less than the maximum.".into());
+            return Err(NeedleCalibrationError::SoftLimitsMinimumNotLessThanMaximum);
         }
         Ok(())
     }
@@ -183,7 +297,7 @@ impl CalibrationDirection {
         }
     }
 
-    pub fn positions_mm(self, separation_mm: f64) -> Result<(f64, f64), String> {
+    pub fn positions_mm(self, separation_mm: f64) -> Result<(f64, f64), NeedleCalibrationError> {
         validate_separation_mm(separation_mm)?;
         let half = separation_mm / 2.0;
         Ok(match self {
@@ -193,21 +307,21 @@ impl CalibrationDirection {
     }
 }
 
-pub fn validate_separation_mm(separation_mm: f64) -> Result<(), String> {
+pub fn validate_separation_mm(separation_mm: f64) -> Result<(), NeedleCalibrationError> {
     if !separation_mm.is_finite() || separation_mm <= 0.0 {
-        return Err("Known separation must be a finite number greater than 0 mm.".into());
+        return Err(NeedleCalibrationError::SeparationNotFinite);
     }
     Ok(())
 }
 
-pub fn parse_calibration_separation_mm(text: &str) -> Result<f64, String> {
+pub fn parse_calibration_separation_mm(text: &str) -> Result<f64, NeedleCalibrationError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("Enter the known separation in mm.".into());
+        return Err(NeedleCalibrationError::SeparationEmpty);
     }
     let value: f64 = trimmed
         .parse()
-        .map_err(|_| "Known separation must be a number in mm.".to_string())?;
+        .map_err(|source| NeedleCalibrationError::SeparationNotNumber { source })?;
     validate_separation_mm(value)?;
     Ok(value)
 }
@@ -221,38 +335,41 @@ pub struct NeedleCalibration {
 }
 
 impl NeedleCalibration {
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), NeedleCalibrationError> {
         if !self.zero_voltage_v.is_finite() {
-            return Err("Calibration zero voltage must be finite.".into());
+            return Err(NeedleCalibrationError::CalibrationZeroNotFinite);
         }
         if !self.volts_per_mm.is_finite() || self.volts_per_mm == 0.0 {
-            return Err("Calibration slope must be finite and nonzero.".into());
+            return Err(NeedleCalibrationError::CalibrationSlopeInvalid);
         }
         if self.calibrated_unix_ms == 0 {
-            return Err("Calibration timestamp is required.".into());
+            return Err(NeedleCalibrationError::CalibrationTimestampRequired);
         }
         if self.provenance.trim().is_empty() {
-            return Err("Calibration provenance is required.".into());
+            return Err(NeedleCalibrationError::CalibrationProvenanceRequired);
         }
         Ok(())
     }
 
-    pub fn displacement_mm(&self, mean_voltage_v: f64) -> Result<f64, String> {
+    pub fn displacement_mm(&self, mean_voltage_v: f64) -> Result<f64, NeedleCalibrationError> {
         self.validate()?;
         if !mean_voltage_v.is_finite() {
-            return Err("LVDT voltage must be finite.".into());
+            return Err(NeedleCalibrationError::LvdtVoltageNotFinite);
         }
         let mm = (mean_voltage_v - self.zero_voltage_v) / self.volts_per_mm;
         if !mm.is_finite() {
-            return Err("LVDT displacement is not finite.".into());
+            return Err(NeedleCalibrationError::LvdtDisplacementNotFinite);
         }
         Ok(mm)
     }
 
-    pub fn peak_to_peak_mm(&self, peak_to_peak_voltage_v: f64) -> Result<f64, String> {
+    pub fn peak_to_peak_mm(
+        &self,
+        peak_to_peak_voltage_v: f64,
+    ) -> Result<f64, NeedleCalibrationError> {
         self.validate()?;
         if !peak_to_peak_voltage_v.is_finite() || peak_to_peak_voltage_v < 0.0 {
-            return Err("LVDT peak-to-peak voltage must be finite and nonnegative.".into());
+            return Err(NeedleCalibrationError::LvdtPeakToPeakVoltageInvalid);
         }
         Ok(peak_to_peak_voltage_v / self.volts_per_mm.abs())
     }
@@ -286,26 +403,33 @@ pub fn fit_calibration_from_points(
     point_b: CalibrationPoint,
     calibrated_unix_ms: u64,
     provenance: String,
-) -> Result<NeedleCalibration, String> {
-    for (label, point) in [("A", point_a), ("B", point_b)] {
+) -> Result<NeedleCalibration, NeedleCalibrationError> {
+    for (point_label, point) in [
+        (CalibrationPointLabel::A, point_a),
+        (CalibrationPointLabel::B, point_b),
+    ] {
         if !point.voltage_v.is_finite() {
-            return Err(format!("Point {label} voltage must be finite."));
+            return Err(NeedleCalibrationError::PointVoltageNotFinite {
+                point: point_label,
+            });
         }
         if !point.position_mm.is_finite() {
-            return Err(format!("Point {label} position must be finite."));
+            return Err(NeedleCalibrationError::PointPositionNotFinite {
+                point: point_label,
+            });
         }
     }
     let delta_mm = point_b.position_mm - point_a.position_mm;
     if !delta_mm.is_finite() || delta_mm == 0.0 {
-        return Err("Calibration points need distinct positions.".into());
+        return Err(NeedleCalibrationError::PointsNotDistinct);
     }
     let volts_per_mm = (point_b.voltage_v - point_a.voltage_v) / delta_mm;
     if !volts_per_mm.is_finite() || volts_per_mm == 0.0 {
-        return Err("Calibration slope must be finite and nonzero.".into());
+        return Err(NeedleCalibrationError::CalibrationSlopeInvalid);
     }
     let zero_voltage_v = point_a.voltage_v - volts_per_mm * point_a.position_mm;
     if !zero_voltage_v.is_finite() {
-        return Err("Calibration zero voltage must be finite.".into());
+        return Err(NeedleCalibrationError::CalibrationZeroNotFinite);
     }
     let calibration = NeedleCalibration {
         zero_voltage_v,
@@ -343,7 +467,7 @@ pub fn build_calibration(
     point_a: CapturedVoltage,
     point_b: CapturedVoltage,
     calibrated_unix_ms: u64,
-) -> Result<NeedleCalibration, String> {
+) -> Result<NeedleCalibration, NeedleCalibrationError> {
     let (a_position_mm, b_position_mm) = direction.positions_mm(separation_mm)?;
     build_calibration_from_points(
         channel,
@@ -366,7 +490,7 @@ pub fn build_calibration_from_points(
     point_a: CalibrationPoint,
     point_b: CalibrationPoint,
     calibrated_unix_ms: u64,
-) -> Result<NeedleCalibration, String> {
+) -> Result<NeedleCalibration, NeedleCalibrationError> {
     let separation_mm = (point_b.position_mm - point_a.position_mm).abs();
     let provenance = calibration_provenance(channel, point_a, point_b, separation_mm);
     fit_calibration_from_points(point_a, point_b, calibrated_unix_ms, provenance)

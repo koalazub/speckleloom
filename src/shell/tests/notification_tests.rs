@@ -17,10 +17,10 @@ use std::{
 async fn close_wait_includes_native_cli_escalation_and_reaping(cx: &mut TestAppContext) {
     use std::{fs, time::Duration};
     cx.executor().allow_parking();
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().expect("temporary directory");
     let executable = scratch.path().join("owned-cli");
     let source = scratch.path().join("source.mcap");
-    fs::write(&source, b"unchanged fixture source").unwrap();
+    fs::write(&source, b"unchanged fixture source").expect("fixture source");
     crate::install_test_child(&executable);
     let jobs = crate::native_event_job::NativeEventJobManager::default();
     let mut changes = jobs.subscribe();
@@ -30,7 +30,7 @@ async fn close_wait_includes_native_cli_escalation_and_reaping(cx: &mut TestAppC
         source.clone(),
         Some(scratch.path().join("export")),
     )
-    .unwrap();
+    .expect("start native event job");
     let process_id = loop {
         let snapshot = jobs.snapshot();
         if let Some(process_id) = snapshot
@@ -38,7 +38,9 @@ async fn close_wait_includes_native_cli_escalation_and_reaping(cx: &mut TestAppC
             .lines()
             .find_map(|line| line.strip_prefix("CLOSE_JOB_PID="))
         {
-            break process_id.parse::<i32>().unwrap();
+            break process_id
+                .parse::<i32>()
+                .expect("native child process id");
         }
         assert!(snapshot.status.is_active());
         assert!(changes.changed().await);
@@ -61,7 +63,7 @@ async fn close_wait_includes_native_cli_escalation_and_reaping(cx: &mut TestAppC
         phase: Phase::Running,
         ..Snapshot::default()
     });
-    jobs.cancel().unwrap();
+    jobs.cancel().expect("cancel native event job");
     while jobs.snapshot().status.is_active() {
         assert!(changes.changed().await);
     }
@@ -71,7 +73,7 @@ async fn close_wait_includes_native_cli_escalation_and_reaping(cx: &mut TestAppC
     })
     .await;
     drop(capture_receiver);
-    let _ = supervisor.install_test_control_channel(Snapshot::default());
+    drop(supervisor.install_test_control_channel(Snapshot::default()));
     assert!(close_wait.await);
     assert!(!jobs.snapshot().status.is_active());
     assert_eq!(unsafe { libc::kill(process_id, 0) }, -1);
@@ -79,7 +81,10 @@ async fn close_wait_includes_native_cli_escalation_and_reaping(cx: &mut TestAppC
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)
     );
-    assert_eq!(fs::read(source).unwrap(), b"unchanged fixture source");
+    assert_eq!(
+        fs::read(source).expect("fixture source remains readable"),
+        b"unchanged fixture source"
+    );
 }
 
 #[gpui::test]
@@ -93,7 +98,7 @@ async fn startup_window_state_tracks_closure_and_rejects_invalid_transitions(
             })
         })
         .await
-        .unwrap();
+        .expect("first fixture window");
     let other = cx
         .update(|app| {
             crate::gpui_task::open_window_task(app, gpui::WindowOptions::default(), |_, app| {
@@ -101,7 +106,7 @@ async fn startup_window_state_tracks_closure_and_rejects_invalid_transitions(
             })
         })
         .await
-        .unwrap();
+        .expect("second fixture window");
     let main_handle = gpui::WindowHandle::<super::CaptureWindow>::new(first.window_id());
     let mut state = super::StartupWindowState::Opening;
     assert!(state.open_handle().is_none());
@@ -152,7 +157,7 @@ async fn app_quit_without_window_settles_after_window_close_and_active_cleanup(
     assert!(coordinator.borrow().blocks_actions());
     assert!(!jobs.can_start());
     drop(controls);
-    let _ = supervisor.install_test_control_channel(Snapshot::default());
+    drop(supervisor.install_test_control_channel(Snapshot::default()));
     cx.run_until_parked();
     assert_eq!(
         coordinator.borrow().action(),
@@ -363,7 +368,7 @@ async fn independent_snapshot_consumers_and_terminal_wait_follow_real_child_even
             output: PathBuf::new(),
             telemetry: false,
         })
-        .unwrap();
+        .expect("start native replay worker");
     let ready = wait_for_snapshot(&supervisor, &ready_subscription, |snapshot| {
         snapshot.phase == Phase::Running && snapshot.diagnostics.is_some()
     })
@@ -382,7 +387,9 @@ async fn independent_snapshot_consumers_and_terminal_wait_follow_real_child_even
     ));
     std::future::poll_fn(|cx| match close_wait.as_mut().poll(cx) {
         Poll::Pending => Poll::Ready(()),
-        Poll::Ready(_) => panic!("child was terminal before the stop release"),
+        Poll::Ready(_) => std::panic::resume_unwind(Box::new(
+            "child was terminal before the stop release",
+        )),
     })
     .await;
     supervisor.stop();

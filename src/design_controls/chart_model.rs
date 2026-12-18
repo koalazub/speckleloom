@@ -110,8 +110,14 @@ mod tests {
         ];
         let scale = StackedSparklineScale::measure(&buckets);
         assert!(!scale.is_empty());
-        assert_eq!(scale.fractions(buckets[0]), (0.6, 0.4));
-        assert_eq!(scale.fractions(buckets[1]), (0.2, 0.1));
+        assert_eq!(
+            scale.fractions(*buckets.first().expect("first bucket")),
+            (0.6, 0.4)
+        );
+        assert_eq!(
+            scale.fractions(*buckets.get(1).expect("second bucket")),
+            (0.2, 0.1)
+        );
         assert!(StackedSparklineScale::measure(&[]).is_empty());
         assert!(
             StackedSparklineScale::measure(&[StackedSparklineBucket {
@@ -141,7 +147,7 @@ mod tests {
             },
         ];
         let scale = QuantileBandScale::measure(&buckets).expect("finite scale");
-        let first = scale.fractions(buckets[0]);
+        let first = scale.fractions(*buckets.first().expect("first quantile bucket"));
         assert_eq!(first.min, 0.0);
         assert_eq!(first.max, 1.0);
         assert_eq!(first.median, 0.5);

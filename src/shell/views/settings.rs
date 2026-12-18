@@ -39,20 +39,18 @@ impl SettingsShell {
         window_size: Option<settings::WindowSize>,
         cx: &mut Context<'_, Self>,
     ) -> Result<(), String> {
-        self.settings
-            .update(cx, |settings, cx| {
-                settings.apply(
-                    settings::SettingsChanges {
-                        accumulation_ms: accumulation,
-                        fit_to_window: fit,
-                        output_dir: output,
-                        window_size,
-                        ..Default::default()
-                    },
-                    cx,
-                )
-            })
-            .map_err(|error| error.to_string())
+        self.settings.update(cx, |settings, cx| {
+            settings.apply(
+                settings::SettingsChanges {
+                    accumulation_ms: accumulation,
+                    fit_to_window: fit,
+                    output_dir: output,
+                    window_size,
+                    ..Default::default()
+                },
+                cx,
+            )
+        })
     }
 }
 

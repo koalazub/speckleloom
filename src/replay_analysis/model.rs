@@ -196,7 +196,7 @@ impl ReplayTimelineDescriptor {
         };
         if !self.sensor_time_range.includes(range) {
             return Err(ReplayControllerError::InvalidRange(
-                "Choose a range inside the replay.".into(),
+                ReplayRangeError::RangeInsideReplay,
             ));
         }
         Ok(Some(range))
@@ -207,12 +207,13 @@ impl ReplayTimelineDescriptor {
             self.sensor_time_range.start_us,
             self.sensor_time_range.end_us_inclusive,
         )?;
-        if validate_playback_rate(self.rate).is_err()
-            || self.activity_on.len() != self.activity_off.len()
+        validate_playback_rate(self.rate).map_err(|source| {
+            ReplayControllerError::InvalidParameters(ReplayParameterError::PlaybackRate { source })
+        })?;
+        if self.activity_on.len() != self.activity_off.len()
             || self.activity_on.len() > MAX_ACTIVITY_BINS
             || self.source_path.as_os_str().is_empty()
             || !self.sensor_time_range.contains(self.cursor_us)
-            || self.playback.validate(self.sensor_time_range).is_err()
             || self.previous_step_target_us.is_some_and(|time| {
                 !self.sensor_time_range.contains(time) || time >= self.cursor_us
             })
@@ -221,9 +222,10 @@ impl ReplayTimelineDescriptor {
             })
         {
             return Err(ReplayControllerError::InvalidSnapshot(
-                "This recording's timeline is unavailable. Try opening it again.".into(),
+                ReplaySnapshotError::TimelineUnavailable,
             ));
         }
+        self.playback.validate(self.sensor_time_range)?;
         self.selection()?;
         Ok(())
     }
@@ -429,7 +431,192 @@ pub struct ReplayAnalysisResult {
     pub outcome: ReplayAnalysisOutcome,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReplayRangeError {
+    PlaybackSelection { source: PlaybackSelectionError },
+    RangeInsideReplay,
+    PlayPositionOutsideRecording,
+    PositionInsideRecording,
+    InPointBeforeOutPoint,
+    OutPointAfterInPointAndStart,
+    RangeInsideRecording,
+    NoLaterEvent,
+    NoEarlierEvent,
+}
+
+impl std::fmt::Display for ReplayRangeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PlaybackSelection { source } => match source {
+                PlaybackSelectionError::EmptyRange { .. }
+                | PlaybackSelectionError::EndExceedsSensorBoundary { .. } => formatter.write_str(
+                    "Enter a valid time range. The start must come before the end.",
+                ),
+                PlaybackSelectionError::UnorderedBounds { .. } => {
+                    formatter.write_str("Inclusive replay time bounds must be ordered.")
+                }
+                PlaybackSelectionError::SelectionOutsideBounds => {
+                    formatter.write_str("The playback selection is outside the recording.")
+                }
+                PlaybackSelectionError::NonFiniteFraction => {
+                    formatter.write_str("The replay timeline position must be finite.")
+                }
+            },
+            Self::RangeInsideReplay => formatter.write_str("Choose a range inside the replay."),
+            Self::PlayPositionOutsideRecording => {
+                formatter.write_str("The play position is outside the recording.")
+            }
+            Self::PositionInsideRecording => {
+                formatter.write_str("Choose a position inside the recording.")
+            }
+            Self::InPointBeforeOutPoint => {
+                formatter.write_str("The in point must come before the out point.")
+            }
+            Self::OutPointAfterInPointAndStart => formatter.write_str(
+                "The out point must come after the in point and the start of the recording.",
+            ),
+            Self::RangeInsideRecording => {
+                formatter.write_str("Choose a range inside the recording.")
+            }
+            Self::NoLaterEvent => formatter.write_str("No later event to step to."),
+            Self::NoEarlierEvent => formatter.write_str("No earlier event to step to."),
+        }
+    }
+}
+
+impl std::error::Error for ReplayRangeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::PlaybackSelection { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReplayParameterError {
+    PlaybackRate {
+        source: event_filters::PlaybackRateError,
+    },
+    TimelineLayoutUnavailable,
+    ExportDirectoryRequired,
+    FilteredExportNeedsFilter,
+    FilteredExportDraftDirty,
+    FilterNotInChain,
+    FilterFieldValue {
+        parameter_label: &'static str,
+        expected: &'static str,
+        source: std::num::ParseIntError,
+    },
+    FilterFieldMismatch,
+    ScrubNotActive,
+    ScrubReleased,
+    FilterAlreadyInChain {
+        kind_label: &'static str,
+    },
+    FilterAlreadyAtEnd,
+    NotPolarityFilter,
+    FastestPlaybackSpeed,
+    SlowestPlaybackSpeed,
+}
+
+impl std::fmt::Display for ReplayParameterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PlaybackRate { source } => write!(formatter, "{source}"),
+            Self::TimelineLayoutUnavailable => {
+                formatter.write_str("The replay timeline has no usable layout bounds.")
+            }
+            Self::ExportDirectoryRequired => {
+                formatter.write_str("Choose an export folder in Settings.")
+            }
+            Self::FilteredExportNeedsFilter => {
+                formatter.write_str("Filtered derived export needs at least one applied filter.")
+            }
+            Self::FilteredExportDraftDirty => formatter
+                .write_str("Apply the filter draft before exporting a filtered derived clip."),
+            Self::FilterNotInChain => {
+                formatter.write_str("The selected filter is no longer in the chain.")
+            }
+            Self::FilterFieldValue {
+                parameter_label,
+                expected,
+                ..
+            } => write!(formatter, "{parameter_label} must be {expected}."),
+            Self::FilterFieldMismatch => {
+                formatter.write_str("The field does not belong to the selected filter.")
+            }
+            Self::ScrubNotActive => formatter.write_str("Drag the timeline to choose a position."),
+            Self::ScrubReleased => {
+                formatter.write_str("The timeline drag has already been released.")
+            }
+            Self::FilterAlreadyInChain { kind_label } => {
+                write!(formatter, "{kind_label} is already in the filter chain.")
+            }
+            Self::FilterAlreadyAtEnd => {
+                formatter.write_str("The filter is already at that end of the chain.")
+            }
+            Self::NotPolarityFilter => {
+                formatter.write_str("The selected filter is not a polarity filter.")
+            }
+            Self::FastestPlaybackSpeed => {
+                formatter.write_str("Playback speed is already at its fastest setting.")
+            }
+            Self::SlowestPlaybackSpeed => {
+                formatter.write_str("Playback speed is already at its slowest setting.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReplayParameterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::PlaybackRate { source } => Some(source),
+            Self::FilterFieldValue { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplaySnapshotError {
+    TimelineUnavailable,
+    StopReplayBeforeOpeningAnother,
+    FilterTotalsMismatch,
+    FilterStageMismatch,
+    FilterRejectionOverflow,
+    FilterStageSumMismatch,
+}
+
+impl std::fmt::Display for ReplaySnapshotError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimelineUnavailable => formatter.write_str(
+                "This recording's timeline is unavailable. Try opening it again.",
+            ),
+            Self::StopReplayBeforeOpeningAnother => {
+                formatter.write_str("Stop replay before opening another recording.")
+            }
+            Self::FilterTotalsMismatch => formatter.write_str(
+                "Filter rejection totals do not reconcile with retained counts or the active chain.",
+            ),
+            Self::FilterStageMismatch => formatter.write_str(
+                "Per-filter input, retained, rejected, or order values do not reconcile.",
+            ),
+            Self::FilterRejectionOverflow => {
+                formatter.write_str("Per-filter rejection count overflowed.")
+            }
+            Self::FilterStageSumMismatch => {
+                formatter.write_str("Per-filter rejection counts do not sum to the total result.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReplaySnapshotError {}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ReplayControllerError {
     ReplayOnly,
     LiveSessionLocked,
@@ -437,9 +624,10 @@ pub enum ReplayControllerError {
     TransportUnavailable,
     RequestPending,
     NoTimeline,
-    InvalidRange(String),
-    InvalidParameters(String),
-    InvalidSnapshot(String),
+    InvalidRange(ReplayRangeError),
+    InvalidParameters(ReplayParameterError),
+    InvalidFilter { source: event_filters::FilterError },
+    InvalidSnapshot(ReplaySnapshotError),
     NoSelection,
     NoChanges,
     NoExportPending,
@@ -461,9 +649,54 @@ impl std::fmt::Display for ReplayControllerError {
             Self::NoTimeline => {
                 write!(formatter, "No replay timeline is ready.")
             }
-            Self::InvalidRange(message)
-            | Self::InvalidParameters(message)
-            | Self::InvalidSnapshot(message) => formatter.write_str(message),
+            Self::InvalidRange(reason) | Self::InvalidParameters(reason) => {
+                write!(formatter, "{reason}")
+            }
+            Self::InvalidSnapshot(reason) => write!(formatter, "{reason}"),
+            Self::InvalidFilter { source } => match source {
+                event_filters::FilterError::SensorGeometryOverflow
+                | event_filters::FilterError::SensorGeometryOutOfBounds
+                | event_filters::FilterError::TemporalStateNotConfigured => {
+                    write!(formatter, "{source}")
+                }
+                event_filters::FilterError::FilterCountExceeded => write!(
+                    formatter,
+                    "At most {MAX_FILTER_COUNT} distinct filters are supported."
+                ),
+                event_filters::FilterError::DuplicateFilterKind(kind) => write!(
+                    formatter,
+                    "{} may appear only once in the ordered filter chain.",
+                    super::filter::ReplayFilterKind::from(*kind).label()
+                ),
+                event_filters::FilterError::SensorStateLimitExceeded => {
+                    formatter.write_str("This sensor is too large for temporal filters.")
+                }
+                event_filters::FilterError::FilterStateByteBudgetExceeded => write!(
+                    formatter,
+                    "Temporal filter state exceeds the {MAX_FILTER_STATE_BYTES}-byte published budget."
+                ),
+                event_filters::FilterError::InvalidTemporalRange => formatter.write_str(
+                    "Enter a valid time range. The start must come before the end.",
+                ),
+                event_filters::FilterError::TemporalRangeOutsideReplay => {
+                    formatter.write_str("Choose a time range inside the replay.")
+                }
+                event_filters::FilterError::InvalidSpatialRoi
+                | event_filters::FilterError::SpatialRoiOutsideGeometry => formatter.write_str(
+                    "The selected area must have a positive size and stay inside the sensor frame.",
+                ),
+                event_filters::FilterError::ZeroRefractory => formatter.write_str(
+                    "Per-pixel refractory duration must be at least 1 microsecond.",
+                ),
+                event_filters::FilterError::ZeroNeighborWindow
+                | event_filters::FilterError::InvalidNeighborRadius => write!(
+                    formatter,
+                    "Neighbor time window must be positive and radius must be 1–{MAX_NEIGHBOR_RADIUS} pixels."
+                ),
+                event_filters::FilterError::InvalidNeighborCount { maximum } => {
+                    write!(formatter, "Minimum neighbors must be 1–{maximum}.")
+                }
+            },
             Self::NoSelection => write!(
                 formatter,
                 "Select both in and out points before exporting a clip."
@@ -478,25 +711,21 @@ impl std::fmt::Display for ReplayControllerError {
     }
 }
 
-impl std::error::Error for ReplayControllerError {}
+impl std::error::Error for ReplayControllerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidRange(reason) => Some(reason),
+            Self::InvalidParameters(reason) => Some(reason),
+            Self::InvalidFilter { source } => Some(source),
+            Self::InvalidSnapshot(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
 
 impl From<PlaybackSelectionError> for ReplayControllerError {
-    fn from(error: PlaybackSelectionError) -> Self {
-        match error {
-            PlaybackSelectionError::EmptyRange { .. }
-            | PlaybackSelectionError::EndExceedsSensorBoundary { .. } => Self::InvalidRange(
-                "Enter a valid time range. The start must come before the end.".into(),
-            ),
-            PlaybackSelectionError::UnorderedBounds { .. } => {
-                Self::InvalidRange("Inclusive replay time bounds must be ordered.".into())
-            }
-            PlaybackSelectionError::SelectionOutsideBounds => {
-                Self::InvalidRange("The playback selection is outside the recording.".into())
-            }
-            PlaybackSelectionError::NonFiniteFraction => {
-                Self::InvalidParameters("The replay timeline position must be finite.".into())
-            }
-        }
+    fn from(source: PlaybackSelectionError) -> Self {
+        Self::InvalidRange(ReplayRangeError::PlaybackSelection { source })
     }
 }
 

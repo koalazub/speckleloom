@@ -37,7 +37,8 @@ fn replay_launch_arguments_and_terminal_errors_follow_the_analysis_contract(
             25,
             120,
             crate::replay_selection::PlaybackSelection::Committed(
-                crate::replay_selection::SensorTimeRange::new(1_000, 2_000).unwrap(),
+                crate::replay_selection::SensorTimeRange::new(1_000, 2_000)
+                    .expect("valid replay sensor range"),
             ),
             true,
         ),
@@ -80,7 +81,8 @@ fn replay_launch_arguments_and_terminal_errors_follow_the_analysis_contract(
         session_errors: vec![diagnostic.clone()],
         ..Snapshot::default()
     };
-    let presentation = replay_analysis_failure(Source::Replay, &typed_failure).unwrap();
+    let presentation = replay_analysis_failure(Source::Replay, &typed_failure)
+        .expect("replay analysis failure presentation");
     assert_eq!(presentation, diagnostic.copy_text());
     assert_eq!(
         presentation

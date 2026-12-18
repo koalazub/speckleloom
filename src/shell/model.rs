@@ -5,6 +5,55 @@ use std::rc::Rc;
 const MAX_CACHED_PREFERENCES: usize = 2;
 const MAX_CACHED_CAPTURE_SNAPSHOTS: usize = 4;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiStateLockError {
+    PreferencesPoisoned,
+    VoiceListenerStatusPoisoned,
+}
+
+impl UiStateLockError {
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::PreferencesPoisoned => {
+                "Settings are unavailable because an earlier operation failed. Open Settings to review them."
+            }
+            Self::VoiceListenerStatusPoisoned => {
+                "Voice listener status is unavailable because an earlier operation failed."
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for UiStateLockError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for UiStateLockError {}
+
+pub(crate) fn try_lock_preferences(
+    preferences: &std::sync::Arc<std::sync::Mutex<settings::Settings>>,
+) -> Result<std::sync::MutexGuard<'_, settings::Settings>, UiStateLockError> {
+    match preferences.lock() {
+        Ok(preferences) => Ok(preferences),
+        Err(_) => Err(UiStateLockError::PreferencesPoisoned),
+    }
+}
+
+pub(crate) fn try_lock_voice_listener_status(
+    status: &std::sync::Arc<std::sync::Mutex<voice_commands::VoiceListenerStatus>>,
+) -> Result<std::sync::MutexGuard<'_, voice_commands::VoiceListenerStatus>, UiStateLockError> {
+    match status.lock() {
+        Ok(status) => Ok(status),
+        Err(_) => Err(UiStateLockError::VoiceListenerStatusPoisoned),
+    }
+}
+
+pub(crate) fn report_detached_ui_update(context: &'static str, error: anyhow::Error) {
+    eprintln!("{context}: {error:#}");
+}
+
 struct CachedPreferences {
     source: std::sync::Weak<std::sync::Mutex<settings::Settings>>,
     revision: u64,
@@ -25,7 +74,7 @@ thread_local! {
 
 fn capture_preferences(
     preferences: &std::sync::Arc<std::sync::Mutex<settings::Settings>>,
-) -> std::sync::Arc<settings::Settings> {
+) -> Result<std::sync::Arc<settings::Settings>, UiStateLockError> {
     let revision = settings::preferences_revision();
     let pointer = std::sync::Arc::as_ptr(preferences);
     PREFERENCES_CACHE.with(|cache| {
@@ -35,25 +84,15 @@ fn capture_preferences(
             .iter_mut()
             .find(|entry| entry.source.as_ptr() == pointer)
         {
-            if entry.revision == revision {
-                return std::sync::Arc::clone(&entry.settings);
+            if entry.revision == revision && !preferences.is_poisoned() {
+                return Ok(std::sync::Arc::clone(&entry.settings));
             }
-            let settings = std::sync::Arc::new(
-                preferences
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone(),
-            );
+            let settings = std::sync::Arc::new(try_lock_preferences(preferences)?.clone());
             entry.revision = revision;
             entry.settings = std::sync::Arc::clone(&settings);
-            return settings;
+            return Ok(settings);
         }
-        let settings = std::sync::Arc::new(
-            preferences
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone(),
-        );
+        let settings = std::sync::Arc::new(try_lock_preferences(preferences)?.clone());
         if cache.len() >= MAX_CACHED_PREFERENCES {
             cache.remove(0);
         }
@@ -62,18 +101,16 @@ fn capture_preferences(
             revision,
             settings: std::sync::Arc::clone(&settings),
         });
-        settings
+        Ok(settings)
     })
 }
 
 pub(crate) fn with_preferences<T>(
     preferences: &std::sync::Arc<std::sync::Mutex<settings::Settings>>,
     read: impl FnOnce(&settings::Settings) -> T,
-) -> T {
-    let preferences = preferences
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    read(&preferences)
+) -> Result<T, UiStateLockError> {
+    let preferences = try_lock_preferences(preferences)?;
+    Ok(read(&preferences))
 }
 
 pub(super) fn store_capture_snapshot(supervisor: &Supervisor, snapshot: std::sync::Arc<Snapshot>) {
@@ -146,8 +183,7 @@ struct CaptureViewKey {
 
 #[derive(Default)]
 pub(crate) struct CaptureViewCache {
-    key: Option<CaptureViewKey>,
-    view: Option<Rc<CaptureViewModel>>,
+    cached: Option<(CaptureViewKey, Rc<CaptureViewModel>)>,
 }
 
 impl CaptureViewCache {
@@ -156,13 +192,16 @@ impl CaptureViewCache {
         key: CaptureViewKey,
         build: impl FnOnce() -> CaptureViewModel,
     ) -> Rc<CaptureViewModel> {
-        if self.key.as_ref() != Some(&key) {
-            self.key = Some(key);
-            self.view = Some(Rc::new(build()));
-            #[cfg(test)]
-            CAPTURE_VIEW_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+        if let Some((cached_key, view)) = &self.cached
+            && *cached_key == key
+        {
+            return Rc::clone(view);
         }
-        Rc::clone(self.view.as_ref().expect("capture view model cached"))
+        let view = Rc::new(build());
+        #[cfg(test)]
+        CAPTURE_VIEW_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+        self.cached = Some((key, Rc::clone(&view)));
+        view
     }
 }
 
@@ -225,6 +264,7 @@ pub(crate) struct CaptureViewModel {
     pub(crate) palette: ui_design::Palette,
     pub(crate) layout: ui_design::ShellLayout,
     pub(crate) preferences: std::sync::Arc<settings::Settings>,
+    pub(crate) preferences_error: Option<UiStateLockError>,
     pub(crate) developer_mode: bool,
     pub(crate) recording_phase: Option<capture_protocol::wire::RecordingPhase>,
     pub(crate) recording_live: bool,
@@ -282,7 +322,13 @@ impl CaptureViewModel {
             snapshot.phase,
             Phase::Starting | Phase::Running | Phase::Stopping
         );
-        let preferences = capture_preferences(preferences_reference);
+        let (preferences, preferences_error) = match capture_preferences(preferences_reference) {
+            Ok(preferences) => (preferences, None),
+            Err(error) => (
+                std::sync::Arc::new(settings::Settings::default()),
+                Some(error),
+            ),
+        };
         let developer_mode = preferences.developer_mode();
         let fit_to_window = preferences.fit_to_window();
         let output_folder_name = SharedString::from(
@@ -301,6 +347,7 @@ impl CaptureViewModel {
             palette,
             layout,
             preferences,
+            preferences_error,
             developer_mode,
             recording_phase,
             recording_live,
@@ -327,23 +374,77 @@ mod tests {
     #[test]
     fn preferences_cache_reuses_shared_settings_until_revision_changes() {
         let preferences = Arc::new(Mutex::new(settings::Settings::default()));
-        let first = capture_preferences(&preferences);
-        let second = capture_preferences(&preferences);
+        let first = capture_preferences(&preferences).expect("cached preferences");
+        let second = capture_preferences(&preferences).expect("cached preferences");
         assert!(Arc::ptr_eq(&first, &second));
         let changed = preferences
             .lock()
-            .unwrap()
+            .expect("lock preferences")
             .changed(settings::SettingsChanges {
                 developer_mode: Some(!first.developer_mode()),
                 ..Default::default()
             })
-            .unwrap();
-        *preferences.lock().unwrap() = changed;
-        let third = capture_preferences(&preferences);
+            .expect("changed settings");
+        *preferences.lock().expect("lock preferences") = changed;
+        let third = capture_preferences(&preferences).expect("cached preferences");
         assert!(!Arc::ptr_eq(&second, &third));
         assert_eq!(third.developer_mode(), !second.developer_mode());
-        let fourth = capture_preferences(&preferences);
+        let fourth = capture_preferences(&preferences).expect("cached preferences");
         assert!(Arc::ptr_eq(&third, &fourth));
+    }
+
+    #[test]
+    fn poisoned_preferences_return_typed_lock_errors() {
+        let preferences = Arc::new(Mutex::new(settings::Settings::default()));
+        let poison = Arc::clone(&preferences);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = poison.lock().expect("lock preferences");
+            std::panic::resume_unwind(Box::new("poison preferences"));
+        });
+        assert!(matches!(
+            poisoned.join(),
+            Err(payload) if payload.downcast_ref::<&str>() == Some(&"poison preferences")
+        ));
+        assert!(preferences.is_poisoned());
+        assert_eq!(
+            try_lock_preferences(&preferences).map(|_| ()),
+            Err(UiStateLockError::PreferencesPoisoned)
+        );
+        assert_eq!(
+            capture_preferences(&preferences).map(|_| ()),
+            Err(UiStateLockError::PreferencesPoisoned)
+        );
+        assert_eq!(
+            with_preferences(&preferences, settings::Settings::developer_mode),
+            Err(UiStateLockError::PreferencesPoisoned)
+        );
+        assert_eq!(
+            UiStateLockError::PreferencesPoisoned.to_string(),
+            "Settings are unavailable because an earlier operation failed. Open Settings to review them."
+        );
+    }
+
+    #[test]
+    fn poisoned_voice_listener_status_returns_typed_lock_error() {
+        let status = Arc::new(Mutex::new(voice_commands::VoiceListenerStatus::Stopped));
+        let poison = Arc::clone(&status);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = poison.lock().expect("lock voice listener status");
+            std::panic::resume_unwind(Box::new("poison voice listener status"));
+        });
+        assert!(matches!(
+            poisoned.join(),
+            Err(payload) if payload.downcast_ref::<&str>() == Some(&"poison voice listener status")
+        ));
+        assert!(status.is_poisoned());
+        assert_eq!(
+            try_lock_voice_listener_status(&status).map(|_| ()),
+            Err(UiStateLockError::VoiceListenerStatusPoisoned)
+        );
+        assert_eq!(
+            UiStateLockError::VoiceListenerStatusPoisoned.to_string(),
+            "Voice listener status is unavailable because an earlier operation failed."
+        );
     }
 
     #[test]
@@ -362,7 +463,7 @@ mod tests {
         });
         store_capture_snapshot(&supervisor, Arc::clone(&replacement));
         assert!(Arc::ptr_eq(
-            &cached_capture_snapshot(&supervisor).unwrap(),
+            &cached_capture_snapshot(&supervisor).expect("cached snapshot"),
             &replacement
         ));
         let other = Supervisor::new();

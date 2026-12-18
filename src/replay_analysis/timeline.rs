@@ -15,7 +15,7 @@ impl TimelineTrackGeometry {
         if !self.left.is_finite() || !self.width.is_finite() || self.width <= 0.0 || !x.is_finite()
         {
             return Err(ReplayControllerError::InvalidParameters(
-                "The replay timeline has no usable layout bounds.".into(),
+                super::model::ReplayParameterError::TimelineLayoutUnavailable,
             ));
         }
         Ok(((x - self.left) / self.width).clamp(0.0, 1.0))
@@ -97,7 +97,16 @@ impl RangeDrag {
         {
             return None;
         }
-        SensorTimeRange::new(start as u64, (end_inclusive + 1).min(last + 1)).ok()
+        match SensorTimeRange::new(start as u64, (end_inclusive + 1).min(last + 1)) {
+            Ok(range) => Some(range),
+            Err(
+                event_filters::PlaybackSelectionError::EmptyRange { .. }
+                | event_filters::PlaybackSelectionError::EndExceedsSensorBoundary { .. }
+                | event_filters::PlaybackSelectionError::UnorderedBounds { .. }
+                | event_filters::PlaybackSelectionError::SelectionOutsideBounds
+                | event_filters::PlaybackSelectionError::NonFiniteFraction,
+            ) => None,
+        }
     }
 }
 
@@ -131,6 +140,15 @@ impl std::fmt::Display for TimecodeParseError {
             }
         }
     }
+}
+
+fn parse_decimal_u128(digits: &str) -> Option<u128> {
+    digits.bytes().try_fold(0_u128, |accumulator, byte| {
+        let digit = byte.checked_sub(b'0')?;
+        accumulator
+            .checked_mul(10)?
+            .checked_add(u128::from(digit))
+    })
 }
 
 pub(super) fn parse_replay_timecode(
@@ -173,25 +191,30 @@ pub(super) fn parse_replay_timecode(
     }
     let numbers = parts
         .iter()
-        .map(|part| {
-            part.parse::<u128>()
-                .map_err(|_| TimecodeParseError::OutOfRange)
-        })
+        .map(|part| parse_decimal_u128(part).ok_or(TimecodeParseError::OutOfRange))
         .collect::<Result<Vec<_>, _>>()?;
-    let (hours, minutes, seconds) = if parts.len() == 1 {
-        (0, 0, numbers[0])
-    } else if parts.len() == 2 {
-        (0, numbers[0], numbers[1])
-    } else {
-        (numbers[0], numbers[1], numbers[2])
+    let (hours, minutes, seconds) = match numbers.as_slice() {
+        [seconds] => (0, 0, *seconds),
+        [minutes, seconds] => (0, *minutes, *seconds),
+        [hours, minutes, seconds] => (*hours, *minutes, *seconds),
+        _ => return Err(TimecodeParseError::Malformed),
     };
     if parts.len() > 1 && (minutes >= 60 || seconds >= 60) {
         return Err(TimecodeParseError::ComponentRange);
     }
-    let fraction_us = fraction.map_or(0, |digits| {
-        let value = digits.parse::<u128>().unwrap_or(0);
-        value * 10_u128.pow((6 - digits.len()) as u32)
-    });
+    let fraction_us = match fraction {
+        Some(digits) => {
+            let value =
+                parse_decimal_u128(digits).ok_or(TimecodeParseError::OutOfRange)?;
+            let scale = 10_u128
+                .checked_pow((6 - digits.len()) as u32)
+                .ok_or(TimecodeParseError::OutOfRange)?;
+            value
+                .checked_mul(scale)
+                .ok_or(TimecodeParseError::OutOfRange)?
+        }
+        None => 0,
+    };
     let total_seconds = hours
         .checked_mul(3_600)
         .and_then(|value| value.checked_add(minutes * 60))

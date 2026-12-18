@@ -572,26 +572,23 @@ pub(super) struct DraftFields {
 impl DraftFields {
     fn from_context(context: &RecordingContext) -> Self {
         Self {
-            values: std::array::from_fn(|index| {
-                let field = Field::ALL[index];
-                match field.descriptor() {
-                    ContextFieldDescriptor::Text { field, .. } => {
-                        DraftValue::from_text(field.value(context))
-                    }
-                    ContextFieldDescriptor::Quantity { field, .. } => {
-                        DraftValue::from_quantity(field.value(context))
-                    }
+            values: Field::ALL.map(|field| match field.descriptor() {
+                ContextFieldDescriptor::Text { field, .. } => {
+                    DraftValue::from_text(field.value(context))
+                }
+                ContextFieldDescriptor::Quantity { field, .. } => {
+                    DraftValue::from_quantity(field.value(context))
                 }
             }),
         }
     }
 
-    pub(super) fn get(&self, field: Field) -> &DraftValue {
-        &self.values[field.index()]
+    pub(super) fn get(&self, field: Field) -> Option<&DraftValue> {
+        self.values.get(field.index())
     }
 
-    pub(super) fn get_mut(&mut self, field: Field) -> &mut DraftValue {
-        &mut self.values[field.index()]
+    pub(super) fn get_mut(&mut self, field: Field) -> Option<&mut DraftValue> {
+        self.values.get_mut(field.index())
     }
 }
 
@@ -619,11 +616,11 @@ impl ContextDraft {
         }
     }
 
-    pub(super) fn value(&self, field: Field) -> &DraftValue {
+    pub(super) fn value(&self, field: Field) -> Option<&DraftValue> {
         self.values.get(field)
     }
 
-    pub(super) fn value_mut(&mut self, field: Field) -> &mut DraftValue {
+    pub(super) fn value_mut(&mut self, field: Field) -> Option<&mut DraftValue> {
         self.values.get_mut(field)
     }
 
@@ -633,7 +630,14 @@ impl ContextDraft {
         text_field: TextField,
         issues: &mut Vec<FieldIssue>,
     ) -> ContextValue<String> {
-        let value = self.value(field).context_text();
+        let Some(value) = self.value(field) else {
+            issues.push(FieldIssue {
+                field,
+                message: "This context field is unavailable.".into(),
+            });
+            return ContextValue::Unknown;
+        };
+        let value = value.context_text();
         if let Err(error) = text_field.validate(&value) {
             issues.push(validation_issue(error));
         }
@@ -646,7 +650,13 @@ impl ContextDraft {
         quantity_field: QuantityField,
         issues: &mut Vec<FieldIssue>,
     ) -> ContextValue<ContextQuantity> {
-        let value = self.value(field);
+        let Some(value) = self.value(field) else {
+            issues.push(FieldIssue {
+                field,
+                message: "This context field is unavailable.".into(),
+            });
+            return ContextValue::Unknown;
+        };
         match value.state {
             ValueState::Unknown => ContextValue::Unknown,
             ValueState::NotApplicable => ContextValue::NotApplicable,
@@ -1049,7 +1059,13 @@ fn declaration_section(context: Option<&RecordingContext>) -> EvidenceSection {
     }
     let draft = ContextDraft::new(context);
     for field in Field::ALL {
-        let (value, detail) = draft_value_display(field, draft.value(field));
+        let (value, detail) = match draft.value(field) {
+            Some(value) => draft_value_display(field, value),
+            None => (
+                "Unavailable".into(),
+                Some("This context field is unavailable.".into()),
+            ),
+        };
         section = section.row(EvidenceRow {
             label: field.label().into(),
             value,
@@ -1097,8 +1113,12 @@ fn bias_evidence(configuration: &ConfigurationState) -> BiasEvidence {
             name,
             register,
             requested,
-            applied: applied.as_ref().map(|values| values[index].2),
-            current: current.as_ref().map(|values| values[index].2),
+            applied: applied
+                .as_ref()
+                .and_then(|values| values.get(index).map(|row| row.2)),
+            current: current
+                .as_ref()
+                .and_then(|values| values.get(index).map(|row| row.2)),
         })
         .collect();
     BiasEvidence {
@@ -1377,11 +1397,15 @@ mod tests {
     #[test]
     fn bench_unknown_and_explicit_not_applicable_are_preserved() {
         let mut draft = ContextDraft::new(&RecordingContext::default());
-        assert_eq!(draft.context().unwrap(), RecordingContext::default());
+        assert_eq!(
+            draft.context().expect("default context"),
+            RecordingContext::default()
+        );
         draft
             .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .expect("contact force draft field")
             .state = ValueState::NotApplicable;
-        let context = draft.context().unwrap();
+        let context = draft.context().expect("valid context");
         assert_eq!(context.contact_force, ContextValue::NotApplicable);
         assert_eq!(context.contact_timing, ContextValue::Unknown);
         let missing = context.missing_research_context_fields();
@@ -1405,19 +1429,28 @@ mod tests {
             Field::Quantity(QuantityField::ContactTiming),
             Field::Text(TextField::ProfileSha256),
         ] {
-            draft.value_mut(field).state = ValueState::Supplied;
+            draft
+                .value_mut(field)
+                .expect("draft field")
+                .state = ValueState::Supplied;
         }
         draft
             .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .expect("contact force draft field")
             .text = "NaN".into();
         draft
             .value_mut(Field::Quantity(QuantityField::ContactTiming))
+            .expect("contact timing draft field")
             .text = "-1".into();
         draft
             .value_mut(Field::Quantity(QuantityField::ContactTiming))
+            .expect("contact timing draft field")
             .unit = ContextUnit::Seconds;
-        draft.value_mut(Field::Text(TextField::ProfileSha256)).text = "not-a-hash".into();
-        let issues = draft.context().unwrap_err();
+        draft
+            .value_mut(Field::Text(TextField::ProfileSha256))
+            .expect("profile hash draft field")
+            .text = "not-a-hash".into();
+        let issues = draft.context().expect_err("invalid context");
         assert_eq!(
             issues.iter().map(|issue| issue.field).collect::<Vec<_>>(),
             [
@@ -1433,15 +1466,21 @@ mod tests {
         }));
         draft
             .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .expect("contact force draft field")
             .text = "4.2".into();
         draft
             .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .expect("contact force draft field")
             .unit = ContextUnit::RawCounts;
         draft
             .value_mut(Field::Quantity(QuantityField::ContactTiming))
+            .expect("contact timing draft field")
             .text = "1".into();
-        draft.value_mut(Field::Text(TextField::ProfileSha256)).state = ValueState::Unknown;
-        let context = draft.context().unwrap();
+        draft
+            .value_mut(Field::Text(TextField::ProfileSha256))
+            .expect("profile hash draft field")
+            .state = ValueState::Unknown;
+        let context = draft.context().expect("corrected context validates");
         assert_eq!(
             context.contact_force,
             ContextValue::Known(ContextQuantity {
@@ -1457,11 +1496,13 @@ mod tests {
         draft.calibration = CalibrationStatus::OperatorDeclaredCalibrated;
         draft
             .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .expect("contact force draft field")
             .state = ValueState::Supplied;
         draft
             .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .expect("contact force draft field")
             .text = "not-a-number".into();
-        let issues = draft.context().unwrap_err();
+        let issues = draft.context().expect_err("invalid context");
         assert_eq!(
             issues.iter().map(|issue| issue.field).collect::<Vec<_>>(),
             [
@@ -1470,11 +1511,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            issues[0].message,
+            issues.first().expect("contact force issue").message,
             "Enter a number, or choose Unknown or Not applicable."
         );
         assert_eq!(
-            issues[1].message,
+            issues.get(1).expect("calibration reference issue").message,
             "Supply the calibration reference, or change calibration status to Unknown, Not applicable or Uncalibrated."
         );
     }
@@ -1483,7 +1524,7 @@ mod tests {
         sections
             .iter()
             .find(|section| section.id == id)
-            .unwrap_or_else(|| panic!("missing section {id:?}"))
+            .expect("missing section")
     }
 
     #[test]
@@ -1506,7 +1547,10 @@ mod tests {
                 .take(MAX_NOTICE_ROWS)
                 .all(|row| row.value.ends_with("Copy provenance for the full text."))
         );
-        assert_eq!(notes.rows.last().unwrap().label, "Additional entries");
+        assert_eq!(
+            notes.rows.last().expect("additional entries row").label,
+            "Additional entries"
+        );
         let declaration = section(&displayed, SectionId::Declaration);
         assert!(declaration.rows.iter().any(
             |row| row.label == "Recording context" && row.value == "Not recorded in this file."
@@ -1547,16 +1591,25 @@ mod tests {
         );
         let configuration = section(&sections, SectionId::Notices(NoticeCategory::Configuration));
         assert_eq!(configuration.title, "Configuration provenance");
-        assert_eq!(configuration.rows[0].label, "Apply status");
+        assert_eq!(
+            configuration.rows.first().expect("apply status row").label,
+            "Apply status"
+        );
         let legacy = section(
             &sections,
             SectionId::Notices(NoticeCategory::LegacyDeclaration),
         );
         assert_eq!(legacy.title, "Legacy declarations");
-        assert_eq!(legacy.rows[0].value, "Pressure");
+        assert_eq!(
+            legacy.rows.first().expect("legacy value row").value,
+            "Pressure"
+        );
         let notes = section(&sections, SectionId::Notices(NoticeCategory::Inspection));
         assert_eq!(notes.title, "Inspection notes");
-        assert_eq!(notes.rows[0].label, "Inspection note");
+        assert_eq!(
+            notes.rows.first().expect("inspection note row").label,
+            "Inspection note"
+        );
     }
 
     #[test]
@@ -1593,14 +1646,14 @@ mod tests {
             true,
         );
         let configuration = section(&sections, SectionId::Configuration);
-        let bias = configuration.bias.as_ref().unwrap();
+        let bias = configuration.bias.as_ref().expect("bias section");
         assert_eq!(bias.applied_header, "Applied (not recorded)");
         assert_eq!(bias.current_header, "Current (Application shadow)");
         let diff_on = bias
             .rows
             .iter()
             .find(|row| row.register == "diff_on")
-            .unwrap();
+            .expect("diff_on row");
         assert_eq!(diff_on.name, "ON threshold");
         assert_eq!(diff_on.requested, 77);
         assert_eq!(diff_on.applied, None);
@@ -1628,23 +1681,28 @@ mod tests {
     fn calibration_requires_reference_and_complete_context_never_claims_validation() {
         let mut draft = ContextDraft::new(&RecordingContext::default());
         draft.calibration = CalibrationStatus::OperatorDeclaredCalibrated;
-        let issues = draft.context().unwrap_err();
+        let issues = draft.context().expect_err("missing calibration reference");
         assert_eq!(issues.len(), 1);
+        let issue = issues.first().expect("calibration reference issue");
         assert_eq!(
-            issues[0].field,
+            issue.field,
             Field::Text(TextField::CalibrationReference)
         );
         assert_eq!(
-            issues[0].message,
+            issue.message,
             "Supply the calibration reference, or change calibration status to Unknown, Not applicable or Uncalibrated."
         );
         draft
             .value_mut(Field::Text(TextField::CalibrationReference))
+            .expect("calibration reference draft field")
             .state = ValueState::Supplied;
         draft
             .value_mut(Field::Text(TextField::CalibrationReference))
+            .expect("calibration reference draft field")
             .text = "calibration-record-17".into();
-        assert!(draft.context().is_ok());
+        draft
+            .context()
+            .expect("calibration reference completes context");
         let context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
             ..Default::default()
@@ -1657,7 +1715,7 @@ mod tests {
             .rows
             .iter()
             .find(|row| row.label == "Skin sample")
-            .unwrap();
+            .expect("skin sample row");
         assert_eq!(skin.value, "Unknown");
         assert!(
             skin.detail
@@ -1672,7 +1730,9 @@ mod tests {
         let mut draft = ContextDraft::new(&RecordingContext::default());
         let (value, reason) = draft_value_display(
             Field::Quantity(QuantityField::ContactForce),
-            draft.value(Field::Quantity(QuantityField::ContactForce)),
+            draft
+                .value(Field::Quantity(QuantityField::ContactForce))
+                .expect("contact force draft field"),
         );
         assert_eq!(value, "Unknown");
         assert_eq!(
@@ -1681,10 +1741,13 @@ mod tests {
         );
         draft
             .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .expect("contact force draft field")
             .state = ValueState::NotApplicable;
         let (value, reason) = draft_value_display(
             Field::Quantity(QuantityField::ContactForce),
-            draft.value(Field::Quantity(QuantityField::ContactForce)),
+            draft
+                .value(Field::Quantity(QuantityField::ContactForce))
+                .expect("contact force draft field"),
         );
         assert_eq!(value, "Not applicable");
         assert_eq!(

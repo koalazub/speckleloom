@@ -31,13 +31,14 @@ pub use self::filter::{
 pub use self::model::{
     DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, ReplayAnalysisOutcome, ReplayAnalysisProgressEvent,
     ReplayAnalysisReady, ReplayAnalysisRequest, ReplayAnalysisResult, ReplayAnalysisSnapshot,
-    ReplayExportCancelRequest, ReplayHostContext, ReplayOperation, ReplayRequestId,
-    ReplaySessionGeneration, ReplayTimelineDescriptor, SensorGeometry, validate_playback_rate,
+    ReplayControllerError, ReplayExportCancelRequest, ReplayHostContext, ReplayOperation,
+    ReplayRequestId, ReplaySessionGeneration, ReplayTimelineDescriptor, SensorGeometry,
+    validate_playback_rate,
 };
 #[cfg(test)]
 pub use self::model::{
     MAX_NEIGHBOR_RADIUS, MAX_PLAYBACK_RATE, REQUEST_CANCEL_DEADLINE, REQUEST_DISPATCH_DEADLINE,
-    ReplayControllerError, ReplayRate, ReplayTransportGate, SENSOR_TIME_END_EXCLUSIVE_MAX,
+    ReplayRate, ReplayTransportGate, SENSOR_TIME_END_EXCLUSIVE_MAX,
 };
 pub use self::panel_state::ReplayAnalysisPanel;
 pub use self::panel_view::ReplaySectionLayout;

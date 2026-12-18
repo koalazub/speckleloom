@@ -27,6 +27,14 @@ impl RecordingFileNameError {
     }
 }
 
+impl std::fmt::Display for RecordingFileNameError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for RecordingFileNameError {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecordingFileName(String);
 
@@ -47,7 +55,13 @@ impl RecordingFileName {
         }
         let lower = trimmed.to_ascii_lowercase();
         let stem = if lower.ends_with(".mcap") {
-            &trimmed[..trimmed.len() - ".mcap".len()]
+            let stem_len = trimmed
+                .len()
+                .checked_sub(".mcap".len())
+                .ok_or(RecordingFileNameError::Empty)?;
+            trimmed
+                .get(..stem_len)
+                .ok_or(RecordingFileNameError::Separator)?
         } else {
             trimmed
         };
@@ -66,7 +80,11 @@ impl RecordingFileName {
 pub(crate) fn stem_byte_range(name: &str) -> Range<usize> {
     let lower = name.to_ascii_lowercase();
     let stem = if lower.ends_with(".mcap") {
-        &name[..name.len() - ".mcap".len()]
+        let stem_len = name.len().saturating_sub(".mcap".len());
+        match name.get(..stem_len) {
+            Some(stem) => stem,
+            None => name,
+        }
     } else {
         name
     };

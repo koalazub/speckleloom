@@ -8,8 +8,10 @@ pub(crate) fn apply_shutdown_action(
     let action = cleanup.coordinator().borrow().action();
     match action {
         ShutdownAction::RemoveWindow => {
-            if let Some(window) = window {
-                let _ = window.update(app, |_, window, _| window.remove_window());
+            if let Some(window) = window
+                && let Err(error) = window.update(app, |_, window, _| window.remove_window())
+            {
+                report_detached_ui_update("shutdown window removal", error);
             }
         }
         ShutdownAction::QuitApplication => app.quit(),
@@ -35,8 +37,9 @@ pub(crate) fn apply_shutdown_settlement(
             if settlement.outcome.rejected()
                 && !cleanup.coordinator().borrow().appkit_reply_pending()
                 && let Some(window) = window
+                && let Err(error) = window.update(app, |_, window, _| window.refresh())
             {
-                let _ = window.update(app, |_, window, _| window.refresh());
+                report_detached_ui_update("shutdown window refresh", error);
             }
         }
     }

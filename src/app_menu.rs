@@ -209,43 +209,43 @@ mod tests {
         MenuState::new(&snapshot, shell, view)
     }
 
-    fn menu<'a>(menus: &'a [Menu], name: &str) -> &'a Menu {
+    fn menu<'a>(menus: &'a [Menu], name: &str) -> Result<&'a Menu, String> {
         menus
             .iter()
             .find(|menu| menu.name == name)
-            .unwrap_or_else(|| panic!("missing menu {name}"))
+            .ok_or_else(|| format!("missing menu {name}"))
     }
 
-    fn item<'a>(menu: &'a Menu, action: &dyn Action) -> &'a MenuItem {
+    fn item<'a>(menu: &'a Menu, action: &dyn Action) -> Result<&'a MenuItem, String> {
         menu.items
             .iter()
             .find(|item| {
                 matches!(item, MenuItem::Action { action: candidate, .. } if candidate.name() == action.name())
             })
-            .unwrap_or_else(|| panic!("missing menu item {}", action.name()))
+            .ok_or_else(|| format!("missing menu item {}", action.name()))
     }
 
-    fn disabled(menu: &Menu, action: &dyn Action) -> bool {
-        item(menu, action).is_disabled()
+    fn disabled(menu: &Menu, action: &dyn Action) -> Result<bool, String> {
+        item(menu, action).map(MenuItem::is_disabled)
     }
 
-    fn checked(menu: &Menu, action: &dyn Action) -> bool {
-        item(menu, action).is_checked()
+    fn checked(menu: &Menu, action: &dyn Action) -> Result<bool, String> {
+        item(menu, action).map(MenuItem::is_checked)
     }
 
-    fn os_action(menu: &Menu, action: &dyn Action) -> Option<OsAction> {
-        match item(menu, action) {
+    fn os_action(menu: &Menu, action: &dyn Action) -> Result<Option<OsAction>, String> {
+        match item(menu, action)? {
             MenuItem::Action {
                 os_action: binding, ..
-            } => *binding,
-            _ => unreachable!(),
+            } => Ok(*binding),
+            _ => Err(format!("{} is not an action menu item", action.name())),
         }
     }
 
-    fn label<'a>(menu: &'a Menu, action: &dyn Action) -> &'a str {
-        match item(menu, action) {
-            MenuItem::Action { name, .. } => name.as_ref(),
-            _ => unreachable!(),
+    fn label<'a>(menu: &'a Menu, action: &dyn Action) -> Result<&'a str, String> {
+        match item(menu, action)? {
+            MenuItem::Action { name, .. } => Ok(name.as_ref()),
+            _ => Err(format!("{} is not an action menu item", action.name())),
         }
     }
 
@@ -259,17 +259,27 @@ mod tests {
             .collect()
     }
 
-    fn assert_binding<A: Action>(keymap: &Keymap, action: A, expected: &'static str) {
+    fn assert_binding<A: Action>(
+        keymap: &Keymap,
+        action: A,
+        expected: &'static str,
+    ) -> Result<(), String> {
         let bindings: Vec<_> = keymap.bindings_for_action(&action).collect();
         assert_eq!(bindings.len(), 1, "{}", action.name());
-        let keystrokes = bindings[0].keystrokes();
+        let binding = bindings
+            .first()
+            .ok_or_else(|| format!("missing binding for {}", action.name()))?;
+        let keystrokes = binding.keystrokes();
         assert_eq!(keystrokes.len(), 1, "{}", action.name());
-        assert_eq!(
-            keystrokes[0].inner(),
-            &Keystroke::parse(expected).unwrap(),
-            "{}",
-            action.name()
-        );
+        let keystroke = keystrokes
+            .first()
+            .ok_or_else(|| format!("missing keystroke for {}", action.name()))?;
+        let parsed = match Keystroke::parse(expected) {
+            Ok(parsed) => parsed,
+            Err(error) => return Err(format!("invalid keystroke {expected}: {error}")),
+        };
+        assert_eq!(keystroke.inner(), &parsed, "{}", action.name());
+        Ok(())
     }
 
     fn menu_display_context() -> Vec<KeyContext> {
@@ -285,9 +295,10 @@ mod tests {
     }
 
     #[test]
-    fn application_menu_exposes_standard_items_and_services() {
+    fn application_menu_exposes_standard_items_and_services()
+    -> Result<(), Box<dyn std::error::Error>> {
         let menus = menus(&MenuState::default());
-        let app = menu(&menus, "Prophesee Capture");
+        let app = menu(&menus, "Prophesee Capture")?;
         assert_eq!(
             action_names(app),
             [
@@ -303,10 +314,12 @@ mod tests {
             item,
             MenuItem::SystemMenu(menu) if menu.menu_type == SystemMenuType::Services
         )));
+        Ok(())
     }
 
     #[test]
-    fn file_menu_tracks_open_recording_and_camera_only_rerun() {
+    fn file_menu_tracks_open_recording_and_camera_only_rerun()
+    -> Result<(), Box<dyn std::error::Error>> {
         let idle = menus(&menu_state(
             Source::Camera,
             Phase::Idle,
@@ -316,10 +329,10 @@ mod tests {
             false,
             MenuViewState::default(),
         ));
-        let file = menu(&idle, "File");
-        assert!(!disabled(file, &OpenRecording));
-        assert!(disabled(file, &OpenRerun));
-        assert_eq!(label(file, &OpenRerun), "Open Live Preview in Rerun");
+        let file = menu(&idle, "File")?;
+        assert!(!disabled(file, &OpenRecording)?);
+        assert!(disabled(file, &OpenRerun)?);
+        assert_eq!(label(file, &OpenRerun)?, "Open Live Preview in Rerun");
         assert_eq!(
             action_names(file),
             [
@@ -344,9 +357,9 @@ mod tests {
                 ..MenuViewState::default()
             },
         ));
-        let file = menu(&camera_running, "File");
-        assert!(!disabled(file, &OpenRecording));
-        assert!(!disabled(file, &OpenRerun));
+        let file = menu(&camera_running, "File")?;
+        assert!(!disabled(file, &OpenRecording)?);
+        assert!(!disabled(file, &OpenRerun)?);
 
         let replay_running = menus(&menu_state(
             Source::Replay,
@@ -360,9 +373,9 @@ mod tests {
                 ..MenuViewState::default()
             },
         ));
-        let file = menu(&replay_running, "File");
-        assert!(!disabled(file, &OpenRecording));
-        assert!(disabled(file, &OpenRerun));
+        let file = menu(&replay_running, "File")?;
+        assert!(!disabled(file, &OpenRecording)?);
+        assert!(disabled(file, &OpenRerun)?);
 
         let closing = menus(&menu_state(
             Source::Camera,
@@ -373,52 +386,52 @@ mod tests {
             false,
             MenuViewState::default(),
         ));
-        let file = menu(&closing, "File");
-        assert!(disabled(file, &OpenRecording));
+        let file = menu(&closing, "File")?;
+        assert!(disabled(file, &OpenRecording)?);
+        Ok(())
     }
 
     #[test]
-    fn edit_menu_uses_native_os_actions_and_copy_diagnostics() {
+    fn edit_menu_uses_native_os_actions_and_copy_diagnostics()
+    -> Result<(), Box<dyn std::error::Error>> {
         let menus = menus(&MenuState::default());
-        let edit = menu(&menus, "Edit");
-        assert!(os_action(edit, &EditUndo) == Some(OsAction::Undo));
-        assert!(os_action(edit, &EditRedo) == Some(OsAction::Redo));
-        assert!(os_action(edit, &EditCut) == Some(OsAction::Cut));
-        assert!(os_action(edit, &EditCopy) == Some(OsAction::Copy));
-        assert!(os_action(edit, &EditPaste) == Some(OsAction::Paste));
-        assert!(os_action(edit, &EditSelectAll) == Some(OsAction::SelectAll));
-        assert!(os_action(edit, &CopyDiagnostics).is_none());
+        let edit = menu(&menus, "Edit")?;
+        assert!(os_action(edit, &EditUndo)? == Some(OsAction::Undo));
+        assert!(os_action(edit, &EditRedo)? == Some(OsAction::Redo));
+        assert!(os_action(edit, &EditCut)? == Some(OsAction::Cut));
+        assert!(os_action(edit, &EditCopy)? == Some(OsAction::Copy));
+        assert!(os_action(edit, &EditPaste)? == Some(OsAction::Paste));
+        assert!(os_action(edit, &EditSelectAll)? == Some(OsAction::SelectAll));
+        assert!(os_action(edit, &CopyDiagnostics)?.is_none());
         assert!(action_names(edit).contains(&CopyDiagnostics.name()));
+        Ok(())
     }
 
     #[test]
-    fn edit_undo_and_redo_are_disabled_without_handlers() {
+    fn edit_undo_and_redo_are_disabled_without_handlers()
+    -> Result<(), Box<dyn std::error::Error>> {
         let menus = menus(&MenuState::default());
-        let edit = menu(&menus, "Edit");
-        assert!(disabled(edit, &EditUndo));
-        assert!(disabled(edit, &EditRedo));
-        assert!(!disabled(edit, &EditCut));
-        assert!(!disabled(edit, &EditCopy));
-        assert!(!disabled(edit, &EditPaste));
-        assert!(!disabled(edit, &EditSelectAll));
+        let edit = menu(&menus, "Edit")?;
+        assert!(disabled(edit, &EditUndo)?);
+        assert!(disabled(edit, &EditRedo)?);
+        assert!(!disabled(edit, &EditCut)?);
+        assert!(!disabled(edit, &EditCopy)?);
+        assert!(!disabled(edit, &EditPaste)?);
+        assert!(!disabled(edit, &EditSelectAll)?);
+        Ok(())
     }
 
     #[test]
-    fn view_menu_tracks_preview_visibility_pause_and_full_screen() {
+    fn view_menu_tracks_preview_visibility_pause_and_full_screen()
+    -> Result<(), Box<dyn std::error::Error>> {
         let idle = menus(&MenuState::default());
-        let view = menu(&idle, "View");
-        assert!(checked(view, &ToggleEventView));
-        assert!(disabled(view, &TogglePreview));
-        assert!(disabled(view, &FitPreview));
-        assert!(disabled(view, &ZoomInPreview));
-        assert!(disabled(view, &ZoomOutPreview));
-        assert_eq!(
-            match item(view, &ToggleFullScreen) {
-                MenuItem::Action { name, .. } => name.as_ref(),
-                _ => unreachable!(),
-            },
-            "Enter Full Screen"
-        );
+        let view = menu(&idle, "View")?;
+        assert!(checked(view, &ToggleEventView)?);
+        assert!(disabled(view, &TogglePreview)?);
+        assert!(disabled(view, &FitPreview)?);
+        assert!(disabled(view, &ZoomInPreview)?);
+        assert!(disabled(view, &ZoomOutPreview)?);
+        assert_eq!(label(view, &ToggleFullScreen)?, "Enter Full Screen");
 
         let running = menus(&menu_state(
             Source::Camera,
@@ -434,26 +447,14 @@ mod tests {
                 ..MenuViewState::default()
             },
         ));
-        let view = menu(&running, "View");
-        assert!(checked(view, &ToggleEventView));
-        assert!(!disabled(view, &TogglePreview));
-        assert!(!disabled(view, &FitPreview));
-        assert!(!disabled(view, &ZoomInPreview));
-        assert!(!disabled(view, &ZoomOutPreview));
-        assert_eq!(
-            match item(view, &TogglePreview) {
-                MenuItem::Action { name, .. } => name.as_ref(),
-                _ => unreachable!(),
-            },
-            "Resume Preview"
-        );
-        assert_eq!(
-            match item(view, &ToggleFullScreen) {
-                MenuItem::Action { name, .. } => name.as_ref(),
-                _ => unreachable!(),
-            },
-            "Exit Full Screen"
-        );
+        let view = menu(&running, "View")?;
+        assert!(checked(view, &ToggleEventView)?);
+        assert!(!disabled(view, &TogglePreview)?);
+        assert!(!disabled(view, &FitPreview)?);
+        assert!(!disabled(view, &ZoomInPreview)?);
+        assert!(!disabled(view, &ZoomOutPreview)?);
+        assert_eq!(label(view, &TogglePreview)?, "Resume Preview");
+        assert_eq!(label(view, &ToggleFullScreen)?, "Exit Full Screen");
 
         let hidden = menus(&menu_state(
             Source::Camera,
@@ -468,17 +469,19 @@ mod tests {
                 ..MenuViewState::default()
             },
         ));
-        let view = menu(&hidden, "View");
-        assert!(!checked(view, &ToggleEventView));
-        assert!(disabled(view, &FitPreview));
-        assert!(disabled(view, &ZoomInPreview));
-        assert!(disabled(view, &ZoomOutPreview));
+        let view = menu(&hidden, "View")?;
+        assert!(!checked(view, &ToggleEventView)?);
+        assert!(disabled(view, &FitPreview)?);
+        assert!(disabled(view, &ZoomInPreview)?);
+        assert!(disabled(view, &ZoomOutPreview)?);
+        Ok(())
     }
 
     #[test]
-    fn window_menu_exposes_expected_actions_and_copy_diagnostics_appears_once() {
+    fn window_menu_exposes_expected_actions_and_copy_diagnostics_appears_once()
+    -> Result<(), Box<dyn std::error::Error>> {
         let menus = menus(&MenuState::default());
-        let window = menu(&menus, "Window");
+        let window = menu(&menus, "Window")?;
         assert_eq!(
             action_names(window),
             [
@@ -493,29 +496,31 @@ mod tests {
             .filter(|name| *name == CopyDiagnostics.name())
             .count();
         assert_eq!(copy_diagnostics_count, 1);
+        Ok(())
     }
 
     #[test]
-    fn every_shortcut_action_has_exactly_one_visible_binding() {
+    fn every_shortcut_action_has_exactly_one_visible_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
         let bindings = key_bindings();
         let keymap = Keymap::new(bindings);
-        assert_binding(&keymap, OpenSettings, "cmd-,");
-        assert_binding(&keymap, OpenRecording, "cmd-o");
-        assert_binding(&keymap, CloseWindow, "cmd-w");
-        assert_binding(&keymap, FitPreview, "cmd-0");
-        assert_binding(&keymap, ZoomInPreview, "cmd-+");
-        assert_binding(&keymap, ZoomOutPreview, "cmd--");
-        assert_binding(&keymap, ToggleFullScreen, "ctrl-cmd-f");
-        assert_binding(&keymap, MinimizeWindow, "cmd-m");
-        assert_binding(&keymap, QuitApp, "cmd-q");
-        assert_binding(&keymap, HideApp, "cmd-h");
-        assert_binding(&keymap, HideOthers, "cmd-alt-h");
-        assert_binding(&keymap, EditUndo, "cmd-z");
-        assert_binding(&keymap, EditRedo, "shift-cmd-z");
-        assert_binding(&keymap, EditCut, "cmd-x");
-        assert_binding(&keymap, EditCopy, "cmd-c");
-        assert_binding(&keymap, EditPaste, "cmd-v");
-        assert_binding(&keymap, EditSelectAll, "cmd-a");
+        assert_binding(&keymap, OpenSettings, "cmd-,")?;
+        assert_binding(&keymap, OpenRecording, "cmd-o")?;
+        assert_binding(&keymap, CloseWindow, "cmd-w")?;
+        assert_binding(&keymap, FitPreview, "cmd-0")?;
+        assert_binding(&keymap, ZoomInPreview, "cmd-+")?;
+        assert_binding(&keymap, ZoomOutPreview, "cmd--")?;
+        assert_binding(&keymap, ToggleFullScreen, "ctrl-cmd-f")?;
+        assert_binding(&keymap, MinimizeWindow, "cmd-m")?;
+        assert_binding(&keymap, QuitApp, "cmd-q")?;
+        assert_binding(&keymap, HideApp, "cmd-h")?;
+        assert_binding(&keymap, HideOthers, "cmd-alt-h")?;
+        assert_binding(&keymap, EditUndo, "cmd-z")?;
+        assert_binding(&keymap, EditRedo, "shift-cmd-z")?;
+        assert_binding(&keymap, EditCut, "cmd-x")?;
+        assert_binding(&keymap, EditCopy, "cmd-c")?;
+        assert_binding(&keymap, EditPaste, "cmd-v")?;
+        assert_binding(&keymap, EditSelectAll, "cmd-a")?;
         assert!(
             keymap.bindings_for_action(&TogglePreview).next().is_none(),
             "Space belongs to focused control activation and the preview pane"
@@ -540,6 +545,7 @@ mod tests {
                 "duplicate keystroke {stroke}"
             );
         }
+        Ok(())
     }
 
     #[test]

@@ -13,21 +13,30 @@ pub fn format_binary_bytes(value: Option<u64>) -> String {
         (1 << 50, "PiB"),
         (1 << 60, "EiB"),
     ];
-    let mut unit_index = UNITS
-        .iter()
-        .rposition(|(threshold, _)| value >= *threshold)
-        .unwrap_or(0);
-    let mut scaled = value as f64 / UNITS[unit_index].0 as f64;
-    if scaled >= 1_023.5 && unit_index + 1 < UNITS.len() {
-        unit_index += 1;
-        scaled = value as f64 / UNITS[unit_index].0 as f64;
+    let mut unit_index = 0;
+    for (index, (threshold, _)) in UNITS.iter().enumerate() {
+        if value >= *threshold {
+            unit_index = index;
+        } else {
+            break;
+        }
+    }
+    let Some(&(unit_threshold, mut unit_label)) = UNITS.get(unit_index) else {
+        return format!("{value} B");
+    };
+    let mut scaled = value as f64 / unit_threshold as f64;
+    if scaled >= 1_023.5
+        && let Some(&(threshold, label)) = UNITS.get(unit_index + 1)
+    {
+        unit_label = label;
+        scaled = value as f64 / threshold as f64;
     }
     if scaled >= 100.0 {
-        format!("{scaled:.0} {}", UNITS[unit_index].1)
+        format!("{scaled:.0} {unit_label}")
     } else {
         let text = format!("{scaled:.1}");
         let text = text.strip_suffix(".0").unwrap_or(&text);
-        format!("{text} {}", UNITS[unit_index].1)
+        format!("{text} {unit_label}")
     }
 }
 
@@ -105,15 +114,21 @@ fn format_compact_magnitude(value: u64) -> String {
             break;
         }
     }
-    let mut scaled = value as f64 / UNITS[unit_index].0 as f64;
-    if scaled >= 999.5 && unit_index + 1 < UNITS.len() {
-        unit_index += 1;
-        scaled = value as f64 / UNITS[unit_index].0 as f64;
+    let Some(&(mut unit_threshold, mut unit_label)) = UNITS.get(unit_index) else {
+        return value.to_string();
+    };
+    let mut scaled = value as f64 / unit_threshold as f64;
+    if scaled >= 999.5
+        && let Some(&(threshold, label)) = UNITS.get(unit_index + 1)
+    {
+        unit_threshold = threshold;
+        unit_label = label;
+        scaled = value as f64 / unit_threshold as f64;
     }
     if scaled >= 100.0 {
-        format!("{scaled:.0} {}", UNITS[unit_index].1)
+        format!("{scaled:.0} {unit_label}")
     } else {
-        format!("{scaled:.1} {}", UNITS[unit_index].1)
+        format!("{scaled:.1} {unit_label}")
     }
 }
 
@@ -145,14 +160,20 @@ pub fn format_rate_hz(value: Option<f64>) -> String {
             break;
         }
     }
-    if value / UNITS[unit_index].0 >= 999.5 && unit_index + 1 < UNITS.len() {
-        unit_index += 1;
+    let Some(&(mut unit_threshold, mut unit_label)) = UNITS.get(unit_index) else {
+        return format!("{value:.1} Hz");
+    };
+    if value / unit_threshold >= 999.5
+        && let Some(&(threshold, label)) = UNITS.get(unit_index + 1)
+    {
+        unit_threshold = threshold;
+        unit_label = label;
     }
-    let scaled = value / UNITS[unit_index].0;
+    let scaled = value / unit_threshold;
     if scaled >= 100.0 {
-        format!("{scaled:.0} {}", UNITS[unit_index].1)
+        format!("{scaled:.0} {unit_label}")
     } else {
-        format!("{scaled:.1} {}", UNITS[unit_index].1)
+        format!("{scaled:.1} {unit_label}")
     }
 }
 

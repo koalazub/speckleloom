@@ -159,44 +159,44 @@ mod tests {
         assert!(keeper.record_painted(Some(first.clone())).is_none());
         assert_eq!(keeper.retained_texture_count(), 1);
         assert!(Arc::ptr_eq(
-            &keeper.target_for_paint(Some(&first)).unwrap(),
+            &keeper.target_for_paint(Some(&first)).expect("preview texture keeper state"),
             &first
         ));
         assert!(keeper.record_painted(Some(first.clone())).is_none());
         assert!(Arc::ptr_eq(
-            &keeper.target_for_paint(Some(&second)).unwrap(),
+            &keeper.target_for_paint(Some(&second)).expect("preview texture keeper state"),
             &second
         ));
         assert!(Arc::ptr_eq(
-            &keeper.record_painted(Some(second.clone())).unwrap(),
+            &keeper.record_painted(Some(second.clone())).expect("preview texture keeper state"),
             &first
         ));
         assert_eq!(keeper.retained_texture_count(), MAX_RETAINED_TEXTURES);
         assert!(Arc::ptr_eq(
-            &keeper.target_for_paint(Some(&third)).unwrap(),
+            &keeper.target_for_paint(Some(&third)).expect("preview texture keeper state"),
             &second
         ));
         assert!(keeper.record_painted(Some(second.clone())).is_none());
 
-        let retired = keeper.schedule_retirement().unwrap();
+        let retired = keeper.schedule_retirement().expect("preview texture keeper state");
         assert!(keeper.schedule_retirement().is_none());
         keeper.complete_retirement(&retired, false);
         assert_eq!(keeper.retained_texture_count(), MAX_RETAINED_TEXTURES);
-        assert!(Arc::ptr_eq(&keeper.schedule_retirement().unwrap(), &first));
+        assert!(Arc::ptr_eq(&keeper.schedule_retirement().expect("preview texture keeper state"), &first));
         keeper.complete_retirement(&first, true);
         assert_eq!(keeper.retained_texture_count(), 1);
 
         assert!(Arc::ptr_eq(
-            &keeper.target_for_paint(Some(&third)).unwrap(),
+            &keeper.target_for_paint(Some(&third)).expect("preview texture keeper state"),
             &third
         ));
         assert!(Arc::ptr_eq(
-            &keeper.record_painted(Some(third.clone())).unwrap(),
+            &keeper.record_painted(Some(third.clone())).expect("preview texture keeper state"),
             &second
         ));
         keeper.complete_retirement(&second, true);
         assert_eq!(keeper.retained_texture_count(), 1);
-        assert!(Arc::ptr_eq(&keeper.record_painted(None).unwrap(), &third));
+        assert!(Arc::ptr_eq(&keeper.record_painted(None).expect("preview texture keeper state"), &third));
         keeper.complete_retirement(&third, true);
         assert_eq!(keeper.retained_texture_count(), 0);
     }
@@ -207,14 +207,14 @@ mod tests {
         let first = frame(1);
         let second = frame(2);
         keeper.record_painted(Some(first.clone()));
-        let retired = keeper.record_painted(Some(second.clone())).unwrap();
+        let retired = keeper.record_painted(Some(second.clone())).expect("preview texture keeper state");
 
         assert!(Arc::ptr_eq(&retired, &first));
         assert_eq!(keeper.retained_texture_count(), MAX_RETAINED_TEXTURES);
         keeper.complete_retirement(&retired, true);
         assert_eq!(keeper.retained_texture_count(), 1);
         assert!(Arc::ptr_eq(
-            &keeper.target_for_paint(Some(&second)).unwrap(),
+            &keeper.target_for_paint(Some(&second)).expect("preview texture keeper state"),
             &second
         ));
         assert!(keeper.schedule_retirement().is_none());

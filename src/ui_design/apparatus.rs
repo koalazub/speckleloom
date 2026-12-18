@@ -758,7 +758,7 @@ mod tests {
             wavegen_summary: "1 kHz sine",
             scope_summary: "CH4 500 mV/div",
         });
-        let wavegen = &statuses[2];
+        let wavegen = statuses.get(2).expect("wavegen apparatus status");
         assert_eq!(wavegen.kind, ApparatusKind::Wavegen);
         assert_eq!(wavegen.health, ApparatusHealth::Error);
         assert!(wavegen.health.is_urgent());
@@ -766,7 +766,7 @@ mod tests {
             wavegen.error.as_deref(),
             Some("Wavegen handshake timed out.")
         );
-        let scope = &statuses[3];
+        let scope = statuses.get(3).expect("scope apparatus status");
         assert_eq!(scope.kind, ApparatusKind::Scope);
         assert_eq!(scope.health, ApparatusHealth::Warning);
         assert!(scope.health.is_urgent());
@@ -776,8 +776,14 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("not connected on USB"))
         );
-        assert_eq!(statuses[0].health, ApparatusHealth::Unknown);
-        assert_eq!(statuses[1].health, ApparatusHealth::Unknown);
+        assert_eq!(
+            statuses.first().expect("camera status").health,
+            ApparatusHealth::Unknown
+        );
+        assert_eq!(
+            statuses.get(1).expect("piezo status").health,
+            ApparatusHealth::Unknown
+        );
     }
 
     #[test]

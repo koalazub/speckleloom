@@ -89,17 +89,17 @@ pub(super) fn validate_clip_export_request(
         .ok_or(ReplayControllerError::NoSelection)?;
     if export_directory.as_os_str().is_empty() {
         return Err(ReplayControllerError::InvalidParameters(
-            "Choose an export folder in Settings.".into(),
+            super::model::ReplayParameterError::ExportDirectoryRequired,
         ));
     }
     if mode == ClipExportMode::FilteredDerived && snapshot.filters.filters.is_empty() {
         return Err(ReplayControllerError::InvalidParameters(
-            "Filtered derived export needs at least one applied filter.".into(),
+            super::model::ReplayParameterError::FilteredExportNeedsFilter,
         ));
     }
     if mode == ClipExportMode::FilteredDerived && filters_dirty {
         return Err(ReplayControllerError::InvalidParameters(
-            "Apply the filter draft before exporting a filtered derived clip.".into(),
+            super::model::ReplayParameterError::FilteredExportDraftDirty,
         ));
     }
     Ok(range)
@@ -124,11 +124,17 @@ pub(super) fn clip_output_path(
     generation: ReplaySessionGeneration,
     request_id: ReplayRequestId,
 ) -> PathBuf {
-    let stem = input_path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or_else(|| "replay".into());
+    let stem = match input_path.file_stem() {
+        Some(stem) => {
+            let stem = stem.to_string_lossy();
+            if stem.is_empty() {
+                "replay".to_owned()
+            } else {
+                stem.into_owned()
+            }
+        }
+        None => "replay".to_owned(),
+    };
     output_directory.join(format!(
         "{stem}-clip-{}-{}-{}-g{}-r{}.mcap",
         range.start_us,

@@ -75,14 +75,24 @@ impl ReplayAnalysisPanel {
         let filters_can_apply = view.filters_can_apply;
         let filters_dirty = view.filters_dirty;
         let filter_count = view.filter_count;
-        for index in 0..filter_count.min(MAX_FILTER_COUNT) {
-            if self.filter_row_focus[index].is_focused(window) {
+        for (index, focus) in self
+            .filter_row_focus
+            .iter()
+            .take(filter_count.min(MAX_FILTER_COUNT))
+            .enumerate()
+        {
+            if focus.is_focused(window) {
                 self.filter_scroll.scroll_to_item(index);
             }
         }
         let mut filter_rows = Vec::new();
         if let Some(filters) = draft_filters {
-            for (index, filter) in filters.filters.iter().enumerate() {
+            for (index, (filter, row_focus)) in filters
+                .filters
+                .iter()
+                .zip(&self.filter_row_focus)
+                .enumerate()
+            {
                 let kind = filter.kind();
                 let selected = self.selected_filter == Some(index);
                 let stage_counts = if filters_dirty {
@@ -123,7 +133,7 @@ impl ReplayAnalysisPanel {
                             ))
                             .debug_selector(move || format!("replay-filter-select-{index}"))
                             .accessibility_id(format!("replay-filter-select-{index}"))
-                            .track_focus(&self.filter_row_focus[index])
+                            .track_focus(row_focus)
                             .tab_index(0)
                             .tab_stop(can_request)
                             .role(Role::Button)
@@ -404,14 +414,17 @@ impl ReplayAnalysisPanel {
                             super::filter::filter_parameters(kind)
                                 .iter()
                                 .copied()
-                                .map(|parameter| {
+                                .filter_map(|parameter| {
+                                    let field_focus =
+                                        self.filter_field_focus.get(parameter.index())?;
                                     let field = ReplayFilterField { index, parameter };
-                                    let current = field.value(filters).unwrap_or_default();
+                                    let current = field.value(filters)?;
                                     let editing = self.editing_filter() == Some(field);
                                     let displayed = if editing {
-                                        self.filter_edit_buffer()
-                                            .unwrap_or_default()
-                                            .to_owned()
+                                        match self.filter_edit_buffer() {
+                                            Some(buffer) => buffer.to_owned(),
+                                            None => current.clone(),
+                                        }
                                     } else {
                                         current.clone()
                                     };
@@ -421,13 +434,12 @@ impl ReplayAnalysisPanel {
                                     );
                                     let debug_id = field_id.clone();
                                     let edit_click = field;
-                                    div()
-                                        .id(ElementId::Name(field_id.clone().into()))
-                                        .debug_selector(move || debug_id.clone())
-                                        .accessibility_id(field_id)
-                                        .track_focus(
-                                            &self.filter_field_focus[parameter.index()],
-                                        )
+                                    Some(
+                                        div()
+                                            .id(ElementId::Name(field_id.clone().into()))
+                                            .debug_selector(move || debug_id.clone())
+                                            .accessibility_id(field_id)
+                                            .track_focus(field_focus)
                                         .tab_index(0)
                                         .tab_stop(can_request)
                                         .role(if editing { Role::TextInput } else { Role::Button })
@@ -482,8 +494,9 @@ impl ReplayAnalysisPanel {
                                                     cx.stop_propagation();
                                                 }
                                             },
-                                        ))
-                                }),
+                                        )))
+                                })
+                                .flatten(),
                         ),
                 );
             if let ReplayFilterSpec::Polarity(polarity) = filter {
@@ -575,10 +588,15 @@ impl ReplayAnalysisPanel {
             };
             let width = 1.0 / bin_count as f32;
             let mut bars = Vec::with_capacity(bin_count * 2);
-            for index in 0..bin_count {
+            for (index, (on_value, off_value)) in timeline
+                .activity_on
+                .iter()
+                .zip(&timeline.activity_off)
+                .enumerate()
+            {
                 let left = index as f32 * width;
-                let on_height = scale(timeline.activity_on[index]);
-                let off_height = scale(timeline.activity_off[index]);
+                let on_height = scale(*on_value);
+                let off_height = scale(*off_value);
                 if on_height > 0.0 {
                     bars.push(
                         div()
@@ -657,12 +675,17 @@ impl ReplayAnalysisPanel {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    if this.controller.begin_scrub().is_ok() {
-                        this.scroll_seek.clear();
-                        let result = this.scrub_at_x(event.position.x.into(), cx);
-                        this.message = result.err().map(|error| error.to_string());
-                        cx.notify();
+                    match this.controller.begin_scrub() {
+                        Ok(()) => {
+                            this.scroll_seek.clear();
+                            let result = this.scrub_at_x(event.position.x.into(), cx);
+                            this.message = result.err().map(|error| error.to_string());
+                        }
+                        Err(error) => {
+                            this.message = Some(error.to_string());
+                        }
                     }
+                    cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
@@ -1418,8 +1441,8 @@ impl ReplayAnalysisPanel {
                         .flex_wrap()
                         .items_center()
                         .gap_1()
-                        .children(ReplayTimeUnit::ALL.into_iter().enumerate().map(
-                            |(index, unit)| {
+                        .children(ReplayTimeUnit::ALL.into_iter().zip(&self.time_unit_focus).map(
+                            |(unit, focus)| {
                                 panel_action_button(
                                     unit.element_id(),
                                     unit.label(),
@@ -1429,7 +1452,7 @@ impl ReplayAnalysisPanel {
                                     palette,
                                     cx,
                                 )
-                                .track_focus(&self.time_unit_focus[index])
+                                .track_focus(focus)
                                 .aria_label(unit.accessible_label())
                                 .aria_description(if self.time_unit == unit {
                                     "Selected"
@@ -2210,7 +2233,9 @@ impl Render for ReplayAnalysisPanel {
 
 impl Drop for ReplayAnalysisPanel {
     fn drop(&mut self) {
-        let _ = self.native_event_job.cancel();
+        if let Err(error) = self.native_event_job.cancel() {
+            eprintln!("replay analysis panel drop: native event job cancellation failed: {error}");
+        }
     }
 }
 

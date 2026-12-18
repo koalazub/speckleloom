@@ -20,10 +20,11 @@ where
             } else {
                 this.update(cx, |view, cx| update(view, &snapshot, cx))
             };
-            if result.is_err() {
+            if let Err(error) = result {
                 if capture_consumer {
                     super::model::forget_capture_snapshot(&supervisor);
                 }
+                super::model::report_detached_ui_update("snapshot update", error);
                 break;
             }
             if runtime_probe::enabled() {

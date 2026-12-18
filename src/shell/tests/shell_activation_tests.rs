@@ -114,7 +114,11 @@ fn mount(
             counts,
         }
     });
-    let window_handle = window_cx.windows()[0];
+    let window_handle = window_cx
+        .windows()
+        .first()
+        .copied()
+        .expect("activation fixture window");
     window_cx.simulate_window_resize(window_handle, size(px(720.), px(560.)));
     draw(window_cx);
     (fixture, window_cx)
@@ -123,13 +127,13 @@ fn mount(
 fn click(window_cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = window_cx
         .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("missing laid-out control {selector}"));
+        .expect("missing laid-out control");
     window_cx.simulate_click(bounds.center(), Modifiers::default());
     draw(window_cx);
 }
 
 fn press(window_cx: &mut VisualTestContext, key: &'static str) {
-    let keystroke = Keystroke::parse(key).unwrap();
+    let keystroke = Keystroke::parse(key).expect("valid keystroke fixture");
     window_cx.simulate_event(KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,

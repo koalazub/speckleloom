@@ -7,8 +7,8 @@ use super::filter::{
 use super::model::ReplayAnalysisRequest;
 use super::model::{
     MAX_FILTER_COUNT, ReplayAnalysisProgressEvent, ReplayAnalysisResult, ReplayAnalysisSnapshot,
-    ReplayControllerError, ReplayHostContext, ReplayRate, ReplayRequestId, ReplaySessionGeneration,
-    ReplayTransportGate, SEEK_LONG_US, SEEK_STEP_US,
+    ReplayControllerError, ReplayHostContext, ReplayParameterError, ReplayRate, ReplayRequestId,
+    ReplaySessionGeneration, ReplayTransportGate, SEEK_LONG_US, SEEK_STEP_US,
 };
 #[cfg(test)]
 use super::panel_view::rerun_short_reason;
@@ -262,7 +262,11 @@ impl ReplayAnalysisPanel {
         let subscription = rerun_link.subscribe();
         let rerun_link_task = cx.spawn(async move |this, cx| {
             while subscription.changed().await {
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if let Err(error) = this.update(cx, |_, cx| cx.notify()) {
+                    crate::shell::report_detached_ui_update(
+                        "replay playback link update",
+                        error,
+                    );
                     return;
                 }
             }
@@ -418,10 +422,15 @@ impl ReplayAnalysisPanel {
         self.cursor_animation_frame = CursorAnimationFrame::Scheduled;
         let panel = cx.weak_entity();
         window.on_next_frame(move |_, cx| {
-            let _ = panel.update(cx, |panel, cx| {
+            if let Err(error) = panel.update(cx, |panel, cx| {
                 panel.cursor_animation_frame = CursorAnimationFrame::Idle;
                 cx.notify();
-            });
+            }) {
+                crate::shell::report_detached_ui_update(
+                    "replay cursor animation update",
+                    error,
+                );
+            }
         });
     }
 
@@ -451,8 +460,10 @@ impl ReplayAnalysisPanel {
     ) {
         if self.native_source_path != source_path {
             self.rerun_link.configure(None);
-            if self.native_event_job.snapshot().status.is_active() {
-                let _ = self.native_event_job.cancel();
+            if self.native_event_job.snapshot().status.is_active()
+                && let Err(error) = self.native_event_job.cancel()
+            {
+                self.message = Some(format!("Native event job cancellation failed: {error}"));
             }
             self.native_source_path = source_path;
             cx.notify();
@@ -465,7 +476,17 @@ impl ReplayAnalysisPanel {
         if !changed || self.connected_generation().is_none() {
             return;
         }
-        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        let canonical = match std::fs::canonicalize(&path) {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                self.message = Some(format!(
+                    "Couldn't resolve the relocated replay source {}: {error}",
+                    path.display()
+                ));
+                cx.notify();
+                return;
+            }
+        };
         match self.controller.request_source_relocation(canonical) {
             Ok(_) => {
                 self.message = self.controller.last_message().map(str::to_owned);
@@ -560,10 +581,15 @@ impl ReplayAnalysisPanel {
         let delay = at.saturating_duration_since(Instant::now());
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, |panel, cx| {
+            if let Err(error) = this.update(cx, |panel, cx| {
                 panel.expire_request_at(Instant::now(), cx);
                 panel.arm_request_deadline(cx);
-            });
+            }) {
+                crate::shell::report_detached_ui_update(
+                    "replay request deadline update",
+                    error,
+                );
+            }
         });
         self.request_deadline = Some(RequestDeadline { at, _task: task });
     }
@@ -598,11 +624,17 @@ impl ReplayAnalysisPanel {
             if host.source != Source::Replay || !host.replay_session_active {
                 self.rerun_link.configure(None);
             }
-            if (host.source != Source::Replay || !host.replay_session_active)
+            let cancellation_error = if (host.source != Source::Replay
+                || !host.replay_session_active)
                 && self.native_event_job.snapshot().status.is_active()
             {
-                let _ = self.native_event_job.cancel();
-            }
+                match self.native_event_job.cancel() {
+                    Ok(_) => None,
+                    Err(error) => Some(format!("Native event job cancellation failed: {error}")),
+                }
+            } else {
+                None
+            };
             self.controller.set_host_context(host);
             self.edit_session = EditSession::None;
             self.selected_filter = None;
@@ -611,7 +643,7 @@ impl ReplayAnalysisPanel {
             self.filter_drawer = FilterDrawerState::Closed;
             self.overlay = PanelOverlay::None;
             self.scroll_seek.clear();
-            self.message = None;
+            self.message = cancellation_error;
             cx.notify();
         }
     }
@@ -705,11 +737,13 @@ impl ReplayAnalysisPanel {
         if !rerun_available {
             return None;
         }
-        let has_selection = self
-            .controller
-            .snapshot()
-            .and_then(|snapshot| snapshot.timeline.selection().ok().flatten())
-            .is_some();
+        let has_selection = match self.controller.snapshot() {
+            Some(snapshot) => match snapshot.timeline.selection() {
+                Ok(selection) => selection.is_some(),
+                Err(_) => false,
+            },
+            None => false,
+        };
         let mut hints = Vec::new();
         if !has_selection {
             hints.push("Open Selection needs in and out points.");
@@ -953,14 +987,19 @@ impl ReplayAnalysisPanel {
                     while subscription.changed().await {
                         let snapshot = manager.snapshot();
                         let terminal = !snapshot.status.is_active();
-                        if this
-                            .update(cx, |panel, cx| {
-                                panel.native_event_job_snapshot = snapshot;
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            let _ = manager.cancel();
+                        if let Err(error) = this.update(cx, |panel, cx| {
+                            panel.native_event_job_snapshot = snapshot;
+                            cx.notify();
+                        }) {
+                            if let Err(cancel_error) = manager.cancel() {
+                                eprintln!(
+                                    "native event job cancellation after detached panel failed: {cancel_error}"
+                                );
+                            }
+                            crate::shell::report_detached_ui_update(
+                                "native event job status update",
+                                error,
+                            );
                             break;
                         }
                         if terminal {
@@ -1140,13 +1179,26 @@ impl ReplayAnalysisPanel {
         {
             return None;
         }
-        SpatialRoi::new(
-            u16::try_from(filter.x_min).ok()?,
-            u16::try_from(filter.y_min).ok()?,
-            u16::try_from(filter.x_max_exclusive).ok()?,
-            u16::try_from(filter.y_max_exclusive).ok()?,
-        )
-        .ok()
+        let x_min = match u16::try_from(filter.x_min) {
+            Ok(value) => value,
+            Err(_) => return None,
+        };
+        let y_min = match u16::try_from(filter.y_min) {
+            Ok(value) => value,
+            Err(_) => return None,
+        };
+        let x_max_exclusive = match u16::try_from(filter.x_max_exclusive) {
+            Ok(value) => value,
+            Err(_) => return None,
+        };
+        let y_max_exclusive = match u16::try_from(filter.y_max_exclusive) {
+            Ok(value) => value,
+            Err(_) => return None,
+        };
+        match SpatialRoi::new(x_min, y_min, x_max_exclusive, y_max_exclusive) {
+            Ok(roi) => Some(roi),
+            Err(_) => None,
+        }
     }
 
     pub(crate) fn set_spatial_roi(&mut self, roi: SpatialROIFilter, cx: &mut Context<'_, Self>) {
@@ -1232,39 +1284,50 @@ impl ReplayAnalysisPanel {
         match action {
             PanelAction::AnalyzeNativeReplay => {
                 let roi = self.active_spatial_roi();
-                let kind = if let Some(range) = self
-                    .controller
-                    .snapshot()
-                    .and_then(|snapshot| snapshot.timeline.selection().ok().flatten())
-                {
-                    native_event_job::NativeEventJobKind::InspectInterval {
+                let selection = match self.controller.snapshot() {
+                    Some(snapshot) => snapshot.timeline.selection(),
+                    None => Ok(None),
+                };
+                let kind = match selection {
+                    Ok(Some(range)) => native_event_job::NativeEventJobKind::InspectInterval {
                         start_us: range.start_us,
                         end_us_exclusive: range.end_us_exclusive,
                         roi,
+                    },
+                    Ok(None) => native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0, roi },
+                    Err(error) => {
+                        self.message = Some(error.to_string());
+                        cx.notify();
+                        return PanelOutcome::Local;
                     }
-                } else {
-                    native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0, roi }
                 };
                 self.start_native_job(kind, cx);
                 PanelOutcome::Local
             }
             PanelAction::InspectSelectedReplay => {
-                if let Some(range) = self
-                    .controller
-                    .snapshot()
-                    .and_then(|snapshot| snapshot.timeline.selection().ok().flatten())
-                {
-                    self.start_native_job(
-                        native_event_job::NativeEventJobKind::InspectInterval {
-                            start_us: range.start_us,
-                            end_us_exclusive: range.end_us_exclusive,
-                            roi: self.active_spatial_roi(),
-                        },
-                        cx,
-                    );
-                } else {
-                    self.message = Some("Select a time range first.".into());
-                    cx.notify();
+                let selection = match self.controller.snapshot() {
+                    Some(snapshot) => snapshot.timeline.selection(),
+                    None => Ok(None),
+                };
+                match selection {
+                    Ok(Some(range)) => {
+                        self.start_native_job(
+                            native_event_job::NativeEventJobKind::InspectInterval {
+                                start_us: range.start_us,
+                                end_us_exclusive: range.end_us_exclusive,
+                                roi: self.active_spatial_roi(),
+                            },
+                            cx,
+                        );
+                    }
+                    Ok(None) => {
+                        self.message = Some("Select a time range first.".into());
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        self.message = Some(error.to_string());
+                        cx.notify();
+                    }
                 }
                 PanelOutcome::Local
             }
@@ -1400,18 +1463,20 @@ impl ReplayAnalysisPanel {
             PanelAction::SetOutPoint => {
                 PanelOutcome::Request(self.controller.request_set_out_point())
             }
-            PanelAction::ClearRange => {
-                let _ = self.controller.request_set_playback_loop(false);
-                let range = self
-                    .controller
-                    .snapshot()
-                    .map(|snapshot| snapshot.timeline.sensor_time_range.as_exclusive_range());
-                PanelOutcome::Request(
-                    range.map_or(Err(ReplayControllerError::NoTimeline), |range| {
-                        self.controller.request_set_range(range)
-                    }),
-                )
-            }
+            PanelAction::ClearRange => match self.controller.request_set_playback_loop(false) {
+                Err(error) => PanelOutcome::Request(Err(error)),
+                Ok(_) => {
+                    let range = self
+                        .controller
+                        .snapshot()
+                        .map(|snapshot| snapshot.timeline.sensor_time_range.as_exclusive_range());
+                    PanelOutcome::Request(
+                        range.map_or(Err(ReplayControllerError::NoTimeline), |range| {
+                            self.controller.request_set_range(range)
+                        }),
+                    )
+                }
+            },
             PanelAction::RemoveFilter(index) => {
                 let result = self.controller.remove_filter(index);
                 if result.is_ok() {
@@ -1654,8 +1719,7 @@ impl ReplayAnalysisPanel {
                 cx.notify();
             }
             value
-                if value.len() == 1
-                    && value.as_bytes()[0].is_ascii_digit()
+                if matches!(value.as_bytes(), [byte] if byte.is_ascii_digit())
                     && self
                         .filter_edit_session()
                         .is_some_and(|session| session.buffer.len() < 40) =>
@@ -1740,15 +1804,23 @@ impl ReplayAnalysisPanel {
     }
 
     fn committed_range(&self) -> Option<SensorTimeRange> {
-        self.controller
-            .snapshot()
-            .and_then(|snapshot| snapshot.timeline.selection().ok().flatten())
+        let snapshot = self.controller.snapshot()?;
+        match snapshot.timeline.selection() {
+            Ok(selection) => selection,
+            Err(_) => None,
+        }
     }
 
     fn range_position_at_x(&self, x: f32) -> Option<(u64, SensorTimeBounds, f32)> {
         let bounds = self.timeline_bounds()?;
-        let fraction = self.track_geometry.get().fraction(x).ok()?;
-        let sensor_time_us = bounds.sensor_time_at_fraction(fraction).ok()?;
+        let fraction = match self.track_geometry.get().fraction(x) {
+            Ok(fraction) => fraction,
+            Err(_) => return None,
+        };
+        let sensor_time_us = match bounds.sensor_time_at_fraction(fraction) {
+            Ok(sensor_time_us) => sensor_time_us,
+            Err(_) => return None,
+        };
         Some((sensor_time_us, bounds, fraction))
     }
 
@@ -1789,11 +1861,9 @@ impl ReplayAnalysisPanel {
         let Some(bounds) = self.timeline_bounds() else {
             return;
         };
-        let current_us = drag
-            .selection
-            .draft()
-            .map(|(_, current)| current)
-            .unwrap_or(0);
+        let Some((_, current_us)) = drag.selection.draft() else {
+            return;
+        };
         let range = drag.range(bounds);
         let result = match range {
             Some(range) => self.controller.request_select_range(range).map(|_| ()),
@@ -1801,8 +1871,10 @@ impl ReplayAnalysisPanel {
         };
         match result {
             Ok(()) => {
-                if range.is_some() {
-                    let _ = self.controller.request_set_playback_loop(true);
+                if range.is_some()
+                    && let Err(error) = self.controller.request_set_playback_loop(true)
+                {
+                    self.message = Some(error.to_string());
                 }
                 self.dispatch_with_supervisor(cx);
             }
@@ -1913,14 +1985,11 @@ impl ReplayAnalysisPanel {
                     let up = action == PlaybackAction::SpeedUp;
                     ReplayRate::step(rate, up).map_or_else(
                         || {
-                            Err(ReplayControllerError::InvalidParameters(
-                                if up {
-                                    "Playback speed is already at its fastest setting."
-                                } else {
-                                    "Playback speed is already at its slowest setting."
-                                }
-                                .into(),
-                            ))
+                            Err(ReplayControllerError::InvalidParameters(if up {
+                                ReplayParameterError::FastestPlaybackSpeed
+                            } else {
+                                ReplayParameterError::SlowestPlaybackSpeed
+                            }))
                         },
                         |rate| self.controller.request_rate(rate.value()).map(|_| ()),
                     )

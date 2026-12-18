@@ -19,9 +19,10 @@ use crate::design_controls::{
 };
 use crate::needle_model::{
     AppliedWaveform, CalibrationDirection, CalibrationPoint, CapturedVoltage, LimitProximity,
-    LvdtHistory, NeedleCalibration, NeedleSoftLimits, NeedleTravelRange, ScopeReadback,
-    StrokeEnvelope, TARGET_NUDGE_STEP_MM, WaveformSource, WavegenReadback, format_unix_ms_utc,
-    motion_limit_proximity, parse_calibration_separation_mm, plot_window_seconds, resolve_motion,
+    LvdtHistory, LvdtRequestError, NeedleCalibration, NeedleCalibrationError, NeedleSoftLimits,
+    NeedleTravelRange, ScopeReadback, StrokeEnvelope, TARGET_NUDGE_STEP_MM, WaveformSource,
+    WavegenReadback, format_unix_ms_utc, motion_limit_proximity, parse_calibration_separation_mm,
+    plot_window_seconds, resolve_motion,
 };
 use crate::settings::Settings;
 use crate::ui_design::{self, ButtonTone, Palette};
@@ -146,7 +147,7 @@ impl NeedleViewState {
         &mut self,
         bench_updated_unix_ms: u64,
         signature: crate::needle_model::BenchRequestSignature,
-        result: Result<(), String>,
+        result: Result<(), LvdtRequestError>,
     ) {
         self.state
             .record_lvdt_request(bench_updated_unix_ms, signature, result);
@@ -159,7 +160,7 @@ impl NeedleViewState {
     pub(crate) fn draft_calibration(
         &self,
         calibrated_unix_ms: u64,
-    ) -> Result<NeedleCalibration, String> {
+    ) -> Result<NeedleCalibration, NeedleCalibrationError> {
         self.state.draft_calibration(calibrated_unix_ms)
     }
 
@@ -185,13 +186,7 @@ impl NeedleViewState {
     pub(crate) fn separation_input(&self) -> Option<Entity<ContextTextInput>> {
         match &self.separation_editor {
             SeparationEditor::Closed => None,
-            SeparationEditor::Open {
-                input,
-                subscription,
-            } => {
-                let _ = subscription;
-                input.clone()
-            }
+            SeparationEditor::Open { input, .. } => input.clone(),
         }
     }
 
@@ -318,11 +313,12 @@ fn subscribe_separation_input(
                             });
                         }
                         Err(error) => {
+                            let message = error.to_string();
                             needle_state.borrow_mut().apply(NeedleAction::SetNotice(
-                                NeedleNotice::danger(error.clone()),
+                                NeedleNotice::danger(message.clone()),
                             ));
                             input_for_submit.update(cx, |input, cx| {
-                                input.set_error(Some(error), cx);
+                                input.set_error(Some(message), cx);
                             });
                         }
                     }
@@ -487,10 +483,15 @@ pub(crate) fn render_needle_pane(
     let proximity = motion_limit_proximity(&motion, &envelope, limits, motion.center_mm());
     let point_a = capture_a;
     let point_b = capture_b;
-    let candidate = needle_state
+    let (candidate, candidate_error) = match needle_state
         .borrow()
         .draft_calibration(now_unix_ms.max(1))
-        .ok();
+    {
+        Ok(calibration) => (Some(calibration), None),
+        Err(NeedleCalibrationError::PointAMissing { .. })
+        | Err(NeedleCalibrationError::PointBMissing { .. }) => (None, None),
+        Err(error) => (None, Some(error.to_string())),
+    };
     let separation_input = if separation_editing {
         needle_state.borrow().separation_input()
     } else {
@@ -503,7 +504,10 @@ pub(crate) fn render_needle_pane(
         read_button_spec(selected_channel),
         p,
         move |this, cx| {
-            let result = this.supervisor.request_lvdt_measurement(selected_channel);
+            let result = this
+                .supervisor
+                .request_lvdt_measurement(selected_channel)
+                .map_err(LvdtRequestError::rejected);
             read_click_state
                 .borrow_mut()
                 .apply(NeedleAction::ManualRequest(result));
@@ -880,6 +884,7 @@ pub(crate) fn render_needle_pane(
             live_peak_to_peak_v,
             live_capture,
             notice,
+            candidate_error,
             view_state: needle_state.clone(),
             input: separation_input,
             dragging: needle_state.borrow().calibration_drag_slot(),
@@ -1517,11 +1522,13 @@ fn render_combined_waveform_pane(
     };
     let motion = &plot_state.motion;
     let current_measured = if let Some(calibration) = plot_state.calibration.as_ref() {
-        motion
-            .raw_mean_voltage_v()
-            .and_then(|voltage| calibration.displacement_mm(voltage).ok())
-            .map(format_mm)
-            .unwrap_or_else(|| "Unavailable".to_owned())
+        match motion.raw_mean_voltage_v() {
+            Some(voltage) => match calibration.displacement_mm(voltage) {
+                Ok(mm) => format_mm(mm),
+                Err(_) => "Unavailable".to_owned(),
+            },
+            None => "Unavailable".to_owned(),
+        }
     } else {
         motion
             .raw_mean_voltage_v()
@@ -1929,10 +1936,10 @@ fn render_lvdt_pane(
         &plot_state.calibration,
         plot_state.motion.raw_mean_voltage_v(),
     ) {
-        (Some(calibration), Some(voltage)) => calibration
-            .displacement_mm(voltage)
-            .map(format_mm)
-            .unwrap_or_else(|_| format_voltage(voltage)),
+        (Some(calibration), Some(voltage)) => match calibration.displacement_mm(voltage) {
+            Ok(mm) => format_mm(mm),
+            Err(_) => format_voltage(voltage),
+        },
         (None, Some(voltage)) => format_voltage(voltage),
         (_, None) => format!("No live {channel_label} reading"),
     };

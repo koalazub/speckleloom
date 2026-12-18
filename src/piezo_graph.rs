@@ -39,7 +39,7 @@ mod tests {
         builder.push(&sample(BUCKET_US, 100.0));
         let frame = builder.publish().expect("first publish");
         assert_eq!(frame.buckets.len(), 1);
-        let first = frame.buckets[0];
+        let first = *frame.buckets.first().expect("first published bucket");
         assert!((first.min_mv - 10.0).abs() < 1.0);
         assert!((first.q1_mv - 20.0).abs() < 1.0);
         assert!((first.median_mv - 25.0).abs() < 1.0);
@@ -76,7 +76,14 @@ mod tests {
         builder.push(&sample(GRAPH_WINDOW_US + 2 * BUCKET_US, 30.0));
         let frame = builder.publish().expect("publish after gap");
         assert_eq!(frame.buckets.len(), 1);
-        assert_eq!(frame.buckets[0].start_us, GRAPH_WINDOW_US + BUCKET_US);
+        assert_eq!(
+            frame
+                .buckets
+                .first()
+                .expect("retained bucket")
+                .start_us,
+            GRAPH_WINDOW_US + BUCKET_US
+        );
         assert_eq!(frame.stats.samples, 1);
     }
 
@@ -153,7 +160,14 @@ mod tests {
         }
         builder.push(&sample(BUCKET_US, 20.0));
         let frame = builder.publish().expect("publish capped bucket");
-        assert_eq!(frame.buckets[0].samples, MAX_BUCKET_SAMPLES);
+        assert_eq!(
+            frame
+                .buckets
+                .first()
+                .expect("capped bucket")
+                .samples,
+            MAX_BUCKET_SAMPLES
+        );
         assert_eq!(frame.stats.samples, MAX_BUCKET_SAMPLES);
     }
 

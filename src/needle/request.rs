@@ -3,6 +3,33 @@ use native_instruments::{
     LvdtReading, ScopeChannel,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LvdtRequestError {
+    RequestRejected { detail: String },
+}
+
+impl LvdtRequestError {
+    pub fn rejected(detail: impl Into<String>) -> Self {
+        Self::RequestRejected {
+            detail: detail.into(),
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::RequestRejected { detail } => detail,
+        }
+    }
+}
+
+impl std::fmt::Display for LvdtRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.detail())
+    }
+}
+
+impl std::error::Error for LvdtRequestError {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LvdtReadingToken {
     Unknown,
@@ -74,7 +101,7 @@ impl BenchRequestSignature {
 #[derive(Clone, Debug)]
 pub struct InactiveGate {
     last_observed: Option<LvdtReadingToken>,
-    last_error: Option<String>,
+    last_error: Option<LvdtRequestError>,
 }
 
 #[derive(Clone, Debug)]
@@ -93,7 +120,7 @@ pub struct PendingGate {
 pub struct FailedGate {
     last_observed: Option<LvdtReadingToken>,
     failed_signature: Option<BenchRequestSignature>,
-    last_error: String,
+    last_error: LvdtRequestError,
 }
 
 #[derive(Clone, Debug)]
@@ -190,7 +217,7 @@ impl LvdtRequestGate {
         &mut self,
         bench_updated_unix_ms: u64,
         signature: BenchRequestSignature,
-        result: Result<(), String>,
+        result: Result<(), LvdtRequestError>,
     ) {
         if let Self::Inactive(state) = self {
             match result {
@@ -217,7 +244,7 @@ impl LvdtRequestGate {
         }
     }
 
-    pub fn mark_manual_requested(&mut self, result: Result<(), String>) {
+    pub fn mark_manual_requested(&mut self, result: Result<(), LvdtRequestError>) {
         if let Self::Inactive(state) = self {
             match result {
                 Ok(()) => state.last_error = None,
@@ -245,8 +272,8 @@ impl LvdtRequestGate {
 
     pub fn last_error(&self) -> Option<&str> {
         match self {
-            Self::Inactive(state) => state.last_error.as_deref(),
-            Self::Failed(state) => Some(state.last_error.as_str()),
+            Self::Inactive(state) => state.last_error.as_ref().map(LvdtRequestError::detail),
+            Self::Failed(state) => Some(state.last_error.detail()),
             Self::Ready(_) | Self::Pending(_) => None,
         }
     }

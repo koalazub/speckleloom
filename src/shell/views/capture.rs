@@ -73,6 +73,7 @@ impl Render for CaptureWindow {
             palette,
             layout,
             preferences,
+            preferences_error,
             developer_mode,
             recording_phase,
             recording_live,
@@ -88,6 +89,7 @@ impl Render for CaptureWindow {
             hardware_detail,
             ..
         } = &*view_model;
+        let preferences_error = *preferences_error;
         let p = *palette;
         let layout = *layout;
         let active = *active;
@@ -520,8 +522,11 @@ impl Render for CaptureWindow {
                 cx.listener(|this, _, _, cx| {
                     if this.command_state.recording_can_stop() {
                         this.stop_recording(cx)
-                    } else if this.command_state.recording_can_start() {
-                        let _ = this.start_recording(cx);
+                    } else if this.command_state.recording_can_start()
+                        && let Err(message) = this.start_recording(cx)
+                    {
+                        this.status = message;
+                        cx.notify();
                     }
                 }),
                 record_enabled,
@@ -752,7 +757,10 @@ impl Render for CaptureWindow {
             .map(|status| {
                 let hovered = hovered_apparatus == Some(status.kind);
                 let kind = status.kind;
-                let anchor_bounds = droplet_anchors[kind.index()];
+                let anchor_bounds = droplet_anchors
+                    .get(kind.index())
+                    .copied()
+                    .flatten();
                 let view_handle = view_handle.clone();
                 let preview_view_for_bounds = preview_view_for_bounds.clone();
                 let (enabled, action_hint) = match kind {
@@ -898,7 +906,11 @@ impl Render for CaptureWindow {
                     },
                     move |bounds| {
                         let mut preview = preview_view_for_bounds.borrow_mut();
-                        preview.apparatus_droplet_bounds[kind.index()] = Some(bounds);
+                        if let Some(slot) =
+                            preview.apparatus_droplet_bounds.get_mut(kind.index())
+                        {
+                            *slot = Some(bounds);
+                        }
                     },
                     cx,
                 )
@@ -1908,13 +1920,25 @@ impl Render for CaptureWindow {
                                         |this, event: &KeyDownEvent, _, cx| {
                                             if this.source_mode.session_source() == Source::Replay
                                                 && !event.is_held
-                                                && let Some(action) = this
-                                                    .playback_shortcuts()
-                                                    .action_for(&event.keystroke)
                                             {
-                                                this.dispatch_playback_shortcut(action, cx);
-                                                cx.stop_propagation();
-                                                return;
+                                                match this.playback_shortcuts() {
+                                                    Ok(shortcuts) => {
+                                                        if let Some(action) =
+                                                            shortcuts.action_for(&event.keystroke)
+                                                        {
+                                                            this.dispatch_playback_shortcut(
+                                                                action, cx,
+                                                            );
+                                                            cx.stop_propagation();
+                                                            return;
+                                                        }
+                                                    }
+                                                    Err(error) => {
+                                                        this.status = error.to_string();
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                }
                                             }
                                             let step = if event.keystroke.modifiers.shift {
                                                 120.0
@@ -2217,16 +2241,16 @@ impl Render for CaptureWindow {
                                                                 }
                                                                 if preview_source == Source::Replay
                                                                 {
-                                                                    let _ = replay_analysis.update(
-                                                                    cx,
-                                                                    |panel, cx| {
-                                                                        panel.preview_frame_painted(
-                                                                            frame.sequence,
-                                                                            frame.sensor_clock_us,
-                                                                            cx,
-                                                                        )
-                                                                    },
-                                                                );
+                                                                    replay_analysis.update(
+                                                                        cx,
+                                                                        |panel, cx| {
+                                                                            panel.preview_frame_painted(
+                                                                                frame.sequence,
+                                                                                frame.sensor_clock_us,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
                                                                 }
                                                                 if runtime_probe::enabled() {
                                                                     runtime_probe::notify();
@@ -2613,7 +2637,10 @@ impl Render for CaptureWindow {
             && preparation_alert.is_none()
             && calibration_alert.is_none()
             && bench_alert.is_some();
-        let bench_setup_status = self.bench_setup_status();
+        let bench_setup_status = match self.bench_setup_status() {
+            Ok(status) => status,
+            Err(error) => Some(error.to_string()),
+        };
         let preparation_status = self.recording_preparation_status();
         let recording_auto_setup_toggle = design_controls::toggle_tile(
             "◈",
@@ -2728,13 +2755,12 @@ impl Render for CaptureWindow {
             ),
         );
         let voice_commands_selected = preferences.voice_commands();
-        let voice_listener_status = self
-            .voice_listener_status
-            .lock()
-            .map(|status| status.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-        let voice_status =
-            voice_commands_selected.then(|| voice_listener_caption(&voice_listener_status));
+        let voice_status = voice_commands_selected.then(|| {
+            match try_lock_voice_listener_status(&self.voice_listener_status) {
+                Ok(status) => voice_listener_caption(&status),
+                Err(error) => error.to_string(),
+            }
+        });
         let recording_voice_toggle = design_controls::toggle_tile(
             "♪",
             p.secondary,
@@ -3527,15 +3553,21 @@ impl Render for CaptureWindow {
         {
             notification_entries.push(entry);
         }
-        if self.settings_load_warning.is_some()
+        if (self.settings_load_warning.is_some() || preferences_error.is_some())
             && let Some(entry) = notification_entry(
                 NotificationKind::Settings,
                 "settings-warning",
                 "Dismiss settings warning",
-                design_controls::AlertState::warning(
-                    "Settings need attention",
-                    "Settings couldn't be loaded. Defaults are active.",
-                ),
+                match preferences_error {
+                    Some(error) => design_controls::AlertState::danger(
+                        "Settings unavailable",
+                        error.to_string(),
+                    ),
+                    None => design_controls::AlertState::warning(
+                        "Settings need attention",
+                        "Settings couldn't be loaded. Defaults are active.",
+                    ),
+                },
                 Vec::new(),
                 vec![
                     design_controls::control_button_listener(
@@ -3991,7 +4023,10 @@ impl Render for CaptureWindow {
 
         let command_palette_overlay = match self.command_palette.as_ref() {
             Some(state) => {
-                let palette_entries = self.palette_entries_for(state);
+                let palette_entries = match self.palette_entries_for(state) {
+                    Ok(entries) => entries,
+                    Err(_) => Vec::new(),
+                };
                 Some(self.render_command_palette(state, &palette_entries, p, cx))
             }
             None => None,
@@ -4024,29 +4059,49 @@ impl Render for CaptureWindow {
                             cx.notify();
                         }
                         "enter" => {
-                            let palette_entries = this.palette_entries_for(&state);
-                            if let Some(entry) = state.selected_entry(&palette_entries) {
-                                let action = entry.action;
-                                this.activate_palette_entry(action, cx);
-                            } else {
-                                this.command_palette = None;
-                                cx.notify();
+                            match this.palette_entries_for(&state) {
+                                Ok(palette_entries) => {
+                                    if let Some(entry) =
+                                        state.selected_entry(&palette_entries)
+                                    {
+                                        let action = entry.action;
+                                        this.activate_palette_entry(action, cx);
+                                    } else {
+                                        this.command_palette = None;
+                                        cx.notify();
+                                    }
+                                }
+                                Err(error) => {
+                                    this.status = error.to_string();
+                                    this.command_palette = None;
+                                    cx.notify();
+                                }
                             }
                             let focus_handle = this.focus_handle.clone();
                             window.focus(&focus_handle, cx);
                         }
-                        "up" => {
-                            let count = this.palette_entries_for(&state).len();
-                            state.move_selection(-1, count);
-                            this.command_palette = Some(state);
-                            cx.notify();
-                        }
-                        "down" => {
-                            let count = this.palette_entries_for(&state).len();
-                            state.move_selection(1, count);
-                            this.command_palette = Some(state);
-                            cx.notify();
-                        }
+                        "up" => match this.palette_entries_for(&state) {
+                            Ok(palette_entries) => {
+                                state.move_selection(-1, palette_entries.len());
+                                this.command_palette = Some(state);
+                                cx.notify();
+                            }
+                            Err(error) => {
+                                this.status = error.to_string();
+                                cx.notify();
+                            }
+                        },
+                        "down" => match this.palette_entries_for(&state) {
+                            Ok(palette_entries) => {
+                                state.move_selection(1, palette_entries.len());
+                                this.command_palette = Some(state);
+                                cx.notify();
+                            }
+                            Err(error) => {
+                                this.status = error.to_string();
+                                cx.notify();
+                            }
+                        },
                         "backspace" => {
                             let mut query = state.query.clone();
                             query.pop();
@@ -4081,10 +4136,14 @@ impl Render for CaptureWindow {
                 }
                 if Self::command_palette_slash_shortcut(event) && this.command_palette.is_none() {
                     let playback_collision = this.source_mode.session_source() == Source::Replay
-                        && this
-                            .playback_shortcuts()
-                            .action_for(&event.keystroke)
-                            .is_some();
+                        && match this.playback_shortcuts() {
+                            Ok(shortcuts) => shortcuts.action_for(&event.keystroke).is_some(),
+                            Err(error) => {
+                                this.status = error.to_string();
+                                cx.notify();
+                                return;
+                            }
+                        };
                     if !playback_collision {
                         this.open_command_palette(window, cx);
                         cx.stop_propagation();
@@ -4094,9 +4153,17 @@ impl Render for CaptureWindow {
                 if this.source_mode.session_source() != Source::Replay || event.is_held {
                     return;
                 }
-                if let Some(action) = this.playback_shortcuts().action_for(&event.keystroke) {
-                    this.dispatch_playback_shortcut(action, cx);
-                    cx.stop_propagation();
+                match this.playback_shortcuts() {
+                    Ok(shortcuts) => {
+                        if let Some(action) = shortcuts.action_for(&event.keystroke) {
+                            this.dispatch_playback_shortcut(action, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    Err(error) => {
+                        this.status = error.to_string();
+                        cx.notify();
+                    }
                 }
             }))
             .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, window, cx| {

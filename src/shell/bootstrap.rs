@@ -49,13 +49,21 @@ pub(crate) fn run() {
         let closed_cleanup = global_cleanup.clone();
         cx.on_window_closed(move |cx, closed_id| {
             if let Some(handle) = closed_capture.borrow().open_handle() {
-                let _ = handle.update(cx, |this, _, _| this.handle_window_closed(closed_id));
+                if let Err(error) =
+                    handle.update(cx, |this, _, _| this.handle_window_closed(closed_id))
+                {
+                    report_detached_ui_update("window close notification", error);
+                }
             }
             if !closed_capture.borrow_mut().mark_closed(closed_id) {
                 return;
             }
             for remaining in cx.windows() {
-                let _ = remaining.update(cx, |_, window, _| window.remove_window());
+                if let Err(error) =
+                    remaining.update(cx, |_, window, _| window.remove_window())
+                {
+                    report_detached_ui_update("remaining window removal", error);
+                }
             }
             native_usb::remove();
             if let Some(cleanup) = closed_cleanup.borrow().clone() {
@@ -68,18 +76,26 @@ pub(crate) fn run() {
         let capture = action_capture.clone();
         cx.on_action(move |_: &app_menu::OpenSettings, cx| {
             if let Some(handle) = capture.borrow().open_handle() {
-                let _ = handle.update(cx, |this, _, cx| this.show_settings(cx));
+                if let Err(error) =
+                    handle.update(cx, |this, _, cx| this.show_settings(cx))
+                {
+                    report_detached_ui_update("open settings menu action", error);
+                }
             }
         });
         let capture = action_capture.clone();
         let cleanup_holder = action_cleanup.clone();
         cx.on_action(move |_: &app_menu::QuitApp, cx| {
             let routed = capture.borrow_mut().request_quit().is_some_and(|handle| {
-                handle
-                    .update(cx, |this, window, cx| {
-                        this.close_when_stopped(window, cx, ShutdownIntent::QuitApplication)
-                    })
-                    .is_ok()
+                match handle.update(cx, |this, window, cx| {
+                    this.close_when_stopped(window, cx, ShutdownIntent::QuitApplication)
+                }) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        report_detached_ui_update("quit menu action", error);
+                        false
+                    }
+                }
             });
             if !routed {
                 capture.borrow_mut().mark_quitting();
@@ -96,14 +112,18 @@ pub(crate) fn run() {
             if let Some(handle) = capture.borrow().open_handle() {
                 let main_handle: AnyWindowHandle = handle.into();
                 if active == Some(main_handle) {
-                    let _ = handle.update(cx, |this, window, cx| {
+                    if let Err(error) = handle.update(cx, |this, window, cx| {
                         this.close_when_stopped(window, cx, ShutdownIntent::CloseWindow)
-                    });
+                    }) {
+                        report_detached_ui_update("close window menu action", error);
+                    }
                     return;
                 }
             }
-            if let Some(other) = active {
-                let _ = other.update(cx, |_, window, _| window.remove_window());
+            if let Some(other) = active
+                && let Err(error) = other.update(cx, |_, window, _| window.remove_window())
+            {
+                report_detached_ui_update("close active window menu action", error);
             }
         });
         cx.on_action(move |_: &app_menu::About, cx| {
@@ -116,8 +136,10 @@ pub(crate) fn run() {
             ($action:ty, $body:expr) => {{
                 let capture = action_capture.clone();
                 cx.on_action(move |_: &$action, cx| {
-                    if let Some(handle) = capture.borrow().open_handle() {
-                        let _ = handle.update(cx, $body);
+                    if let Some(handle) = capture.borrow().open_handle()
+                        && let Err(error) = handle.update(cx, $body)
+                    {
+                        report_detached_ui_update("capture menu action", error);
                     }
                 });
             }};
@@ -208,19 +230,25 @@ pub(crate) fn run() {
             cx.notify();
         });
         cx.on_action(|_: &app_menu::MinimizeWindow, cx| {
-            if let Some(handle) = cx.active_window() {
-                let _ = handle.update(cx, |_, window, _| window.minimize_window());
+            if let Some(handle) = cx.active_window()
+                && let Err(error) = handle.update(cx, |_, window, _| window.minimize_window())
+            {
+                report_detached_ui_update("minimize window action", error);
             }
         });
         cx.on_action(|_: &app_menu::ZoomWindow, cx| {
-            if let Some(handle) = cx.active_window() {
-                let _ = handle.update(cx, |_, window, _| window.zoom_window());
+            if let Some(handle) = cx.active_window()
+                && let Err(error) = handle.update(cx, |_, window, _| window.zoom_window())
+            {
+                report_detached_ui_update("zoom window action", error);
             }
         });
         cx.on_action(|_: &app_menu::BringAllToFront, cx| {
             cx.activate(true);
-            if let Some(handle) = cx.active_window() {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            if let Some(handle) = cx.active_window()
+                && let Err(error) = handle.update(cx, |_, window, _| window.activate_window())
+            {
+                report_detached_ui_update("bring window to front action", error);
             }
         });
         context_text_input::init(cx);
@@ -295,8 +323,11 @@ pub(crate) fn run() {
                     let close_state_weak = std::rc::Rc::downgrade(&close_state);
                     let closing_view: gpui::WeakEntity<CaptureWindow> = cx.entity().downgrade();
                     window.on_window_should_close(cx, move |window, cx| {
-                        let _ = closing_view
-                            .update(cx, |this: &mut CaptureWindow, _| this.prepare_shutdown());
+                        if let Err(error) = closing_view
+                            .update(cx, |this: &mut CaptureWindow, _| this.prepare_shutdown())
+                        {
+                            report_detached_ui_update("window close preparation", error);
+                        }
                         if !supervisor_is_active(&closing_supervisor)
                             && !closing_native_jobs.snapshot().status.is_active()
                         {
@@ -336,7 +367,13 @@ pub(crate) fn run() {
                                 &this.voice_window_gate,
                                 window.is_window_active(),
                             );
-                            this.sync_voice_listener(VoiceListenerTrigger::Reconcile);
+                            match this.sync_voice_listener(VoiceListenerTrigger::Reconcile) {
+                                Ok(_) => {}
+                                Err(error) => {
+                                    this.status = error.to_string();
+                                    cx.notify();
+                                }
+                            }
                             cx.notify();
                         },
                     );
@@ -516,7 +553,11 @@ pub(crate) fn run() {
                 }
             };
             if !startup_capture.borrow_mut().finish_opening(main_handle) {
-                let _ = main_handle.update(cx, |_, window, _| window.remove_window());
+                if let Err(error) =
+                    main_handle.update(cx, |_, window, _| window.remove_window())
+                {
+                    report_detached_ui_update("stale main window removal", error);
+                }
                 return;
             }
             if let Err(error) = main_handle.update(cx, |view, _, cx| {
@@ -525,8 +566,17 @@ pub(crate) fn run() {
                 }
                 view.start_camera_discovery(cx);
                 view.sync_agent_bridge();
-                view.sync_bench_setup();
-                view.sync_voice_listener(VoiceListenerTrigger::Explicit);
+                if let Err(error) = view.sync_bench_setup() {
+                    view.status = error.to_string();
+                    cx.notify();
+                }
+                match view.sync_voice_listener(VoiceListenerTrigger::Explicit) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        view.status = error.to_string();
+                        cx.notify();
+                    }
+                }
                 view.spawn_bridge_pump(cx);
                 let native_jobs = view.replay_analysis.read(cx).native_jobs();
                 *startup_cleanup.borrow_mut() = Some(ShutdownCleanup::new(
@@ -549,7 +599,11 @@ pub(crate) fn run() {
             }) {
                 eprintln!("failed to attach native termination cleanup: {error:?}");
             }
-            let _ = main_handle.update(cx, |_, window, cx| runtime_probe::start(window, cx));
+            if let Err(error) =
+                main_handle.update(cx, |_, window, cx| runtime_probe::start(window, cx))
+            {
+                report_detached_ui_update("runtime probe startup", error);
+            }
         })
         .detach();
     });

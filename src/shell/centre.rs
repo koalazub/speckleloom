@@ -140,16 +140,21 @@ impl CentrePaneList {
         let mut items = [CentrePaneKind::Events; 3];
         let slice = layout.split_slice();
         for (index, kind) in slice.iter().copied().enumerate() {
-            items[index] = kind;
+            if let Some(slot) = items.get_mut(index) {
+                *slot = kind;
+            }
         }
         Self {
             items,
-            len: slice.len(),
+            len: slice.len().min(items.len()),
         }
     }
 
     pub(crate) fn as_slice(&self) -> &[CentrePaneKind] {
-        &self.items[..self.len]
+        match self.items.get(..self.len.min(self.items.len())) {
+            Some(slice) => slice,
+            None => &[],
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -157,7 +162,7 @@ impl CentrePaneList {
     }
 
     pub(crate) fn contains(&self, kind: CentrePaneKind) -> bool {
-        self.items[..self.len].contains(&kind)
+        self.as_slice().contains(&kind)
     }
 }
 
@@ -182,7 +187,13 @@ impl Default for CentrePaneLayout {
 
 impl CentrePaneLayout {
     pub(crate) fn split_slice(&self) -> &[CentrePaneKind] {
-        &self.split_views[..self.split_len.min(self.split_views.len())]
+        match self
+            .split_views
+            .get(..self.split_len.min(self.split_views.len()))
+        {
+            Some(slice) => slice,
+            None => &[],
+        }
     }
 
     pub(crate) fn panes(&self, view: CentreView) -> CentrePaneList {
@@ -198,16 +209,22 @@ impl CentrePaneLayout {
         }
         let mut ordered = [fallback; 3];
         let mut len = 0;
-        if self.split_len == 1 {
-            ordered[len] = self.split_views[0];
+        if self.split_len == 1
+            && let Some(&first) = self.split_slice().first()
+            && let Some(slot) = ordered.get_mut(len)
+        {
+            *slot = first;
             len += 1;
         }
         for kind in CentrePaneKind::ALL {
             if len >= 2 {
                 break;
             }
-            if !ordered[..len].contains(&kind) {
-                ordered[len] = kind;
+            let contains = ordered.get(..len).is_some_and(|slice| slice.contains(&kind));
+            if !contains
+                && let Some(slot) = ordered.get_mut(len)
+            {
+                *slot = kind;
                 len += 1;
             }
         }
@@ -231,7 +248,10 @@ impl CentrePaneLayout {
         if self.split_len >= self.split_views.len() || self.split_slice().contains(&kind) {
             return false;
         }
-        self.split_views[self.split_len] = kind;
+        let Some(slot) = self.split_views.get_mut(self.split_len) else {
+            return false;
+        };
+        *slot = kind;
         self.split_len += 1;
         true
     }
@@ -241,7 +261,12 @@ impl CentrePaneLayout {
             return self.split_len;
         };
         for next in index..self.split_len.saturating_sub(1) {
-            self.split_views[next] = self.split_views[next + 1];
+            let Some(value) = self.split_views.get(next + 1).copied() else {
+                break;
+            };
+            if let Some(slot) = self.split_views.get_mut(next) {
+                *slot = value;
+            }
         }
         self.split_len = self.split_len.saturating_sub(1);
         self.split_len
@@ -258,11 +283,18 @@ impl CentrePaneLayout {
         let target = index.min(self.split_len);
         let mut cursor = self.split_len;
         while cursor > target {
-            self.split_views[cursor] = self.split_views[cursor - 1];
+            let Some(value) = self.split_views.get(cursor - 1).copied() else {
+                break;
+            };
+            if let Some(slot) = self.split_views.get_mut(cursor) {
+                *slot = value;
+            }
             cursor -= 1;
         }
-        self.split_views[target] = kind;
-        self.split_len += 1;
+        if let Some(slot) = self.split_views.get_mut(target) {
+            *slot = kind;
+            self.split_len += 1;
+        }
     }
 
     pub(crate) fn move_to(&mut self, kind: CentrePaneKind, index: usize) {
@@ -275,14 +307,26 @@ impl CentrePaneLayout {
         }
         if existing < target {
             for next in existing..target {
-                self.split_views[next] = self.split_views[next + 1];
+                let Some(value) = self.split_views.get(next + 1).copied() else {
+                    break;
+                };
+                if let Some(slot) = self.split_views.get_mut(next) {
+                    *slot = value;
+                }
             }
         } else {
             for next in (target + 1..=existing).rev() {
-                self.split_views[next] = self.split_views[next - 1];
+                let Some(value) = self.split_views.get(next - 1).copied() else {
+                    break;
+                };
+                if let Some(slot) = self.split_views.get_mut(next) {
+                    *slot = value;
+                }
             }
         }
-        self.split_views[target] = kind;
+        if let Some(slot) = self.split_views.get_mut(target) {
+            *slot = kind;
+        }
     }
 }
 

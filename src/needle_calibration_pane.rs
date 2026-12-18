@@ -38,6 +38,7 @@ pub(crate) struct CalibrationSectionState {
     pub(crate) live_peak_to_peak_v: Option<f64>,
     pub(crate) live_capture: Option<CapturedVoltage>,
     pub(crate) notice: Option<NeedleNotice>,
+    pub(crate) candidate_error: Option<String>,
     pub(crate) view_state: Rc<std::cell::RefCell<NeedleViewState>>,
     pub(crate) input: Option<Entity<ContextTextInput>>,
     pub(crate) dragging: Option<CaptureSlot>,
@@ -95,7 +96,7 @@ pub(crate) fn render_calibration_section(
                     Err(error) => {
                         action_state
                             .borrow_mut()
-                            .set_notice(NeedleNotice::danger(error));
+                            .set_notice(NeedleNotice::danger(error.to_string()));
                         cx.notify();
                     }
                 }
@@ -309,7 +310,16 @@ pub(crate) fn render_calibration_section(
         )
         .child(graph_inner);
 
-    let notice = state.notice.clone().map(|notice| {
+    let notice = state
+        .notice
+        .clone()
+        .or_else(|| {
+            state
+                .candidate_error
+                .clone()
+                .map(NeedleNotice::warning)
+        })
+        .map(|notice| {
         let color = notice_color(notice.tone, p);
         div()
             .id("needle-calibration-notice")

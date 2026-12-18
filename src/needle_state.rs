@@ -2,9 +2,10 @@ use native_instruments::{BenchInstrumentsUpdate, LvdtReading, ScopeChannel};
 
 use crate::needle_model::{
     BenchRequestSignature, CalibrationDirection, CalibrationPoint, CapturedVoltage,
-    DEFAULT_CALIBRATION_SEPARATION_MM, LvdtHistory, LvdtRequestGate, MIN_CALIBRATION_SEPARATION_MM,
-    NeedleCalibration, NeedleTravelRange, StrokeEnvelope, build_calibration,
-    build_calibration_from_points, calibration_direction_for_positions, lvdt_reading_token,
+    DEFAULT_CALIBRATION_SEPARATION_MM, LvdtHistory, LvdtRequestError, LvdtRequestGate,
+    MIN_CALIBRATION_SEPARATION_MM, NeedleCalibration, NeedleCalibrationError, NeedleTravelRange,
+    StrokeEnvelope, build_calibration, build_calibration_from_points,
+    calibration_direction_for_positions, lvdt_reading_token,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +72,7 @@ pub(crate) enum NeedleAction {
     ToggleExploded,
     SelectChannel(ScopeChannel),
     ClearPoints,
-    ManualRequest(Result<(), String>),
+    ManualRequest(Result<(), LvdtRequestError>),
     SetNotice(NeedleNotice),
     SetSeparationMm(f64),
     SyncTargetRange(NeedleTravelRange),
@@ -315,7 +316,16 @@ impl NeedleState {
             }
             self.history.push_reading(effective_reading);
         }
-        let valid_calibration = calibration.filter(|calibration| calibration.validate().is_ok());
+        let valid_calibration = match calibration {
+            Some(calibration) => match calibration.validate() {
+                Ok(()) => Some(calibration),
+                Err(error) => {
+                    self.notice = Some(NeedleNotice::warning(error.to_string()));
+                    None
+                }
+            },
+            None => None,
+        };
         let identity = valid_calibration.map(|calibration| {
             (
                 calibration.zero_voltage_v.to_bits(),
@@ -335,11 +345,25 @@ impl NeedleState {
                 ..
             },
         ) = (channel_matches, valid_calibration, effective_reading)
-            && let Ok(center_mm) = calibration.displacement_mm(*mean_voltage_v)
         {
-            let peak_to_peak_mm =
-                peak_to_peak_voltage_v.and_then(|value| calibration.peak_to_peak_mm(value).ok());
-            self.envelope.observe(center_mm, peak_to_peak_mm);
+            match calibration.displacement_mm(*mean_voltage_v) {
+                Ok(center_mm) => {
+                    let peak_to_peak_mm = match peak_to_peak_voltage_v {
+                        Some(value) => match calibration.peak_to_peak_mm(value) {
+                            Ok(mm) => Some(mm),
+                            Err(error) => {
+                                self.notice = Some(NeedleNotice::warning(error.to_string()));
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    self.envelope.observe(center_mm, peak_to_peak_mm);
+                }
+                Err(error) => {
+                    self.notice = Some(NeedleNotice::warning(error.to_string()));
+                }
+            }
         }
     }
 
@@ -359,14 +383,14 @@ impl NeedleState {
         &mut self,
         bench_updated_unix_ms: u64,
         signature: BenchRequestSignature,
-        result: Result<(), String>,
+        result: Result<(), LvdtRequestError>,
     ) {
         let effective = signature.with_selected_channel(self.selected_channel);
         self.request_gate
             .mark_requested(bench_updated_unix_ms, effective, result);
     }
 
-    pub(crate) fn manual_request(&mut self, result: Result<(), String>) {
+    pub(crate) fn manual_request(&mut self, result: Result<(), LvdtRequestError>) {
         self.request_gate.mark_manual_requested(result);
         let channel = self.selected_channel.label();
         match self.request_gate.last_error() {
@@ -400,27 +424,20 @@ impl NeedleState {
     pub(crate) fn draft_calibration(
         &self,
         calibrated_unix_ms: u64,
-    ) -> Result<NeedleCalibration, String> {
+    ) -> Result<NeedleCalibration, NeedleCalibrationError> {
         let channel = self.selected_channel;
-        let label = channel.label();
         let point_a = self
             .capture_a
-            .ok_or_else(|| format!("Set point A from live {label} first."))?;
+            .ok_or(NeedleCalibrationError::PointAMissing { channel })?;
         let point_b = self
             .capture_b
-            .ok_or_else(|| format!("Set point B from live {label} first."))?;
+            .ok_or(NeedleCalibrationError::PointBMissing { channel })?;
         let calibrated_unix_ms = calibrated_unix_ms.max(1);
-        let symmetric = self
-            .direction
-            .positions_mm(self.separation_mm)
-            .ok()
-            .is_some_and(|(a_mm, b_mm)| {
-                (a_mm - point_a.position_mm).abs() < 1e-9
-                    && (b_mm - point_b.position_mm).abs() < 1e-9
-                    && ((point_b.position_mm - point_a.position_mm).abs() - self.separation_mm)
-                        .abs()
-                        < 1e-9
-            });
+        let (a_mm, b_mm) = self.direction.positions_mm(self.separation_mm)?;
+        let symmetric = (a_mm - point_a.position_mm).abs() < 1e-9
+            && (b_mm - point_b.position_mm).abs() < 1e-9
+            && ((point_b.position_mm - point_a.position_mm).abs() - self.separation_mm).abs()
+                < 1e-9;
         if symmetric {
             build_calibration(
                 channel,
@@ -552,13 +569,18 @@ impl NeedleState {
     }
 
     pub(crate) fn set_separation_mm(&mut self, separation_mm: f64) {
-        if let Ok((a_mm, b_mm)) = self.direction.positions_mm(separation_mm) {
-            self.separation_mm = separation_mm;
-            if let Some(point) = self.capture_a.as_mut() {
-                point.position_mm = a_mm;
+        match self.direction.positions_mm(separation_mm) {
+            Ok((a_mm, b_mm)) => {
+                self.separation_mm = separation_mm;
+                if let Some(point) = self.capture_a.as_mut() {
+                    point.position_mm = a_mm;
+                }
+                if let Some(point) = self.capture_b.as_mut() {
+                    point.position_mm = b_mm;
+                }
             }
-            if let Some(point) = self.capture_b.as_mut() {
-                point.position_mm = b_mm;
+            Err(error) => {
+                self.notice = Some(NeedleNotice::warning(error.to_string()));
             }
         }
     }
@@ -729,14 +751,19 @@ mod tests {
             crate::needle_model::LVDT_HISTORY_CAPACITY
         );
         let envelope = state.envelope();
-        assert!(envelope.peak_extension_mm().unwrap() >= 0.5);
-        assert!(envelope.peak_retraction_mm().unwrap() <= -0.5);
+        assert!(envelope.peak_extension_mm().expect("peak extension") >= 0.5);
+        assert!(envelope.peak_retraction_mm().expect("peak retraction") <= -0.5);
     }
 
     #[test]
     fn calibration_draft_requires_both_points_and_reports_request_errors() {
         let mut state = NeedleState::default();
-        assert!(state.draft_calibration(10).is_err());
+        assert_eq!(
+            state.draft_calibration(10),
+            Err(NeedleCalibrationError::PointAMissing {
+                channel: ScopeChannel::Four
+            })
+        );
         let mut bench = BenchInstrumentsUpdate {
             lvdt: LvdtReading::Measured {
                 mean_voltage_v: -0.5,
@@ -775,7 +802,9 @@ mod tests {
         let draft = state.draft_calibration(3_000).expect("draft calibration");
         assert!((draft.volts_per_mm - 1.0).abs() < 1e-9);
         assert!(draft.zero_voltage_v.abs() < 1e-9);
-        state.manual_request(Err("Apply Scope Settings first.".into()));
+        state.manual_request(Err(LvdtRequestError::rejected(
+            "Apply Scope Settings first.",
+        )));
         assert_eq!(state.request_error(), Some("Apply Scope Settings first."));
         state.set_separation_mm(2.0);
         assert_eq!(state.separation_mm(), 2.0);
@@ -792,7 +821,7 @@ mod tests {
             state
                 .notice()
                 .as_ref()
-                .unwrap()
+                .expect("manual request notice")
                 .message
                 .contains(ScopeChannel::Four.label())
         );

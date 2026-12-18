@@ -1,4 +1,5 @@
 use super::*;
+use std::error::Error;
 use native_instruments::{
     AttributeId, BenchInstrumentsUpdate, InstrumentSetupState, InstrumentSnapshot, InstrumentValue,
     LvdtReading, ScopeAttribute, ScopeChannel, WaveformFunction, WavegenAttribute, WavegenPreset,
@@ -35,7 +36,7 @@ fn two_point_calibration_fits_slope_and_zero_for_both_directions() {
     let forward = calibrated();
     assert!((forward.volts_per_mm - 1.0).abs() < 1e-12);
     assert!(forward.zero_voltage_v.abs() < 1e-12);
-    assert!((forward.displacement_mm(0.25).unwrap() - 0.25).abs() < 1e-12);
+    assert!((forward.displacement_mm(0.25).expect("forward displacement") - 0.25).abs() < 1e-12);
     assert!(forward.provenance.contains(ScopeChannel::Four.label()));
     let reverse = build_calibration(
         ScopeChannel::One,
@@ -54,18 +55,32 @@ fn two_point_calibration_fits_slope_and_zero_for_both_directions() {
     .expect("reverse calibration");
     assert!((reverse.volts_per_mm + 1.0).abs() < 1e-12);
     assert!(reverse.zero_voltage_v.abs() < 1e-12);
-    assert!((reverse.displacement_mm(0.25).unwrap() + 0.25).abs() < 1e-12);
+    assert!((reverse.displacement_mm(0.25).expect("reverse displacement") + 0.25).abs() < 1e-12);
     assert!(reverse.provenance.contains(ScopeChannel::One.label()));
 }
 
 #[test]
 fn calibration_rejects_invalid_points_and_slopes() {
-    assert!(parse_calibration_separation_mm("").is_err());
-    assert!(parse_calibration_separation_mm("abc").is_err());
-    assert!(parse_calibration_separation_mm("0").is_err());
-    assert!(parse_calibration_separation_mm("-1").is_err());
-    assert!(parse_calibration_separation_mm("1.000").is_ok());
-    assert!(
+    assert_eq!(
+        parse_calibration_separation_mm(""),
+        Err(NeedleCalibrationError::SeparationEmpty)
+    );
+    let not_number = parse_calibration_separation_mm("abc").expect_err("non-numeric separation");
+    assert!(matches!(
+        &not_number,
+        NeedleCalibrationError::SeparationNotNumber { .. }
+    ));
+    assert!(not_number.source().is_some());
+    assert_eq!(
+        parse_calibration_separation_mm("0"),
+        Err(NeedleCalibrationError::SeparationNotFinite)
+    );
+    assert_eq!(
+        parse_calibration_separation_mm("-1"),
+        Err(NeedleCalibrationError::SeparationNotFinite)
+    );
+    assert_eq!(parse_calibration_separation_mm("1.000"), Ok(1.0));
+    assert_eq!(
         build_calibration(
             ScopeChannel::Four,
             CalibrationDirection::AToBExtends,
@@ -79,10 +94,10 @@ fn calibration_rejects_invalid_points_and_slopes() {
                 measured_unix_ms: 2
             },
             3,
-        )
-        .is_err()
+        ),
+        Err(NeedleCalibrationError::SeparationNotFinite)
     );
-    assert!(
+    assert_eq!(
         build_calibration(
             ScopeChannel::Four,
             CalibrationDirection::AToBExtends,
@@ -96,10 +111,10 @@ fn calibration_rejects_invalid_points_and_slopes() {
                 measured_unix_ms: 2
             },
             3,
-        )
-        .is_err()
+        ),
+        Err(NeedleCalibrationError::CalibrationSlopeInvalid)
     );
-    assert!(
+    assert_eq!(
         build_calibration(
             ScopeChannel::Four,
             CalibrationDirection::AToBExtends,
@@ -113,8 +128,10 @@ fn calibration_rejects_invalid_points_and_slopes() {
                 measured_unix_ms: 2
             },
             3,
-        )
-        .is_err()
+        ),
+        Err(NeedleCalibrationError::PointVoltageNotFinite {
+            point: CalibrationPointLabel::A
+        })
     );
     let bad = NeedleCalibration {
         zero_voltage_v: 0.0,
@@ -122,12 +139,18 @@ fn calibration_rejects_invalid_points_and_slopes() {
         calibrated_unix_ms: 3,
         provenance: "fixture".into(),
     };
-    assert!(bad.validate().is_err());
+    assert_eq!(
+        bad.validate(),
+        Err(NeedleCalibrationError::CalibrationSlopeInvalid)
+    );
     let bad_slope = NeedleCalibration {
         volts_per_mm: f64::INFINITY,
         ..calibrated()
     };
-    assert!(bad_slope.validate().is_err());
+    assert_eq!(
+        bad_slope.validate(),
+        Err(NeedleCalibrationError::CalibrationSlopeInvalid)
+    );
 }
 
 #[test]
@@ -135,14 +158,14 @@ fn soft_limits_default_to_two_mm_each_side_and_classify_proximity() {
     let limits = NeedleSoftLimits::default();
     assert_eq!(limits.min_mm, -2.0);
     assert_eq!(limits.max_mm, 2.0);
-    assert!(limits.validate().is_ok());
-    assert!(
+    assert_eq!(limits.validate(), Ok(()));
+    assert_eq!(
         NeedleSoftLimits {
             min_mm: 0.5,
             max_mm: 2.0
         }
-        .validate()
-        .is_err()
+        .validate(),
+        Err(NeedleCalibrationError::SoftLimitsMustBracketZero)
     );
     assert_eq!(limit_proximity(0.0, limits), LimitProximity::Safe);
     assert_eq!(limit_proximity(1.7, limits), LimitProximity::Approaching);
@@ -255,7 +278,7 @@ fn envelope_tracks_peak_extension_and_retraction() {
     envelope.observe(-0.1, Some(0.8));
     assert_eq!(envelope.peak_extension_mm(), Some(0.4));
     assert_eq!(envelope.peak_retraction_mm(), Some(-0.5));
-    assert!((envelope.peak_to_peak_mm().unwrap() - 0.9).abs() < 1e-12);
+    assert!((envelope.peak_to_peak_mm().expect("peak to peak") - 0.9).abs() < 1e-12);
     assert!(StrokeRange::new(0.2, 0.4).is_none());
     assert!(StrokeRange::new(f64::NAN, 0.0).is_none());
     assert!(StrokeRange::new(0.4, 0.2).is_some());
@@ -383,7 +406,7 @@ fn lvdt_request_gate_limits_one_request_per_update_and_waits_for_reading() {
     gate.mark_requested(
         11,
         signature.clone(),
-        Err("Apply Scope Settings first.".into()),
+        Err(LvdtRequestError::rejected("Apply Scope Settings first.")),
     );
     assert!(matches!(&gate, LvdtRequestGate::Failed(_)));
     assert_eq!(gate.last_error(), Some("Apply Scope Settings first."));
@@ -413,13 +436,13 @@ fn lvdt_request_gate_limits_one_request_per_update_and_waits_for_reading() {
 fn lvdt_request_gate_reports_manual_and_inactive_failures_without_retrying() {
     let signature = BenchRequestSignature::from_update(&BenchInstrumentsUpdate::default());
     let mut inactive = LvdtRequestGate::default();
-    inactive.mark_manual_requested(Err("Paused".into()));
+    inactive.mark_manual_requested(Err(LvdtRequestError::rejected("Paused")));
     assert_eq!(inactive.last_error(), Some("Paused"));
     assert!(!inactive.should_request(1, &signature));
     inactive.observe(&LvdtReading::Unknown, true);
     assert_eq!(inactive.last_error(), None);
     assert!(matches!(&inactive, LvdtRequestGate::Ready(_)));
-    inactive.mark_manual_requested(Err("Manual failure".into()));
+    inactive.mark_manual_requested(Err(LvdtRequestError::rejected("Manual failure")));
     assert!(matches!(&inactive, LvdtRequestGate::Failed(_)));
     assert_eq!(inactive.last_error(), Some("Manual failure"));
     assert!(inactive.should_request(1, &signature));
@@ -453,7 +476,7 @@ fn travel_range_intersects_soft_limits_with_scope_readback_when_calibrated() {
     let limited = NeedleTravelRange::derive(Some(&calibration), &scope, soft);
     assert!(limited.calibrated);
     assert!(limited.scope_limited);
-    assert!((limited.scope_half_travel_mm.unwrap() - 0.8).abs() < 1e-12);
+    assert!((limited.scope_half_travel_mm.expect("scope half travel") - 0.8).abs() < 1e-12);
     assert!((limited.min_mm + 0.8).abs() < 1e-12);
     assert!((limited.max_mm - 0.8).abs() < 1e-12);
     let asymmetric = NeedleTravelRange::derive(
@@ -495,10 +518,10 @@ fn drag_mapping_clamps_to_usable_range_and_inverts() {
     };
     let range = NeedleTravelRange::derive(Some(&calibration), &scope, soft);
     assert_eq!(range.target_from_axis_fraction(0.0), Some(0.0));
-    assert!((range.target_from_axis_fraction(1.0).unwrap() - 0.8).abs() < 1e-12);
-    assert!((range.target_from_axis_fraction(-1.0).unwrap() + 0.8).abs() < 1e-12);
-    assert!((range.target_from_axis_fraction(2.5).unwrap() - 0.8).abs() < 1e-12);
-    assert!((range.target_from_axis_fraction(-2.5).unwrap() + 0.8).abs() < 1e-12);
+    assert!((range.target_from_axis_fraction(1.0).expect("max axis target") - 0.8).abs() < 1e-12);
+    assert!((range.target_from_axis_fraction(-1.0).expect("min axis target") + 0.8).abs() < 1e-12);
+    assert!((range.target_from_axis_fraction(2.5).expect("clamped max target") - 0.8).abs() < 1e-12);
+    assert!((range.target_from_axis_fraction(-2.5).expect("clamped min target") + 0.8).abs() < 1e-12);
     assert_eq!(range.target_from_axis_fraction(f64::NAN), None);
     assert_eq!(range.clamp_mm(5.0), 0.8);
     assert_eq!(range.clamp_mm(-5.0), -0.8);
