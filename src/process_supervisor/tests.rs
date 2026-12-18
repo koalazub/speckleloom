@@ -901,7 +901,7 @@ fn native_worker_replays_production_mcap_to_eof() {
         .expect("process supervisor test operation")
         .as_nanos();
     let directory =
-        std::env::temp_dir().join(format!("gpui replay ü {} {unique}", std::process::id()));
+        std::env::temp_dir().join(format!("prophesee replay ü {} {unique}", std::process::id()));
     fs::create_dir(&directory).expect("process supervisor test operation");
     let input = directory.join("recording with spaces ü.mcap");
     let (expected_events, expected_triggers) = replay_recording(&input);
@@ -1013,7 +1013,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
         .expect("process supervisor test operation")
         .as_nanos();
     let directory = std::env::temp_dir().join(format!(
-        "gpui analysis replay ü {} {unique}",
+        "prophesee analysis replay ü {} {unique}",
         std::process::id()
     ));
     fs::create_dir(&directory).expect("process supervisor test operation");
@@ -1309,7 +1309,7 @@ fn replay_analysis_relocates_after_rename_and_accepts_playback() {
         .expect("process supervisor test operation")
         .as_nanos();
     let directory = std::env::temp_dir().join(format!(
-        "gpui rename replay ü {} {unique}",
+        "prophesee rename replay ü {} {unique}",
         std::process::id()
     ));
     fs::create_dir(&directory).expect("process supervisor test operation");
@@ -1428,7 +1428,7 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
         .expect("process supervisor test operation")
         .as_nanos();
     let directory =
-        std::env::temp_dir().join(format!("gpui loop replay {} {unique}", std::process::id()));
+        std::env::temp_dir().join(format!("prophesee loop replay {} {unique}", std::process::id()));
     fs::create_dir(&directory).expect("process supervisor test operation");
     let directory = directory
         .canonicalize()
@@ -1676,7 +1676,7 @@ fn malformed_analysis_replay_fails_without_ready_and_drains_pipes() {
         .expect("process supervisor test operation")
         .as_nanos();
     let directory = std::env::temp_dir().join(format!(
-        "gpui malformed replay ü {} {unique}",
+        "prophesee malformed replay ü {} {unique}",
         std::process::id()
     ));
     fs::create_dir(&directory).expect("process supervisor test operation");
@@ -1828,7 +1828,7 @@ fn stalled_control_reader_cannot_defeat_stop_deadline_or_reaping() {
 }
 #[test]
 fn duplicate_start_is_rejected() {
-    let output = std::env::temp_dir().join(format!("gpui-duplicate-{}.mcap", std::process::id()));
+    let output = std::env::temp_dir().join(format!("prophesee-duplicate-{}.mcap", std::process::id()));
     let s = Supervisor::new();
     s.start(launch(
         &[
@@ -1989,7 +1989,7 @@ fn stop_timeout_with_active_recording_fails_unconfirmed_recording() {
 }
 #[test]
 fn recording_start_and_stop_are_independent_of_preview_and_session() {
-    let dir = std::env::temp_dir().join(format!("gpui-independent-record-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("prophesee-independent-record-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("process supervisor test operation");
     let out = dir.join("independent.mcap");
     let s = Supervisor::new();
@@ -2075,7 +2075,7 @@ fn recording_start_and_stop_are_independent_of_preview_and_session() {
 
 #[test]
 fn recording_failure_keeps_preview_running_until_source_exit() {
-    let dir = std::env::temp_dir().join(format!("gpui-record-failure-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("prophesee-record-failure-{}", std::process::id()));
     match fs::remove_dir_all(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2258,7 +2258,7 @@ fn synthetic_rate_is_published() {
 }
 #[test]
 fn forced_timeout_kills_and_reaps() {
-    let dir = std::env::temp_dir().join(format!("gpui-timeout-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("prophesee-timeout-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("create forced timeout process supervisor test directory");
     let out = dir.join("timeout.mcap");
     let encoded = frame_message(1, &[1, 2]);

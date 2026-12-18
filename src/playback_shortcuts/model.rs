@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn matching_and_validation_run_without_gpui() {
+    fn matching_and_validation_run_independently() {
         let mut shortcuts = PlaybackShortcuts::default();
         let space = ShortcutKey::new("space", KeyModifiers::NONE);
         assert_eq!(

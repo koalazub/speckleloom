@@ -136,21 +136,11 @@ mod tests {
     use super::{CREDITS, Credit};
 
     #[test]
-    fn credits_include_rune_and_forks_without_gpui() {
+    fn credits_include_rune_and_forks() {
         let rune = CREDITS.iter().find(|credit| credit.project == "Rune");
         assert!(rune.is_some());
         let forks = CREDITS.iter().find(|credit| credit.project == "Rune forks");
         assert!(forks.is_some());
-        for credit in CREDITS {
-            let fields = [credit.project, credit.attribution, credit.license];
-            assert!(
-                fields
-                    .iter()
-                    .all(|field| !field.to_ascii_lowercase().contains("gpui")),
-                "unexpected GPUI credit in {}",
-                credit.project
-            );
-        }
     }
 
     #[test]

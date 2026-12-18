@@ -83,7 +83,7 @@ The native crate has no user setters/readback for AFK, STC/Trail, activity filte
 - **N3 — Pinned EVK3 HD driver:** `neuromorphic-drivers-0.17.0/src/devices/prophesee_evk3_hd.rs`: types/defaults `:10–37, :90–130`; probe `:132–148`; startup/ERC `:240–367`; compiled `chip_firmware_configuration()` `:451–452`; live bias/mask updater `:578–833`; ERC field widths `:1171–1178`.
 - **N4 — Driver apply/readback contract:** pinned crate `src/configuration.rs:13–99` and `src/device.rs:18–81` (asynchronous updater, desired shadow, no request-bound readback).
 - **N5 — Application schema and capability descriptors:** `crates/capture-protocol/src/configuration/{model,capabilities,codec,validation}.rs`; `protocol/capture.fbs:7–97, :152–219`; `src/native_configuration.rs`.
-- **N6 — Current UI and supervisor routes/guards:** `src/device_controls_ui.rs`; `src/process_supervisor/{lifecycle,worker,recording_preparation}.rs`.
+- **N6 — Current UI and supervisor routes/guards:** `src/rune_app/device_controls/`; `src/process_supervisor/{lifecycle,worker,recording_preparation}.rs`.
 - **N7 — Current native adapter:** `crates/native-camera/src/lib.rs:25–35, :103–226, :456–524, :614–747, :782–815`.
 - **P1 — Bias semantics and SDK-relative ranges:** [Prophesee Biases, Metavision SDK 5.3.1](https://docs.prophesee.ai/stable/hw/manuals/biases.html). SDK offsets are not conversions or limits for native raw register codes.
 - **P2 — ROI/RONI semantics:** [Region of Interest](https://docs.prophesee.ai/stable/hw/manuals/pixel_selection/region_of_interest.html).

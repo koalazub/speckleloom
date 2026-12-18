@@ -67,7 +67,6 @@ app-service-core = { workspace = true }
 capture-protocol = { workspace = true }
 event-filters = { workspace = true }
 flatbuffers = "=25.12.19"
-image = "=0.25.10"
 libc = "0.2"
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 memmap2 = "=0.9.12"

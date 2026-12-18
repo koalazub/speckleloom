@@ -411,7 +411,7 @@ fn guardrail_rejects_literal_style_metrics_and_named_colors() {
     assert_eq!(named_color_violation("    .bg(transparent_black())"), None);
     assert_eq!(named_color_violation("    .bg(rgb(palette.inset))"), None);
     assert_eq!(
-        literal_color_violation("    .bg(gpui::rgba(0x0000_0000))"),
+        literal_color_violation("    .bg(rgba(0x0000_0000))"),
         Some("rgba(0x0000_0000)".to_owned())
     );
     assert_eq!(

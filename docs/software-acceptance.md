@@ -51,7 +51,7 @@ Camera controls need positive edit, commit, submit and repeat-submit checks, val
 
 Enter recording context through the production editor, including Unicode text, units, unknown and not-applicable values. Start a labeled fixture recording, verify the frozen metadata, reopen its provenance and read back an exported clip. Edits attempted during recording must fail without changing the admitted snapshot. Missing fields must be named, and operator declarations must remain distinguishable from physical qualification.
 
-Exercise external normal Quit through AppKit while a test-owned recording is flushing. Require finalization or an explicit retained failure, drained pipes and reaped children before process exit. Menu Quit alone does not cover the external termination hook.
+Exercise normal Quit and window close while a test-owned recording is flushing. Require finalization or an explicit retained failure, drained pipes and reaped children before process exit. Cover both menu Quit and the window close request through the application gate.
 
 ## Completion evidence
 

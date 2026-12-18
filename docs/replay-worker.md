@@ -3,7 +3,7 @@
 `capture_replay` is a Rust worker built on `native-replay`,
 `native-preview`, `native-recording`, `event-filters` and the shared capture
 protocol. `Supervisor` selects it for `Source::Replay` and `Source::Synthetic`;
-the packaged application ships it beside `prophesee-gpui`.
+the packaged application ships it beside `prophesee-capture`.
 
 ## Invocation
 
@@ -120,7 +120,7 @@ the app has one envelope implementation rather than a second codec.
 playback-rate bounds, replay operation mapping, display-request validation,
 control queue limits and the replay-analysis request/ready/result packets. It
 uses the shared envelope, diagnostic, frame, session and command encoders. The
-worker still does not link `src/capture_protocol.rs`, so GPUI,
+worker still does not link `src/capture_protocol.rs`, so the Rune UI,
 `process_supervisor`, `native_event_job` and Rerun stay out of the replay
 binary. The narrow control decoder still rejects unsupported payloads, unknown
 command kinds, stale generations and invalid configuration requests with typed

@@ -5,7 +5,7 @@
 `src/backend_paths.rs` selects the backend by the typed source. Camera uses the native `capture_native` executable. Replay and the explicitly labeled synthetic source use the native `capture_replay` executable; packaged paths resolve relative to the application. The application bundle contains no Python runtime or Python worker.
 
 ```text
-GPUI application
+Rune application
   Supervisor: commands, binary pipe drains, snapshots, child exit
     Camera: capture_native cleanup owner
       capture_native acquisition process
@@ -40,7 +40,7 @@ Recording uses the ordered, byte-accounted recorder bridge and `crates/native-re
 
 Preview and live Rerun each use replace-latest work. Replacing display work increments skipped-work counters and cannot discard a batch already admitted to primary recording. `crates/native-preview` renders the sensor-resolution raster when the explicit per-instance memory budget permits; the legacy wire constructor retains the 640-edge form. `src/native_rerun.rs` projects full-resolution activity and age images under a separate 128 MiB budget and keeps its own sampling and derived-file limits. Derived counts with missing temporal coverage remain incomplete.
 
-`src/preview_texture.rs` retains the displayed texture and at most one retiring texture. Retirement waits for the renderer's ownership boundary. A paused preview keeps its current image while acquisition and recording continue.
+`src/rune_app/preview/compositor.rs` owns the Rune GPU preview compositor and its bounded frame texture. The worker publishes replace-latest preview frames; the compositor uploads compact pixel state and paints the current frame. A paused preview keeps its current image while acquisition and recording continue.
 
 Display cadence is a host capability, not a fixed constant. `src/display_capabilities.rs` queries the active AppKit display through the Swift bridge. On the current Apple M3 Pro Liquid Retina XDR this is a 3024 × 1964 backing-pixel panel at 120 Hz with a 2× scale factor. The launch path passes that refresh rate to the worker; configuration validation accepts up to 240 Hz for external displays. Sensor events remain 1280 × 720 because that is the EVK4's spatial resolution. The panel presents that raster at its backing resolution; the preview does not fabricate 3024 × 1964 sensor cells, and the 192 MiB preview budget rejects upsampled histogram allocations that cannot fit.
 
@@ -88,7 +88,7 @@ Native inspection and export live in `crates/prophesee-events`. They validate so
 
 Selected-interval observations cache at most 16,384 validated batch summaries from one source per process. Reuse checks file identity, batch position, kind, size and geometry. Every call still traverses the complete file, checks available CRCs and compares its SHA-256 before confirming integrity. A new importer process starts uncached. The cache does not provide indexed seeking or avoid source reads.
 
-`src/recording_provenance.rs` calls the native `provenance::inspect` API on the background executor. The scanner admits only regular files, checks local cancellation, validates the complete recording and retains bounded metadata and configuration packets. The adapter decodes those packets through the application's configuration codecs. The inspector keeps absent context and legacy bench declarations distinct. Cancelling, replacing or closing an inspection cancels its scan; stale results cannot replace a newer inspection.
+`src/rune_app/recording_context/provenance.rs` calls the native `provenance::inspect` API on the background executor. The scanner admits only regular files, checks local cancellation, validates the complete recording and retains bounded metadata and configuration packets. The adapter decodes those packets through the application's configuration codecs. The inspector keeps absent context and legacy bench declarations distinct. Cancelling, replacing or closing an inspection cancels its scan; stale results cannot replace a newer inspection.
 
 `crates/event-filters` defines non-destructive ordered filtering. Filter state resets on seek or source-generation change. Filtering affects derived output only. Original MCAP is opened read-only and remains immutable through replay, inspection and export.
 
@@ -96,7 +96,7 @@ Selected-interval observations cache at most 16,384 validated batch summaries fr
 
 Closing stops admission of new recording and native jobs before requesting cleanup. The supervisor drains diagnostics and waits for the child and pipes. The native cleanup owner has one four-second escalation budget shared by capture and its live viewer. Forced cleanup reports failure; reaping a process does not prove a finalized recording.
 
-`tools/appkit-bridge` owns AppKit delegate coexistence in the Swift dynamic library `libPropheseeAppKitBridge.dylib`. Its `NSApplicationDelegate` proxy retains GPUI's existing delegate and forwards selectors the proxy does not implement. External normal Quit calls a Rust `@convention(c)` callback and returns `NSTerminateLater`; Rust starts the existing cleanup owners and waits off the UI thread for up to eight seconds. The completion reply is scheduled in the main thread's common and modal run-loop modes. At nine seconds the bridge wakes Rust, which replies cancel if the completion was lost, invalidates the cleanup generation so a late result cannot revive the quit, and reopens admission. Cleanup still active at the cleanup deadline cancels Quit; terminal failures remain in the supervisor/job snapshots and are emitted before termination. GPUI's shorter `on_app_quit` observer budget is not the cleanup budget. The application bundle carries the signed bridge in `Contents/Frameworks`; Rust links it through `@rpath` and contains no Objective-C runtime calls for termination.
+`src/rune_app/bridge/shutdown.rs` owns close-window and Quit deferral with an eight-second cleanup deadline, closed admission, stale-completion rejection and typed rejected outcomes; `src/rune_app/windows.rs` keeps window close and Quit gated while cleanup runs. `tools/appkit-bridge` provides the AppKit display-capability queries and the IOKit USB topology watcher in the Swift dynamic library `libPropheseeAppKitBridge.dylib`; `src/display_capabilities.rs` and `src/native_usb.rs` link it through `@rpath` against the shared `PropheseeAppKitContract.h` header. The application bundle carries the signed bridge in `Contents/Frameworks`.
 
 `flake.nix` and `nix/application.nix` own the release application and installer. `just package` and `just install` forward to those outputs. The installer rejects replacement while an installed application or worker is running. It verifies the staged and installed identities and retains the declared Nix closure.
 

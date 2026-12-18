@@ -34,7 +34,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_keys_and_modifiers_without_gpui_types() {
+    fn matches_keys_and_modifiers_without_renderer_types() {
         let shift_space =
             ShortcutKey::parse("shift-space").expect("playback shortcut binding test operation");
         let typed = ShortcutKey::new(

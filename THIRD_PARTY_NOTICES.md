@@ -31,19 +31,17 @@ Prophesee Capture is built on open-source software. This file records the primar
 
 | Component | Version | License | Repository |
 | --- | --- | --- | --- |
-| GPUI and gpui_platform | 0.3.0, gpui revision 29358526635178823e10facbc4c0d1f713deeb0f | Apache-2.0 | https://github.com/zed-industries/gpui |
-| font-kit | Zed fork, revision 94b0f28 | MIT OR Apache-2.0 | https://github.com/zed-industries/font-kit |
-| Pathfinder geometry and SIMD | 0.5.1, 0.5.6 | MIT OR Apache-2.0 | https://github.com/servo/pathfinder |
-| image | 0.25.10 | MIT OR Apache-2.0 | https://github.com/image-rs/image |
+| Rune | 0.0.1, revision 8d5f85715696d29f424ffc80a0d0c5f89957e0d0 | MIT | https://github.com/anomalyco/rune |
+| Rune forks (winit, wgpu, naga, accesskit) | pinned with Rune | MIT OR Apache-2.0 | https://github.com/anomalyco/rune |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
 | metal | 0.33.0 | MIT OR Apache-2.0 | https://github.com/gfx-rs/metal-rs |
 | block (vendored, patched 0.1.6) | 0.1.6 | MIT | http://github.com/SSheldon/rust-block |
-| sha2 | 0.10.9 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
+| sha2 | 0.10.9, 0.11.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-segmentation |
-| libc | 0.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
+| libc | 0.2.191 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | RMCP (Rust MCP SDK) | 3.13.0 | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk |
 
-GPUI is used under Zed Industries' Apache-2.0 crate license. The Zed editor as a whole has separate terms; this project uses only the GPUI crates.
+Rune crates resolve from the exact revision recorded in `tools/rune-pin.toml` and `Cargo.lock`.
 
 ## Build and verification tools
 

@@ -4,7 +4,7 @@
 
 | | |
 | --- | --- |
-| **Platform** | macOS on Apple Silicon (macOS 27.3 deployment target) · Rust + [Zed GPUI](https://github.com/zed-industries/gpui) · minimal Swift AppKit helpers |
+| **Platform** | macOS on Apple Silicon (macOS 27.3 deployment target) · Rust + [Rune](https://github.com/anomalyco/rune) · minimal Swift AppKit helpers |
 | **Sources** | **Camera** (EVK4 via native `capture_native`) · **Replay** (`.mcap`, or `.evt3` recovery) · **Synthetic** (explicitly labeled fixture via native `capture_replay`) |
 | **Core contract** | One open stream feeds independent preview, recording, Rerun and spooling. Raw `.evt3` evidence is authoritative; `.mcap` is the primary analysis/replay container; Rerun `.rrd` files and views are derived. |
 | **Status** | Private research application. Software paths and synthetic fixtures are not physical-camera acceptance or validated tactile trials. |
@@ -13,7 +13,7 @@
 
 ## Using the app
 
-The app is one GPUI window with a left source/session rail, a centre event preview, and a right inspection rail. **Preview, recording and Rerun are independent operations on the same stream:** starting preview never requires recording or creates a trial file, and pausing preview never stops acquisition or recording.
+The app is one Rune window with a left source/session rail, a centre event preview, and a right inspection rail. **Preview, recording and Rerun are independent operations on the same stream:** starting preview never requires recording or creates a trial file, and pausing preview never stops acquisition or recording.
 
 | Region | What lives there |
 | --- | --- |
@@ -74,7 +74,7 @@ Rerun display transformations are bounded: overview sampling uses a uniform stri
 ## Design and engineering philosophy
 
 - **Evidence over inference.** Raw sensor evidence is authoritative; derived outputs never overwrite or replace it. Unknown stays unknown, never a fabricated zero. Calibrated force, contact timing, rig metadata, physical readback and research results are not invented. Display summaries are descriptive, not mechanics: a left/right polarity split does not prove shear and a radial ring does not prove pressure. Synthetic fixtures and bench recordings are not validated tactile trials.
-- **One stream, isolated channels.** Preview, raw writing, MCAP writing, Rerun, piezo/trigger spooling and replay each have an explicit typed lifecycle with one transition owner. Failure of a derived or visualization channel latches visibly and never deactivates acquisition, raw recording or another channel's recovery. Live camera capture and its live Rerun viewer run under a dedicated cleanup process owner with one four-second shutdown escalation budget; the AppKit termination bridge defers normal Quit until cleanup drains, and forced cleanup reports failure without claiming MCAP finalization. See [Architecture](docs/architecture.md) and [AppKit termination bridge](docs/appkit-termination-bridge.md).
+- **One stream, isolated channels.** Preview, raw writing, MCAP writing, Rerun, piezo/trigger spooling and replay each have an explicit typed lifecycle with one transition owner. Failure of a derived or visualization channel latches visibly and never deactivates acquisition, raw recording or another channel's recovery. Live camera capture and its live Rerun viewer run under a dedicated cleanup process owner with one four-second shutdown escalation budget; normal Quit defers while cleanup drains, and forced cleanup reports failure without claiming MCAP finalization. See [Architecture](docs/architecture.md).
 - **Strong types and transactional state.** External strings parse once into typed enums; invalid states are unrepresentable. Changes commit only after the hardware or worker confirms them; timeouts fence the generation, stale completions are rejected, and late or conflicting requests fail closed. Hardware connection management uses one typed reconciler and plan across camera, piezo, oscilloscope and waveform generator, with identity-driven discovery, visible ambiguity instead of guessing, topology-change revalidation and retryable typed failure state.
 - **Event-driven, bounded, quiescent.** Production blocks on notification latches, condition variables, callbacks or explicit deadlines; no polling or permanent tick pumps when idle. Bursts coalesce into replace-latest work, and hot paths stay allocation- and copy-bounded. Queues, buffers, caches and accounting bounds charge actual owned payload bytes. The UI renders immutable bounded snapshots and never mutates supervisor state, blocks on hardware/disk or triggers work during render. Blocking work runs off the UI thread; slow or failed consumers fail visibly without blocking acquisition.
 - **Native and reproducible.** Production, protocol, capability and test code is Rust or Swift; there is no Python runtime or Qt UI. `protocol/capture.fbs` is a versioned FlatBuffers contract: size-prefixed envelopes with identifier `PCAP`, version 1 and a 4 MiB payload limit, with bounds, type, dimensions and sequence validated before use. Shared codecs and the `speckle-bin-v1` topic/schema contract live in one place; generated bindings live only in compiler-managed Cargo build output. The pinned Nix flake and lockfile are the toolchain authority, with host Xcode used deliberately for the AppKit Swift helpers.
@@ -137,7 +137,7 @@ The Recording card in live modes mirrors the bench and voice toggles, adds the s
 
 The repository-local Nix flake and `flake.lock` are the only toolchain authority: pinned nightly Rust (fenix: `rustc`, `cargo`, `rustfmt`, `clippy`), FlatBuffers `flatc` 25.12.19, `cargo-nextest`, and macOS SDK 27 for Rust builds. Use the `just` task surface; do not invoke compilers, generators or package managers directly. The repository ships an `.envrc` for nix-direnv 3.0+ (`direnv allow` once, `direnv reload` after flake changes), or enter `nix develop`.
 
-**Swift exception:** the AppKit helpers use the host Xcode 27.3 SDK through `/usr/bin/xcrun swift` and `/usr/bin/swift` because nixpkgs Swift does not match the macOS 27 SDK. Do not add nixpkgs Swift or lower the macOS 27.3 deployment target. `tools/system-exec.nu` isolates system calls from Nix-injected SDK/developer variables. The AppKit termination proxy (`tools/appkit-bridge`) and registered-bundle lookup (`tools/application-control`) are built and tested with the host Swift toolchain.
+**Swift exception:** the AppKit helpers use the host Xcode 27.3 SDK through `/usr/bin/xcrun swift` and `/usr/bin/swift` because nixpkgs Swift does not match the macOS 27 SDK. Do not add nixpkgs Swift or lower the macOS 27.3 deployment target. `tools/system-exec.nu` isolates system calls from Nix-injected SDK/developer variables. The AppKit display-capability and USB-watcher helper (`tools/appkit-bridge`) and registered-bundle lookup (`tools/application-control`) are built and tested with the host Swift toolchain.
 
 FlatBuffers bindings are generated into `capture-protocol`'s compiler-managed Cargo build output by `build_support/flatbuffers_codegen.rs` using the locked `flatc` and `tools/flatbuffers-codegen.conf`. Generation verifies compiler identity, tracks schema/include inputs and never writes bindings into the source tree; recording, replay, events and the app reuse the shared codec. `just build` and `just rust-test` build the AppKit bridge first; a raw `cargo build` needs `just swift-appkit-build` first.
 
@@ -170,11 +170,11 @@ FlatBuffers bindings are generated into `capture-protocol`'s compiler-managed Ca
 
 | Path | Contents |
 | --- | --- |
-| `src/` | GPUI app, supervisor integration, recording context/provenance UI, replay analysis, MCP/agent bridge and native Rerun worker. |
+| `src/` | Rune application (`rune_app`, `rune_ui`, `rune_compat`), supervisor integration, recording context/provenance UI, replay analysis, MCP/agent bridge and native Rerun worker. |
 | `src/bin/` | Native workers `capture_native` and `capture_replay`. |
 | `crates/` | Shared Rust libraries: `capture-protocol` (envelope and generated bindings), `native-stream-types` (`speckle-bin-v1` contract), `native-acquisition`, `native-camera`, `native-recording`, `native-raw-evt3`, `native-replay`, `native-preview`, `native-piezo`, `native-instruments`, `event-filters`, `prophesee-events` (CLI/importer/analysis), `capture-sim`, `supervisor-core`, `app-service-core`, and the pinned `neuromorphic-drivers`. |
 | `protocol/capture.fbs` | Versioned FlatBuffers transport contract shared by app and workers. |
-| `docs/` | Technical references: [architecture](docs/architecture.md), [software acceptance](docs/software-acceptance.md), [signal views](docs/signal-views.md), [hot pixels](docs/hot-pixels.md), [camera attributes](docs/camera-attributes.md), [replay worker](docs/replay-worker.md), [AppKit termination bridge](docs/appkit-termination-bridge.md). |
+| `docs/` | Technical references: [architecture](docs/architecture.md), [software acceptance](docs/software-acceptance.md), [signal views](docs/signal-views.md), [hot pixels](docs/hot-pixels.md), [camera attributes](docs/camera-attributes.md), [replay worker](docs/replay-worker.md). |
 | `research/`, `nix/`, `tools/`, `build_support/` | Research workspace; flake application/installer definitions; Swift helpers, guardrails and codegen config; Cargo build support. |
 
 ## Scope and acceptance
@@ -186,6 +186,6 @@ FlatBuffers bindings are generated into `capture-protocol`'s compiler-managed Ca
 
 ## Open source
 
-Prophesee Capture builds on open-source software. The EVK4 acquisition path uses [Neuromorphic Drivers](https://github.com/neuromorphicsystems/neuromorphic-rs) (`neuromorphic-drivers` 0.17.0) by the International Centre for Neuromorphic Systems and Alexandre Marcireau, under the MIT license. The macOS interface uses Zed Industries GPUI; derived visualization uses Rerun 0.43.2 (Rust SDK and bundled viewer); recordings use MCAP 0.26.0; the transport contract uses FlatBuffers 25.12.19.
+Prophesee Capture builds on open-source software. The EVK4 acquisition path uses [Neuromorphic Drivers](https://github.com/neuromorphicsystems/neuromorphic-rs) (`neuromorphic-drivers` 0.17.0) by the International Centre for Neuromorphic Systems and Alexandre Marcireau, under the MIT license. The macOS interface uses [Rune](https://github.com/anomalyco/rune); derived visualization uses Rerun 0.43.2 (Rust SDK and bundled viewer); recordings use MCAP 0.26.0; the transport contract uses FlatBuffers 25.12.19.
 
 Versions, licenses, repositories and bundled license texts are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The application bundle includes that file and `neuromorphic_drivers.LICENSE` under `Contents/Resources`, and the About window names the primary upstream projects.

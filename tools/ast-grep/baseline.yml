@@ -103,7 +103,6 @@ rules:
     src/bin/capture_replay/transport.rs: ["7cec6630d8625d5f9", "a70f86d442d72b034"]
     src/bin/capture_replay/worker.rs: ["15408ac5a83ee9b36", "ccfe867b7b2d1807d"]
     src/capture_protocol/replay_wire.rs: ["d57166e467e098546"]
-    src/hot_pixel_model.rs: ["1839ef824bcb65ab4", "2a8d41ad9fa38bee2", "2a8d41ad9fa38bee2", "6285df1d5382cd3fb", "80626a9ed3d46c042", "dea56518b90e1db6f", "dea56518b90e1db6f"]
     src/mcp_server.rs: ["93308807eda0a53c8"]
     src/native_event_job.rs: ["1c6a04746244663a6", "20819ba964e23d79d", "eb8ca1e2aa8969824"]
     src/native_event_job/lifecycle.rs: ["3919d648c83a0b605", "9a90b448644103cb0"]
@@ -115,7 +114,6 @@ rules:
     src/process_supervisor/recording_preparation.rs: ["538d427fc777b18be", "9b2b83e4e151e0ed8", "bd9d619dbc5dfed82", "c5d6fd6708d6a106e", "dd984689594727f4a"]
     src/process_supervisor/snapshot.rs: ["4a822039cfa42f4d6"]
     src/runtime_probe/watcher.rs: ["151aa226a1d2edf2f", "616273bb692340193", "6b526801ea7be91ae", "77fc3264e7af39d82", "7b73623a41c6b85cb", "803289ca633f01203", "8b31d7cd0f273e7fb", "8b9891e0a43bcbbc0", "a7db8c407ef89d80e", "ae0e93cd5cb53a966", "aedda878b8def7fba", "b332e50fca5f13a1e", "e491790a5b0601a4d", "f7f4a50516079e765", "fa892966bcb869afe"]
-    src/settings.rs: ["be2cb6b285298e4c3"]
     src/settings/store.rs: ["2f947acb1f0321309", "46af1e8ad8e951ed0", "46af1e8ad8e951ed0", "c5f8f92b030825bdd", "c5f8f92b030825bdd", "d89f5c957dd8037a2", "e4032e240cda0358e", "e4032e240cda0358e", "e4032e240cda0358e", "f5b71b86d49dd4ed9"]
     src/unix_lifecycle.rs: ["4f16cec4267079df1", "7421fa22e6aad2531", "8c8dec81e131c8b03", "93e6bdeb641b33c06", "f6e2bde4cada568b7"]
   lossy-map-err: {}
