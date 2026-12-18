@@ -533,7 +533,7 @@ fn byte_overflow_is_sticky_and_cannot_return_a_success_receipt()
         Err(error) => error,
     };
     match &error {
-        NativeRecordingError::Admission { message } => assert!(message.contains("overflow")),
+        NativeRecordingError::Admission { message, .. } => assert!(message.contains("overflow")),
         other => {
             return Err(format!(
                 "expected Admission overflow error for oversized batch, got {other:?}"

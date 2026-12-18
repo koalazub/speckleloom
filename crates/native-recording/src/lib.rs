@@ -1,13 +1,17 @@
 mod completion_marker;
 mod configuration;
 mod rates;
+mod storage;
+#[cfg(test)]
+mod storage_fault_tests;
 
 use configuration::{ValidatedRecordingConfiguration, configuration_retained_bytes};
+use storage::{RecordingDirectory, RecordingFile, RecordingStorage, RealRecordingStorage};
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
-    fs::{self, File, OpenOptions},
+    fmt::{self, Display, Formatter},
     io::{self, Write},
     mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -143,96 +147,342 @@ pub enum IncompleteOutputCleanupError {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmittedPayloadKind {
+    CameraBatch,
+    PiezoBatch,
+}
+
+impl Display for AdmittedPayloadKind {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::CameraBatch => "batch",
+            Self::PiezoBatch => "piezo batch",
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NativeRecordingAdmissionError {
+    #[error("native MCAP recording overflow: {payload} owns {batch_bytes} bytes and needs {index_increase} additional index/finalization bytes with {queue_bytes} of {queue_capacity_bytes} queue bytes retained; admission rejected before the 32 MiB reservation budget")]
+    QueueOverflow {
+        payload: AdmittedPayloadKind,
+        batch_bytes: usize,
+        index_increase: usize,
+        queue_bytes: usize,
+        queue_capacity_bytes: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NativeRecordingStateError {
+    #[error("recording is not accepting batches: {phase:?}")]
+    NotAcceptingBatches { phase: NativeRecordingPhase },
+    #[error("{reason}")]
+    MarkedIncomplete {
+        #[source]
+        reason: IncompleteRecordingReason,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct IncompleteRecordingReason {
+    reason: String,
+}
+
+impl IncompleteRecordingReason {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.reason
+    }
+
+    pub fn into_reason(self) -> String {
+        self.reason
+    }
+}
+
+impl PartialEq<str> for IncompleteRecordingReason {
+    fn eq(&self, other: &str) -> bool {
+        self.reason == other
+    }
+}
+
+impl PartialEq<&str> for IncompleteRecordingReason {
+    fn eq(&self, other: &&str) -> bool {
+        self.reason == *other
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
-pub enum NativeRecordingError {
-    #[error("{message}")]
-    Admission { message: String },
-    #[error("{message}")]
-    State { message: String },
-    #[error("{message}")]
-    Writer { message: String },
-    #[error("{message}")]
-    Startup { message: String },
-    #[error("native MCAP writer failed during startup: {ready_message}: {source}")]
-    StartupWorker {
+pub enum NativeRecordingStartupError {
+    #[error("native MCAP writer stopped during startup")]
+    WriterStopped,
+    #[error("{ready_message}")]
+    WriterReported {
         ready_message: String,
         #[source]
         source: Box<NativeRecordingFinalizeError>,
     },
-    #[error("native MCAP writer panicked during startup")]
+}
+
+#[derive(Clone, Debug)]
+pub enum NativeRecordingFailureCause {
+    Admission(NativeRecordingAdmissionError),
+    State(NativeRecordingStateError),
+    Incomplete { reason: IncompleteRecordingReason },
+    Writer {
+        message: String,
+        source: Option<Arc<NativeRecordingWriterError>>,
+        cleanup: Option<NativeRecordingFinalizationCleanup>,
+    },
+}
+
+impl NativeRecordingFailureCause {
+    fn kind(&self) -> NativeRecordingFailureKind {
+        match self {
+            Self::Admission(_) => NativeRecordingFailureKind::Admission,
+            Self::State(_) | Self::Incomplete { .. } => NativeRecordingFailureKind::State,
+            Self::Writer { .. } => NativeRecordingFailureKind::Writer,
+        }
+    }
+
+    fn error_source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Admission(source) => {
+                Some(source as &(dyn std::error::Error + 'static))
+            }
+            Self::State(source) => Some(source as &(dyn std::error::Error + 'static)),
+            Self::Incomplete { reason } => {
+                Some(reason as &(dyn std::error::Error + 'static))
+            }
+            Self::Writer {
+                source, cleanup, ..
+            } => match source {
+                Some(source) => {
+                    Some(source.as_ref() as &(dyn std::error::Error + 'static))
+                }
+                None => cleanup
+                    .as_ref()
+                    .map(|cleanup| cleanup as &(dyn std::error::Error + 'static)),
+            },
+        }
+    }
+}
+
+impl Display for NativeRecordingFailureCause {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Admission(source) => source.fmt(formatter),
+            Self::State(source) => source.fmt(formatter),
+            Self::Incomplete { reason } => reason.fmt(formatter),
+            Self::Writer { message, .. } => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for NativeRecordingFailureCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error_source()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeRecordingCleanupOperation {
+    Flush,
+    Sync,
+    InspectStats,
+}
+
+#[derive(Clone, Debug)]
+pub struct NativeRecordingCleanupError {
+    operation: NativeRecordingCleanupOperation,
+    source: Arc<io::Error>,
+}
+
+impl NativeRecordingCleanupError {
+    fn new(operation: NativeRecordingCleanupOperation, source: io::Error) -> Self {
+        Self {
+            operation,
+            source: Arc::new(source),
+        }
+    }
+
+    pub fn operation(&self) -> NativeRecordingCleanupOperation {
+        self.operation
+    }
+
+    pub fn io_error(&self) -> &io::Error {
+        &self.source
+    }
+}
+
+impl Display for NativeRecordingCleanupError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        self.source.fmt(formatter)
+    }
+}
+
+impl std::error::Error for NativeRecordingCleanupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source as &(dyn std::error::Error + 'static))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NativeRecordingFinalizationCleanup {
+    pub flush_error: Option<NativeRecordingCleanupError>,
+    pub sync_error: Option<NativeRecordingCleanupError>,
+    pub stats_error: Option<NativeRecordingCleanupError>,
+}
+
+impl NativeRecordingFinalizationCleanup {
+    fn is_empty(&self) -> bool {
+        self.flush_error.is_none() && self.sync_error.is_none() && self.stats_error.is_none()
+    }
+
+    fn primary_message(&self) -> String {
+        if let Some(error) = &self.flush_error {
+            format!("cannot flush native MCAP output: {error}")
+        } else if let Some(error) = &self.sync_error {
+            format!("cannot sync native MCAP output: {error}")
+        } else if let Some(error) = &self.stats_error {
+            format!("cannot inspect native MCAP output: {error}")
+        } else {
+            "native MCAP finalization failed".into()
+        }
+    }
+}
+
+impl Display for NativeRecordingFinalizationCleanup {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        if let Some(error) = &self.flush_error {
+            parts.push(format!("flush failed: {error}"));
+        }
+        if let Some(error) = &self.sync_error {
+            parts.push(format!("sync failed: {error}"));
+        }
+        if let Some(error) = &self.stats_error {
+            parts.push(format!("stats inspection failed: {error}"));
+        }
+        formatter.write_str(&parts.join("; "))
+    }
+}
+
+impl std::error::Error for NativeRecordingFinalizationCleanup {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Some(error) = &self.flush_error {
+            Some(error as &(dyn std::error::Error + 'static))
+        } else if let Some(error) = &self.sync_error {
+            Some(error as &(dyn std::error::Error + 'static))
+        } else {
+            self.stats_error
+                .as_ref()
+                .map(|error| error as &(dyn std::error::Error + 'static))
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum NativeRecordingError {
+    Admission {
+        message: String,
+        source: NativeRecordingAdmissionError,
+    },
+    State {
+        message: String,
+        source: NativeRecordingStateError,
+    },
+    Writer {
+        message: String,
+        source: Arc<NativeRecordingFailureCause>,
+    },
+    Startup {
+        message: String,
+        source: NativeRecordingStartupError,
+    },
+    StartupWorker {
+        ready_message: String,
+        source: Box<NativeRecordingFinalizeError>,
+    },
     StartupPanicked,
-    #[error(transparent)]
-    Configuration(#[from] configuration::NativeRecordingConfigurationError),
-    #[error("device name cannot be empty")]
+    Configuration(configuration::NativeRecordingConfigurationError),
     DeviceNameEmpty,
-    #[error("device identity exceeds the 1024-byte FlatBuffers text limit")]
     DeviceIdentityTooLong,
-    #[error("device geometry must fit the speckle-bin-v1 uint16 range: {0}")]
-    DeviceGeometry(#[source] native_stream_types::SensorGeometryError),
-    #[error("native MCAP chunk size exceeds its writer reservation")]
+    DeviceGeometry(native_stream_types::SensorGeometryError),
     ChunkSize,
-    #[error(
-        "recording metadata and writer/index/external reserves exceed the 32 MiB admission budget"
-    )]
     AdmissionBudgetExceeded,
-    #[error("recording configuration exceeds the 32 MiB budget")]
     ConfigurationBudgetExceeded,
-    #[error("recording configuration leaves no room for a native batch")]
     NoBatchRoom,
-    #[error("recording queue storage leaves no room for a native batch")]
     NoQueueRoom,
-    #[error("cannot create {}: {source}", path.display())]
     CreateFile {
         path: PathBuf,
-        #[source]
         source: io::Error,
     },
-    #[error("cannot inspect {} while recording: {source}", path.display())]
     InspectFile {
         path: PathBuf,
-        #[source]
         source: io::Error,
     },
-    #[error("cannot start native MCAP writer: {source}")]
     SpawnWriter {
-        #[source]
         source: io::Error,
     },
-    #[error(transparent)]
-    Marker(#[from] completion_marker::CompletionMarkerError),
-    #[error("{primary}; cannot clean failed recording {}: {cleanup}", path.display())]
+    Marker(completion_marker::CompletionMarkerError),
     StartCleanup {
         path: PathBuf,
-        #[source]
         primary: Box<NativeRecordingError>,
         cleanup: IncompleteOutputCleanupError,
     },
-    #[error("native recording state lock was poisoned")]
     StatePoisoned,
 }
 
+impl From<configuration::NativeRecordingConfigurationError> for NativeRecordingError {
+    fn from(source: configuration::NativeRecordingConfigurationError) -> Self {
+        Self::Configuration(source)
+    }
+}
+
+impl From<completion_marker::CompletionMarkerError> for NativeRecordingError {
+    fn from(source: completion_marker::CompletionMarkerError) -> Self {
+        Self::Marker(source)
+    }
+}
+
 impl NativeRecordingError {
-    fn admission(message: String) -> Self {
-        Self::Admission { message }
+    fn state(source: NativeRecordingStateError) -> Self {
+        let message = source.to_string();
+        Self::State { message, source }
     }
 
-    fn state(message: impl Into<String>) -> Self {
-        Self::State {
-            message: message.into(),
-        }
+    fn startup(message: String, source: NativeRecordingStartupError) -> Self {
+        Self::Startup { message, source }
     }
 
-    fn startup(message: impl Into<String>) -> Self {
-        Self::Startup {
-            message: message.into(),
-        }
-    }
-
-    fn stored(kind: NativeRecordingFailureKind, message: String) -> Self {
-        match kind {
-            NativeRecordingFailureKind::Admission => Self::Admission { message },
-            NativeRecordingFailureKind::State => Self::State { message },
-            _ => Self::Writer { message },
+    fn stored(cause: &NativeRecordingFailureCause, message: &str) -> Self {
+        match cause {
+            NativeRecordingFailureCause::Admission(source) => Self::Admission {
+                message: message.to_owned(),
+                source: source.clone(),
+            },
+            NativeRecordingFailureCause::State(source) => Self::State {
+                message: message.to_owned(),
+                source: source.clone(),
+            },
+            NativeRecordingFailureCause::Incomplete { reason } => Self::State {
+                message: message.to_owned(),
+                source: NativeRecordingStateError::MarkedIncomplete {
+                    reason: reason.clone(),
+                },
+            },
+            NativeRecordingFailureCause::Writer { .. } => Self::Writer {
+                message: message.to_owned(),
+                source: Arc::new(cause.clone()),
+            },
         }
     }
 
@@ -261,10 +511,10 @@ impl NativeRecordingError {
 
     pub fn message(&self) -> &str {
         match self {
-            Self::Admission { message }
-            | Self::State { message }
-            | Self::Writer { message }
-            | Self::Startup { message } => message,
+            Self::Admission { message, .. }
+            | Self::State { message, .. }
+            | Self::Writer { message, .. }
+            | Self::Startup { message, .. } => message,
             Self::StartupWorker { ready_message, .. } => ready_message,
             _ => "native recording operation failed",
         }
@@ -275,6 +525,116 @@ impl NativeRecordingError {
     }
 }
 
+impl Display for NativeRecordingError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Admission { message, .. }
+            | Self::State { message, .. }
+            | Self::Writer { message, .. }
+            | Self::Startup { message, .. } => formatter.write_str(message),
+            Self::StartupWorker {
+                ready_message,
+                source,
+            } => write!(
+                formatter,
+                "native MCAP writer failed during startup: {ready_message}: {source}"
+            ),
+            Self::StartupPanicked => {
+                formatter.write_str("native MCAP writer panicked during startup")
+            }
+            Self::Configuration(source) => source.fmt(formatter),
+            Self::DeviceNameEmpty => formatter.write_str("device name cannot be empty"),
+            Self::DeviceIdentityTooLong => {
+                formatter.write_str("device identity exceeds the 1024-byte FlatBuffers text limit")
+            }
+            Self::DeviceGeometry(source) => write!(
+                formatter,
+                "device geometry must fit the speckle-bin-v1 uint16 range: {source}"
+            ),
+            Self::ChunkSize => {
+                formatter.write_str("native MCAP chunk size exceeds its writer reservation")
+            }
+            Self::AdmissionBudgetExceeded => formatter.write_str(
+                "recording metadata and writer/index/external reserves exceed the 32 MiB admission budget",
+            ),
+            Self::ConfigurationBudgetExceeded => {
+                formatter.write_str("recording configuration exceeds the 32 MiB budget")
+            }
+            Self::NoBatchRoom => {
+                formatter.write_str("recording configuration leaves no room for a native batch")
+            }
+            Self::NoQueueRoom => {
+                formatter.write_str("recording queue storage leaves no room for a native batch")
+            }
+            Self::CreateFile { path, source } => {
+                write!(formatter, "cannot create {}: {source}", path.display())
+            }
+            Self::InspectFile { path, source } => {
+                write!(
+                    formatter,
+                    "cannot inspect {} while recording: {source}",
+                    path.display()
+                )
+            }
+            Self::SpawnWriter { source } => {
+                write!(formatter, "cannot start native MCAP writer: {source}")
+            }
+            Self::Marker(source) => source.fmt(formatter),
+            Self::StartCleanup {
+                path,
+                primary,
+                cleanup,
+            } => write!(
+                formatter,
+                "{primary}; cannot clean failed recording {}: {cleanup}",
+                path.display()
+            ),
+            Self::StatePoisoned => formatter.write_str("native recording state lock was poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for NativeRecordingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Admission { source, .. } => {
+                Some(source as &(dyn std::error::Error + 'static))
+            }
+            Self::State { source, .. } => Some(source as &(dyn std::error::Error + 'static)),
+            Self::Writer { source, .. } => source.error_source(),
+            Self::Startup { source, .. } => {
+                Some(source as &(dyn std::error::Error + 'static))
+            }
+            Self::StartupWorker { source, .. } => {
+                Some(source.as_ref() as &(dyn std::error::Error + 'static))
+            }
+            Self::Configuration(source) => {
+                Some(source as &(dyn std::error::Error + 'static))
+            }
+            Self::DeviceGeometry(source) => {
+                Some(source as &(dyn std::error::Error + 'static))
+            }
+            Self::CreateFile { source, .. } | Self::InspectFile { source, .. } => {
+                Some(source as &(dyn std::error::Error + 'static))
+            }
+            Self::SpawnWriter { source } => Some(source as &(dyn std::error::Error + 'static)),
+            Self::Marker(source) => Some(source as &(dyn std::error::Error + 'static)),
+            Self::StartCleanup { primary, .. } => {
+                Some(primary.as_ref() as &(dyn std::error::Error + 'static))
+            }
+            Self::StartupPanicked
+            | Self::DeviceNameEmpty
+            | Self::DeviceIdentityTooLong
+            | Self::ChunkSize
+            | Self::AdmissionBudgetExceeded
+            | Self::ConfigurationBudgetExceeded
+            | Self::NoBatchRoom
+            | Self::NoQueueRoom
+            | Self::StatePoisoned => None,
+        }
+    }
+}
+
 impl std::ops::Deref for NativeRecordingError {
     type Target = str;
 
@@ -282,49 +642,6 @@ impl std::ops::Deref for NativeRecordingError {
         self.message()
     }
 }
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NativeRecordingFinalizationCleanup {
-    pub flush_error: Option<String>,
-    pub sync_error: Option<String>,
-    pub stats_error: Option<String>,
-}
-
-impl NativeRecordingFinalizationCleanup {
-    fn is_empty(&self) -> bool {
-        self.flush_error.is_none() && self.sync_error.is_none() && self.stats_error.is_none()
-    }
-
-    fn primary_message(&self) -> String {
-        if let Some(error) = &self.flush_error {
-            format!("cannot flush native MCAP output: {error}")
-        } else if let Some(error) = &self.sync_error {
-            format!("cannot sync native MCAP output: {error}")
-        } else if let Some(error) = &self.stats_error {
-            format!("cannot inspect native MCAP output: {error}")
-        } else {
-            "native MCAP finalization failed".into()
-        }
-    }
-}
-
-impl std::fmt::Display for NativeRecordingFinalizationCleanup {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut parts = Vec::new();
-        if let Some(error) = &self.flush_error {
-            parts.push(format!("flush failed: {error}"));
-        }
-        if let Some(error) = &self.sync_error {
-            parts.push(format!("sync failed: {error}"));
-        }
-        if let Some(error) = &self.stats_error {
-            parts.push(format!("stats inspection failed: {error}"));
-        }
-        formatter.write_str(&parts.join("; "))
-    }
-}
-
-impl std::error::Error for NativeRecordingFinalizationCleanup {}
 
 #[derive(Debug, thiserror::Error)]
 pub enum NativeRecordingWriterError {
@@ -458,6 +775,18 @@ pub enum NativeRecordingWriterError {
     ReadyAbandoned,
     #[error("native MCAP writer panicked: {panic}")]
     WriterPanicked { panic: String },
+    #[error("native MCAP channel closed without an explicit finish request")]
+    ChannelClosedWithoutFinish,
+    #[error("native MCAP recorder dropped without explicit finalization")]
+    RecorderDropped,
+    #[error("native MCAP writer thread panicked during drop cleanup")]
+    DropCleanupPanicked,
+    #[error("native recording state lock was poisoned")]
+    SharedStatePoisoned,
+    #[error("native MCAP writer thread panicked")]
+    WriterThreadPanicked,
+    #[error("native MCAP writer handle is missing")]
+    WriterHandleMissing,
 }
 
 impl From<rates::RateError> for NativeRecordingWriterError {
@@ -466,53 +795,85 @@ impl From<rates::RateError> for NativeRecordingWriterError {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum NativeRecordingFinalizeError {
-    #[error("{reason}")]
-    Incomplete { reason: String },
-    #[error("{message}")]
-    Failed { message: String },
-    #[error("{message}")]
+    Incomplete {
+        reason: IncompleteRecordingReason,
+    },
+    Failed {
+        message: String,
+        source: Option<Box<NativeRecordingFailureCause>>,
+    },
     WriterFailed {
         message: String,
-        #[source]
-        source: Box<NativeRecordingWriterError>,
+        source: Arc<NativeRecordingWriterError>,
     },
-    #[error("{message}")]
     FinalizationFailed {
         message: String,
         cleanup: NativeRecordingFinalizationCleanup,
-        #[source]
-        source: Option<Box<NativeRecordingWriterError>>,
+        source: Option<Arc<NativeRecordingWriterError>>,
     },
-    #[error("native MCAP writer thread panicked")]
     WriterPanicked,
-    #[error("native MCAP writer handle is missing")]
     WriterHandleMissing,
+}
+
+impl Display for NativeRecordingFinalizeError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Incomplete { reason } => reason.fmt(formatter),
+            Self::Failed { message, .. }
+            | Self::WriterFailed { message, .. }
+            | Self::FinalizationFailed { message, .. } => formatter.write_str(message),
+            Self::WriterPanicked => formatter.write_str("native MCAP writer thread panicked"),
+            Self::WriterHandleMissing => formatter.write_str("native MCAP writer handle is missing"),
+        }
+    }
+}
+
+impl std::error::Error for NativeRecordingFinalizeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Incomplete { reason } => {
+                Some(reason as &(dyn std::error::Error + 'static))
+            }
+            Self::Failed { source, .. } => source
+                .as_deref()
+                .and_then(|cause| cause.error_source()),
+            Self::WriterFailed { source, .. } => {
+                Some(source.as_ref() as &(dyn std::error::Error + 'static))
+            }
+            Self::FinalizationFailed {
+                cleanup, source, ..
+            } => match source {
+                Some(source) => {
+                    Some(source.as_ref() as &(dyn std::error::Error + 'static))
+                }
+                None => Some(cleanup as &(dyn std::error::Error + 'static)),
+            },
+            Self::WriterPanicked | Self::WriterHandleMissing => None,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct WriterFailure {
     message: String,
     cleanup: Option<NativeRecordingFinalizationCleanup>,
-    source: Option<Box<NativeRecordingWriterError>>,
+    source: Option<Arc<NativeRecordingWriterError>>,
 }
 
 impl WriterFailure {
-    fn new(message: String) -> Self {
+    fn from_shared(error: Arc<NativeRecordingWriterError>) -> Self {
+        let message = error.to_string();
         Self {
             message,
             cleanup: None,
-            source: None,
+            source: Some(error),
         }
     }
 
     fn from_error(error: NativeRecordingWriterError) -> Self {
-        Self {
-            message: error.to_string(),
-            cleanup: None,
-            source: Some(Box::new(error)),
-        }
+        Self::from_shared(Arc::new(error))
     }
 
     fn finalization(message: String, cleanup: NativeRecordingFinalizationCleanup) -> Self {
@@ -523,9 +884,12 @@ impl WriterFailure {
         }
     }
 
-    fn with_source(mut self, source: NativeRecordingWriterError) -> Self {
-        self.source = Some(Box::new(source));
-        self
+    fn failure_cause(&self) -> NativeRecordingFailureCause {
+        NativeRecordingFailureCause::Writer {
+            message: self.message.clone(),
+            source: self.source.clone(),
+            cleanup: self.cleanup.clone(),
+        }
     }
 
     fn into_finalize_error(self, fallback_message: String) -> NativeRecordingFinalizeError {
@@ -541,14 +905,9 @@ impl WriterFailure {
             },
             (None, None) => NativeRecordingFinalizeError::Failed {
                 message: fallback_message,
+                source: None,
             },
         }
-    }
-}
-
-impl From<String> for WriterFailure {
-    fn from(message: String) -> Self {
-        Self::new(message)
     }
 }
 
@@ -573,6 +932,7 @@ enum RecordingLifecycle {
     Failed {
         origin: FailureOrigin,
         kind: NativeRecordingFailureKind,
+        cause: NativeRecordingFailureCause,
         message: String,
     },
 }
@@ -624,11 +984,13 @@ impl RecordingLifecycle {
         }
     }
 
-    fn fail(&mut self, origin: FailureOrigin, kind: NativeRecordingFailureKind, message: String) {
+    fn fail(&mut self, origin: FailureOrigin, cause: NativeRecordingFailureCause, message: String) {
         if !matches!(self, Self::Failed { .. }) {
+            let kind = cause.kind();
             *self = Self::Failed {
                 origin,
                 kind,
+                cause,
                 message,
             };
         }
@@ -700,9 +1062,11 @@ impl SharedState {
         self.lifecycle.error()
     }
 
-    fn failure(&self) -> Option<(NativeRecordingFailureKind, &str)> {
+    fn failure(&self) -> Option<(&NativeRecordingFailureCause, &str)> {
         match &self.lifecycle {
-            RecordingLifecycle::Failed { kind, message, .. } => Some((*kind, message.as_str())),
+            RecordingLifecycle::Failed {
+                cause, message, ..
+            } => Some((cause, message.as_str())),
             RecordingLifecycle::Starting
             | RecordingLifecycle::Recording
             | RecordingLifecycle::Flushing
@@ -711,14 +1075,15 @@ impl SharedState {
     }
 
     fn admit_batch(&mut self, batch: Arc<NativeBatch>) -> Result<(), NativeRecordingError> {
-        if let Some((kind, error)) = self.failure() {
-            return Err(NativeRecordingError::stored(kind, error.to_owned()));
+        if let Some((cause, error)) = self.failure() {
+            return Err(NativeRecordingError::stored(cause, error));
         }
         if !self.lifecycle.is_recording() {
-            return Err(NativeRecordingError::state(format!(
-                "recording is not accepting batches: {:?}",
-                self.lifecycle.phase()
-            )));
+            return Err(NativeRecordingError::state(
+                NativeRecordingStateError::NotAcceptingBatches {
+                    phase: self.lifecycle.phase(),
+                },
+            ));
         }
         if batch.events.is_empty() && batch.triggers.is_empty() {
             return Ok(());
@@ -731,16 +1096,20 @@ impl SharedState {
         if batch_bytes.saturating_add(index_increase)
             > self.queue_capacity_bytes.saturating_sub(self.queue_bytes)
         {
-            let error = format!(
-                "native MCAP recording overflow: batch owns {batch_bytes} bytes and needs {index_increase} additional index/finalization bytes with {} of {} queue bytes retained; admission rejected before the 32 MiB reservation budget",
-                self.queue_bytes, self.queue_capacity_bytes,
-            );
+            let source = NativeRecordingAdmissionError::QueueOverflow {
+                payload: AdmittedPayloadKind::CameraBatch,
+                batch_bytes,
+                index_increase,
+                queue_bytes: self.queue_bytes,
+                queue_capacity_bytes: self.queue_capacity_bytes,
+            };
+            let message = source.to_string();
             self.lifecycle.fail(
                 FailureOrigin::Writer,
-                NativeRecordingFailureKind::Admission,
-                error.clone(),
+                NativeRecordingFailureCause::Admission(source.clone()),
+                message.clone(),
             );
-            return Err(NativeRecordingError::admission(error));
+            return Err(NativeRecordingError::Admission { message, source });
         }
         self.queue_bytes += batch_bytes;
         self.queue_capacity_bytes -= index_increase;
@@ -756,14 +1125,15 @@ impl SharedState {
     }
 
     fn admit_piezo(&mut self, batch: Arc<PiezoBatch>) -> Result<(), NativeRecordingError> {
-        if let Some((kind, error)) = self.failure() {
-            return Err(NativeRecordingError::stored(kind, error.to_owned()));
+        if let Some((cause, error)) = self.failure() {
+            return Err(NativeRecordingError::stored(cause, error));
         }
         if !self.lifecycle.is_recording() {
-            return Err(NativeRecordingError::state(format!(
-                "recording is not accepting batches: {:?}",
-                self.lifecycle.phase()
-            )));
+            return Err(NativeRecordingError::state(
+                NativeRecordingStateError::NotAcceptingBatches {
+                    phase: self.lifecycle.phase(),
+                },
+            ));
         }
         if batch.samples.is_empty() {
             return Ok(());
@@ -776,16 +1146,20 @@ impl SharedState {
         if batch_bytes.saturating_add(index_increase)
             > self.queue_capacity_bytes.saturating_sub(self.queue_bytes)
         {
-            let error = format!(
-                "native MCAP recording overflow: piezo batch owns {batch_bytes} bytes and needs {index_increase} additional index/finalization bytes with {} of {} queue bytes retained; admission rejected before the 32 MiB reservation budget",
-                self.queue_bytes, self.queue_capacity_bytes,
-            );
+            let source = NativeRecordingAdmissionError::QueueOverflow {
+                payload: AdmittedPayloadKind::PiezoBatch,
+                batch_bytes,
+                index_increase,
+                queue_bytes: self.queue_bytes,
+                queue_capacity_bytes: self.queue_capacity_bytes,
+            };
+            let message = source.to_string();
             self.lifecycle.fail(
                 FailureOrigin::Writer,
-                NativeRecordingFailureKind::Admission,
-                error.clone(),
+                NativeRecordingFailureCause::Admission(source.clone()),
+                message.clone(),
             );
-            return Err(NativeRecordingError::admission(error));
+            return Err(NativeRecordingError::Admission { message, source });
         }
         self.queue_bytes += batch_bytes;
         self.queue_capacity_bytes -= index_increase;
@@ -961,8 +1335,12 @@ fn combine_cleanup_failures(
     }
 }
 
-fn failed_start_error(path: &Path, primary: NativeRecordingError) -> NativeRecordingError {
-    match remove_failed_start(path) {
+fn failed_start_error(
+    path: &Path,
+    primary: NativeRecordingError,
+    storage: &dyn RecordingStorage,
+) -> NativeRecordingError {
+    match remove_failed_start_with(path, storage) {
         Ok(()) => primary,
         Err(cleanup) => NativeRecordingError::StartCleanup {
             path: path.to_path_buf(),
@@ -977,11 +1355,18 @@ pub fn discard_incomplete_output(path: &Path) -> Result<(), IncompleteOutputClea
 }
 
 fn remove_failed_start(path: &Path) -> Result<(), IncompleteOutputCleanupError> {
+    remove_failed_start_with(path, &RealRecordingStorage::new())
+}
+
+fn remove_failed_start_with(
+    path: &Path,
+    storage: &dyn RecordingStorage,
+) -> Result<(), IncompleteOutputCleanupError> {
     let mut failures = Vec::new();
-    if let Err(error) = completion_marker::abort_failed_start(path) {
+    if let Err(error) = storage.abort_completion_markers(path) {
         failures.push(IncompleteOutputCleanupError::Marker(error));
     }
-    match fs::remove_file(path) {
+    match storage.remove_output(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(source) => failures.push(IncompleteOutputCleanupError::RemoveOutput {
@@ -989,7 +1374,9 @@ fn remove_failed_start(path: &Path) -> Result<(), IncompleteOutputCleanupError> 
             source,
         }),
     }
-    if let Err(source) = File::open(output_parent(path)).and_then(|directory| directory.sync_all())
+    if let Err(source) = storage
+        .open_directory(output_parent(path))
+        .and_then(|directory| directory.sync_all())
     {
         failures.push(IncompleteOutputCleanupError::SyncDirectory {
             parent: output_parent(path).to_path_buf(),
@@ -1082,6 +1469,44 @@ impl NativeRecorder {
         status_changed: Arc<dyn Fn() + Send + Sync>,
         chunk_size_bytes: u64,
     ) -> Result<Self, NativeRecordingError> {
+        Self::start_with_chunk_size_classified_with_storage(
+            path,
+            device,
+            configuration,
+            external_reserve_bytes,
+            status_changed,
+            chunk_size_bytes,
+            Arc::new(RealRecordingStorage::new()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_storage(
+        path: &Path,
+        device: &NativeDeviceInfo,
+        configuration: Option<&NativeRecordingConfiguration>,
+        storage: Arc<dyn RecordingStorage>,
+    ) -> Result<Self, NativeRecordingError> {
+        Self::start_with_chunk_size_classified_with_storage(
+            path,
+            device,
+            configuration,
+            0,
+            Arc::new(|| {}),
+            CHUNK_SIZE_BYTES,
+            storage,
+        )
+    }
+
+    fn start_with_chunk_size_classified_with_storage(
+        path: &Path,
+        device: &NativeDeviceInfo,
+        configuration: Option<&NativeRecordingConfiguration>,
+        external_reserve_bytes: usize,
+        status_changed: Arc<dyn Fn() + Send + Sync>,
+        chunk_size_bytes: u64,
+        storage: Arc<dyn RecordingStorage>,
+    ) -> Result<Self, NativeRecordingError> {
         if chunk_size_bytes == 0 || chunk_size_bytes > CHUNK_SIZE_BYTES {
             return Err(NativeRecordingError::ChunkSize);
         }
@@ -1123,19 +1548,18 @@ impl NativeRecorder {
             .checked_sub(queue_storage_bytes)
             .filter(|capacity| *capacity >= MIN_ADMITTED_BATCH_BYTES)
             .ok_or(NativeRecordingError::NoQueueRoom)?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
+        let file = storage
+            .create_output(path)
             .map_err(|source| NativeRecordingError::CreateFile {
                 path: path.to_path_buf(),
                 source,
             })?;
-        if let Err(error) = completion_marker::begin_after_exclusive_create(path) {
+        if let Err(error) = storage.begin_completion_markers(path) {
             drop(file);
             return Err(failed_start_error(
                 path,
                 NativeRecordingError::Marker(error),
+                storage.as_ref(),
             ));
         }
         let stats_file = match file.try_clone() {
@@ -1148,6 +1572,7 @@ impl NativeRecorder {
                         path: path.to_path_buf(),
                         source,
                     },
+                    storage.as_ref(),
                 ));
             }
         };
@@ -1178,6 +1603,7 @@ impl NativeRecorder {
         });
         let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(1);
         let worker_shared = Arc::clone(&shared);
+        let worker_storage = Arc::clone(&storage);
         let worker = match thread::Builder::new()
             .name("native-mcap-writer".into())
             .spawn(move || {
@@ -1185,6 +1611,7 @@ impl NativeRecorder {
                     file,
                     stats_file,
                     shared: worker_shared,
+                    storage: worker_storage,
                     path: owned_path,
                     device: owned_device,
                     geometry,
@@ -1197,6 +1624,7 @@ impl NativeRecorder {
                 return Err(failed_start_error(
                     path,
                     NativeRecordingError::SpawnWriter { source },
+                    storage.as_ref(),
                 ));
             }
         };
@@ -1209,7 +1637,14 @@ impl NativeRecorder {
                 let startup = match worker.join() {
                     Ok(Err(worker_error)) => {
                         if worker_error.to_string() == error {
-                            NativeRecordingError::startup(error)
+                            let ready_message = error.clone();
+                            NativeRecordingError::startup(
+                                error,
+                                NativeRecordingStartupError::WriterReported {
+                                    ready_message,
+                                    source: Box::new(worker_error),
+                                },
+                            )
                         } else {
                             NativeRecordingError::StartupWorker {
                                 ready_message: error,
@@ -1217,10 +1652,13 @@ impl NativeRecorder {
                             }
                         }
                     }
-                    Ok(Ok(_)) => NativeRecordingError::startup(error),
+                    Ok(Ok(_)) => NativeRecordingError::startup(
+                        error,
+                        NativeRecordingStartupError::WriterStopped,
+                    ),
                     Err(_) => NativeRecordingError::StartupPanicked,
                 };
-                Err(failed_start_error(path, startup))
+                Err(failed_start_error(path, startup, storage.as_ref()))
             }
             Err(_) => {
                 let startup = match worker.join() {
@@ -1228,12 +1666,13 @@ impl NativeRecorder {
                         ready_message: "native MCAP writer stopped during startup".to_owned(),
                         source: Box::new(source),
                     },
-                    Ok(Ok(_)) => {
-                        NativeRecordingError::startup("native MCAP writer stopped during startup")
-                    }
+                    Ok(Ok(_)) => NativeRecordingError::startup(
+                        "native MCAP writer stopped during startup".to_owned(),
+                        NativeRecordingStartupError::WriterStopped,
+                    ),
                     Err(_) => NativeRecordingError::StartupPanicked,
                 };
-                Err(failed_start_error(path, startup))
+                Err(failed_start_error(path, startup, storage.as_ref()))
             }
         }
     }
@@ -1281,7 +1720,10 @@ impl NativeRecorder {
     }
 
     pub fn mark_incomplete(&mut self, reason: String) {
-        set_incomplete(&self.shared, reason);
+        let reason = IncompleteRecordingReason::new(reason);
+        let message = reason.to_string();
+        let cause = NativeRecordingFailureCause::Incomplete { reason };
+        let _latched = latch_failure(&self.shared, FailureOrigin::MarkedIncomplete, cause, message);
     }
 
     pub fn finish(self) -> Result<NativeRecordingReceipt, NativeRecordingFinalizeError> {
@@ -1305,28 +1747,36 @@ impl NativeRecorder {
             None => Err(NativeRecordingFinalizeError::WriterHandleMissing),
         };
         if let Err(error) = &worker_result {
-            set_failure(&self.shared, error.to_string());
+            let message = error.to_string();
+            let cause = finalize_error_cause(error);
+            let _latched = latch_failure(&self.shared, FailureOrigin::Writer, cause, message);
         }
         let state = lock_shared(&self.shared);
         let result = match &state.lifecycle {
             RecordingLifecycle::Failed {
                 origin: FailureOrigin::MarkedIncomplete,
+                cause,
                 message,
                 ..
             } => match worker_result {
                 Err(error @ NativeRecordingFinalizeError::FinalizationFailed { .. }) => Err(error),
                 Err(error @ NativeRecordingFinalizeError::WriterFailed { .. }) => Err(error),
-                _ => Err(NativeRecordingFinalizeError::Incomplete {
-                    reason: message.clone(),
-                }),
+                _ => {
+                    let reason = match cause {
+                        NativeRecordingFailureCause::Incomplete { reason } => reason.clone(),
+                        _ => IncompleteRecordingReason::new(message.clone()),
+                    };
+                    Err(NativeRecordingFinalizeError::Incomplete { reason })
+                }
             },
-            RecordingLifecycle::Failed { message, .. } => match worker_result {
+            RecordingLifecycle::Failed { cause, message, .. } => match worker_result {
                 Err(error @ NativeRecordingFinalizeError::WriterPanicked) => Err(error),
                 Err(error @ NativeRecordingFinalizeError::WriterHandleMissing) => Err(error),
                 Err(error @ NativeRecordingFinalizeError::FinalizationFailed { .. }) => Err(error),
                 Err(error @ NativeRecordingFinalizeError::WriterFailed { .. }) => Err(error),
                 _ => Err(NativeRecordingFinalizeError::Failed {
                     message: message.clone(),
+                    source: Some(Box::new(cause.clone())),
                 }),
             },
             RecordingLifecycle::Starting
@@ -1346,16 +1796,16 @@ impl Drop for NativeRecorder {
         if self.worker.is_none() {
             return;
         }
-        set_failure(
+        let _latched = latch_writer_error(
             &self.shared,
-            "native MCAP recorder dropped without explicit finalization".into(),
+            Arc::new(NativeRecordingWriterError::RecorderDropped),
         );
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
-            set_failure(
+            let _latched = latch_writer_error(
                 &self.shared,
-                "native MCAP writer thread panicked during drop cleanup".into(),
+                Arc::new(NativeRecordingWriterError::DropCleanupPanicked),
             );
         }
     }
@@ -1447,9 +1897,10 @@ impl ChannelIds {
 }
 
 struct WriterTask {
-    file: File,
-    stats_file: File,
+    file: RecordingFile,
+    stats_file: RecordingFile,
     shared: Arc<SharedRecording>,
+    storage: Arc<dyn RecordingStorage>,
     path: PathBuf,
     device: NativeDeviceInfo,
     geometry: SensorGeometry,
@@ -1463,18 +1914,22 @@ fn worker_entry(task: WriterTask) -> Result<NativeRecordingReceipt, NativeRecord
     match catch_unwind(AssertUnwindSafe(|| writer_thread(task))) {
         Ok(Ok(receipt)) => Ok(receipt),
         Ok(Err(failure)) => {
-            let latched = set_failure(&panic_shared, failure.message.clone());
+            let cause = failure.failure_cause();
+            let latched = latch_failure(
+                &panic_shared,
+                FailureOrigin::Writer,
+                cause,
+                failure.message.clone(),
+            );
             drop(panic_ready.send(Err(latched.clone())));
             Err(failure.into_finalize_error(latched))
         }
         Err(payload) => {
             let panic = panic_message(payload.as_ref());
-            let error = set_failure(
-                &panic_shared,
-                format!("native MCAP writer panicked: {panic}"),
-            );
-            drop(panic_ready.send(Err(error.clone())));
-            Err(NativeRecordingFinalizeError::Failed { message: error })
+            let error = Arc::new(NativeRecordingWriterError::WriterPanicked { panic });
+            let latched = latch_writer_error(&panic_shared, Arc::clone(&error));
+            drop(panic_ready.send(Err(latched.clone())));
+            Err(WriterFailure::from_shared(error).into_finalize_error(latched))
         }
     }
 }
@@ -1484,6 +1939,7 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
         file,
         stats_file,
         shared,
+        storage,
         path,
         device,
         geometry,
@@ -1499,11 +1955,11 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
     let mut writer = match McapWriter::with_options(file, writer_options(chunk_size_bytes)) {
         Ok(writer) => writer,
         Err(source) => {
-            let error = NativeRecordingWriterError::McapInit { source };
+            let error = Arc::new(NativeRecordingWriterError::McapInit { source });
             let message = error.to_string();
-            set_failure(&shared, message.clone());
+            let _latched = latch_writer_error(&shared, Arc::clone(&error));
             drop(ready.send(Err(message)));
-            return Err(WriterFailure::from_error(error));
+            return Err(WriterFailure::from_shared(error));
         }
     };
     let setup = write_initial_records(
@@ -1517,29 +1973,34 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
     let channels = match setup {
         Ok(channels) => channels,
         Err(error) => {
+            let error = Arc::new(error);
             let message = format!("cannot initialize native MCAP recording: {error}");
-            set_failure(&shared, message.clone());
+            let cause = NativeRecordingFailureCause::Writer {
+                message: message.clone(),
+                source: Some(Arc::clone(&error)),
+                cleanup: None,
+            };
+            let _latched = latch_failure(&shared, FailureOrigin::Writer, cause, message.clone());
             drop(writer.into_inner());
             drop(ready.send(Err(message)));
-            return Err(WriterFailure::from_error(error));
+            return Err(WriterFailure::from_shared(error));
         }
     };
     if let Err(source) = update_bytes_written(&shared, &stats_file) {
-        let error = NativeRecordingWriterError::InspectOutput { source };
+        let error = Arc::new(NativeRecordingWriterError::InspectOutput { source });
         let message = error.to_string();
-        set_failure(&shared, message.clone());
+        let _latched = latch_writer_error(&shared, Arc::clone(&error));
         drop(writer.into_inner());
         drop(ready.send(Err(message)));
-        return Err(WriterFailure::from_error(error));
+        return Err(WriterFailure::from_shared(error));
     }
     lock_shared(&shared).lifecycle.begin_recording();
     (shared.status_changed)();
     if ready.send(Ok(())).is_err() {
-        let error = NativeRecordingWriterError::ReadyAbandoned;
-        let message = error.to_string();
-        set_failure(&shared, message);
+        let error = Arc::new(NativeRecordingWriterError::ReadyAbandoned);
+        let _latched = latch_writer_error(&shared, Arc::clone(&error));
         drop(writer.into_inner());
-        return Err(WriterFailure::from_error(error));
+        return Err(WriterFailure::from_shared(error));
     }
 
     let mut scratch = Vec::with_capacity(MAX_EVENT_PAYLOAD_BYTES);
@@ -1549,7 +2010,7 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
     let mut last_trigger_timestamp = None;
     let mut last_piezo_device_us = None;
     let mut last_piezo_host_mono_ns = None;
-    let mut worker_data_error = None;
+    let mut worker_data_error: Option<Arc<NativeRecordingWriterError>> = None;
     let mut last_progress = Instant::now();
     while let Some(queued) = next_item(&shared) {
         let QueuedWriterItem {
@@ -1623,27 +2084,28 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
         }
         release_batch(&shared, retained_bytes);
         if let Some(error) = validation_error {
-            worker_data_error = Some(error.to_string());
+            worker_data_error = Some(Arc::new(error));
             break;
         }
         if let Err(error) = result {
+            let error = Arc::new(error);
             let primary = format!("native MCAP message write failed: {error}");
             discard_queued_batches(&shared);
             let mut file = writer.into_inner();
             let cleanup = flush_sync_stats(&mut file, &stats_file, &shared);
-            let failure = finalization_failure(&shared, primary, cleanup).with_source(error);
+            let failure = finalization_failure(&shared, primary, cleanup, Some(error));
             drop(file);
             drop(stats_file);
             return Err(failure);
         }
         if last_progress.elapsed() >= WRITER_STATUS_INTERVAL {
             if let Err(source) = update_bytes_written(&shared, &stats_file) {
-                let error = NativeRecordingWriterError::InspectOutput { source };
+                let error = Arc::new(NativeRecordingWriterError::InspectOutput { source });
                 let primary = error.to_string();
                 discard_queued_batches(&shared);
                 let mut file = writer.into_inner();
                 let cleanup = flush_sync_stats(&mut file, &stats_file, &shared);
-                let failure = finalization_failure(&shared, primary, cleanup).with_source(error);
+                let failure = finalization_failure(&shared, primary, cleanup, Some(error));
                 drop(file);
                 drop(stats_file);
                 return Err(failure);
@@ -1652,15 +2114,15 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
             (shared.status_changed)();
         }
     }
-    if let Some(error) = worker_data_error {
-        set_failure(&shared, error);
+    if let Some(error) = &worker_data_error {
+        let _latched = latch_writer_error(&shared, Arc::clone(error));
         discard_queued_batches(&shared);
     }
     let requested_finish = matches!(lock_shared(&shared).lifecycle, RecordingLifecycle::Flushing);
     if !requested_finish {
-        set_failure(
+        let _latched = latch_writer_error(
             &shared,
-            "native MCAP channel closed without an explicit finish request".into(),
+            Arc::new(NativeRecordingWriterError::ChannelClosedWithoutFinish),
         );
     }
     let output_error = lock_shared(&shared).error().map(str::to_owned);
@@ -1685,20 +2147,21 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
             )
         })
     {
+        let error = Arc::new(error);
         let primary = format!("cannot finalize native MCAP records: {error}");
         let mut file = writer.into_inner();
         let cleanup = flush_sync_stats(&mut file, &stats_file, &shared);
-        let failure = finalization_failure(&shared, primary, cleanup).with_source(error);
+        let failure = finalization_failure(&shared, primary, cleanup, Some(error));
         drop(file);
         drop(stats_file);
         return Err(failure);
     }
     if let Err(source) = writer.finish() {
-        let error = NativeRecordingWriterError::FinishSummary { source };
+        let error = Arc::new(NativeRecordingWriterError::FinishSummary { source });
         let primary = format!("cannot finalize MCAP summary: {error}");
         let mut file = writer.into_inner();
         let cleanup = flush_sync_stats(&mut file, &stats_file, &shared);
-        let failure = finalization_failure(&shared, primary, cleanup).with_source(error);
+        let failure = finalization_failure(&shared, primary, cleanup, Some(error));
         drop(file);
         drop(stats_file);
         return Err(failure);
@@ -1706,22 +2169,22 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
     let mut file = writer.into_inner();
     let cleanup = flush_sync_stats(&mut file, &stats_file, &shared);
     if !cleanup.is_empty() {
-        let failure = finalization_failure(&shared, cleanup.primary_message(), cleanup);
+        let failure = finalization_failure(&shared, cleanup.primary_message(), cleanup, None);
         drop(file);
         drop(stats_file);
         return Err(failure);
     }
-    let bytes_written = match file.metadata() {
-        Ok(metadata) => metadata.len(),
+    let bytes_written = match file.metadata_len() {
+        Ok(bytes_written) => bytes_written,
         Err(source) => {
-            let error = NativeRecordingWriterError::FinalizedSize { source };
-            let message = set_failure(&shared, error.to_string());
+            let error = Arc::new(NativeRecordingWriterError::FinalizedSize { source });
+            let message = latch_writer_error(&shared, Arc::clone(&error));
             drop(file);
             drop(stats_file);
             return Err(WriterFailure {
                 message,
                 cleanup: None,
-                source: Some(Box::new(error)),
+                source: Some(error),
             });
         }
     };
@@ -1738,48 +2201,51 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
     drop(file);
     drop(stats_file);
     let parent = output_parent(&path);
-    let directory = match File::open(parent) {
+    let directory = match storage.open_directory(parent) {
         Ok(directory) => directory,
         Err(source) => {
-            let error = NativeRecordingWriterError::OpenDirectory {
+            let error = Arc::new(NativeRecordingWriterError::OpenDirectory {
                 path: parent.to_path_buf(),
                 source,
-            };
-            let message = set_failure(&shared, error.to_string());
+            });
+            let message = latch_writer_error(&shared, Arc::clone(&error));
             return Err(WriterFailure {
                 message,
                 cleanup: None,
-                source: Some(Box::new(error)),
+                source: Some(error),
             });
         }
     };
     if let Err(source) = directory.sync_all() {
-        let error = NativeRecordingWriterError::SyncDirectory {
+        let error = Arc::new(NativeRecordingWriterError::SyncDirectory {
             path: parent.to_path_buf(),
             source,
-        };
-        let message = set_failure(&shared, error.to_string());
+        });
+        let message = latch_writer_error(&shared, Arc::clone(&error));
         return Err(WriterFailure {
             message,
             cleanup: None,
-            source: Some(Box::new(error)),
+            source: Some(error),
         });
     }
     drop(directory);
     let completion_failed = lock_shared(&shared).error().is_some();
     if !completion_failed
-        && let Err(source) = completion_marker::finish_after_file_and_directory_sync(&path)
+        && let Err(source) = storage.finish_completion_markers(&path)
     {
-        let error = NativeRecordingWriterError::CompletionMarker { source };
-        let message = set_failure(&shared, error.to_string());
+        let error = Arc::new(NativeRecordingWriterError::CompletionMarker { source });
+        let message = latch_writer_error(&shared, Arc::clone(&error));
         return Err(WriterFailure {
             message,
             cleanup: None,
-            source: Some(Box::new(error)),
+            source: Some(error),
         });
     }
     lock_shared(&shared).lifecycle.complete();
     (shared.status_changed)();
+    if let Some(error) = worker_data_error {
+        return Err(WriterFailure::from_shared(error));
+    }
     Ok(receipt)
 }
 
@@ -1809,7 +2275,7 @@ fn writer_options(chunk_size_bytes: u64) -> WriteOptions {
 }
 
 fn write_initial_records(
-    writer: &mut McapWriter<File>,
+    writer: &mut McapWriter<RecordingFile>,
     device: &NativeDeviceInfo,
     geometry: SensorGeometry,
     configuration: &ValidatedRecordingConfiguration,
@@ -1930,7 +2396,7 @@ fn validate_batch(
 }
 
 fn write_batch(
-    writer: &mut McapWriter<File>,
+    writer: &mut McapWriter<RecordingFile>,
     channels: &ChannelIds,
     batch: &NativeBatch,
     scratch: &mut Vec<u8>,
@@ -1956,7 +2422,7 @@ fn write_batch(
 }
 
 fn write_events(
-    writer: &mut McapWriter<File>,
+    writer: &mut McapWriter<RecordingFile>,
     channel_id: u16,
     events: &[NativeEvent],
     scratch: &mut Vec<u8>,
@@ -2026,7 +2492,7 @@ fn write_events(
 }
 
 fn write_triggers(
-    writer: &mut McapWriter<File>,
+    writer: &mut McapWriter<RecordingFile>,
     channel_id: u16,
     triggers: &[NativeTrigger],
     scratch: &mut Vec<u8>,
@@ -2084,7 +2550,7 @@ fn event_fragment_end(events: &[NativeEvent], start: usize) -> Option<usize> {
 }
 
 fn write_message(
-    writer: &mut McapWriter<File>,
+    writer: &mut McapWriter<RecordingFile>,
     channel_id: u16,
     data: &[u8],
     sequence: &mut u32,
@@ -2109,7 +2575,7 @@ fn write_message(
 }
 
 fn write_final_records(
-    writer: &mut McapWriter<File>,
+    writer: &mut McapWriter<RecordingFile>,
     shared: &Arc<SharedRecording>,
     rates: &rates::DerivedRates,
     started: Instant,
@@ -2325,8 +2791,8 @@ fn batch_retained_bytes(batch: &NativeBatch) -> usize {
         .saturating_add(2 * size_of::<usize>())
 }
 
-fn update_bytes_written(shared: &Arc<SharedRecording>, file: &File) -> io::Result<()> {
-    let bytes = file.metadata()?.len();
+fn update_bytes_written(shared: &Arc<SharedRecording>, file: &RecordingFile) -> io::Result<()> {
+    let bytes = file.metadata_len()?;
     lock_shared(shared).bytes_written = bytes;
     Ok(())
 }
@@ -2337,15 +2803,21 @@ fn collect_cleanup_results(
     stats: io::Result<()>,
 ) -> NativeRecordingFinalizationCleanup {
     NativeRecordingFinalizationCleanup {
-        flush_error: flush.err().map(|error| error.to_string()),
-        sync_error: sync.err().map(|error| error.to_string()),
-        stats_error: stats.err().map(|error| error.to_string()),
+        flush_error: flush.err().map(|error| {
+            NativeRecordingCleanupError::new(NativeRecordingCleanupOperation::Flush, error)
+        }),
+        sync_error: sync.err().map(|error| {
+            NativeRecordingCleanupError::new(NativeRecordingCleanupOperation::Sync, error)
+        }),
+        stats_error: stats.err().map(|error| {
+            NativeRecordingCleanupError::new(NativeRecordingCleanupOperation::InspectStats, error)
+        }),
     }
 }
 
 fn flush_sync_stats(
-    file: &mut File,
-    stats_file: &File,
+    file: &mut RecordingFile,
+    stats_file: &RecordingFile,
     shared: &Arc<SharedRecording>,
 ) -> NativeRecordingFinalizationCleanup {
     let flush = file.flush();
@@ -2358,6 +2830,7 @@ fn finalization_failure(
     shared: &Arc<SharedRecording>,
     primary: String,
     cleanup: NativeRecordingFinalizationCleanup,
+    source: Option<Arc<NativeRecordingWriterError>>,
 ) -> WriterFailure {
     let existing = lock_shared(shared).error().map(str::to_owned);
     let primary = match existing {
@@ -2365,18 +2838,37 @@ fn finalization_failure(
         _ => primary,
     };
     let detail = cleanup.to_string();
+    let cleanup_option = (!cleanup.is_empty()).then_some(cleanup);
+    let combined = if detail.is_empty() {
+        primary
+    } else {
+        format!("{primary}; {detail}")
+    };
+    let cause = NativeRecordingFailureCause::Writer {
+        message: combined.clone(),
+        source: source.clone(),
+        cleanup: cleanup_option.clone(),
+    };
+    let latched = latch_failure(shared, FailureOrigin::Writer, cause, combined.clone());
     if detail.is_empty() {
-        let latched = set_failure(shared, primary);
-        return WriterFailure::new(latched);
+        return WriterFailure {
+            message: latched,
+            cleanup: None,
+            source,
+        };
     }
-    let combined = format!("{primary}; {detail}");
-    let latched = set_failure(shared, combined.clone());
     let message = if latched.contains(&detail) {
         latched
     } else {
         combined
     };
-    WriterFailure::finalization(message, cleanup)
+    let cleanup = match cleanup_option {
+        Some(cleanup) => cleanup,
+        None => NativeRecordingFinalizationCleanup::default(),
+    };
+    let mut failure = WriterFailure::finalization(message, cleanup);
+    failure.source = source;
+    failure
 }
 
 fn release_batch(shared: &Arc<SharedRecording>, retained_bytes: usize) {
@@ -2399,11 +2891,13 @@ fn next_item(shared: &Arc<SharedRecording>) -> Option<QueuedWriterItem> {
             Err(poisoned) => {
                 shared.poisoned.store(true, Ordering::SeqCst);
                 let mut state = poisoned.into_inner();
-                state.lifecycle.fail(
-                    FailureOrigin::Writer,
-                    NativeRecordingFailureKind::Writer,
-                    "native recording state lock was poisoned".to_owned(),
-                );
+                let message = "native recording state lock was poisoned".to_owned();
+                let cause = NativeRecordingFailureCause::Writer {
+                    message: message.clone(),
+                    source: Some(Arc::new(NativeRecordingWriterError::SharedStatePoisoned)),
+                    cleanup: None,
+                };
+                state.lifecycle.fail(FailureOrigin::Writer, cause, message);
                 return None;
             }
         };
@@ -2445,7 +2939,7 @@ fn validate_piezo_batch(
 }
 
 fn write_piezo(
-    writer: &mut McapWriter<File>,
+    writer: &mut McapWriter<RecordingFile>,
     channel_id: u16,
     batch: &PiezoBatch,
     scratch: &mut Vec<u8>,
@@ -2472,34 +2966,16 @@ fn write_piezo(
     Ok(())
 }
 
-fn set_failure(shared: &Arc<SharedRecording>, error: String) -> String {
-    set_failure_from(
-        shared,
-        error,
-        FailureOrigin::Writer,
-        NativeRecordingFailureKind::Writer,
-    )
-}
-
-fn set_incomplete(shared: &Arc<SharedRecording>, error: String) -> String {
-    set_failure_from(
-        shared,
-        error,
-        FailureOrigin::MarkedIncomplete,
-        NativeRecordingFailureKind::State,
-    )
-}
-
-fn set_failure_from(
+fn latch_failure(
     shared: &Arc<SharedRecording>,
-    error: String,
     origin: FailureOrigin,
-    kind: NativeRecordingFailureKind,
+    cause: NativeRecordingFailureCause,
+    message: String,
 ) -> String {
     let mut state = lock_shared(shared);
     state
         .lifecycle
-        .fail(origin, kind, bounded_text(&error, MAX_TEXT_BYTES));
+        .fail(origin, cause, bounded_text(&message, MAX_TEXT_BYTES));
     shared.changed.notify_all();
     let error = match state.error() {
         Some(error) => error.to_owned(),
@@ -2508,6 +2984,62 @@ fn set_failure_from(
     drop(state);
     (shared.status_changed)();
     error
+}
+
+fn latch_writer_error(shared: &Arc<SharedRecording>, error: Arc<NativeRecordingWriterError>) -> String {
+    let message = error.to_string();
+    let cause = NativeRecordingFailureCause::Writer {
+        message: message.clone(),
+        source: Some(error),
+        cleanup: None,
+    };
+    latch_failure(shared, FailureOrigin::Writer, cause, message)
+}
+
+fn finalize_error_cause(error: &NativeRecordingFinalizeError) -> NativeRecordingFailureCause {
+    match error {
+        NativeRecordingFinalizeError::Incomplete { reason } => {
+            NativeRecordingFailureCause::Incomplete {
+                reason: reason.clone(),
+            }
+        }
+        NativeRecordingFinalizeError::Failed { message, source } => match source.as_deref() {
+            Some(cause) => cause.clone(),
+            None => NativeRecordingFailureCause::Writer {
+                message: message.clone(),
+                source: None,
+                cleanup: None,
+            },
+        },
+        NativeRecordingFinalizeError::WriterFailed { message, source } => {
+            NativeRecordingFailureCause::Writer {
+                message: message.clone(),
+                source: Some(Arc::clone(source)),
+                cleanup: None,
+            }
+        }
+        NativeRecordingFinalizeError::FinalizationFailed {
+            message,
+            cleanup,
+            source,
+        } => NativeRecordingFailureCause::Writer {
+            message: message.clone(),
+            source: source.as_ref().map(Arc::clone),
+            cleanup: Some(cleanup.clone()),
+        },
+        NativeRecordingFinalizeError::WriterPanicked => NativeRecordingFailureCause::Writer {
+            message: error.to_string(),
+            source: Some(Arc::new(NativeRecordingWriterError::WriterThreadPanicked)),
+            cleanup: None,
+        },
+        NativeRecordingFinalizeError::WriterHandleMissing => {
+            NativeRecordingFailureCause::Writer {
+                message: error.to_string(),
+                source: Some(Arc::new(NativeRecordingWriterError::WriterHandleMissing)),
+                cleanup: None,
+            }
+        }
+    }
 }
 
 fn lock_shared(shared: &Arc<SharedRecording>) -> MutexGuard<'_, SharedState> {
@@ -2562,6 +3094,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -3048,10 +3581,23 @@ mod tests {
                 Err(error) => break error,
             }
         };
-        assert!(
-            matches!(&failure, NativeRecordingError::Admission { .. }),
-            "unexpected admission error {failure:?}"
-        );
+        let NativeRecordingError::Admission {
+            source: failure_source,
+            ..
+        } = &failure
+        else {
+            return Err(test_error(format!(
+                "unexpected admission error {failure:?}"
+            )));
+        };
+        assert!(matches!(
+            failure_source,
+            NativeRecordingAdmissionError::QueueOverflow {
+                payload: AdmittedPayloadKind::CameraBatch,
+                ..
+            }
+        ));
+        assert!(std::error::Error::source(&failure).is_some());
         let failure_message = failure.to_string();
         assert!(failure_message.contains("overflow"));
         assert!(state.queue_batches > 64);
@@ -3062,10 +3608,16 @@ mod tests {
             Ok(()) => return Err(test_error("sticky admission failure was not preserved")),
             Err(error) => error,
         };
-        assert!(
-            matches!(&repeated, NativeRecordingError::Admission { .. }),
-            "unexpected repeated admission error {repeated:?}"
-        );
+        let NativeRecordingError::Admission {
+            source: repeated_source,
+            ..
+        } = &repeated
+        else {
+            return Err(test_error(format!(
+                "unexpected repeated admission error {repeated:?}"
+            )));
+        };
+        assert_eq!(repeated_source, failure_source);
         assert_eq!(repeated.to_string(), failure_message);
         drop(state);
         let finish_error = match recorder.finish() {
@@ -3076,10 +3628,21 @@ mod tests {
             }
             Err(error) => error,
         };
-        assert!(
-            matches!(&finish_error, NativeRecordingFinalizeError::Failed { .. }),
-            "unexpected finalize error {finish_error:?}"
-        );
+        match &finish_error {
+            NativeRecordingFinalizeError::Failed { source, .. } => {
+                assert!(matches!(
+                    source.as_deref(),
+                    Some(NativeRecordingFailureCause::Admission(
+                        NativeRecordingAdmissionError::QueueOverflow { .. }
+                    ))
+                ));
+            }
+            other => {
+                return Err(test_error(format!(
+                    "unexpected finalize error {other:?}"
+                )));
+            }
+        }
         assert_eq!(finish_error.to_string(), failure_message);
         let state = lock_shared(&shared);
         assert_eq!(state.phase(), NativeRecordingPhase::Failed);
@@ -3175,6 +3738,26 @@ mod tests {
         let fixture = RecordingFixture::new()?;
         let mut recorder = fixture.start()?;
         recorder.mark_incomplete("operator cancelled acquisition".into());
+        let submit_error = match recorder.submit(burst_batch(0, 1, 0)) {
+            Ok(()) => {
+                return Err(test_error(
+                    "marked-incomplete recorder unexpectedly accepted a batch",
+                ));
+            }
+            Err(error) => error,
+        };
+        let NativeRecordingError::State { message, source } = &submit_error else {
+            return Err(test_error(format!(
+                "expected State error after mark_incomplete, got {submit_error:?}"
+            )));
+        };
+        assert_eq!(message, "operator cancelled acquisition");
+        assert!(matches!(
+            source,
+            NativeRecordingStateError::MarkedIncomplete { reason }
+                if reason.as_str() == "operator cancelled acquisition"
+        ));
+        assert!(std::error::Error::source(&submit_error).is_some());
         let finalization = recorder.finalize();
         let error = match finalization.result {
             Ok(receipt) => {
@@ -3189,8 +3772,9 @@ mod tests {
                 "expected incomplete finalization, got {error}"
             )));
         };
-        assert_eq!(reason, "operator cancelled acquisition");
+        assert_eq!(reason.as_str(), "operator cancelled acquisition");
         assert_eq!(error.to_string(), "operator cancelled acquisition");
+        assert!(std::error::Error::source(&error).is_some());
         assert_eq!(finalization.stats.phase, NativeRecordingPhase::Failed);
         assert_eq!(
             finalization.stats.error.as_deref(),
@@ -3257,14 +3841,77 @@ mod tests {
             )));
         };
         assert!(error.contains("exceeds device geometry"));
+        let repeated = match recorder.submit(Arc::new(NativeBatch {
+            events: vec![NativeEvent {
+                t_us: 1,
+                x: 8,
+                y: 0,
+                on: true,
+            }],
+            triggers: Vec::new(),
+            sensor_clock_us: 1,
+            received_at: Instant::now(),
+            health: None,
+        })) {
+            Ok(()) => {
+                return Err(test_error(
+                    "failed recorder unexpectedly accepted a repeated batch",
+                ));
+            }
+            Err(error) => error,
+        };
+        let NativeRecordingError::Writer { source, .. } = &repeated else {
+            return Err(test_error(format!(
+                "expected stored Writer error, got {repeated:?}"
+            )));
+        };
+        match source.as_ref() {
+            NativeRecordingFailureCause::Writer {
+                source: Some(writer_source),
+                ..
+            } => {
+                assert!(matches!(
+                    writer_source.as_ref(),
+                    NativeRecordingWriterError::EventCoordinate {
+                        x: 8,
+                        y: 0,
+                        width: 8,
+                        height: 8,
+                    }
+                ));
+            }
+            other => {
+                return Err(test_error(format!(
+                    "unexpected stored failure cause {other:?}"
+                )));
+            }
+        }
+        assert!(std::error::Error::source(&repeated).is_some());
         let finalization = recorder.finalize();
+        let error = match &finalization.result {
+            Err(error) => error,
+            Ok(receipt) => {
+                return Err(test_error(format!(
+                    "writer data failure unexpectedly finalized: {receipt:?}"
+                )));
+            }
+        };
+        let NativeRecordingFinalizeError::WriterFailed { source, .. } = error else {
+            return Err(test_error(format!(
+                "unexpected finalize result {error:?}"
+            )));
+        };
         assert!(
             matches!(
-                &finalization.result,
-                Err(NativeRecordingFinalizeError::Failed { .. })
+                source.as_ref(),
+                NativeRecordingWriterError::EventCoordinate {
+                    x: 8,
+                    y: 0,
+                    width: 8,
+                    height: 8,
+                }
             ),
-            "unexpected finalize result {:?}",
-            finalization.result
+            "unexpected writer source {source:?}"
         );
         Ok(())
     }
@@ -3365,6 +4012,7 @@ mod tests {
         };
         let NativeRecordingError::Admission {
             message: repeated_message,
+            ..
         } = &repeated
         else {
             return Err(test_error(format!(
@@ -3590,9 +4238,30 @@ mod tests {
             Err(io::Error::other("sync failure")),
             Err(io::Error::other("stats failure")),
         );
-        assert_eq!(cleanup.flush_error.as_deref(), Some("flush failure"));
-        assert_eq!(cleanup.sync_error.as_deref(), Some("sync failure"));
-        assert_eq!(cleanup.stats_error.as_deref(), Some("stats failure"));
+        assert_eq!(
+            cleanup.flush_error.as_ref().map(ToString::to_string),
+            Some("flush failure".to_owned())
+        );
+        assert_eq!(
+            cleanup.sync_error.as_ref().map(ToString::to_string),
+            Some("sync failure".to_owned())
+        );
+        assert_eq!(
+            cleanup.stats_error.as_ref().map(ToString::to_string),
+            Some("stats failure".to_owned())
+        );
+        assert_eq!(
+            cleanup.flush_error.as_ref().map(NativeRecordingCleanupError::operation),
+            Some(NativeRecordingCleanupOperation::Flush)
+        );
+        assert_eq!(
+            cleanup.sync_error.as_ref().map(NativeRecordingCleanupError::operation),
+            Some(NativeRecordingCleanupOperation::Sync)
+        );
+        assert_eq!(
+            cleanup.stats_error.as_ref().map(NativeRecordingCleanupError::operation),
+            Some(NativeRecordingCleanupOperation::InspectStats)
+        );
         assert_eq!(
             cleanup.primary_message(),
             "cannot flush native MCAP output: flush failure"
@@ -3603,16 +4272,26 @@ mod tests {
         assert!(detail.contains("stats inspection failed: stats failure"));
         let error = WriterFailure::finalization(format!("finalize primary; {detail}"), cleanup)
             .into_finalize_error("fallback".into());
-        match error {
+        assert!(std::error::Error::source(&error).is_some());
+        match &error {
             NativeRecordingFinalizeError::FinalizationFailed {
                 message,
                 cleanup,
                 source,
             } => {
                 assert!(message.contains("finalize primary"));
-                assert_eq!(cleanup.flush_error.as_deref(), Some("flush failure"));
-                assert_eq!(cleanup.sync_error.as_deref(), Some("sync failure"));
-                assert_eq!(cleanup.stats_error.as_deref(), Some("stats failure"));
+                assert_eq!(
+                    cleanup.flush_error.as_ref().map(ToString::to_string),
+                    Some("flush failure".to_owned())
+                );
+                assert_eq!(
+                    cleanup.sync_error.as_ref().map(ToString::to_string),
+                    Some("sync failure".to_owned())
+                );
+                assert_eq!(
+                    cleanup.stats_error.as_ref().map(ToString::to_string),
+                    Some("stats failure".to_owned())
+                );
                 assert!(source.is_none());
             }
             other => {
@@ -3628,11 +4307,21 @@ mod tests {
         let fixture = RecordingFixture::new()?;
         let recorder = fixture.start()?;
         let shared = Arc::clone(&recorder.shared);
-        let latched = set_failure(&shared, "initial writer failure".into());
+        let initial_source = Arc::new(NativeRecordingWriterError::ReadyAbandoned);
+        let latched = latch_failure(
+            &shared,
+            FailureOrigin::Writer,
+            NativeRecordingFailureCause::Writer {
+                message: "initial writer failure".into(),
+                source: Some(initial_source),
+                cleanup: None,
+            },
+            "initial writer failure".into(),
+        );
         assert_eq!(latched, "initial writer failure");
         let cleanup =
             collect_cleanup_results(Err(io::Error::other("flush failure")), Ok(()), Ok(()));
-        let failure = finalization_failure(&shared, cleanup.primary_message(), cleanup);
+        let failure = finalization_failure(&shared, cleanup.primary_message(), cleanup, None);
         let message = failure.message.clone();
         assert!(message.contains("initial writer failure"), "{message}");
         assert!(message.contains("flush failure"), "{message}");
@@ -3641,7 +4330,10 @@ mod tests {
             NativeRecordingFinalizeError::FinalizationFailed {
                 cleanup, source, ..
             } => {
-                assert_eq!(cleanup.flush_error.as_deref(), Some("flush failure"));
+                assert_eq!(
+                    cleanup.flush_error.as_ref().map(ToString::to_string),
+                    Some("flush failure".to_owned())
+                );
                 assert!(cleanup.sync_error.is_none());
                 assert!(cleanup.stats_error.is_none());
                 assert!(source.is_none());
