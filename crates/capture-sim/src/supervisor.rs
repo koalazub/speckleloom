@@ -5,13 +5,17 @@ use capture_protocol_core::{CommandKind, CommonMessage, Source};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use supervisor_core::{
-    CleanupEffect, CleanupEvent, CleanupOwner, CleanupPolicy, CleanupStage, ControlPipeCore,
+    BeginCleanupReply, BrokerCompletion, BrokerDiagnostic, BrokerExit, BrokerFrameReader,
+    BrokerOwner, BrokerOwnerEffect, BrokerOwnerError, BrokerOwnerEvent, BrokerReply,
+    BrokerRequest, CleanupEffect, CleanupEvent, CleanupOwner, CleanupPolicy, CleanupStage,
+    ControlPipeCore,
     ControlWriteFault, ExitStatus, FrameDecoder, Pid, ProcessEvent, ProcessPhase, ProcessTable,
-    Signal, SupervisorWake, WakeSet, WriteProgress,
+    ProcessExit, PRODUCTION_BROKER_POLICY, Signal, StartViewerReply, StopViewerReply,
+    SupervisorWake, ViewerStatusReply, ViewerToken, WakeSet, WriteProgress,
 };
 
 use crate::clock::{SimClock, SimTime, WakeAt};
-use crate::kernel::{ActorId, SimKernel, WakeId};
+use crate::kernel::{ActorId, KernelError, SimKernel, WakeId};
 use crate::rng::{DetRng, RngDomain, RngStream, SimSeed};
 
 const SUPERVISOR: ActorId = ActorId::new(1);
@@ -45,10 +49,15 @@ pub enum SupervisorFault {
     CleanupEscalation,
     PoisonedLock,
     SlowConsumer,
+    CleanupBrokerGraceful,
+    CleanupBrokerForced,
+    CleanupBrokerWatchdog,
+    CleanupBrokerControlStall,
+    CleanupBrokerRepeatedDeadline,
 }
 
 impl SupervisorFault {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 19] = [
         Self::Baseline,
         Self::ChildCrash,
         Self::ChildHang,
@@ -63,6 +72,11 @@ impl SupervisorFault {
         Self::CleanupEscalation,
         Self::PoisonedLock,
         Self::SlowConsumer,
+        Self::CleanupBrokerGraceful,
+        Self::CleanupBrokerForced,
+        Self::CleanupBrokerWatchdog,
+        Self::CleanupBrokerControlStall,
+        Self::CleanupBrokerRepeatedDeadline,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -81,7 +95,23 @@ impl SupervisorFault {
             Self::CleanupEscalation => "cleanup_escalation",
             Self::PoisonedLock => "poisoned_lock",
             Self::SlowConsumer => "slow_consumer",
+            Self::CleanupBrokerGraceful => "cleanup_broker_graceful",
+            Self::CleanupBrokerForced => "cleanup_broker_forced",
+            Self::CleanupBrokerWatchdog => "cleanup_broker_watchdog",
+            Self::CleanupBrokerControlStall => "cleanup_broker_control_stall",
+            Self::CleanupBrokerRepeatedDeadline => "cleanup_broker_repeated_deadline",
         }
+    }
+
+    pub const fn is_cleanup_broker(self) -> bool {
+        matches!(
+            self,
+            Self::CleanupBrokerGraceful
+                | Self::CleanupBrokerForced
+                | Self::CleanupBrokerWatchdog
+                | Self::CleanupBrokerControlStall
+                | Self::CleanupBrokerRepeatedDeadline
+        )
     }
 }
 
@@ -138,6 +168,11 @@ pub enum SupervisorOracleError {
         notifications: u64,
     },
     KernelInit,
+    BrokerOwner(BrokerOwnerError),
+    BrokerKernel(KernelError),
+    BrokerInvariant {
+        detail: String,
+    },
 }
 
 impl fmt::Display for SupervisorOracleError {
@@ -185,6 +220,11 @@ impl fmt::Display for SupervisorOracleError {
                 "wake signals {signals}, takes {takes}, notifications {notifications} inconsistent"
             ),
             Self::KernelInit => formatter.write_str("simulation kernel configuration is invalid"),
+            Self::BrokerOwner(error) => write!(formatter, "cleanup broker error: {error}"),
+            Self::BrokerKernel(error) => write!(formatter, "cleanup broker kernel error: {error}"),
+            Self::BrokerInvariant { detail } => {
+                write!(formatter, "cleanup broker invariant: {detail}")
+            }
         }
     }
 }
@@ -1463,10 +1503,67 @@ impl SupervisorReport {
     }
 }
 
+pub(crate) enum SupervisorRuntime {
+    Process(Box<SupervisorMachine>),
+    Broker(BrokerCleanupMachine),
+}
+
+impl SupervisorRuntime {
+    pub(crate) fn prepare(spec: SupervisorSpec) -> Result<Self, SupervisorOracleError> {
+        if spec.fault.is_cleanup_broker() {
+            BrokerCleanupMachine::prepare(spec).map(Self::Broker)
+        } else {
+            SupervisorMachine::prepare(spec).map(|machine| Self::Process(Box::new(machine)))
+        }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        match self {
+            Self::Process(machine) => machine.is_complete(),
+            Self::Broker(machine) => machine.is_complete(),
+        }
+    }
+
+    pub(crate) fn next_wake_deadline_ns(&self) -> Option<u64> {
+        match self {
+            Self::Process(machine) => machine.next_wake_deadline_ns(),
+            Self::Broker(machine) => machine.next_wake_deadline_ns(),
+        }
+    }
+
+    pub(crate) fn step_one(&mut self) -> Result<bool, SupervisorOracleError> {
+        match self {
+            Self::Process(machine) => machine.step_one(),
+            Self::Broker(machine) => machine.step_one(),
+        }
+    }
+
+    pub(crate) fn finish(self) -> SupervisorReport {
+        match self {
+            Self::Process(machine) => machine.finish(),
+            Self::Broker(machine) => machine.finish(),
+        }
+    }
+}
+
 pub fn run_supervisor_simulation(
     spec: &SupervisorSpec,
 ) -> Result<SupervisorReport, SupervisorOracleError> {
-    let mut machine = SupervisorMachine::prepare(spec.clone())?;
+    let mut machine = SupervisorRuntime::prepare(spec.clone())?;
+    while !machine.is_complete() {
+        if !machine.step_one()? {
+            break;
+        }
+    }
+    let report = machine.finish();
+    report.verify()?;
+    Ok(report)
+}
+
+pub fn run_cleanup_broker_simulation(
+    spec: &SupervisorSpec,
+) -> Result<SupervisorReport, SupervisorOracleError> {
+    let mut machine = BrokerCleanupMachine::prepare(spec.clone())?;
     while !machine.is_complete() {
         if !machine.step_one()? {
             break;
@@ -1510,6 +1607,973 @@ fn event_name(event: SupervisorEvent) -> &'static str {
         SupervisorEvent::CleanupGracefulDeadline => "cleanup_graceful_deadline",
         SupervisorEvent::CleanupInterruptDeadline => "cleanup_interrupt_deadline",
         SupervisorEvent::CleanupKillDeadline => "cleanup_kill_deadline",
+    }
+}
+
+const BROKER_ACTOR_SCRIPT: ActorId = ActorId::new(801);
+const BROKER_ACTOR_VIEWER: ActorId = ActorId::new(802);
+const BROKER_ACTOR_WORKER: ActorId = ActorId::new(803);
+const BROKER_ACTOR_DEADLINE: ActorId = ActorId::new(804);
+const BROKER_ACTOR_BROKER: ActorId = ActorId::new(805);
+const BROKER_ACTOR_STDIN: ActorId = ActorId::new(806);
+const BROKER_MAX_STEPS: u32 = 2048;
+const BROKER_SCRIPT_JITTER_NS: u64 = 100_000;
+const BROKER_JITTER_NS: u64 = 300_000;
+const BROKER_SPAWN_DELAY_NS: u64 = 1_000_000;
+const BROKER_VIEWER_EXIT_DELAY_NS: u64 = 3_000_000;
+const BROKER_KILL_EXIT_DELAY_NS: u64 = 1_000_000;
+const BROKER_CLEANUP_EXIT_DELAY_NS: u64 = 30_000_000;
+const BROKER_MS_NS: u64 = 1_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BrokerScriptAction {
+    Request(BrokerRequest),
+    Requests(Vec<BrokerRequest>),
+    RawBytes(Vec<u8>),
+    ControlBytes(Vec<u8>),
+    WorkerExit(ProcessExit),
+    Signal(Signal),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BrokerScriptStep {
+    at_ns: u64,
+    action: BrokerScriptAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrokerSimEvent {
+    Script(usize),
+    BrokerReadable,
+    StdinReadable,
+    ViewerSpawn,
+    ViewerExit(ProcessExit),
+    WorkerExit(ProcessExit),
+    Deadline,
+}
+
+struct BrokerScenarioPlan {
+    viewer_ignores_interrupt: bool,
+    worker_ignores_interrupt: bool,
+    worker_exit_after_cleanup: bool,
+    script: Vec<BrokerScriptStep>,
+}
+
+fn broker_ms(value: u64) -> u64 {
+    value.saturating_mul(BROKER_MS_NS)
+}
+
+fn broker_step(at_ns: u64, action: BrokerScriptAction) -> BrokerScriptStep {
+    BrokerScriptStep { at_ns, action }
+}
+
+fn broker_scenario(fault: SupervisorFault) -> Result<BrokerScenarioPlan, SupervisorOracleError> {
+    let token = ViewerToken::from_wire;
+    let start_frame = BrokerRequest::StartViewer.encode();
+    let mut plan = BrokerScenarioPlan {
+        viewer_ignores_interrupt: false,
+        worker_ignores_interrupt: false,
+        worker_exit_after_cleanup: false,
+        script: Vec::new(),
+    };
+    match fault {
+        SupervisorFault::CleanupBrokerGraceful => {
+            let mut unknown = BrokerRequest::BeginCleanup.encode();
+            unknown[..8].copy_from_slice(&17_u64.to_le_bytes());
+            let first = start_frame
+                .get(..7)
+                .map_or_else(Vec::new, |bytes| bytes.to_vec());
+            let rest = start_frame
+                .get(7..)
+                .map_or_else(Vec::new, |bytes| bytes.to_vec());
+            plan.worker_exit_after_cleanup = true;
+            plan.script = vec![
+                broker_step(
+                    broker_ms(5),
+                    BrokerScriptAction::RawBytes(unknown.to_vec()),
+                ),
+                broker_step(broker_ms(10), BrokerScriptAction::RawBytes(first)),
+                broker_step(broker_ms(11), BrokerScriptAction::RawBytes(rest)),
+                broker_step(
+                    broker_ms(20),
+                    BrokerScriptAction::Request(BrokerRequest::StartViewer),
+                ),
+                broker_step(
+                    broker_ms(30),
+                    BrokerScriptAction::Requests(vec![
+                        BrokerRequest::ViewerStatus { token: token(0) },
+                        BrokerRequest::ViewerStatus { token: token(99) },
+                    ]),
+                ),
+                broker_step(
+                    broker_ms(40),
+                    BrokerScriptAction::Request(BrokerRequest::ViewerStatus { token: token(1) }),
+                ),
+                broker_step(
+                    broker_ms(50),
+                    BrokerScriptAction::Request(BrokerRequest::StopViewer { token: token(1) }),
+                ),
+                broker_step(
+                    broker_ms(70),
+                    BrokerScriptAction::Request(BrokerRequest::ViewerStatus { token: token(1) }),
+                ),
+                broker_step(
+                    broker_ms(80),
+                    BrokerScriptAction::Request(BrokerRequest::StopViewer { token: token(1) }),
+                ),
+                broker_step(
+                    broker_ms(90),
+                    BrokerScriptAction::Request(BrokerRequest::StartViewer),
+                ),
+                broker_step(
+                    broker_ms(100),
+                    BrokerScriptAction::Request(BrokerRequest::StartViewer),
+                ),
+                broker_step(
+                    broker_ms(110),
+                    BrokerScriptAction::Requests(vec![
+                        BrokerRequest::StopViewer { token: token(1) },
+                        BrokerRequest::ViewerStatus { token: token(1) },
+                    ]),
+                ),
+                broker_step(
+                    broker_ms(120),
+                    BrokerScriptAction::Request(BrokerRequest::ViewerStatus { token: token(2) }),
+                ),
+                broker_step(
+                    broker_ms(130),
+                    BrokerScriptAction::Request(BrokerRequest::StopViewer { token: token(2) }),
+                ),
+                broker_step(
+                    broker_ms(150),
+                    BrokerScriptAction::Requests(vec![
+                        BrokerRequest::ViewerStatus { token: token(1) },
+                        BrokerRequest::StopViewer { token: token(0) },
+                    ]),
+                ),
+                broker_step(
+                    broker_ms(170),
+                    BrokerScriptAction::Request(BrokerRequest::BeginCleanup),
+                ),
+                broker_step(
+                    broker_ms(180),
+                    BrokerScriptAction::Requests(vec![
+                        BrokerRequest::StartViewer,
+                        BrokerRequest::BeginCleanup,
+                    ]),
+                ),
+            ];
+        }
+        SupervisorFault::CleanupBrokerForced => {
+            plan.viewer_ignores_interrupt = true;
+            plan.worker_ignores_interrupt = true;
+            plan.script = vec![
+                broker_step(
+                    broker_ms(10),
+                    BrokerScriptAction::Request(BrokerRequest::StartViewer),
+                ),
+                broker_step(
+                    broker_ms(20),
+                    BrokerScriptAction::Requests(vec![
+                        BrokerRequest::ViewerStatus { token: token(0) },
+                        BrokerRequest::ViewerStatus { token: token(1) },
+                    ]),
+                ),
+                broker_step(
+                    broker_ms(30),
+                    BrokerScriptAction::Request(BrokerRequest::StartViewer),
+                ),
+                broker_step(
+                    broker_ms(40),
+                    BrokerScriptAction::Requests(vec![
+                        BrokerRequest::StopViewer { token: token(1) },
+                        BrokerRequest::ViewerStatus { token: token(1) },
+                        BrokerRequest::StartViewer,
+                    ]),
+                ),
+                broker_step(
+                    broker_ms(560),
+                    BrokerScriptAction::Request(BrokerRequest::BeginCleanup),
+                ),
+                broker_step(
+                    broker_ms(570),
+                    BrokerScriptAction::Requests(vec![
+                        BrokerRequest::ViewerStatus { token: token(1) },
+                        BrokerRequest::StopViewer { token: token(1) },
+                    ]),
+                ),
+                broker_step(
+                    broker_ms(580),
+                    BrokerScriptAction::Requests(vec![
+                        BrokerRequest::StartViewer,
+                        BrokerRequest::StopViewer { token: token(0) },
+                    ]),
+                ),
+                broker_step(
+                    broker_ms(620),
+                    BrokerScriptAction::WorkerExit(ProcessExit::Code(0)),
+                ),
+            ];
+        }
+        SupervisorFault::CleanupBrokerWatchdog => {
+            plan.viewer_ignores_interrupt = true;
+            plan.worker_ignores_interrupt = true;
+            plan.script = vec![
+                broker_step(
+                    broker_ms(10),
+                    BrokerScriptAction::Request(BrokerRequest::StartViewer),
+                ),
+                broker_step(
+                    broker_ms(30),
+                    BrokerScriptAction::Request(BrokerRequest::StopViewer { token: token(1) }),
+                ),
+                broker_step(
+                    broker_ms(40),
+                    BrokerScriptAction::Request(BrokerRequest::BeginCleanup),
+                ),
+                broker_step(
+                    broker_ms(120),
+                    BrokerScriptAction::Signal(Signal::User1),
+                ),
+            ];
+        }
+        SupervisorFault::CleanupBrokerControlStall => {
+            plan.viewer_ignores_interrupt = true;
+            plan.worker_ignores_interrupt = true;
+            let mut control = Vec::new();
+            control.extend_from_slice(&8_u32.to_le_bytes());
+            control.extend_from_slice(&[80, 67, 65, 80, 1, 0, 0, 0]);
+            plan.script = vec![
+                broker_step(
+                    broker_ms(5),
+                    BrokerScriptAction::Request(BrokerRequest::StartViewer),
+                ),
+                broker_step(broker_ms(20), BrokerScriptAction::ControlBytes(control)),
+                broker_step(
+                    broker_ms(400),
+                    BrokerScriptAction::Request(BrokerRequest::BeginCleanup),
+                ),
+                broker_step(
+                    broker_ms(500),
+                    BrokerScriptAction::Request(BrokerRequest::ViewerStatus { token: token(1) }),
+                ),
+                broker_step(
+                    broker_ms(600),
+                    BrokerScriptAction::Request(BrokerRequest::StartViewer),
+                ),
+            ];
+        }
+        SupervisorFault::CleanupBrokerRepeatedDeadline => {
+            plan.viewer_ignores_interrupt = true;
+            plan.worker_ignores_interrupt = true;
+            plan.script = vec![
+                broker_step(
+                    broker_ms(10),
+                    BrokerScriptAction::Request(BrokerRequest::StartViewer),
+                ),
+                broker_step(
+                    broker_ms(20),
+                    BrokerScriptAction::Request(BrokerRequest::BeginCleanup),
+                ),
+                broker_step(
+                    broker_ms(40),
+                    BrokerScriptAction::Request(BrokerRequest::BeginCleanup),
+                ),
+                broker_step(
+                    broker_ms(3100),
+                    BrokerScriptAction::Requests(vec![
+                        BrokerRequest::ViewerStatus { token: token(1) },
+                        BrokerRequest::StopViewer { token: token(1) },
+                        BrokerRequest::BeginCleanup,
+                    ]),
+                ),
+                broker_step(
+                    broker_ms(3110),
+                    BrokerScriptAction::Requests(vec![
+                        BrokerRequest::StopViewer { token: token(0) },
+                        BrokerRequest::ViewerStatus { token: token(0) },
+                    ]),
+                ),
+            ];
+        }
+        _ => {
+            return Err(SupervisorOracleError::BrokerInvariant {
+                detail: format!("{} is not a cleanup broker fault", fault.name()),
+            });
+        }
+    }
+    plan.script.sort_by_key(|step| step.at_ns);
+    Ok(plan)
+}
+
+fn broker_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+fn broker_error(error: BrokerOwnerError) -> SupervisorOracleError {
+    SupervisorOracleError::BrokerOwner(error)
+}
+
+pub(crate) struct BrokerCleanupMachine {
+    spec: SupervisorSpec,
+    rng: DetRng,
+    kernel: SimKernel<BrokerSimEvent>,
+    core: BrokerOwner,
+    frame_reader: BrokerFrameReader,
+    broker_inbox: VecDeque<u8>,
+    broker_readable_scheduled: bool,
+    stdin_inbox: VecDeque<u8>,
+    stdin_readable_scheduled: bool,
+    script: Vec<BrokerScriptStep>,
+    viewer_ignores_interrupt: bool,
+    worker_ignores_interrupt: bool,
+    worker_exit_after_cleanup: bool,
+    worker_cleanup_exit_scheduled: bool,
+    viewer_os_present: bool,
+    viewer_spawn_count: u32,
+    worker_exit_wake: Option<WakeId>,
+    viewer_exit_wake: Option<WakeId>,
+    deadline_wake: Option<(u64, WakeId)>,
+    scheduled_wakes: Vec<WakeId>,
+    trace: Vec<String>,
+    cleanup_effects: Vec<String>,
+    escalations: u32,
+    protocol_failures: u64,
+    completion: Option<BrokerCompletion>,
+    completed_at_ns: Option<u64>,
+    steps: u32,
+    complete: bool,
+}
+
+impl BrokerCleanupMachine {
+    fn prepare(spec: SupervisorSpec) -> Result<Self, SupervisorOracleError> {
+        let clock = SimClock::new(SimTime::ZERO);
+        let mut kernel = match SimKernel::new(clock, 64) {
+            Ok(kernel) => kernel,
+            Err(_) => return Err(SupervisorOracleError::KernelInit),
+        };
+        let mut rng =
+            RngStream::new(spec.seed, RngDomain::Supervisor, ActorId::new(901), 0).generator();
+        let plan = broker_scenario(spec.fault)?;
+        let viewer_ignores_interrupt = plan.viewer_ignores_interrupt;
+        let worker_ignores_interrupt = plan.worker_ignores_interrupt;
+        let worker_exit_after_cleanup = plan.worker_exit_after_cleanup;
+        let script = plan.script;
+        let mut scheduled_wakes = Vec::new();
+        for (index, step) in script.iter().enumerate() {
+            let jitter = rng.below(BROKER_SCRIPT_JITTER_NS + 1);
+            let deadline = step.at_ns.saturating_add(jitter);
+            let wake_id = kernel
+                .schedule(
+                    BROKER_ACTOR_SCRIPT,
+                    WakeAt::new(SimTime::from_nanoseconds(deadline)),
+                    BrokerSimEvent::Script(index),
+                )
+                .map_err(SupervisorOracleError::BrokerKernel)?;
+            scheduled_wakes.push(wake_id);
+        }
+        let mut machine = Self {
+            spec,
+            rng,
+            kernel,
+            core: BrokerOwner::new(PRODUCTION_BROKER_POLICY),
+            frame_reader: BrokerFrameReader::new(),
+            broker_inbox: VecDeque::new(),
+            broker_readable_scheduled: false,
+            stdin_inbox: VecDeque::new(),
+            stdin_readable_scheduled: false,
+            script,
+            viewer_ignores_interrupt,
+            worker_ignores_interrupt,
+            worker_exit_after_cleanup,
+            worker_cleanup_exit_scheduled: false,
+            viewer_os_present: false,
+            viewer_spawn_count: 0,
+            worker_exit_wake: None,
+            viewer_exit_wake: None,
+            deadline_wake: None,
+            scheduled_wakes,
+            trace: Vec::new(),
+            cleanup_effects: Vec::new(),
+            escalations: 0,
+            protocol_failures: 0,
+            completion: None,
+            completed_at_ns: None,
+            steps: 0,
+            complete: false,
+        };
+        machine.trace(
+            "spec",
+            format!(
+                "{}:{}",
+                machine.spec.seed.value(),
+                machine.spec.fault.name()
+            ),
+        );
+        machine.refresh_deadline()?;
+        Ok(machine)
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.kernel.now().nanoseconds()
+    }
+
+    fn trace(&mut self, kind: &str, detail: impl AsRef<str>) {
+        if self.trace.len() >= TRACE_LIMIT {
+            return;
+        }
+        self.trace
+            .push(format!("{}|{}|{}", self.now_ns(), kind, detail.as_ref()));
+    }
+
+    fn jitter_delay(&mut self, base_ns: u64) -> u64 {
+        base_ns.saturating_add(self.rng.below(BROKER_JITTER_NS + 1))
+    }
+
+    fn schedule_at(
+        &mut self,
+        actor: ActorId,
+        deadline_ns: u64,
+        event: BrokerSimEvent,
+    ) -> Result<WakeId, SupervisorOracleError> {
+        let deadline = deadline_ns.max(self.now_ns());
+        let wake_id = self
+            .kernel
+            .schedule(
+                actor,
+                WakeAt::new(SimTime::from_nanoseconds(deadline)),
+                event,
+            )
+            .map_err(SupervisorOracleError::BrokerKernel)?;
+        self.scheduled_wakes.push(wake_id);
+        Ok(wake_id)
+    }
+
+    fn refresh_deadline(&mut self) -> Result<(), SupervisorOracleError> {
+        let next = self.core.next_deadline_ns();
+        if let Some((deadline, wake_id)) = self.deadline_wake {
+            if Some(deadline) == next {
+                return Ok(());
+            }
+            let _ = self.kernel.cancel(wake_id);
+            self.deadline_wake = None;
+        }
+        if let Some(deadline) = next {
+            let wake_id =
+                self.schedule_at(BROKER_ACTOR_DEADLINE, deadline, BrokerSimEvent::Deadline)?;
+            self.deadline_wake = Some((deadline, wake_id));
+        }
+        Ok(())
+    }
+
+    fn mark_complete(&mut self) {
+        if self.completed_at_ns.is_none() {
+            self.completed_at_ns = Some(self.now_ns());
+        }
+        self.complete = true;
+        for wake_id in self.scheduled_wakes.drain(..) {
+            let _ = self.kernel.cancel(wake_id);
+        }
+        self.deadline_wake = None;
+        self.worker_exit_wake = None;
+        self.viewer_exit_wake = None;
+    }
+
+    fn after_transition(&mut self) -> Result<(), SupervisorOracleError> {
+        if let Some(completion) = self.core.completion() {
+            if self.completion.is_none() {
+                self.trace(
+                    "completion",
+                    format!(
+                        "exit={}:worker_status={}:forced={}",
+                        completion.exit.name(),
+                        completion.worker_status,
+                        completion.forced
+                    ),
+                );
+                self.completion = Some(completion);
+            }
+            self.mark_complete();
+            return Ok(());
+        }
+        self.refresh_deadline()
+    }
+
+    fn schedule_broker_readable(&mut self) -> Result<(), SupervisorOracleError> {
+        if self.broker_readable_scheduled
+            || self.broker_inbox.is_empty()
+            || self.core.broker_closed()
+        {
+            return Ok(());
+        }
+        let now_ns = self.now_ns();
+        self.schedule_at(BROKER_ACTOR_BROKER, now_ns, BrokerSimEvent::BrokerReadable)?;
+        self.broker_readable_scheduled = true;
+        Ok(())
+    }
+
+    fn schedule_stdin_readable(&mut self) -> Result<(), SupervisorOracleError> {
+        if self.stdin_readable_scheduled
+            || self.stdin_inbox.is_empty()
+            || self.core.stdin_closed()
+            || self.core.has_pending_control()
+        {
+            return Ok(());
+        }
+        let now_ns = self.now_ns();
+        self.schedule_at(BROKER_ACTOR_STDIN, now_ns, BrokerSimEvent::StdinReadable)?;
+        self.stdin_readable_scheduled = true;
+        Ok(())
+    }
+
+    fn schedule_viewer_exit(
+        &mut self,
+        status: ProcessExit,
+        delay_ns: u64,
+    ) -> Result<(), SupervisorOracleError> {
+        if let Some(previous) = self.viewer_exit_wake.take() {
+            let _ = self.kernel.cancel(previous);
+        }
+        let deadline = self.now_ns().saturating_add(delay_ns);
+        let wake_id =
+            self.schedule_at(BROKER_ACTOR_VIEWER, deadline, BrokerSimEvent::ViewerExit(status))?;
+        self.viewer_exit_wake = Some(wake_id);
+        Ok(())
+    }
+
+    fn schedule_worker_exit(
+        &mut self,
+        status: ProcessExit,
+        delay_ns: u64,
+    ) -> Result<(), SupervisorOracleError> {
+        if let Some(previous) = self.worker_exit_wake.take() {
+            let _ = self.kernel.cancel(previous);
+        }
+        let deadline = self.now_ns().saturating_add(delay_ns);
+        let wake_id =
+            self.schedule_at(BROKER_ACTOR_WORKER, deadline, BrokerSimEvent::WorkerExit(status))?;
+        self.worker_exit_wake = Some(wake_id);
+        Ok(())
+    }
+
+    fn apply_core(
+        &mut self,
+        event: BrokerOwnerEvent<'_>,
+        now_ns: u64,
+    ) -> Result<(), SupervisorOracleError> {
+        let effects = self
+            .core
+            .apply(event, now_ns, |_| false)
+            .map_err(broker_error)?;
+        self.apply_effects(effects)
+    }
+
+    fn apply_effects(
+        &mut self,
+        effects: Vec<BrokerOwnerEffect>,
+    ) -> Result<(), SupervisorOracleError> {
+        for effect in effects {
+            self.apply_effect(effect)?;
+        }
+        Ok(())
+    }
+
+    fn apply_effect(&mut self, effect: BrokerOwnerEffect) -> Result<(), SupervisorOracleError> {
+        match effect {
+            BrokerOwnerEffect::Reply(reply) => {
+                let bytes = reply.encode();
+                let codec_valid = match reply {
+                    BrokerReply::BeginCleanup(inner) => {
+                        BeginCleanupReply::decode(&bytes) == inner
+                    }
+                    BrokerReply::StartViewer(inner) => {
+                        matches!(StartViewerReply::decode(&bytes), Ok(decoded) if decoded == inner)
+                    }
+                    BrokerReply::ViewerStatus(inner) => ViewerStatusReply::decode(&bytes) == inner,
+                    BrokerReply::StopViewer(inner) => StopViewerReply::decode(&bytes) == inner,
+                };
+                if !codec_valid {
+                    return Err(SupervisorOracleError::BrokerInvariant {
+                        detail: format!("reply codec mismatch {}", reply.describe()),
+                    });
+                }
+                let description = reply.describe();
+                self.trace("reply", description.clone());
+                self.cleanup_effects.push(format!("reply:{description}"));
+                if matches!(
+                    reply,
+                    BrokerReply::BeginCleanup(BeginCleanupReply::Accepted)
+                ) && self.worker_exit_after_cleanup
+                    && !self.worker_cleanup_exit_scheduled
+                {
+                    self.worker_cleanup_exit_scheduled = true;
+                    let delay = self.jitter_delay(BROKER_CLEANUP_EXIT_DELAY_NS);
+                    self.schedule_worker_exit(ProcessExit::Code(0), delay)?;
+                }
+            }
+            BrokerOwnerEffect::Diagnostic(diagnostic) => {
+                let message = diagnostic.to_string();
+                self.trace("diagnostic", message.clone());
+                self.cleanup_effects.push(format!("diagnostic:{message}"));
+                if matches!(diagnostic, BrokerDiagnostic::UnknownOperation(_)) {
+                    self.protocol_failures = self.protocol_failures.saturating_add(1);
+                }
+            }
+            BrokerOwnerEffect::SpawnViewer => {
+                self.trace("spawn_viewer", "requested");
+                self.cleanup_effects.push("spawn_viewer".to_owned());
+                let delay = self.jitter_delay(BROKER_SPAWN_DELAY_NS);
+                let deadline = self.now_ns().saturating_add(delay);
+                self.schedule_at(BROKER_ACTOR_VIEWER, deadline, BrokerSimEvent::ViewerSpawn)?;
+            }
+            BrokerOwnerEffect::SignalViewer(signal) => {
+                let name = signal.name();
+                self.trace("signal_viewer", name);
+                self.cleanup_effects.push(format!("signal_viewer:{name}"));
+                if signal == Signal::Interrupt && self.viewer_ignores_interrupt {
+                    self.trace("viewer_interrupt_ignored", "");
+                } else if self.viewer_os_present && self.viewer_exit_wake.is_none() {
+                    let delay = self.jitter_delay(BROKER_VIEWER_EXIT_DELAY_NS);
+                    self.schedule_viewer_exit(ProcessExit::Signal(signal.number()), delay)?;
+                }
+            }
+            BrokerOwnerEffect::KillViewer => {
+                self.trace("kill_viewer", "");
+                self.cleanup_effects.push("kill_viewer".to_owned());
+                self.escalations = self.escalations.saturating_add(1);
+                if self.viewer_os_present {
+                    let delay = self.jitter_delay(BROKER_KILL_EXIT_DELAY_NS);
+                    self.schedule_viewer_exit(ProcessExit::Signal(9), delay)?;
+                }
+            }
+            BrokerOwnerEffect::SignalWorker(signal) => {
+                let name = signal.name();
+                self.trace("signal_worker", name);
+                self.cleanup_effects.push(format!("signal_worker:{name}"));
+                if signal == Signal::Interrupt && self.worker_ignores_interrupt {
+                    self.trace("worker_interrupt_ignored", "");
+                } else if self.worker_exit_wake.is_none() && !self.core.worker_is_exited() {
+                    let delay = self.jitter_delay(BROKER_VIEWER_EXIT_DELAY_NS);
+                    self.schedule_worker_exit(ProcessExit::Code(0), delay)?;
+                }
+            }
+            BrokerOwnerEffect::KillWorker => {
+                self.trace("kill_worker", "");
+                self.cleanup_effects.push("kill_worker".to_owned());
+                self.escalations = self.escalations.saturating_add(1);
+                if !self.core.worker_is_exited() {
+                    let delay = self.jitter_delay(BROKER_KILL_EXIT_DELAY_NS);
+                    self.schedule_worker_exit(ProcessExit::Signal(9), delay)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue_broker_bytes(&mut self, bytes: &[u8]) -> Result<(), SupervisorOracleError> {
+        self.broker_inbox.extend(bytes.iter().copied());
+        self.schedule_broker_readable()
+    }
+
+    fn handle_script(&mut self, index: usize) -> Result<(), SupervisorOracleError> {
+        let Some(step) = self.script.get(index).cloned() else {
+            return Err(SupervisorOracleError::BrokerInvariant {
+                detail: format!("missing script step {index}"),
+            });
+        };
+        match step.action {
+            BrokerScriptAction::Request(request) => {
+                self.trace("request", format!("{request:?}"));
+                let bytes = request.encode();
+                self.enqueue_broker_bytes(&bytes)?;
+            }
+            BrokerScriptAction::Requests(requests) => {
+                let mut bytes = Vec::new();
+                for request in &requests {
+                    self.trace("request", format!("{request:?}"));
+                    bytes.extend_from_slice(&request.encode());
+                }
+                self.enqueue_broker_bytes(&bytes)?;
+            }
+            BrokerScriptAction::RawBytes(bytes) => {
+                self.trace("raw_bytes", format!("{}bytes", bytes.len()));
+                self.enqueue_broker_bytes(&bytes)?;
+            }
+            BrokerScriptAction::ControlBytes(bytes) => {
+                self.trace("control_enqueue", format!("{}bytes", bytes.len()));
+                self.stdin_inbox.extend(bytes);
+                self.schedule_stdin_readable()?;
+            }
+            BrokerScriptAction::WorkerExit(status) => {
+                if !self.core.worker_is_exited() && self.worker_exit_wake.is_none() {
+                    let now_ns = self.now_ns();
+                    let wake_id =
+                        self.schedule_at(BROKER_ACTOR_WORKER, now_ns, BrokerSimEvent::WorkerExit(status))?;
+                    self.worker_exit_wake = Some(wake_id);
+                }
+            }
+            BrokerScriptAction::Signal(signal) => {
+                self.trace("signal", signal.name());
+                let now_ns = self.now_ns();
+                self.apply_core(BrokerOwnerEvent::Signal(signal), now_ns)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_broker_readable(&mut self) -> Result<(), SupervisorOracleError> {
+        self.broker_readable_scheduled = false;
+        if self.broker_inbox.is_empty() {
+            return Ok(());
+        }
+        let capacity = self.frame_reader.remaining_capacity();
+        if capacity == 0 {
+            return Ok(());
+        }
+        let take = capacity.min(self.broker_inbox.len());
+        let bytes: Vec<u8> = self.broker_inbox.drain(..take).collect();
+        self.trace(
+            "broker_read",
+            format!("{}bytes:{}", bytes.len(), broker_hex(&bytes)),
+        );
+        if let Some(frame) = self.frame_reader.push(&bytes) {
+            self.trace("broker_frame", broker_hex(&frame));
+            self.handle_broker_frame(frame)?;
+        }
+        if !self.broker_inbox.is_empty() {
+            self.schedule_broker_readable()?;
+        }
+        Ok(())
+    }
+
+    fn handle_broker_frame(
+        &mut self,
+        frame: [u8; supervisor_core::BROKER_REQUEST_BYTES],
+    ) -> Result<(), SupervisorOracleError> {
+        let now_ns = self.now_ns();
+        self.apply_core(BrokerOwnerEvent::BrokerFrame(frame), now_ns)
+    }
+
+    fn handle_stdin_readable(&mut self) -> Result<(), SupervisorOracleError> {
+        self.stdin_readable_scheduled = false;
+        let Some(plan) = self.core.control_read_plan().map_err(broker_error)? else {
+            return Ok(());
+        };
+        let take = plan.max_bytes.min(self.stdin_inbox.len());
+        if take == 0 {
+            return Ok(());
+        }
+        let bytes: Vec<u8> = self.stdin_inbox.drain(..take).collect();
+        self.trace("stdin_read", format!("{}bytes", bytes.len()));
+        let now_ns = self.now_ns();
+        self.apply_core(
+            BrokerOwnerEvent::ControlBytes {
+                bytes: &bytes,
+                plan,
+            },
+            now_ns,
+        )?;
+        if !self.stdin_inbox.is_empty() {
+            self.schedule_stdin_readable()?;
+        }
+        Ok(())
+    }
+
+    fn handle_viewer_spawn(&mut self) -> Result<(), SupervisorOracleError> {
+        let now_ns = self.now_ns();
+        let seed_offset = u16::try_from(self.spec.seed.value() % 1000).unwrap_or(0);
+        let spawn_index = u16::try_from(self.viewer_spawn_count).unwrap_or(0);
+        let port = 40_000_u16
+            .wrapping_add(seed_offset)
+            .wrapping_add(spawn_index);
+        let pid = Pid(300_u32.saturating_add(self.viewer_spawn_count));
+        self.trace("viewer_spawn", format!("pid={pid}:port={port}"));
+        let effects = self
+            .core
+            .apply(
+                BrokerOwnerEvent::ViewerSpawned { pid, port },
+                now_ns,
+                |_| false,
+            )
+            .map_err(broker_error)?;
+        self.viewer_os_present = true;
+        self.viewer_spawn_count = self.viewer_spawn_count.saturating_add(1);
+        self.apply_effects(effects)
+    }
+
+    fn handle_viewer_exit(&mut self, status: ProcessExit) -> Result<(), SupervisorOracleError> {
+        if self.core.viewer_is_exited() {
+            return Ok(());
+        }
+        let now_ns = self.now_ns();
+        self.trace("viewer_exit", status.to_string());
+        let effects = self
+            .core
+            .apply(
+                BrokerOwnerEvent::Reap {
+                    worker_exit: None,
+                    viewer_exit: Some(status),
+                },
+                now_ns,
+                |_| false,
+            )
+            .map_err(broker_error)?;
+        self.apply_effects(effects)
+    }
+
+    fn handle_worker_exit(&mut self, status: ProcessExit) -> Result<(), SupervisorOracleError> {
+        if self.core.worker_is_exited() {
+            return Ok(());
+        }
+        let now_ns = self.now_ns();
+        self.trace("worker_exit", status.to_string());
+        let effects = self
+            .core
+            .apply(
+                BrokerOwnerEvent::Reap {
+                    worker_exit: Some(status),
+                    viewer_exit: None,
+                },
+                now_ns,
+                |_| false,
+            )
+            .map_err(broker_error)?;
+        self.apply_effects(effects)
+    }
+
+    fn handle_deadline(&mut self) -> Result<(), SupervisorOracleError> {
+        let now_ns = self.now_ns();
+        self.trace("deadline", "tick");
+        self.apply_core(BrokerOwnerEvent::Deadlines, now_ns)
+    }
+
+    fn next_wake_deadline_ns(&self) -> Option<u64> {
+        self.kernel
+            .next_deadline()
+            .map(|deadline| deadline.nanoseconds())
+    }
+
+    fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn step_one(&mut self) -> Result<bool, SupervisorOracleError> {
+        if self.complete {
+            return Ok(false);
+        }
+        let wake = match self.kernel.pop_next() {
+            Ok(Some(wake)) => wake,
+            Ok(None) => return Ok(false),
+            Err(error) => return Err(SupervisorOracleError::BrokerKernel(error)),
+        };
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > BROKER_MAX_STEPS {
+            self.trace("step_limit", "exceeded");
+            return Ok(false);
+        }
+        let wake_id = wake.id();
+        let event = *wake.payload();
+        self.trace("event", broker_event_name(event));
+        match event {
+            BrokerSimEvent::Script(index) => self.handle_script(index)?,
+            BrokerSimEvent::BrokerReadable => self.handle_broker_readable()?,
+            BrokerSimEvent::StdinReadable => self.handle_stdin_readable()?,
+            BrokerSimEvent::ViewerSpawn => self.handle_viewer_spawn()?,
+            BrokerSimEvent::ViewerExit(status) => {
+                if self.viewer_exit_wake == Some(wake_id) {
+                    self.viewer_exit_wake = None;
+                }
+                self.handle_viewer_exit(status)?;
+            }
+            BrokerSimEvent::WorkerExit(status) => {
+                if self.worker_exit_wake == Some(wake_id) {
+                    self.worker_exit_wake = None;
+                }
+                self.handle_worker_exit(status)?;
+            }
+            BrokerSimEvent::Deadline => {
+                if self
+                    .deadline_wake
+                    .is_some_and(|(_, scheduled)| scheduled == wake_id)
+                {
+                    self.deadline_wake = None;
+                }
+                self.handle_deadline()?;
+            }
+        }
+        if !self.complete {
+            self.after_transition()?;
+        }
+        Ok(true)
+    }
+
+    fn finish(self) -> SupervisorReport {
+        let outcome = match self.completion.map(|completion| completion.exit) {
+            Some(BrokerExit::Success) => SupervisorOutcome::Completed,
+            Some(BrokerExit::Failure) => SupervisorOutcome::ControlFailed,
+            Some(BrokerExit::Forced) => SupervisorOutcome::Escalated,
+            None => SupervisorOutcome::Crashed,
+        };
+        let trace_bytes = self.trace.join("\n").into_bytes();
+        let trace_hash = hash_hex(&trace_bytes);
+        let mut output = Vec::new();
+        output.extend_from_slice(outcome.name().as_bytes());
+        output.push(b'\n');
+        output.extend_from_slice(&trace_bytes);
+        let output_hash = hash_hex(&output);
+        let terminal_stage = if outcome == SupervisorOutcome::Escalated {
+            CleanupStage::TimedOut
+        } else {
+            CleanupStage::Complete
+        };
+        let cleanup_stages = vec![CleanupStage::Idle, terminal_stage];
+        let virtual_time_ns = self.completed_at_ns.unwrap_or_else(|| self.now_ns());
+        let process_reaped = 1_usize.saturating_add(self.viewer_spawn_count as usize);
+        SupervisorReport {
+            seed: self.spec.seed,
+            fault: self.spec.fault,
+            outcome,
+            trace: self.trace,
+            trace_hash,
+            output_hash,
+            commands: Vec::new(),
+            cleanup_stages,
+            cleanup_effects: self.cleanup_effects,
+            cleanup_escalations: self.escalations,
+            virtual_time_ns,
+            steps: self.steps,
+            protocol_failures: self.protocol_failures,
+            stale_rejections: 0,
+            duplicate_rejections: 0,
+            wake_signals: 0,
+            wake_takes: 0,
+            notifications: 0,
+            stdout_peak_bytes: 0,
+            stdout_rejected_bytes: 0,
+            stderr_bytes: 0,
+            stderr_dropped: 0,
+            process_reaped,
+            poisoned: false,
+            slow_consumer_latched: false,
+            session_errors: Vec::new(),
+        }
+    }
+}
+
+fn broker_event_name(event: BrokerSimEvent) -> &'static str {
+    match event {
+        BrokerSimEvent::Script(_) => "script",
+        BrokerSimEvent::BrokerReadable => "broker_readable",
+        BrokerSimEvent::StdinReadable => "stdin_readable",
+        BrokerSimEvent::ViewerSpawn => "viewer_spawn",
+        BrokerSimEvent::ViewerExit(_) => "viewer_exit",
+        BrokerSimEvent::WorkerExit(_) => "worker_exit",
+        BrokerSimEvent::Deadline => "deadline",
     }
 }
 
@@ -1878,6 +2942,283 @@ mod tests {
         let reaped_all = table.reap_all_exited().unwrap();
         assert_eq!(reaped_all.len(), 1);
         assert!(table.unreaped_pids().is_empty());
+    }
+
+    fn broker_trace_time(report: &SupervisorReport, needle: &str) -> u64 {
+        report
+            .trace
+            .iter()
+            .find_map(|entry| {
+                if entry.contains(needle) {
+                    entry
+                        .split('|')
+                        .next()
+                        .and_then(|raw| raw.parse::<u64>().ok())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| panic!("missing broker trace {needle}: {:?}", report.trace))
+    }
+
+    fn broker_effect_count(report: &SupervisorReport, expected: &str) -> usize {
+        report
+            .cleanup_effects
+            .iter()
+            .filter(|effect| effect.as_str() == expected)
+            .count()
+    }
+
+    #[test]
+    fn cleanup_broker_fault_matrix_replays_exact_hashes_and_bounds() {
+        let cases = [
+            (SupervisorFault::CleanupBrokerGraceful, SupervisorOutcome::Completed, 0_u32),
+            (SupervisorFault::CleanupBrokerForced, SupervisorOutcome::Escalated, 1),
+            (SupervisorFault::CleanupBrokerWatchdog, SupervisorOutcome::Escalated, 2),
+            (SupervisorFault::CleanupBrokerControlStall, SupervisorOutcome::Escalated, 2),
+            (
+                SupervisorFault::CleanupBrokerRepeatedDeadline,
+                SupervisorOutcome::Escalated,
+                2,
+            ),
+        ];
+        for (fault, expected_outcome, expected_escalations) in cases {
+            let mut hashes = std::collections::BTreeSet::new();
+            for seed in 1..=4 {
+                let spec = SupervisorSpec::new(seed, fault);
+                let first = run_cleanup_broker_simulation(&spec).unwrap();
+                let second = run_cleanup_broker_simulation(&spec).unwrap();
+                assert_eq!(first.trace_hash, second.trace_hash, "{fault:?} seed {seed}");
+                assert_eq!(
+                    first.output_hash, second.output_hash,
+                    "{fault:?} seed {seed}"
+                );
+                assert_eq!(first.trace, second.trace);
+                assert_eq!(first.cleanup_effects, second.cleanup_effects);
+                assert_eq!(first.outcome, expected_outcome, "{fault:?} seed {seed}");
+                assert_eq!(
+                    first.cleanup_escalations, expected_escalations,
+                    "{fault:?} seed {seed}"
+                );
+                assert!(first.steps > 0 && first.steps <= BROKER_MAX_STEPS);
+                assert!(first.trace.len() <= TRACE_LIMIT);
+                assert!(first.virtual_time_ns > 0 && first.virtual_time_ns <= 10_000_000_000);
+                assert!(
+                    first
+                        .cleanup_effects
+                        .iter()
+                        .any(|effect| effect == "reply:begin_cleanup:accepted"),
+                    "{fault:?} seed {seed}"
+                );
+                assert!(
+                    first
+                        .trace
+                        .iter()
+                        .any(|entry| entry.contains("|completion|exit=")),
+                    "{fault:?} seed {seed}"
+                );
+                first.verify().unwrap();
+                hashes.insert(first.trace_hash.clone());
+            }
+            assert!(hashes.len() > 1, "{fault:?} produced one trace hash across seeds");
+        }
+    }
+
+    #[test]
+    fn cleanup_broker_graceful_tokens_duplicate_rejection_and_partial_frames() {
+        let report = run_cleanup_broker_simulation(&SupervisorSpec::new(
+            9,
+            SupervisorFault::CleanupBrokerGraceful,
+        ))
+        .unwrap();
+        assert_eq!(report.outcome, SupervisorOutcome::Completed);
+        assert_eq!(report.cleanup_escalations, 0);
+        assert_eq!(report.protocol_failures, 1);
+        assert_eq!(report.process_reaped, 3);
+        assert!(report.virtual_time_ns >= 200_000_000);
+        assert!(report.virtual_time_ns < 1_000_000_000);
+        let started_one = report
+            .cleanup_effects
+            .iter()
+            .find(|effect| effect.starts_with("reply:start_viewer:started:token=1:port="))
+            .unwrap();
+        let started_two = report
+            .cleanup_effects
+            .iter()
+            .find(|effect| effect.starts_with("reply:start_viewer:started:token=2:port="))
+            .unwrap();
+        assert!(!started_one.ends_with("port=0"));
+        assert!(!started_two.ends_with("port=0"));
+        assert_ne!(started_one, started_two);
+        assert_eq!(broker_effect_count(&report, "reply:start_viewer:rejected"), 3);
+        assert_eq!(broker_effect_count(&report, "reply:viewer_status:running"), 2);
+        assert_eq!(broker_effect_count(&report, "reply:viewer_status:exited"), 1);
+        assert_eq!(broker_effect_count(&report, "reply:viewer_status:rejected"), 4);
+        assert_eq!(broker_effect_count(&report, "reply:stop_viewer:stopped"), 3);
+        assert_eq!(broker_effect_count(&report, "reply:stop_viewer:rejected"), 2);
+        assert_eq!(broker_effect_count(&report, "reply:begin_cleanup:accepted"), 2);
+        assert_eq!(broker_effect_count(&report, "signal_viewer:SIGINT"), 2);
+        assert_eq!(broker_effect_count(&report, "kill_viewer"), 0);
+        assert_eq!(broker_effect_count(&report, "kill_worker"), 0);
+        assert!(report.cleanup_effects.contains(&"diagnostic:unknown cleanup broker operation: 17".to_owned()));
+        assert!(report.cleanup_effects.contains(&"diagnostic:owned viewer reaped; pid=300; forced=false".to_owned()));
+        assert!(report.cleanup_effects.contains(&"diagnostic:owned viewer reaped; pid=301; forced=false".to_owned()));
+        assert!(report.trace.iter().any(|entry| entry.contains("|broker_read|7bytes:")));
+        assert!(report.trace.iter().any(|entry| entry.contains("|broker_read|9bytes:")));
+        assert!(report.trace.iter().any(|entry| entry.contains("|broker_frame|")));
+        report.verify().unwrap();
+    }
+
+    #[test]
+    fn cleanup_broker_forced_ignored_interrupt_and_out_of_order_stop_rejection() {
+        let report = run_cleanup_broker_simulation(&SupervisorSpec::new(
+            3,
+            SupervisorFault::CleanupBrokerForced,
+        ))
+        .unwrap();
+        assert_eq!(report.outcome, SupervisorOutcome::Escalated);
+        assert_eq!(report.cleanup_escalations, 1);
+        assert_eq!(broker_effect_count(&report, "viewer_interrupt_ignored"), 0);
+        assert!(
+            report
+                .trace
+                .iter()
+                .any(|entry| entry.contains("|viewer_interrupt_ignored|"))
+        );
+        assert_eq!(broker_effect_count(&report, "kill_viewer"), 1);
+        assert_eq!(broker_effect_count(&report, "kill_worker"), 0);
+        assert_eq!(broker_effect_count(&report, "reply:stop_viewer:rejected"), 3);
+        assert_eq!(broker_effect_count(&report, "reply:viewer_status:running"), 2);
+        assert_eq!(broker_effect_count(&report, "reply:viewer_status:exited"), 1);
+        assert_eq!(broker_effect_count(&report, "reply:start_viewer:rejected"), 3);
+        assert_eq!(broker_effect_count(&report, "reply:begin_cleanup:accepted"), 1);
+        assert!(report.cleanup_effects.contains(&"diagnostic:owned viewer reaped; pid=300; forced=true".to_owned()));
+        let running_index = report
+            .cleanup_effects
+            .iter()
+            .position(|effect| effect == "reply:viewer_status:running")
+            .unwrap();
+        let stop_rejected_index = report
+            .cleanup_effects
+            .iter()
+            .position(|effect| effect == "reply:stop_viewer:rejected")
+            .unwrap();
+        assert!(running_index < stop_rejected_index);
+        let kill_time = broker_trace_time(&report, "|kill_viewer|");
+        let worker_exit_time = broker_trace_time(&report, "|worker_exit|");
+        assert!(kill_time < worker_exit_time);
+        assert!(!report
+            .cleanup_effects
+            .iter()
+            .any(|effect| effect.contains("cleanup deadline exceeded")));
+        assert!(report.virtual_time_ns >= 620_000_000);
+        assert!(report.virtual_time_ns < 1_000_000_000);
+        report.verify().unwrap();
+    }
+
+    #[test]
+    fn cleanup_broker_watchdog_escalates_before_deadline() {
+        let report = run_cleanup_broker_simulation(&SupervisorSpec::new(
+            7,
+            SupervisorFault::CleanupBrokerWatchdog,
+        ))
+        .unwrap();
+        assert_eq!(report.outcome, SupervisorOutcome::Escalated);
+        assert_eq!(report.cleanup_escalations, 2);
+        assert!(
+            report
+                .cleanup_effects
+                .iter()
+                .any(|effect| effect.starts_with("diagnostic:watchdog requested cleanup escalation"))
+        );
+        assert!(!report
+            .cleanup_effects
+            .iter()
+            .any(|effect| effect.contains("cleanup deadline exceeded")));
+        assert_eq!(broker_effect_count(&report, "kill_viewer"), 1);
+        assert_eq!(broker_effect_count(&report, "kill_worker"), 1);
+        assert_eq!(broker_effect_count(&report, "reply:stop_viewer:rejected"), 1);
+        assert!(
+            report
+                .cleanup_effects
+                .contains(&"diagnostic:owned viewer reaped; pid=300; forced=true".to_owned())
+        );
+        let signal_time = broker_trace_time(&report, "|signal|SIGUSR1");
+        assert!(signal_time >= 120_000_000);
+        assert!(report.virtual_time_ns < 250_000_000);
+        report.verify().unwrap();
+    }
+
+    #[test]
+    fn cleanup_broker_control_stall_triggers_cleanup_deadline_paths() {
+        let report = run_cleanup_broker_simulation(&SupervisorSpec::new(
+            5,
+            SupervisorFault::CleanupBrokerControlStall,
+        ))
+        .unwrap();
+        assert_eq!(report.outcome, SupervisorOutcome::Escalated);
+        assert_eq!(report.cleanup_escalations, 2);
+        assert_eq!(broker_effect_count(&report, "signal_worker:SIGINT"), 1);
+        assert_eq!(broker_effect_count(&report, "signal_viewer:SIGINT"), 1);
+        assert_eq!(broker_effect_count(&report, "kill_viewer"), 1);
+        assert_eq!(broker_effect_count(&report, "kill_worker"), 1);
+        assert_eq!(broker_effect_count(&report, "reply:begin_cleanup:accepted"), 1);
+        assert_eq!(broker_effect_count(&report, "reply:viewer_status:running"), 1);
+        assert_eq!(broker_effect_count(&report, "reply:start_viewer:rejected"), 1);
+        let stall_time = broker_trace_time(&report, "|diagnostic|capture control delivery stalled");
+        let viewer_interrupt_time = broker_trace_time(&report, "|signal_viewer|SIGINT");
+        let viewer_kill_time = broker_trace_time(&report, "|kill_viewer|");
+        let deadline_time = broker_trace_time(&report, "|diagnostic|cleanup deadline exceeded");
+        let worker_kill_time = broker_trace_time(&report, "|kill_worker|");
+        assert_eq!(viewer_interrupt_time.saturating_sub(stall_time), 2_500_000_000);
+        assert_eq!(viewer_kill_time.saturating_sub(stall_time), 3_000_000_000);
+        assert_eq!(deadline_time.saturating_sub(stall_time), 4_000_000_000);
+        assert_eq!(worker_kill_time, deadline_time);
+        assert!(report.virtual_time_ns >= deadline_time);
+        assert!(report.virtual_time_ns < deadline_time + 100_000_000);
+        report.verify().unwrap();
+    }
+
+    #[test]
+    fn cleanup_broker_repeated_cleanup_preserves_first_deadline() {
+        let report = run_cleanup_broker_simulation(&SupervisorSpec::new(
+            11,
+            SupervisorFault::CleanupBrokerRepeatedDeadline,
+        ))
+        .unwrap();
+        assert_eq!(report.outcome, SupervisorOutcome::Escalated);
+        assert_eq!(report.cleanup_escalations, 2);
+        assert_eq!(broker_effect_count(&report, "reply:begin_cleanup:accepted"), 3);
+        assert_eq!(broker_effect_count(&report, "signal_viewer:SIGINT"), 1);
+        assert_eq!(broker_effect_count(&report, "kill_viewer"), 1);
+        assert_eq!(broker_effect_count(&report, "kill_worker"), 1);
+        assert_eq!(broker_effect_count(&report, "reply:viewer_status:exited"), 1);
+        assert_eq!(broker_effect_count(&report, "reply:viewer_status:rejected"), 1);
+        assert_eq!(broker_effect_count(&report, "reply:stop_viewer:rejected"), 2);
+        assert!(
+            report
+                .cleanup_effects
+                .contains(&"diagnostic:owned viewer reaped; pid=300; forced=true".to_owned())
+        );
+        let first_cleanup_time = broker_trace_time(&report, "|reply|begin_cleanup:accepted");
+        let viewer_interrupt_time = broker_trace_time(&report, "|signal_viewer|SIGINT");
+        let viewer_kill_time = broker_trace_time(&report, "|kill_viewer|");
+        let worker_kill_time = broker_trace_time(&report, "|kill_worker|");
+        assert_eq!(
+            viewer_interrupt_time.saturating_sub(first_cleanup_time),
+            2_500_000_000
+        );
+        assert_eq!(
+            viewer_kill_time.saturating_sub(first_cleanup_time),
+            3_000_000_000
+        );
+        assert_eq!(
+            worker_kill_time.saturating_sub(first_cleanup_time),
+            4_000_000_000
+        );
+        assert!(report.virtual_time_ns >= worker_kill_time);
+        assert!(report.virtual_time_ns < first_cleanup_time + 4_100_000_000);
+        report.verify().unwrap();
     }
 
     #[test]

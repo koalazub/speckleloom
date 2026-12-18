@@ -19,7 +19,7 @@ use crate::storage::{
     validate_mcap_path, validate_raw_path, validate_replay_index_path, validate_rrd_path,
     write_replay_index, write_rrd_artifact,
 };
-use crate::supervisor::{SupervisorFault, SupervisorMachine, SupervisorReport, SupervisorSpec};
+use crate::supervisor::{SupervisorFault, SupervisorReport, SupervisorRuntime, SupervisorSpec};
 use crate::trace::{
     RequestRejection, ResponseRejection, StorageTraceEvent, StorageTraceOutcome, StorageTracePhase,
     SupervisorTraceEvent, TraceEventKind,
@@ -454,7 +454,7 @@ const SUPERVISOR_SCENARIO_ACTOR: ActorId = ActorId::new(601);
 
 pub(crate) struct SupervisorProcessSimulation {
     seed: SimSeed,
-    machine: Option<SupervisorMachine>,
+    machine: Option<SupervisorRuntime>,
     pending_wake: Option<WakeId>,
     report: Option<SupervisorReport>,
     faults_applied: u64,
@@ -477,7 +477,7 @@ impl SupervisorProcessSimulation {
         let deadline = self
             .machine
             .as_ref()
-            .and_then(SupervisorMachine::next_wake_deadline_ns);
+            .and_then(|machine| machine.next_wake_deadline_ns());
         let Some(deadline_ns) = deadline else {
             return self.finish_machine(context);
         };
@@ -591,7 +591,7 @@ impl Simulation for SupervisorProcessSimulation {
             None => SupervisorFault::Baseline,
         };
         let spec = SupervisorSpec::new(self.seed.value(), fault);
-        let machine = match SupervisorMachine::prepare(spec) {
+        let machine = match SupervisorRuntime::prepare(spec) {
             Ok(machine) => machine,
             Err(error) => return Err(SimulationError::SupervisorOracle { error }),
         };

@@ -314,6 +314,12 @@ fn seed_corpus_fault_plans_replay_identically_across_scenarios_and_seeds() {
             },
         ),
         (
+            ScenarioId::SupervisorProcess,
+            FaultSpec::Supervisor {
+                fault: SupervisorFault::CleanupBrokerForced,
+            },
+        ),
+        (
             ScenarioId::StorageLifecycle,
             FaultSpec::Storage {
                 ordinal: StorageFault::ShortWrite.ordinal(),

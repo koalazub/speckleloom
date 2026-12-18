@@ -8,8 +8,12 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader},
     path::PathBuf,
+    process::ExitStatus,
     sync::mpsc,
     thread,
+};
+use supervisor_core::{
+    BrokerCodecError, BrokerReplyError, BrokerWire, CleanupPhase, PendingControl, ViewerToken,
 };
 
 const SHUTDOWN: [u8; 12] = [8, 0, 0, 0, 80, 67, 65, 80, 1, 0, 0, 0];
@@ -442,32 +446,30 @@ fn stalled_control_delivery_starts_cleanup_without_the_ui_watchdog() {
 
 #[test]
 fn cleanup_deadline_starts_once_and_failure_preserves_it() {
-    let start = Instant::now();
     let mut phase = CleanupPhase::Running;
     assert_eq!(phase.started_at(), None);
     assert!(!phase.failed());
-    phase.stop(start);
-    assert_eq!(phase.started_at(), Some(start));
-    phase.stop(start + Duration::from_secs(1));
-    assert_eq!(phase.started_at(), Some(start));
+    phase.stop(0);
+    assert_eq!(phase.started_at(), Some(0));
+    phase.stop(1_000_000_000);
+    assert_eq!(phase.started_at(), Some(0));
     phase.fail();
     assert!(phase.failed());
-    assert_eq!(phase.started_at(), Some(start));
-    phase.stop(start + Duration::from_secs(2));
+    assert_eq!(phase.started_at(), Some(0));
+    phase.stop(2_000_000_000);
     assert!(phase.failed());
-    assert_eq!(phase.started_at(), Some(start));
+    assert_eq!(phase.started_at(), Some(0));
 }
 
 #[test]
 fn forced_cleanup_without_shutdown_keeps_its_failure_when_a_stop_arrives() {
-    let start = Instant::now();
     let mut phase = CleanupPhase::Running;
     phase.fail();
     assert!(phase.failed());
     assert_eq!(phase.started_at(), None);
-    phase.stop(start);
+    phase.stop(0);
     assert!(phase.failed());
-    assert_eq!(phase.started_at(), Some(start));
+    assert_eq!(phase.started_at(), Some(0));
 }
 
 #[test]
@@ -522,11 +524,8 @@ fn broker_request_and_reply_codecs_round_trip_exhaustively() {
 
 #[test]
 fn pending_control_owns_its_bytes_offset_and_deadline_together() {
-    let mut pending = PendingControl {
-        bytes: b"packet".to_vec(),
-        offset: 0,
-        deadline: Instant::now(),
-    };
+    let mut pending = PendingControl::new(b"packet".to_vec(), 100, 25);
+    assert_eq!(pending.deadline_ns(), 125);
     assert_eq!(pending.remaining(), b"packet");
     assert!(!pending.advance(3));
     assert_eq!(pending.remaining(), b"ket");

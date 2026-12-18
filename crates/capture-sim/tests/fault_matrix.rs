@@ -459,6 +459,47 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
             let output = String::from_utf8(first.output.clone()).unwrap();
             assert_eq!(field(&output, "faults_applied"), "1", "{case}: {output}");
             assert!(output.contains(&format!("fault={}", fault.name())));
+            if fault.is_cleanup_broker() {
+                let effects = field(&output, "cleanup_effects");
+                assert!(
+                    effects.contains("reply:begin_cleanup:accepted"),
+                    "{case}: {output}"
+                );
+                match fault {
+                    SupervisorFault::CleanupBrokerForced => {
+                        assert!(effects.contains("reply:stop_viewer:rejected"), "{case}");
+                        assert!(!effects.contains("cleanup deadline exceeded"), "{case}");
+                    }
+                    SupervisorFault::CleanupBrokerWatchdog => {
+                        assert!(
+                            effects.contains("diagnostic:watchdog requested cleanup escalation"),
+                            "{case}"
+                        );
+                        assert!(!effects.contains("cleanup deadline exceeded"), "{case}");
+                    }
+                    SupervisorFault::CleanupBrokerControlStall => {
+                        assert!(
+                            effects.contains(
+                                "diagnostic:capture control delivery stalled; cleanup requested"
+                            ),
+                            "{case}"
+                        );
+                        assert!(effects.contains("diagnostic:cleanup deadline exceeded"), "{case}");
+                    }
+                    SupervisorFault::CleanupBrokerRepeatedDeadline => {
+                        assert!(effects.contains("signal_viewer:SIGINT"), "{case}");
+                        assert!(effects.contains("kill_viewer"), "{case}");
+                        assert!(effects.contains("kill_worker"), "{case}");
+                    }
+                    SupervisorFault::CleanupBrokerGraceful => {
+                        assert!(effects.contains("reply:start_viewer:started:token=1:"), "{case}");
+                        assert!(effects.contains("reply:start_viewer:rejected"), "{case}");
+                        assert!(effects.contains("reply:viewer_status:rejected"), "{case}");
+                        assert!(effects.contains("reply:stop_viewer:rejected"), "{case}");
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     assert_eq!(supervisor_faults.len(), SupervisorFault::ALL.len());
