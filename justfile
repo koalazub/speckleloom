@@ -120,7 +120,7 @@ rune-lock:
 rune-nix-check:
     nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.rune-pin' 'path:{{justfile_directory()}}#checks.aarch64-darwin.rune-smoke'
 
-check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus sim-sweep rune-pin-check
+check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus (sim-sweep "16") rune-pin-check
 
 style-guardrail: (rust-test-target "prophesee-gpui" "style_guardrail")
 

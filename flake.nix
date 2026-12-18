@@ -30,6 +30,13 @@
       lib = pkgs.lib;
       binaryUuid = "50524341-5050-4341-5050-434150545552";
       nextest = pkgs.cargo-nextest;
+      checkJjStub = pkgs.writeShellScriptBin "jj" ''
+        if [ "$1" = "diff" ]; then
+          exit 0
+        fi
+        echo "jj history is unavailable in the Nix check sandbox" >&2
+        exit 1
+      '';
       source = lib.cleanSourceWith {
         src = lib.cleanSource self.outPath;
         filter =
@@ -236,13 +243,17 @@
           PROPHESEE_RERUN_APP = "${rerunApplication}/Rerun.app";
           nativeCheckInputs = [
             nextest
+            pkgs.ast-grep
             pkgs.just
+            pkgs.nix
+            pkgs.nixfmt
             pkgs.nushell
             rustToolchain
           ];
           checkPhase = ''
             runHook preCheck
             just test
+            PATH="${checkJjStub}/bin:$PATH" just check-fast
             runHook postCheck
           '';
         }
