@@ -975,7 +975,7 @@ fn recording_failure_publish_error_latches_visible_output_failure() {
             );
             assert_eq!(category.as_str(), "recording_submit");
             assert_eq!(message, "submission rejected");
-            assert!(reason.contains("closed"), "{reason}");
+            assert!(reason.to_string().contains("closed"), "{reason}");
         }
         other => panic!("unexpected output failure {other:?}"),
     }

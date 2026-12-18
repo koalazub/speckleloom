@@ -1131,7 +1131,7 @@ fn asynchronous_last_batch_failure_wakes_the_bridge_without_another_command() {
 
 #[test]
 fn output_error_unwinds_through_worker_cleanup_and_finalizes_an_incomplete_record() {
-    fn saturated_output(workers: CaptureWorkers, bus: &OutputBus) -> Result<(), String> {
+    fn saturated_output(workers: CaptureWorkers, bus: &OutputBus) -> Result<(), OutputError> {
         let _workers = workers;
         bus.publish_critical(vec![0])?;
         Ok(())
@@ -1176,11 +1176,9 @@ fn output_error_unwinds_through_worker_cleanup_and_finalizes_an_incomplete_recor
         preview: Some(preview),
         recording: Some(recording),
     };
-    assert!(
-        saturated_output(workers, &bus)
-            .unwrap_err()
-            .contains("queue is full")
-    );
+    let error = saturated_output(workers, &bus)
+        .expect_err("saturated output must reject the critical packet");
+    assert!(error.to_string().contains("queue is full"));
     assert!(preview_finished.load(Ordering::Acquire));
     let recording = stats.lock().unwrap().recording.clone();
     assert_eq!(recording.phase(), wire::RecordingPhase::Failed);

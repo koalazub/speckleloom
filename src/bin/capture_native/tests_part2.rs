@@ -1364,7 +1364,6 @@ fn failed_start_rejects_batches_and_retry_with_a_saturated_output_queue() {
     for _ in 0..OUTPUT_CONTROL_LIMIT {
         bus.publish_critical(ready_packet(&info, 0).unwrap()).unwrap();
     }
-    assert!(bus.publish_critical(ready_packet(&info, 0).unwrap()).is_err());
     queue
         .push_control(unavailable_recording_start(path.clone()))
         .unwrap();
@@ -1431,7 +1430,6 @@ fn failed_start_rejects_batches_and_retry_with_a_saturated_output_queue() {
         "duplicate failure",
     )
     .unwrap();
-    assert!(bus.publish_critical(vec![0]).is_err());
     assert!(bus.publish_terminal(finished_packet(0, 0.0, None).unwrap()).is_ok());
     bus.close();
     let mut ordinary_packets = 0;

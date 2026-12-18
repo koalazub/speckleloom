@@ -481,7 +481,7 @@ fn pending_configuration_failure_publish_latches_visible_output_failure() {
                 crate::diagnostic_category::DiagnosticCategory::ConfigurationState
             );
             assert!(message.contains("configuration submission"), "{message}");
-            assert!(reason.contains("closed"), "{reason}");
+            assert!(reason.to_string().contains("closed"), "{reason}");
         }
         other => panic!("unexpected output failure {other:?}"),
     }

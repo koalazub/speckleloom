@@ -61,15 +61,15 @@ fn diagnostics_counters_render_published_coalesced_and_forced_packets() {
 }
 
 #[test]
-fn diagnostics_coalescer_bounds_repeated_preview_requests() {
-    let start = Instant::now();
+fn diagnostics_coalescer_bounds_repeated_preview_requests() -> Result<(), OutputClockError> {
     let mut coalescer = DiagnosticsCoalescer::default();
+    let start = Instant::now();
     let mut clock = start;
     let mut publications = 0u64;
     for frame in 0..600u64 {
-        coalescer.request(clock, DiagnosticsPriority::Coalesced);
-        while let Some(ticket) = coalescer.take(clock) {
-            coalescer.complete(clock, ticket);
+        coalescer.request(clock, DiagnosticsPriority::Coalesced)?;
+        while let Some(ticket) = coalescer.take(clock)? {
+            coalescer.complete(clock, ticket)?;
             publications += 1;
         }
         clock = start + Duration::from_millis(frame * 8 + 1);
@@ -79,51 +79,55 @@ fn diagnostics_coalescer_bounds_repeated_preview_requests() {
     assert_eq!(counters.requested, 600);
     assert_eq!(counters.published, publications);
     assert!(counters.coalesced > 500);
+    Ok(())
 }
 
 #[test]
-fn forced_diagnostics_bypass_the_minimum_interval() {
-    let start = Instant::now();
+fn forced_diagnostics_bypass_the_minimum_interval() -> Result<(), OutputClockError> {
     let mut coalescer = DiagnosticsCoalescer::default();
-    coalescer.request(start, DiagnosticsPriority::Coalesced);
-    let initial = coalescer.take(start).expect("initial publication");
-    coalescer.complete(start, initial);
+    let start = Instant::now();
+    coalescer.request(start, DiagnosticsPriority::Coalesced)?;
+    let initial = coalescer.take(start)?.expect("initial publication");
+    coalescer.complete(start, initial)?;
     let early = start + Duration::from_millis(10);
-    coalescer.request(early, DiagnosticsPriority::Coalesced);
-    assert!(coalescer.take(early).is_none());
-    coalescer.request(early, DiagnosticsPriority::Forced);
-    let forced = coalescer.take(early).expect("forced publication");
+    coalescer.request(early, DiagnosticsPriority::Coalesced)?;
+    assert!(coalescer.take(early)?.is_none());
+    coalescer.request(early, DiagnosticsPriority::Forced)?;
+    let forced = coalescer.take(early)?.expect("forced publication");
     assert!(forced.forced);
-    coalescer.complete(early, forced);
+    coalescer.complete(early, forced)?;
     let counters = coalescer.counters();
     assert_eq!(counters.published, 2);
     assert_eq!(counters.forced, 1);
     assert_eq!(counters.coalesced, 1);
+    Ok(())
 }
 
 #[test]
-fn request_during_diagnostics_publication_yields_exactly_one_successor() {
-    let start = Instant::now();
+fn request_during_diagnostics_publication_yields_exactly_one_successor(
+) -> Result<(), OutputClockError> {
     let mut coalescer = DiagnosticsCoalescer::default();
-    coalescer.request(start, DiagnosticsPriority::Coalesced);
-    let initial = coalescer.take(start).expect("initial publication");
+    let start = Instant::now();
+    coalescer.request(start, DiagnosticsPriority::Coalesced)?;
+    let initial = coalescer.take(start)?.expect("initial publication");
     let during = start + Duration::from_millis(1);
     for _ in 0..64 {
-        coalescer.request(during, DiagnosticsPriority::Coalesced);
+        coalescer.request(during, DiagnosticsPriority::Coalesced)?;
     }
-    coalescer.complete(during, initial);
-    assert!(coalescer.take(during).is_none());
+    coalescer.complete(during, initial)?;
+    assert!(coalescer.take(during)?.is_none());
     let after_interval = during + DIAGNOSTICS_MIN_INTERVAL;
     let successor = coalescer
-        .take(after_interval)
+        .take(after_interval)?
         .expect("newer request was lost");
     assert!(!successor.forced);
-    coalescer.complete(after_interval, successor);
-    assert!(coalescer.take(after_interval).is_none());
+    coalescer.complete(after_interval, successor)?;
+    assert!(coalescer.take(after_interval)?.is_none());
     let counters = coalescer.counters();
     assert_eq!(counters.requested, 65);
     assert_eq!(counters.published, 2);
     assert_eq!(counters.coalesced, 63);
+    Ok(())
 }
 
 #[test]
