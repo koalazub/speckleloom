@@ -885,7 +885,9 @@ fn every_scenario_default_plan_validates_runs_and_executes_every_oracle()
         let plan = ScenarioPlan::default_for(scenario);
         plan.validate()?;
         assert!(plan.faults.is_empty());
+        assert_eq!(ScenarioId::parse(scenario.name())?, scenario);
         let canonical = plan.canonical_json()?;
+        assert!(canonical.contains(&format!("\"scenario\":\"{}\"", scenario.name())));
         let parsed = ScenarioPlan::from_json_str(&canonical)?;
         assert_eq!(parsed, plan);
         assert_eq!(parsed.config_hash()?, plan.config_hash()?);

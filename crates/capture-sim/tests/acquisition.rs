@@ -665,27 +665,6 @@ fn acquisition_camera_reconciliation_drives_core_actions_deterministically()
 }
 
 #[test]
-fn acquisition_seed_replay_matches_exact_hashes_and_replay_command()
--> Result<(), Box<dyn std::error::Error>> {
-    let plan = ScenarioPlan::default_for(ScenarioId::AcquisitionRecording);
-    for seed in [2_u64, 3, 1024] {
-        let report = assert_deterministic(seed, &plan)?;
-        let plan_json = plan.canonical_json()?;
-        let expected = format!(
-            "capture-sim replay --seed {seed} --plan-json '{}' --expected-trace-hash {} --expected-output-hash {}",
-            plan_json,
-            report.trace.hash.to_hex(),
-            report.output_hash.to_hex()
-        );
-        assert_eq!(report.replay_command, expected);
-        assert_eq!(report.metadata.scenario, ScenarioId::AcquisitionRecording);
-        assert_eq!(report.metadata.seed, SimSeed::new(seed));
-        assert_eq!(report.metadata.config_hash, plan.config_hash()?);
-    }
-    Ok(())
-}
-
-#[test]
 fn supervisor_process_scenario_covers_every_fault_with_deterministic_reports()
 -> Result<(), Box<dyn std::error::Error>> {
     let plan = ScenarioPlan::default_for(ScenarioId::SupervisorProcess);

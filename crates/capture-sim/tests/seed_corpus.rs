@@ -746,13 +746,6 @@ fn invalid_plans_are_rejected_before_execution_with_typed_plan_errors()
             ..
         }))
     ));
-    for &scenario in ScenarioId::ALL {
-        let plan = ScenarioPlan::default_for(scenario);
-        let canonical = plan.canonical_json()?;
-        let parsed = ScenarioPlan::from_json_str(&canonical)?;
-        assert_eq!(parsed, plan);
-        assert_eq!(parsed.config_hash()?, plan.config_hash()?);
-    }
     Ok(())
 }
 

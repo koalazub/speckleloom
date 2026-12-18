@@ -44,10 +44,13 @@ use prophesee_events::replay_index::{
     REPLAY_INDEX_VERSION as PRODUCTION_INDEX_VERSION, ReplayIndexError, RrdOutput, RrdOutputError,
     build_replay_index, inspect_replay_index,
 };
+use support::{check_parity_bytes, check_parity_u64, xor_byte};
 
 mod protocol {
     pub use native_replay::replay_protocol::*;
 }
+
+mod support;
 
 #[allow(dead_code)]
 #[path = "../../../src/replay_clip.rs"]
@@ -112,48 +115,6 @@ impl Drop for TempTree {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct ParityDrift {
-    field: &'static str,
-    detail: String,
-}
-
-fn check_parity_bytes(
-    field: &'static str,
-    simulated: &[u8],
-    real: &[u8],
-) -> Result<(), ParityDrift> {
-    if simulated == real {
-        return Ok(());
-    }
-    let mismatch = match simulated
-        .iter()
-        .zip(real)
-        .position(|(left, right)| left != right)
-    {
-        Some(mismatch) => mismatch,
-        None => simulated.len().min(real.len()),
-    };
-    Err(ParityDrift {
-        field,
-        detail: format!(
-            "byte mismatch at offset {mismatch}: simulated_bytes={} real_bytes={}",
-            simulated.len(),
-            real.len()
-        ),
-    })
-}
-
-fn check_parity_u64(field: &'static str, simulated: u64, real: u64) -> Result<(), ParityDrift> {
-    if simulated == real {
-        return Ok(());
-    }
-    Err(ParityDrift {
-        field,
-        detail: format!("simulated={simulated} real={real}"),
-    })
-}
-
 fn p(input: &str) -> Result<VfsPath, Box<dyn std::error::Error>> {
     Ok(VfsPath::parse(input)?)
 }
@@ -177,14 +138,6 @@ fn vfs_write_durable(
     vfs.flush(handle)?;
     vfs.sync_file(handle)?;
     vfs.close(handle)?;
-    Ok(())
-}
-
-fn xor_byte(bytes: &mut [u8], offset: usize, mask: u8) -> Result<(), Box<dyn std::error::Error>> {
-    let byte = bytes
-        .get_mut(offset)
-        .ok_or_else(|| io::Error::other(format!("byte offset {offset} is absent")))?;
-    *byte ^= mask;
     Ok(())
 }
 
@@ -309,50 +262,6 @@ fn assert_no_partial_entries(directory: &Path) -> Result<(), Box<dyn std::error:
             "unexpected partial entry {name}"
         );
     }
-    Ok(())
-}
-
-#[test]
-fn every_scenario_plan_round_trips_with_stable_config_hash()
--> Result<(), Box<dyn std::error::Error>> {
-    for &scenario in ScenarioId::ALL {
-        let plan = ScenarioPlan::default_for(scenario);
-        plan.validate()?;
-        assert_eq!(ScenarioId::parse(scenario.name())?, scenario);
-        let canonical = plan.canonical_json()?;
-        let parsed = ScenarioPlan::from_json_str(&canonical)?;
-        assert_eq!(parsed, plan);
-        assert_eq!(parsed.config_hash()?, plan.config_hash()?);
-        assert!(canonical.contains(&format!("\"scenario\":\"{}\"", scenario.name())));
-    }
-    Ok(())
-}
-
-#[test]
-fn parity_harness_detects_injected_drift() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = [1_u8, 2, 3, 4];
-    assert_eq!(check_parity_bytes("artifact", &bytes, &bytes), Ok(()));
-    let mut drifted = bytes;
-    xor_byte(&mut drifted, 2, 0x01)?;
-    let error = check_parity_bytes("artifact", &drifted, &bytes)
-        .err()
-        .ok_or_else(|| io::Error::other("drifted artifact must be rejected"))?;
-    assert_eq!(error.field, "artifact");
-    assert!(error.detail.contains("offset 2"));
-    assert!(error.detail.contains("simulated_bytes=4 real_bytes=4"));
-    let prefix = bytes
-        .get(..3)
-        .ok_or_else(|| io::Error::other("artifact prefix is absent"))?;
-    let length_error = check_parity_bytes("artifact", prefix, &bytes)
-        .err()
-        .ok_or_else(|| io::Error::other("truncated artifact must be rejected"))?;
-    assert!(length_error.detail.contains("offset 3"));
-    assert_eq!(check_parity_u64("count", 7, 7), Ok(()));
-    let count_error = check_parity_u64("count", 7, 8)
-        .err()
-        .ok_or_else(|| io::Error::other("mismatched count must be rejected"))?;
-    assert_eq!(count_error.field, "count");
-    assert!(count_error.detail.contains("simulated=7 real=8"));
     Ok(())
 }
 
@@ -598,11 +507,18 @@ fn typed_storage_error_parity_for_missing_and_colliding_paths()
     )
     .err()
     .ok_or_else(|| io::Error::other("existing production destination must be rejected"))?;
-    assert!(matches!(
-        &production_collision,
-        NativeRecordingError::CreateFile { .. }
-    ));
-    assert!(production_collision.to_string().contains("cannot create"));
+    match &production_collision {
+        NativeRecordingError::CreateFile { path, source } => {
+            assert_eq!(path, &real_mcap_path);
+            assert_eq!(source.kind(), io::ErrorKind::AlreadyExists);
+        }
+        other => {
+            return Err(io::Error::other(format!(
+                "expected NativeRecordingError::CreateFile, got {other:?}"
+            ))
+            .into());
+        }
+    }
     assert_eq!(fs::read(&real_mcap_path)?, mcap_bytes);
     assert!(!recording_marker_path(&real_mcap_path).exists());
 
