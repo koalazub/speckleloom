@@ -389,13 +389,20 @@ impl BatchRoutingState {
         let positive_events = events.iter().filter(|event| event.on).count() as u64;
         let negative_events = event_count.saturating_sub(positive_events);
         self.counters.sensor_clock_us = sensor_clock_us;
-        self.counters.first_sensor_clock_us =
-            Some(self.counters.first_sensor_clock_us.unwrap_or(sensor_clock_us));
+        self.counters.first_sensor_clock_us = Some(
+            self.counters
+                .first_sensor_clock_us
+                .unwrap_or(sensor_clock_us),
+        );
         self.counters.total_events = self.counters.total_events.saturating_add(event_count);
-        self.counters.positive_events =
-            self.counters.positive_events.saturating_add(positive_events);
-        self.counters.negative_events =
-            self.counters.negative_events.saturating_add(negative_events);
+        self.counters.positive_events = self
+            .counters
+            .positive_events
+            .saturating_add(positive_events);
+        self.counters.negative_events = self
+            .counters
+            .negative_events
+            .saturating_add(negative_events);
         if let Some(health) = batch.health() {
             self.counters.backlog = u32::try_from(health.backlog_packets).unwrap_or(u32::MAX);
             self.counters.dropped_packets = health.dropped_packets.unwrap_or(0);
@@ -1033,7 +1040,10 @@ impl AcquisitionCore {
         membership: Option<RecordEpoch>,
         now: MonoTime,
     ) -> BatchRouting {
-        let accepted = match self.routing.route(batch.as_ref(), self.preview_settings.paused) {
+        let accepted = match self
+            .routing
+            .route(batch.as_ref(), self.preview_settings.paused)
+        {
             Ok(accepted) => accepted,
             Err(BatchRejection::InvalidBatch { .. }) => {
                 return BatchRouting::RejectedInvalidBatch;
@@ -1122,11 +1132,8 @@ impl AcquisitionCore {
             }
             PiezoBatchRoute::DerivedQueueOverflow { channel_failure } => {
                 if let Some(failure) = channel_failure {
-                    self.channels.latch_failure(
-                        failure.channel,
-                        failure.category,
-                        failure.message,
-                    );
+                    self.channels
+                        .latch_failure(failure.channel, failure.category, failure.message);
                 }
                 PiezoDrainOutcome::DerivedQueueOverflow
             }

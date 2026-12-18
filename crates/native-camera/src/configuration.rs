@@ -24,11 +24,7 @@ fn initial_state_from_configuration(
     sensor.validate()?;
     let application = sensor.to_application_configuration();
     let mut state =
-        native_acquisition::initial_state_from_sensor(&application, generation.max(1), 50, 120)
-            .ok()
-            .ok_or(NativeConfigurationValidationError::UnsupportedClock {
-                clock: wire::ClockValue::Internal,
-            })?;
+        native_acquisition::initial_state_from_sensor(&application, generation.max(1), 50, 120)?;
     state.request_id = request_id.max(1);
     Ok(state)
 }

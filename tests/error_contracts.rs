@@ -9,7 +9,7 @@ use prophesee_events::{
 #[test]
 fn typed_library_errors_preserve_thiserror_source_chains() {
     let configuration = NativeConfigurationValidationError::RateLimiterPeriod;
-    let camera = native_camera::CameraOpenError::Configuration(configuration);
+    let camera = native_camera::CameraOpenError::Configuration(configuration.clone());
     assert_eq!(camera.kind(), CameraOpenErrorKind::OpenFailure);
     let source = Error::source(&camera).expect("camera configuration source");
     assert_eq!(

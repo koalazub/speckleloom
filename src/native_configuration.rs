@@ -31,6 +31,7 @@ pub fn next_session_generation(previous: u64) -> Result<u64, String> {
 
 fn conversion_error(error: NativeConfigurationValidationError) -> ConfigurationError {
     match error {
+        NativeConfigurationValidationError::InitialState(error) => error,
         NativeConfigurationValidationError::BiasRegisterOutOfRange { field, .. } => {
             ConfigurationError::RegisterOutOfRange { field }
         }

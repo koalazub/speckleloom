@@ -3,9 +3,7 @@ use std::{
     thread,
 };
 
-use native_acquisition::{
-    RawSlotState, RecordEpoch, RecordingMembership, RecordingRuntimeCore,
-};
+use native_acquisition::{RawSlotState, RecordEpoch, RecordingMembership, RecordingRuntimeCore};
 use native_camera::{NativeCamera, NativeRawMembership, NativeRawRecordingEpoch};
 
 use super::{
@@ -71,12 +69,14 @@ impl RecordingRuntime {
         self.core.raw_is_finalizing()
     }
 
+    #[cfg(test)]
     pub(super) fn active_raw_epoch(&self) -> Option<NativeRawRecordingEpoch> {
         self.core
             .active_raw_epoch()
             .map(|epoch| NativeRawRecordingEpoch::from_sequence(epoch.sequence()))
     }
 
+    #[cfg(test)]
     pub(super) fn accepts_membership(&self, membership: Option<NativeRawMembership>) -> bool {
         recording_membership(membership).accepted_by(&self.core)
     }

@@ -1,3 +1,5 @@
+use native_stream_types::NativeEvent;
+
 fn captured_routing_batch(batch: &NativeBatch) -> Arc<native_acquisition::CapturedBatch> {
     Arc::new(native_acquisition::CapturedBatch {
         events: batch.events.clone(),

@@ -125,7 +125,12 @@
       ) null cargoLockPackages;
       cargoVendor = rustPlatform.importCargoLock {
         lockFile = rustSource + "/Cargo.lock";
-        allowBuiltinFetchGit = true;
+        outputHashes = {
+          "rune-0.0.1" = "sha256-b6X6ES9Xmj/kmIhI4aqhqPDNqGGYNjm6Xa4R0+eFtbY=";
+          "gpui-0.3.0" = "sha256-X3AGFBE+FmZoFfKQjE34xwS+OHsHeGq7RS21SNpmU8M=";
+          "wasm_thread-0.3.3" = "sha256-+lRLCIk0S6Y5ORYjDKsYYHia2FtoSoh+rWkQh7mnPBE=";
+          "zed-font-kit-0.14.1-zed" = "sha256-KXygi0olNQi5yM8eaJVykNDtbPMDjT+cWPBF8UrtXR4=";
+        };
       };
       runeVendor =
         pkgs.runCommand "prophesee-rune-vendor"

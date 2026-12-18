@@ -96,8 +96,9 @@ fn apply_accepted_batch_stats(
             .rate_window
             .observe_event(event.t_us, event.on);
     }
-    let latest_sensor_clock_us = newest_event_us
-        .map_or(batch.sensor_clock_us, |newest| batch.sensor_clock_us.max(newest));
+    let latest_sensor_clock_us = newest_event_us.map_or(batch.sensor_clock_us, |newest| {
+        batch.sensor_clock_us.max(newest)
+    });
     status
         .acquisition
         .rate_window
@@ -109,7 +110,9 @@ fn apply_accepted_batch_stats(
     acquisition.total_events = counters.total_events;
     acquisition.positive_events = counters.positive_events;
     acquisition.negative_events = counters.negative_events;
-    acquisition.session_events = acquisition.session_events.saturating_add(accepted.event_count);
+    acquisition.session_events = acquisition
+        .session_events
+        .saturating_add(accepted.event_count);
     acquisition.session_positive_events = acquisition
         .session_positive_events
         .saturating_add(accepted.positive_events);
@@ -128,9 +131,9 @@ fn apply_accepted_batch_stats(
 
 fn batch_rejection_failure(rejection: BatchRejection) -> CameraReadFailure {
     match rejection {
-        BatchRejection::InvalidBatch { limit, .. } => CameraReadFailure::decode(format!(
-            "camera batch exceeded the {limit}-event contract"
-        )),
+        BatchRejection::InvalidBatch { limit, .. } => {
+            CameraReadFailure::decode(format!("camera batch exceeded the {limit}-event contract"))
+        }
         BatchRejection::ClockRegression {
             previous_us,
             current_us,

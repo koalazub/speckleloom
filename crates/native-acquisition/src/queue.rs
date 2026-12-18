@@ -498,6 +498,14 @@ impl<Entry: RecordingQueueItem> RecordingQueueCore<Entry> {
         self.items.pop_front()
     }
 
+    pub fn front(&self) -> Option<&Entry> {
+        self.items.front()
+    }
+
+    pub fn back(&self) -> Option<&Entry> {
+        self.items.back()
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -1096,7 +1104,13 @@ mod tests {
         queue.complete_batch_operation(batch_bytes);
         assert!(matches!(queue.pop(), Some(TestEntry::Piezo(_))));
         queue.complete_batch_operation(piezo_bytes);
-        assert!(matches!(queue.pop(), Some(TestEntry::RawPiezo { .. })));
+        assert!(matches!(
+            queue.pop(),
+            Some(TestEntry::RawPiezo {
+                epoch,
+                ..
+            }) if epoch == RecordEpoch::from_sequence(7)
+        ));
         queue.complete_raw_piezo_operation(raw_bytes);
         assert_eq!(queue.pending_bytes(), 0);
         assert!(queue.verify_invariants().is_ok());

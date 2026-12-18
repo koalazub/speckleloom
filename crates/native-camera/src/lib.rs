@@ -250,10 +250,12 @@ fn mask_words<const N: usize>(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NativeConfigurationValidationError {
     #[error("EVK4 y_mask selects rows beyond its 720-pixel geometry")]
     YMaskBeyondGeometry,
+    #[error("invalid initial native camera state")]
+    InitialState(#[from] native_acquisition::ConfigurationError),
     #[error("{mask} selects bits beyond the EVK4 sensor geometry")]
     MaskTrailingBits { mask: SensorMaskField },
     #[error(
@@ -511,7 +513,7 @@ pub enum NativeConfigurationCall {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NativeConfigurationError {
     #[error("live sensor configuration is unavailable for EVK3 HD")]
     UnsupportedModel,

@@ -577,7 +577,7 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
     .unwrap();
     let frozen = {
         let state = queue.state.lock().unwrap();
-        let crate::RecorderInput::Start(_, configuration) = state.items.front().unwrap() else {
+        let crate::RecorderInput::Start(_, configuration) = state.core.front().unwrap() else {
             panic!("start snapshot");
         };
         configuration.attachments[0].2.clone()
@@ -639,7 +639,7 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
             harness.wait_frame();
         }
         let queued = queue.state.lock().unwrap();
-        let crate::RecorderInput::Batch(queued_batch) = queued.items.back().unwrap() else {
+        let crate::RecorderInput::Batch(queued_batch) = queued.core.back().unwrap() else {
             panic!("original queued batch");
         };
         assert!(Arc::ptr_eq(queued_batch, batch));

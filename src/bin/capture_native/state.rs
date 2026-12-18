@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use capture_protocol_core::wire;
 use native_recording::{NativeRecordingPhase, NativeRecordingStats};
+#[cfg(test)]
 use native_stream_types::NativeBatch;
 use prophesee_events::raw_evt3::RawDerivationReport;
 

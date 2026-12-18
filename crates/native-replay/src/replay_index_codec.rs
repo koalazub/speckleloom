@@ -444,8 +444,13 @@ pub fn encode_replay_index_activity_bins(
 ) -> [u8; REPLAY_INDEX_ACTIVITY_BYTES] {
     let (on, off) = activity_bins(activity, sensor_start_us, sensor_end_us);
     let mut bytes = [0_u8; REPLAY_INDEX_ACTIVITY_BYTES];
-    for (chunk, value) in bytes.chunks_exact_mut(8).zip(on.iter().chain(off.iter())) {
-        chunk.copy_from_slice(&value.to_le_bytes());
+    for (chunk, value) in bytes
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(on.iter().chain(off.iter()))
+    {
+        *chunk = value.to_le_bytes();
     }
     bytes
 }
@@ -576,9 +581,7 @@ mod tests {
         let expected = ReplayIndexHeader::from_fields(fields, &entries, &activity).encode();
         let bytes = encode_replay_index_artifact(fields, &entries, &[], &activity);
         assert_eq!(&bytes[..REPLAY_INDEX_HEADER_BYTES], &expected[..]);
-        let summary = validate_replay_index_bytes(&bytes)
-            .ok()
-            .expect("valid index");
+        let summary = validate_replay_index_bytes(&bytes).expect("valid index");
         assert_eq!(summary.file_bytes, bytes.len() as u64);
         assert_eq!(summary.header.entries_crc, replay_index_crc32(&entries));
 
