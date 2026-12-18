@@ -88,7 +88,7 @@ mod tests {
         assert_eq!(
             resolve_sidecar(
                 Some(Path::new(
-                    "/Applications/Moved Capture.app/Contents/MacOS/prophesee-gpui"
+                    "/Applications/Moved Capture.app/Contents/MacOS/prophesee-capture"
                 )),
                 "capture_replay",
                 |_| false,
@@ -101,14 +101,14 @@ mod tests {
     #[test]
     fn development_binary_is_not_a_bundle() {
         assert_eq!(
-            resources_for(Path::new("/workspace/target/debug/prophesee-gpui")),
+            resources_for(Path::new("/workspace/target/debug/prophesee-capture")),
             None
         );
     }
 
     #[test]
     fn relocated_bundle_event_cli_sibling_follows_application_executable() {
-        let executable = Path::new("/Applications/Moved Capture.app/Contents/MacOS/prophesee-gpui");
+        let executable = Path::new("/Applications/Moved Capture.app/Contents/MacOS/prophesee-capture");
         assert_eq!(
             resolve_sidecar(
                 Some(executable),

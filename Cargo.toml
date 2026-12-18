@@ -1,5 +1,5 @@
 [package]
-name = "prophesee-gpui"
+name = "prophesee-capture"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
@@ -67,8 +67,6 @@ app-service-core = { workspace = true }
 capture-protocol = { workspace = true }
 event-filters = { workspace = true }
 flatbuffers = "=25.12.19"
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "5a8fc7705245321f2b099136710c4085c74b39ba", package = "gpui" }
-gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "5a8fc7705245321f2b099136710c4085c74b39ba", package = "gpui_platform", features = ["font-kit", "runtime_shaders"] }
 image = "=0.25.10"
 libc = "0.2"
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
@@ -96,7 +94,6 @@ tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi
 unicode-segmentation = "=1.13.3"
 
 [dev-dependencies]
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "5a8fc7705245321f2b099136710c4085c74b39ba", package = "gpui", default-features = false, features = ["test-support"] }
 rmcp = { version = "=3.13.0", default-features = false, features = ["client"] }
 tempfile = "=3.27.0"
 re_chunk = "=0.43.2"

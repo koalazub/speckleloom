@@ -1,19 +1,20 @@
-use crate::{CaptureWindow, native_termination::appkit_contract};
-use gpui::{AsyncApp, WeakEntity};
-use std::cell::RefCell;
+#[path = "../tools/appkit-bridge/rust/usb_contract.rs"]
+mod usb_contract;
+
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbEvent {
-    Attached = appkit_contract::USB_EVENT_ATTACHED,
-    Detached = appkit_contract::USB_EVENT_DETACHED,
+    Attached = usb_contract::USB_EVENT_ATTACHED,
+    Detached = usb_contract::USB_EVENT_DETACHED,
 }
 
 impl UsbEvent {
     fn from_code(code: i32) -> Option<Self> {
         match code {
-            appkit_contract::USB_EVENT_ATTACHED => Some(Self::Attached),
-            appkit_contract::USB_EVENT_DETACHED => Some(Self::Detached),
+            usb_contract::USB_EVENT_ATTACHED => Some(Self::Attached),
+            usb_contract::USB_EVENT_DETACHED => Some(Self::Detached),
             _ => None,
         }
     }
@@ -32,11 +33,11 @@ enum UsbWatcherInstall {
 impl UsbWatcherInstall {
     fn from_code(code: i32) -> Self {
         match code {
-            appkit_contract::USB_INSTALL_INSTALLED => Self::Installed,
-            appkit_contract::USB_INSTALL_ALREADY_INSTALLED => Self::AlreadyInstalled,
-            appkit_contract::USB_INSTALL_NOT_MAIN_THREAD => Self::NotMainThread,
-            appkit_contract::USB_INSTALL_NOTIFICATION_PORT_FAILURE => Self::NotificationPortFailure,
-            appkit_contract::USB_INSTALL_NOTIFICATION_FAILURE => Self::NotificationFailure,
+            usb_contract::USB_INSTALL_INSTALLED => Self::Installed,
+            usb_contract::USB_INSTALL_ALREADY_INSTALLED => Self::AlreadyInstalled,
+            usb_contract::USB_INSTALL_NOT_MAIN_THREAD => Self::NotMainThread,
+            usb_contract::USB_INSTALL_NOTIFICATION_PORT_FAILURE => Self::NotificationPortFailure,
+            usb_contract::USB_INSTALL_NOTIFICATION_FAILURE => Self::NotificationFailure,
             other => Self::Unknown(other),
         }
     }
@@ -54,12 +55,32 @@ impl UsbWatcherInstall {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsbWatcherRemove {
+    Removed,
+    NoWatcher,
+    NotMainThread,
+    Unknown(i32),
+}
+
+impl UsbWatcherRemove {
+    fn from_code(code: i32) -> Self {
+        match code {
+            usb_contract::USB_REMOVE_REMOVED => Self::Removed,
+            usb_contract::USB_REMOVE_NO_WATCHER => Self::NoWatcher,
+            usb_contract::USB_REMOVE_NOT_MAIN_THREAD => Self::NotMainThread,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbWatcherError {
     AlreadyInstalled,
     RequiresMainThread,
     NotificationPort,
     NotificationFailure,
     InstallStatus(i32),
+    RemoveStatus(i32),
     StateUnavailable,
 }
 
@@ -83,6 +104,12 @@ impl std::fmt::Display for UsbWatcherError {
                     "native USB watcher could not install: status {status}"
                 )
             }
+            Self::RemoveStatus(status) => {
+                write!(
+                    formatter,
+                    "native USB watcher could not be removed: status {status}"
+                )
+            }
             Self::StateUnavailable => {
                 formatter.write_str("native USB watcher hook state is unavailable")
             }
@@ -97,128 +124,134 @@ unsafe extern "C" {
     fn prophesee_appkit_remove_usb_watcher() -> i32;
 }
 
-struct Hook {
-    app: AsyncApp,
-    capture: WeakEntity<CaptureWindow>,
+type UsbEventCallback = Arc<dyn Fn(UsbEvent) + Send + Sync>;
+
+struct InstalledWatcher {
+    callback: UsbEventCallback,
 }
 
-thread_local! {
-    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+struct WatcherState {
+    installed: Option<InstalledWatcher>,
 }
 
-pub(super) fn install(
-    app: AsyncApp,
-    capture: WeakEntity<CaptureWindow>,
+static WATCHER: Mutex<WatcherState> = Mutex::new(WatcherState { installed: None });
+
+fn lock_watcher() -> Result<MutexGuard<'static, WatcherState>, UsbWatcherError> {
+    WATCHER.lock().map_err(|_| UsbWatcherError::StateUnavailable)
+}
+
+pub fn install(
+    callback: impl Fn(UsbEvent) + Send + Sync + 'static,
 ) -> Result<(), UsbWatcherError> {
     if unsafe { libc::pthread_main_np() } != 1 {
         return Err(UsbWatcherError::RequiresMainThread);
     }
-    HOOK.with(|slot| -> Result<(), UsbWatcherError> {
-        let mut slot = match slot.try_borrow_mut() {
-            Ok(slot) => slot,
-            Err(_) => return Err(UsbWatcherError::StateUnavailable),
-        };
-        if slot.is_some() {
+    {
+        let mut state = lock_watcher()?;
+        if state.installed.is_some() {
             return Err(UsbWatcherError::AlreadyInstalled);
         }
-        *slot = Some(Hook { app, capture });
-        Ok(())
-    })?;
+        state.installed = Some(InstalledWatcher {
+            callback: Arc::new(callback),
+        });
+    }
     let status = unsafe { prophesee_appkit_install_usb_watcher(usb_event) };
     let outcome = UsbWatcherInstall::from_code(status).into_result();
     if outcome.is_ok() {
         return Ok(());
     }
-    HOOK.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            slot.take();
+    match lock_watcher() {
+        Ok(mut state) => {
+            state.installed = None;
         }
-    });
+        Err(error) => {
+            eprintln!("native USB watcher state could not be cleared after install failure: {error}");
+        }
+    }
     outcome
 }
 
-pub(super) fn remove() {
+pub fn remove() -> Result<(), UsbWatcherError> {
     let status = unsafe { prophesee_appkit_remove_usb_watcher() };
-    if status != 0 && status != 1 {
-        eprintln!("native USB watcher could not be removed: status {status}");
-    }
-    HOOK.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            slot.take();
+    match UsbWatcherRemove::from_code(status) {
+        UsbWatcherRemove::Removed | UsbWatcherRemove::NoWatcher => {
+            let mut state = lock_watcher()?;
+            state.installed = None;
+            Ok(())
         }
-    });
+        UsbWatcherRemove::NotMainThread => Err(UsbWatcherError::RequiresMainThread),
+        UsbWatcherRemove::Unknown(status) => Err(UsbWatcherError::RemoveStatus(status)),
+    }
 }
 
 extern "C" fn usb_event(code: i32) {
     let Some(event) = UsbEvent::from_code(code) else {
         return;
     };
-    if unsafe { libc::pthread_main_np() } != 1 {
+    let callback = match lock_watcher() {
+        Ok(state) => state
+            .installed
+            .as_ref()
+            .map(|installed| Arc::clone(&installed.callback)),
+        Err(error) => {
+            eprintln!("native USB watcher event could not read callback state: {error}");
+            return;
+        }
+    };
+    let Some(callback) = callback else {
         return;
+    };
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event))).is_err() {
+        eprintln!("native USB watcher callback panicked");
     }
-    let hook = HOOK.with(|slot| {
-        let Ok(slot) = slot.try_borrow() else {
-            return None;
-        };
-        slot.as_ref()
-            .map(|hook| (hook.app.clone(), hook.capture.clone()))
-    });
-    let Some((app, capture)) = hook else {
-        return;
-    };
-    let Some(capture) = capture.upgrade() else {
-        remove();
-        return;
-    };
-    app.update(|cx| {
-        capture.update(cx, |view, cx| view.handle_usb_event(event, cx));
-    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{UsbEvent, UsbWatcherInstall, appkit_contract};
+    use super::{
+        UsbEvent, UsbWatcherError, UsbWatcherInstall, UsbWatcherRemove, usb_contract,
+    };
 
     #[test]
     fn bridge_codes_map_to_typed_usb_events_and_install_states() {
         assert_eq!(
-            UsbEvent::from_code(appkit_contract::USB_EVENT_ATTACHED),
+            UsbEvent::from_code(usb_contract::USB_EVENT_ATTACHED),
             Some(UsbEvent::Attached)
         );
         assert_eq!(
-            UsbEvent::from_code(appkit_contract::USB_EVENT_DETACHED),
+            UsbEvent::from_code(usb_contract::USB_EVENT_DETACHED),
             Some(UsbEvent::Detached)
         );
         assert_eq!(
             UsbEvent::Attached as i32,
-            appkit_contract::USB_EVENT_ATTACHED
+            usb_contract::USB_EVENT_ATTACHED
         );
         assert_eq!(
             UsbEvent::Detached as i32,
-            appkit_contract::USB_EVENT_DETACHED
+            usb_contract::USB_EVENT_DETACHED
         );
         assert_eq!(UsbEvent::from_code(0), None);
         assert_eq!(UsbEvent::from_code(3), None);
 
         for (code, expected) in [
             (
-                appkit_contract::USB_INSTALL_INSTALLED,
+                usb_contract::USB_INSTALL_INSTALLED,
                 UsbWatcherInstall::Installed,
             ),
             (
-                appkit_contract::USB_INSTALL_ALREADY_INSTALLED,
+                usb_contract::USB_INSTALL_ALREADY_INSTALLED,
                 UsbWatcherInstall::AlreadyInstalled,
             ),
             (
-                appkit_contract::USB_INSTALL_NOT_MAIN_THREAD,
+                usb_contract::USB_INSTALL_NOT_MAIN_THREAD,
                 UsbWatcherInstall::NotMainThread,
             ),
             (
-                appkit_contract::USB_INSTALL_NOTIFICATION_PORT_FAILURE,
+                usb_contract::USB_INSTALL_NOTIFICATION_PORT_FAILURE,
                 UsbWatcherInstall::NotificationPortFailure,
             ),
             (
-                appkit_contract::USB_INSTALL_NOTIFICATION_FAILURE,
+                usb_contract::USB_INSTALL_NOTIFICATION_FAILURE,
                 UsbWatcherInstall::NotificationFailure,
             ),
         ] {
@@ -228,9 +261,27 @@ mod tests {
             UsbWatcherInstall::from_code(9),
             UsbWatcherInstall::Unknown(9)
         );
-        UsbWatcherInstall::Installed
-            .into_result()
-            .expect("installed watcher succeeds");
+        for (code, expected) in [
+            (
+                usb_contract::USB_REMOVE_REMOVED,
+                UsbWatcherRemove::Removed,
+            ),
+            (
+                usb_contract::USB_REMOVE_NO_WATCHER,
+                UsbWatcherRemove::NoWatcher,
+            ),
+            (
+                usb_contract::USB_REMOVE_NOT_MAIN_THREAD,
+                UsbWatcherRemove::NotMainThread,
+            ),
+        ] {
+            assert_eq!(UsbWatcherRemove::from_code(code), expected);
+        }
+        assert_eq!(
+            UsbWatcherRemove::from_code(9),
+            UsbWatcherRemove::Unknown(9)
+        );
+        assert_eq!(UsbWatcherInstall::Installed.into_result(), Ok(()));
         for (status, message) in [
             (
                 UsbWatcherInstall::AlreadyInstalled,
@@ -253,8 +304,14 @@ mod tests {
                 "native USB watcher could not install: status 9",
             ),
         ] {
-            let error = status.into_result().expect_err("watcher install must fail");
+            let error = status
+                .into_result()
+                .expect_err("watcher install must fail for this status");
             assert_eq!(error.to_string(), message);
         }
+        assert_eq!(
+            UsbWatcherError::RemoveStatus(7).to_string(),
+            "native USB watcher could not be removed: status 7"
+        );
     }
 }

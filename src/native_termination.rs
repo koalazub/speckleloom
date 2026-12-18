@@ -4,8 +4,18 @@ use crate::{
         NativeEventJobSubscription,
     },
     process_supervisor::{Phase, Snapshot, SnapshotSubscription, Supervisor},
-    wait_for_owned_jobs_with_subscription,
 };
+use std::{
+    fmt::{Display, Formatter},
+    future::Future,
+    sync::{Arc, Mutex, MutexGuard, mpsc},
+    task::{Context, Poll, Wake, Waker},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(crate) const WINDOW_CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const WINDOW_SHOULD_CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
 
 fn lock_diagnostics(
     diagnostics: &Mutex<Vec<ShutdownDiagnostic>>,
@@ -17,45 +27,6 @@ fn lock_diagnostics(
             poisoned.into_inner()
         }
     }
-}
-use gpui::{BackgroundExecutor, Task};
-use std::{
-    cell::RefCell,
-    fmt::{Display, Formatter},
-    rc::Rc,
-    sync::{Arc, Mutex, MutexGuard, mpsc},
-    time::{Duration, Instant},
-};
-
-#[path = "../tools/appkit-bridge/rust/appkit_contract.rs"]
-pub(crate) mod appkit_contract;
-
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(8);
-const TERMINATION_FALLBACK: Duration = Duration::from_secs(9);
-pub(crate) const WINDOW_CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
-pub(crate) const WINDOW_SHOULD_CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
-
-#[repr(i32)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TerminationDecision {
-    Cancel = appkit_contract::TERMINATION_CANCEL,
-    Approve = appkit_contract::TERMINATION_APPROVE,
-    Defer = appkit_contract::TERMINATION_DEFER,
-}
-
-impl TerminationDecision {
-    fn code(self) -> i32 {
-        self as i32
-    }
-}
-
-unsafe extern "C" {
-    fn prophesee_appkit_install_termination_bridge(
-        start: extern "C" fn() -> i32,
-        wake: extern "C" fn(),
-    ) -> i32;
-    fn prophesee_appkit_reply_termination(terminal: i32) -> i32;
-    fn prophesee_appkit_schedule_termination_wake(delay_millis: u64) -> i32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,8 +106,6 @@ pub(crate) enum ShutdownDiagnostic {
         status: String,
         diagnostics: String,
     },
-    AppKitReplyFailed(i32),
-    AppKitWakeFailed(i32),
 }
 
 impl Display for ShutdownDiagnostic {
@@ -184,16 +153,6 @@ impl Display for ShutdownDiagnostic {
                 "Native {} retained job failure: {status}\n{diagnostics}",
                 intent.label()
             ),
-            Self::AppKitReplyFailed(status) => {
-                write!(
-                    formatter,
-                    "Native Quit could not reply to AppKit: status {status}"
-                )
-            }
-            Self::AppKitWakeFailed(status) => write!(
-                formatter,
-                "Native Quit could not schedule its AppKit deadline: status {status}"
-            ),
         }
     }
 }
@@ -230,7 +189,7 @@ pub(crate) enum ShutdownAction {
     Wait,
     RemoveWindow,
     QuitApplication,
-    ReplyToAppKit(bool),
+    CompleteDeferredRequest(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,14 +237,12 @@ enum ShutdownMachine {
     Waiting {
         request: ShutdownRequest,
         subscription: SnapshotSubscription,
-        task: Option<Task<()>>,
     },
-    AwaitingReply {
+    AwaitingDeferred {
         request: ShutdownRequest,
         subscription: SnapshotSubscription,
-        task: Option<Task<()>>,
     },
-    ReplyPending {
+    DeferredPending {
         request: ShutdownRequest,
         outcome: ShutdownOutcome,
     },
@@ -306,8 +263,8 @@ impl ShutdownMachine {
             Self::Idle => ShutdownGeneration::INITIAL,
             Self::Requested { request }
             | Self::Waiting { request, .. }
-            | Self::AwaitingReply { request, .. }
-            | Self::ReplyPending { request, .. } => request.generation,
+            | Self::AwaitingDeferred { request, .. }
+            | Self::DeferredPending { request, .. } => request.generation,
             Self::Approved { generation, .. } | Self::Rejected { generation, .. } => *generation,
         }
     }
@@ -320,14 +277,14 @@ impl ShutdownMachine {
                 generation: request.generation.get(),
                 deadline: request.deadline,
             },
-            Self::Waiting { request, .. } | Self::AwaitingReply { request, .. } => {
+            Self::Waiting { request, .. } | Self::AwaitingDeferred { request, .. } => {
                 ShutdownPhase::Waiting {
                     intent: request.intent,
                     generation: request.generation.get(),
                     deadline: request.deadline,
                 }
             }
-            Self::ReplyPending { request, outcome } => match outcome.rejection() {
+            Self::DeferredPending { request, outcome } => match outcome.rejection() {
                 Some(reason) => ShutdownPhase::Rejected {
                     intent: request.intent,
                     generation: request.generation.get(),
@@ -409,10 +366,10 @@ impl ShutdownCoordinator {
         )
     }
 
-    pub(crate) fn appkit_reply_pending(&self) -> bool {
+    pub(crate) fn deferred_pending(&self) -> bool {
         matches!(
             &self.machine,
-            ShutdownMachine::AwaitingReply { .. } | ShutdownMachine::ReplyPending { .. }
+            ShutdownMachine::AwaitingDeferred { .. } | ShutdownMachine::DeferredPending { .. }
         )
     }
 
@@ -422,9 +379,9 @@ impl ShutdownCoordinator {
             ShutdownMachine::Requested { .. } | ShutdownMachine::Waiting { .. } => {
                 ShutdownAction::Wait
             }
-            ShutdownMachine::AwaitingReply { .. } => ShutdownAction::Wait,
-            ShutdownMachine::ReplyPending { outcome, .. } => {
-                ShutdownAction::ReplyToAppKit(outcome.terminal())
+            ShutdownMachine::AwaitingDeferred { .. } => ShutdownAction::Wait,
+            ShutdownMachine::DeferredPending { outcome, .. } => {
+                ShutdownAction::CompleteDeferredRequest(outcome.terminal())
             }
             ShutdownMachine::Approved { intent, .. } => match intent {
                 ShutdownIntent::CloseWindow => ShutdownAction::RemoveWindow,
@@ -436,10 +393,6 @@ impl ShutdownCoordinator {
     #[cfg(test)]
     fn diagnostics(&self) -> Vec<ShutdownDiagnostic> {
         lock_diagnostics(&self.diagnostics).clone()
-    }
-
-    fn diagnostics_sink(&self) -> Arc<Mutex<Vec<ShutdownDiagnostic>>> {
-        Arc::clone(&self.diagnostics)
     }
 
     fn record_diagnostic(&self, diagnostic: ShutdownDiagnostic) {
@@ -454,7 +407,7 @@ impl ShutdownCoordinator {
     fn has_wait_resources(&self) -> bool {
         matches!(
             &self.machine,
-            ShutdownMachine::Waiting { .. } | ShutdownMachine::AwaitingReply { .. }
+            ShutdownMachine::Waiting { .. } | ShutdownMachine::AwaitingDeferred { .. }
         )
     }
 
@@ -481,42 +434,38 @@ impl ShutdownCoordinator {
             ShutdownMachine::Waiting {
                 mut request,
                 subscription,
-                task,
             } => {
                 request.escalate(intent);
                 let generation = request.generation.get();
                 self.machine = ShutdownMachine::Waiting {
                     request,
                     subscription,
-                    task,
                 };
                 Ok(ShutdownAdmission::Waiting { generation })
             }
-            ShutdownMachine::AwaitingReply {
+            ShutdownMachine::AwaitingDeferred {
                 mut request,
                 subscription,
-                task,
             } => {
                 request.escalate(intent);
                 let generation = request.generation.get();
-                self.machine = ShutdownMachine::AwaitingReply {
+                self.machine = ShutdownMachine::AwaitingDeferred {
                     request,
                     subscription,
-                    task,
                 };
                 Ok(ShutdownAdmission::Waiting { generation })
             }
-            ShutdownMachine::ReplyPending { request, outcome } => match outcome {
+            ShutdownMachine::DeferredPending { request, outcome } => match outcome {
                 ShutdownOutcome::Approved => {
                     let mut request = request;
                     request.escalate(intent);
-                    self.machine = ShutdownMachine::ReplyPending { request, outcome };
+                    self.machine = ShutdownMachine::DeferredPending { request, outcome };
                     Ok(ShutdownAdmission::Approved)
                 }
                 ShutdownOutcome::Rejected(_) => {
                     let previous = request.generation;
                     self.begin_new(
-                        ShutdownMachine::ReplyPending { request, outcome },
+                        ShutdownMachine::DeferredPending { request, outcome },
                         previous,
                         intent,
                         deadline,
@@ -576,22 +525,9 @@ impl ShutdownCoordinator {
                 self.machine = ShutdownMachine::Waiting {
                     request,
                     subscription,
-                    task: None,
                 };
             }
             (other, _) => self.machine = other,
-        }
-    }
-
-    pub(crate) fn store_task(&mut self, task: Task<()>) {
-        match &mut self.machine {
-            ShutdownMachine::Waiting { task: slot, .. }
-            | ShutdownMachine::AwaitingReply { task: slot, .. } => *slot = Some(task),
-            ShutdownMachine::Idle
-            | ShutdownMachine::Requested { .. }
-            | ShutdownMachine::ReplyPending { .. }
-            | ShutdownMachine::Approved { .. }
-            | ShutdownMachine::Rejected { .. } => {}
         }
     }
 
@@ -639,9 +575,9 @@ impl ShutdownCoordinator {
                 self.commit_settlement(request, outcome);
                 Some(settlement)
             }
-            ShutdownMachine::AwaitingReply { request, .. } => {
+            ShutdownMachine::AwaitingDeferred { request, .. } => {
                 let settlement = request.settlement(outcome);
-                self.machine = ShutdownMachine::ReplyPending { request, outcome };
+                self.machine = ShutdownMachine::DeferredPending { request, outcome };
                 Some(settlement)
             }
             other => {
@@ -668,10 +604,10 @@ impl ShutdownCoordinator {
     fn settle_deadline(&mut self, now: Instant) -> Option<ShutdownSettlement> {
         let expired = match &self.machine {
             ShutdownMachine::Waiting { request, .. }
-            | ShutdownMachine::AwaitingReply { request, .. } => now >= request.deadline,
+            | ShutdownMachine::AwaitingDeferred { request, .. } => now >= request.deadline,
             ShutdownMachine::Idle
             | ShutdownMachine::Requested { .. }
-            | ShutdownMachine::ReplyPending { .. }
+            | ShutdownMachine::DeferredPending { .. }
             | ShutdownMachine::Approved { .. }
             | ShutdownMachine::Rejected { .. } => false,
         };
@@ -686,9 +622,9 @@ impl ShutdownCoordinator {
                 self.commit_settlement(request, outcome);
                 Some(settlement)
             }
-            ShutdownMachine::AwaitingReply { request, .. } => {
+            ShutdownMachine::AwaitingDeferred { request, .. } => {
                 let settlement = request.settlement(outcome);
-                self.machine = ShutdownMachine::ReplyPending { request, outcome };
+                self.machine = ShutdownMachine::DeferredPending { request, outcome };
                 Some(settlement)
             }
             other => {
@@ -728,33 +664,27 @@ impl ShutdownCoordinator {
         self.settle_deadline(now)
     }
 
-    fn await_appkit_reply(&mut self, generation: u64) {
+    pub(crate) fn await_deferred_request(&mut self, generation: u64) {
         let matches_generation = matches!(
             &self.machine,
             ShutdownMachine::Waiting { request, .. } if request.generation.get() == generation
         );
         let state = std::mem::replace(&mut self.machine, ShutdownMachine::Idle);
         self.machine = match (state, matches_generation) {
-            (
-                ShutdownMachine::Waiting {
+            (ShutdownMachine::Waiting { request, subscription }, true) => {
+                ShutdownMachine::AwaitingDeferred {
                     request,
                     subscription,
-                    task,
-                },
-                true,
-            ) => ShutdownMachine::AwaitingReply {
-                request,
-                subscription,
-                task,
-            },
+                }
+            }
             (other, _) => other,
         };
     }
 
-    fn appkit_reply_generation(&self) -> Option<u64> {
+    pub(crate) fn deferred_generation(&self) -> Option<u64> {
         match &self.machine {
-            ShutdownMachine::AwaitingReply { request, .. }
-            | ShutdownMachine::ReplyPending { request, .. } => Some(request.generation.get()),
+            ShutdownMachine::AwaitingDeferred { request, .. }
+            | ShutdownMachine::DeferredPending { request, .. } => Some(request.generation.get()),
             ShutdownMachine::Idle
             | ShutdownMachine::Requested { .. }
             | ShutdownMachine::Waiting { .. }
@@ -763,15 +693,15 @@ impl ShutdownCoordinator {
         }
     }
 
-    fn take_appkit_terminal(&mut self, generation: u64) -> Option<bool> {
+    pub(crate) fn take_deferred_terminal(&mut self, generation: u64) -> Option<bool> {
         let matches_generation = matches!(
             &self.machine,
-            ShutdownMachine::ReplyPending { request, .. }
+            ShutdownMachine::DeferredPending { request, .. }
                 if request.generation.get() == generation
         );
         let state = std::mem::replace(&mut self.machine, ShutdownMachine::Idle);
         match (state, matches_generation) {
-            (ShutdownMachine::ReplyPending { request, outcome }, true) => {
+            (ShutdownMachine::DeferredPending { request, outcome }, true) => {
                 self.commit_settlement(request, outcome);
                 Some(outcome.terminal())
             }
@@ -782,26 +712,20 @@ impl ShutdownCoordinator {
         }
     }
 
-    fn clear_appkit_reply(&mut self, generation: u64) {
+    pub(crate) fn clear_deferred_request(&mut self, generation: u64) {
         let matches_generation = matches!(
             &self.machine,
-            ShutdownMachine::AwaitingReply { request, .. }
+            ShutdownMachine::AwaitingDeferred { request, .. }
                 if request.generation.get() == generation
         );
         let state = std::mem::replace(&mut self.machine, ShutdownMachine::Idle);
         self.machine = match (state, matches_generation) {
-            (
-                ShutdownMachine::AwaitingReply {
+            (ShutdownMachine::AwaitingDeferred { request, subscription }, true) => {
+                ShutdownMachine::Waiting {
                     request,
                     subscription,
-                    task,
-                },
-                true,
-            ) => ShutdownMachine::Waiting {
-                request,
-                subscription,
-                task,
-            },
+                }
+            }
             (other, _) => other,
         };
     }
@@ -810,31 +734,16 @@ impl ShutdownCoordinator {
     fn force_waiting_deadline(&mut self, deadline: Instant) -> Option<u64> {
         match &mut self.machine {
             ShutdownMachine::Waiting { request, .. }
-            | ShutdownMachine::AwaitingReply { request, .. } => {
+            | ShutdownMachine::AwaitingDeferred { request, .. } => {
                 request.deadline = deadline;
                 Some(request.generation.get())
             }
             ShutdownMachine::Idle
             | ShutdownMachine::Requested { .. }
-            | ShutdownMachine::ReplyPending { .. }
+            | ShutdownMachine::DeferredPending { .. }
             | ShutdownMachine::Approved { .. }
             | ShutdownMachine::Rejected { .. } => None,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force_requested_for_test(&mut self, intent: ShutdownIntent) {
-        let generation = match self.machine.last_generation().checked_next() {
-            Some(generation) => generation,
-            None => ShutdownGeneration(u64::MAX),
-        };
-        self.machine = ShutdownMachine::Requested {
-            request: ShutdownRequest {
-                intent,
-                generation,
-                deadline: Instant::now() + WINDOW_CLOSE_TIMEOUT,
-            },
-        };
     }
 
     #[cfg(test)]
@@ -870,6 +779,73 @@ pub(crate) enum ShutdownStart {
     AlreadySettled,
 }
 
+struct ThreadWake(thread::Thread);
+
+impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn wait_for_owned_jobs_blocking(
+    supervisor: &Supervisor,
+    subscription: &SnapshotSubscription,
+    jobs: &NativeEventJobManager,
+    job_subscription: &mut NativeEventJobSubscription,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut capture_open = true;
+    let mut job_open = true;
+    loop {
+        let capture_active = supervisor.snapshot_shared().phase.is_active();
+        let job_active = jobs.snapshot().status.is_active();
+        if !capture_active && !job_active {
+            return true;
+        }
+        if !capture_open && !job_open {
+            return false;
+        }
+        if Instant::now() >= deadline {
+            return !supervisor.snapshot_shared().phase.is_active()
+                && !jobs.snapshot().status.is_active();
+        }
+        let mut capture_changed = capture_open.then(|| Box::pin(subscription.changed()));
+        let mut job_changed = job_open.then(|| Box::pin(job_subscription.changed()));
+        let mut progressed = false;
+        if let Some(future) = capture_changed.as_mut()
+            && let Poll::Ready(changed) = future.as_mut().poll(&mut context)
+        {
+            if !changed {
+                capture_open = false;
+            }
+            progressed = true;
+        }
+        if let Some(future) = job_changed.as_mut()
+            && let Poll::Ready(changed) = future.as_mut().poll(&mut context)
+        {
+            if !changed {
+                job_open = false;
+            }
+            progressed = true;
+        }
+        if progressed {
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        thread::park_timeout(remaining);
+    }
+}
+
 pub(crate) struct ShutdownWait {
     generation: ShutdownGeneration,
     timeout: Duration,
@@ -885,18 +861,30 @@ impl ShutdownWait {
         self.generation.get()
     }
 
-    pub(crate) async fn wait(mut self, executor: &BackgroundExecutor) {
-        let terminal = wait_for_owned_jobs_with_subscription(
+    pub(crate) fn wait_blocking(mut self) {
+        let terminal = wait_for_owned_jobs_blocking(
             &self.supervisor,
             &self.subscription,
             &self.jobs,
             &mut self.job_subscription,
-            executor,
             self.timeout,
-        )
-        .await;
+        );
         let result = CleanupResult::new(&self.supervisor, &self.jobs, terminal);
         self.completion.record(self.generation, result);
+    }
+
+    pub(crate) fn spawn<F>(self, wake: F) -> std::io::Result<thread::JoinHandle<()>>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        thread::Builder::new()
+            .name("prophesee-shutdown-wait".to_string())
+            .spawn(move || {
+                self.wait_blocking();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err() {
+                    eprintln!("native shutdown wake callback panicked");
+                }
+            })
     }
 }
 
@@ -904,14 +892,14 @@ impl ShutdownWait {
 pub(crate) struct ShutdownCleanup {
     supervisor: Supervisor,
     jobs: NativeEventJobManager,
-    coordinator: Rc<RefCell<ShutdownCoordinator>>,
+    coordinator: Arc<Mutex<ShutdownCoordinator>>,
 }
 
 impl ShutdownCleanup {
     pub(crate) fn new(
         supervisor: Supervisor,
         jobs: NativeEventJobManager,
-        coordinator: Rc<RefCell<ShutdownCoordinator>>,
+        coordinator: Arc<Mutex<ShutdownCoordinator>>,
     ) -> Self {
         Self {
             supervisor,
@@ -920,7 +908,7 @@ impl ShutdownCleanup {
         }
     }
 
-    pub(crate) fn coordinator(&self) -> &Rc<RefCell<ShutdownCoordinator>> {
+    pub(crate) fn coordinator(&self) -> &Arc<Mutex<ShutdownCoordinator>> {
         &self.coordinator
     }
 
@@ -930,11 +918,11 @@ impl ShutdownCleanup {
         timeout: Duration,
         now: Instant,
     ) -> ShutdownStart {
-        let submission = self.coordinator.borrow_mut().submit(intent, now + timeout);
+        let submission = self.lock_coordinator().submit(intent, now + timeout);
         let admission = match submission {
             Ok(admission) => admission,
             Err(diagnostic) => {
-                self.coordinator.borrow().record_diagnostic(diagnostic);
+                self.lock_coordinator().record_diagnostic(diagnostic);
                 return ShutdownStart::AlreadySettled;
             }
         };
@@ -943,24 +931,21 @@ impl ShutdownCleanup {
                 self.jobs.set_admission_suspended(true);
                 let subscription = self.supervisor.subscribe();
                 let job_subscription = self.jobs.subscribe();
-                self.coordinator
-                    .borrow_mut()
+                self.lock_coordinator()
                     .begin_wait(generation, subscription.clone());
                 let snapshot = self.supervisor.snapshot();
                 if !snapshot.phase.is_active() && !self.jobs.snapshot().status.is_active() {
                     let result = CleanupResult::new(&self.supervisor, &self.jobs, true);
-                    self.coordinator
-                        .borrow_mut()
+                    self.lock_coordinator()
                         .record_local_completion(ShutdownGeneration(generation), result);
                     return ShutdownStart::Immediate { generation };
                 }
                 self.supervisor.stop();
                 if let Err(error) = self.jobs.cancel() {
-                    self.coordinator
-                        .borrow()
+                    self.lock_coordinator()
                         .record_diagnostic(ShutdownDiagnostic::JobCancellationFailed(error));
                 }
-                let completion = self.coordinator.borrow().completion_sink();
+                let completion = self.lock_coordinator().completion_sink();
                 ShutdownStart::Wait(Box::new(ShutdownWait {
                     generation: ShutdownGeneration(generation),
                     timeout,
@@ -977,7 +962,7 @@ impl ShutdownCleanup {
     }
 
     pub(crate) fn settle(&self, generation: u64, now: Instant) -> Option<ShutdownSettlement> {
-        let (settlement, completion) = self.coordinator.borrow_mut().poll(generation, now)?;
+        let (settlement, completion) = self.lock_coordinator().poll(generation, now)?;
         let result = match completion {
             Some(completion) => completion,
             None => CleanupResult::new(&self.supervisor, &self.jobs, false),
@@ -987,7 +972,7 @@ impl ShutdownCleanup {
     }
 
     pub(crate) fn expire(&self, now: Instant) -> Option<ShutdownSettlement> {
-        let settlement = self.coordinator.borrow_mut().expire(now)?;
+        let settlement = self.lock_coordinator().expire(now)?;
         let result = CleanupResult::new(&self.supervisor, &self.jobs, false);
         self.finish(settlement.intent, &result);
         Some(settlement)
@@ -1019,265 +1004,395 @@ impl ShutdownCleanup {
                 diagnostics: result.job.diagnostics.clone(),
             });
         }
-        let coordinator = self.coordinator.borrow();
+        let coordinator = self.lock_coordinator();
         for diagnostic in diagnostics {
             coordinator.record_diagnostic(diagnostic);
         }
     }
-}
 
-type ReplyFn = Arc<dyn Fn(bool) -> Result<(), ShutdownDiagnostic> + Send + Sync>;
-type WakeFn = Arc<dyn Fn(Duration) -> Result<(), ShutdownDiagnostic> + Send + Sync>;
-
-struct Hook {
-    cleanup: ShutdownCleanup,
-    executor: BackgroundExecutor,
-    reply: ReplyFn,
-    schedule_wake: WakeFn,
-}
-
-thread_local! {
-    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-}
-
-fn reply_to_appkit(terminal: bool) -> Result<(), ShutdownDiagnostic> {
-    let status = unsafe {
-        prophesee_appkit_reply_termination(if terminal {
-            appkit_contract::TERMINATION_APPROVE
-        } else {
-            appkit_contract::TERMINATION_CANCEL
-        })
-    };
-    if status == appkit_contract::REPLY_REPLIED {
-        Ok(())
-    } else {
-        Err(ShutdownDiagnostic::AppKitReplyFailed(status))
-    }
-}
-
-fn schedule_appkit_wake(delay: Duration) -> Result<(), ShutdownDiagnostic> {
-    let millis = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-    let status = unsafe { prophesee_appkit_schedule_termination_wake(millis) };
-    if status == appkit_contract::WAKE_SCHEDULED {
-        Ok(())
-    } else {
-        Err(ShutdownDiagnostic::AppKitWakeFailed(status))
-    }
-}
-
-fn record_hook_diagnostic(
-    sink: &Arc<Mutex<Vec<ShutdownDiagnostic>>>,
-    result: Result<(), ShutdownDiagnostic>,
-) {
-    if let Err(diagnostic) = result {
-        lock_diagnostics(sink).push(diagnostic);
-    }
-}
-
-pub(crate) fn wake_termination_hook() {
-    let pending = HOOK.with(|slot| {
-        let Ok(slot) = slot.try_borrow() else {
-            return None;
-        };
-        let hook = slot.as_ref()?;
-        let Ok(coordinator) = hook.cleanup.coordinator().try_borrow() else {
-            return None;
-        };
-        if !coordinator.appkit_reply_pending() {
-            return None;
-        }
-        let sink = coordinator.diagnostics_sink();
-        drop(coordinator);
-        Some((sink, (hook.schedule_wake)(Duration::ZERO)))
-    });
-    if let Some((sink, result)) = pending {
-        record_hook_diagnostic(&sink, result);
-    }
-}
-
-pub(super) fn install(
-    supervisor: Supervisor,
-    jobs: NativeEventJobManager,
-    coordinator: Rc<RefCell<ShutdownCoordinator>>,
-    executor: BackgroundExecutor,
-) -> Result<(), String> {
-    if unsafe { libc::pthread_main_np() } != 1 {
-        return Err("native termination hook requires the main thread".into());
-    }
-    HOOK.with(|slot| -> Result<(), String> {
-        if slot.borrow().is_some() {
-            return Err("native termination hook is already installed".into());
-        }
-        *slot.borrow_mut() = Some(Hook {
-            cleanup: ShutdownCleanup::new(supervisor, jobs, coordinator),
-            executor,
-            reply: Arc::new(reply_to_appkit),
-            schedule_wake: Arc::new(schedule_appkit_wake),
-        });
-        Ok(())
-    })?;
-    let status = unsafe {
-        prophesee_appkit_install_termination_bridge(termination_request, termination_wake)
-    };
-    if status == appkit_contract::INSTALL_INSTALLED {
-        return Ok(());
-    }
-    HOOK.with(|slot| {
-        slot.borrow_mut().take();
-    });
-    Err(match status {
-        appkit_contract::INSTALL_ALREADY_INSTALLED => {
-            "native termination hook is already installed".into()
-        }
-        appkit_contract::INSTALL_NOT_MAIN_THREAD => {
-            "native termination hook requires the main thread".into()
-        }
-        appkit_contract::INSTALL_MISSING_DELEGATE => {
-            "GPUI has no native application delegate".into()
-        }
-        appkit_contract::INSTALL_DELEGATE_CONFLICT => {
-            "GPUI application delegate already owns termination".into()
-        }
-        other => format!("native termination bridge could not install: status {other}"),
-    })
-}
-
-impl Hook {
-    fn request(&mut self) -> TerminationDecision {
-        let now = Instant::now();
-        let phase = self.cleanup.coordinator().borrow().phase();
-        match phase {
-            ShutdownPhase::Approved { .. } => return TerminationDecision::Approve,
-            ShutdownPhase::Waiting { deadline, .. } if now >= deadline => {
-                let _settlement = self.cleanup.expire(now);
-                let coordinator = self.cleanup.coordinator().borrow();
-                let pending = coordinator.appkit_reply_pending();
-                let sink = coordinator.diagnostics_sink();
-                drop(coordinator);
-                if pending {
-                    record_hook_diagnostic(&sink, (self.schedule_wake)(Duration::ZERO));
-                }
-                return TerminationDecision::Cancel;
+    fn lock_coordinator(&self) -> MutexGuard<'_, ShutdownCoordinator> {
+        match self.coordinator.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                eprintln!("native shutdown coordinator lock was poisoned: {poisoned}");
+                poisoned.into_inner()
             }
-            ShutdownPhase::Idle
-            | ShutdownPhase::Requested { .. }
-            | ShutdownPhase::Waiting { .. }
-            | ShutdownPhase::Rejected { .. } => {}
         }
-        match self
-            .cleanup
-            .begin(ShutdownIntent::QuitApplication, CLEANUP_TIMEOUT, now)
-        {
-            ShutdownStart::Wait(wait) => {
-                let generation = wait.generation();
-                self.cleanup
-                    .coordinator()
-                    .borrow_mut()
-                    .await_appkit_reply(generation);
-                let sink = self.cleanup.coordinator().borrow().diagnostics_sink();
-                record_hook_diagnostic(&sink, (self.schedule_wake)(TERMINATION_FALLBACK));
-                let executor = self.executor.clone();
-                let schedule_wake = self.schedule_wake.clone();
-                let task_sink = Arc::clone(&sink);
-                let task = self.executor.spawn(async move {
-                    wait.wait(&executor).await;
-                    record_hook_diagnostic(&task_sink, (schedule_wake)(Duration::ZERO));
-                });
-                self.cleanup.coordinator().borrow_mut().store_task(task);
-                TerminationDecision::Defer
-            }
-            ShutdownStart::Deferred { generation } => {
-                let (already_awaiting, already_completed) = {
-                    let mut coordinator = self.cleanup.coordinator().borrow_mut();
-                    (
-                        coordinator.appkit_reply_generation() == Some(generation),
-                        coordinator.has_completion(generation),
-                    )
-                };
-                self.cleanup
-                    .coordinator()
-                    .borrow_mut()
-                    .await_appkit_reply(generation);
-                let sink = self.cleanup.coordinator().borrow().diagnostics_sink();
-                if already_completed {
-                    record_hook_diagnostic(&sink, (self.schedule_wake)(Duration::ZERO));
-                } else if !already_awaiting {
-                    record_hook_diagnostic(&sink, (self.schedule_wake)(TERMINATION_FALLBACK));
-                }
-                TerminationDecision::Defer
-            }
-            ShutdownStart::Immediate { generation } => {
-                self.cleanup
-                    .coordinator()
-                    .borrow_mut()
-                    .await_appkit_reply(generation);
-                let sink = self.cleanup.coordinator().borrow().diagnostics_sink();
-                record_hook_diagnostic(&sink, (self.schedule_wake)(Duration::ZERO));
-                TerminationDecision::Defer
-            }
-            ShutdownStart::AlreadySettled => TerminationDecision::Approve,
-        }
-    }
-
-    fn wake(&mut self) -> Option<bool> {
-        let generation = self
-            .cleanup
-            .coordinator()
-            .borrow()
-            .appkit_reply_generation()?;
-        let _settlement = self.cleanup.settle(generation, Instant::now());
-        let mut coordinator = self.cleanup.coordinator().borrow_mut();
-        if let Some(terminal) = coordinator.take_appkit_terminal(generation) {
-            return Some(terminal);
-        }
-        if let ShutdownPhase::Waiting {
-            generation: waiting_generation,
-            deadline,
-            ..
-        } = coordinator.phase()
-            && waiting_generation == generation
-        {
-            let remaining = deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1));
-            let sink = coordinator.diagnostics_sink();
-            drop(coordinator);
-            record_hook_diagnostic(&sink, (self.schedule_wake)(remaining));
-            return None;
-        }
-        coordinator.clear_appkit_reply(generation);
-        Some(false)
-    }
-}
-
-extern "C" fn termination_request() -> i32 {
-    HOOK.with(|slot| {
-        let Ok(mut slot) = slot.try_borrow_mut() else {
-            return TerminationDecision::Cancel.code();
-        };
-        slot.as_mut()
-            .map_or(TerminationDecision::Cancel, Hook::request)
-            .code()
-    })
-}
-
-extern "C" fn termination_wake() {
-    let action = HOOK.with(|slot| {
-        let Ok(mut slot) = slot.try_borrow_mut() else {
-            return None;
-        };
-        slot.as_mut().and_then(|hook| {
-            hook.wake().map(|terminal| {
-                let sink = hook.cleanup.coordinator().borrow().diagnostics_sink();
-                (hook.reply.clone(), terminal, sink)
-            })
-        })
-    });
-    if let Some((reply, terminal, sink)) = action {
-        record_hook_diagnostic(&sink, reply(terminal));
     }
 }
 
 #[cfg(test)]
-#[path = "native_termination_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+
+    fn synthetic_result(terminal: bool) -> CleanupResult {
+        CleanupResult {
+            terminal,
+            capture: Snapshot::default(),
+            job: NativeEventJobSnapshot::default(),
+        }
+    }
+
+    #[test]
+    fn shutdown_submission_escalates_window_close_to_quit_in_one_generation() {
+        let mut coordinator = ShutdownCoordinator::default();
+        let deadline = Instant::now() + WINDOW_CLOSE_TIMEOUT;
+        assert_eq!(
+            coordinator
+                .submit(ShutdownIntent::CloseWindow, deadline)
+                .expect("shutdown admission"),
+            ShutdownAdmission::Begin {
+                generation: 1,
+                deadline
+            }
+        );
+        coordinator.begin_wait(1, Supervisor::new().subscribe());
+        assert!(matches!(
+            coordinator.phase(),
+            ShutdownPhase::Waiting {
+                intent: ShutdownIntent::CloseWindow,
+                generation: 1,
+                deadline: waiting_deadline,
+            } if waiting_deadline == deadline
+        ));
+        assert!(coordinator.blocks_actions());
+        assert_eq!(coordinator.action(), ShutdownAction::Wait);
+
+        assert_eq!(
+            coordinator
+                .submit(ShutdownIntent::QuitApplication, deadline)
+                .expect("shutdown escalation"),
+            ShutdownAdmission::Waiting { generation: 1 }
+        );
+        assert!(matches!(
+            coordinator.phase(),
+            ShutdownPhase::Waiting {
+                intent: ShutdownIntent::QuitApplication,
+                generation: 1,
+                deadline: waiting_deadline,
+            } if waiting_deadline == deadline
+        ));
+
+        coordinator.record_completion(1, synthetic_result(true));
+        let (settlement, completion) = coordinator
+            .poll(1, Instant::now())
+            .expect("completion settles the waiting generation");
+        assert_eq!(
+            settlement,
+            ShutdownSettlement {
+                intent: ShutdownIntent::QuitApplication,
+                generation: 1,
+                outcome: ShutdownOutcome::Approved,
+            }
+        );
+        assert!(completion.expect("completion result").terminal);
+        assert!(matches!(
+            coordinator.phase(),
+            ShutdownPhase::Approved {
+                intent: ShutdownIntent::QuitApplication,
+                generation: 1,
+            }
+        ));
+        assert_eq!(coordinator.action(), ShutdownAction::QuitApplication);
+        assert!(coordinator.blocks_actions());
+        assert!(!coordinator.has_wait_resources());
+    }
+
+    #[test]
+    fn expired_shutdown_reopens_admission_and_rejects_late_completion() {
+        let mut coordinator = ShutdownCoordinator::default();
+        let expired_deadline = Instant::now() - Duration::from_millis(1);
+        coordinator
+            .submit(ShutdownIntent::CloseWindow, expired_deadline)
+            .expect("expired shutdown admission");
+        coordinator.begin_wait(1, Supervisor::new().subscribe());
+        let settlement = coordinator
+            .expire(Instant::now())
+            .expect("expired wait rejects");
+        assert_eq!(
+            settlement.outcome,
+            ShutdownOutcome::Rejected(ShutdownRejection::DeadlineExpired)
+        );
+        assert!(matches!(
+            coordinator.phase(),
+            ShutdownPhase::Rejected {
+                intent: ShutdownIntent::CloseWindow,
+                generation: 1,
+                reason: ShutdownRejection::DeadlineExpired,
+            }
+        ));
+        assert!(!coordinator.blocks_actions());
+        assert_eq!(coordinator.action(), ShutdownAction::None);
+
+        coordinator.record_completion(1, synthetic_result(true));
+        let deadline = Instant::now() + WINDOW_CLOSE_TIMEOUT;
+        assert_eq!(
+            coordinator
+                .submit(ShutdownIntent::QuitApplication, deadline)
+                .expect("reopened admission"),
+            ShutdownAdmission::Begin {
+                generation: 2,
+                deadline
+            }
+        );
+        assert!(matches!(
+            coordinator.phase(),
+            ShutdownPhase::Requested {
+                intent: ShutdownIntent::QuitApplication,
+                generation: 2,
+                ..
+            }
+        ));
+        assert!(coordinator.poll(2, Instant::now()).is_none());
+        assert!(matches!(
+            coordinator.phase(),
+            ShutdownPhase::Requested {
+                intent: ShutdownIntent::QuitApplication,
+                generation: 2,
+                ..
+            }
+        ));
+
+        coordinator.begin_wait(2, Supervisor::new().subscribe());
+        coordinator.record_completion(2, synthetic_result(true));
+        let (settlement, _) = coordinator
+            .poll(2, Instant::now())
+            .expect("the new generation approves");
+        assert_eq!(settlement.outcome, ShutdownOutcome::Approved);
+        assert!(matches!(
+            coordinator.phase(),
+            ShutdownPhase::Approved {
+                intent: ShutdownIntent::QuitApplication,
+                generation: 2,
+            }
+        ));
+    }
+
+    #[test]
+    fn deferred_request_tracks_generation_through_approval_and_expiry() {
+        let mut coordinator = ShutdownCoordinator::default();
+        coordinator
+            .submit(
+                ShutdownIntent::QuitApplication,
+                Instant::now() + WINDOW_CLOSE_TIMEOUT,
+            )
+            .expect("deferred shutdown admission");
+        coordinator.begin_wait(1, Supervisor::new().subscribe());
+        coordinator.await_deferred_request(1);
+        coordinator.record_completion(1, synthetic_result(true));
+        coordinator
+            .poll(1, Instant::now())
+            .expect("completion approves the deferred request");
+        assert_eq!(
+            coordinator.action(),
+            ShutdownAction::CompleteDeferredRequest(true)
+        );
+        assert!(coordinator.deferred_pending());
+        assert_eq!(coordinator.take_deferred_terminal(1), Some(true));
+        assert_eq!(coordinator.take_deferred_terminal(1), None);
+        assert_eq!(coordinator.action(), ShutdownAction::QuitApplication);
+
+        let mut expiring = ShutdownCoordinator::default();
+        expiring
+            .submit(
+                ShutdownIntent::QuitApplication,
+                Instant::now() + WINDOW_CLOSE_TIMEOUT,
+            )
+            .expect("deferred expiry admission");
+        expiring.begin_wait(1, Supervisor::new().subscribe());
+        expiring.await_deferred_request(1);
+        let settlement = expiring
+            .expire(Instant::now() + WINDOW_CLOSE_TIMEOUT)
+            .expect("the deferred request expires");
+        assert_eq!(
+            settlement.outcome,
+            ShutdownOutcome::Rejected(ShutdownRejection::DeadlineExpired)
+        );
+        assert_eq!(
+            expiring.action(),
+            ShutdownAction::CompleteDeferredRequest(false)
+        );
+        assert_eq!(expiring.take_deferred_terminal(1), Some(false));
+        assert!(!expiring.blocks_actions());
+    }
+
+    #[test]
+    fn approved_close_removes_the_window_without_quitting_the_application() {
+        let mut coordinator = ShutdownCoordinator::default();
+        coordinator
+            .submit(
+                ShutdownIntent::CloseWindow,
+                Instant::now() + WINDOW_CLOSE_TIMEOUT,
+            )
+            .expect("close admission");
+        coordinator.begin_wait(1, Supervisor::new().subscribe());
+        coordinator.record_completion(1, synthetic_result(true));
+        coordinator
+            .poll(1, Instant::now())
+            .expect("completion approves the close");
+        assert_eq!(coordinator.action(), ShutdownAction::RemoveWindow);
+        assert_eq!(
+            coordinator
+                .submit(
+                    ShutdownIntent::QuitApplication,
+                    Instant::now() + WINDOW_CLOSE_TIMEOUT,
+                )
+                .expect("quit escalation"),
+            ShutdownAdmission::Approved
+        );
+        assert_eq!(coordinator.action(), ShutdownAction::QuitApplication);
+    }
+
+    #[test]
+    fn idle_blocking_wait_completes_without_blocking() {
+        let supervisor = Supervisor::new();
+        let jobs = NativeEventJobManager::default();
+        let subscription = supervisor.subscribe();
+        let mut job_subscription = jobs.subscribe();
+        assert!(wait_for_owned_jobs_blocking(
+            &supervisor,
+            &subscription,
+            &jobs,
+            &mut job_subscription,
+            Duration::from_millis(1),
+        ));
+    }
+
+    #[test]
+    fn shutdown_generation_exhaustion_is_typed_without_wrapping() {
+        let mut coordinator = ShutdownCoordinator::default();
+        coordinator.force_rejected_generation_for_test(u64::MAX);
+        let error = coordinator
+            .submit(
+                ShutdownIntent::QuitApplication,
+                Instant::now() + WINDOW_CLOSE_TIMEOUT,
+            )
+            .expect_err("exhausted generation must not wrap");
+        assert_eq!(error, ShutdownDiagnostic::GenerationExhausted);
+        assert!(matches!(
+            coordinator.phase(),
+            ShutdownPhase::Rejected {
+                generation: u64::MAX,
+                reason: ShutdownRejection::DeadlineExpired,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn shutdown_diagnostics_are_typed_and_name_the_retained_failure() {
+        let diagnostic = ShutdownDiagnostic::CleanupIncomplete {
+            intent: ShutdownIntent::QuitApplication,
+        };
+        assert!(
+            diagnostic
+                .to_string()
+                .contains("Native Quit cancelled: owned cleanup did not finish within its deadline")
+        );
+        let capture = ShutdownDiagnostic::CaptureFailure {
+            intent: ShutdownIntent::CloseWindow,
+            message: "capture failure".into(),
+            session_errors: vec!["session detail".into()],
+            stderr: "stderr detail".into(),
+        };
+        let text = capture.to_string();
+        assert!(text.contains("capture failure"));
+        assert!(text.contains("session detail"));
+        assert!(text.contains("stderr detail"));
+    }
+
+    #[test]
+    fn shutdown_finish_records_typed_capture_and_job_diagnostics() {
+        let supervisor = Supervisor::new();
+        let jobs = NativeEventJobManager::default();
+        let coordinator = Arc::new(Mutex::new(ShutdownCoordinator::default()));
+        let cleanup = ShutdownCleanup::new(supervisor, jobs, Arc::clone(&coordinator));
+        let snapshot = Snapshot {
+            phase: Phase::Error,
+            message: "capture failed".into(),
+            stderr: "capture stderr".into(),
+            ..Default::default()
+        };
+        let job = NativeEventJobSnapshot {
+            status: NativeEventJobStatus::Failed {
+                message: "job failed".into(),
+            },
+            diagnostics: "job diagnostics".into(),
+            ..Default::default()
+        };
+        cleanup.finish(
+            ShutdownIntent::QuitApplication,
+            &CleanupResult {
+                terminal: false,
+                capture: snapshot,
+                job,
+            },
+        );
+        let diagnostics = cleanup
+            .lock_coordinator()
+            .diagnostics();
+        assert!(
+            diagnostics.contains(&ShutdownDiagnostic::CleanupIncomplete {
+                intent: ShutdownIntent::QuitApplication,
+            })
+        );
+        assert!(diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            ShutdownDiagnostic::CaptureFailure { message, stderr, .. }
+                if message == "capture failed" && stderr == "capture stderr"
+        )));
+        assert!(diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            ShutdownDiagnostic::JobFailure { diagnostics, .. }
+                if diagnostics == "job diagnostics"
+        )));
+    }
+
+    #[test]
+    fn forced_waiting_deadline_expires_the_current_generation() {
+        let mut coordinator = ShutdownCoordinator::default();
+        coordinator
+            .submit(
+                ShutdownIntent::QuitApplication,
+                Instant::now() + WINDOW_CLOSE_TIMEOUT,
+            )
+            .expect("forced deadline admission");
+        coordinator.begin_wait(1, Supervisor::new().subscribe());
+        let generation = coordinator
+            .force_waiting_deadline(Instant::now() - Duration::from_millis(1))
+            .expect("waiting generation");
+        assert_eq!(generation, 1);
+        let settlement = coordinator
+            .expire(Instant::now())
+            .expect("forced deadline expires");
+        assert_eq!(
+            settlement.outcome,
+            ShutdownOutcome::Rejected(ShutdownRejection::DeadlineExpired)
+        );
+    }
+
+    #[test]
+    fn cleanup_begin_immediately_settles_when_idle() {
+        let supervisor = Supervisor::new();
+        let jobs = NativeEventJobManager::default();
+        let coordinator = Arc::new(Mutex::new(ShutdownCoordinator::default()));
+        let cleanup = ShutdownCleanup::new(supervisor, jobs, Arc::clone(&coordinator));
+        let start = cleanup.begin(
+            ShutdownIntent::CloseWindow,
+            WINDOW_CLOSE_TIMEOUT,
+            Instant::now(),
+        );
+        assert!(matches!(start, ShutdownStart::Immediate { .. }));
+        let ShutdownStart::Immediate { generation } = start else {
+            return;
+        };
+        let settlement = cleanup
+            .settle(generation, Instant::now())
+            .expect("immediate settlement");
+        assert_eq!(settlement.outcome, ShutdownOutcome::Approved);
+        assert_eq!(
+            cleanup.lock_coordinator().action(),
+            ShutdownAction::RemoveWindow
+        );
+    }
+}

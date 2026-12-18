@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleExecutable</key><string>prophesee-gpui</string>
+  <key>CFBundleExecutable</key><string>prophesee-capture</string>
   <key>CFBundleIdentifier</key><string>me.cokoala.prophesee-capture</string>
   <key>CFBundleName</key><string>Prophesee Capture</string>
   <key>CFBundleDisplayName</key><string>Prophesee Capture</string>

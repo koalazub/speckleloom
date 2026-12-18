@@ -61,7 +61,7 @@ mod tests {
 
     #[test]
     fn bundled_rerun_app_follows_relocated_bundle_resources() {
-        let executable = Path::new("/Applications/Moved Capture.app/Contents/MacOS/prophesee-gpui");
+        let executable = Path::new("/Applications/Moved Capture.app/Contents/MacOS/prophesee-capture");
         assert_eq!(
             bundled_rerun_app(executable, |path| {
                 path == Path::new("/Applications/Moved Capture.app/Contents/Resources/Rerun.app")

@@ -1,48 +1,6 @@
-import AppKit
-import CoreFoundation
+import Foundation
 
 @MainActor private var installedBridges = InstalledBridges()
-
-@c public func prophesee_appkit_install_termination_bridge(
-    _ start: @convention(c) () -> Int32,
-    _ wake: @convention(c) () -> Void
-) -> Int32 {
-    guard Thread.isMainThread else {
-        return TerminationInstallStatus.notMainThread.code
-    }
-    let callbacks = TerminationCallbacks(start: start, wake: wake)
-    return MainActor.assumeIsolated {
-        installedBridges.installTermination(callbacks: callbacks).code
-    }
-}
-
-@c public func prophesee_appkit_reply_termination(_ terminal: Int32) -> Int32 {
-    guard Thread.isMainThread else {
-        return TerminationReplyStatus.notMainThread.code
-    }
-    return MainActor.assumeIsolated {
-        installedBridges.replyTermination(terminal: terminal != 0).code
-    }
-}
-
-@c public func prophesee_appkit_schedule_termination_wake(_ delayMilliseconds: UInt64) -> Int32 {
-    if Thread.isMainThread {
-        return MainActor.assumeIsolated {
-            installedBridges.scheduleTerminationWake(afterMilliseconds: delayMilliseconds).code
-        }
-    }
-    RunLoop.main.perform(inModes: [.common, .modalPanel, .eventTracking]) {
-        MainActor.assumeIsolated {
-            if delayMilliseconds == 0 {
-                _ = installedBridges.invokeTerminationWakeNow()
-            } else {
-                _ = installedBridges.scheduleTerminationWake(afterMilliseconds: delayMilliseconds)
-            }
-        }
-    }
-    CFRunLoopWakeUp(CFRunLoopGetMain())
-    return TerminationWakeStatus.scheduled.code
-}
 
 @c public func prophesee_appkit_install_usb_watcher(
     _ callback: @convention(c) (Int32) -> Void

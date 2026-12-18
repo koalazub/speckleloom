@@ -1,4 +1,5 @@
-use crate::native_termination::appkit_contract;
+#[path = "../tools/appkit-bridge/rust/display_contract.rs"]
+mod display_contract;
 
 pub const MAX_DISPLAY_FPS: u16 = 240;
 const DEFAULT_DISPLAY_FPS: u16 = 60;
@@ -13,24 +14,36 @@ pub struct DisplayCapabilities {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayUnavailable {
+    Unavailable,
+    NotMainThread,
+    Unknown(i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DisplayProbe {
     Available { width: u32, height: u32 },
-    Unavailable,
+    Unavailable(DisplayUnavailable),
 }
 
 impl DisplayProbe {
     fn from_bridge(status: i32, width: u32, height: u32) -> Self {
-        if status == appkit_contract::DISPLAY_OK {
-            Self::Available { width, height }
-        } else {
-            Self::Unavailable
+        match status {
+            display_contract::DISPLAY_OK => Self::Available { width, height },
+            display_contract::DISPLAY_UNAVAILABLE => {
+                Self::Unavailable(DisplayUnavailable::Unavailable)
+            }
+            display_contract::DISPLAY_NOT_MAIN_THREAD => {
+                Self::Unavailable(DisplayUnavailable::NotMainThread)
+            }
+            other => Self::Unavailable(DisplayUnavailable::Unknown(other)),
         }
     }
 
     fn dimensions(self) -> (u32, u32) {
         match self {
             Self::Available { width, height } => (width, height),
-            Self::Unavailable => (0, 0),
+            Self::Unavailable(_) => (0, 0),
         }
     }
 }
@@ -127,12 +140,24 @@ mod tests {
             (assembled.visible_width, assembled.visible_height),
             (3_456, 2_234)
         );
-        let fallback = assemble_display(0, DisplayProbe::Unavailable, available);
+        let fallback = assemble_display(
+            0,
+            DisplayProbe::Unavailable(DisplayUnavailable::Unavailable),
+            available,
+        );
         assert_eq!(fallback.max_fps, DEFAULT_DISPLAY_FPS);
         assert_eq!((fallback.native_width, fallback.native_height), (0, 0));
         assert_eq!(
-            DisplayProbe::from_bridge(1, 10, 20),
-            DisplayProbe::Unavailable
+            DisplayProbe::from_bridge(super::display_contract::DISPLAY_UNAVAILABLE, 10, 20),
+            DisplayProbe::Unavailable(DisplayUnavailable::Unavailable)
+        );
+        assert_eq!(
+            DisplayProbe::from_bridge(super::display_contract::DISPLAY_NOT_MAIN_THREAD, 10, 20),
+            DisplayProbe::Unavailable(DisplayUnavailable::NotMainThread)
+        );
+        assert_eq!(
+            DisplayProbe::from_bridge(9, 10, 20),
+            DisplayProbe::Unavailable(DisplayUnavailable::Unknown(9))
         );
         assert_eq!(bounded_display_fps(120), 120);
     }

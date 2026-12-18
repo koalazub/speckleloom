@@ -23,9 +23,9 @@ pub const OPEN_SOURCE_CREDITS: [OpenSourceCredit; 5] = [
         license: "MIT",
     },
     OpenSourceCredit {
-        project: "GPUI",
-        attribution: "Zed Industries",
-        license: "Apache-2.0",
+        project: "Rune and its forks",
+        attribution: "Anomaly",
+        license: "MIT",
     },
     OpenSourceCredit {
         project: "Rerun",
@@ -101,6 +101,16 @@ impl AboutInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credits_include_rune_and_its_forks() {
+        assert!(OPEN_SOURCE_CREDITS.iter().any(|credit| {
+            credit.project == "Rune and its forks"
+                && credit.attribution == "Anomaly"
+                && credit.license == "MIT"
+        }));
+        assert_eq!(OPEN_SOURCE_CREDITS.len(), 5);
+    }
 
     #[test]
     fn platform_label_maps_known_platforms_and_preserves_unknown_names() {

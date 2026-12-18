@@ -321,8 +321,8 @@ if not ($lock_path | path exists) {
                 if $commit != $expected_rev {
                     $problems = ($problems | append $"Cargo.lock: ($name) resolves to ($commit), not ($expected_rev)")
                 }
-            } else if $rune_crate {
-                $problems = ($problems | append $"Cargo.lock: ($name) resolves from foreign Rune git source ($url)")
+            } else {
+                $problems = ($problems | append $"Cargo.lock: ($name) resolves from non-Rune git source ($url)")
             }
         } else if $rune_crate {
             $problems = ($problems | append $"Cargo.lock: ($name) resolves from ($source), not the pinned Rune git source")

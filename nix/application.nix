@@ -38,9 +38,9 @@ let
     name = applicationName;
     identifier = bundleIdentifier;
     version = version;
-    executable = "prophesee-gpui";
+    executable = "prophesee-capture";
     executables = [
-      "prophesee-gpui"
+      "prophesee-capture"
       "capture_native"
       "capture_replay"
       "prophesee-events"

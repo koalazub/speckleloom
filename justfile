@@ -59,7 +59,7 @@ rust-lock:
     cargo update --manifest-path research/Cargo.toml --package anyhow --precise 1.0.104
 
 rust-lock-refresh:
-    cargo update --package prophesee-gpui --package prophesee-events --package gpui --package gpui_platform --package native-piezo
+    cargo update --package prophesee-capture --package prophesee-events --package native-piezo
 
 rust-clippy: clean-if-needed swift-appkit-build
     cargo clippy --workspace --all-targets --locked -- -D elided_lifetimes_in_paths
@@ -68,19 +68,19 @@ rust-clippy-package package:
     cargo clippy -p {{ package }} --all-targets --locked -- -D elided_lifetimes_in_paths -D dead_code -D unused -A unused_extern_crates
 
 rust-test-package package:
-    cargo nextest run -p {{ package }} {{ if package == "prophesee-gpui" { "--features prophesee-gpui/test-support" } else { "" } }} --locked --no-fail-fast
+    cargo nextest run -p {{ package }} {{ if package == "prophesee-capture" { "--features prophesee-capture/test-support" } else { "" } }} --locked --no-fail-fast
 
 piezo-probe seconds="5":
     cargo run -p native-piezo --example probe --locked -- {{ seconds }}
 
 bench-probe:
-    cargo run -p prophesee-gpui --bin prophesee-gpui --locked -- --bench-probe
+    cargo run -p prophesee-capture --bin prophesee-capture --locked -- --bench-probe
 
 rust-test-target package target:
-    cargo nextest run -p {{ package }} {{ if package == "prophesee-gpui" { "--features prophesee-gpui/test-support" } else { "" } }} --locked --no-fail-fast --test {{ target }}
+    cargo nextest run -p {{ package }} {{ if package == "prophesee-capture" { "--features prophesee-capture/test-support" } else { "" } }} --locked --no-fail-fast --test {{ target }}
 
 rust-test-bin package bin:
-    cargo nextest run -p {{ package }} {{ if package == "prophesee-gpui" { "--features prophesee-gpui/test-support" } else { "" } }} --locked --no-fail-fast --bin {{ bin }}
+    cargo nextest run -p {{ package }} {{ if package == "prophesee-capture" { "--features prophesee-capture/test-support" } else { "" } }} --locked --no-fail-fast --bin {{ bin }}
 
 toolchain-versions:
     rustc --version
@@ -122,7 +122,7 @@ rune-nix-check:
 
 check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus (sim-sweep "16") rune-pin-check
 
-style-guardrail: swift-appkit-build (rust-test-target "prophesee-gpui" "style_guardrail")
+style-guardrail: swift-appkit-build (rust-test-target "prophesee-capture" "style_guardrail")
 
 check: check-fast rust-clippy research-clippy test research-test package
     nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.bundle' 'path:{{justfile_directory()}}#checks.aarch64-darwin.installer'
@@ -216,10 +216,10 @@ events-cli-test: events-cli-build
     cargo nextest run -p prophesee-events --locked --no-fail-fast
 
 mcp-build:
-    cargo build -p prophesee-gpui --locked
+    cargo build -p prophesee-capture --locked
 
 mcp-test: mcp-build
-    cargo nextest run -p prophesee-gpui --locked --no-fail-fast -E 'test(mcp_server)'
+    cargo nextest run -p prophesee-capture --locked --no-fail-fast -E 'test(mcp_server)'
 
 research-build:
     cargo build --manifest-path research/Cargo.toml --release --locked
@@ -255,7 +255,7 @@ rust-format-check:
     cargo fmt --all -- --check
 
 rust-test filter="all()": build
-    with-env { RUST_MIN_STACK: "16777216" } { cargo nextest run --workspace --all-targets --locked --features prophesee-gpui/test-support --no-fail-fast -E '{{ filter }}' }
+    with-env { RUST_MIN_STACK: "16777216" } { cargo nextest run --workspace --all-targets --locked --features prophesee-capture/test-support --no-fail-fast -E '{{ filter }}' }
 
 replay-benchmark events="10000000" seeks="200":
     let fixture = ($env.TMPDIR | path join "native-replay-bench.mcap"); cargo run -p native-replay --example replay_bench --release --locked -- --fixture-events {{events}} --fixture-path $fixture --seek-samples {{seeks}}
@@ -273,7 +273,7 @@ camera-test:
     cargo test --locked --test native_camera_live -- --ignored --nocapture
 
 camera-discover:
-    cargo nextest run -p prophesee-gpui --locked --run-ignored only -E 'test(live_catalog_discovers_the_connected_camera)' --no-fail-fast --no-capture
+    cargo nextest run -p prophesee-capture --locked --run-ignored only -E 'test(live_catalog_discovers_the_connected_camera)' --no-fail-fast --no-capture
 
 camera-calibrate:
-    cargo nextest run -p prophesee-gpui --locked --run-ignored only -E 'test(live_calibration_only_reaches_completed_with_real_camera)' --no-fail-fast --no-capture
+    cargo nextest run -p prophesee-capture --locked --run-ignored only -E 'test(live_calibration_only_reaches_completed_with_real_camera)' --no-fail-fast --no-capture

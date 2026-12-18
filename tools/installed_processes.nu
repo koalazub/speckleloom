@@ -26,7 +26,7 @@ export def installed-processes [ps_output: string] {
 }
 
 export def blocking-processes [processes: list<record<pid: string, binary: string, command: string>>] {
-    $processes | where {|proc| $proc.binary != "prophesee-gpui" and $proc.binary != "capture_replay" }
+    $processes | where {|proc| $proc.binary != "prophesee-capture" and $proc.binary != "capture_replay" }
 }
 
 export def format-processes [processes: list<record<pid: string, binary: string, command: string>>] {

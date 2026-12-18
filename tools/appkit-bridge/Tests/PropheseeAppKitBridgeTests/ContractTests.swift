@@ -4,21 +4,6 @@ import Testing
 
 @Test
 func bridgeStatusCodesUseTheContractConstants() {
-    #expect(TerminationInstallStatus.installed.code == PROPHESEE_APPKIT_INSTALL_INSTALLED)
-    #expect(TerminationInstallStatus.alreadyInstalled.code == PROPHESEE_APPKIT_INSTALL_ALREADY_INSTALLED)
-    #expect(TerminationInstallStatus.notMainThread.code == PROPHESEE_APPKIT_INSTALL_NOT_MAIN_THREAD)
-    #expect(TerminationInstallStatus.missingDelegate.code == PROPHESEE_APPKIT_INSTALL_MISSING_DELEGATE)
-    #expect(TerminationInstallStatus.unexpectedFailure.code == PROPHESEE_APPKIT_INSTALL_UNEXPECTED_FAILURE)
-    #expect(TerminationInstallStatus.delegateConflict.code == PROPHESEE_APPKIT_INSTALL_DELEGATE_CONFLICT)
-
-    #expect(TerminationReplyStatus.replied.code == PROPHESEE_APPKIT_REPLY_REPLIED)
-    #expect(TerminationReplyStatus.noBridge.code == PROPHESEE_APPKIT_REPLY_NO_BRIDGE)
-    #expect(TerminationReplyStatus.notMainThread.code == PROPHESEE_APPKIT_REPLY_NOT_MAIN_THREAD)
-    #expect(TerminationReplyStatus.noDeferredRequest.code == PROPHESEE_APPKIT_REPLY_NO_DEFERRED_REQUEST)
-
-    #expect(TerminationWakeStatus.scheduled.code == PROPHESEE_APPKIT_WAKE_SCHEDULED)
-    #expect(TerminationWakeStatus.noBridge.code == PROPHESEE_APPKIT_WAKE_NO_BRIDGE)
-
     #expect(UsbInstallStatus.installed.code == PROPHESEE_APPKIT_USB_INSTALL_INSTALLED)
     #expect(UsbInstallStatus.alreadyInstalled.code == PROPHESEE_APPKIT_USB_INSTALL_ALREADY_INSTALLED)
     #expect(UsbInstallStatus.notMainThread.code == PROPHESEE_APPKIT_USB_INSTALL_NOT_MAIN_THREAD)
@@ -32,17 +17,6 @@ func bridgeStatusCodesUseTheContractConstants() {
     #expect(DisplayQueryStatus.ok.code == PROPHESEE_APPKIT_DISPLAY_OK)
     #expect(DisplayQueryStatus.unavailable.code == PROPHESEE_APPKIT_DISPLAY_UNAVAILABLE)
     #expect(DisplayQueryStatus.notMainThread.code == PROPHESEE_APPKIT_DISPLAY_NOT_MAIN_THREAD)
-}
-
-@Test
-func terminationDecisionCodesUseTheContractConstants() {
-    #expect(TerminationDecision.cancel.code == PROPHESEE_APPKIT_TERMINATION_CANCEL)
-    #expect(TerminationDecision.approve.code == PROPHESEE_APPKIT_TERMINATION_APPROVE)
-    #expect(TerminationDecision.deferred.code == PROPHESEE_APPKIT_TERMINATION_DEFER)
-    #expect(TerminationDecision(reply: PROPHESEE_APPKIT_TERMINATION_CANCEL) == .cancel)
-    #expect(TerminationDecision(reply: PROPHESEE_APPKIT_TERMINATION_APPROVE) == .approve)
-    #expect(TerminationDecision(reply: PROPHESEE_APPKIT_TERMINATION_DEFER) == .deferred)
-    #expect(TerminationDecision(reply: PROPHESEE_APPKIT_TERMINATION_DEFER + 1) == nil)
 }
 
 @Test

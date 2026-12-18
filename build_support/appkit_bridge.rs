@@ -12,7 +12,7 @@ pub fn link(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let library = directory.join(format!("lib{LIBRARY}.dylib"));
     if !library.is_file() {
         println!(
-            "cargo:warning={} is missing; run `just swift-appkit-build` before linking prophesee-gpui",
+            "cargo:warning={} is missing; run `just swift-appkit-build` before linking prophesee-capture",
             library.display()
         );
     }

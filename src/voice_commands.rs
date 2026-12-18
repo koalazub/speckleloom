@@ -165,12 +165,12 @@ mod tests {
     #[test]
     fn invocation_flag_detection() {
         let args = vec![
-            OsString::from("prophesee-gpui"),
+            OsString::from("prophesee-capture"),
             OsString::from(VOICE_COMMANDS_FLAG),
         ];
         assert!(invocation_requests_voice_commands(&args));
         assert!(!invocation_requests_voice_commands(&[OsString::from(
-            "prophesee-gpui"
+            "prophesee-capture"
         )]));
         assert!(!invocation_requests_voice_commands(&[OsString::from(
             "--voice-command"
@@ -181,8 +181,10 @@ mod tests {
     fn voice_commands_setting_defaults_on_and_round_trips_through_persistence() {
         use crate::settings::{Settings, SettingsChanges};
         assert!(Settings::default().voice_commands());
-        let path =
-            std::env::temp_dir().join(format!("gpui-voice-settings-{}.conf", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "prophesee-voice-settings-{}.conf",
+            std::process::id()
+        ));
         let stored = Settings::default()
             .changed(SettingsChanges {
                 voice_commands: Some(false),

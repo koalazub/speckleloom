@@ -189,7 +189,7 @@ pub(crate) fn run() -> i32 {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("prophesee-gpui MCP server: failed to start Tokio runtime: {error}");
+            eprintln!("prophesee-capture MCP server: failed to start Tokio runtime: {error}");
             return 1;
         }
     };
@@ -208,7 +208,7 @@ pub(crate) fn run() -> i32 {
     match outcome {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("prophesee-gpui MCP server: {error:#}");
+            eprintln!("prophesee-capture MCP server: {error:#}");
             1
         }
     }
@@ -829,12 +829,12 @@ mod tests {
     #[test]
     fn invocation_flag_detection() {
         let args = vec![
-            OsString::from("prophesee-gpui"),
+            OsString::from("prophesee-capture"),
             OsString::from(MCP_SERVER_FLAG),
         ];
         assert!(invocation_requests_server(&args));
         assert!(!invocation_requests_server(&[OsString::from(
-            "prophesee-gpui"
+            "prophesee-capture"
         )]));
         assert!(!invocation_requests_server(&[OsString::from("--mcp")]));
     }

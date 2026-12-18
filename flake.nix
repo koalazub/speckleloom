@@ -1,5 +1,5 @@
 {
-  description = "Private macOS Prophesee event-camera GPUI application development environment";
+  description = "Private macOS Prophesee event-camera Rune application development environment";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   inputs.fenix = {
@@ -127,16 +127,10 @@
         }) runePackages
       );
       runeVendorFor = package: if package.source == runeSourcePrefix then runeVendor else cargoVendor;
-      gpuiPackage = lib.findFirst (
-        package: package.name == "gpui" && package ? source
-      ) null cargoLockPackages;
       cargoVendor = rustPlatform.importCargoLock {
         lockFile = rustSource + "/Cargo.lock";
         outputHashes = {
           "rune-0.0.1" = "sha256-TtOGoe6T4nmByFfxWzAl86Zij/Cwfj0dmZFs1GpFS5Q=";
-          "gpui-0.3.0" = "sha256-X3AGFBE+FmZoFfKQjE34xwS+OHsHeGq7RS21SNpmU8M=";
-          "wasm_thread-0.3.3" = "sha256-+lRLCIk0S6Y5ORYjDKsYYHia2FtoSoh+rWkQh7mnPBE=";
-          "zed-font-kit-0.14.1-zed" = "sha256-KXygi0olNQi5yM8eaJVykNDtbPMDjT+cWPBF8UrtXR4=";
         };
       };
       runeVendor =
@@ -165,10 +159,6 @@
           {
             name = "Cargo.lock";
             path = "${cargoVendor}/Cargo.lock";
-          }
-          {
-            name = "gpui";
-            path = "${cargoVendor}/gpui-${gpuiPackage.version}";
           }
         ]
       );
