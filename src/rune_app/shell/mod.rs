@@ -1,27 +1,26 @@
-use rune::{Cx, El, col, el, text};
+mod centre;
+mod commands;
+mod keys;
+mod layout;
+mod model;
+mod notifications;
+mod palette;
+mod rename;
+mod style;
+mod view;
 
-use crate::rune_app::state::AppState;
+pub use centre::*;
+pub use commands::*;
+pub use keys::{
+    PaletteKey, on_key, open_palette_shortcut, palette_key, playback_shortcut_from_key,
+};
+pub use layout::*;
+pub use model::*;
+pub use notifications::*;
+pub use palette::*;
+pub use rename::*;
+pub use style::Ui;
+pub use view::view;
 
-#[derive(Default)]
-pub struct ShellState {
-    pub status_line: String,
-}
-
-pub fn view(_app: &AppState, _cx: &mut Cx<AppState>) -> El {
-    col()
-        .key("capture-shell-root")
-        .role("application")
-        .label("Prophesee Capture")
-        .child(
-            el().key("capture-toolbar")
-                .role("toolbar")
-                .label("Capture session")
-                .child(text("Prophesee Capture")),
-        )
-        .child(
-            el().key("capture-centre")
-                .role("main")
-                .label("Capture centre")
-                .grow(1.0),
-        )
-}
+#[cfg(test)]
+mod tests;
