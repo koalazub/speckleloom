@@ -272,10 +272,15 @@ pub(super) fn temporary_path(output: &Path) -> Result<PathBuf, ClipError> {
 }
 
 pub(super) fn wallclock_ns() -> Result<u64, ClipError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos().min(u128::from(u64::MAX)) as u64)
-        .map_err(|error| ClipError::Rejected(format!("system clock is invalid: {error}")))
+    let duration = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration,
+        Err(error) => {
+            return Err(ClipError::Rejected(format!(
+                "system clock is invalid: {error}"
+            )));
+        }
+    };
+    Ok(duration.as_nanos().min(u128::from(u64::MAX)) as u64)
 }
 
 pub(super) fn rejected(error: impl std::fmt::Display) -> ClipError {

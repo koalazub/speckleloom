@@ -111,7 +111,7 @@ impl ExportHandle {
         let output_path: PathBuf = output_path;
         let mode = clip_mode_to_replay(clip_mode);
         let cancel_thread = Arc::clone(&cancel);
-        let handle = thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("replay-clip-export".into())
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -238,8 +238,11 @@ impl ExportHandle {
                         Err("clip export completion receiver was dropped".to_owned())
                     }
                 }
-            })
-            .map_err(|error| error.to_string())?;
+            });
+        let handle = match spawned {
+            Ok(handle) => handle,
+            Err(error) => return Err(error.to_string()),
+        };
         self.active = Some(ActiveExport {
             request_id,
             cancel,
@@ -284,12 +287,15 @@ impl ExportHandle {
             return Ok(None);
         };
         let thread_result = match active.handle.take() {
-            Some(handle) => handle.join().map_err(|panic| {
-                format!(
-                    "clip export worker panicked: {}",
-                    panic_message(panic.as_ref())
-                )
-            })?,
+            Some(handle) => match handle.join() {
+                Ok(result) => result,
+                Err(panic) => {
+                    return Err(format!(
+                        "clip export worker panicked: {}",
+                        panic_message(panic.as_ref())
+                    ));
+                }
+            },
             None => Ok(()),
         };
         let merged = match completion {
@@ -314,12 +320,13 @@ impl ExportHandle {
         };
         active.cancel.store(true, Ordering::Release);
         match active.handle.take() {
-            Some(handle) => handle.join().map_err(|panic| {
-                format!(
+            Some(handle) => match handle.join() {
+                Ok(result) => result,
+                Err(panic) => Err(format!(
                     "clip export worker panicked: {}",
                     panic_message(panic.as_ref())
-                )
-            })?,
+                )),
+            },
             None => Ok(()),
         }
     }

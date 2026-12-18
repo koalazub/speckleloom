@@ -77,12 +77,15 @@ pub(super) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 pub(super) fn join_output(output: &OutputBus, output_thread: JoinHandle<()>) -> Result<(), String> {
-    output_thread.join().map_err(|panic| {
-        format!(
-            "replay output thread panicked: {}",
-            panic_message(panic.as_ref())
-        )
-    })?;
+    match output_thread.join() {
+        Ok(()) => {}
+        Err(panic) => {
+            return Err(format!(
+                "replay output thread panicked: {}",
+                panic_message(panic.as_ref())
+            ));
+        }
+    }
     if let Some(error) = output.failed() {
         return Err(format!("replay output failed: {error}"));
     }
@@ -178,8 +181,14 @@ pub(super) fn run() -> Result<u8, String> {
             }
         }
     };
-    let playback_end_us = u64::try_from(playback_end_us_exclusive - 1)
-        .map_err(|error| format!("playback range exceeds the sensor clock: {error}"))?;
+    let playback_end_us = match u64::try_from(playback_end_us_exclusive - 1) {
+        Ok(playback_end_us) => playback_end_us,
+        Err(error) => {
+            return Err(format!(
+                "playback range exceeds the sensor clock: {error}"
+            ));
+        }
+    };
     let generation = session_generation();
     let device = match decode_device(&info) {
         Ok(device) => device,
