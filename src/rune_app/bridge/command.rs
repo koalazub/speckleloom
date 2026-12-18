@@ -83,7 +83,8 @@ mod tests {
 
     fn decode_command(bytes: &[u8]) -> Result<Command, String> {
         let mut sequence = 0_u64;
-        let message = decode_size_prefixed(bytes, &mut sequence).map_err(|error| error.to_string())?;
+        let message =
+            decode_size_prefixed(bytes, &mut sequence).map_err(|error| error.to_string())?;
         match message {
             CommonMessage::Command(command) => Ok(command),
             _ => Err("decoded message was not a command".to_owned()),

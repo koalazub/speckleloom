@@ -28,6 +28,7 @@ pub fn default_settings_path() -> PathBuf {
     home.join("Library/Application Support/Prophesee Capture/settings.conf")
 }
 
+#[derive(Debug)]
 struct StorageFailure {
     operation: &'static str,
     source: io::Error,
@@ -53,7 +54,10 @@ impl StorageFailure {
     }
 
     fn sync_directory(path: &Path) -> io::Result<()> {
-        let parent = match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        let parent = match path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             Some(parent) => parent,
             None => Path::new("."),
         };
@@ -69,8 +73,12 @@ impl StorageFailure {
     }
 
     fn create_temporary(path: &Path) -> Result<(PathBuf, fs::File), Self> {
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|source| Self::new("create settings directory", source))?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)
+                .map_err(|source| Self::new("create settings directory", source))?;
         }
         for _ in 0..64 {
             let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -230,10 +238,7 @@ pub struct SettingsPersistence {
 }
 
 impl SettingsPersistence {
-    pub fn new(
-        storage: Arc<dyn SettingsStorage + Send + Sync>,
-        wake: Arc<WakeNotify>,
-    ) -> Self {
+    pub fn new(storage: Arc<dyn SettingsStorage + Send + Sync>, wake: Arc<WakeNotify>) -> Self {
         Self {
             shared: Arc::new(SettingsWorkerShared {
                 state: Mutex::new(SettingsWorkerState {
@@ -376,20 +381,14 @@ fn run_settings_worker(shared: Arc<SettingsWorkerShared>) {
         let completion = match request {
             SettingsRequest::Load { generation } => {
                 let result = load_settings(&handle);
-                SettingsCompletion::Loaded {
-                    generation,
-                    result,
-                }
+                SettingsCompletion::Loaded { generation, result }
             }
             SettingsRequest::Save {
                 generation,
                 settings,
             } => {
                 let result = save_settings(&handle, settings.as_ref());
-                SettingsCompletion::Saved {
-                    generation,
-                    result,
-                }
+                SettingsCompletion::Saved { generation, result }
             }
         };
         {
@@ -408,8 +407,8 @@ fn run_settings_worker(shared: Arc<SettingsWorkerShared>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileSettingsStorage, SettingsCompletion, SettingsPersistence, default_settings_path,
-        StorageFailure,
+        FileSettingsStorage, SettingsCompletion, SettingsPersistence, StorageFailure,
+        default_settings_path,
     };
     use crate::rune_app::bridge::wake::WakeNotify;
     use app_service_core::{
@@ -437,7 +436,9 @@ mod tests {
                 Err(poisoned) => poisoned.into_inner(),
             };
             if inner.fail_read {
-                return Err(SettingsStorageError::read(std::io::Error::other("unreadable")));
+                return Err(SettingsStorageError::read(std::io::Error::other(
+                    "unreadable",
+                )));
             }
             Ok(inner.contents.clone())
         }
@@ -448,7 +449,9 @@ mod tests {
                 Err(poisoned) => poisoned.into_inner(),
             };
             if inner.fail_write {
-                return Err(SettingsStorageError::write(std::io::Error::other("disk full")));
+                return Err(SettingsStorageError::write(std::io::Error::other(
+                    "disk full",
+                )));
             }
             inner.writes += 1;
             inner.contents = Some(content.to_owned());
@@ -457,8 +460,8 @@ mod tests {
     }
 
     #[test]
-    fn persisted_load_and_save_run_off_the_ui_thread_and_report_typed_results()
-    -> Result<(), String> {
+    fn persisted_load_and_save_run_off_the_ui_thread_and_report_typed_results() -> Result<(), String>
+    {
         let inner = Arc::new(Mutex::new(MemoryStorageInner {
             contents: Some("accumulation_ms=75\n".to_owned()),
             ..Default::default()
@@ -497,20 +500,19 @@ mod tests {
         assert_eq!(save.generation(), save_generation);
         assert!(matches!(
             save,
-            SettingsCompletion::Saved {
-                result: Ok(()),
-                ..
-            }
+            SettingsCompletion::Saved { result: Ok(()), .. }
         ));
         let inner = match inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         assert_eq!(inner.writes, 1);
-        assert!(inner
-            .contents
-            .as_deref()
-            .is_some_and(|text| text.contains("accumulation_ms=120")));
+        assert!(
+            inner
+                .contents
+                .as_deref()
+                .is_some_and(|text| text.contains("accumulation_ms=120"))
+        );
         Ok(())
     }
 
@@ -584,7 +586,10 @@ mod tests {
         let path = default_settings_path();
         assert!(path.ends_with("Library/Application Support/Prophesee Capture/settings.conf"));
         let storage = FileSettingsStorage::new(path);
-        assert_eq!(storage.path().file_name().and_then(|name| name.to_str()), Some("settings.conf"));
+        assert_eq!(
+            storage.path().file_name().and_then(|name| name.to_str()),
+            Some("settings.conf")
+        );
         let failure = StorageFailure::new("sync", std::io::Error::other("busy"));
         assert!(failure.to_string().contains("sync"));
         assert!(std::error::Error::source(&failure).is_some());

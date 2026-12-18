@@ -491,7 +491,9 @@ impl SettingsState {
         for command in commands {
             match command {
                 SettingsCommand::SetTheme(theme) => self.effects.theme = Some(*theme),
-                SettingsCommand::SetDefaultCentreView(view) => self.effects.centre_view = Some(*view),
+                SettingsCommand::SetDefaultCentreView(view) => {
+                    self.effects.centre_view = Some(*view)
+                }
                 SettingsCommand::SetVoiceCommands(enabled) => {
                     self.effects.voice_commands = Some(*enabled);
                 }
@@ -689,18 +691,13 @@ impl SettingsState {
         Ok(finished)
     }
 
-    pub fn recover_preferences(
-        &mut self,
-    ) -> Result<PathBuf, SettingsRecoveryOperationError> {
+    pub fn recover_preferences(&mut self) -> Result<PathBuf, SettingsRecoveryOperationError> {
         let generation = self
             .begin_recovery()
             .map_err(SettingsRecoveryOperationError::Transition)?;
         match recover_preferences_to(&self.preferences, &self.file_path) {
             Ok(backup) => {
-                let finished = match self
-                    .status
-                    .finish_recovery(generation, Ok(backup.clone()))
-                {
+                let finished = match self.status.finish_recovery(generation, Ok(backup.clone())) {
                     Ok(status) => status,
                     Err(error) => {
                         return Err(SettingsRecoveryOperationError::Transition(error));
@@ -716,10 +713,7 @@ impl SettingsState {
             }
             Err(error) => {
                 let message = error.to_string();
-                let finished = match self
-                    .status
-                    .finish_recovery(generation, Err(message))
-                {
+                let finished = match self.status.finish_recovery(generation, Err(message)) {
                     Ok(status) => status,
                     Err(transition) => {
                         return Err(SettingsRecoveryOperationError::Transition(transition));

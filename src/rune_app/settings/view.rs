@@ -75,13 +75,11 @@ fn section_style(rem_size: f32) -> TextStyle {
 }
 
 fn body_style(rem_size: f32) -> TextStyle {
-    TextStyle::new(r(BODY_TEXT_REM, rem_size), REGULAR_WEIGHT)
-        .lh(r(BODY_LINE_HEIGHT_REM, rem_size))
+    TextStyle::new(r(BODY_TEXT_REM, rem_size), REGULAR_WEIGHT).lh(r(BODY_LINE_HEIGHT_REM, rem_size))
 }
 
 fn medium_style(rem_size: f32) -> TextStyle {
-    TextStyle::new(r(BODY_TEXT_REM, rem_size), MEDIUM_WEIGHT)
-        .lh(r(BODY_LINE_HEIGHT_REM, rem_size))
+    TextStyle::new(r(BODY_TEXT_REM, rem_size), MEDIUM_WEIGHT).lh(r(BODY_LINE_HEIGHT_REM, rem_size))
 }
 
 fn caption_style(rem_size: f32) -> TextStyle {
@@ -185,8 +183,7 @@ fn segmented_choice(
     let fill = if selected { p.accent } else { p.inset };
     let text_color = if selected { p.on_accent } else { p.text };
     let border_color = if selected { p.accent } else { p.border };
-    el()
-        .key(key)
+    el().key(key)
         .role("radio")
         .label(label)
         .description(description)
@@ -273,8 +270,7 @@ fn labelled_row(
 }
 
 fn divider(p: Palette, rem_size: f32) -> El {
-    el()
-        .w_full()
+    el().w_full()
         .h(r(HAIRLINE_REM, rem_size))
         .fill(Palette::color(p.border))
 }
@@ -316,8 +312,7 @@ fn popup_button(
 ) -> El {
     let accessible_label = format!("{label}: {value_label}");
     let child_label = format!("{value_label} ▾");
-    el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(accessible_label)
         .description(description)
@@ -357,10 +352,7 @@ fn popup_menu(
         .gap(r(SPACE_TINY_REM, rem_size))
         .padding(r(SPACE_TINY_REM, rem_size))
         .fill(Palette::color(p.surface))
-        .border(
-            r(CONTROL_BORDER_REM, rem_size),
-            Palette::color(p.border),
-        )
+        .border(r(CONTROL_BORDER_REM, rem_size), Palette::color(p.border))
         .radius(r(CONTROL_RADIUS_REM, rem_size))
         .children(items)
 }
@@ -409,16 +401,12 @@ fn popup_item(
 fn keycap(label: String, capturing: bool, p: Palette, rem_size: f32) -> El {
     let fill = if capturing { p.accent } else { p.inset };
     let color = if capturing { p.on_accent } else { p.text };
-    el()
-        .min_h(r(KEYCAP_MIN_HEIGHT_REM, rem_size))
+    el().min_h(r(KEYCAP_MIN_HEIGHT_REM, rem_size))
         .items_center()
         .px(r(SPACE_SMALL_REM, rem_size))
         .py(r(SPACE_TINY_REM, rem_size))
         .fill(Palette::color(fill))
-        .border(
-            r(CONTROL_BORDER_REM, rem_size),
-            Palette::color(p.border),
-        )
+        .border(r(CONTROL_BORDER_REM, rem_size), Palette::color(p.border))
         .radius(r(CONTROL_RADIUS_REM, rem_size))
         .child(
             text(label)
@@ -456,10 +444,7 @@ fn recovery_banner(state: &SettingsState, p: Palette, rem_size: f32) -> Option<E
         .gap(r(SPACE_SMALL_REM, rem_size))
         .padding(r(SPACE_MEDIUM_REM, rem_size))
         .fill(Palette::color(p.surface))
-        .border(
-            r(CONTROL_BORDER_REM, rem_size),
-            Palette::color(p.warning),
-        )
+        .border(r(CONTROL_BORDER_REM, rem_size), Palette::color(p.warning))
         .radius(r(CARD_RADIUS_REM, rem_size))
         .child(
             text("Settings need attention")
@@ -703,14 +688,7 @@ fn recordings_group(state: &SettingsState, dark: bool, p: Palette, rem_size: f32
         .gap(r(SPACE_SMALL_REM, rem_size))
         .child(folder_button)
         .child(copy_button);
-    let output_row = labelled_row(
-        p,
-        rem_size,
-        "▭",
-        "Save recordings to",
-        None,
-        output_actions,
-    );
+    let output_row = labelled_row(p, rem_size, "▭", "Save recordings to", None, output_actions);
     let path_label = output_path_accessibility_label(&output_path);
     let path_text = text(output_path)
         .key("settings-output-path")
@@ -780,7 +758,13 @@ fn preview_group(state: &SettingsState, dark: bool, p: Palette, rem_size: f32) -
         "◐",
         "Appearance",
         Some(theme_description(preferences.theme()).to_owned()),
-        segmented_control("settings-theme-group", "Appearance", theme_choices, p, rem_size),
+        segmented_control(
+            "settings-theme-group",
+            "Appearance",
+            theme_choices,
+            p,
+            rem_size,
+        ),
     );
     let accumulation_button = popup_button(
         "accumulation-menu",
@@ -929,17 +913,21 @@ fn preview_group(state: &SettingsState, dark: bool, p: Palette, rem_size: f32) -
         rem_size,
         true,
     );
-    let min_control = needle_limit_control(min_input, min_error, "needle-soft-limit-min-error", p, rem_size);
-    card = card
-        .child(divider(p, rem_size))
-        .child(labelled_row(
-            p,
-            rem_size,
-            "↕",
-            "Needle soft limit minimum (mm)",
-            Some("Negative lower limit (default -2).".to_owned()),
-            min_control,
-        ));
+    let min_control = needle_limit_control(
+        min_input,
+        min_error,
+        "needle-soft-limit-min-error",
+        p,
+        rem_size,
+    );
+    card = card.child(divider(p, rem_size)).child(labelled_row(
+        p,
+        rem_size,
+        "↕",
+        "Needle soft limit minimum (mm)",
+        Some("Negative lower limit (default -2).".to_owned()),
+        min_control,
+    ));
     let max_error = state.needle_max_error().map(str::to_owned);
     let max_input = needle_limit_input(
         state.needle_max_input(),
@@ -951,17 +939,21 @@ fn preview_group(state: &SettingsState, dark: bool, p: Palette, rem_size: f32) -
         rem_size,
         false,
     );
-    let max_control = needle_limit_control(max_input, max_error, "needle-soft-limit-max-error", p, rem_size);
-    card = card
-        .child(divider(p, rem_size))
-        .child(labelled_row(
-            p,
-            rem_size,
-            "↕",
-            "Needle soft limit maximum (mm)",
-            Some("Positive upper limit (default 2).".to_owned()),
-            max_control,
-        ));
+    let max_control = needle_limit_control(
+        max_input,
+        max_error,
+        "needle-soft-limit-max-error",
+        p,
+        rem_size,
+    );
+    card = card.child(divider(p, rem_size)).child(labelled_row(
+        p,
+        rem_size,
+        "↕",
+        "Needle soft limit maximum (mm)",
+        Some("Positive upper limit (default 2).".to_owned()),
+        max_control,
+    ));
     let apply_limits = button(
         "settings-apply-needle-soft-limits",
         "Apply Needle Limits",
@@ -1151,10 +1143,7 @@ fn playback_group(state: &SettingsState, dark: bool, p: Palette, rem_size: f32) 
                 })
                 .children(keycaps);
             row()
-                .key(format!(
-                    "settings-shortcut-row-{}",
-                    action.config_key()
-                ))
+                .key(format!("settings-shortcut-row-{}", action.config_key()))
                 .items_center()
                 .gap(r(SPACE_MEDIUM_REM, rem_size))
                 .flex_basis(r(SHORTCUT_ROW_BASIS_REM, rem_size))
@@ -1228,10 +1217,7 @@ fn bench_group(state: &SettingsState, dark: bool, p: Palette, rem_size: f32) -> 
         rem_size,
     );
     let toggles: [(BenchToggle, bool); 6] = [
-        (
-            BenchToggle::AutoSetupBench,
-            preferences.auto_setup_bench(),
-        ),
+        (BenchToggle::AutoSetupBench, preferences.auto_setup_bench()),
         (
             BenchToggle::AutoConnectCamera,
             preferences.auto_setup_camera_connect(),
@@ -1590,7 +1576,8 @@ fn accumulation_menu(preferences: &Preferences, p: Palette, rem_size: f32) -> El
                 rem_size,
                 move |app: &mut AppState, _tx: &mut Tx| {
                     app.settings.close_popup();
-                    app.settings.apply_or_note(SettingsCommand::SetAccumulationMs(ms));
+                    app.settings
+                        .apply_or_note(SettingsCommand::SetAccumulationMs(ms));
                 },
             )
         })

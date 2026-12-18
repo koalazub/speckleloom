@@ -14,9 +14,7 @@ use app_service_core::bridge::BridgeReadTool;
 use capture_protocol_core::Source;
 use serde::{Deserialize, Serialize};
 
-use super::discovery::{
-    CameraDiscoverySnapshot, CameraDiscoveryStatus, CameraUsbSpeed,
-};
+use super::discovery::{CameraDiscoverySnapshot, CameraDiscoveryStatus, CameraUsbSpeed};
 use super::error::AgentBridgeError;
 use super::supervisor::{PreviewFrameHandle, SupervisorSnapshot};
 use super::wake::{WakeNotify, lock_unpoisoned};
@@ -81,9 +79,7 @@ impl AgentCachedDiscovery {
     pub fn from_snapshot(snapshot: &CameraDiscoverySnapshot) -> Self {
         let (state, error, cameras) = match &snapshot.status {
             CameraDiscoveryStatus::Unknown => (AgentDiscoveryState::Unknown, None, Vec::new()),
-            CameraDiscoveryStatus::Searching => {
-                (AgentDiscoveryState::Searching, None, Vec::new())
-            }
+            CameraDiscoveryStatus::Searching => (AgentDiscoveryState::Searching, None, Vec::new()),
             CameraDiscoveryStatus::Detected(candidates) => (
                 AgentDiscoveryState::Detected,
                 None,
@@ -580,8 +576,8 @@ impl AgentBridge {
     ) {
         let snapshot = build_agent_snapshot(supervisor, discovery, paint);
         let diagnostic_sequence = snapshot_diagnostic_sequence(supervisor);
-        let session_generation = (supervisor.session_generation != 0)
-            .then_some(supervisor.session_generation);
+        let session_generation =
+            (supervisor.session_generation != 0).then_some(supervisor.session_generation);
         let sensor_clock_us = supervisor
             .diagnostics
             .as_ref()
@@ -833,7 +829,7 @@ fn build_agent_snapshot(
             phase: diagnostics
                 .recording
                 .phase
-                .map(recording_phase_name),
+                .map(|phase| recording_phase_name(phase).to_owned()),
             path: diagnostics.recording.path.clone(),
             finalized: diagnostics.recording.finalized,
             bytes_written: diagnostics.recording.bytes_written,
@@ -863,10 +859,7 @@ fn build_agent_snapshot(
             paused: Some(diagnostics.preview.paused),
             fps: diagnostics.preview.fps,
             accumulation_ms: diagnostics.preview.accumulation_ms,
-            latest_frame_sequence: supervisor
-                .latest_frame
-                .as_ref()
-                .map(|frame| frame.sequence),
+            latest_frame_sequence: supervisor.latest_frame.as_ref().map(|frame| frame.sequence),
             latest_frame_sensor_clock_us: supervisor
                 .latest_frame
                 .as_ref()
@@ -877,10 +870,7 @@ fn build_agent_snapshot(
             paused: None,
             fps: None,
             accumulation_ms: None,
-            latest_frame_sequence: supervisor
-                .latest_frame
-                .as_ref()
-                .map(|frame| frame.sequence),
+            latest_frame_sequence: supervisor.latest_frame.as_ref().map(|frame| frame.sequence),
             latest_frame_sensor_clock_us: supervisor
                 .latest_frame
                 .as_ref()
@@ -892,7 +882,7 @@ fn build_agent_snapshot(
             phase: diagnostics
                 .visualization
                 .phase
-                .map(visualization_phase_name),
+                .map(|phase| visualization_phase_name(phase).to_owned()),
             error: diagnostics.visualization.error.clone(),
         },
         None => AgentVisualizationSection {
@@ -1058,7 +1048,10 @@ fn fail_listener(shared: &Arc<AgentShared>, message: String) {
 }
 
 fn prepare_socket_path(path: &Path) -> Result<(), AgentBridgeError> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent).map_err(|source| AgentBridgeError::Io {
             operation: "create agent bridge directory",
             source,
@@ -1237,10 +1230,7 @@ fn handle_agent_connection(mut stream: UnixStream, shared: Arc<AgentShared>) {
             }
         };
         let (id, kind) = match message {
-            AgentWireMessage::Request { id, tool } => (
-                id,
-                AgentRequestKind::Read { tool },
-            ),
+            AgentWireMessage::Request { id, tool } => (id, AgentRequestKind::Read { tool }),
             AgentWireMessage::Command {
                 id,
                 command,
@@ -1474,8 +1464,7 @@ mod tests {
         bridge.stop();
         let drain = bridge.take_requests();
         assert!(drain.is_empty());
-        let snapshot =
-            super::build_agent_snapshot(&SupervisorSnapshot::default(), None, None);
+        let snapshot = super::build_agent_snapshot(&SupervisorSnapshot::default(), None, None);
         assert_eq!(snapshot.app.phase, "idle");
     }
 }

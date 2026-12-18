@@ -12,9 +12,7 @@ use prophesee_events::child_progress::{
 };
 use prophesee_events::importer::SpatialRoi;
 
-use super::wake::{
-    WakeNotify, lock_unpoisoned, wait_timeout_unpoisoned, wait_unpoisoned,
-};
+use super::wake::{WakeNotify, lock_unpoisoned, wait_timeout_unpoisoned, wait_unpoisoned};
 
 pub const MAX_JOB_DIAGNOSTIC_BYTES: usize = 8192;
 const CANCEL_GRACE: Duration = Duration::from_secs(1);
@@ -157,9 +155,7 @@ pub struct NativeEventJobSnapshot {
 pub enum EventJobError {
     Closed,
     AdmissionSuspended,
-    AlreadyActive {
-        kind: Option<NativeEventJobKind>,
-    },
+    AlreadyActive { kind: Option<NativeEventJobKind> },
     EmptyExecutable,
     EmptySource,
     MissingDestination,
@@ -167,9 +163,7 @@ pub enum EventJobError {
     InvalidArguments,
     IdExhausted,
     NotCancellable,
-    Thread {
-        source: std::io::Error,
-    },
+    Thread { source: std::io::Error },
 }
 
 impl Display for EventJobError {
@@ -194,7 +188,9 @@ impl Display for EventJobError {
             }
             Self::IdExhausted => formatter.write_str("event job identifier space is exhausted"),
             Self::NotCancellable => formatter.write_str("event job cancellation is unavailable"),
-            Self::Thread { source } => write!(formatter, "could not start event job thread: {source}"),
+            Self::Thread { source } => {
+                write!(formatter, "could not start event job thread: {source}")
+            }
         }
     }
 }
@@ -256,8 +252,7 @@ pub fn progress_percent(
     if total_bytes == 0 {
         return None;
     }
-    let fraction =
-        (completed_bytes.min(total_bytes) as f64 / total_bytes as f64).clamp(0.0, 1.0);
+    let fraction = (completed_bytes.min(total_bytes) as f64 / total_bytes as f64).clamp(0.0, 1.0);
     let (base, span) = match stage {
         ProgressStage::Validate => (0.0, 20.0),
         ProgressStage::Export | ProgressStage::Analyze => (20.0, 72.0),
@@ -277,16 +272,15 @@ pub fn event_job_arguments(
         return Err(EventJobError::EmptySource);
     }
     let subcommand = match kind {
-        NativeEventJobKind::AnalyzeRerun { .. }
-        | NativeEventJobKind::InspectInterval { .. } => "view",
+        NativeEventJobKind::AnalyzeRerun { .. } | NativeEventJobKind::InspectInterval { .. } => {
+            "view"
+        }
         NativeEventJobKind::ExportArrays => "export",
     };
     let mut arguments: Vec<OsString> = vec![subcommand.into(), source.as_os_str().to_owned()];
     match kind {
         NativeEventJobKind::AnalyzeRerun { start_us, roi }
-        | NativeEventJobKind::InspectInterval {
-            start_us, roi, ..
-        } => {
+        | NativeEventJobKind::InspectInterval { start_us, roi, .. } => {
             if destination.is_some() {
                 return Err(EventJobError::InvalidArguments);
             }
@@ -558,7 +552,10 @@ impl NativeEventJobManager {
                 return Ok(false);
             }
             let cancel = state.cancel.clone().ok_or(EventJobError::NotCancellable)?;
-            if !matches!(&state.snapshot.status, NativeEventJobStatus::CancelRequested) {
+            if !matches!(
+                &state.snapshot.status,
+                NativeEventJobStatus::CancelRequested
+            ) {
                 state.snapshot.status = NativeEventJobStatus::CancelRequested;
                 state.revision = state.revision.wrapping_add(1).max(1);
             }
@@ -1094,7 +1091,10 @@ fn read_stdout_lines(stdout: std::process::ChildStdout, shared: Arc<JobShared>, 
     let mut line = Vec::with_capacity(513);
     loop {
         line.clear();
-        match (&mut reader).take(OUTPUT_LINE_LIMIT).read_until(b'\n', &mut line) {
+        match (&mut reader)
+            .take(OUTPUT_LINE_LIMIT)
+            .read_until(b'\n', &mut line)
+        {
             Ok(0) => break,
             Ok(_) => {
                 let text = String::from_utf8_lossy(&line);
@@ -1106,7 +1106,11 @@ fn read_stdout_lines(stdout: std::process::ChildStdout, shared: Arc<JobShared>, 
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
-                record_output_error(&shared, id, &format!("event tool stdout read failed: {error}"));
+                record_output_error(
+                    &shared,
+                    id,
+                    &format!("event tool stdout read failed: {error}"),
+                );
                 break;
             }
         }
@@ -1118,7 +1122,10 @@ fn read_stderr_lines(stderr: std::process::ChildStderr, shared: Arc<JobShared>, 
     let mut line = Vec::with_capacity(513);
     loop {
         line.clear();
-        match (&mut reader).take(OUTPUT_LINE_LIMIT).read_until(b'\n', &mut line) {
+        match (&mut reader)
+            .take(OUTPUT_LINE_LIMIT)
+            .read_until(b'\n', &mut line)
+        {
             Ok(0) => break,
             Ok(_) => {
                 let text = String::from_utf8_lossy(&line);
@@ -1130,7 +1137,11 @@ fn read_stderr_lines(stderr: std::process::ChildStderr, shared: Arc<JobShared>, 
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => {
-                record_output_error(&shared, id, &format!("event tool stderr read failed: {error}"));
+                record_output_error(
+                    &shared,
+                    id,
+                    &format!("event tool stderr read failed: {error}"),
+                );
                 break;
             }
         }
@@ -1226,30 +1237,36 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(export_text.first().map(String::as_str), Some("export"));
         assert!(export_text.contains(&"--output".to_owned()));
-        assert!(event_job_arguments(
-            NativeEventJobKind::ExportArrays,
-            Path::new("/recordings/source.mcap"),
-            None,
-            None
-        )
-        .is_err());
-        assert!(event_job_arguments(
-            NativeEventJobKind::AnalyzeRerun {
-                start_us: 0,
-                roi: None
-            },
-            Path::new("/recordings/source.mcap"),
-            None,
-            None
-        )
-        .is_err());
-        assert!(event_job_arguments(
-            NativeEventJobKind::ExportArrays,
-            Path::new(""),
-            Some(Path::new("/tmp/export")),
-            None
-        )
-        .is_err());
+        assert!(
+            event_job_arguments(
+                NativeEventJobKind::ExportArrays,
+                Path::new("/recordings/source.mcap"),
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            event_job_arguments(
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None
+                },
+                Path::new("/recordings/source.mcap"),
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            event_job_arguments(
+                NativeEventJobKind::ExportArrays,
+                Path::new(""),
+                Some(Path::new("/tmp/export")),
+                None
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -1320,7 +1337,10 @@ mod tests {
             return Err("event job did not reach a terminal state".to_owned());
         }
         let snapshot = manager.snapshot();
-        assert!(matches!(&snapshot.status, NativeEventJobStatus::Failed { .. }));
+        assert!(matches!(
+            &snapshot.status,
+            NativeEventJobStatus::Failed { .. }
+        ));
         assert_eq!(snapshot.status.name(), "failed");
         Ok(())
     }

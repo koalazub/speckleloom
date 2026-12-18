@@ -518,6 +518,7 @@ pub fn rate_element_id(rate: ReplayRate) -> &'static str {
 }
 
 pub struct ReplayState {
+    pub ready: bool,
     pub controller: ReplayAnalysisController,
     pub overlay: PanelOverlay,
     pub secondary_tools: Disclosure,
@@ -544,6 +545,7 @@ pub struct ReplayState {
 impl Default for ReplayState {
     fn default() -> Self {
         Self {
+            ready: false,
             controller: ReplayAnalysisController::default(),
             overlay: PanelOverlay::None,
             secondary_tools: Disclosure::Collapsed,

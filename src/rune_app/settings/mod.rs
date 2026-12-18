@@ -35,9 +35,8 @@ pub use needle::{
     parse_calibration_separation_mm, validate_separation_mm,
 };
 pub use state::{
-    LaunchPreferences, RecoveryNotice, SettingsCommandError, SettingsEffects,
-    SettingsPersistError, SettingsPopup, SettingsRecoveryOperationError, SettingsState,
-    ShortcutCapture,
+    LaunchPreferences, RecoveryNotice, SettingsCommandError, SettingsEffects, SettingsPersistError,
+    SettingsPopup, SettingsRecoveryOperationError, SettingsState, ShortcutCapture,
 };
 pub use status::{SettingsStatus, SettingsTransitionError};
 pub use view::view;

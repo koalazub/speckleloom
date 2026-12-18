@@ -2,8 +2,8 @@ use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use app_service_core::{
-    PLAYBACK_ACTIONS, PlaybackAction, PlaybackShortcuts, Settings as CoreSettings,
-    SettingsStorage, SettingsStorageError, binding_label, normalize_binding,
+    PLAYBACK_ACTIONS, PlaybackAction, PlaybackShortcuts, Settings as CoreSettings, SettingsStorage,
+    SettingsStorageError, binding_label, normalize_binding,
 };
 use native_instruments::{
     BenchPreset, DEFAULT_WAVEGEN_AMPLITUDE_VPP, DEFAULT_WAVEGEN_FREQUENCY_HZ, ScopeChannel,
@@ -52,7 +52,10 @@ fn config_keys(body: &str) -> Vec<&str> {
 #[test]
 fn preferences_commands_apply_transactionally_and_validate() -> Result<()> {
     let original = Preferences::default();
-    assert_eq!(original.accumulation_ms(), app_service_core::DEFAULT_ACCUMULATION_MS);
+    assert_eq!(
+        original.accumulation_ms(),
+        app_service_core::DEFAULT_ACCUMULATION_MS
+    );
     assert_eq!(original.theme(), ThemeMode::Dark);
     assert_eq!(original.default_source(), DefaultSource::Camera);
     assert_eq!(original.window_size(), WindowSize::MatchDisplay);
@@ -89,23 +92,31 @@ fn preferences_commands_apply_transactionally_and_validate() -> Result<()> {
     assert!(updated.auto_setup_hot_pixel_calibration());
     assert!(updated.darken_bench_displays());
     assert_eq!(original.theme(), ThemeMode::Dark);
-    assert_eq!(original.accumulation_ms(), app_service_core::DEFAULT_ACCUMULATION_MS);
+    assert_eq!(
+        original.accumulation_ms(),
+        app_service_core::DEFAULT_ACCUMULATION_MS
+    );
 
     let invalid = expect_err(original.apply_commands(&[
         SettingsCommand::SetTheme(ThemeMode::Light),
         SettingsCommand::SetAccumulationMs(0),
     ]))?;
-    assert!(matches!(invalid, SettingsValidationError::AccumulationMs(0)));
-    let empty = expect_err(original.apply_commands(&[
-        SettingsCommand::SetOutputDir(PathBuf::from("   ")),
-    ]))?;
-    assert!(matches!(empty, SettingsValidationError::EmptyOutputDirectory));
+    assert!(matches!(
+        invalid,
+        SettingsValidationError::AccumulationMs(0)
+    ));
+    let empty = expect_err(
+        original.apply_commands(&[SettingsCommand::SetOutputDir(PathBuf::from("   "))]),
+    )?;
+    assert!(matches!(
+        empty,
+        SettingsValidationError::EmptyOutputDirectory
+    ));
 
     let mut conflicting = PlaybackShortcuts::default();
     conflicting.set_bindings_for_load(PlaybackAction::JumpStart, vec!["j".to_owned()])?;
-    let conflict = expect_err(original.apply_commands(&[
-        SettingsCommand::SetPlaybackShortcuts(conflicting),
-    ]))?;
+    let conflict =
+        expect_err(original.apply_commands(&[SettingsCommand::SetPlaybackShortcuts(conflicting)]))?;
     match conflict {
         SettingsValidationError::PlaybackShortcuts { source } => {
             assert!(source.to_string().contains("assigned more than once"));
@@ -135,7 +146,10 @@ fn preferences_commands_apply_transactionally_and_validate() -> Result<()> {
         accumulation_ms: Some(120),
         ..SettingsChanges::default()
     };
-    assert_eq!(changes.into_commands(), vec![SettingsCommand::SetAccumulationMs(120)]);
+    assert_eq!(
+        changes.into_commands(),
+        vec![SettingsCommand::SetAccumulationMs(120)]
+    );
     Ok(())
 }
 
@@ -169,10 +183,7 @@ fn settings_groups_and_choice_catalogues_are_stable() -> Result<()> {
     assert_eq!(CentreView::Piezo.toggled(), CentreView::Needle);
     assert_eq!(CentreView::Needle.toggled(), CentreView::Events);
     for (size, id) in WINDOW_SIZE_CHOICES {
-        assert_eq!(
-            WindowSize::parse(size.config_value()),
-            Some(size)
-        );
+        assert_eq!(WindowSize::parse(size.config_value()), Some(size));
         assert!(id.starts_with("window-size-"));
     }
     for (theme, id) in THEME_CHOICES {
@@ -190,7 +201,15 @@ fn settings_groups_and_choice_catalogues_are_stable() -> Result<()> {
     let accumulation_ids: Vec<&str> = ACCUMULATION_CHOICES.iter().map(|(_, id)| *id).collect();
     assert_eq!(
         accumulation_ids,
-        ["accum-1", "accum-2", "accum-5", "accum-10", "accum-20", "accum-50", "accum-100"]
+        [
+            "accum-1",
+            "accum-2",
+            "accum-5",
+            "accum-10",
+            "accum-20",
+            "accum-50",
+            "accum-100"
+        ]
     );
     assert_eq!(accumulation_label(50), "50 ms");
     assert!(accumulation_description(50).contains("default"));
@@ -200,10 +219,22 @@ fn settings_groups_and_choice_catalogues_are_stable() -> Result<()> {
             .context("non-preset accumulation needs a notice")?
             .contains("120 ms is not a preset")
     );
-    assert_eq!(window_size_description(WindowSize::Large), "Opens at 1440 × 900 points.");
-    assert_eq!(window_size_description(WindowSize::MatchDisplay), "Fills the visible screen.");
-    assert_eq!(theme_description(ThemeMode::Dark), "Lowest screen light for capture.");
-    assert_eq!(default_source_description(DefaultSource::Replay), "Starts in Replay.");
+    assert_eq!(
+        window_size_description(WindowSize::Large),
+        "Opens at 1440 × 900 points."
+    );
+    assert_eq!(
+        window_size_description(WindowSize::MatchDisplay),
+        "Fills the visible screen."
+    );
+    assert_eq!(
+        theme_description(ThemeMode::Dark),
+        "Lowest screen light for capture."
+    );
+    assert_eq!(
+        default_source_description(DefaultSource::Replay),
+        "Starts in Replay."
+    );
     assert_eq!(
         output_path_accessibility_label("/tmp/events"),
         "Recording folder: /tmp/events"
@@ -273,10 +304,7 @@ fn settings_round_trip_preserves_format_and_every_key() -> Result<()> {
     let body = fs::read_to_string(&path).context("read saved settings body")?;
     let keys = config_keys(&body);
     assert_eq!(keys.len(), 30 + 15);
-    assert_eq!(
-        keys.iter().filter(|key| **key == "output_dir").count(),
-        1
-    );
+    assert_eq!(keys.iter().filter(|key| **key == "output_dir").count(), 1);
     for (action, _) in custom.playback_shortcuts().config_pairs() {
         assert_eq!(
             keys.iter().filter(|key| **key == action.as_str()).count(),
@@ -296,14 +324,13 @@ fn settings_round_trip_preserves_format_and_every_key() -> Result<()> {
     assert!(body.contains("needle_scope_channel=2\n"));
     assert!(body.contains("needle_lvdt_provenance=Two-point %25 fixture%0Aline\n"));
     assert!(body.contains("shortcut.toggle_playback=shift-space\n"));
-    let loaded = Preferences::load_outcome_from(&path)?
-        .context("saved preferences must exist")?;
+    let loaded = Preferences::load_outcome_from(&path)?.context("saved preferences must exist")?;
     assert_eq!(loaded, custom);
     let mut reversed: Vec<&str> = body.lines().collect();
     reversed.reverse();
     fs::write(&path, reversed.join("\n")).context("write reordered preferences")?;
-    let loaded = Preferences::load_outcome_from(&path)?
-        .context("reordered preferences must exist")?;
+    let loaded =
+        Preferences::load_outcome_from(&path)?.context("reordered preferences must exist")?;
     assert_eq!(loaded, custom);
     Ok(())
 }
@@ -317,8 +344,7 @@ fn older_preferences_default_missing_and_legacy_keys() -> Result<()> {
         "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\ndefault_source=camera\ndarken_bench_displays=true\n",
     )
     .context("write older preferences fixture")?;
-    let loaded = Preferences::load_outcome_from(&path)?
-        .context("older preferences must load")?;
+    let loaded = Preferences::load_outcome_from(&path)?.context("older preferences must load")?;
     assert_eq!(loaded.window_size(), WindowSize::MatchDisplay);
     assert_eq!(loaded.theme(), ThemeMode::Dark);
     assert!(!loaded.auto_setup_bench());
@@ -348,11 +374,7 @@ fn malformed_and_invalid_preferences_are_typed_and_never_overwritten() -> Result
     fs::write(&unknown, original).context("write unknown key fixture")?;
     let outcome = expect_err(Preferences::load_outcome_from(&unknown))?;
     match &outcome {
-        SettingsLoadError::Malformed {
-            line,
-            reason,
-            ..
-        } => {
+        SettingsLoadError::Malformed { line, reason, .. } => {
             assert_eq!(*line, 4);
             assert!(reason.contains("unknown settings key unknown_key"));
         }
@@ -363,7 +385,10 @@ fn malformed_and_invalid_preferences_are_typed_and_never_overwritten() -> Result
         save_error,
         SettingsSaveError::ExistingFileNeedsRecovery { .. }
     ));
-    assert_eq!(fs::read(&unknown).context("read unchanged unknown fixture")?, original);
+    assert_eq!(
+        fs::read(&unknown).context("read unchanged unknown fixture")?,
+        original
+    );
 
     let unknown_shortcut = directory.path().join("unknown-shortcut.conf");
     let original = b"output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\nshortcut.unknown_action=space\n";
@@ -400,7 +425,10 @@ fn malformed_and_invalid_preferences_are_typed_and_never_overwritten() -> Result
         other => return Err(anyhow!("unexpected load error: {other:?}")),
     }
     assert!(expect_err(Preferences::default().save_to(&empty_path)).is_ok());
-    assert_eq!(fs::read(&empty_path).context("read unchanged empty fixture")?, original);
+    assert_eq!(
+        fs::read(&empty_path).context("read unchanged empty fixture")?,
+        original
+    );
     let backup = Preferences::default().recover_to(&empty_path)?;
     assert_eq!(fs::read(&backup).context("read empty backup")?, original);
     assert_eq!(
@@ -491,10 +519,19 @@ fn corrupt_bytes_require_explicit_backup_recovery_without_silent_loss() -> Resul
     let outcome = expect_err(Preferences::load_outcome_from(&path))?;
     assert!(matches!(outcome, SettingsLoadError::Read { .. }));
     assert!(expect_err(Preferences::default().save_to(&path)).is_ok());
-    assert_eq!(fs::read(&path).context("read unchanged corrupt fixture")?, original);
+    assert_eq!(
+        fs::read(&path).context("read unchanged corrupt fixture")?,
+        original
+    );
     let backup = Preferences::default().recover_to(&path)?;
-    assert_eq!(backup.extension().and_then(|ext| ext.to_str()), Some("corrupt"));
-    assert_eq!(fs::read(&backup).context("read corrupt backup bytes")?, original);
+    assert_eq!(
+        backup.extension().and_then(|ext| ext.to_str()),
+        Some("corrupt")
+    );
+    assert_eq!(
+        fs::read(&backup).context("read corrupt backup bytes")?,
+        original
+    );
     assert_eq!(
         Preferences::load_outcome_from(&path)?.context("recovered preferences must exist")?,
         Preferences::default()
@@ -519,12 +556,15 @@ fn atomic_save_preserves_prior_file_and_rejects_unsafe_destinations() -> Result<
         ..SettingsChanges::default()
     })?;
     updated.save_to(&path)?;
-    let loaded = Preferences::load_outcome_from(&path)?
-        .context("saved preferences must exist")?;
+    let loaded = Preferences::load_outcome_from(&path)?.context("saved preferences must exist")?;
     assert_eq!(loaded.accumulation_ms(), 80);
     let names: Vec<String> = fs::read_dir(directory.path())
         .context("read atomic save directory")?
-        .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .filter_map(|entry| {
+            entry
+                .ok()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        })
         .collect();
     assert_eq!(names, vec!["preferences.conf".to_owned()]);
 
@@ -565,7 +605,10 @@ fn atomic_save_preserves_prior_file_and_rejects_unsafe_destinations() -> Result<
         SettingsSaveError::CreateDirectory { .. }
             | SettingsSaveError::ExistingFileNeedsRecovery { .. }
     ));
-    assert_eq!(fs::read(&blocker).context("read blocker unchanged")?, b"preserve me");
+    assert_eq!(
+        fs::read(&blocker).context("read blocker unchanged")?,
+        b"preserve me"
+    );
     Ok(())
 }
 
@@ -574,10 +617,7 @@ fn settings_status_machine_rejects_busy_and_stale_transitions() -> Result<()> {
     let saving = SettingsStatus::Info("Changes save automatically.".to_owned())
         .begin_save(4)
         .map_err(|error| anyhow!("begin save failed: {error}"))?;
-    assert_eq!(
-        saving.begin_recovery(5),
-        Err(SettingsTransitionError::Busy)
-    );
+    assert_eq!(saving.begin_recovery(5), Err(SettingsTransitionError::Busy));
     let newer = saving
         .begin_save(5)
         .map_err(|error| anyhow!("supersede save failed: {error}"))?;
@@ -598,10 +638,7 @@ fn settings_status_machine_rejects_busy_and_stale_transitions() -> Result<()> {
     let recovering = SettingsStatus::Info("Changes save automatically.".to_owned())
         .begin_recovery(6)
         .map_err(|error| anyhow!("begin recovery failed: {error}"))?;
-    assert_eq!(
-        recovering.begin_save(7),
-        Err(SettingsTransitionError::Busy)
-    );
+    assert_eq!(recovering.begin_save(7), Err(SettingsTransitionError::Busy));
     assert_eq!(
         recovering.begin_recovery(7),
         Err(SettingsTransitionError::Busy)
@@ -635,7 +672,10 @@ fn state_load_save_dirty_generation_and_effects() -> Result<()> {
     let (_directory, path, mut state) = temp_state()?;
     state.load_from_path(path.clone())?;
     assert_eq!(state.preferences(), &Preferences::default());
-    assert_eq!(state.status(), &SettingsStatus::Info("Changes save automatically.".to_owned()));
+    assert_eq!(
+        state.status(),
+        &SettingsStatus::Info("Changes save automatically.".to_owned())
+    );
     let initial_revision = state.snapshot_revision();
     let generation = state.apply_command(SettingsCommand::SetAccumulationMs(120))?;
     assert_eq!(generation, 1);
@@ -643,8 +683,8 @@ fn state_load_save_dirty_generation_and_effects() -> Result<()> {
     assert_eq!(state.status(), &SettingsStatus::Saved);
     assert!(!state.is_dirty());
     assert!(state.snapshot_revision() > initial_revision);
-    let saved = Preferences::load_outcome_from(&path)?
-        .context("saved state preferences must exist")?;
+    let saved =
+        Preferences::load_outcome_from(&path)?.context("saved state preferences must exist")?;
     assert_eq!(saved.accumulation_ms(), 120);
     let effects = state.take_effects().context("apply must queue effects")?;
     assert!(effects.changed);
@@ -668,13 +708,17 @@ fn state_load_save_dirty_generation_and_effects() -> Result<()> {
     );
 
     state.apply_command(SettingsCommand::SetDefaultCentreView(CentreView::Needle))?;
-    let effects = state.take_effects().context("centre view effect must queue")?;
+    let effects = state
+        .take_effects()
+        .context("centre view effect must queue")?;
     assert_eq!(effects.centre_view, Some(CentreView::Needle));
     state.apply_command(SettingsCommand::SetVoiceCommands(false))?;
     let effects = state.take_effects().context("voice effect must queue")?;
     assert_eq!(effects.voice_commands, Some(false));
     state.apply_command(SettingsCommand::SetDeveloperMode(true))?;
-    let effects = state.take_effects().context("developer effect must queue")?;
+    let effects = state
+        .take_effects()
+        .context("developer effect must queue")?;
     assert_eq!(effects.developer_mode, Some(true));
     state.apply_command(SettingsCommand::SetBenchToggle(
         BenchToggle::AutoSetupBench,
@@ -723,7 +767,10 @@ fn state_save_failure_latches_status_and_preserves_in_memory_change() -> Result<
     assert_eq!(state.preferences().theme(), ThemeMode::Light);
     assert!(state.status().is_error());
     assert!(state.is_dirty());
-    assert_eq!(fs::read(&path).context("read preserved malformed settings")?, malformed);
+    assert_eq!(
+        fs::read(&path).context("read preserved malformed settings")?,
+        malformed
+    );
     Ok(())
 }
 
@@ -737,32 +784,27 @@ fn state_recovery_generation_fencing_rejects_stale_and_busy_changes() -> Result<
     let generation = state
         .begin_recovery()
         .map_err(|error| anyhow!("begin recovery failed: {error}"))?;
-    assert!(matches!(
-        state.status(),
-        SettingsStatus::Recovering { .. }
-    ));
+    assert!(matches!(state.status(), SettingsStatus::Recovering { .. }));
     let busy = expect_err(state.apply_command(SettingsCommand::SetTheme(ThemeMode::Light)))?;
     assert!(matches!(
         busy,
         SettingsCommandError::Transition(SettingsTransitionError::Busy)
     ));
-    assert!(matches!(
-        state.status(),
-        SettingsStatus::Recovering { .. }
-    ));
+    assert!(matches!(state.status(), SettingsStatus::Recovering { .. }));
     let stale = expect_err(state.complete_recovery(generation + 1, Ok(PathBuf::from("/backup"))))?;
     assert_eq!(stale, SettingsTransitionError::Stale);
-    assert!(matches!(
-        state.status(),
-        SettingsStatus::Recovering { .. }
-    ));
+    assert!(matches!(state.status(), SettingsStatus::Recovering { .. }));
     let backup = recover_preferences_to(state.preferences(), &path)?;
     let status = state
         .complete_recovery(generation, Ok(backup.clone()))
         .map_err(|error| anyhow!("complete recovery failed: {error}"))?;
     assert_eq!(status, SettingsStatus::Recovered { backup });
     assert!(!state.recovery().is_present());
-    assert!(fs::read(&path).context("read recovered state file")?.starts_with(b"output_dir="));
+    assert!(
+        fs::read(&path)
+            .context("read recovered state file")?
+            .starts_with(b"output_dir=")
+    );
 
     let (_second_directory, second_path, mut second_state) = temp_state()?;
     fs::write(&second_path, malformed).context("write second malformed fixture")?;
@@ -804,7 +846,10 @@ fn shortcut_capture_normalizes_rejects_conflicts_and_resets() -> Result<()> {
         mods: Mods::SHIFT,
     }));
     assert_eq!(
-        state.preferences().playback_shortcuts().bindings(PlaybackAction::TogglePlayback),
+        state
+            .preferences()
+            .playback_shortcuts()
+            .bindings(PlaybackAction::TogglePlayback),
         ["shift-space"]
     );
     match state.shortcut_capture() {
@@ -828,7 +873,10 @@ fn shortcut_capture_normalizes_rejects_conflicts_and_resets() -> Result<()> {
         other => return Err(anyhow!("unexpected shortcut capture state: {other:?}")),
     }
     assert_eq!(
-        state.preferences().playback_shortcuts().bindings(PlaybackAction::TogglePlayback),
+        state
+            .preferences()
+            .playback_shortcuts()
+            .bindings(PlaybackAction::TogglePlayback),
         ["shift-space"]
     );
 
@@ -854,7 +902,10 @@ fn shortcut_capture_normalizes_rejects_conflicts_and_resets() -> Result<()> {
         &ShortcutCapture::Notice("Shortcut change cancelled.".to_owned())
     );
     assert_eq!(
-        state.preferences().playback_shortcuts().bindings(PlaybackAction::TogglePlayback),
+        state
+            .preferences()
+            .playback_shortcuts()
+            .bindings(PlaybackAction::TogglePlayback),
         ["shift-space"]
     );
 
@@ -911,15 +962,23 @@ fn bench_inputs_validate_read_only_and_apply_reset_cancel() -> Result<()> {
         state.bench_preset_notice(),
         BenchPresetNotice::Error(_)
     ));
-    assert!(state.bench_input_error(BenchNumericField::FrequencyHz).is_some());
+    assert!(
+        state
+            .bench_input_error(BenchNumericField::FrequencyHz)
+            .is_some()
+    );
     assert_eq!(state.preferences().bench_preset(), BenchPreset::default());
 
     state.bench_input_mut(BenchNumericField::FrequencyHz).text = "2.5".to_owned();
     state.bench_input_mut(BenchNumericField::AmplitudeVpp).text = "1.2".to_owned();
     state.bench_input_mut(BenchNumericField::OffsetV).text = "0.3".to_owned();
     state.bench_input_mut(BenchNumericField::PhaseDeg).text = "45".to_owned();
-    state.bench_input_mut(BenchNumericField::Ch4ScaleVPerDiv).text = "0.5".to_owned();
-    state.bench_input_mut(BenchNumericField::TimebaseScaleSPerDiv).text = "0.2".to_owned();
+    state
+        .bench_input_mut(BenchNumericField::Ch4ScaleVPerDiv)
+        .text = "0.5".to_owned();
+    state
+        .bench_input_mut(BenchNumericField::TimebaseScaleSPerDiv)
+        .text = "0.2".to_owned();
     state.apply_bench_preset_inputs();
     match state.bench_preset_notice() {
         BenchPresetNotice::Info(message) => {
@@ -936,7 +995,11 @@ fn bench_inputs_validate_read_only_and_apply_reset_cancel() -> Result<()> {
     assert_eq!(applied.wavegen.phase_deg, 45.0);
     assert_eq!(applied.scope.ch4_scale_v_per_div, 0.5);
     assert_eq!(applied.scope.timebase_scale_s_per_div, 0.2);
-    assert!(state.bench_input_error(BenchNumericField::FrequencyHz).is_none());
+    assert!(
+        state
+            .bench_input_error(BenchNumericField::FrequencyHz)
+            .is_none()
+    );
     let file = fs::read_to_string(&path).context("read bench settings")?;
     assert!(file.contains("bench_wavegen_frequency_hz=2.5\n"));
 
@@ -944,8 +1007,16 @@ fn bench_inputs_validate_read_only_and_apply_reset_cancel() -> Result<()> {
     state.bench_input_mut(BenchNumericField::AmplitudeVpp).text = "1.0".to_owned();
     state.apply_bench_preset_inputs();
     assert!(state.bench_preset_notice().is_error());
-    assert!(state.bench_input_error(BenchNumericField::AmplitudeVpp).is_some());
-    assert!(state.bench_input_error(BenchNumericField::OffsetV).is_some());
+    assert!(
+        state
+            .bench_input_error(BenchNumericField::AmplitudeVpp)
+            .is_some()
+    );
+    assert!(
+        state
+            .bench_input_error(BenchNumericField::OffsetV)
+            .is_some()
+    );
     assert_eq!(state.preferences().bench_preset(), applied);
 
     state.update_bench_waveform(WaveformFunction::Dc);
@@ -971,7 +1042,10 @@ fn bench_inputs_validate_read_only_and_apply_reset_cancel() -> Result<()> {
     let adjusted = state.preferences().bench_preset();
     assert_eq!(adjusted.wavegen.waveform, WaveformFunction::Sine);
     assert_eq!(adjusted.wavegen.frequency_hz, DEFAULT_WAVEGEN_FREQUENCY_HZ);
-    assert_eq!(adjusted.wavegen.amplitude_vpp, DEFAULT_WAVEGEN_AMPLITUDE_VPP);
+    assert_eq!(
+        adjusted.wavegen.amplitude_vpp,
+        DEFAULT_WAVEGEN_AMPLITUDE_VPP
+    );
     assert_eq!(
         state.bench_input(BenchNumericField::FrequencyHz).text,
         format_scpi_number(DEFAULT_WAVEGEN_FREQUENCY_HZ)
@@ -999,14 +1073,32 @@ fn bench_inputs_validate_read_only_and_apply_reset_cancel() -> Result<()> {
 #[test]
 fn needle_soft_limits_and_calibration_round_trip() -> Result<()> {
     let defaults = NeedleSoftLimits::default();
-    assert_eq!(defaults, NeedleSoftLimits { min_mm: -2.0, max_mm: 2.0 });
+    assert_eq!(
+        defaults,
+        NeedleSoftLimits {
+            min_mm: -2.0,
+            max_mm: 2.0
+        }
+    );
     assert!(defaults.validate().is_ok());
     assert_eq!(
-        expect_err(NeedleSoftLimits { min_mm: 0.0, max_mm: 2.0 }.validate())?,
+        expect_err(
+            NeedleSoftLimits {
+                min_mm: 0.0,
+                max_mm: 2.0
+            }
+            .validate()
+        )?,
         NeedleCalibrationError::SoftLimitsMustBracketZero
     );
     assert_eq!(
-        expect_err(NeedleSoftLimits { min_mm: 2.0, max_mm: 1.0 }.validate())?,
+        expect_err(
+            NeedleSoftLimits {
+                min_mm: 2.0,
+                max_mm: 1.0
+            }
+            .validate()
+        )?,
         NeedleCalibrationError::SoftLimitsMinimumNotLessThanMaximum
     );
     let calibration = fit_calibration_from_points(
@@ -1034,7 +1126,10 @@ fn needle_soft_limits_and_calibration_round_trip() -> Result<()> {
     state.apply_needle_soft_limit_inputs();
     assert_eq!(
         state.preferences().needle_soft_limits(),
-        NeedleSoftLimits { min_mm: -3.0, max_mm: 3.0 }
+        NeedleSoftLimits {
+            min_mm: -3.0,
+            max_mm: 3.0
+        }
     );
     assert_eq!(
         state.needle_notice(),
@@ -1051,7 +1146,10 @@ fn needle_soft_limits_and_calibration_round_trip() -> Result<()> {
     assert!(state.needle_min_error().is_some());
     assert_eq!(
         state.preferences().needle_soft_limits(),
-        NeedleSoftLimits { min_mm: -3.0, max_mm: 3.0 }
+        NeedleSoftLimits {
+            min_mm: -3.0,
+            max_mm: 3.0
+        }
     );
     state.revert_needle_soft_limit_inputs();
     assert_eq!(state.needle_min_input().text, "-3");
@@ -1061,17 +1159,19 @@ fn needle_soft_limits_and_calibration_round_trip() -> Result<()> {
     state.apply_command(SettingsCommand::SetNeedleCalibration(
         CalibrationChange::Set(calibration.clone()),
     ))?;
-    let saved = Preferences::load_outcome_from(&path)?
-        .context("needle settings must save")?;
+    let saved = Preferences::load_outcome_from(&path)?.context("needle settings must save")?;
     assert_eq!(saved.needle_scope_channel(), ScopeChannel::Two);
     assert_eq!(saved.needle_calibration(), Some(&calibration));
     assert_eq!(
         saved.needle_soft_limits(),
-        NeedleSoftLimits { min_mm: -3.0, max_mm: 3.0 }
+        NeedleSoftLimits {
+            min_mm: -3.0,
+            max_mm: 3.0
+        }
     );
     state.clear_needle_calibration();
-    let saved = Preferences::load_outcome_from(&path)?
-        .context("cleared needle settings must save")?;
+    let saved =
+        Preferences::load_outcome_from(&path)?.context("cleared needle settings must save")?;
     assert_eq!(saved.needle_calibration(), None);
     Ok(())
 }
@@ -1086,20 +1186,38 @@ fn window_size_presets_clamp_to_display() -> Result<()> {
         WindowSize::MatchDisplay.dimensions(large_display),
         (3_456.0, 2_234.0)
     );
-    assert_eq!(WindowSize::Large.dimensions(large_display), (1_440.0, 900.0));
-    assert_eq!(WindowSize::Medium.dimensions(large_display), (1_280.0, 800.0));
-    assert_eq!(WindowSize::Compact.dimensions(large_display), (1_100.0, 800.0));
+    assert_eq!(
+        WindowSize::Large.dimensions(large_display),
+        (1_440.0, 900.0)
+    );
+    assert_eq!(
+        WindowSize::Medium.dimensions(large_display),
+        (1_280.0, 800.0)
+    );
+    assert_eq!(
+        WindowSize::Compact.dimensions(large_display),
+        (1_100.0, 800.0)
+    );
     let small_display = DisplaySize {
         visible_width: 1_024,
         visible_height: 700,
     };
-    assert_eq!(WindowSize::Large.dimensions(small_display), (1_024.0, 700.0));
-    assert_eq!(WindowSize::Compact.dimensions(small_display), (1_024.0, 700.0));
+    assert_eq!(
+        WindowSize::Large.dimensions(small_display),
+        (1_024.0, 700.0)
+    );
+    assert_eq!(
+        WindowSize::Compact.dimensions(small_display),
+        (1_024.0, 700.0)
+    );
     let tiny_display = DisplaySize {
         visible_width: 500,
         visible_height: 300,
     };
-    assert_eq!(WindowSize::MatchDisplay.dimensions(tiny_display), (640.0, 480.0));
+    assert_eq!(
+        WindowSize::MatchDisplay.dimensions(tiny_display),
+        (640.0, 480.0)
+    );
     Ok(())
 }
 
@@ -1168,8 +1286,8 @@ fn view_renders_groups_controls_and_operates_headlessly() -> Result<()> {
     let theme = find_key(&elements, "theme-light").context("missing theme light")?;
     assert_eq!(theme.role, "radio");
     assert_eq!(theme.label.as_deref(), Some("Light"));
-    let centre = find_key(&elements, "default-centre-view-needle")
-        .context("missing default centre view")?;
+    let centre =
+        find_key(&elements, "default-centre-view-needle").context("missing default centre view")?;
     assert_eq!(centre.role, "radio");
     assert_eq!(centre.label.as_deref(), Some("Needle"));
     let window_button = find_key(&elements, "window-size-menu").context("missing window menu")?;
@@ -1207,23 +1325,27 @@ fn view_renders_groups_controls_and_operates_headlessly() -> Result<()> {
     assert!(find_key(&elements, "needle-scope-channel-2").is_some());
     for action in PLAYBACK_ACTIONS {
         let key = format!("settings-shortcut-{}", action.config_key());
-        let button = find_key(&elements, &key)
-            .with_context(|| format!("missing shortcut button {key}"))?;
+        let button =
+            find_key(&elements, &key).with_context(|| format!("missing shortcut button {key}"))?;
         assert_eq!(button.role, "button");
         let expected_label = format!("Change the {} shortcut", action.label());
         assert_eq!(button.label.as_deref(), Some(expected_label.as_str()));
     }
     let status = find_key(&elements, "settings-status").context("missing settings status")?;
     assert_eq!(status.role, "status");
-    assert_eq!(
-        status.text.as_deref(),
-        Some("Changes save automatically.")
-    );
+    assert_eq!(status.text.as_deref(), Some("Changes save automatically."));
 
     runtime.click("theme-light");
-    assert_eq!(runtime.state.settings.preferences().theme(), ThemeMode::Light);
+    assert_eq!(
+        runtime.state.settings.preferences().theme(),
+        ThemeMode::Light
+    );
     assert_eq!(runtime.state.settings.status(), &SettingsStatus::Saved);
-    assert!(fs::read_to_string(&path).context("read themed settings")?.contains("theme=light"));
+    assert!(
+        fs::read_to_string(&path)
+            .context("read themed settings")?
+            .contains("theme=light")
+    );
     let effects = runtime
         .state
         .settings
@@ -1361,8 +1483,8 @@ fn view_renders_groups_controls_and_operates_headlessly() -> Result<()> {
         }
     );
     let elements = runtime.elements();
-    let needle_notice = find_key(&elements, "settings-needle-notice")
-        .context("needle notice missing")?;
+    let needle_notice =
+        find_key(&elements, "settings-needle-notice").context("needle notice missing")?;
     assert!(
         needle_notice
             .text
@@ -1371,17 +1493,25 @@ fn view_renders_groups_controls_and_operates_headlessly() -> Result<()> {
     );
 
     runtime.update(|app, _tx| {
-        app.settings.bench_input_mut(BenchNumericField::FrequencyHz).text = "1.75".to_owned();
+        app.settings
+            .bench_input_mut(BenchNumericField::FrequencyHz)
+            .text = "1.75".to_owned();
     });
     runtime.frame(0.0);
     runtime.click("settings-apply-bench-preset");
     assert_eq!(
-        runtime.state.settings.preferences().bench_preset().wavegen.frequency_hz,
+        runtime
+            .state
+            .settings
+            .preferences()
+            .bench_preset()
+            .wavegen
+            .frequency_hz,
         1.75
     );
     let elements = runtime.elements();
-    let bench_notice = find_key(&elements, "settings-bench-preset-notice")
-        .context("bench notice missing")?;
+    let bench_notice =
+        find_key(&elements, "settings-bench-preset-notice").context("bench notice missing")?;
     assert!(
         bench_notice
             .text
@@ -1389,17 +1519,23 @@ fn view_renders_groups_controls_and_operates_headlessly() -> Result<()> {
             .is_some_and(|text| text.contains("Bench preset applied."))
     );
     runtime.update(|app, _tx| {
-        app.settings.bench_input_mut(BenchNumericField::FrequencyHz).text = "oops".to_owned();
+        app.settings
+            .bench_input_mut(BenchNumericField::FrequencyHz)
+            .text = "oops".to_owned();
     });
     runtime.frame(0.0);
     runtime.click("settings-apply-bench-preset");
     assert_eq!(
-        runtime.state.settings.preferences().bench_preset().wavegen.frequency_hz,
+        runtime
+            .state
+            .settings
+            .preferences()
+            .bench_preset()
+            .wavegen
+            .frequency_hz,
         1.75
     );
-    assert!(
-        find_key(&runtime.elements(), "bench-wavegen-frequency-input-error").is_some()
-    );
+    assert!(find_key(&runtime.elements(), "bench-wavegen-frequency-input-error").is_some());
 
     runtime.click("settings-folder");
     runtime.frame(0.0);
@@ -1411,10 +1547,7 @@ fn view_renders_groups_controls_and_operates_headlessly() -> Result<()> {
         .resolve_file_dialog(None)
         .context("cancel folder dialog")?;
     runtime.frame(1.0 / 60.0);
-    assert_eq!(
-        runtime.state.settings.status_text(),
-        "No folder chosen."
-    );
+    assert_eq!(runtime.state.settings.status_text(), "No folder chosen.");
     runtime.click("settings-folder");
     runtime.frame(0.0);
     let chosen = _directory.path().join("recordings");
@@ -1426,7 +1559,11 @@ fn view_renders_groups_controls_and_operates_headlessly() -> Result<()> {
         runtime.state.settings.preferences().output_dir(),
         chosen.to_string_lossy().as_ref()
     );
-    assert!(fs::read_to_string(&path).context("read folder settings")?.contains("output_dir="));
+    assert!(
+        fs::read_to_string(&path)
+            .context("read folder settings")?
+            .contains("output_dir=")
+    );
 
     runtime.click("settings-shortcut-toggle_playback");
     assert_eq!(
@@ -1474,8 +1611,8 @@ fn view_renders_groups_controls_and_operates_headlessly() -> Result<()> {
         &PlaybackShortcuts::default()
     );
     let elements = runtime.elements();
-    let shortcut_status = find_key(&elements, "settings-shortcut-status")
-        .context("shortcut status missing")?;
+    let shortcut_status =
+        find_key(&elements, "settings-shortcut-status").context("shortcut status missing")?;
     assert_eq!(shortcut_status.text.as_deref(), Some("Shortcuts reset."));
     Ok(())
 }
@@ -1488,12 +1625,15 @@ fn view_shows_recovery_banner_and_recovers_explicitly() -> Result<()> {
     fs::write(&path, original).context("write malformed view fixture")?;
     let mut state = SettingsState::with_file_path(path.clone());
     let load_error = expect_err(state.load_from_path(path.clone()))?;
-    assert!(matches!(load_error, SettingsLoadError::Malformed { line: 2, .. }));
+    assert!(matches!(
+        load_error,
+        SettingsLoadError::Malformed { line: 2, .. }
+    ));
     let mut runtime = render_settings(state);
     runtime.frame(0.0);
     let elements = runtime.elements();
-    let banner = find_key(&elements, "settings-recovery-banner")
-        .context("recovery banner missing")?;
+    let banner =
+        find_key(&elements, "settings-recovery-banner").context("recovery banner missing")?;
     assert_eq!(banner.role, "alert");
     assert_eq!(banner.label.as_deref(), Some("Settings need attention"));
     assert!(find_key(&elements, "settings-recovery-details").is_none());
@@ -1509,7 +1649,14 @@ fn view_shows_recovery_banner_and_recovers_explicitly() -> Result<()> {
     );
     runtime.click("settings-recover-preferences");
     assert!(find_key(&runtime.elements(), "settings-recovery-banner").is_none());
-    assert!(runtime.state.settings.status().text().contains("Settings recovered."));
+    assert!(
+        runtime
+            .state
+            .settings
+            .status()
+            .text()
+            .contains("Settings recovered.")
+    );
     assert!(runtime.state.settings.recovery().backup_path().is_none());
     let backup = fs::read_dir(directory.path())
         .context("read recovery directory")?
@@ -1517,8 +1664,8 @@ fn view_shows_recovery_banner_and_recovers_explicitly() -> Result<()> {
         .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("corrupt"))
         .context("recovery backup file missing")?;
     assert_eq!(fs::read(&backup).context("read recovery backup")?, original);
-    let loaded = Preferences::load_outcome_from(&path)?
-        .context("recovered settings file missing")?;
+    let loaded =
+        Preferences::load_outcome_from(&path)?.context("recovered settings file missing")?;
     assert_eq!(loaded, Preferences::default());
     Ok(())
 }

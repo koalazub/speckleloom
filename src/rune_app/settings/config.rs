@@ -175,7 +175,9 @@ pub enum SettingsLoadError {
 pub enum SettingsSaveError {
     #[error("{0}")]
     Validation(#[source] SettingsValidationError),
-    #[error("Preferences were not saved because the existing file needs explicit recovery: {source}")]
+    #[error(
+        "Preferences were not saved because the existing file needs explicit recovery: {source}"
+    )]
     ExistingFileNeedsRecovery {
         path: PathBuf,
         #[source]
@@ -307,10 +309,7 @@ pub fn render_preferences(settings: &Preferences) -> String {
         "auto_setup_hot_pixel_calibration={}\n",
         core.auto_setup_hot_pixel_calibration
     ));
-    body.push_str(&format!(
-        "auto_setup_wavegen={}\n",
-        core.auto_setup_wavegen
-    ));
+    body.push_str(&format!("auto_setup_wavegen={}\n", core.auto_setup_wavegen));
     body.push_str(&format!("auto_setup_scope={}\n", core.auto_setup_scope));
     let preset = settings.bench_preset;
     body.push_str(&format!(
@@ -333,10 +332,7 @@ pub fn render_preferences(settings: &Preferences) -> String {
         "bench_wavegen_phase_deg={}\n",
         format_config_f64(preset.wavegen.phase_deg)
     ));
-    body.push_str(&format!(
-        "bench_wavegen_sync={}\n",
-        preset.wavegen.sync
-    ));
+    body.push_str(&format!("bench_wavegen_sync={}\n", preset.wavegen.sync));
     body.push_str(&format!(
         "bench_scope_ch4_scale_v_per_div={}\n",
         format_config_f64(preset.scope.ch4_scale_v_per_div)
@@ -454,9 +450,8 @@ impl SettingsConfigLoader {
                 self.settings.fit_to_window = self.parse_bool(key, value)?;
             }
             "default_source" => {
-                let parsed = DefaultSource::parse(value).ok_or_else(|| {
-                    self.malformed(format!("{key} must be camera or replay"))
-                })?;
+                let parsed = DefaultSource::parse(value)
+                    .ok_or_else(|| self.malformed(format!("{key} must be camera or replay")))?;
                 self.settings.core.default_source = parsed.to_core();
             }
             "window_size" => {
@@ -536,9 +531,8 @@ impl SettingsConfigLoader {
                     self.parse_f64(key, value)?;
             }
             "needle_scope_channel" => {
-                let parsed = ScopeChannel::parse(value).ok_or_else(|| {
-                    self.malformed(format!("{key} must be 1, 2, 3 or 4"))
-                })?;
+                let parsed = ScopeChannel::parse(value)
+                    .ok_or_else(|| self.malformed(format!("{key} must be 1, 2, 3 or 4")))?;
                 self.settings.needle_scope_channel = parsed;
             }
             "needle_soft_limit_min_mm" => {
@@ -630,11 +624,13 @@ pub fn parse_preferences(text: &str, path: &Path) -> Result<Preferences, Setting
     let mut loader = SettingsConfigLoader::new(path);
     for (index, line) in text.lines().enumerate() {
         let line_number = index + 1;
-        let (key, value) = line.split_once('=').ok_or_else(|| SettingsLoadError::Malformed {
-            path: path.to_path_buf(),
-            line: line_number,
-            reason: "expected key=value".to_owned(),
-        })?;
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| SettingsLoadError::Malformed {
+                path: path.to_path_buf(),
+                line: line_number,
+                reason: "expected key=value".to_owned(),
+            })?;
         loader.line = line_number;
         if let Some(action_key) = key.strip_prefix(CONFIG_SHORTCUT_PREFIX) {
             let Some(action) = PlaybackAction::from_config_key(action_key) else {
@@ -684,9 +680,7 @@ pub fn save_preferences_with_storage<S: SettingsStorage>(
     storage: &S,
     settings: &Preferences,
 ) -> Result<(), SettingsSaveError> {
-    settings
-        .validate()
-        .map_err(SettingsSaveError::Validation)?;
+    settings.validate().map_err(SettingsSaveError::Validation)?;
     let rendered = render_preferences(settings);
     match storage.write_atomic(&rendered) {
         Ok(()) => Ok(()),
@@ -697,13 +691,8 @@ pub fn save_preferences_with_storage<S: SettingsStorage>(
     }
 }
 
-fn write_preferences_to_path(
-    settings: &Preferences,
-    path: &Path,
-) -> Result<(), SettingsSaveError> {
-    settings
-        .validate()
-        .map_err(SettingsSaveError::Validation)?;
+fn write_preferences_to_path(settings: &Preferences, path: &Path) -> Result<(), SettingsSaveError> {
+    settings.validate().map_err(SettingsSaveError::Validation)?;
     let Some(parent) = path.parent() else {
         return Err(SettingsSaveError::MissingParent {
             path: path.to_path_buf(),
@@ -743,9 +732,7 @@ fn write_preferences_to_path(
 }
 
 pub fn save_preferences_to(settings: &Preferences, path: &Path) -> Result<(), SettingsSaveError> {
-    settings
-        .validate()
-        .map_err(SettingsSaveError::Validation)?;
+    settings.validate().map_err(SettingsSaveError::Validation)?;
     if let Err(source) = load_preferences_outcome_from(path) {
         return Err(SettingsSaveError::ExistingFileNeedsRecovery {
             path: path.to_path_buf(),
@@ -755,7 +742,10 @@ pub fn save_preferences_to(settings: &Preferences, path: &Path) -> Result<(), Se
     write_preferences_to_path(settings, path)
 }
 
-fn preserve_damaged_file(source_path: &Path, backup_path: &Path) -> Result<(), SettingsStorageFailure> {
+fn preserve_damaged_file(
+    source_path: &Path,
+    backup_path: &Path,
+) -> Result<(), SettingsStorageFailure> {
     let mut original = fs::File::open(source_path)
         .map_err(|error| SettingsStorageFailure::new("preserve damaged preferences", error))?;
     let mut created = false;
@@ -770,15 +760,16 @@ fn preserve_damaged_file(source_path: &Path, backup_path: &Path) -> Result<(), S
         created = true;
         io::copy(&mut original, &mut preserved)
             .map_err(|error| SettingsStorageFailure::new("preserve damaged preferences", error))?;
-        preserved
-            .flush()
-            .map_err(|error| SettingsStorageFailure::new("flush damaged-preferences backup", error))?;
+        preserved.flush().map_err(|error| {
+            SettingsStorageFailure::new("flush damaged-preferences backup", error)
+        })?;
         preserved.sync_all().map_err(|error| {
             SettingsStorageFailure::new("sync damaged-preferences backup", error)
         })?;
         drop(preserved);
-        SettingsStorageFailure::directory(backup_path)
-            .map_err(|error| SettingsStorageFailure::new("sync damaged-preferences backup", error))?;
+        SettingsStorageFailure::directory(backup_path).map_err(|error| {
+            SettingsStorageFailure::new("sync damaged-preferences backup", error)
+        })?;
         Ok(())
     })();
     if let Err(failure) = result {

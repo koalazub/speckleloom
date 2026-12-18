@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
 
-use capture_protocol_core::wire;
 use capture_protocol_core::ProtocolError;
+use capture_protocol_core::wire;
 use flatbuffers::FlatBufferBuilder;
 
 pub const MAX_PENDING_REPLAY_REQUESTS: usize = 16;
@@ -57,7 +57,10 @@ pub struct ReplayClipProgress {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplaySupervisorEventKind {
     Progress(ReplayClipProgress),
-    Result { outcome: ReplayOutcome, message: String },
+    Result {
+        outcome: ReplayOutcome,
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -640,9 +643,7 @@ pub fn decode_replay_progress(
     Ok(progress)
 }
 
-pub fn decode_replay_ready_generation(
-    envelope: &wire::Envelope<'_>,
-) -> Result<u64, ProtocolError> {
+pub fn decode_replay_ready_generation(envelope: &wire::Envelope<'_>) -> Result<u64, ProtocolError> {
     let value = envelope
         .payload_as_replay_analysis_ready()
         .ok_or(ProtocolError::UnknownUnion)?;
@@ -696,7 +697,11 @@ mod tests {
         manager
     }
 
-    fn event(generation: u64, request_id: u64, kind: ReplaySupervisorEventKind) -> ReplaySupervisorEvent {
+    fn event(
+        generation: u64,
+        request_id: u64,
+        kind: ReplaySupervisorEventKind,
+    ) -> ReplaySupervisorEvent {
         ReplaySupervisorEvent {
             generation,
             request_id,
@@ -708,15 +713,14 @@ mod tests {
     fn requests_require_matching_ready_generation_and_encode_typed_packets() -> Result<(), String> {
         let mut manager = ReplayAnalysisManager::new();
         manager.bind_source(PathBuf::from("/recordings/source.mcap"));
-        let missing = manager.prepare_request(
-            0,
-            ReplayAnalysisOperation::SetPlayback { playing: true },
-        );
-        assert!(matches!(missing, Err(super::ReplayAnalysisError::InvalidGeneration)));
-        let not_ready = manager.prepare_request(
-            4,
-            ReplayAnalysisOperation::SetPlayback { playing: true },
-        );
+        let missing =
+            manager.prepare_request(0, ReplayAnalysisOperation::SetPlayback { playing: true });
+        assert!(matches!(
+            missing,
+            Err(super::ReplayAnalysisError::InvalidGeneration)
+        ));
+        let not_ready =
+            manager.prepare_request(4, ReplayAnalysisOperation::SetPlayback { playing: true });
         assert!(matches!(
             not_ready,
             Err(super::ReplayAnalysisError::NotReady { .. })
@@ -724,10 +728,17 @@ mod tests {
         manager.observe_session_generation(4);
         assert!(manager.observe_ready(4));
         let (request_id, bytes) = manager
-            .prepare_request(4, ReplayAnalysisOperation::Seek { sensor_time_us: 500, reset_temporal_state: true })
+            .prepare_request(
+                4,
+                ReplayAnalysisOperation::Seek {
+                    sensor_time_us: 500,
+                    reset_temporal_state: true,
+                },
+            )
             .map_err(|error| error.to_string())?;
         assert_eq!(request_id.raw(), 1);
-        let envelope = capture_protocol_core::decode_envelope(&bytes).map_err(|error| error.to_string())?;
+        let envelope =
+            capture_protocol_core::decode_envelope(&bytes).map_err(|error| error.to_string())?;
         let decoded = envelope
             .payload_as_replay_analysis_request()
             .ok_or("missing replay request payload")?;
@@ -755,7 +766,8 @@ mod tests {
                 },
             )
             .map_err(|error| error.to_string())?;
-        let envelope = capture_protocol_core::decode_envelope(&bytes).map_err(|error| error.to_string())?;
+        let envelope =
+            capture_protocol_core::decode_envelope(&bytes).map_err(|error| error.to_string())?;
         let decoded = envelope
             .payload_as_replay_analysis_request()
             .ok_or("missing export request payload")?;
@@ -765,7 +777,8 @@ mod tests {
         let cancel = manager
             .prepare_cancel(9, export_id)
             .map_err(|error| error.to_string())?;
-        let envelope = capture_protocol_core::decode_envelope(&cancel).map_err(|error| error.to_string())?;
+        let envelope =
+            capture_protocol_core::decode_envelope(&cancel).map_err(|error| error.to_string())?;
         let decoded = envelope
             .payload_as_replay_export_cancel_request()
             .ok_or("missing cancel payload")?;
@@ -779,10 +792,7 @@ mod tests {
             Err(super::ReplayAnalysisError::UnknownRequest)
         ));
         assert!(matches!(
-            manager.prepare_request(
-                9,
-                ReplayAnalysisOperation::SetRate { rate: 0.0 }
-            ),
+            manager.prepare_request(9, ReplayAnalysisOperation::SetRate { rate: 0.0 }),
             Err(super::ReplayAnalysisError::InvalidPlaybackRate { .. })
         ));
         Ok(())
@@ -802,34 +812,40 @@ mod tests {
             decoded_sensor_bytes: 100,
             output_payload_bytes: 50,
         };
-        assert!(manager
-            .observe_event(event(
-                9,
-                request_id.raw(),
-                ReplaySupervisorEventKind::Progress(progress),
-            ))
-            .is_some());
+        assert!(
+            manager
+                .observe_event(event(
+                    9,
+                    request_id.raw(),
+                    ReplaySupervisorEventKind::Progress(progress),
+                ))
+                .is_some()
+        );
         assert!(manager.last_progress().is_some());
-        assert!(manager
-            .observe_event(event(
-                8,
-                request_id.raw(),
-                ReplaySupervisorEventKind::Result {
-                    outcome: ReplayOutcome::Applied,
-                    message: String::new(),
-                },
-            ))
-            .is_none());
-        assert!(manager
-            .observe_event(event(
-                9,
-                request_id.raw() + 5,
-                ReplaySupervisorEventKind::Result {
-                    outcome: ReplayOutcome::Applied,
-                    message: String::new(),
-                },
-            ))
-            .is_none());
+        assert!(
+            manager
+                .observe_event(event(
+                    8,
+                    request_id.raw(),
+                    ReplaySupervisorEventKind::Result {
+                        outcome: ReplayOutcome::Applied,
+                        message: String::new(),
+                    },
+                ))
+                .is_none()
+        );
+        assert!(
+            manager
+                .observe_event(event(
+                    9,
+                    request_id.raw() + 5,
+                    ReplaySupervisorEventKind::Result {
+                        outcome: ReplayOutcome::Applied,
+                        message: String::new(),
+                    },
+                ))
+                .is_none()
+        );
         assert_eq!(manager.stale_events(), 2);
         assert_eq!(manager.pending_len(), 1);
         let applied = manager
@@ -845,7 +861,11 @@ mod tests {
         assert!(matches!(applied, super::ReplayEventRecord::Result(_)));
         assert_eq!(manager.pending_len(), 0);
         assert_eq!(manager.stale_events(), 2);
-        assert!(manager.last_result().is_some_and(|result| result.outcome == ReplayOutcome::Applied));
+        assert!(
+            manager
+                .last_result()
+                .is_some_and(|result| result.outcome == ReplayOutcome::Applied)
+        );
         Ok(())
     }
 
@@ -853,7 +873,13 @@ mod tests {
     fn ready_generation_change_clears_pending_requests() -> Result<(), String> {
         let mut manager = manager_with_source();
         let (_, _) = manager
-            .prepare_request(9, ReplayAnalysisOperation::Seek { sensor_time_us: 1, reset_temporal_state: false })
+            .prepare_request(
+                9,
+                ReplayAnalysisOperation::Seek {
+                    sensor_time_us: 1,
+                    reset_temporal_state: false,
+                },
+            )
             .map_err(|error| error.to_string())?;
         assert_eq!(manager.pending_len(), 1);
         assert!(manager.observe_session_generation(10));

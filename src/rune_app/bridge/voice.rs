@@ -45,7 +45,7 @@ pub enum VoiceListenerStatus {
 }
 
 impl VoiceListenerStatus {
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self) -> &str {
         match self {
             Self::Stopped => "Voice listening stopped.",
             Self::Starting => "Starting voice listener…",
@@ -59,25 +59,12 @@ impl VoiceListenerStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoiceLifecycle {
-    Stopped {
-        next_generation: u64,
-    },
-    Starting {
-        generation: u64,
-    },
-    Listening {
-        generation: u64,
-    },
-    Paused {
-        generation: u64,
-    },
-    Stopping {
-        generation: u64,
-    },
-    Failed {
-        generation: u64,
-        message: String,
-    },
+    Stopped { next_generation: u64 },
+    Starting { generation: u64 },
+    Listening { generation: u64 },
+    Paused { generation: u64 },
+    Stopping { generation: u64 },
+    Failed { generation: u64, message: String },
 }
 
 impl Default for VoiceLifecycle {
@@ -184,7 +171,9 @@ impl VoiceListenerCore {
 
     pub fn notice_started(&mut self, generation: u64) -> bool {
         let current = match &self.lifecycle {
-            VoiceLifecycle::Starting { generation: current } => *current,
+            VoiceLifecycle::Starting {
+                generation: current,
+            } => *current,
             _ => return false,
         };
         if current != generation {
@@ -218,16 +207,12 @@ impl VoiceListenerCore {
         }
         self.window_active = active;
         let next = match &self.lifecycle {
-            VoiceLifecycle::Listening { generation } if !active => {
-                Some(VoiceLifecycle::Paused {
-                    generation: *generation,
-                })
-            }
-            VoiceLifecycle::Paused { generation } if active => {
-                Some(VoiceLifecycle::Listening {
-                    generation: *generation,
-                })
-            }
+            VoiceLifecycle::Listening { generation } if !active => Some(VoiceLifecycle::Paused {
+                generation: *generation,
+            }),
+            VoiceLifecycle::Paused { generation } if active => Some(VoiceLifecycle::Listening {
+                generation: *generation,
+            }),
             _ => None,
         };
         if let Some(next) = next {
@@ -303,9 +288,7 @@ pub enum VoiceError {
     AlreadyRunning,
     NotRunning,
     QueueFull,
-    Thread {
-        source: std::io::Error,
-    },
+    Thread { source: std::io::Error },
 }
 
 impl Display for VoiceError {
@@ -444,9 +427,10 @@ impl VoiceListener {
             .spawn(move || run_voice_worker(worker_shared, generation, worker_stop))
             .map_err(|source| {
                 let mut state = lock_unpoisoned(&error_shared.state);
-                state
-                    .core
-                    .note_failed(generation, format!("Could not start voice listener: {source}."));
+                state.core.note_failed(
+                    generation,
+                    format!("Could not start voice listener: {source}."),
+                );
                 VoiceError::Thread { source }
             })?;
         self.stop_signal = Some(stop_signal);
@@ -630,10 +614,7 @@ mod tests {
         assert_eq!(core.phase(), VoiceListenerPhase::Stopped);
         let second = core.start().expect("second start generation");
         assert!(second > first);
-        assert!(matches!(
-            core.lifecycle(),
-            &VoiceLifecycle::Starting { .. }
-        ));
+        assert!(matches!(core.lifecycle(), &VoiceLifecycle::Starting { .. }));
         assert!(!core.note_failed(first, "stale".to_owned()));
         assert!(core.note_failed(second, "Hex missing".to_owned()));
         assert_eq!(core.phase(), VoiceListenerPhase::Failed);
@@ -641,8 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_lifecycle_pauses_with_window_and_drains_bounded_transcripts()
-    -> Result<(), String> {
+    fn worker_lifecycle_pauses_with_window_and_drains_bounded_transcripts() -> Result<(), String> {
         let wake = Arc::new(WakeNotify::new());
         let mut listener = VoiceListener::new(wake);
         let generation = listener.start().map_err(|error| error.to_string())?;

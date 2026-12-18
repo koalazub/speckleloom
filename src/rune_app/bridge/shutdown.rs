@@ -180,7 +180,11 @@ impl ShutdownCoordinator {
 
     pub fn deadline(&self) -> Option<f64> {
         match self.phase {
-            ShutdownPhase::Waiting { deadline, settled: false, .. } => Some(deadline),
+            ShutdownPhase::Waiting {
+                deadline,
+                settled: false,
+                ..
+            } => Some(deadline),
             _ => None,
         }
     }
@@ -196,7 +200,9 @@ impl ShutdownCoordinator {
     pub fn begin(&mut self, intent: ShutdownIntent, clock: f64) -> (u64, f64) {
         match self.phase {
             ShutdownPhase::Waiting {
-                generation, deadline, ..
+                generation,
+                deadline,
+                ..
             } => (generation, deadline),
             _ => {
                 let generation = self.next_generation;
@@ -258,9 +264,7 @@ impl ShutdownCoordinator {
     pub fn reject_cleanup_incomplete(&mut self) -> Option<u64> {
         match self.phase {
             ShutdownPhase::Waiting {
-                intent,
-                generation,
-                ..
+                intent, generation, ..
             } => {
                 self.phase = ShutdownPhase::Rejected {
                     intent,
@@ -328,7 +332,10 @@ mod tests {
             expired.advance(deadline),
             ShutdownAction::Rejected(ShutdownRejection::DeadlineExpired)
         );
-        assert_eq!(expired.advance(deadline + 1.0), ShutdownAction::Rejected(ShutdownRejection::DeadlineExpired));
+        assert_eq!(
+            expired.advance(deadline + 1.0),
+            ShutdownAction::Rejected(ShutdownRejection::DeadlineExpired)
+        );
     }
 
     #[test]
@@ -341,12 +348,16 @@ mod tests {
         );
         assert!(coordinator.reopen_after_rejection());
         assert!(!coordinator.admission_closed());
-        let (second_generation, _) = coordinator.begin(ShutdownIntent::QuitApplication, deadline + 1.0);
+        let (second_generation, _) =
+            coordinator.begin(ShutdownIntent::QuitApplication, deadline + 1.0);
         assert!(second_generation > first_generation);
         assert!(!coordinator.note_cleanup_settled(first_generation));
         assert_eq!(coordinator.advance(deadline + 2.0), ShutdownAction::Wait);
         assert!(coordinator.note_cleanup_settled(second_generation));
-        assert_eq!(coordinator.advance(deadline + 2.0), ShutdownAction::Approved);
+        assert_eq!(
+            coordinator.advance(deadline + 2.0),
+            ShutdownAction::Approved
+        );
     }
 
     #[test]
@@ -356,6 +367,9 @@ mod tests {
         let (again, again_deadline) = coordinator.begin(ShutdownIntent::QuitApplication, 2.0);
         assert_eq!(generation, again);
         assert_eq!(deadline, again_deadline);
-        assert_eq!(coordinator.snapshot().intent, Some(ShutdownIntent::CloseWindow));
+        assert_eq!(
+            coordinator.snapshot().intent,
+            Some(ShutdownIntent::CloseWindow)
+        );
     }
 }

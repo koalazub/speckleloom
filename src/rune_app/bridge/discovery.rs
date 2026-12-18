@@ -91,9 +91,10 @@ pub enum CameraDiscoveryStatus {
 impl CameraDiscoveryStatus {
     pub fn supported_count(&self) -> usize {
         match self {
-            Self::Detected(candidates) => {
-                candidates.iter().filter(|candidate| candidate.supported).count()
-            }
+            Self::Detected(candidates) => candidates
+                .iter()
+                .filter(|candidate| candidate.supported)
+                .count(),
             _ => 0,
         }
     }
@@ -294,7 +295,9 @@ impl CameraDiscoveryCore {
                         candidates: supported.clone(),
                     });
                     self.bump();
-                    Err(DiscoveryError::Ambiguous { candidates: supported })
+                    Err(DiscoveryError::Ambiguous {
+                        candidates: supported,
+                    })
                 }
             };
         };
@@ -314,11 +317,8 @@ impl CameraDiscoveryCore {
         self.snapshot.failure_class = None;
         self.snapshot.retry_deadline_clock = None;
         self.snapshot.retry_attempt = 0;
-        self.snapshot.auto_connect_generation = self
-            .snapshot
-            .auto_connect_generation
-            .wrapping_add(1)
-            .max(1);
+        self.snapshot.auto_connect_generation =
+            self.snapshot.auto_connect_generation.wrapping_add(1).max(1);
         self.bump();
     }
 
@@ -365,7 +365,11 @@ impl CameraDiscoveryCore {
         observation
     }
 
-    pub fn set_observed_domain(&mut self, domain: HardwareDomain, presence: HardwarePresence) -> bool {
+    pub fn set_observed_domain(
+        &mut self,
+        domain: HardwareDomain,
+        presence: HardwarePresence,
+    ) -> bool {
         let slot = match domain {
             HardwareDomain::Camera => &mut self.captured_observation.camera,
             HardwareDomain::Display => &mut self.captured_observation.display,
@@ -391,11 +395,8 @@ impl CameraDiscoveryCore {
     }
 
     pub fn begin_auto_connect_attempt(&mut self) -> u64 {
-        self.snapshot.auto_connect_generation = self
-            .snapshot
-            .auto_connect_generation
-            .wrapping_add(1)
-            .max(1);
+        self.snapshot.auto_connect_generation =
+            self.snapshot.auto_connect_generation.wrapping_add(1).max(1);
         self.bump();
         self.snapshot.auto_connect_generation
     }
@@ -404,11 +405,8 @@ impl CameraDiscoveryCore {
         let changed = self.snapshot.failure_class.is_some()
             || self.snapshot.retry_deadline_clock.is_some()
             || self.snapshot.retry_attempt != 0;
-        self.snapshot.auto_connect_generation = self
-            .snapshot
-            .auto_connect_generation
-            .wrapping_add(1)
-            .max(1);
+        self.snapshot.auto_connect_generation =
+            self.snapshot.auto_connect_generation.wrapping_add(1).max(1);
         self.snapshot.failure_class = None;
         self.snapshot.retry_deadline_clock = None;
         self.snapshot.retry_attempt = 0;
@@ -481,19 +479,10 @@ impl std::error::Error for CameraProbeError {
 pub enum DiscoveryError {
     Closed,
     NotDetected,
-    NotFound {
-        selector: Option<CameraSelector>,
-    },
-    Ambiguous {
-        candidates: Vec<CameraCandidate>,
-    },
-    StaleGeneration {
-        current: u64,
-        requested: u64,
-    },
-    Thread {
-        source: std::io::Error,
-    },
+    NotFound { selector: Option<CameraSelector> },
+    Ambiguous { candidates: Vec<CameraCandidate> },
+    StaleGeneration { current: u64, requested: u64 },
+    Thread { source: std::io::Error },
 }
 
 impl Display for DiscoveryError {
@@ -501,19 +490,34 @@ impl Display for DiscoveryError {
         match self {
             Self::Closed => formatter.write_str("camera discovery is closed"),
             Self::NotDetected => formatter.write_str("no detected camera is available to connect"),
-            Self::NotFound { selector: Some(selector) } => {
-                write!(formatter, "detected camera {} was not found", selector.label())
+            Self::NotFound {
+                selector: Some(selector),
+            } => {
+                write!(
+                    formatter,
+                    "detected camera {} was not found",
+                    selector.label()
+                )
             }
             Self::NotFound { selector: None } => {
                 formatter.write_str("no supported camera was detected")
             }
             Self::Ambiguous { candidates } => {
-                write!(formatter, "{} distinct cameras require explicit selection", candidates.len())
+                write!(
+                    formatter,
+                    "{} distinct cameras require explicit selection",
+                    candidates.len()
+                )
             }
             Self::StaleGeneration { current, requested } => {
-                write!(formatter, "camera discovery generation {requested} is stale; current generation is {current}")
+                write!(
+                    formatter,
+                    "camera discovery generation {requested} is stale; current generation is {current}"
+                )
             }
-            Self::Thread { source } => write!(formatter, "could not start discovery worker: {source}"),
+            Self::Thread { source } => {
+                write!(formatter, "could not start discovery worker: {source}")
+            }
         }
     }
 }
@@ -564,8 +568,7 @@ fn probe_builtin() -> Result<Vec<CameraCandidate>, CameraProbeError> {
         .collect())
 }
 
-pub type CameraProbe =
-    dyn Fn() -> Result<Vec<CameraCandidate>, CameraProbeError> + Send + Sync;
+pub type CameraProbe = dyn Fn() -> Result<Vec<CameraCandidate>, CameraProbeError> + Send + Sync;
 
 struct DiscoveryState {
     core: CameraDiscoveryCore,
@@ -620,7 +623,9 @@ impl CameraDiscovery {
     }
 
     pub fn hardware_observation(&self) -> HardwareObservation {
-        lock_unpoisoned(&self.shared.state).core.hardware_observation()
+        lock_unpoisoned(&self.shared.state)
+            .core
+            .hardware_observation()
     }
 
     pub fn hardware_presence(&self) -> HardwarePresence {
@@ -916,11 +921,7 @@ mod tests {
         assert_eq!(core.take_due_auto_connect_retry(12.0), Some(generation));
         let permanent = core.begin_auto_connect_attempt();
         assert_eq!(
-            core.record_auto_connect_failure(
-                permanent,
-                20.0,
-                AutoConnectFailureClass::Unsupported
-            ),
+            core.record_auto_connect_failure(permanent, 20.0, AutoConnectFailureClass::Unsupported),
             None
         );
         assert!(core.snapshot().retry_deadline_clock.is_none());

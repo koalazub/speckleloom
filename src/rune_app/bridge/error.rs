@@ -71,14 +71,22 @@ impl Display for SupervisorError {
             Self::AlreadyActive => formatter.write_str("capture is already active"),
             Self::NotActive => formatter.write_str("capture is not active"),
             Self::NotRunning { phase } => {
-                write!(formatter, "capture is {} and not accepting commands", phase.name())
+                write!(
+                    formatter,
+                    "capture is {} and not accepting commands",
+                    phase.name()
+                )
             }
             Self::EmptyProgram => formatter.write_str("capture worker program is empty"),
             Self::ControlQueueFull => formatter.write_str("capture command queue is full"),
             Self::ControlClosed => formatter.write_str("capture control is closed"),
-            Self::Thread { source } => write!(formatter, "could not start supervisor thread: {source}"),
+            Self::Thread { source } => {
+                write!(formatter, "could not start supervisor thread: {source}")
+            }
             Self::Spawn { source } => write!(formatter, "could not start capture worker: {source}"),
-            Self::Write { source } => write!(formatter, "capture control pipe write failed: {source}"),
+            Self::Write { source } => {
+                write!(formatter, "capture control pipe write failed: {source}")
+            }
             Self::Read { source } => write!(formatter, "capture output read failed: {source}"),
             Self::Wait { source } => write!(formatter, "capture child wait failed: {source}"),
             Self::Signal { source } => {
@@ -88,13 +96,19 @@ impl Display for SupervisorError {
             Self::Protocol { source } => write!(formatter, "capture protocol failure: {source}"),
             Self::Framing { source } => write!(formatter, "capture pipe framing failed: {source}"),
             Self::RecordingContext { source } => {
-                write!(formatter, "recording start command encoding failed: {source}")
+                write!(
+                    formatter,
+                    "recording start command encoding failed: {source}"
+                )
             }
             Self::CommandEncoding { source } => {
                 write!(formatter, "capture command encoding failed: {source}")
             }
             Self::CleanupTimeout { pid } => {
-                write!(formatter, "capture worker {pid} did not exit after forced termination")
+                write!(
+                    formatter,
+                    "capture worker {pid} did not exit after forced termination"
+                )
             }
         }
     }
@@ -151,7 +165,10 @@ impl Display for AgentBridgeError {
             Self::QueueFull => formatter.write_str("agent bridge request queue is full"),
             Self::Closed => formatter.write_str("agent bridge is closed"),
             Self::FrameTooLarge { bytes, limit } => {
-                write!(formatter, "agent bridge frame of {bytes} bytes exceeds limit {limit}")
+                write!(
+                    formatter,
+                    "agent bridge frame of {bytes} bytes exceeds limit {limit}"
+                )
             }
             Self::Io { operation, source } => write!(formatter, "{operation} failed: {source}"),
             Self::Encode { source } => write!(formatter, "agent bridge encode failed: {source}"),
@@ -175,9 +192,7 @@ impl std::error::Error for AgentBridgeError {
 
 #[derive(Debug)]
 pub enum BridgeError {
-    ShuttingDown {
-        generation: u64,
-    },
+    ShuttingDown { generation: u64 },
     ShutdownRejected,
     Supervisor(SupervisorError),
     Replay(ReplayAnalysisError),
@@ -191,12 +206,8 @@ pub enum BridgeError {
     SettingsSave(SettingsSaveError),
     SettingsQueueFull,
     SettingsClosed,
-    SettingsWorker {
-        source: std::io::Error,
-    },
-    RecordingContextValidation {
-        source: RecordingContextError,
-    },
+    SettingsWorker { source: std::io::Error },
+    RecordingContextValidation { source: RecordingContextError },
     Recording(RecordingError),
     Preparation(PreparationError),
     BridgeIntent(BridgeIntentError),
@@ -215,7 +226,9 @@ impl Display for BridgeError {
             Self::ShuttingDown { generation } => {
                 write!(formatter, "capture is closing (generation {generation})")
             }
-            Self::ShutdownRejected => formatter.write_str("shutdown cleanup did not finish in time"),
+            Self::ShutdownRejected => {
+                formatter.write_str("shutdown cleanup did not finish in time")
+            }
             Self::Supervisor(error) => error.fmt(formatter),
             Self::Replay(error) => error.fmt(formatter),
             Self::Discovery(error) => error.fmt(formatter),
@@ -240,11 +253,13 @@ impl Display for BridgeError {
             Self::BridgeQueue(error) => write!(formatter, "{}", error.message()),
             Self::VoiceDisabled => formatter.write_str("voice commands are disabled"),
             Self::Service(rejection) => {
-                write!(formatter, "service rejected input: {}", rejection.category())
+                write!(
+                    formatter,
+                    "service rejected input: {}",
+                    rejection.category()
+                )
             }
-            Self::PreviewUnavailable => {
-                formatter.write_str("preview status is not available yet")
-            }
+            Self::PreviewUnavailable => formatter.write_str("preview status is not available yet"),
             Self::SourceBusyRecording => {
                 formatter.write_str("stop recording before switching sources")
             }

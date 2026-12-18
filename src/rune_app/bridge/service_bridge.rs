@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use app_service_core::{
-    AppService, CommandRequest, CommandSequence, CommandSource, HardwareDomain, HardwareObservation,
-    HardwarePresence, ReconcilePlan, RecordingDestination, ServiceCommand, ServiceEffect,
-    ServiceInput, ServiceRejection, ServiceResult, ServiceSource, ServiceStateView,
+    AppService, CommandRequest, CommandSequence, CommandSource, HardwareDomain,
+    HardwareObservation, HardwarePresence, ReconcilePlan, RecordingDestination, ServiceCommand,
+    ServiceEffect, ServiceInput, ServiceRejection, ServiceResult, ServiceSource, ServiceStateView,
     SessionGeneration, Settings, SettingsCommand, SettingsStorage,
 };
 use capture_protocol_core::wire;
@@ -171,7 +171,8 @@ impl ServiceBridge {
             voice: VoiceListener::new(Arc::clone(&wake)),
             shutdown: ShutdownCoordinator::new(),
             settings_io: SettingsPersistence::new(storage, Arc::clone(&wake)),
-            recording_context: capture_protocol_core::recording_context::RecordingContext::default(),
+            recording_context: capture_protocol_core::recording_context::RecordingContext::default(
+            ),
             wake,
             service,
             pending_commands: VecDeque::with_capacity(MAX_PENDING_COMMANDS),
@@ -380,12 +381,7 @@ impl ServiceBridge {
                     source: _source,
                     destination,
                 } => {
-                    self.dispatch_command(
-                        *generation,
-                        *sequence,
-                        *command,
-                        destination.as_ref(),
-                    );
+                    self.dispatch_command(*generation, *sequence, *command, destination.as_ref());
                 }
                 ServiceEffect::CommandSettled { .. } => {
                     self.mark_visible();
@@ -394,19 +390,16 @@ impl ServiceBridge {
                     self.mark_visible();
                 }
                 ServiceEffect::RecordingStarted { destination, .. } => {
-                    self.set_status_line(format!(
-                        "Recording started: {}.",
-                        destination.as_str()
-                    ));
+                    self.set_status_line(format!("Recording started: {}.", destination.as_str()));
                 }
                 ServiceEffect::RecordingStopped { destination } => {
-                    self.set_status_line(format!(
-                        "Recording saved: {}.",
-                        destination.as_str()
-                    ));
+                    self.set_status_line(format!("Recording saved: {}.", destination.as_str()));
                 }
                 ServiceEffect::ContextInvalidated { cause, .. } => {
-                    self.set_status_line(format!("Recording context invalidated: {}.", cause.name()));
+                    self.set_status_line(format!(
+                        "Recording context invalidated: {}.",
+                        cause.name()
+                    ));
                 }
                 ServiceEffect::HardwareReconcile { plan } => {
                     if plan.generation != self.last_hardware_generation {
@@ -433,7 +426,9 @@ impl ServiceBridge {
                     ));
                 }
                 ServiceEffect::BridgeClosed { dropped } => {
-                    self.set_status_line(format!("Agent bridge closed; {dropped} queued command(s) dropped."));
+                    self.set_status_line(format!(
+                        "Agent bridge closed; {dropped} queued command(s) dropped."
+                    ));
                 }
                 ServiceEffect::BridgeSnapshotRequested => {
                     self.refresh_agent_publication();
@@ -518,7 +513,9 @@ impl ServiceBridge {
         destination: Option<&RecordingDestination>,
     ) {
         let snapshot = self.supervisor.snapshot();
-        let baseline_sequence = snapshot.diagnostic_sequence().filter(|sequence| *sequence != 0);
+        let baseline_sequence = snapshot
+            .diagnostic_sequence()
+            .filter(|sequence| *sequence != 0);
         let accumulation_ms = self.service.settings().accumulation_ms;
         let resolved_destination = match (command, destination) {
             (ServiceCommand::StartRecording, destination) => {
@@ -545,8 +542,7 @@ impl ServiceBridge {
         match self.supervisor.send_command(packet) {
             Ok(()) => {
                 if self.pending_commands.len() >= MAX_PENDING_COMMANDS {
-                    self.pending_command_overflow =
-                        self.pending_command_overflow.saturating_add(1);
+                    self.pending_command_overflow = self.pending_command_overflow.saturating_add(1);
                 } else {
                     self.pending_commands.push_back(PendingCommand {
                         generation,
@@ -659,9 +655,9 @@ impl ServiceBridge {
             Some(wire::VisualizationPhase::Disabled | wire::VisualizationPhase::Failed) => {
                 self.start_rerun_stream()
             }
-            Some(
-                wire::VisualizationPhase::Connecting | wire::VisualizationPhase::Connected,
-            ) => self.stop_rerun_stream(),
+            Some(wire::VisualizationPhase::Connecting | wire::VisualizationPhase::Connected) => {
+                self.stop_rerun_stream()
+            }
             None => Err(BridgeError::InvalidInput("rerun status is unavailable")),
         }
     }
@@ -672,7 +668,8 @@ impl ServiceBridge {
         preview_fps: u16,
     ) -> Result<(), BridgeError> {
         self.ensure_admission()?;
-        if self.service.recording().is_active() || self.service.recording().pending_sequence().is_some()
+        if self.service.recording().is_active()
+            || self.service.recording().pending_sequence().is_some()
         {
             return Err(BridgeError::SourceBusyRecording);
         }
@@ -735,10 +732,7 @@ impl ServiceBridge {
         playback: ReplayPlaybackOptions,
         preview_fps: u16,
     ) -> Result<(), BridgeError> {
-        self.start_source(
-            SourceLaunchRequest::Replay { path, playback },
-            preview_fps,
-        )
+        self.start_source(SourceLaunchRequest::Replay { path, playback }, preview_fps)
     }
 
     pub fn stop_source(&mut self) -> Result<bool, BridgeError> {
@@ -757,15 +751,14 @@ impl ServiceBridge {
     pub fn reconnect_piezo(&mut self) -> Result<(), BridgeError> {
         self.ensure_admission()?;
         let snapshot = self.supervisor.snapshot();
-        if snapshot.phase != SupervisorPhase::Running
-            || snapshot.source != Some(Source::Camera)
-        {
+        if snapshot.phase != SupervisorPhase::Running || snapshot.source != Some(Source::Camera) {
             return Err(BridgeError::InvalidInput(
                 "start the camera preview before reconnecting the piezo",
             ));
         }
-        let packet = encode_simple_command(CommandKind::ReconnectPiezo)
-            .map_err(|source| BridgeError::Supervisor(SupervisorError::CommandEncoding { source }))?;
+        let packet = encode_simple_command(CommandKind::ReconnectPiezo).map_err(|source| {
+            BridgeError::Supervisor(SupervisorError::CommandEncoding { source })
+        })?;
         self.supervisor
             .send_command(packet)
             .map_err(BridgeError::Supervisor)?;
@@ -1028,10 +1021,7 @@ impl ServiceBridge {
 
     pub fn cancel_event_job(&mut self) -> Result<bool, BridgeError> {
         self.ensure_admission()?;
-        let cancelled = self
-            .event_jobs
-            .cancel()
-            .map_err(BridgeError::EventJob)?;
+        let cancelled = self.event_jobs.cancel().map_err(BridgeError::EventJob)?;
         if cancelled {
             self.set_status_line("Cancelling event job…");
             self.mark_visible();
@@ -1065,9 +1055,7 @@ impl ServiceBridge {
 
     pub fn start_agent_bridge(&mut self, socket_path: PathBuf) -> Result<(), BridgeError> {
         self.ensure_admission()?;
-        self.agent
-            .start(socket_path)
-            .map_err(BridgeError::Agent)?;
+        self.agent.start(socket_path).map_err(BridgeError::Agent)?;
         self.set_status_line("Agent bridge listening.");
         Ok(())
     }
@@ -1156,10 +1144,7 @@ impl ServiceBridge {
         }
         let (generation, _deadline) = self.shutdown.begin(intent, clock);
         self.admission_closed = true;
-        self.set_status_line(format!(
-            "{} requested; closing capture…",
-            intent.label()
-        ));
+        self.set_status_line(format!("{} requested; closing capture…", intent.label()));
         self.mark_visible();
         match self.supervisor.stop_session() {
             Ok(_stopped) => {}
@@ -1215,10 +1200,7 @@ impl ServiceBridge {
                 if self.shutdown.reopen_after_rejection() {
                     self.reopen_derived_after_rejected_shutdown();
                     self.admission_closed = false;
-                    self.set_status_line(format!(
-                        "Close cancelled: {}.",
-                        reason.label()
-                    ));
+                    self.set_status_line(format!("Close cancelled: {}.", reason.label()));
                     self.mark_visible();
                 }
                 ShutdownAction::Rejected(reason)
@@ -1304,8 +1286,9 @@ impl ServiceBridge {
             return;
         }
         self.hardware_observation = observation;
-        let ServiceResult { effects, rejection } =
-            self.service.handle(ServiceInput::ObserveHardware { observation });
+        let ServiceResult { effects, rejection } = self
+            .service
+            .handle(ServiceInput::ObserveHardware { observation });
         self.apply_effects(&effects);
         if rejection.is_some() {
             self.internal_rejections = self.internal_rejections.saturating_add(1);
@@ -1324,10 +1307,11 @@ impl ServiceBridge {
             self.last_paint_sequence = Some(frame.sequence);
             self.last_paint = Some(AgentPaintEvidence::from_frame(frame));
         }
-        let discovery = self
-            .agent_discovery
-            .clone()
-            .or_else(|| Some(AgentCachedDiscovery::from_snapshot(&self.discovery.snapshot())));
+        let discovery = self.agent_discovery.clone().or_else(|| {
+            Some(AgentCachedDiscovery::from_snapshot(
+                &self.discovery.snapshot(),
+            ))
+        });
         let paint = self.last_paint.clone();
         self.agent
             .publish_at(snapshot, discovery, paint, now_unix_ms());
@@ -1395,9 +1379,7 @@ impl ServiceBridge {
                             ),
                         }
                     }
-                    Err(error) => {
-                        self.agent_failure_payload(&kind, id, &error.to_string())
-                    }
+                    Err(error) => self.agent_failure_payload(&kind, id, &error.to_string()),
                 }
             }
             AgentRequestKind::Command {
@@ -1431,10 +1413,9 @@ impl ServiceBridge {
         let mut remaining = VecDeque::with_capacity(self.pending_commands.len());
         while let Some(pending) = self.pending_commands.pop_front() {
             let current_sequence = diagnostics.diagnostic_sequence;
-            let newer = match (pending.baseline_sequence, current_sequence) {
-                (Some(baseline), Some(current)) => current > baseline,
-                (None, Some(current)) => current > 0,
-                _ => false,
+            let newer = match pending.baseline_sequence {
+                Some(baseline) => current_sequence > baseline,
+                None => current_sequence > 0,
             };
             match pending_resolution(&pending, diagnostics, newer) {
                 PendingResolution::Wait => remaining.push_back(pending),
@@ -1509,18 +1490,17 @@ impl ServiceBridge {
                 Some(wire::RecordingPhase::Starting | wire::RecordingPhase::Recording)
             );
             if recording_active {
-                let path = diagnostics
+                let path = diagnostics.recording.path.as_deref().or(diagnostics
                     .recording
+                    .raw_evidence
                     .path
-                    .as_deref()
-                    .or(diagnostics.recording.raw_evidence.path.as_deref());
+                    .as_deref());
                 if let Some(path) = path
                     && let Ok(destination) = RecordingDestination::new(path)
                 {
-                    let ServiceResult { effects, rejection } =
-                        self.service.handle(ServiceInput::ObserveRecordingActive {
-                            destination,
-                        });
+                    let ServiceResult { effects, rejection } = self
+                        .service
+                        .handle(ServiceInput::ObserveRecordingActive { destination });
                     self.apply_effects(&effects);
                     if rejection.is_some() {
                         self.internal_rejections = self.internal_rejections.saturating_add(1);
@@ -1607,10 +1587,7 @@ impl ServiceBridge {
 
     fn apply_settings_completion(&mut self, completion: SettingsCompletion) {
         match completion {
-            SettingsCompletion::Loaded {
-                generation,
-                result,
-            } => {
+            SettingsCompletion::Loaded { generation, result } => {
                 if self.last_settings_load_generation != Some(generation) {
                     self.stale_settings_completions =
                         self.stale_settings_completions.saturating_add(1);
@@ -1644,10 +1621,7 @@ impl ServiceBridge {
                 }
                 self.mark_visible();
             }
-            SettingsCompletion::Saved {
-                generation,
-                result,
-            } => {
+            SettingsCompletion::Saved { generation, result } => {
                 if self.last_settings_save_generation != Some(generation) {
                     self.stale_settings_completions =
                         self.stale_settings_completions.saturating_add(1);
@@ -1683,10 +1657,7 @@ impl ServiceBridge {
                         ));
                     }
                     ReplayEventRecord::Result(result) => {
-                        self.set_status_line(format!(
-                            "Replay result: {}.",
-                            result.outcome.name()
-                        ));
+                        self.set_status_line(format!("Replay result: {}.", result.outcome.name()));
                     }
                 }
                 self.mark_visible();
@@ -1699,7 +1670,9 @@ impl ServiceBridge {
                 .saturating_sub(self.last_replay_events_dropped);
             self.last_replay_events_dropped = snapshot_now.replay_events_dropped;
             self.replay.note_dropped_supervisor_events(dropped);
-            self.set_status_line("Replay event queue overflowed; an older replay update was dropped.");
+            self.set_status_line(
+                "Replay event queue overflowed; an older replay update was dropped.",
+            );
             self.mark_visible();
         }
         if self.discovery.revision() != self.last_discovery_revision {
@@ -1708,14 +1681,12 @@ impl ServiceBridge {
             self.sync_discovery_snapshot(&snapshot);
             self.mark_visible();
         }
-        if self
-            .discovery
-            .take_due_auto_connect_retry(clock)
-            .is_some()
-        {
+        if self.discovery.take_due_auto_connect_retry(clock).is_some() {
             match self.discovery.begin_search() {
                 Ok(generation) => {
-                    self.set_status_line(format!("Retrying camera discovery (generation {generation})…"));
+                    self.set_status_line(format!(
+                        "Retrying camera discovery (generation {generation})…"
+                    ));
                     self.mark_visible();
                 }
                 Err(error) => {
@@ -1745,8 +1716,9 @@ impl ServiceBridge {
             self.mark_visible();
         }
         for transcript in self.voice.drain_transcripts() {
-            let ServiceResult { effects, rejection } =
-                self.service.handle(ServiceInput::VoiceTranscript { transcript });
+            let ServiceResult { effects, rejection } = self
+                .service
+                .handle(ServiceInput::VoiceTranscript { transcript });
             self.apply_effects(&effects);
             if rejection.is_some() {
                 self.internal_rejections = self.internal_rejections.saturating_add(1);
@@ -1780,12 +1752,7 @@ impl ServiceBridge {
 
     pub fn on_key(&mut self, event: &KeyEvent, _tx: &mut Tx) -> bool {
         let is_space = matches!(&event.key, Key::Text(text) if text.as_str() == " ");
-        if !is_space
-            || event.mods.cmd
-            || event.mods.ctrl
-            || event.mods.alt
-            || event.mods.logo
-        {
+        if !is_space || event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo {
             return false;
         }
         self.toggle_preview().is_ok()
@@ -1813,11 +1780,8 @@ impl ServiceBridge {
         finalized: bool,
         recording_path: Option<&str>,
     ) {
-        let mut diagnostics = super::supervisor::diagnostics_for_test(
-            generation,
-            sequence,
-            recording_phase,
-        );
+        let mut diagnostics =
+            super::supervisor::diagnostics_for_test(generation, sequence, recording_phase);
         diagnostics.preview.paused = paused;
         diagnostics.recording.finalized = finalized;
         diagnostics.recording.path = recording_path.map(str::to_owned);
@@ -1833,10 +1797,7 @@ impl ServiceBridge {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_push_replay_event(
-        &mut self,
-        event: super::replay::ReplaySupervisorEvent,
-    ) {
+    pub(crate) fn test_push_replay_event(&mut self, event: super::replay::ReplaySupervisorEvent) {
         self.supervisor.test_push_replay_event(event);
     }
 
@@ -1963,9 +1924,7 @@ fn event_job_status_line(snapshot: &NativeEventJobSnapshot) -> String {
     match &snapshot.status {
         NativeEventJobStatus::Idle => "Event job idle.".to_owned(),
         NativeEventJobStatus::Starting => "Starting event job…".to_owned(),
-        NativeEventJobStatus::Running {
-            stage, percent, ..
-        } => match percent {
+        NativeEventJobStatus::Running { stage, percent, .. } => match percent {
             Some(percent) => format!("{} ({percent}%)", stage.as_str()),
             None => stage.as_str().to_owned(),
         },
@@ -1989,8 +1948,8 @@ fn link_status_line(status: &LinkStatus) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ServiceBridge, SourceLaunchRequest, DEFAULT_PREVIEW_FPS};
     use self::test_support::{available_hardware, decode_command_kind};
+    use super::{DEFAULT_PREVIEW_FPS, ServiceBridge, SourceLaunchRequest};
     use crate::rune_app::bridge::event_job::NativeEventJobKind;
     use crate::rune_app::bridge::replay::{
         ReplayAnalysisOperation, ReplayClipProgress, ReplayOutcome, ReplaySupervisorEvent,
@@ -2236,10 +2195,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let sent = bridge.test_take_sent();
         assert!(!sent.is_empty());
-        assert_eq!(
-            bridge.replay_result(),
-            None
-        );
+        assert_eq!(bridge.replay_result(), None);
         bridge.test_push_replay_event(ReplaySupervisorEvent {
             generation: 21,
             request_id: request_id.raw(),
@@ -2309,32 +2265,38 @@ mod tests {
         bridge
             .request_settings_load()
             .map_err(|error| error.to_string())?;
-        assert!(bridge.settings_io.wait_for_completions(
-            1,
-            std::time::Duration::from_secs(2)
-        ));
+        assert!(
+            bridge
+                .settings_io
+                .wait_for_completions(1, std::time::Duration::from_secs(2))
+        );
         bridge.poll(0.0, &mut tx);
         assert_eq!(bridge.settings().accumulation_ms, 90);
         bridge
-            .apply_settings(vec![app_service_core::SettingsCommand::SetAccumulationMs(120)])
+            .apply_settings(vec![app_service_core::SettingsCommand::SetAccumulationMs(
+                120,
+            )])
             .map_err(|error| error.to_string())?;
         assert_eq!(bridge.settings().accumulation_ms, 120);
         bridge
             .request_save_settings()
             .map_err(|error| error.to_string())?;
-        assert!(bridge.settings_io.wait_for_completions(
-            1,
-            std::time::Duration::from_secs(2)
-        ));
+        assert!(
+            bridge
+                .settings_io
+                .wait_for_completions(1, std::time::Duration::from_secs(2))
+        );
         bridge.poll(0.1, &mut tx);
         assert_eq!(bridge.settings_status(), "Settings saved.");
         let guard = match contents.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        assert!(guard
-            .as_deref()
-            .is_some_and(|text| text.contains("accumulation_ms=120")));
+        assert!(
+            guard
+                .as_deref()
+                .is_some_and(|text| text.contains("accumulation_ms=120"))
+        );
         Ok(())
     }
 
@@ -2425,7 +2387,8 @@ mod tests {
     }
 
     #[test]
-    fn space_key_toggles_preview_and_ignores_unavailable_or_modified_chords() -> Result<(), String> {
+    fn space_key_toggles_preview_and_ignores_unavailable_or_modified_chords() -> Result<(), String>
+    {
         let mut bridge = ServiceBridge::new();
         let mut tx = rune::Tx::default();
         let space = rune::KeyEvent {

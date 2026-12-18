@@ -19,9 +19,7 @@ use super::replay::{
     ReplayClipProgress, ReplayOutcome, ReplaySupervisorEvent, ReplaySupervisorEventKind,
     decode_replay_progress, decode_replay_ready_generation, decode_replay_result,
 };
-use super::wake::{
-    WakeNotify, lock_unpoisoned, wait_timeout_unpoisoned, wait_unpoisoned,
-};
+use super::wake::{WakeNotify, lock_unpoisoned, wait_timeout_unpoisoned, wait_unpoisoned};
 
 pub const MAX_STDERR_BYTES: usize = 4096;
 pub const MAX_SESSION_ERRORS: usize = 64;
@@ -328,8 +326,10 @@ fn decode_supervisor_packet(
     packet: &[u8],
     last_sequence: &mut u64,
 ) -> Result<SupervisorMessage, ProtocolError> {
-    decode_size_prefixed_ext(packet, last_sequence, |payload_type, envelope| {
-        match payload_type {
+    decode_size_prefixed_ext(
+        packet,
+        last_sequence,
+        |payload_type, envelope| match payload_type {
             wire::Payload::ReplayAnalysisReady => {
                 let generation = decode_replay_ready_generation(envelope)?;
                 Ok(SupervisorMessage::ReplayReady { generation })
@@ -362,8 +362,8 @@ fn decode_supervisor_packet(
                 })
             }
             other => Err(ProtocolError::UnsupportedPayload(other)),
-        }
-    })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -708,7 +708,11 @@ impl SupervisorShared {
                     let before_errors = snapshot.session_errors.len();
                     push_session_error(
                         snapshot,
-                        if category.is_empty() { "worker" } else { &category },
+                        if category.is_empty() {
+                            "worker"
+                        } else {
+                            &category
+                        },
                         &message,
                     );
                     let changed_message = snapshot.message != text;
@@ -1408,8 +1412,9 @@ fn finalize_supervisor(
             match child_exit {
                 Some(outcome) if outcome.success => {
                     snapshot.phase = SupervisorPhase::Completed;
-                    snapshot.completion_reason =
-                        snapshot.completion_reason.or(Some(CompletionReason::NaturalEnd));
+                    snapshot.completion_reason = snapshot
+                        .completion_reason
+                        .or(Some(CompletionReason::NaturalEnd));
                     if snapshot.message.is_empty() || snapshot.message == "Running" {
                         snapshot.message = "Completed.".to_owned();
                     }
@@ -1489,7 +1494,9 @@ impl SupervisorController {
         if let Some(test) = &self.test {
             return Some(Arc::clone(&test.shared));
         }
-        self.active.as_ref().map(|runtime| Arc::clone(&runtime.shared))
+        self.active
+            .as_ref()
+            .map(|runtime| Arc::clone(&runtime.shared))
     }
 
     pub fn snapshot(&self) -> Arc<SupervisorSnapshot> {
@@ -1556,7 +1563,9 @@ impl SupervisorController {
             .name("rune-capture-supervisor".to_owned())
             .spawn(move || run_supervisor(runner_shared, runner_control, runner_wake, launch));
         if let Err(source_error) = thread_result {
-            let fault = SupervisorError::Thread { source: source_error };
+            let fault = SupervisorError::Thread {
+                source: source_error,
+            };
             let message = fault.to_string();
             shared.fail_start_text(None, message);
             return Err(fault);
@@ -1577,10 +1586,7 @@ impl SupervisorController {
             return Err(SupervisorError::NotActive);
         };
         let phase = runtime.shared.snapshot().phase;
-        if !matches!(
-            phase,
-            SupervisorPhase::Starting | SupervisorPhase::Running
-        ) {
+        if !matches!(phase, SupervisorPhase::Starting | SupervisorPhase::Running) {
             return Err(SupervisorError::NotRunning { phase });
         }
         runtime.control.send(packet)
@@ -1657,17 +1663,14 @@ mod tests {
     use app_service_core::SessionLifecycle;
     use capture_protocol_core::wire;
     use capture_protocol_core::{
-        AcquisitionDiagnostics, Diagnostics, PiezoDiagnostics, PreviewDiagnostics,
-        RawEvidenceDiagnostics, DerivedMcapDiagnostics, RecordingDiagnostics,
-        VisualizationDiagnostics,
+        AcquisitionDiagnostics, DerivedMcapDiagnostics, Diagnostics, PiezoDiagnostics,
+        PreviewDiagnostics, RawEvidenceDiagnostics, RecordingDiagnostics, VisualizationDiagnostics,
     };
     use std::path::Path;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use crate::rune_app::bridge::wake::{
-        WakeNotify, lock_unpoisoned, wait_timeout_unpoisoned,
-    };
+    use crate::rune_app::bridge::wake::{WakeNotify, lock_unpoisoned, wait_timeout_unpoisoned};
 
     fn diagnostics(generation: u64, sequence: u64, phase: wire::RecordingPhase) -> Diagnostics {
         Diagnostics {
@@ -1727,11 +1730,26 @@ mod tests {
 
     #[test]
     fn phase_lifecycle_mapping_is_exhaustive_and_terminal_for_errors() {
-        assert_eq!(SupervisorPhase::Idle.lifecycle(), SessionLifecycle::Detached);
-        assert_eq!(SupervisorPhase::Starting.lifecycle(), SessionLifecycle::Starting);
-        assert_eq!(SupervisorPhase::Running.lifecycle(), SessionLifecycle::Running);
-        assert_eq!(SupervisorPhase::Stopping.lifecycle(), SessionLifecycle::Stopping);
-        assert_eq!(SupervisorPhase::Completed.lifecycle(), SessionLifecycle::Completed);
+        assert_eq!(
+            SupervisorPhase::Idle.lifecycle(),
+            SessionLifecycle::Detached
+        );
+        assert_eq!(
+            SupervisorPhase::Starting.lifecycle(),
+            SessionLifecycle::Starting
+        );
+        assert_eq!(
+            SupervisorPhase::Running.lifecycle(),
+            SessionLifecycle::Running
+        );
+        assert_eq!(
+            SupervisorPhase::Stopping.lifecycle(),
+            SessionLifecycle::Stopping
+        );
+        assert_eq!(
+            SupervisorPhase::Completed.lifecycle(),
+            SessionLifecycle::Completed
+        );
         assert_eq!(SupervisorPhase::Error.lifecycle(), SessionLifecycle::Failed);
         assert!(SupervisorPhase::Error.is_terminal());
         assert!(SupervisorPhase::Running.is_active());
@@ -1741,22 +1759,38 @@ mod tests {
     #[test]
     fn diagnostics_acceptance_is_generation_and_sequence_fenced() {
         let shared = SupervisorShared::new_idle(Arc::new(WakeNotify::new()));
-        assert!(shared.accept_message(SupervisorMessage::Diagnostics(Box::new(
-            diagnostics(7, 1, wire::RecordingPhase::Idle)
-        ))));
+        assert!(
+            shared.accept_message(SupervisorMessage::Diagnostics(Box::new(diagnostics(
+                7,
+                1,
+                wire::RecordingPhase::Idle
+            ))))
+        );
         let snapshot = shared.snapshot();
         assert_eq!(snapshot.session_generation, 7);
         assert_eq!(snapshot.phase, SupervisorPhase::Running);
         assert_eq!(snapshot.diagnostic_sequence(), Some(1));
-        assert!(!shared.accept_message(SupervisorMessage::Diagnostics(Box::new(
-            diagnostics(7, 1, wire::RecordingPhase::Idle)
-        ))));
-        assert!(!shared.accept_message(SupervisorMessage::Diagnostics(Box::new(
-            diagnostics(6, 9, wire::RecordingPhase::Idle)
-        ))));
-        assert!(shared.accept_message(SupervisorMessage::Diagnostics(Box::new(
-            diagnostics(7, 2, wire::RecordingPhase::Recording)
-        ))));
+        assert!(
+            !shared.accept_message(SupervisorMessage::Diagnostics(Box::new(diagnostics(
+                7,
+                1,
+                wire::RecordingPhase::Idle
+            ))))
+        );
+        assert!(
+            !shared.accept_message(SupervisorMessage::Diagnostics(Box::new(diagnostics(
+                6,
+                9,
+                wire::RecordingPhase::Idle
+            ))))
+        );
+        assert!(
+            shared.accept_message(SupervisorMessage::Diagnostics(Box::new(diagnostics(
+                7,
+                2,
+                wire::RecordingPhase::Recording
+            ))))
+        );
         assert_eq!(shared.snapshot().diagnostic_sequence(), Some(2));
         assert_eq!(
             shared.snapshot().recording_phase(),
@@ -1770,12 +1804,20 @@ mod tests {
         let mut failed = diagnostics(4, 3, wire::RecordingPhase::Failed);
         failed.recording.outcome = wire::RecordingOutcome::FailedIncomplete;
         assert!(shared.accept_message(SupervisorMessage::Diagnostics(Box::new(failed))));
-        assert!(!shared.accept_message(SupervisorMessage::Diagnostics(Box::new(
-            diagnostics(4, 4, wire::RecordingPhase::Recording)
-        ))));
-        assert!(shared.accept_message(SupervisorMessage::Diagnostics(Box::new(
-            diagnostics(5, 1, wire::RecordingPhase::Idle)
-        ))));
+        assert!(
+            !shared.accept_message(SupervisorMessage::Diagnostics(Box::new(diagnostics(
+                4,
+                4,
+                wire::RecordingPhase::Recording
+            ))))
+        );
+        assert!(
+            shared.accept_message(SupervisorMessage::Diagnostics(Box::new(diagnostics(
+                5,
+                1,
+                wire::RecordingPhase::Idle
+            ))))
+        );
     }
 
     #[test]
@@ -1821,7 +1863,10 @@ mod tests {
 
     #[test]
     fn finished_and_stop_produce_terminal_completion_reasons() {
-        let shared = SupervisorShared::new_starting(Arc::new(WakeNotify::new()), capture_protocol_core::Source::Camera);
+        let shared = SupervisorShared::new_starting(
+            Arc::new(WakeNotify::new()),
+            capture_protocol_core::Source::Camera,
+        );
         shared.mark_spawned(123);
         assert_eq!(shared.snapshot().phase, SupervisorPhase::Running);
         assert!(shared.request_stop("Stopping…"));
@@ -1833,7 +1878,10 @@ mod tests {
         }));
         let snapshot = shared.snapshot();
         assert_eq!(snapshot.phase, SupervisorPhase::Completed);
-        assert_eq!(snapshot.completion_reason, Some(super::CompletionReason::OperatorStop));
+        assert_eq!(
+            snapshot.completion_reason,
+            Some(super::CompletionReason::OperatorStop)
+        );
         assert_eq!(snapshot.total_events, 42);
     }
 
@@ -1860,7 +1908,10 @@ mod tests {
         assert!(wait_terminal(&shared, Duration::from_secs(2)));
         let snapshot = shared.snapshot();
         assert_eq!(snapshot.phase, SupervisorPhase::Error);
-        assert_eq!(snapshot.completion_reason, Some(super::CompletionReason::Failed));
+        assert_eq!(
+            snapshot.completion_reason,
+            Some(super::CompletionReason::Failed)
+        );
         assert!(snapshot.message.contains("capture worker"));
         assert!(!snapshot.session_errors.is_empty());
         assert!(matches!(
@@ -1878,12 +1929,17 @@ mod tests {
             camera,
             vec!["camera", "--accumulation-ms", "50", "--preview-fps", "120"]
         );
-        let synthetic =
-            capture_worker_arguments(capture_protocol_core::Source::Synthetic, 25, 60)
-                .map_err(|error| error.to_string())?;
+        let synthetic = capture_worker_arguments(capture_protocol_core::Source::Synthetic, 25, 60)
+            .map_err(|error| error.to_string())?;
         assert_eq!(
             synthetic,
-            vec!["synthetic", "--accumulation-ms", "25", "--preview-fps", "60"]
+            vec![
+                "synthetic",
+                "--accumulation-ms",
+                "25",
+                "--preview-fps",
+                "60"
+            ]
         );
         let replay = replay_worker_arguments(
             Path::new("/tmp/source.mcap"),
@@ -1912,12 +1968,16 @@ mod tests {
             ]
         );
         assert!(capture_worker_arguments(capture_protocol_core::Source::Replay, 50, 120).is_err());
-        assert!(default_worker_program(capture_protocol_core::Source::Camera)
-            .to_string_lossy()
-            .ends_with("capture_native"));
-        assert!(default_worker_program(capture_protocol_core::Source::Replay)
-            .to_string_lossy()
-            .ends_with("capture_replay"));
+        assert!(
+            default_worker_program(capture_protocol_core::Source::Camera)
+                .to_string_lossy()
+                .ends_with("capture_native")
+        );
+        assert!(
+            default_worker_program(capture_protocol_core::Source::Replay)
+                .to_string_lossy()
+                .ends_with("capture_replay")
+        );
         Ok(())
     }
 }

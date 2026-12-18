@@ -6,9 +6,7 @@ use std::time::{Duration, Instant};
 
 use prophesee_events::viewer_control::{PlaybackCursor, ViewerConnection};
 
-use super::wake::{
-    WakeNotify, lock_unpoisoned, wait_timeout_unpoisoned, wait_unpoisoned,
-};
+use super::wake::{WakeNotify, lock_unpoisoned, wait_timeout_unpoisoned, wait_unpoisoned};
 
 const RETRY_BUDGET: Duration = Duration::from_secs(10);
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
@@ -87,9 +85,7 @@ impl RerunLinkLifecycle {
 #[derive(Debug)]
 pub enum RerunLinkError {
     GenerationExhausted,
-    Thread {
-        source: std::io::Error,
-    },
+    Thread { source: std::io::Error },
 }
 
 impl Display for RerunLinkError {
@@ -180,10 +176,7 @@ impl RerunLinkCore {
         self.attempts
     }
 
-    pub fn configure(
-        &mut self,
-        target: Option<RerunLinkTarget>,
-    ) -> Result<bool, RerunLinkError> {
+    pub fn configure(&mut self, target: Option<RerunLinkTarget>) -> Result<bool, RerunLinkError> {
         if matches!(
             &self.lifecycle,
             RerunLinkLifecycle::Closed | RerunLinkLifecycle::Unavailable { .. }
@@ -649,9 +642,7 @@ fn note_link_failure(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        LinkStatus, RerunCursor, RerunLinkCore, RerunLinkLifecycle, RerunLinkTarget,
-    };
+    use super::{LinkStatus, RerunCursor, RerunLinkCore, RerunLinkLifecycle, RerunLinkTarget};
     use std::path::PathBuf;
 
     fn target() -> RerunLinkTarget {
@@ -669,9 +660,10 @@ mod tests {
             sensor_time_us: 1,
             playing: false,
         }));
-        assert!(core
-            .configure(Some(target()))
-            .map_err(|error| error.to_string())?);
+        assert!(
+            core.configure(Some(target()))
+                .map_err(|error| error.to_string())?
+        );
         assert_eq!(core.status(), LinkStatus::Connecting);
         assert!(core.enabled());
         let first = RerunCursor {
@@ -690,10 +682,7 @@ mod tests {
         assert_eq!(core.pending(), Some(second));
         assert!(!core.note_following(generation + 1, first));
         assert!(core.note_following(generation, first));
-        assert_eq!(
-            core.status(),
-            LinkStatus::Following { sensor_time_us: 10 }
-        );
+        assert_eq!(core.status(), LinkStatus::Following { sensor_time_us: 10 });
         assert!(core.note_waiting(generation, "not loaded".to_owned()));
         assert_eq!(core.status(), LinkStatus::Waiting("not loaded".to_owned()));
         assert!(core.note_unavailable(generation, "viewer gone".to_owned()));
@@ -701,7 +690,11 @@ mod tests {
             core.lifecycle(),
             RerunLinkLifecycle::Unavailable { .. }
         ));
-        assert!(!core.configure(Some(target())).map_err(|error| error.to_string())?);
+        assert!(
+            !core
+                .configure(Some(target()))
+                .map_err(|error| error.to_string())?
+        );
         Ok(())
     }
 
@@ -710,11 +703,17 @@ mod tests {
         let mut core = RerunLinkCore::new();
         assert!(core.close());
         assert!(!core.close());
-        assert!(!core.configure(Some(target())).map_err(|error| error.to_string())?);
+        assert!(
+            !core
+                .configure(Some(target()))
+                .map_err(|error| error.to_string())?
+        );
         let mut fresh = RerunLinkCore::new();
-        assert!(fresh
-            .configure(Some(target()))
-            .map_err(|error| error.to_string())?);
+        assert!(
+            fresh
+                .configure(Some(target()))
+                .map_err(|error| error.to_string())?
+        );
         let generation = fresh.generation();
         assert!(!fresh.note_unavailable(generation + 1, "stale".to_owned()));
         assert!(fresh.note_unavailable(generation, "gone".to_owned()));

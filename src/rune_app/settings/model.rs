@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use app_service_core::{
-    PlaybackAction, PlaybackShortcuts, Settings as CoreSettings, SettingsCommand as CoreSettingsCommand,
-    SettingsError, ShortcutError,
+    PlaybackAction, PlaybackShortcuts, Settings as CoreSettings,
+    SettingsCommand as CoreSettingsCommand, SettingsError, ShortcutError,
 };
 use native_instruments::{BenchPreset, ScopeChannel};
 use rune::ColorScheme;
@@ -163,9 +163,8 @@ impl DefaultSource {
     pub(crate) fn from_core(value: app_service_core::DefaultSource) -> Self {
         match value {
             app_service_core::DefaultSource::Replay => Self::Replay,
-            app_service_core::DefaultSource::Camera | app_service_core::DefaultSource::Synthetic => {
-                Self::Camera
-            }
+            app_service_core::DefaultSource::Camera
+            | app_service_core::DefaultSource::Synthetic => Self::Camera,
         }
     }
 
@@ -333,9 +332,7 @@ pub fn preferences_file_path() -> PathBuf {
 impl Default for Preferences {
     fn default() -> Self {
         let mut core = CoreSettings::default();
-        core.output_dir = default_output_directory()
-            .to_string_lossy()
-            .into_owned();
+        core.output_dir = default_output_directory().to_string_lossy().into_owned();
         Self {
             core,
             fit_to_window: true,
@@ -515,7 +512,9 @@ fn core_command(command: &SettingsCommand) -> Option<CoreSettingsCommand> {
             }
             BenchToggle::AutoSetupWavegen => CoreSettingsCommand::SetAutoSetupWavegen(*enabled),
             BenchToggle::AutoSetupScope => CoreSettingsCommand::SetAutoSetupScope(*enabled),
-            BenchToggle::DarkenBenchDisplays => CoreSettingsCommand::SetDarkenBenchDisplays(*enabled),
+            BenchToggle::DarkenBenchDisplays => {
+                CoreSettingsCommand::SetDarkenBenchDisplays(*enabled)
+            }
         }),
     }
 }
@@ -637,7 +636,10 @@ impl Preferences {
         preferences_file_path()
     }
 
-    pub fn apply_commands(&self, commands: &[SettingsCommand]) -> Result<Self, SettingsValidationError> {
+    pub fn apply_commands(
+        &self,
+        commands: &[SettingsCommand],
+    ) -> Result<Self, SettingsValidationError> {
         let mut candidate = self.clone();
         let mut core_commands = Vec::new();
         for command in commands {

@@ -8,12 +8,11 @@ use capture_protocol_core::recording_context::RecordingContext;
 use rune::{KeyEvent, Tx, Waker};
 
 use crate::rune_app::bridge::{
-    AutoConnectFailureClass, BridgeError, CameraCandidate, CameraSelector, LinkStatus,
-    NativeEventJobKind,
-    NativeEventJobSnapshot, ReplayAnalysisOperation, ReplayPlaybackOptions, ReplayProgressRecord,
-    ReplayRequestId, ReplayResultRecord, RerunLinkTarget, ServiceBridge, ShutdownAction,
-    ShutdownIntent, ShutdownOutcome, ShutdownSnapshot, SourceLaunchRequest, SupervisorSnapshot,
-    VoiceListenerSnapshot, DEFAULT_PREVIEW_FPS,
+    AutoConnectFailureClass, BridgeError, CameraCandidate, CameraSelector, DEFAULT_PREVIEW_FPS,
+    LinkStatus, NativeEventJobKind, NativeEventJobSnapshot, ReplayAnalysisOperation,
+    ReplayPlaybackOptions, ReplayProgressRecord, ReplayRequestId, ReplayResultRecord,
+    RerunLinkTarget, ServiceBridge, ShutdownAction, ShutdownIntent, ShutdownOutcome,
+    ShutdownSnapshot, SourceLaunchRequest, SupervisorSnapshot, VoiceListenerSnapshot,
 };
 use crate::rune_app::{
     device_controls::DeviceControlsState, plots::PlotsState, preview::PreviewState,
@@ -92,11 +91,6 @@ impl AppState {
         let status_line = self.base.bridge.status_line().to_owned();
         if self.shell.status_line != status_line {
             self.shell.status_line = status_line;
-            changed = true;
-        }
-        let settings_status = self.base.bridge.settings_status().to_owned();
-        if self.settings.status != settings_status {
-            self.settings.status = settings_status;
             changed = true;
         }
         let revision = self.base.bridge.visible_revision();
@@ -247,7 +241,9 @@ impl AppState {
         settings: Settings,
         recovered_corrupt: bool,
     ) -> Result<(), BridgeError> {
-        self.base.bridge.apply_loaded_settings(settings, recovered_corrupt)
+        self.base
+            .bridge
+            .apply_loaded_settings(settings, recovered_corrupt)
     }
 
     pub fn request_settings_load(&mut self) -> Result<u64, BridgeError> {
@@ -366,7 +362,9 @@ impl AppState {
     }
 
     pub fn submit_rerun_cursor(&mut self, sensor_time_us: u64, playing: bool) -> bool {
-        self.base.bridge.submit_rerun_cursor(sensor_time_us, playing)
+        self.base
+            .bridge
+            .submit_rerun_cursor(sensor_time_us, playing)
     }
 
     pub fn rerun_link_status(&self) -> LinkStatus {
@@ -397,9 +395,7 @@ impl AppState {
         self.base.bridge.submit_agent_command(command, destination)
     }
 
-    pub fn agent_snapshot(
-        &mut self,
-    ) -> Option<crate::rune_app::bridge::AgentSnapshotEnvelope> {
+    pub fn agent_snapshot(&mut self) -> Option<crate::rune_app::bridge::AgentSnapshotEnvelope> {
         self.base.bridge.agent_snapshot()
     }
 
@@ -455,8 +451,8 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::AppState;
-    use capture_protocol_core::wire;
     use capture_protocol_core::Source;
+    use capture_protocol_core::wire;
     use rune::{Key, KeyEvent, Mods, Tx};
 
     fn available_hardware() -> app_service_core::HardwareObservation {
@@ -477,7 +473,10 @@ mod tests {
         let waker: rune::Waker = std::sync::Arc::new(|| {});
         app.setup(waker);
         assert!(app.windows.primary_ready);
-        assert_eq!(app.settings().accumulation_ms, app_service_core::DEFAULT_ACCUMULATION_MS);
+        assert_eq!(
+            app.settings().accumulation_ms,
+            app_service_core::DEFAULT_ACCUMULATION_MS
+        );
         assert_eq!(app.shell.status_line, "Idle");
         assert_eq!(app.base.revision, app.bridge().visible_revision());
         let mut tx = Tx::default();
@@ -516,13 +515,20 @@ mod tests {
         let mut app = AppState::default();
         let mut tx = Tx::default();
         app.poll(0.0, &mut tx);
-        app.apply_settings(vec![app_service_core::SettingsCommand::SetAccumulationMs(75)])
-            .map_err(|error| error.to_string())?;
+        app.apply_settings(vec![app_service_core::SettingsCommand::SetAccumulationMs(
+            75,
+        )])
+        .map_err(|error| error.to_string())?;
         assert_eq!(app.settings().accumulation_ms, 75);
         assert_eq!(app.base.bridge.settings_status(), "Settings updated.");
         app.submit_voice_transcript("please start recording")
             .map_err(|error| error.to_string())?;
-        assert!(app.base.bridge.status_line().contains("Voice input ignored"));
+        assert!(
+            app.base
+                .bridge
+                .status_line()
+                .contains("Voice input ignored")
+        );
         app.bridge_mut().test_install_supervisor();
         app.bridge_mut()
             .set_hardware_observation(available_hardware())
@@ -537,7 +543,8 @@ mod tests {
             None,
         );
         app.poll(0.5, &mut tx);
-        let shutdown = app.request_shutdown(crate::rune_app::bridge::ShutdownIntent::CloseWindow, 1.0);
+        let shutdown =
+            app.request_shutdown(crate::rune_app::bridge::ShutdownIntent::CloseWindow, 1.0);
         assert_eq!(shutdown, crate::rune_app::bridge::ShutdownAction::Wait);
         assert!(app.bridge().admission_closed());
         app.poll(10.0, &mut tx);
