@@ -276,10 +276,12 @@ impl ActivityMapper {
         let n = self.geometry.pixel_count();
         let mut rgb8_row_major = vec![0u8; n * 3];
         for (pixel, (&on, &off)) in rgb8_row_major
-            .chunks_exact_mut(3)
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
             .zip(self.on_plane.iter().zip(self.off_plane.iter()))
         {
-            pixel.copy_from_slice(&[on, on.min(off), off]);
+            *pixel = [on, on.min(off), off];
         }
         let f = ActivityFrame {
             frame_center_sensor_us: self.clock.window_start_us() + self.frame_us / 2,

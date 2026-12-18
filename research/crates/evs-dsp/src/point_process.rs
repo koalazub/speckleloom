@@ -7,6 +7,71 @@ const LOG_HIST_MAX_EXP: f64 = 7.0;
 const LOG_HIST_BINS_PER_DECADE: usize = 8;
 const LOG_HIST_BINS: usize = 56;
 
+#[derive(Clone, Copy, Default)]
+struct PixelEventState {
+    count: u32,
+    last_t: u64,
+    last_pol: u8,
+    prev_dt: u64,
+    has_prev_dt: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TileChannelState {
+    sum: u64,
+    sum_sq: u64,
+    cur_count: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RingAccumulator {
+    obs_tot: u64,
+    obs_same: u64,
+    obs_opp: u64,
+    exp_tot: f64,
+    exp_same: f64,
+    exp_opp: f64,
+}
+
+#[derive(Clone, Copy)]
+struct PixelContinuationState {
+    last_pol: u8,
+    last_t: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CusumChannelState {
+    raw_cal_count: u64,
+    cal_count: u64,
+    inv_disp: f64,
+    qualified: bool,
+    reward: f64,
+    penalty_per_us: f64,
+    last_t: u64,
+    state_s: f64,
+    blocked_until: u64,
+    fired_once: bool,
+}
+
+const INITIAL_CUSUM_CHANNEL: CusumChannelState = CusumChannelState {
+    raw_cal_count: 0,
+    cal_count: 0,
+    inv_disp: 1.0,
+    qualified: false,
+    reward: 0.0,
+    penalty_per_us: 0.0,
+    last_t: u64::MAX,
+    state_s: 0.0,
+    blocked_until: 0,
+    fired_once: false,
+};
+
+#[derive(Clone, Copy)]
+struct PixelCoincidenceState {
+    last_t: u64,
+    last_pol: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PolarityStats {
     pub total_events: u64,
@@ -211,6 +276,12 @@ fn log_hist_bin(dt_us: u64) -> usize {
     (scaled.max(0.0) as usize).min(LOG_HIST_BINS - 1)
 }
 
+fn increment_hist(counts: &mut [u64; LOG_HIST_BINS], bin: usize) {
+    if let Some(count) = counts.get_mut(bin) {
+        *count += 1;
+    }
+}
+
 fn log_hist_quantile(counts: &[u64; LOG_HIST_BINS], total: u64, q: f64) -> f64 {
     if total == 0 {
         return f64::NAN;
@@ -236,9 +307,15 @@ fn median_sorted(sorted: &[f64]) -> f64 {
     }
     let mid = sorted.len() / 2;
     if sorted.len() % 2 == 1 {
-        sorted[mid]
+        sorted.get(mid).copied().unwrap_or(f64::NAN)
     } else {
-        0.5 * (sorted[mid - 1] + sorted[mid])
+        let (Some(&lo), Some(&hi)) = (
+            mid.checked_sub(1).and_then(|index| sorted.get(index)),
+            sorted.get(mid),
+        ) else {
+            return f64::NAN;
+        };
+        0.5 * (lo + hi)
     }
 }
 
@@ -248,7 +325,7 @@ fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     }
     let idx =
         ((q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64).round() as usize).min(sorted.len() - 1);
-    sorted[idx]
+    sorted.get(idx).copied().unwrap_or(f64::NAN)
 }
 
 pub fn slice_window(events: &[EventCd], t_lo_us: u64, t_hi_us: u64) -> &[EventCd] {
@@ -257,7 +334,7 @@ pub fn slice_window(events: &[EventCd], t_lo_us: u64, t_hi_us: u64) -> &[EventCd
     }
     let i0 = events.partition_point(|e| e.t_sensor_us < t_lo_us);
     let i1 = events.partition_point(|e| e.t_sensor_us < t_hi_us);
-    &events[i0..i1]
+    events.get(i0..i1).unwrap_or(&[])
 }
 
 pub fn analyze_pixel_process(
@@ -276,11 +353,7 @@ pub fn analyze_pixel_process(
     });
     let duration_s = (dur_us.max(1) as f64) * 1e-6;
 
-    let mut counts = vec![0u32; npix];
-    let mut last_t = vec![0u64; npix];
-    let mut last_pol = vec![0u8; npix];
-    let mut prev_dt = vec![0u64; npix];
-    let mut has_prev_dt = vec![false; npix];
+    let mut pixels = vec![PixelEventState::default(); npix];
 
     let mut on_events = 0u64;
     let mut off_events = 0u64;
@@ -306,7 +379,10 @@ pub fn analyze_pixel_process(
             continue;
         }
         let idx = y * w + x;
-        counts[idx] = counts[idx].saturating_add(1);
+        let Some(state) = pixels.get_mut(idx) else {
+            continue;
+        };
+        state.count = state.count.saturating_add(1);
         let pol_code = if e.polarity {
             on_events += 1;
             2u8
@@ -315,9 +391,9 @@ pub fn analyze_pixel_process(
             1u8
         };
 
-        let prev_p = last_pol[idx];
+        let prev_p = state.last_pol;
         if prev_p != 0 {
-            let dt = e.t_sensor_us.saturating_sub(last_t[idx]);
+            let dt = e.t_sensor_us.saturating_sub(state.last_t);
             n_intervals += 1;
             if dt == 0 {
                 zero_dt_count += 1;
@@ -331,17 +407,17 @@ pub fn analyze_pixel_process(
             m2_dt += delta * (dt_f - mean_dt);
 
             let bin = log_hist_bin(dt);
-            hist_all[bin] += 1;
+            increment_hist(&mut hist_all, bin);
             if prev_p == pol_code {
                 same_pol += 1;
-                hist_same[bin] += 1;
+                increment_hist(&mut hist_same, bin);
             } else {
                 opp_pol += 1;
-                hist_opp[bin] += 1;
+                increment_hist(&mut hist_opp, bin);
             }
 
-            if has_prev_dt[idx] {
-                let d0 = prev_dt[idx] as f64;
+            if state.has_prev_dt {
+                let d0 = state.prev_dt as f64;
                 let denom = d0 + dt_f;
                 if denom > 0.0 {
                     let ratio = (d0 - dt_f) / denom;
@@ -349,17 +425,17 @@ pub fn analyze_pixel_process(
                     lv_count += 1;
                 }
             }
-            prev_dt[idx] = dt;
-            has_prev_dt[idx] = true;
+            state.prev_dt = dt;
+            state.has_prev_dt = true;
         }
-        last_t[idx] = e.t_sensor_us;
-        last_pol[idx] = pol_code;
+        state.last_t = e.t_sensor_us;
+        state.last_pol = pol_code;
     }
 
-    let mut active_rates: Vec<f64> = counts
+    let mut active_rates: Vec<f64> = pixels
         .iter()
-        .filter(|&&c| c > 0)
-        .map(|&c| f64::from(c) / duration_s)
+        .filter(|state| state.count > 0)
+        .map(|state| f64::from(state.count) / duration_s)
         .collect();
     active_rates.sort_by(f64::total_cmp);
 
@@ -459,22 +535,22 @@ pub fn tile_fano_factors(
     let t_end_aligned = t_lo_us + n_windows as u64 * win;
     let seg = slice_window(events, t_lo_us, t_end_aligned);
 
-    let mut sum = vec![0u64; n_ch];
-    let mut sum_sq = vec![0u64; n_ch];
-    let mut cur_count = vec![0u32; n_ch];
+    let mut channels = vec![TileChannelState::default(); n_ch];
     let mut touched: Vec<usize> = Vec::with_capacity(4096);
     let mut cur_win = 0usize;
 
-    let flush =
-        |touched: &mut Vec<usize>, cur_count: &mut [u32], sum: &mut [u64], sum_sq: &mut [u64]| {
-            for &ch in touched.iter() {
-                let c = u64::from(cur_count[ch]);
-                sum[ch] += c;
-                sum_sq[ch] += c * c;
-                cur_count[ch] = 0;
-            }
-            touched.clear();
-        };
+    let flush = |touched: &mut Vec<usize>, channels: &mut [TileChannelState]| {
+        for &ch in touched.iter() {
+            let Some(state) = channels.get_mut(ch) else {
+                continue;
+            };
+            let c = u64::from(state.cur_count);
+            state.sum += c;
+            state.sum_sq += c * c;
+            state.cur_count = 0;
+        }
+        touched.clear();
+    };
 
     for e in seg {
         let x = e.x as usize;
@@ -487,28 +563,34 @@ pub fn tile_fano_factors(
             break;
         }
         if wi != cur_win {
-            flush(&mut touched, &mut cur_count, &mut sum, &mut sum_sq);
+            flush(&mut touched, &mut channels);
             cur_win = wi;
         }
         let ch = (y / tile) * cols + (x / tile);
-        if cur_count[ch] == 0 {
+        let Some(state) = channels.get_mut(ch) else {
+            continue;
+        };
+        if state.cur_count == 0 {
             touched.push(ch);
         }
-        cur_count[ch] = cur_count[ch].saturating_add(1);
+        state.cur_count = state.cur_count.saturating_add(1);
     }
-    flush(&mut touched, &mut cur_count, &mut sum, &mut sum_sq);
+    flush(&mut touched, &mut channels);
 
     let nw_f = n_windows as f64;
     let mut fanos = vec![f64::NAN; n_ch];
     let mut means = vec![0.0f64; n_ch];
-    for ch in 0..n_ch {
-        if sum[ch] == 0 {
+    for (state, (fano, mean_slot)) in channels
+        .iter()
+        .zip(fanos.iter_mut().zip(means.iter_mut()))
+    {
+        if state.sum == 0 {
             continue;
         }
-        let mean = sum[ch] as f64 / nw_f;
-        means[ch] = mean;
-        let var = ((sum_sq[ch] as f64) - nw_f * mean * mean).max(0.0) / (nw_f - 1.0);
-        fanos[ch] = var / mean;
+        let mean = state.sum as f64 / nw_f;
+        *mean_slot = mean;
+        let var = ((state.sum_sq as f64) - nw_f * mean * mean).max(0.0) / (nw_f - 1.0);
+        *fano = var / mean;
     }
     (fanos, means, n_windows)
 }
@@ -610,10 +692,13 @@ pub fn analyze_spatial_coincidence(
         let y = e.y as usize;
         if x < w && y < h {
             let idx = y * w + x;
-            if e.polarity {
-                on_cnt[idx] = on_cnt[idx].saturating_add(1);
+            let target = if e.polarity {
+                on_cnt.get_mut(idx)
             } else {
-                off_cnt[idx] = off_cnt[idx].saturating_add(1);
+                off_cnt.get_mut(idx)
+            };
+            if let Some(count) = target {
+                *count = count.saturating_add(1);
             }
         }
     }
@@ -632,12 +717,7 @@ pub fn analyze_spatial_coincidence(
     ];
 
     let n_rings = rings.len();
-    let mut obs_tot = vec![0u64; n_rings];
-    let mut obs_same = vec![0u64; n_rings];
-    let mut obs_opp = vec![0u64; n_rings];
-    let mut exp_tot = vec![0.0f64; n_rings];
-    let mut exp_same = vec![0.0f64; n_rings];
-    let mut exp_opp = vec![0.0f64; n_rings];
+    let mut ring_accums = vec![RingAccumulator::default(); n_rings];
 
     let mut last_on_t = vec![u64::MAX; npix];
     let mut last_off_t = vec![u64::MAX; npix];
@@ -653,7 +733,7 @@ pub fn analyze_spatial_coincidence(
         let t = e.t_sensor_us;
         if ev_i % stride == 0 && t >= t_lo_us.saturating_add(dt_us) {
             sampled += 1;
-            for (ri, &(_, offsets)) in rings.iter().enumerate() {
+            for (&(_, offsets), ring_accum) in rings.iter().zip(ring_accums.iter_mut()) {
                 for &(dx, dy) in offsets {
                     let nx = x + dx;
                     let ny = y + dy;
@@ -661,8 +741,16 @@ pub fn analyze_spatial_coincidence(
                         continue;
                     }
                     let nidx = ny as usize * w + nx as usize;
-                    let lam_on = f64::from(on_cnt[nidx]) / dur_s;
-                    let lam_off = f64::from(off_cnt[nidx]) / dur_s;
+                    let (Some(&on_count), Some(&off_count), Some(&last_on), Some(&last_off)) = (
+                        on_cnt.get(nidx),
+                        off_cnt.get(nidx),
+                        last_on_t.get(nidx),
+                        last_off_t.get(nidx),
+                    ) else {
+                        continue;
+                    };
+                    let lam_on = f64::from(on_count) / dur_s;
+                    let lam_off = f64::from(off_count) / dur_s;
                     let p_tot = -(-(lam_on + lam_off) * dt_s).exp_m1();
                     let (lam_same, lam_opp) = if e.polarity {
                         (lam_on, lam_off)
@@ -672,16 +760,14 @@ pub fn analyze_spatial_coincidence(
                     let p_same = -(-lam_same * dt_s).exp_m1();
                     let p_opp = -(-lam_opp * dt_s).exp_m1();
 
-                    exp_tot[ri] += p_tot;
-                    exp_same[ri] += p_same;
-                    exp_opp[ri] += p_opp;
+                    ring_accum.exp_tot += p_tot;
+                    ring_accum.exp_same += p_same;
+                    ring_accum.exp_opp += p_opp;
 
-                    let hit_on =
-                        last_on_t[nidx] != u64::MAX && t.saturating_sub(last_on_t[nidx]) <= dt_us;
-                    let hit_off =
-                        last_off_t[nidx] != u64::MAX && t.saturating_sub(last_off_t[nidx]) <= dt_us;
+                    let hit_on = last_on != u64::MAX && t.saturating_sub(last_on) <= dt_us;
+                    let hit_off = last_off != u64::MAX && t.saturating_sub(last_off) <= dt_us;
                     if hit_on || hit_off {
-                        obs_tot[ri] += 1;
+                        ring_accum.obs_tot += 1;
                     }
                     let (hit_same, hit_opp) = if e.polarity {
                         (hit_on, hit_off)
@@ -689,10 +775,10 @@ pub fn analyze_spatial_coincidence(
                         (hit_off, hit_on)
                     };
                     if hit_same {
-                        obs_same[ri] += 1;
+                        ring_accum.obs_same += 1;
                     }
                     if hit_opp {
-                        obs_opp[ri] += 1;
+                        ring_accum.obs_opp += 1;
                     }
                 }
             }
@@ -700,26 +786,28 @@ pub fn analyze_spatial_coincidence(
 
         let idx = y as usize * w + x as usize;
         if e.polarity {
-            last_on_t[idx] = t;
-        } else {
-            last_off_t[idx] = t;
+            if let Some(last_on) = last_on_t.get_mut(idx) {
+                *last_on = t;
+            }
+        } else if let Some(last_off) = last_off_t.get_mut(idx) {
+            *last_off = t;
         }
     }
 
     let mut bins = Vec::with_capacity(n_rings);
-    for (ri, &(radius_px, _)) in rings.iter().enumerate() {
-        let g2_tot = if exp_tot[ri] > 0.0 {
-            obs_tot[ri] as f64 / exp_tot[ri]
+    for (&(radius_px, _), accum) in rings.iter().zip(ring_accums.iter()) {
+        let g2_tot = if accum.exp_tot > 0.0 {
+            accum.obs_tot as f64 / accum.exp_tot
         } else {
             f64::NAN
         };
-        let g2_same = if exp_same[ri] > 0.0 {
-            obs_same[ri] as f64 / exp_same[ri]
+        let g2_same = if accum.exp_same > 0.0 {
+            accum.obs_same as f64 / accum.exp_same
         } else {
             f64::NAN
         };
-        let g2_opp = if exp_opp[ri] > 0.0 {
-            obs_opp[ri] as f64 / exp_opp[ri]
+        let g2_opp = if accum.exp_opp > 0.0 {
+            accum.obs_opp as f64 / accum.exp_opp
         } else {
             f64::NAN
         };
@@ -728,8 +816,8 @@ pub fn analyze_spatial_coincidence(
             g2_total: g2_tot,
             g2_same_pol: g2_same,
             g2_opp_pol: g2_opp,
-            observed_pairs: obs_tot[ri],
-            expected_indep_pairs: exp_tot[ri],
+            observed_pairs: accum.obs_tot,
+            expected_indep_pairs: accum.exp_tot,
         });
     }
 
@@ -759,7 +847,9 @@ fn estimate_half_excess_radius(bins: &[SpatialCoincidenceBin], far_same: f64) ->
     }
     let half_target = far_same + 0.5 * peak_excess;
     for pair in bins.windows(2) {
-        let (a, b) = (&pair[0], &pair[1]);
+        let [a, b] = pair else {
+            continue;
+        };
         if a.g2_same_pol >= half_target && b.g2_same_pol <= half_target {
             let span = a.g2_same_pol - b.g2_same_pol;
             let frac = if span > 1e-12 {
@@ -800,8 +890,8 @@ pub fn analyze_rate_spectrum(
     let mut series = vec![0.0f64; n_bins];
     for e in seg {
         let idx = ((e.t_sensor_us - t_lo_us) / bin) as usize;
-        if idx < n_bins {
-            series[idx] += 1.0;
+        if let Some(slot) = series.get_mut(idx) {
+            *slot += 1.0;
         }
     }
     let mean = series.iter().sum::<f64>() / n_bins as f64;
@@ -911,10 +1001,13 @@ pub fn analyze_harmonic_drive(
     let w = geometry.width as usize;
     let h = geometry.height as usize;
     let npix = w * h;
-    let mut last_pol = vec![0u8; npix];
-    let mut last_t = vec![u64::MAX; npix];
-    let mut prev_dt = vec![0u64; npix];
-    let mut has_prev_dt = vec![false; npix];
+    let mut pixels = vec![
+        PixelEventState {
+            last_t: u64::MAX,
+            ..PixelEventState::default()
+        };
+        npix
+    ];
     let mut raw_ts = Vec::with_capacity(seg.len());
     let mut same_pol_ts = Vec::with_capacity(seg.len() / 2);
     let mut same_trans = 0u64;
@@ -930,9 +1023,12 @@ pub fn analyze_harmonic_drive(
             continue;
         }
         let idx = y * w + x;
+        let Some(state) = pixels.get_mut(idx) else {
+            continue;
+        };
         let p = if e.polarity { 2u8 } else { 1u8 };
-        let prev_p = last_pol[idx];
-        let prev_t = last_t[idx];
+        let prev_p = state.last_pol;
+        let prev_t = state.last_t;
         if prev_p != 0 && prev_t != u64::MAX {
             let dt = e.t_sensor_us.saturating_sub(prev_t);
             if prev_p == p {
@@ -943,8 +1039,8 @@ pub fn analyze_harmonic_drive(
             } else {
                 opp_trans += 1;
             }
-            if has_prev_dt[idx] {
-                let d0 = prev_dt[idx] as f64;
+            if state.has_prev_dt {
+                let d0 = state.prev_dt as f64;
                 let d1 = dt as f64;
                 let denom = d0 + d1;
                 if denom > 0.0 {
@@ -953,11 +1049,11 @@ pub fn analyze_harmonic_drive(
                     lv_cnt += 1;
                 }
             }
-            prev_dt[idx] = dt;
-            has_prev_dt[idx] = true;
+            state.prev_dt = dt;
+            state.has_prev_dt = true;
         }
-        last_pol[idx] = p;
-        last_t[idx] = e.t_sensor_us;
+        state.last_pol = p;
+        state.last_t = e.t_sensor_us;
     }
 
     let trans_tot = same_trans + opp_trans;
@@ -1083,8 +1179,8 @@ fn harmonic_metrics_for_timestamps(
     let mut counts = vec![0.0f64; n_bins];
     for &t in timestamps_us {
         let bi = (t.saturating_sub(t_lo_us) / bin_us) as usize;
-        if bi < n_bins {
-            counts[bi] += 1.0;
+        if let Some(slot) = counts.get_mut(bi) {
+            *slot += 1.0;
         }
     }
     let mean = counts.iter().sum::<f64>() / n_bins as f64;
@@ -1250,8 +1346,13 @@ pub fn run_streaming_cusum(
     const MAX_CONTINUATION_GAP_US: u64 = 50_000;
     let filtered_storage: Vec<EventCd>;
     let stream: &[EventCd] = if same_pol_only {
-        let mut last_pol = vec![0u8; w * h];
-        let mut last_pix_t = vec![0u64; w * h];
+        let mut pixel_continuation = vec![
+            PixelContinuationState {
+                last_pol: 0,
+                last_t: 0,
+            };
+            w * h
+        ];
         let mut kept = Vec::with_capacity(events.len() / 2);
         for e in events {
             let x = e.x as usize;
@@ -1260,14 +1361,17 @@ pub fn run_streaming_cusum(
                 continue;
             }
             let pidx = y * w + x;
+            let Some(cell) = pixel_continuation.get_mut(pidx) else {
+                continue;
+            };
             let code = if e.polarity { 2u8 } else { 1u8 };
-            if last_pol[pidx] == code
-                && e.t_sensor_us.saturating_sub(last_pix_t[pidx]) <= MAX_CONTINUATION_GAP_US
+            if cell.last_pol == code
+                && e.t_sensor_us.saturating_sub(cell.last_t) <= MAX_CONTINUATION_GAP_US
             {
                 kept.push(*e);
             }
-            last_pol[pidx] = code;
-            last_pix_t[pidx] = e.t_sensor_us;
+            cell.last_pol = code;
+            cell.last_t = e.t_sensor_us;
         }
         filtered_storage = kept;
         &filtered_storage
@@ -1275,30 +1379,32 @@ pub fn run_streaming_cusum(
         events
     };
 
+    let mut channels = vec![INITIAL_CUSUM_CHANNEL; n_ch];
     let raw_cal_seg = slice_window(events, cfg.calib_start_us, cfg.calib_end_us);
-    let mut raw_cal_counts = vec![0u64; n_ch];
     for e in raw_cal_seg {
         let x = e.x as usize;
         let y = e.y as usize;
         if x < w && y < h {
             let ch = (y / tile) * cols + (x / tile);
-            raw_cal_counts[ch] += 1;
+            if let Some(channel) = channels.get_mut(ch) {
+                channel.raw_cal_count += 1;
+            }
         }
     }
 
     let cal_seg = slice_window(stream, cfg.calib_start_us, cfg.calib_end_us);
     let cal_dur_s = (cfg.calib_end_us - cfg.calib_start_us) as f64 * 1e-6;
-    let mut cal_counts = vec![0u64; n_ch];
     for e in cal_seg {
         let x = e.x as usize;
         let y = e.y as usize;
         if x < w && y < h {
             let ch = (y / tile) * cols + (x / tile);
-            cal_counts[ch] += 1;
+            if let Some(channel) = channels.get_mut(ch) {
+                channel.cal_count += 1;
+            }
         }
     }
 
-    let mut inv_disp = vec![1.0f64; n_ch];
     let mut median_quiet_fano = 1.0f64;
     if let Some(fano_window_us) = fano_win_opt {
         let (fanos, _, _) = tile_fano_factors(
@@ -1310,11 +1416,11 @@ pub fn run_streaming_cusum(
             cfg.calib_end_us,
         );
         let mut valid_f: Vec<f64> = Vec::new();
-        for ch in 0..n_ch {
-            if raw_cal_counts[ch] >= cfg.min_calib_events && fanos[ch].is_finite() {
-                let f_clamped = fanos[ch].max(1.0);
-                inv_disp[ch] = 1.0 / f_clamped;
-                valid_f.push(fanos[ch]);
+        for (channel, &fano) in channels.iter_mut().zip(fanos.iter()) {
+            if channel.raw_cal_count >= cfg.min_calib_events && fano.is_finite() {
+                let f_clamped = fano.max(1.0);
+                channel.inv_disp = 1.0 / f_clamped;
+                valid_f.push(fano);
             }
         }
         valid_f.sort_by(f64::total_cmp);
@@ -1325,25 +1431,22 @@ pub fn run_streaming_cusum(
 
     let log_ratio = cfg.rate_ratio.ln();
     let ratio_m1 = cfg.rate_ratio - 1.0;
-    let mut qual = vec![false; n_ch];
-    let mut reward = vec![0.0f64; n_ch];
-    let mut penalty_per_us = vec![0.0f64; n_ch];
     let mut n_qualifying = 0usize;
 
-    for ch in 0..n_ch {
-        if raw_cal_counts[ch] >= cfg.min_calib_events {
-            qual[ch] = true;
+    for channel in channels.iter_mut() {
+        if channel.raw_cal_count >= cfg.min_calib_events {
+            channel.qualified = true;
             n_qualifying += 1;
             let n_eff = if ucb_z > 0.0 {
-                let n_p1 = cal_counts[ch] as f64 + 1.0;
+                let n_p1 = channel.cal_count as f64 + 1.0;
                 n_p1 + ucb_z * n_p1.sqrt()
             } else {
-                cal_counts[ch] as f64
+                channel.cal_count as f64
             };
             let lam0 = n_eff / cal_dur_s;
-            let scale = inv_disp[ch];
-            reward[ch] = log_ratio * scale;
-            penalty_per_us[ch] = ratio_m1 * lam0 * 1e-6 * scale;
+            let scale = channel.inv_disp;
+            channel.reward = log_ratio * scale;
+            channel.penalty_per_us = ratio_m1 * lam0 * 1e-6 * scale;
         }
     }
 
@@ -1363,41 +1466,40 @@ pub fn run_streaming_cusum(
     }
 
     let e0 = stream.partition_point(|e| e.t_sensor_us < cfg.eval_start_us);
-    let mut last_t = vec![u64::MAX; n_ch];
-    let mut state_s = vec![0.0f64; n_ch];
-    let mut blocked_until = vec![0u64; n_ch];
-    let mut fired_once = vec![false; n_ch];
     let mut alarms: Vec<CusumAlarm> = Vec::new();
     let mut max_s = 0.0f64;
 
-    for e in &stream[e0..] {
+    for e in stream.iter().skip(e0) {
         let x = e.x as usize;
         let y = e.y as usize;
         if x >= w || y >= h {
             continue;
         }
         let ch = (y / tile) * cols + (x / tile);
-        if !qual[ch] {
+        let Some(channel) = channels.get_mut(ch) else {
+            continue;
+        };
+        if !channel.qualified {
             continue;
         }
         let t = e.t_sensor_us;
-        let prev = last_t[ch];
+        let prev = channel.last_t;
         if prev == u64::MAX {
-            last_t[ch] = t;
+            channel.last_t = t;
             continue;
         }
         let dt_us = t.saturating_sub(prev);
-        last_t[ch] = t;
+        channel.last_t = t;
 
-        if !cfg.reset_on_alarm && fired_once[ch] {
+        if !cfg.reset_on_alarm && channel.fired_once {
             continue;
         }
-        if cfg.reset_on_alarm && t < blocked_until[ch] {
+        if cfg.reset_on_alarm && t < channel.blocked_until {
             continue;
         }
 
-        let inc = reward[ch] - penalty_per_us[ch] * (dt_us as f64);
-        let next_s = (state_s[ch] + inc).max(0.0);
+        let inc = channel.reward - channel.penalty_per_us * (dt_us as f64);
+        let next_s = (channel.state_s + inc).max(0.0);
         if next_s > max_s {
             max_s = next_s;
         }
@@ -1407,14 +1509,14 @@ pub fn run_streaming_cusum(
                 channel: ch as u32,
             });
             if cfg.reset_on_alarm {
-                state_s[ch] = 0.0;
-                blocked_until[ch] = t.saturating_add(cfg.refractory_us);
+                channel.state_s = 0.0;
+                channel.blocked_until = t.saturating_add(cfg.refractory_us);
             } else {
-                state_s[ch] = next_s;
-                fired_once[ch] = true;
+                channel.state_s = next_s;
+                channel.fired_once = true;
             }
         } else {
-            state_s[ch] = next_s;
+            channel.state_s = next_s;
         }
     }
 
@@ -1447,13 +1549,18 @@ pub fn run_spatial_coincidence_detector(
     let npix = w * h;
 
     let e0 = events.partition_point(|e| e.t_sensor_us < cfg.eval_start_us);
-    let mut pix_last_t = vec![u64::MAX; npix];
-    let mut pix_last_pol = vec![false; npix];
+    let mut pixels = vec![
+        PixelCoincidenceState {
+            last_t: u64::MAX,
+            last_pol: false,
+        };
+        npix
+    ];
     let mut blocked_until = vec![0u64; n_ch];
     let mut alarms: Vec<CusumAlarm> = Vec::new();
     let min_req = cfg.min_distinct_pixels.max(1) as usize;
 
-    for e in &events[e0..] {
+    for e in events.iter().skip(e0) {
         let x = e.x as usize;
         let y = e.y as usize;
         if x >= w || y >= h {
@@ -1461,13 +1568,19 @@ pub fn run_spatial_coincidence_detector(
         }
         let t = e.t_sensor_us;
         let pidx = y * w + x;
-        pix_last_t[pidx] = t;
-        pix_last_pol[pidx] = e.polarity;
+        let Some(pixel) = pixels.get_mut(pidx) else {
+            continue;
+        };
+        pixel.last_t = t;
+        pixel.last_pol = e.polarity;
 
         let tx = x / tile;
         let ty = y / tile;
         let ch = ty * cols + tx;
-        if t < blocked_until[ch] {
+        let Some(blocked) = blocked_until.get_mut(ch) else {
+            continue;
+        };
+        if t < *blocked {
             continue;
         }
 
@@ -1481,10 +1594,13 @@ pub fn run_spatial_coincidence_detector(
             let row_off = py * w;
             for px in x0..x1 {
                 let p = row_off + px;
-                let pt = pix_last_t[p];
+                let Some(neighbor) = pixels.get(p) else {
+                    continue;
+                };
+                let pt = neighbor.last_t;
                 if pt != u64::MAX
                     && pt >= cutoff
-                    && (!cfg.same_polarity_only || pix_last_pol[p] == e.polarity)
+                    && (!cfg.same_polarity_only || neighbor.last_pol == e.polarity)
                 {
                     active_distinct += 1;
                     if active_distinct >= min_req {
@@ -1498,7 +1614,7 @@ pub fn run_spatial_coincidence_detector(
                 t_sensor_us: t,
                 channel: ch as u32,
             });
-            blocked_until[ch] = t.saturating_add(cfg.refractory_us);
+            *blocked = t.saturating_add(cfg.refractory_us);
         }
     }
 
