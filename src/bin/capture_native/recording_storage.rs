@@ -1176,13 +1176,13 @@ impl RecordingStorage for ProductionRecordingStorage {
 
     fn artifact_bytes(&self, handle: RecordingStorageHandle) -> Option<Vec<u8>> {
         let record = self.recordings.get(&handle.raw())?;
-        match fs::read(&record.recording_path) {
-            Ok(bytes) => Some(bytes),
-            Err(_) => match fs::read(&record.raw_path) {
-                Ok(bytes) => Some(bytes),
-                Err(_) => None,
-            },
+        if let Ok(bytes) = fs::read(&record.recording_path) {
+            return Some(bytes);
         }
+        if let Ok(bytes) = fs::read(&record.raw_path) {
+            return Some(bytes);
+        }
+        None
     }
 }
 

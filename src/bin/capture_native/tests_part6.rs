@@ -1137,8 +1137,8 @@ fn production_recording_storage_adapter_isolates_handles_and_cleanup(
     assert!(first_raw_receipt.complete);
     let second_raw_receipt = storage.finish_raw(second, None, 2_000);
     assert!(second_raw_receipt.complete);
-    storage.finish_mcap(first)?;
-    storage.finish_mcap(second)?;
+    storage.finish_mcap(first, 2_000)?;
+    storage.finish_mcap(second, 2_000)?;
     assert!(first_destination.exists());
     assert!(second_destination.exists());
     storage.remove_piezo_spool(second_destination.to_string_lossy().as_ref())?;
