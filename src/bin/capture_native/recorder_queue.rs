@@ -12,12 +12,12 @@ use native_stream_types::{
 };
 
 use super::output::QueueLifecycle;
+pub(super) use native_acquisition::RECORDING_BATCH_HANDOFF_OVERHEAD;
 #[cfg(test)]
 pub(super) use native_acquisition::{
     RAW_PIEZO_PENDING_BYTES_LIMIT, RECORDER_ERROR_BYTES_LIMIT, RECORDER_QUEUE_CONTROL_LIMIT,
     RECORDER_START_CONFIGURATION_BYTES_LIMIT, RECORDING_PENDING_BYTES_LIMIT,
 };
-pub(super) use native_acquisition::RECORDING_BATCH_HANDOFF_OVERHEAD;
 
 pub(super) enum RecorderInput {
     Start(PathBuf, NativeRecordingConfiguration),

@@ -27,12 +27,12 @@ use native_stream_types::mcap_contract::{
 };
 use native_stream_types::{SensorGeometry, UINT16_SENSOR_BOUNDS};
 
+pub use crate::rrd_output::{RrdOutput, RrdOutputError};
 pub use native_replay::replay_index_codec::{
     REPLAY_INDEX_ACTIVITY_BINS, REPLAY_INDEX_ACTIVITY_BYTES, REPLAY_INDEX_CHANNEL_BYTES,
     REPLAY_INDEX_ENTRY_BYTES, REPLAY_INDEX_HEADER_BYTES, REPLAY_INDEX_MAGIC, REPLAY_INDEX_VERSION,
     ReplayIndexHeader, ReplayIndexSummary as ReplayIndexFileSummary,
 };
-pub use crate::rrd_output::{RrdOutput, RrdOutputError};
 
 const EVENT_TOPIC: &str = EVENT_CHANNEL.topic;
 const TRIGGER_TOPIC: &str = TRIGGER_CHANNEL.topic;
@@ -908,7 +908,8 @@ fn write_index_file(
         &activity,
     )
     .encode();
-    let mut channels = Vec::with_capacity(index.channel_messages.len() * REPLAY_INDEX_CHANNEL_BYTES);
+    let mut channels =
+        Vec::with_capacity(index.channel_messages.len() * REPLAY_INDEX_CHANNEL_BYTES);
     for (channel_id, count) in index.channel_messages {
         channels.extend_from_slice(&encode_replay_index_channel(*channel_id, *count));
     }

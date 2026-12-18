@@ -44,42 +44,17 @@ pub fn replay_index_crc32(bytes: &[u8]) -> u32 {
 
 #[derive(Debug)]
 pub enum ReplayIndexCodecError {
-    TruncatedHeader {
-        bytes: usize,
-        minimum: usize,
-    },
+    TruncatedHeader { bytes: usize, minimum: usize },
     InvalidMagic,
-    UnsupportedVersion {
-        actual: u32,
-    },
-    InvalidHeaderLength {
-        actual: u32,
-        expected: usize,
-    },
-    IntegerConversion {
-        source: std::num::TryFromIntError,
-    },
+    UnsupportedVersion { actual: u32 },
+    InvalidHeaderLength { actual: u32, expected: usize },
+    IntegerConversion { source: std::num::TryFromIntError },
     SectionLengthOverflow,
-    EntriesLengthMismatch {
-        expected: usize,
-        actual: usize,
-    },
-    ChannelsLengthMismatch {
-        expected: usize,
-        actual: usize,
-    },
-    ActivityLengthMismatch {
-        expected: usize,
-        actual: usize,
-    },
-    EntriesCrcMismatch {
-        declared: u32,
-        calculated: u32,
-    },
-    ActivityCrcMismatch {
-        declared: u32,
-        calculated: u32,
-    },
+    EntriesLengthMismatch { expected: usize, actual: usize },
+    ChannelsLengthMismatch { expected: usize, actual: usize },
+    ActivityLengthMismatch { expected: usize, actual: usize },
+    EntriesCrcMismatch { declared: u32, calculated: u32 },
+    ActivityCrcMismatch { declared: u32, calculated: u32 },
 }
 
 impl std::fmt::Display for ReplayIndexCodecError {
@@ -89,9 +64,7 @@ impl std::fmt::Display for ReplayIndexCodecError {
                 formatter,
                 "replay index is too short for its {minimum}-byte header ({bytes} bytes)"
             ),
-            Self::InvalidMagic => {
-                formatter.write_str("replay index magic does not match PCAPRIDX")
-            }
+            Self::InvalidMagic => formatter.write_str("replay index magic does not match PCAPRIDX"),
             Self::UnsupportedVersion { actual } => {
                 write!(formatter, "unsupported replay index version {actual}")
             }
@@ -100,7 +73,10 @@ impl std::fmt::Display for ReplayIndexCodecError {
                 "replay index declares {actual} header bytes; expected {expected}"
             ),
             Self::IntegerConversion { source } => {
-                write!(formatter, "replay index integer conversion failed: {source}")
+                write!(
+                    formatter,
+                    "replay index integer conversion failed: {source}"
+                )
             }
             Self::SectionLengthOverflow => {
                 formatter.write_str("replay index section length overflows usize")
@@ -267,11 +243,7 @@ pub fn decode_replay_index_header(
 }
 
 impl ReplayIndexHeader {
-    pub fn from_fields(
-        fields: ReplayIndexHeaderFields,
-        entries: &[u8],
-        activity: &[u8],
-    ) -> Self {
+    pub fn from_fields(fields: ReplayIndexHeaderFields, entries: &[u8], activity: &[u8]) -> Self {
         Self {
             version: REPLAY_INDEX_VERSION,
             header_bytes: REPLAY_INDEX_HEADER_BYTES as u32,
@@ -444,7 +416,10 @@ pub fn activity_bins(
     activity: &BTreeMap<u64, (u64, u64)>,
     sensor_start_us: u64,
     sensor_end_us: u64,
-) -> ([u64; REPLAY_INDEX_ACTIVITY_BINS], [u64; REPLAY_INDEX_ACTIVITY_BINS]) {
+) -> (
+    [u64; REPLAY_INDEX_ACTIVITY_BINS],
+    [u64; REPLAY_INDEX_ACTIVITY_BINS],
+) {
     let mut on = [0_u64; REPLAY_INDEX_ACTIVITY_BINS];
     let mut off = [0_u64; REPLAY_INDEX_ACTIVITY_BINS];
     let span = sensor_end_us
@@ -469,10 +444,7 @@ pub fn encode_replay_index_activity_bins(
 ) -> [u8; REPLAY_INDEX_ACTIVITY_BYTES] {
     let (on, off) = activity_bins(activity, sensor_start_us, sensor_end_us);
     let mut bytes = [0_u8; REPLAY_INDEX_ACTIVITY_BYTES];
-    for (chunk, value) in bytes
-        .chunks_exact_mut(8)
-        .zip(on.iter().chain(off.iter()))
-    {
+    for (chunk, value) in bytes.chunks_exact_mut(8).zip(on.iter().chain(off.iter())) {
         chunk.copy_from_slice(&value.to_le_bytes());
     }
     bytes
@@ -604,7 +576,9 @@ mod tests {
         let expected = ReplayIndexHeader::from_fields(fields, &entries, &activity).encode();
         let bytes = encode_replay_index_artifact(fields, &entries, &[], &activity);
         assert_eq!(&bytes[..REPLAY_INDEX_HEADER_BYTES], &expected[..]);
-        let summary = validate_replay_index_bytes(&bytes).ok().expect("valid index");
+        let summary = validate_replay_index_bytes(&bytes)
+            .ok()
+            .expect("valid index");
         assert_eq!(summary.file_bytes, bytes.len() as u64);
         assert_eq!(summary.header.entries_crc, replay_index_crc32(&entries));
 

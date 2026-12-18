@@ -548,11 +548,7 @@ impl<Entry: RecordingQueueItem> RecordingQueueCore<Entry> {
             .pending_bytes
             .saturating_add(self.limits.raw_piezo_bytes)
             .saturating_add(self.queued_configuration_bytes)
-            .saturating_add(
-                self.items
-                    .capacity()
-                    .saturating_mul(size_of::<Entry>()),
-            )
+            .saturating_add(self.items.capacity().saturating_mul(size_of::<Entry>()))
             .saturating_add(RECORDER_QUEUE_FIXED_RESERVE_BYTES)
             .saturating_add(size_of::<NativeDeviceInfo>())
             .saturating_add(info.name.capacity())
@@ -805,9 +801,10 @@ mod tests {
 
         fn configuration_bytes(&self) -> usize {
             match self {
-                Self::Start { path, configuration } => {
-                    super::recorder_start_retained_bytes(path, configuration)
-                }
+                Self::Start {
+                    path,
+                    configuration,
+                } => super::recorder_start_retained_bytes(path, configuration),
                 _ => 0,
             }
         }
@@ -1066,16 +1063,10 @@ mod tests {
             .unwrap();
         assert_eq!(queue.queued_bytes(), batch_bytes + piezo_bytes);
         assert_eq!(queue.raw_piezo_queued_bytes(), raw_bytes);
-        assert_eq!(
-            queue.pending_bytes(),
-            batch_bytes + piezo_bytes + raw_bytes
-        );
+        assert_eq!(queue.pending_bytes(), batch_bytes + piezo_bytes + raw_bytes);
         let snapshot = queue.snapshot();
         assert_eq!(snapshot.items, 3);
-        assert_eq!(
-            snapshot.high_water_queued_bytes,
-            batch_bytes + piezo_bytes
-        );
+        assert_eq!(snapshot.high_water_queued_bytes, batch_bytes + piezo_bytes);
         assert_eq!(snapshot.high_water_raw_piezo_bytes, raw_bytes);
         assert_eq!(snapshot.lifecycle, Some(QueueLifecycle::Open));
         assert!(queue.verify_invariants().is_ok());
@@ -1105,10 +1096,7 @@ mod tests {
         queue.complete_batch_operation(batch_bytes);
         assert!(matches!(queue.pop(), Some(TestEntry::Piezo(_))));
         queue.complete_batch_operation(piezo_bytes);
-        assert!(matches!(
-            queue.pop(),
-            Some(TestEntry::RawPiezo { .. })
-        ));
+        assert!(matches!(queue.pop(), Some(TestEntry::RawPiezo { .. })));
         queue.complete_raw_piezo_operation(raw_bytes);
         assert_eq!(queue.pending_bytes(), 0);
         assert!(queue.verify_invariants().is_ok());
@@ -1183,10 +1171,7 @@ mod tests {
         closed.close_for_shutdown(Some("shutdown boom".into()));
         closed.close_for_shutdown(None);
         assert_eq!(closed.lifecycle(), QueueLifecycle::Closed);
-        assert_eq!(
-            closed.admission_failure().as_deref(),
-            Some("shutdown boom")
-        );
+        assert_eq!(closed.admission_failure().as_deref(), Some("shutdown boom"));
         assert!(matches!(
             closed.pop(),
             Some(TestEntry::Abort(message)) if message == "shutdown boom"

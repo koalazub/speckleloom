@@ -330,7 +330,7 @@ fn pending_configuration_blocks_record_start_but_does_not_block_shutdown() {
         )
         .is_err()
     );
-    assert!(queue.state.lock().unwrap().items.is_empty());
+    assert!(queue.state.lock().unwrap().core.is_empty());
 
     assert!(SessionStatus::Shutdown.is_stopping());
     assert!(
@@ -617,7 +617,7 @@ fn rejected_recording_start_preserves_stream_state_and_creates_no_file() {
         .unwrap();
 
         assert!(!path.exists());
-        assert!(queue.state.lock().unwrap().items.is_empty());
+        assert!(queue.state.lock().unwrap().core.is_empty());
         assert!(!queue.has_pending_control_operations());
         assert!(!recording.is_requested());
         assert!(!recording.raw_is_active());
@@ -861,14 +861,10 @@ fn recording_start_queues_starting_snapshot_and_keeps_live_state_on_rejection() 
     .expect_err("full recorder queue rejects start admission");
     assert!(error.contains("queue is full"));
     assert_eq!(state, original);
-    let rejected_queue = rejected.state.lock().unwrap();
-    assert_eq!(rejected_queue.items.len(), RECORDER_QUEUE_CONTROL_LIMIT);
-    assert!(
-        rejected_queue
-            .items
-            .iter()
-            .all(|item| matches!(item, RecorderInput::Stop))
-    );
+    let mut rejected_queue = rejected.state.lock().unwrap();
+    assert_eq!(rejected_queue.core.len(), RECORDER_QUEUE_CONTROL_LIMIT);
+    while let Some(RecorderInput::Stop) = rejected_queue.core.pop() {}
+    assert!(rejected_queue.core.is_empty());
 }
 
 #[test]
@@ -1045,7 +1041,7 @@ fn bridge_reserves_one_start_through_clone_and_active_recording() {
     queue
         .push_control(unavailable_recording_start(first))
         .unwrap();
-    let reserved = queue.state.lock().unwrap().queued_configuration_bytes;
+    let reserved = queue.state.lock().unwrap().core.queued_configuration_bytes();
     assert!(reserved > 0);
     assert!(
         queue
@@ -1057,7 +1053,7 @@ fn bridge_reserves_one_start_through_clone_and_active_recording() {
         panic!("missing start");
     };
     assert_eq!(
-        queue.state.lock().unwrap().queued_configuration_bytes,
+        queue.state.lock().unwrap().core.queued_configuration_bytes(),
         reserved
     );
     assert!(
@@ -1068,7 +1064,10 @@ fn bridge_reserves_one_start_through_clone_and_active_recording() {
     drop(configuration);
     drop(path);
     queue.complete_start_operation(true);
-    assert_eq!(queue.state.lock().unwrap().queued_configuration_bytes, 0);
+    assert_eq!(
+        queue.state.lock().unwrap().core.queued_configuration_bytes(),
+        0
+    );
     assert!(
         queue
             .push_control(unavailable_recording_start(second.clone()))
@@ -1090,7 +1089,7 @@ fn bridge_accounts_inflight_batches_and_retained_capacity_without_queue_growth()
         height: 1,
     };
     let reserve = queue.external_reserve_bytes(&info);
-    let capacity = queue.state.lock().unwrap().items.capacity();
+    let capacity = queue.state.lock().unwrap().core.capacity();
     let mut admitted = 0;
     loop {
         let batch = Arc::new(NativeBatch {
@@ -1122,11 +1121,11 @@ fn bridge_accounts_inflight_batches_and_retained_capacity_without_queue_growth()
         queue.push_control(RecorderInput::Stop).unwrap();
     }
     queue.close_for_shutdown(Some("synthetic queue teardown".into()));
-    assert_eq!(queue.state.lock().unwrap().items.capacity(), capacity);
+    assert_eq!(queue.state.lock().unwrap().core.capacity(), capacity);
     while let Some(RecorderItem::Input(_)) = queue.wait_pop() {
         queue.complete_control_operation();
     }
-    assert_eq!(queue.state.lock().unwrap().items.capacity(), capacity);
+    assert_eq!(queue.state.lock().unwrap().core.capacity(), capacity);
     assert_eq!(queue.external_reserve_bytes(&info), reserve);
     assert!(reserve < MAX_NATIVE_RECORDING_BYTES);
 }
@@ -1149,8 +1148,11 @@ fn bridge_start_capacity_limit_rejects_before_file_creation() {
             .contains("budget")
     );
     assert!(!path.exists());
-    assert!(!queue.state.lock().unwrap().recording_start_reserved);
-    assert_eq!(queue.state.lock().unwrap().queued_configuration_bytes, 0);
+    assert!(!queue.state.lock().unwrap().core.recording_start_reserved());
+    assert_eq!(
+        queue.state.lock().unwrap().core.queued_configuration_bytes(),
+        0
+    );
 }
 
 #[test]
