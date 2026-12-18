@@ -858,8 +858,9 @@ mod tests {
             .is_err()
         );
         let max_pixels = vec![1; edge_limit as usize];
-        let max_frame = PreviewFrame::from_compact(6, 60, max_pixels.clone(), edge_limit, 1, edge_limit, 1)
-            .expect("edge-limit preview frame");
+        let max_frame =
+            PreviewFrame::from_compact(6, 60, max_pixels.clone(), edge_limit, 1, edge_limit, 1)
+                .expect("edge-limit preview frame");
         assert_eq!(max_frame.positive_count, u64::from(edge_limit));
         assert_eq!(max_frame.negative_count, 0);
         assert_eq!(

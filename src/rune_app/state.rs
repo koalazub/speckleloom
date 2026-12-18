@@ -73,15 +73,17 @@ impl AppState {
     fn sync_feature_state(&mut self) -> bool {
         let mut changed = false;
         if let Some(paused) = self.base.bridge.preview_paused()
-            && self.preview.paused != paused
+            && self.preview.is_paused() != paused
         {
-            self.preview.paused = paused;
-            changed = true;
-        }
-        let visible = self.base.bridge.supervisor_snapshot().phase.is_active();
-        if self.preview.visible != visible {
-            self.preview.visible = visible;
-            changed = true;
+            let outcome = if paused {
+                self.preview.pause()
+            } else {
+                self.preview.resume()
+            };
+            match outcome {
+                Ok(_) => changed = true,
+                Err(error) => self.preview.latch_error(error),
+            }
         }
         let replay_ready = self.base.bridge.replay_ready();
         if self.replay.ready != replay_ready {
@@ -495,8 +497,8 @@ mod tests {
             None,
         );
         assert!(app.poll(0.1, &mut tx));
-        assert!(app.preview.visible);
-        assert!(!app.preview.paused);
+        assert!(!app.preview.is_hidden());
+        assert!(!app.preview.is_paused());
         assert!(!app.replay.ready);
         let space = KeyEvent {
             key: Key::Text(" ".to_owned()),

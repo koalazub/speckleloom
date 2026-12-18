@@ -4,9 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use rune::FrameOutcome;
 
-use crate::rune_app::preview::frame::{
-    MAX_PREVIEW_MEMORY_BYTES, PreviewFrame, PreviewFrameError,
-};
+use crate::rune_app::preview::frame::{MAX_PREVIEW_MEMORY_BYTES, PreviewFrame, PreviewFrameError};
 use crate::rune_app::preview::state::{PreviewEvent, PreviewMode};
 
 pub const DEFAULT_PREVIEW_QUEUE_FRAMES: usize = 2;
@@ -42,14 +40,29 @@ pub enum PreviewError {
         feature: rune_gpu::Features,
         available: rune_gpu::Features,
     },
-    ImmediateSizeTooSmall { available: u32, required: u32 },
-    TextureDimensionTooSmall { available: u32, required: u32 },
-    StorageBufferLimitTooSmall { available: u64, required: u64 },
-    InvalidFrameDimensions { width: u32, height: u32 },
+    ImmediateSizeTooSmall {
+        available: u32,
+        required: u32,
+    },
+    TextureDimensionTooSmall {
+        available: u32,
+        required: u32,
+    },
+    StorageBufferLimitTooSmall {
+        available: u64,
+        required: u64,
+    },
+    InvalidFrameDimensions {
+        width: u32,
+        height: u32,
+    },
     DeviceLost,
     FrameTextureUnavailable,
     StatePoisoned,
-    InvalidUploadRange { offset: usize, length: usize },
+    InvalidUploadRange {
+        offset: usize,
+        length: usize,
+    },
 }
 
 impl Display for PreviewError {
@@ -78,27 +91,36 @@ impl Display for PreviewError {
                 "preview GPU budget exceeded: need {required_bytes} bytes, limit {limit_bytes} bytes"
             ),
             Self::InvalidTransition { from, event } => {
-                write!(formatter, "preview transition {event:?} is invalid from {from:?}")
+                write!(
+                    formatter,
+                    "preview transition {event:?} is invalid from {from:?}"
+                )
             }
             Self::NoFrameAvailable => {
                 formatter.write_str("no preview frame is available for this operation")
             }
-            Self::GpuFeatureUnavailable {
-                feature,
-                available,
-            } => write!(
+            Self::GpuFeatureUnavailable { feature, available } => write!(
                 formatter,
                 "preview GPU feature {feature:?} is unavailable; device reports {available:?}"
             ),
-            Self::ImmediateSizeTooSmall { available, required } => write!(
+            Self::ImmediateSizeTooSmall {
+                available,
+                required,
+            } => write!(
                 formatter,
                 "preview immediate payload requires {required} bytes; device limit is {available}"
             ),
-            Self::TextureDimensionTooSmall { available, required } => write!(
+            Self::TextureDimensionTooSmall {
+                available,
+                required,
+            } => write!(
                 formatter,
                 "preview texture dimension requires {required} pixels; device limit is {available}"
             ),
-            Self::StorageBufferLimitTooSmall { available, required } => write!(
+            Self::StorageBufferLimitTooSmall {
+                available,
+                required,
+            } => write!(
                 formatter,
                 "preview storage buffer requires {required} bytes; device limit is {available}"
             ),
@@ -316,8 +338,7 @@ impl PreviewShared {
                     };
                     let evicted_bytes = evicted.byte_len();
                     state.queued_bytes = state.queued_bytes.saturating_sub(evicted_bytes);
-                    state.counters.dropped_frames =
-                        state.counters.dropped_frames.saturating_add(1);
+                    state.counters.dropped_frames = state.counters.dropped_frames.saturating_add(1);
                     state.counters.dropped_bytes = state
                         .counters
                         .dropped_bytes
@@ -463,10 +484,8 @@ impl PreviewShared {
 
     pub fn record_platform_presented(&self, sequence: u64, timestamp_available: bool) {
         let mut state = self.lock_state();
-        state.counters.platform_presented_frames = state
-            .counters
-            .platform_presented_frames
-            .saturating_add(1);
+        state.counters.platform_presented_frames =
+            state.counters.platform_presented_frames.saturating_add(1);
         state.counters.last_platform_presented_seq = Some(sequence);
         state.counters.last_platform_presented_at_available = timestamp_available;
     }
@@ -706,7 +725,9 @@ mod tests {
         assert_eq!(counters.presented_sequence, 10);
         assert_eq!(counters.presented_frames, 1);
         assert_eq!(
-            counters.presented_evidence.map(|evidence| evidence.sequence),
+            counters
+                .presented_evidence
+                .map(|evidence| evidence.sequence),
             Some(10)
         );
         assert!(!shared.confirm_frame_drawn());

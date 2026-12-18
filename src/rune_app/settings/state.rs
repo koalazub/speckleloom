@@ -1139,7 +1139,11 @@ impl SettingsState {
                     }
                 }
                 NeedleCalibrationError::SoftLimitsMinimumNotLessThanMaximum => {
-                    self.needle_inputs.max_error = Some(message.clone());
+                    if min_mm >= 0.0 || max_mm <= 0.0 {
+                        self.needle_inputs.min_error = Some(message.clone());
+                    } else {
+                        self.needle_inputs.max_error = Some(message.clone());
+                    }
                 }
                 _ => {
                     self.needle_inputs.min_error = Some(message.clone());

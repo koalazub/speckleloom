@@ -85,11 +85,11 @@ impl NeedleSoftLimits {
         if !self.min_mm.is_finite() || !self.max_mm.is_finite() {
             return Err(NeedleCalibrationError::SoftLimitsNotFinite);
         }
-        if self.min_mm >= 0.0 || self.max_mm <= 0.0 {
-            return Err(NeedleCalibrationError::SoftLimitsMustBracketZero);
-        }
         if self.min_mm >= self.max_mm {
             return Err(NeedleCalibrationError::SoftLimitsMinimumNotLessThanMaximum);
+        }
+        if self.min_mm >= 0.0 || self.max_mm <= 0.0 {
+            return Err(NeedleCalibrationError::SoftLimitsMustBracketZero);
         }
         Ok(())
     }

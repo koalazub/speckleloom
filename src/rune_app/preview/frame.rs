@@ -1,7 +1,9 @@
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 
-use native_stream_types::{FrameGeometry, FrameGeometryError};
+use native_stream_types::{
+    FrameGeometry, FrameGeometryError, PREVIEW_SENSOR_BOUNDS, SensorGeometry,
+};
 
 pub use native_preview::MAX_PREVIEW_MEMORY_BYTES;
 
@@ -104,7 +106,10 @@ impl PreviewFrame {
         sensor_width: u32,
         sensor_height: u32,
     ) -> Result<Self, PreviewFrameError> {
-        let geometry = FrameGeometry::new(width, height, sensor_width, sensor_height)?;
+        let sensor =
+            SensorGeometry::new_bounded(sensor_width, sensor_height, PREVIEW_SENSOR_BOUNDS)
+                .map_err(FrameGeometryError::Sensor)?;
+        let geometry = FrameGeometry::from_sensor(sensor, width, height)?;
         let pixels: Arc<[u8]> = pixels.into();
         geometry.validate_pixels(pixels.len())?;
         validate_preview_memory_bytes(pixels.len())?;

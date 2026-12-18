@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use rune::Live;
 
-use crate::rune_app::preview::frame::{
-    PREVIEW_DEFAULT_ASPECT_RATIO, PreviewFrame,
-};
+use crate::rune_app::preview::frame::{PREVIEW_DEFAULT_ASPECT_RATIO, PreviewFrame};
 use crate::rune_app::preview::shared::{
     PaintEvidence, PreviewCounters, PreviewError, PreviewFrameSender, PreviewShared,
 };
@@ -17,7 +15,9 @@ pub enum PreviewMode {
     #[default]
     Live,
     Paused,
-    Frozen { sequence: u64 },
+    Frozen {
+        sequence: u64,
+    },
     Hidden,
 }
 
@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn default_state_and_view_controls_start_in_live_fit_mode() {
-        let state = PreviewState::default();
+        let mut state = PreviewState::default();
         assert_eq!(state.mode(), PreviewMode::Live);
         assert!(state.fit);
         assert_eq!(state.zoom(), 1.0);
@@ -499,7 +499,9 @@ mod tests {
             state.transition(PreviewEvent::Unfreeze),
             Ok(PreviewMode::Live)
         ));
-        let resumed = state.frame_for_render(Some(1)).expect("latest queued frame");
+        let resumed = state
+            .frame_for_render(Some(1))
+            .expect("latest queued frame");
         assert_eq!(resumed.sequence, 2);
         assert_eq!(state.counters().backlog_frames, 0);
         state.record_displayed_frame(Arc::clone(&resumed));
@@ -508,7 +510,9 @@ mod tests {
             PreviewMode::Paused
         );
         assert_eq!(
-            state.transition(PreviewEvent::Resume).expect("resume again"),
+            state
+                .transition(PreviewEvent::Resume)
+                .expect("resume again"),
             PreviewMode::Live
         );
         assert_eq!(state.current_sequence(), Some(2));
@@ -519,9 +523,13 @@ mod tests {
         assert!(state.is_hidden());
         assert!(state.current_frame().is_none());
         assert_eq!(state.counters().backlog_frames, 0);
-        assert!(state
-            .submit_frame(PreviewFrame::from_compact(3, 30, vec![0; 4], 2, 2, 2, 2).expect("frame"))
-            .is_ok());
+        assert!(
+            state
+                .submit_frame(
+                    PreviewFrame::from_compact(3, 30, vec![0; 4], 2, 2, 2, 2).expect("frame")
+                )
+                .is_ok()
+        );
         assert_eq!(state.counters().dropped_frames, 1);
         assert_eq!(state.counters().backlog_frames, 0);
         assert!(matches!(
@@ -537,7 +545,10 @@ mod tests {
             .submit_frame(PreviewFrame::from_compact(4, 40, vec![0; 4], 2, 2, 2, 2).expect("frame"))
             .expect("submit visible frame");
         assert_eq!(
-            state.frame_for_render(None).expect("visible frame").sequence,
+            state
+                .frame_for_render(None)
+                .expect("visible frame")
+                .sequence,
             4
         );
     }
@@ -546,9 +557,7 @@ mod tests {
     fn frozen_frame_retains_until_unfreeze_and_supports_spatial_snapshot() {
         let mut state = PreviewState::with_queue_budget(2, 1024);
         assert_eq!(
-            state
-                .freeze_frame(frame(7))
-                .expect("freeze supplied frame"),
+            state.freeze_frame(frame(7)).expect("freeze supplied frame"),
             PreviewMode::Frozen { sequence: 7 }
         );
         let initial_upload = state
@@ -570,10 +579,16 @@ mod tests {
             PreviewMode::Live
         );
         assert_eq!(
-            state.frame_for_render(Some(7)).expect("live frame").sequence,
+            state
+                .frame_for_render(Some(7))
+                .expect("live frame")
+                .sequence,
             8
         );
-        assert_eq!(state.transition(PreviewEvent::Hide).expect("hide"), PreviewMode::Hidden);
+        assert_eq!(
+            state.transition(PreviewEvent::Hide).expect("hide"),
+            PreviewMode::Hidden
+        );
         assert!(matches!(
             state.freeze_frame(frame(9)),
             Err(PreviewError::InvalidTransition { .. })
@@ -636,9 +651,7 @@ mod tests {
         assert!(state.last_error().is_none());
         let sender = state.frame_sender();
         sender
-            .submit(
-                PreviewFrame::from_compact(2, 20, vec![0; 4], 4, 1, 4, 1).expect("frame"),
-            )
+            .submit(PreviewFrame::from_compact(2, 20, vec![0; 4], 4, 1, 4, 1).expect("frame"))
             .expect("fits budget");
         assert_eq!(sender.counters().backlog_bytes, 4);
         assert!(state.paint_evidence().is_none());

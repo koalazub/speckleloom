@@ -1271,7 +1271,7 @@ mod tests {
     }
 
     #[test]
-    fn admission_suspension_active_job_and_shutdown_reject_new_jobs() {
+    fn admission_suspension_active_job_and_shutdown_reject_new_jobs() -> Result<(), String> {
         let wake = Arc::new(WakeNotify::new());
         let mut manager = NativeEventJobManager::new(
             PathBuf::from("/missing/prophesee-events"),
@@ -1316,6 +1316,7 @@ mod tests {
             Some(PathBuf::from("/tmp/export")),
         );
         assert!(matches!(closed, Err(super::EventJobError::Closed)));
+        Ok(())
     }
 
     #[test]

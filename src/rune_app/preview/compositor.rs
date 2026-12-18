@@ -7,9 +7,7 @@ use rune::render::EffectSite;
 use crate::rune_app::preview::frame::{
     MAX_PREVIEW_MEMORY_BYTES, PREVIEW_RGBA_BYTES_PER_PIXEL, PreviewFrame,
 };
-use crate::rune_app::preview::shared::{
-    PreviewError, PreviewFrameSender, PreviewShared,
-};
+use crate::rune_app::preview::shared::{PreviewError, PreviewFrameSender, PreviewShared};
 use crate::rune_app::preview::state::{PreviewMode, PreviewState};
 use crate::rune_app::state::AppState;
 
@@ -17,7 +15,8 @@ pub const PREVIEW_EFFECT_MARK: u32 = 1;
 pub const PREVIEW_EVENT_WIDTH: u32 = 1280;
 pub const PREVIEW_EVENT_HEIGHT: u32 = 720;
 pub const PREVIEW_MAX_TEXTURE_EDGE: u32 = native_stream_types::MAX_NATIVE_PREVIEW_EDGE;
-pub const PREVIEW_MAX_PIXELS: usize = native_stream_types::PREVIEW_SENSOR_BOUNDS.max_pixels() as usize;
+pub const PREVIEW_MAX_PIXELS: usize =
+    native_stream_types::PREVIEW_SENSOR_BOUNDS.max_pixels() as usize;
 pub const PREVIEW_STORAGE_BYTES: usize = (PREVIEW_MAX_PIXELS + 3) & !3;
 pub const PREVIEW_PARAMS_BYTES: usize = 16;
 pub const PAINT_IMMEDIATE_BYTES: u32 = 32;
@@ -215,55 +214,57 @@ impl PreviewEngine {
             source: rune_gpu::ShaderSource::Wgsl(COMPUTE_WGSL.into()),
         });
         let compute_stage = rune_gpu::ShaderStages::COMPUTE;
-        let compute_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
-            label: Some("preview-compute-layout"),
-            entries: &[
-                rune_gpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: compute_stage,
-                    count: None,
-                    ty: rune_gpu::BindingType::Buffer {
-                        ty: rune_gpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        let compute_layout =
+            device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+                label: Some("preview-compute-layout"),
+                entries: &[
+                    rune_gpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: compute_stage,
+                        count: None,
+                        ty: rune_gpu::BindingType::Buffer {
+                            ty: rune_gpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
                     },
-                },
-                rune_gpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: compute_stage,
-                    count: None,
-                    ty: rune_gpu::BindingType::Buffer {
-                        ty: rune_gpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    rune_gpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: compute_stage,
+                        count: None,
+                        ty: rune_gpu::BindingType::Buffer {
+                            ty: rune_gpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
                     },
-                },
-                rune_gpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: compute_stage,
-                    count: None,
-                    ty: rune_gpu::BindingType::StorageTexture {
-                        access: rune_gpu::StorageTextureAccess::WriteOnly,
-                        format: rune_gpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: rune_gpu::TextureViewDimension::D2,
+                    rune_gpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: compute_stage,
+                        count: None,
+                        ty: rune_gpu::BindingType::StorageTexture {
+                            access: rune_gpu::StorageTextureAccess::WriteOnly,
+                            format: rune_gpu::TextureFormat::Rgba8Unorm,
+                            view_dimension: rune_gpu::TextureViewDimension::D2,
+                        },
                     },
-                },
-            ],
-        });
+                ],
+            });
         let compute_pipeline_layout =
             device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
                 label: Some("preview-compute-pipeline-layout"),
                 bind_group_layouts: &[Some(&compute_layout)],
                 immediate_size: 0,
             });
-        let compute_pipeline = device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
-            label: Some("preview-compute"),
-            layout: Some(&compute_pipeline_layout),
-            module: &compute_module,
-            entry_point: Some("draw"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let compute_pipeline =
+            device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
+                label: Some("preview-compute"),
+                layout: Some(&compute_pipeline_layout),
+                module: &compute_module,
+                entry_point: Some("draw"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         let paint_entry = |binding, ty| rune_gpu::BindGroupLayoutEntry {
             binding,
             visibility: rune_gpu::ShaderStages::FRAGMENT,
@@ -414,11 +415,7 @@ impl PreviewEngine {
     fn retained_bytes(&self) -> usize {
         PREVIEW_STORAGE_BYTES
             .saturating_add(PREVIEW_PARAMS_BYTES)
-            .saturating_add(
-                self.frame
-                    .as_ref()
-                    .map_or(0, |frame| frame.texture_bytes),
-            )
+            .saturating_add(self.frame.as_ref().map_or(0, |frame| frame.texture_bytes))
     }
 
     fn release_frame(&mut self) {
@@ -441,9 +438,8 @@ impl PreviewEngine {
             });
         }
         let total_bytes = preview_gpu_bytes(frame.width, frame.height)?;
-        let texture_bytes = total_bytes.saturating_sub(
-            PREVIEW_STORAGE_BYTES.saturating_add(PREVIEW_PARAMS_BYTES),
-        );
+        let texture_bytes =
+            total_bytes.saturating_sub(PREVIEW_STORAGE_BYTES.saturating_add(PREVIEW_PARAMS_BYTES));
         let needs_texture = self
             .frame
             .as_ref()
@@ -880,7 +876,9 @@ mod tests {
             rune::compose::Compositor::<AppState>::features(&compositor),
             rune_gpu::Features::IMMEDIATES
         );
-        assert!(!rune::compose::Compositor::<AppState>::animating(&compositor));
+        assert!(!rune::compose::Compositor::<AppState>::animating(
+            &compositor
+        ));
         #[cfg(not(target_arch = "wasm32"))]
         assert!(!rune::compose::Compositor::<AppState>::offscreen_work_pending(&compositor));
         let state = PreviewState::with_queue_budget(1, 4);

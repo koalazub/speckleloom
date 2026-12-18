@@ -14,13 +14,12 @@ pub use crate::rune_app::preview::compositor::{
 };
 pub use crate::rune_app::preview::frame::{
     MAX_PREVIEW_MEMORY_BYTES, PREVIEW_BACKGROUND_RGBA, PREVIEW_DEFAULT_ASPECT_RATIO,
-    PREVIEW_NEGATIVE_RGBA, PREVIEW_PALETTE, PREVIEW_POSITIVE_RGBA,
-    PREVIEW_RGBA_BYTES_PER_PIXEL, PreviewFrame, PreviewFrameError, preview_palette_rgba,
-    validate_preview_memory_bytes,
+    PREVIEW_NEGATIVE_RGBA, PREVIEW_PALETTE, PREVIEW_POSITIVE_RGBA, PREVIEW_RGBA_BYTES_PER_PIXEL,
+    PreviewFrame, PreviewFrameError, preview_palette_rgba, validate_preview_memory_bytes,
 };
 pub use crate::rune_app::preview::shared::{
-    DEFAULT_PREVIEW_QUEUE_FRAMES, PaintEvidence, PreviewCounters, PreviewError,
-    PreviewFrameSender, PreviewShared,
+    DEFAULT_PREVIEW_QUEUE_FRAMES, PaintEvidence, PreviewCounters, PreviewError, PreviewFrameSender,
+    PreviewShared,
 };
 pub use crate::rune_app::preview::state::{
     PreviewEvent, PreviewMode, PreviewState, PreviewViewport,
@@ -82,8 +81,7 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
         .clip_rounded(rem * 0.5)
         .fill(fallback)
         .child(
-            el()
-                .key("preview-fallback")
+            el().key("preview-fallback")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -243,13 +241,21 @@ mod tests {
             .expect("hide preview");
         rt.invalidate();
         rt.frame(0.048);
-        assert!(rt.presented("preview-effect").is_none());
-        assert!(rt.presented("preview-hidden").is_some());
+        let hidden_elements = rt.elements();
+        assert!(!hidden_elements
+            .iter()
+            .any(|element| !element.exiting && element.key.as_deref() == Some("preview-effect")));
+        assert!(hidden_elements
+            .iter()
+            .any(|element| !element.exiting && element.key.as_deref() == Some("preview-hidden")));
         rt.try_click("preview-toggle-pause")
             .expect("show preview button");
         assert_eq!(rt.state.preview.mode(), PreviewMode::Live);
         rt.frame(0.064);
-        assert!(rt.presented("preview-effect").is_some());
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|element| !element.exiting && element.key.as_deref() == Some("preview-effect")));
     }
 
     #[test]

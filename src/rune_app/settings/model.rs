@@ -521,7 +521,12 @@ fn core_command(command: &SettingsCommand) -> Option<CoreSettingsCommand> {
 
 impl Preferences {
     pub fn validate(&self) -> Result<(), SettingsValidationError> {
-        self.core.validate().map_err(map_core_error)?;
+        if self.core.output_dir.is_empty() {
+            return Err(SettingsValidationError::EmptyOutputDirectory);
+        }
+        let mut core = self.core.clone();
+        core.output_dir = "recordings".to_owned();
+        core.validate().map_err(map_core_error)?;
         self.bench_preset
             .validate()
             .map_err(SettingsValidationError::BenchPreset)?;

@@ -182,8 +182,8 @@ impl PreviewTextureKeeper {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_RETAINED_TEXTURES, PreviewFrame, forget_legacy_render_image, legacy_render_image,
-        PreviewTextureKeeper,
+        MAX_RETAINED_TEXTURES, PreviewFrame, PreviewTextureKeeper, forget_legacy_render_image,
+        legacy_render_image,
     };
     use std::sync::Arc;
 

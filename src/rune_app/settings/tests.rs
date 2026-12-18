@@ -40,7 +40,7 @@ fn render_settings(state: SettingsState) -> Runtime<AppState> {
 fn find_key<'a>(elements: &'a [ElementInfo], key: &str) -> Option<&'a ElementInfo> {
     elements
         .iter()
-        .find(|element| element.key.as_deref() == Some(key))
+        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
 }
 
 fn config_keys(body: &str) -> Vec<&str> {
