@@ -15,6 +15,8 @@ use mcap::{
     records::{MessageHeader, op},
 };
 use native_recording::{NativeRecorder, SOURCE_KIND_METADATA_KEY};
+use native_stream_types::clock::{ClockAnchor, ClockAnchorMethod, ClockDomain};
+use native_stream_types::mcap_contract::CLOCK_ANCHOR_CHANNEL;
 use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeEvent, NativeTrigger};
 use sha2::{Digest, Sha256};
 
@@ -823,6 +825,58 @@ fn write_unindexed_event_messages_with_geometry(
     writer
         .finish()
         .context("finalize unindexed event-message fixture")?;
+    Ok(())
+}
+
+fn write_clock_anchor_mcap(path: &Path, payloads: &[Vec<u8>]) -> anyhow::Result<()> {
+    let file = File::create(path).context("create clock anchor fixture")?;
+    let mut writer = McapWriter::with_options(
+        file,
+        WriteOptions::new()
+            .compression(None)
+            .use_chunks(false)
+            .emit_summary_records(false)
+            .emit_summary_offsets(false),
+    )
+    .context("create clock anchor writer")?;
+    let schema = writer
+        .add_schema(
+            CLOCK_ANCHOR_CHANNEL.schema_name,
+            "speckle-bin-v1",
+            CLOCK_ANCHOR_CHANNEL.schema,
+        )
+        .context("register clock anchor schema")?;
+    let channel = writer
+        .add_channel(
+            schema,
+            CLOCK_ANCHOR_CHANNEL.topic,
+            "speckle-bin-v1",
+            &BTreeMap::new(),
+        )
+        .context("register clock anchor channel")?;
+    writer
+        .attach(&Attachment {
+            log_time: 1,
+            create_time: 1,
+            name: "device.pcapmsg".into(),
+            media_type: "application/x-flatbuffers".into(),
+            data: Cow::Owned(device_attachment_bytes(u16::MAX.into(), u16::MAX.into())),
+        })
+        .context("write device geometry attachment")?;
+    for (sequence, payload) in payloads.iter().enumerate() {
+        writer
+            .write_to_known_channel(
+                &MessageHeader {
+                    channel_id: channel,
+                    sequence: sequence as u32,
+                    log_time: sequence as u64 + 1,
+                    publish_time: sequence as u64 + 1,
+                },
+                payload,
+            )
+            .context("write clock anchor message")?;
+    }
+    writer.finish().context("finalize clock anchor fixture")?;
     Ok(())
 }
 
@@ -1763,6 +1817,22 @@ fn help_native_recording_cli_is_lossless() -> anyhow::Result<()> {
     let inspect_json = String::from_utf8_lossy(&inspected.stdout);
     assert!(inspect_json.contains("\"count\": \"6\""));
     assert!(inspect_json.contains("\"count\": \"5\""));
+    assert!(
+        inspect_json.contains("\"alignment_status\": \"camera_only\""),
+        "{inspect_json}"
+    );
+    assert!(
+        inspect_json.contains("\"camera_sensor_host_anchored\": true"),
+        "{inspect_json}"
+    );
+    assert!(
+        inspect_json.contains("\"cross_modal_clock_alignment\": false"),
+        "{inspect_json}"
+    );
+    assert!(
+        inspect_json.contains("\"piezo_samples\": {\"count\": \"0\""),
+        "{inspect_json}"
+    );
     let exported = scratch.path().join("native-recorder-export");
     let result = export(&input, &exported)?;
     assert_success(&result, "native MCAP export");
@@ -1813,9 +1883,19 @@ fn unindexed_native_mcap_without_summary_exports_all_records() -> anyhow::Result
     let before = source_sha256(&input)?;
     let inspected = inspect(&input)?;
     assert_success(&inspected, "unindexed MCAP inspect");
+    let inspect_json = String::from_utf8_lossy(&inspected.stdout);
+    assert!(inspect_json.contains("\"recording_completion\": {\"status\":\"legacy_unknown\""));
     assert!(
-        String::from_utf8_lossy(&inspected.stdout)
-            .contains("\"recording_completion\": {\"status\":\"legacy_unknown\"")
+        inspect_json.contains("\"alignment_status\": \"unanchored\""),
+        "{inspect_json}"
+    );
+    assert!(
+        inspect_json.contains("\"camera_sensor_host_anchored\": false"),
+        "{inspect_json}"
+    );
+    assert!(
+        inspect_json.contains("\"cross_modal_clock_alignment\": false"),
+        "{inspect_json}"
     );
     let output = scratch.path().join("unindexed-export");
     assert_success(&export(&input, &output)?, "unindexed MCAP export");
@@ -1828,6 +1908,43 @@ fn unindexed_native_mcap_without_summary_exports_all_records() -> anyhow::Result
     println!(
         "cli_unindexed_export={} source_sha256={before}",
         output.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn inspect_rejects_invalid_clock_anchor_payload_and_regressing_sequence() -> anyhow::Result<()> {
+    let scratch = ScratchDirectory::new("clock-anchors")?;
+    let malformed = scratch.path().join("malformed-anchor.mcap");
+    write_clock_anchor_mcap(&malformed, &[vec![0_u8; 31]])?;
+    let error = assert_failure(&inspect(&malformed)?, "malformed clock anchor inspect");
+    assert!(
+        error.contains("invalid MCAP /clock/anchors payload"),
+        "{error}"
+    );
+
+    let regressing = scratch.path().join("regressing-anchor.mcap");
+    let first = ClockAnchor {
+        source_domain: ClockDomain::CameraSensorUs,
+        method: ClockAnchorMethod::CameraBatchReceipt,
+        source_us: 200,
+        host_monotonic_ns: 2_000,
+        host_wall_unix_ns: Some(1_700_000_000_000_002_000),
+    }
+    .encode()?;
+    let second = ClockAnchor {
+        source_domain: ClockDomain::CameraSensorUs,
+        method: ClockAnchorMethod::CameraBatchReceipt,
+        source_us: 100,
+        host_monotonic_ns: 1_000,
+        host_wall_unix_ns: Some(1_700_000_000_000_001_000),
+    }
+    .encode()?;
+    write_clock_anchor_mcap(&regressing, &[first.to_vec(), second.to_vec()])?;
+    let error = assert_failure(&inspect(&regressing)?, "regressing clock anchor inspect");
+    assert!(
+        error.contains("invalid MCAP /clock/anchors sequence"),
+        "{error}"
     );
     Ok(())
 }

@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use native_stream_types::clock::ClockAlignmentStatus;
 use native_stream_types::{NativeEvent, NativeTrigger};
 
 use crate::mcap::{
@@ -233,6 +234,10 @@ fn metadata_json_fields(
     data_section_crc: &'static str,
     summary_section_crc: &'static str,
 ) -> String {
+    let piezo = &stats.piezo;
+    let anchors = &stats.clock_anchors;
+    let alignment = anchors.alignment_status();
+    let cross_modal = alignment == ClockAlignmentStatus::CrossModal;
     format!(
         concat!(
             "{{\n",
@@ -250,6 +255,26 @@ fn metadata_json_fields(
             "  \"triggers\": {{\"file\": \"triggers.npy\", \"dtype\": ",
             "[\"t:<u8\", \"ids:u1\", \"rising:bool\"], ",
             "\"count\": \"{}\", \"t_min_us\": {}, \"t_max_us\": {}}},\n",
+            "  \"piezo_samples\": {{\"count\": \"{}\", ",
+            "\"device_time_domain\": \"piezo_device_clock\", ",
+            "\"device_time_unit\": \"microseconds\", ",
+            "\"host_time_domain\": \"host_monotonic_ns\", ",
+            "\"host_time_unit\": \"nanoseconds\", ",
+            "\"device_t_min_us\": {}, \"device_t_max_us\": {}, ",
+            "\"host_monotonic_min_ns\": {}, \"host_monotonic_max_ns\": {}}},\n",
+            "  \"clock_anchors\": {{\"count\": \"{}\", \"camera_count\": \"{}\", ",
+            "\"piezo_count\": \"{}\", ",
+            "\"camera_batch_receipt_count\": \"{}\", ",
+            "\"piezo_sample_pair_count\": \"{}\", ",
+            "\"raw_block_receipt_count\": \"{}\", ",
+            "\"camera_source_t_min_us\": {}, \"camera_source_t_max_us\": {}, ",
+            "\"piezo_source_t_min_us\": {}, \"piezo_source_t_max_us\": {}, ",
+            "\"host_monotonic_min_ns\": {}, \"host_monotonic_max_ns\": {}, ",
+            "\"host_wall_min_ns\": {}, \"host_wall_max_ns\": {}, ",
+            "\"alignment_status\": \"{}\", ",
+            "\"camera_sensor_host_anchored\": {}, ",
+            "\"piezo_device_host_anchored\": {}, ",
+            "\"cross_modal_clock_alignment\": {}}},\n",
             "  \"validation\": {{\"chunk_crc\": \"checked_when_nonzero\", ",
             "\"device_attachment_crc\": \"{}\", ",
             "\"data_section_crc\": \"{}\", ",
@@ -272,6 +297,29 @@ fn metadata_json_fields(
         stats.triggers.count,
         optional_timestamp(stats.triggers.first_us),
         optional_timestamp(stats.triggers.last_us),
+        piezo.count,
+        optional_timestamp(piezo.first_device_us),
+        optional_timestamp(piezo.last_device_us),
+        optional_timestamp(piezo.first_host_mono_ns),
+        optional_timestamp(piezo.last_host_mono_ns),
+        anchors.count,
+        anchors.camera_count,
+        anchors.piezo_count,
+        anchors.camera_batch_receipt_count,
+        anchors.piezo_sample_pair_count,
+        anchors.raw_block_receipt_count,
+        optional_timestamp(anchors.camera_source_first_us),
+        optional_timestamp(anchors.camera_source_last_us),
+        optional_timestamp(anchors.piezo_source_first_us),
+        optional_timestamp(anchors.piezo_source_last_us),
+        optional_timestamp(anchors.host_monotonic_first_ns),
+        optional_timestamp(anchors.host_monotonic_last_ns),
+        optional_timestamp(anchors.host_wall_first_ns),
+        optional_timestamp(anchors.host_wall_last_ns),
+        alignment.as_str(),
+        alignment.has_camera_clock(),
+        alignment.has_piezo_clock(),
+        cross_modal,
         device_attachment_crc,
         data_section_crc,
         summary_section_crc,

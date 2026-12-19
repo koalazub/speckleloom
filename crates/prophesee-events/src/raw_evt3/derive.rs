@@ -15,8 +15,12 @@ use mcap::{
 };
 use native_raw_evt3::{
     AttachmentKind, CONTAINER_NAME, CompletionMarker, ContainerHeader, ContainerVersion,
-    EMPTY_MANIFEST_VALUE, EvidenceManifest, RawEvt3Attachment, RawEvt3Stream, RawEvt3StreamItem,
-    RawEvt3StreamSummary, SourceKind,
+    EMPTY_MANIFEST_VALUE, EvidenceManifest, HostClockContract, RawEvt3Attachment, RawEvt3Stream,
+    RawEvt3StreamItem, RawEvt3StreamSummary, SourceKind,
+};
+use native_stream_types::clock::{
+    ClockAnchor, ClockAnchorError, ClockAnchorMethod, ClockAnchorSampler, ClockAnchorSequenceError,
+    ClockDomain,
 };
 use native_stream_types::recording_context::{
     CONTEXT_FIELD_SCHEMA, CONTEXT_METADATA_NAME, CONTEXT_METADATA_PREFIX, ContextFieldDescriptor,
@@ -44,8 +48,8 @@ use super::{
 };
 
 use native_stream_types::mcap_contract::{
-    EVENT_CHANNEL, EVENT_HEADER_BYTES, EVENT_RECORD_BYTES, FRAME_CHANNEL, MESSAGE_ENCODING,
-    PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
+    CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, EVENT_HEADER_BYTES, EVENT_RECORD_BYTES, FRAME_CHANNEL,
+    MESSAGE_ENCODING, PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
 };
 
 const EVENT_SCHEMA_NAME: &str = EVENT_CHANNEL.schema_name;
@@ -58,6 +62,8 @@ const RATE_SCHEMA_DATA: &[u8] = RATE_CHANNEL.schema;
 const FRAME_SCHEMA_DATA: &[u8] = FRAME_CHANNEL.schema;
 const PIEZO_SCHEMA_NAME: &str = PIEZO_CHANNEL.schema_name;
 const PIEZO_SCHEMA_DATA: &[u8] = PIEZO_CHANNEL.schema;
+const CLOCK_ANCHOR_SCHEMA_NAME: &str = CLOCK_ANCHOR_CHANNEL.schema_name;
+const CLOCK_ANCHOR_SCHEMA_DATA: &[u8] = CLOCK_ANCHOR_CHANNEL.schema;
 const MAX_PIEZO_SPOOL_RECORD_BYTES: usize = 1024 * 1024;
 const CHUNK_SIZE_BYTES: u64 = 1024 * 1024;
 pub const DERIVATION_VERSION: &str = "raw-evt3-to-mcap-v1";
@@ -251,6 +257,16 @@ pub enum DerivationError {
     MissingDerivedChannel { channel: &'static str },
     #[error("derived piezo channel was not registered")]
     MissingPiezoChannel,
+    #[error("clock anchor sequence failed: {source}")]
+    ClockAnchorSequence {
+        #[source]
+        source: ClockAnchorSequenceError,
+    },
+    #[error("clock anchor encoding failed: {source}")]
+    ClockAnchorEncode {
+        #[source]
+        source: ClockAnchorError,
+    },
     #[error("raw EVT3 bench metadata exceeds {limit} fields ({count} fields)")]
     BenchFieldLimit { count: usize, limit: usize },
     #[error("raw EVT3 recording configuration exceeds {limit} fields ({count} fields)")]
@@ -444,6 +460,8 @@ pub struct RawDerivationReport {
     pub sensor_clock_seed_source: &'static str,
     pub sensor_clock_seed_us: Option<u64>,
     pub piezo_sample_count: u64,
+    pub clock_anchor_count: u64,
+    pub host_clock_contract: &'static str,
     pub output_bytes: u64,
 }
 
@@ -476,6 +494,7 @@ struct ChannelIds {
     triggers: u16,
     rates: u16,
     piezo: Option<u16>,
+    clock_anchors: u16,
 }
 
 pub fn derive_raw_evt3_container(
@@ -574,6 +593,7 @@ struct DerivedBlockWriter<'a> {
     scratch: &'a mut Vec<u8>,
     rate_payload: &'a mut Vec<u8>,
     rates: &'a mut DerivedRates,
+    clock_anchors: &'a mut ClockAnchorSampler,
     sequence: &'a mut u32,
 }
 
@@ -604,6 +624,43 @@ impl DerivedBlockWriter<'_> {
         })?;
         Ok(())
     }
+
+    fn observe_camera_anchor(
+        &mut self,
+        source_us: u64,
+        host_monotonic_ns: u64,
+        host_wall_unix_ns: u64,
+        log_time: u64,
+    ) -> Result<(), DerivationError> {
+        let anchor = ClockAnchor {
+            source_domain: ClockDomain::CameraSensorUs,
+            method: ClockAnchorMethod::RawBlockReceipt,
+            source_us,
+            host_monotonic_ns,
+            host_wall_unix_ns: Some(host_wall_unix_ns),
+        };
+        let Some(anchor) = self
+            .clock_anchors
+            .observe(anchor)
+            .map_err(|source| DerivationError::ClockAnchorSequence { source })?
+        else {
+            return Ok(());
+        };
+        write_clock_anchor(self.writer, self.channels, anchor, self.sequence, log_time)
+    }
+}
+
+fn write_clock_anchor(
+    writer: &mut McapWriter<File>,
+    channels: &ChannelIds,
+    anchor: ClockAnchor,
+    sequence: &mut u32,
+    log_time: u64,
+) -> Result<(), DerivationError> {
+    let encoded = anchor
+        .encode()
+        .map_err(|source| DerivationError::ClockAnchorEncode { source })?;
+    write_message(writer, channels.clock_anchors, &encoded, sequence, log_time)
 }
 
 fn write_derivation(
@@ -629,6 +686,7 @@ fn write_derivation(
         header.created_unix_ns,
         piezo_spool.is_some(),
     )?;
+    let host_clock_contract = stream.manifest().host_clock_contract()?;
     let manifest_sensor_clock = stream.manifest().sensor_clock_start()?;
     let manifest_initial_state = stream.manifest().evt3_initial_state()?;
     let (mut decoder, mut time_basis) = match manifest_initial_state {
@@ -680,6 +738,7 @@ fn write_derivation(
         Vec::with_capacity(EVENT_HEADER_BYTES + MAX_NATIVE_BATCH_EVENTS * EVENT_RECORD_BYTES);
     let mut rate_payload = Vec::with_capacity(RATE_PAYLOAD_MAX_BYTES);
     let mut rates = DerivedRates::default();
+    let mut clock_anchors = ClockAnchorSampler::default();
     let mut sequence = 0_u32;
     let mut last_log_time = header.created_unix_ns;
     let mut expected_sequence = 0_u64;
@@ -690,6 +749,7 @@ fn write_derivation(
             scratch: &mut scratch,
             rate_payload: &mut rate_payload,
             rates: &mut rates,
+            clock_anchors: &mut clock_anchors,
             sequence: &mut sequence,
         };
         loop {
@@ -719,6 +779,12 @@ fn write_derivation(
                     }
                     last_log_time = block.receipt_unix_ns;
                     block_writer.write_block(&events, &triggers, last_log_time)?;
+                    block_writer.observe_camera_anchor(
+                        summary.sensor_clock_us,
+                        block.receipt_monotonic_ns,
+                        block.receipt_unix_ns,
+                        last_log_time,
+                    )?;
                 }
                 Some(RawEvt3StreamItem::Complete(_)) => break stream.finish()?,
                 None => {
@@ -739,13 +805,30 @@ fn write_derivation(
             last_log_time,
         )
     })?;
+    let piezo_sampler = if host_clock_contract == HostClockContract::SharedProcessHostMonotonicV1 {
+        Some(&mut clock_anchors)
+    } else {
+        None
+    };
     let piezo_sample_count = write_piezo_spool(
         &mut writer,
-        channels.piezo,
+        &channels,
         piezo_spool,
         &mut sequence,
         last_log_time,
+        piezo_sampler,
     )?;
+    let final_anchor_log_time = completion.completed_unix_ns.max(last_log_time);
+    for anchor in clock_anchors.finish() {
+        write_clock_anchor(
+            &mut writer,
+            &channels,
+            anchor,
+            &mut sequence,
+            final_anchor_log_time,
+        )?;
+    }
+    let clock_anchor_count = clock_anchors.emitted_count();
     let event_count = decoder.events_total();
     let trigger_count = decoder.triggers_total();
     let mut run_stats = BTreeMap::new();
@@ -772,15 +855,17 @@ fn write_derivation(
     writer
         .write_metadata(&Metadata {
             name: "raw_derivation".into(),
-            metadata: derivation_metadata(
-                &stream_summary,
+            metadata: derivation_metadata(DerivationMetadata {
+                summary: &stream_summary,
                 source_sha256,
                 provenance,
-                &decoder,
-                &rates,
+                decoder: &decoder,
+                rates: &rates,
                 options,
                 capture_elapsed_seconds,
-            ),
+                host_clock_contract,
+                clock_anchor_count,
+            }),
         })
         .map_err(|source| DerivationError::WriteMcapMetadata {
             name: "raw_derivation".into(),
@@ -861,6 +946,8 @@ fn write_derivation(
         suppressed_events: decoder.suppressed_events(),
         suppressed_triggers: decoder.suppressed_triggers(),
         piezo_sample_count,
+        clock_anchor_count,
+        host_clock_contract: host_clock_contract.as_str(),
         output_bytes: 0,
     };
     Ok((report, file))
@@ -1284,11 +1371,17 @@ fn write_initial_records(
         ("/dsp/rates", RATE_SCHEMA_NAME, RATE_SCHEMA_DATA),
         ("/dsp/frames", FRAME_SCHEMA_NAME, FRAME_SCHEMA_DATA),
         ("/piezo/samples", PIEZO_SCHEMA_NAME, PIEZO_SCHEMA_DATA),
+        (
+            "/clock/anchors",
+            CLOCK_ANCHOR_SCHEMA_NAME,
+            CLOCK_ANCHOR_SCHEMA_DATA,
+        ),
     ];
     let mut events = None;
     let mut triggers = None;
     let mut rates = None;
     let mut piezo = None;
+    let mut clock_anchors = None;
     for (topic, schema_name, schema_data) in schemas {
         if topic == "/piezo/samples" && !include_piezo {
             continue;
@@ -1307,6 +1400,7 @@ fn write_initial_records(
             "/triggers" => triggers = Some(channel_id),
             "/dsp/rates" => rates = Some(channel_id),
             "/piezo/samples" => piezo = Some(channel_id),
+            "/clock/anchors" => clock_anchors = Some(channel_id),
             _ => {}
         }
     }
@@ -1383,20 +1477,24 @@ fn write_initial_records(
             channel: "/dsp/rates",
         })?,
         piezo,
+        clock_anchors: clock_anchors.ok_or(DerivationError::MissingDerivedChannel {
+            channel: "/clock/anchors",
+        })?,
     })
 }
 
 fn write_piezo_spool(
     writer: &mut McapWriter<File>,
-    channel_id: Option<u16>,
+    channels: &ChannelIds,
     spool_path: Option<&Path>,
     sequence: &mut u32,
     log_time: u64,
+    mut anchor_sampler: Option<&mut ClockAnchorSampler>,
 ) -> Result<u64, DerivationError> {
     let Some(spool_path) = spool_path else {
         return Ok(0);
     };
-    let Some(channel_id) = channel_id else {
+    let Some(channel_id) = channels.piezo else {
         return Err(DerivationError::MissingPiezoChannel);
     };
     let spool_path = spool_path.to_path_buf();
@@ -1467,6 +1565,24 @@ fn write_piezo_spool(
         }
         total_samples = total_samples.saturating_add(batch.samples.len() as u64);
         write_message(writer, channel_id, &payload, sequence, log_time)?;
+        if let Some(sampler) = anchor_sampler.as_deref_mut() {
+            for sample in &batch.samples {
+                let anchor = ClockAnchor {
+                    source_domain: ClockDomain::PiezoDeviceUs,
+                    method: ClockAnchorMethod::PiezoSamplePair,
+                    source_us: sample.device_us,
+                    host_monotonic_ns: sample.host_mono_ns,
+                    host_wall_unix_ns: None,
+                };
+                let Some(anchor) = sampler
+                    .observe(anchor)
+                    .map_err(|source| DerivationError::ClockAnchorSequence { source })?
+                else {
+                    continue;
+                };
+                write_clock_anchor(writer, channels, anchor, sequence, log_time)?;
+            }
+        }
     }
     Ok(total_samples)
 }
@@ -1602,18 +1718,41 @@ fn write_message(
     Ok(())
 }
 
-fn derivation_metadata(
-    summary: &RawEvt3StreamSummary,
+struct DerivationMetadata<'a> {
+    summary: &'a RawEvt3StreamSummary,
     source_sha256: [u8; 32],
-    provenance: &DerivedProvenance,
-    decoder: &Evt3Decoder,
-    rates: &DerivedRates,
-    options: &DerivationOptions,
+    provenance: &'a DerivedProvenance,
+    decoder: &'a Evt3Decoder,
+    rates: &'a DerivedRates,
+    options: &'a DerivationOptions,
     capture_elapsed_seconds: f64,
-) -> BTreeMap<String, String> {
+    host_clock_contract: HostClockContract,
+    clock_anchor_count: u64,
+}
+
+fn derivation_metadata(input: DerivationMetadata<'_>) -> BTreeMap<String, String> {
+    let DerivationMetadata {
+        summary,
+        source_sha256,
+        provenance,
+        decoder,
+        rates,
+        options,
+        capture_elapsed_seconds,
+        host_clock_contract,
+        clock_anchor_count,
+    } = input;
     let header = &summary.header;
     let mut metadata = BTreeMap::new();
     metadata.insert("derivation_version".into(), DERIVATION_VERSION.into());
+    metadata.insert(
+        "host_clock_contract".into(),
+        host_clock_contract.as_str().into(),
+    );
+    metadata.insert(
+        "clock_anchors_written".into(),
+        clock_anchor_count.to_string(),
+    );
     metadata.insert("decoder".into(), NATIVE_DECODER_IDENTITY.into());
     metadata.insert(
         "primary_artifact".into(),

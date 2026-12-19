@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use native_stream_types::mcap_contract::{PIEZO_CHANNEL, PIEZO_LEGACY_SCHEMA};
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeEvent, NativeTrigger};
 
 use super::super::observation_scan::BatchKind;
@@ -20,6 +21,27 @@ pub(crate) fn validate_schema(
     expected_name: &str,
     expected_data: &[u8],
 ) -> Result<(), String> {
+    validate_schema_data(channel, schemas, expected_name, &[expected_data])
+}
+
+pub(crate) fn validate_piezo_schema(
+    channel: &ChannelInfo,
+    schemas: &HashMap<u16, SchemaInfo>,
+) -> Result<(), String> {
+    validate_schema_data(
+        channel,
+        schemas,
+        PIEZO_CHANNEL.schema_name,
+        &[PIEZO_CHANNEL.schema, PIEZO_LEGACY_SCHEMA],
+    )
+}
+
+fn validate_schema_data(
+    channel: &ChannelInfo,
+    schemas: &HashMap<u16, SchemaInfo>,
+    expected_name: &str,
+    accepted_data: &[&[u8]],
+) -> Result<(), String> {
     if channel.message_encoding != MESSAGE_ENCODING {
         return Err(format!(
             "MCAP channel {} must use {MESSAGE_ENCODING} message encoding",
@@ -31,7 +53,7 @@ pub(crate) fn validate_schema(
         .ok_or_else(|| format!("MCAP channel {} has no schema definition", channel.topic))?;
     if schema.name != expected_name
         || schema.encoding != MESSAGE_ENCODING
-        || schema.data != expected_data
+        || !accepted_data.contains(&schema.data.as_slice())
     {
         return Err(format!(
             "MCAP channel {} schema does not match {expected_name} {MESSAGE_ENCODING}",

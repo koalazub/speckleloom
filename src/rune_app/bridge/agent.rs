@@ -1362,7 +1362,8 @@ mod tests {
     }
 
     #[test]
-    fn envelope_marks_age_and_repeated_diagnostic_sequence_stale() {
+    fn envelope_marks_age_and_repeated_diagnostic_sequence_stale()
+    -> Result<(), Box<dyn std::error::Error>> {
         let wake = Arc::new(WakeNotify::new());
         let bridge = AgentBridge::new(wake);
         let mut supervisor = SupervisorSnapshot {
@@ -1390,6 +1391,17 @@ mod tests {
         let repeated = bridge.envelope_at(5_100).expect("published envelope");
         assert!(repeated.stale);
         assert_eq!(paint_digest(3, 400, 2, 5), paint.digest);
+        let response = AgentWireMessage::Response {
+            id: 19,
+            result: Box::new(Ok(fresh.clone())),
+        };
+        let encoded = serde_json::to_string(&response)?;
+        assert!(encoded.contains("\"kind\":\"response\""));
+        assert!(encoded.contains("\"phase\":\"running\""));
+        assert!(encoded.contains("\"session_generation\":5"));
+        let decoded: AgentWireMessage = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, response);
+        Ok(())
     }
 
     #[test]

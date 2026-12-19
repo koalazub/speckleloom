@@ -449,6 +449,11 @@ fn piezo_samples_reach_offline_rrd_on_device_timeline() {
     assert!((rows[0].1 - 20.149).abs() < 0.01);
     assert!((rows[150].1 - 924.31).abs() < 0.1);
     assert!(text(&chunks, "piezo/status").contains("300 piezo samples"));
+    assert!(text(&chunks, "piezo/status").contains("clock_alignment_status=cross_modal"));
+    let alignment = text(&chunks, "piezo/clock_alignment");
+    assert!(alignment.contains("clock_alignment_status=cross_modal"));
+    assert!(alignment.contains("cross_modal_clock_alignment=true"));
+    assert!(alignment.contains("piezo_sample_pair="));
     assert!(text(&chunks, "piezo/onsets").contains("2000000"));
 }
 

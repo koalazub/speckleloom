@@ -624,6 +624,29 @@ pub struct ContainerHeader {
     pub session_id: [u8; 16],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostClockContract {
+    SharedProcessHostMonotonicV1,
+    LegacyProcessLocalOrigins,
+}
+
+impl HostClockContract {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedProcessHostMonotonicV1 => "shared_process_host_monotonic_ns_v1",
+            Self::LegacyProcessLocalOrigins => "legacy_process_local_origins",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "shared_process_host_monotonic_ns_v1" => Some(Self::SharedProcessHostMonotonicV1),
+            "legacy_process_local_origins" => Some(Self::LegacyProcessLocalOrigins),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawEvt3Spec {
     pub source: SourceIdentity,
@@ -632,6 +655,7 @@ pub struct RawEvt3Spec {
     pub session_id: [u8; 16],
     pub sensor_clock_start: Option<SensorClockStartMicros>,
     pub evt3_initial_state: Option<Evt3InitialState>,
+    pub host_clock_contract: Option<HostClockContract>,
     pub manifest_entries: Vec<ManifestEntry>,
     pub attachments: Vec<RawEvt3Attachment>,
     pub version: ContainerVersion,
@@ -651,6 +675,7 @@ impl RawEvt3Spec {
             session_id,
             sensor_clock_start: None,
             evt3_initial_state: None,
+            host_clock_contract: None,
             manifest_entries: Vec::new(),
             attachments: Vec::new(),
             version: ContainerVersion::CURRENT,
@@ -659,6 +684,11 @@ impl RawEvt3Spec {
 
     pub fn with_sensor_clock_start(mut self, start: Option<SensorClockStartMicros>) -> Self {
         self.sensor_clock_start = start;
+        self
+    }
+
+    pub fn with_host_clock_contract(mut self, contract: Option<HostClockContract>) -> Self {
+        self.host_clock_contract = contract;
         self
     }
 

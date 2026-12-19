@@ -22,8 +22,10 @@ use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
 use crate::checked_mmap::{CheckedMmapError, map_file};
 
+use native_stream_types::clock::{ClockAnchor, ClockAnchorError};
 use native_stream_types::mcap_contract::{
-    EVENT_CHANNEL, FRAME_CHANNEL, PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
+    CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, FRAME_CHANNEL, PIEZO_CHANNEL, RATE_CHANNEL,
+    TRIGGER_CHANNEL,
 };
 use native_stream_types::{SensorGeometry, UINT16_SENSOR_BOUNDS};
 
@@ -39,6 +41,7 @@ const TRIGGER_TOPIC: &str = TRIGGER_CHANNEL.topic;
 const RATE_TOPIC: &str = RATE_CHANNEL.topic;
 const FRAME_TOPIC: &str = FRAME_CHANNEL.topic;
 const PIEZO_TOPIC: &str = PIEZO_CHANNEL.topic;
+const CLOCK_ANCHOR_TOPIC: &str = CLOCK_ANCHOR_CHANNEL.topic;
 const MAX_BATCH_EVENTS: usize = 200_000;
 const DATA_END_RECORD_LEN: u64 = 13;
 const CRC_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -400,6 +403,12 @@ pub enum ReplayIndexError {
         #[source]
         source: native_stream_types::PiezoCodecError,
     },
+    #[error("chunk {ordinal} clock anchor payload is invalid: {source}")]
+    ChunkClockAnchorPayload {
+        ordinal: usize,
+        #[source]
+        source: ClockAnchorError,
+    },
     #[error("chunk {ordinal} message log bounds are unavailable")]
     ChunkMessageBoundsUnavailable { ordinal: usize },
     #[error(
@@ -672,15 +681,17 @@ enum ChannelSlot {
     Rates,
     Frames,
     Piezo,
+    ClockAnchors,
 }
 
 impl ChannelSlot {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Events,
         Self::Triggers,
         Self::Rates,
         Self::Frames,
         Self::Piezo,
+        Self::ClockAnchors,
     ];
     const REQUIRED: [Self; 4] = [Self::Events, Self::Triggers, Self::Rates, Self::Frames];
 
@@ -691,6 +702,7 @@ impl ChannelSlot {
             RATE_TOPIC => Some(Self::Rates),
             FRAME_TOPIC => Some(Self::Frames),
             PIEZO_TOPIC => Some(Self::Piezo),
+            CLOCK_ANCHOR_TOPIC => Some(Self::ClockAnchors),
             _ => None,
         }
     }
@@ -702,6 +714,7 @@ impl ChannelSlot {
             Self::Rates => (&b"RTE1"[..], "RTE1"),
             Self::Frames => (&b"FRM1"[..], "FRM1"),
             Self::Piezo => (&b"PZO1"[..], "PZO1"),
+            Self::ClockAnchors => (&b"CLK1"[..], "CLK1"),
         }
     }
 }
@@ -713,6 +726,7 @@ struct ChannelMessageCounts {
     rates: u64,
     frames: u64,
     piezo: u64,
+    clock_anchors: u64,
 }
 
 impl ChannelMessageCounts {
@@ -723,6 +737,7 @@ impl ChannelMessageCounts {
             ChannelSlot::Rates => self.rates,
             ChannelSlot::Frames => self.frames,
             ChannelSlot::Piezo => self.piezo,
+            ChannelSlot::ClockAnchors => self.clock_anchors,
         }
     }
 
@@ -733,6 +748,7 @@ impl ChannelMessageCounts {
             ChannelSlot::Rates => &mut self.rates,
             ChannelSlot::Frames => &mut self.frames,
             ChannelSlot::Piezo => &mut self.piezo,
+            ChannelSlot::ClockAnchors => &mut self.clock_anchors,
         };
         *target += count;
     }
@@ -749,6 +765,7 @@ struct AssignedChannels {
     rates: Option<u16>,
     frames: Option<u16>,
     piezo: Option<u16>,
+    clock_anchors: Option<u16>,
 }
 
 impl AssignedChannels {
@@ -759,6 +776,7 @@ impl AssignedChannels {
             ChannelSlot::Rates => self.rates,
             ChannelSlot::Frames => self.frames,
             ChannelSlot::Piezo => self.piezo,
+            ChannelSlot::ClockAnchors => self.clock_anchors,
         }
     }
 
@@ -769,6 +787,7 @@ impl AssignedChannels {
             ChannelSlot::Rates => &mut self.rates,
             ChannelSlot::Frames => &mut self.frames,
             ChannelSlot::Piezo => &mut self.piezo,
+            ChannelSlot::ClockAnchors => &mut self.clock_anchors,
         };
         target.replace(channel_id).is_some()
     }
@@ -1823,6 +1842,11 @@ fn decode_chunk(
             ChannelSlot::Piezo => {
                 native_stream_types::decode_piezo_batch(&message.data)
                     .map_err(|source| ReplayIndexError::ChunkPiezoPayload { ordinal, source })?;
+            }
+            ChannelSlot::ClockAnchors => {
+                ClockAnchor::decode(&message.data).map_err(|source| {
+                    ReplayIndexError::ChunkClockAnchorPayload { ordinal, source }
+                })?;
             }
         }
     }

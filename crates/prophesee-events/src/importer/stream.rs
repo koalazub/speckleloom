@@ -208,9 +208,11 @@ pub(super) fn stream_source_while_with_cancellation(
             .map_err(|error| format!("Cannot report unavailable visualization geometry: {error}"))?;
     }
     if result.is_ok() {
-        match native_replay::read_piezo_samples(input) {
-            Ok(samples) if !samples.is_empty() => {
-                log_piezo_offline(&display_rec, &samples)?;
+        match native_replay::read_piezo_timeline(input) {
+            Ok(timeline) if !timeline.samples.is_empty() => {
+                if let Err(error) = log_piezo_offline(&display_rec, &timeline) {
+                    return Err(error.to_string());
+                }
             }
             Ok(_) => {
                 display_rec

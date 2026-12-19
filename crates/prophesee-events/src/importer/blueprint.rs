@@ -177,7 +177,7 @@ pub(super) fn send_blueprint(
             .into(),
         TextLogView::new("Piezo status and onset candidates")
             .with_origin("piezo")
-            .with_contents(["piezo/status", "piezo/onsets"])
+            .with_contents(["piezo/status", "piezo/clock_alignment", "piezo/onsets"])
             .into(),
     ])
     .with_row_shares([2.0, 1.0])

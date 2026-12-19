@@ -1,7 +1,39 @@
-use std::time::Duration;
+use std::{num::TryFromIntError, time::Duration};
 
+use native_replay::PiezoReplayTimeline;
 use native_stream_types::PiezoSample;
-use rerun::{RecordingStream, Scalars, TextLog};
+use native_stream_types::clock::ClockAlignmentStatus;
+use rerun::{RecordingStream, RecordingStreamError, Scalars, TextLog};
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum PiezoOfflineLogError {
+    #[error("piezo device time {device_us} exceeds the pinned Rerun sequence range")]
+    SequenceRange {
+        device_us: u64,
+        #[source]
+        source: TryFromIntError,
+    },
+    #[error("Cannot log piezo voltage")]
+    Voltage {
+        #[source]
+        source: RecordingStreamError,
+    },
+    #[error("Cannot log piezo onsets")]
+    Onsets {
+        #[source]
+        source: RecordingStreamError,
+    },
+    #[error("Cannot log piezo clock alignment")]
+    ClockAlignment {
+        #[source]
+        source: RecordingStreamError,
+    },
+    #[error("Cannot log piezo status")]
+    Status {
+        #[source]
+        source: RecordingStreamError,
+    },
+}
 
 pub(super) fn piezo_onset_device_us(samples: &[PiezoSample]) -> Vec<u64> {
     if samples.len() < 3 {
@@ -69,17 +101,21 @@ pub(super) fn piezo_onset_device_us(samples: &[PiezoSample]) -> Vec<u64> {
 
 pub(super) fn log_piezo_offline(
     rec: &RecordingStream,
-    samples: &[PiezoSample],
-) -> Result<(), String> {
+    timeline: &PiezoReplayTimeline,
+) -> Result<(), PiezoOfflineLogError> {
+    let samples = timeline.samples.as_slice();
     for sample in samples {
-        let sequence = i64::try_from(sample.device_us).map_err(|error| {
-            format!("piezo device time exceeds the pinned Rerun sequence range: {error}")
+        let sequence = i64::try_from(sample.device_us).map_err(|source| {
+            PiezoOfflineLogError::SequenceRange {
+                device_us: sample.device_us,
+                source,
+            }
         })?;
         rec.set_time_sequence("piezo_device_time_us", sequence);
         rec.set_time("piezo_device_time", Duration::from_micros(sample.device_us));
         let pin_mv = f32::from(sample.raw) / 65_535.0 * 3_300.0;
         rec.log("piezo/voltage_mv", &Scalars::new([pin_mv]))
-            .map_err(|error| format!("Cannot log piezo voltage: {error}"))?;
+            .map_err(|source| PiezoOfflineLogError::Voltage { source })?;
     }
     let onsets = piezo_onset_device_us(samples);
     let onset_text = if onsets.is_empty() {
@@ -94,18 +130,58 @@ pub(super) fn log_piezo_offline(
         )
     };
     rec.log_static("piezo/onsets", &TextLog::new(onset_text))
-        .map_err(|error| format!("Cannot log piezo onsets: {error}"))?;
+        .map_err(|source| PiezoOfflineLogError::Onsets { source })?;
+    let anchors = timeline.clock_anchors();
+    let alignment = anchors.alignment_status();
+    let alignment_note = match alignment {
+        ClockAlignmentStatus::CrossModal => format!(
+            "explicit camera and piezo anchors share the host monotonic domain (camera_anchors={}, piezo_anchors={}, host_monotonic_ns={:?}..{:?}); piezo_device_time_us remains the authoritative device timeline and sensor-time conversion is bounded by anchor coverage",
+            anchors.camera_count,
+            anchors.piezo_count,
+            anchors.host_monotonic_first_ns,
+            anchors.host_monotonic_last_ns
+        ),
+        ClockAlignmentStatus::CameraOnly => format!(
+            "camera-only anchors (camera_anchors={}), no piezo anchor; piezo_device_time_us is not aligned to sensor_time",
+            anchors.camera_count
+        ),
+        ClockAlignmentStatus::PiezoOnly => format!(
+            "piezo-only anchors (piezo_anchors={}), no camera anchor; piezo_device_time_us is not aligned to camera sensor_time",
+            anchors.piezo_count
+        ),
+        ClockAlignmentStatus::Unanchored => {
+            "unanchored: no /clock/anchors records; piezo_device_time_us is not aligned to sensor_time"
+                .to_owned()
+        }
+    };
+    rec.log_static(
+        "piezo/clock_alignment",
+        &TextLog::new(format!(
+            "clock_alignment_status={} cross_modal_clock_alignment={} anchor_count={}. {alignment_note}. Anchor methods: camera_batch_receipt={} piezo_sample_pair={} raw_block_receipt={}. Host wall time range: {:?}..{:?} ns.",
+            alignment.as_str(),
+            alignment == ClockAlignmentStatus::CrossModal,
+            anchors.count,
+            anchors.camera_batch_receipt_count,
+            anchors.piezo_sample_pair_count,
+            anchors.raw_block_receipt_count,
+            anchors.host_wall_first_ns,
+            anchors.host_wall_last_ns,
+        )),
+    )
+    .map_err(|source| PiezoOfflineLogError::ClockAlignment { source })?;
     rec.log_static(
         "piezo/status",
         &TextLog::new(format!(
-            "{} piezo samples; device_us {}..{}; host_mono_ns {}..{}; timeline piezo_device_time_us is the piezo device clock and is not aligned to sensor_time. Pin voltage assumes a 3300 mV ADC reference with no divider applied. MCAP /piezo/samples remains authoritative.",
+            "{} piezo samples; device_us {}..{}; host_mono_ns {}..{}; clock_alignment_status={}; cross_modal_clock_alignment={}; timeline piezo_device_time_us is the piezo device clock. {alignment_note}. Pin voltage assumes a 3300 mV ADC reference with no divider applied. MCAP /piezo/samples remains authoritative.",
             samples.len(),
             samples.first().map_or(0, |sample| sample.device_us),
             samples.last().map_or(0, |sample| sample.device_us),
             samples.first().map_or(0, |sample| sample.host_mono_ns),
             samples.last().map_or(0, |sample| sample.host_mono_ns),
+            alignment.as_str(),
+            alignment == ClockAlignmentStatus::CrossModal,
         )),
     )
-    .map_err(|error| format!("Cannot log piezo status: {error}"))?;
+    .map_err(|source| PiezoOfflineLogError::Status { source })?;
     Ok(())
 }

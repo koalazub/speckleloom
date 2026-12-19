@@ -1,6 +1,7 @@
 mod bridge_protocol;
 
-use crate::agent_bridge::{BridgeCommand, BridgeMessage, BridgeTool, socket_path_from_env};
+use crate::agent_bridge::socket_path_from_env;
+use crate::rune_app::bridge::{AgentCommand, AgentReadTool, AgentWireMessage};
 use anyhow::Context;
 use app_service_core::ServiceCommand;
 use app_service_core::bridge::{BridgeIntentError, BridgeReadTool, BridgeToolCall, BridgeToolKind};
@@ -254,17 +255,17 @@ impl BridgeClient {
     async fn request<T>(
         &self,
         id: u64,
-        message: BridgeMessage,
-        decode: impl FnOnce(BridgeMessage, u64) -> Result<T, BridgeError>,
+        message: AgentWireMessage,
+        decode: impl FnOnce(AgentWireMessage, u64) -> Result<T, BridgeError>,
     ) -> Result<T, BridgeError> {
         let response = self.exchange(&message).await?;
         decode(response, id)
     }
 
     async fn request_tool(&self, tool: BridgeReadTool) -> Result<Value, BridgeError> {
-        let wire_tool = BridgeTool::from_core(tool);
+        let wire_tool = AgentReadTool::from_core(tool);
         let id = self.next_request_id();
-        let message = BridgeMessage::Request {
+        let message = AgentWireMessage::Request {
             id,
             tool: wire_tool,
         };
@@ -279,11 +280,12 @@ impl BridgeClient {
         &self,
         command: ServiceCommand,
     ) -> Result<BridgeCommandReply, BridgeError> {
-        let wire_command = BridgeCommand::from_core(command);
+        let wire_command = AgentCommand::from_core(command);
         let id = self.next_request_id();
-        let message = BridgeMessage::Command {
+        let message = AgentWireMessage::Command {
             id,
             command: wire_command,
+            destination: None,
         };
         let outcome = self
             .request(id, message, |response, request_id| {
@@ -293,7 +295,7 @@ impl BridgeClient {
         command_reply(outcome)
     }
 
-    async fn exchange(&self, message: &BridgeMessage) -> Result<BridgeMessage, BridgeError> {
+    async fn exchange(&self, message: &AgentWireMessage) -> Result<AgentWireMessage, BridgeError> {
         let Some(socket_path) = self.endpoint.path() else {
             return Err(BridgeError::SocketPathNotConfigured);
         };
@@ -504,14 +506,11 @@ impl ServerHandler for PropheseeMcpServer {
 mod tests {
     use super::bridge_protocol::{frame_header, section_value};
     use super::*;
-    use crate::agent_bridge::{
-        BridgeAcquisitionSnapshot, BridgeAppSnapshot, BridgeBenchSnapshot, BridgeCommandOutcome,
-        BridgeConfigurationSnapshot, BridgeHotPixelCalibrationStatus,
-        BridgeHotPixelCalibrationUnavailableReason, BridgeHotPixelLifecycle,
-        BridgeHotPixelSnapshot, BridgePhase, BridgePiezoPhase, BridgePiezoSnapshot,
-        BridgePreviewSnapshot, BridgeReadbackMode, BridgeRecentDiagnostics, BridgeRecordingPhase,
-        BridgeRecordingSnapshot, BridgeReplaySnapshot, BridgeSnapshot, BridgeSnapshotEnvelope,
-        BridgeSource, BridgeValueOrigin, BridgeVisualizationPhase, BridgeVisualizationSnapshot,
+    use crate::rune_app::bridge::{
+        AgentAcquisitionSection, AgentAppSection, AgentBenchSection, AgentCommandOutcome,
+        AgentConfigurationSection, AgentHotPixelSection, AgentPiezoSection, AgentPreviewSection,
+        AgentRecentDiagnostics, AgentRecordingSection, AgentReplaySection, AgentSnapshot,
+        AgentSnapshotEnvelope, AgentVisualizationSection,
     };
     use app_service_core::ServiceCommand;
     use app_service_core::bridge::{BridgeReadTool, BridgeToolKind};
@@ -524,24 +523,8 @@ mod tests {
     const OUTCOME_MESSAGE: &str =
         "recording stop accepted; finalization is reported by get_recording_status";
 
-    fn canned_envelope() -> BridgeSnapshotEnvelope {
-        let recording = BridgeRecordingSnapshot {
-            phase: Some(BridgeRecordingPhase::Recording),
-            finalized: false,
-            ..BridgeRecordingSnapshot::default()
-        };
-        let configuration = BridgeConfigurationSnapshot {
-            state_available: true,
-            readback_mode: Some(BridgeReadbackMode::ApplicationShadow),
-            current_origin: Some(BridgeValueOrigin::ApplicationShadow),
-            applied_origin: Some(BridgeValueOrigin::ApplicationShadow),
-            ..BridgeConfigurationSnapshot::default()
-        };
-        let visualization = BridgeVisualizationSnapshot {
-            phase: Some(BridgeVisualizationPhase::Connected),
-            ..BridgeVisualizationSnapshot::default()
-        };
-        BridgeSnapshotEnvelope {
+    fn canned_envelope() -> AgentSnapshotEnvelope {
+        AgentSnapshotEnvelope {
             bridge_sequence: 1,
             harvested_wall_clock_unix_ms: 1767225600000,
             snapshot_age_ms: 25,
@@ -549,76 +532,68 @@ mod tests {
             diagnostic_sequence: Some(99),
             session_generation: Some(11),
             sensor_clock_us: Some(123),
-            snapshot: BridgeSnapshot {
-                app: BridgeAppSnapshot {
-                    phase: BridgePhase::Running,
-                    source: Some(BridgeSource::Camera),
-                    camera_ready: true,
+            snapshot: AgentSnapshot {
+                app: AgentAppSection {
+                    phase: "running".to_owned(),
+                    source: Some("camera".to_owned()),
                     message: String::new(),
-                    elapsed_s: 1.5,
-                    total_events: 10,
-                    output_bytes: 0,
-                    event_rate_hz: Some(100.0),
-                    completion_reason: None,
+                    session_generation: Some(11),
                 },
-                acquisition: BridgeAcquisitionSnapshot {
+                acquisition: AgentAcquisitionSection {
+                    diagnostic_sequence: Some(99),
+                    session_generation: Some(11),
                     sensor_clock_us: Some(123),
                     total_events: Some(10),
-                    positive_events: Some(6),
-                    negative_events: Some(4),
                     total_rate_hz: Some(100.0),
-                    positive_rate_hz: Some(60.0),
-                    negative_rate_hz: Some(40.0),
                     backlog: None,
                     dropped_packets: None,
-                    dropped_packets_available: false,
-                    delivery_latency_ms: None,
                     driver_status_available: false,
-                    representative_window: None,
                 },
-                recording,
-                preview: BridgePreviewSnapshot {
+                recording: AgentRecordingSection {
+                    phase: Some("recording".to_owned()),
+                    path: None,
+                    finalized: false,
+                    bytes_written: None,
+                    events_written: Some(10),
+                    triggers_written: None,
+                    raw_evidence_path: None,
+                    raw_evidence_finalized: false,
+                    derived_mcap_finalized: false,
+                    error: None,
+                },
+                preview: AgentPreviewSection {
                     sequence: Some(7),
+                    paused: Some(false),
                     fps: Some(60.0),
                     accumulation_ms: Some(50),
-                    paused: false,
-                    skipped_batches: None,
-                    processing_ms: Some(2.5),
-                    display_adjustment: None,
-                    frame: None,
+                    latest_frame_sequence: None,
+                    latest_frame_sensor_clock_us: None,
                 },
-                visualization,
-                piezo: BridgePiezoSnapshot {
-                    phase: Some(BridgePiezoPhase::Absent),
-                    port: None,
-                    samples_received: None,
-                    latest: None,
+                visualization: AgentVisualizationSection {
+                    phase: Some("connected".to_owned()),
+                    error: None,
                 },
-                configuration,
-                recent_diagnostics: BridgeRecentDiagnostics {
+                piezo: AgentPiezoSection { available: false },
+                configuration: AgentConfigurationSection {
+                    revision: 4,
+                    capabilities_available: true,
+                },
+                recent_diagnostics: AgentRecentDiagnostics {
                     session_errors: Vec::new(),
-                    stderr_tail: "tail".to_string(),
                 },
-                replay: BridgeReplaySnapshot {
+                replay: AgentReplaySection {
                     ready: false,
                     generation: None,
                 },
-                hot_pixel: BridgeHotPixelSnapshot {
-                    lifecycle: BridgeHotPixelLifecycle::Idle,
-                    next_generation: 1,
-                    latest_report: None,
-                    calibration_status: BridgeHotPixelCalibrationStatus::Unavailable {
-                        reason: BridgeHotPixelCalibrationUnavailableReason::NoBaseline,
-                    },
-                },
-                bench: BridgeBenchSnapshot::default(),
+                hot_pixel: AgentHotPixelSection { available: false },
+                bench: AgentBenchSection { available: false },
                 discovery: None,
                 paint: None,
             },
         }
     }
 
-    fn spawn_fake_bridge(socket_path: PathBuf, envelope: BridgeSnapshotEnvelope) {
+    fn spawn_fake_bridge(socket_path: PathBuf, envelope: AgentSnapshotEnvelope) {
         let listener = UnixListener::bind(&socket_path).expect("bind fake bridge");
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -657,17 +632,17 @@ mod tests {
         if stream.read_exact(&mut payload).is_err() {
             return;
         }
-        let Ok(message): Result<BridgeMessage, _> = serde_json::from_slice(&payload) else {
+        let Ok(message): Result<AgentWireMessage, _> = serde_json::from_slice(&payload) else {
             return;
         };
         let response = match message {
-            BridgeMessage::Request { id, .. } => BridgeMessage::Response {
+            AgentWireMessage::Request { id, .. } => AgentWireMessage::Response {
                 id,
                 result: Box::new(Err("bridge closed".to_string())),
             },
-            BridgeMessage::Command { id, command } => BridgeMessage::CommandResult {
+            AgentWireMessage::Command { id, command, .. } => AgentWireMessage::CommandResult {
                 id,
-                outcome: BridgeCommandOutcome {
+                outcome: AgentCommandOutcome {
                     command,
                     accepted: false,
                     message: app_service_core::bridge::QueueRejection::Closed
@@ -675,8 +650,8 @@ mod tests {
                         .to_string(),
                 },
             },
-            BridgeMessage::Response { id, .. } | BridgeMessage::CommandResult { id, .. } => {
-                BridgeMessage::Response {
+            AgentWireMessage::Response { id, .. } | AgentWireMessage::CommandResult { id, .. } => {
+                AgentWireMessage::Response {
                     id,
                     result: Box::new(Err("unexpected message direction".to_string())),
                 }
@@ -713,7 +688,7 @@ mod tests {
         serde_json::from_str(&text).expect("tool result text is JSON")
     }
 
-    fn handle_fake_connection(stream: &mut UnixStream, envelope: &BridgeSnapshotEnvelope) {
+    fn handle_fake_connection(stream: &mut UnixStream, envelope: &AgentSnapshotEnvelope) {
         let mut header = [0_u8; 4];
         if stream.read_exact(&mut header).is_err() {
             return;
@@ -723,24 +698,24 @@ mod tests {
         if stream.read_exact(&mut payload).is_err() {
             return;
         }
-        let Ok(message): Result<BridgeMessage, _> = serde_json::from_slice(&payload) else {
+        let Ok(message): Result<AgentWireMessage, _> = serde_json::from_slice(&payload) else {
             return;
         };
         let response = match message {
-            BridgeMessage::Request { id, .. } => BridgeMessage::Response {
+            AgentWireMessage::Request { id, .. } => AgentWireMessage::Response {
                 id,
                 result: Box::new(Ok(envelope.clone())),
             },
-            BridgeMessage::Command { id, command } => BridgeMessage::CommandResult {
+            AgentWireMessage::Command { id, command, .. } => AgentWireMessage::CommandResult {
                 id,
-                outcome: BridgeCommandOutcome {
+                outcome: AgentCommandOutcome {
                     command,
                     accepted: true,
                     message: OUTCOME_MESSAGE.to_string(),
                 },
             },
-            BridgeMessage::Response { id, .. } | BridgeMessage::CommandResult { id, .. } => {
-                BridgeMessage::Response {
+            AgentWireMessage::Response { id, .. } | AgentWireMessage::CommandResult { id, .. } => {
+                AgentWireMessage::Response {
                     id,
                     result: Box::new(Err("unexpected message direction".to_string())),
                 }
@@ -840,34 +815,73 @@ mod tests {
     }
 
     #[test]
-    fn section_values_preserve_nulls_and_shadow_origin() {
+    fn section_values_preserve_nulls_and_rune_agent_fields() {
         let envelope = canned_envelope();
-        let snapshot = section_value(&envelope, BridgeTool::Snapshot).expect("snapshot section");
+        let snapshot = section_value(&envelope, AgentReadTool::Snapshot).expect("snapshot section");
         assert_eq!(
             snapshot,
             serde_json::to_value(&envelope).expect("envelope value")
         );
         assert_eq!(snapshot["stale"], json!(true));
+        assert_eq!(snapshot["snapshot"]["app"]["phase"], json!("running"));
+        assert_eq!(snapshot["snapshot"]["app"]["session_generation"], json!(11));
+        assert_eq!(
+            snapshot["snapshot"]["recording"]["phase"],
+            json!("recording")
+        );
 
-        let piezo = section_value(&envelope, BridgeTool::Piezo).expect("piezo section");
-        assert_eq!(piezo["phase"], json!("Absent"));
-        assert_eq!(piezo["latest"], Value::Null);
-        assert_eq!(piezo["samples_received"], Value::Null);
-        assert_eq!(piezo["port"], Value::Null);
+        let piezo = section_value(&envelope, AgentReadTool::Piezo).expect("piezo section");
+        assert_eq!(piezo, json!({ "available": false }));
 
-        let discovery = section_value(&envelope, BridgeTool::Discovery).expect("discovery section");
+        let discovery =
+            section_value(&envelope, AgentReadTool::Discovery).expect("discovery section");
         assert_eq!(discovery, Value::Null);
 
         let configuration =
-            section_value(&envelope, BridgeTool::Configuration).expect("configuration section");
-        assert_eq!(configuration["current_origin"], json!("ApplicationShadow"));
-        assert_eq!(configuration["readback_mode"], json!("ApplicationShadow"));
+            section_value(&envelope, AgentReadTool::Configuration).expect("configuration section");
+        assert_eq!(configuration["revision"], json!(4));
+        assert_eq!(configuration["capabilities_available"], json!(true));
 
         let acquisition =
-            section_value(&envelope, BridgeTool::Acquisition).expect("acquisition section");
+            section_value(&envelope, AgentReadTool::Acquisition).expect("acquisition section");
         assert_eq!(acquisition["backlog"], Value::Null);
         assert_eq!(acquisition["dropped_packets"], Value::Null);
-        assert_eq!(acquisition["representative_window"], Value::Null);
+        assert_eq!(acquisition["total_events"], json!(10));
+    }
+
+    #[test]
+    fn rune_agent_wire_schema_round_trips_through_mcp_protocol() {
+        let envelope = canned_envelope();
+        let response = AgentWireMessage::Response {
+            id: 3,
+            result: Box::new(Ok(envelope.clone())),
+        };
+        let bytes = serde_json::to_vec(&response).expect("encode rune response");
+        let text = String::from_utf8(bytes.clone()).expect("response utf8");
+        assert!(text.contains("\"kind\":\"response\""));
+        assert!(text.contains("\"phase\":\"running\""));
+        assert!(!text.contains("\"phase\":\"Running\""));
+        let decoded = decode_response(&bytes).expect("decode rune response");
+        let tool_envelope = decode_tool_response(decoded, 3).expect("decode tool envelope");
+        assert_eq!(tool_envelope, envelope);
+        assert_eq!(tool_envelope.snapshot.app.phase, "running");
+        assert_eq!(tool_envelope.session_generation, Some(11));
+        assert_eq!(
+            tool_envelope.snapshot.acquisition.diagnostic_sequence,
+            Some(99)
+        );
+
+        let legacy_command = br#"{"kind":"command","id":5,"command":"StartRecording"}"#;
+        let decoded: AgentWireMessage =
+            serde_json::from_slice(legacy_command).expect("command without destination");
+        assert_eq!(
+            decoded,
+            AgentWireMessage::Command {
+                id: 5,
+                command: AgentCommand::StartRecording,
+                destination: None,
+            }
+        );
     }
 
     async fn serve_test_pair(
@@ -933,7 +947,7 @@ mod tests {
                 .await
                 .expect("read tool call");
             assert_eq!(result.is_error, Some(false), "{}", read_tool.name());
-            let expected = section_value(&envelope, BridgeTool::from_core(read_tool))
+            let expected = section_value(&envelope, AgentReadTool::from_core(read_tool))
                 .expect("expected read tool section");
             assert_eq!(tool_result_value(&result), expected, "{}", read_tool.name());
             if read_tool == BridgeReadTool::Snapshot {
@@ -961,8 +975,8 @@ mod tests {
                 .await
                 .expect("write tool call");
             assert_eq!(result.is_error, Some(false), "{}", command.tool_name());
-            let expected = BridgeCommandOutcome {
-                command: BridgeCommand::from_core(command),
+            let expected = AgentCommandOutcome {
+                command: AgentCommand::from_core(command),
                 accepted: true,
                 message: OUTCOME_MESSAGE.to_string(),
             };
@@ -998,8 +1012,7 @@ mod tests {
             other => panic!("expected text resource contents, got {other:?}"),
         };
         let parsed: Value = serde_json::from_str(&text).expect("resource text is JSON");
-        assert_eq!(parsed["latest"], Value::Null);
-        assert_eq!(parsed["phase"], json!("Absent"));
+        assert_eq!(parsed, json!({ "available": false }));
 
         let prompts = client.list_all_prompts().await.expect("list prompts");
         assert_eq!(prompts.len(), 3);
@@ -1164,8 +1177,8 @@ mod tests {
                 .await
                 .expect("write tool call");
             assert_eq!(result.is_error, Some(true), "{}", command.tool_name());
-            let expected = BridgeCommandOutcome {
-                command: BridgeCommand::from_core(command),
+            let expected = AgentCommandOutcome {
+                command: AgentCommand::from_core(command),
                 accepted: false,
                 message: app_service_core::bridge::QueueRejection::Closed
                     .message()

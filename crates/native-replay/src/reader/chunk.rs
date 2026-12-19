@@ -161,11 +161,22 @@ impl NativeReplayReader {
                                 validate_frame_payload(&data, self.catalog.geometry)?
                             }
                             crate::PIEZO_TOPIC => {
-                                native_stream_types::decode_piezo_batch(&data).map_err(|error| {
-                                    NativeReplayError::InvalidSource(format!(
-                                        "replay chunk {ordinal} piezo payload is invalid: {error}"
-                                    ))
-                                })?;
+                                native_stream_types::decode_piezo_batch(&data).map_err(
+                                    |source| NativeReplayError::PiezoPayload {
+                                        location: "replay chunk",
+                                        chunk_ordinal: Some(ordinal),
+                                        source,
+                                    },
+                                )?;
+                            }
+                            crate::CLOCK_ANCHOR_TOPIC => {
+                                native_stream_types::clock::ClockAnchor::decode(&data).map_err(
+                                    |source| NativeReplayError::ClockAnchorPayload {
+                                        location: "replay chunk",
+                                        chunk_ordinal: Some(ordinal),
+                                        source,
+                                    },
+                                )?;
                             }
                             other => {
                                 return Err(NativeReplayError::InvalidSource(format!(
@@ -235,6 +246,8 @@ impl NativeReplayReader {
             Some(crate::FRAME_TOPIC)
         } else if self.catalog.piezo_channel_id == Some(channel_id) {
             Some(crate::PIEZO_TOPIC)
+        } else if self.catalog.clock_anchor_channel_id == Some(channel_id) {
+            Some(crate::CLOCK_ANCHOR_TOPIC)
         } else {
             None
         }

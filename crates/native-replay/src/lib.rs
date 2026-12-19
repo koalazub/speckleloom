@@ -16,12 +16,16 @@ use std::{
 };
 
 use native_stream_types::mcap_contract::{
-    EVENT_CHANNEL, FRAME_CHANNEL, MESSAGE_ENCODING, PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
+    CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, FRAME_CHANNEL, MESSAGE_ENCODING, PIEZO_CHANNEL,
+    RATE_CHANNEL, TRIGGER_CHANNEL,
 };
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch};
 
 pub use native_stream_types::SensorGeometry;
-pub use reader::{NativeReplayReader, read_piezo_samples, read_piezo_samples_with_options};
+pub use reader::{
+    NativeReplayReader, PiezoReplayTimeline, read_piezo_samples, read_piezo_samples_with_options,
+    read_piezo_timeline, read_piezo_timeline_with_options,
+};
 pub use source::SourceIdentity;
 
 pub const EVENT_TOPIC: &str = EVENT_CHANNEL.topic;
@@ -31,7 +35,12 @@ pub const FRAME_TOPIC: &str = FRAME_CHANNEL.topic;
 pub const PIEZO_TOPIC: &str = PIEZO_CHANNEL.topic;
 pub const PIEZO_SCHEMA_NAME: &str = PIEZO_CHANNEL.schema_name;
 pub const PIEZO_SCHEMA: &[u8] = PIEZO_CHANNEL.schema;
+pub const CLOCK_ANCHOR_TOPIC: &str = CLOCK_ANCHOR_CHANNEL.topic;
+pub const CLOCK_ANCHOR_SCHEMA_NAME: &str = CLOCK_ANCHOR_CHANNEL.schema_name;
+pub const CLOCK_ANCHOR_SCHEMA: &[u8] = CLOCK_ANCHOR_CHANNEL.schema;
 pub const MAX_PIEZO_REPLAY_SAMPLES: usize = 4_000_000;
+pub const MAX_CLOCK_ANCHORS: usize =
+    native_stream_types::clock::MAX_CLOCK_ALIGNMENT_ANCHORS_PER_DOMAIN * 2;
 pub const EVENT_SCHEMA_NAME: &str = EVENT_CHANNEL.schema_name;
 pub const TRIGGER_SCHEMA_NAME: &str = TRIGGER_CHANNEL.schema_name;
 pub const RATE_SCHEMA_NAME: &str = RATE_CHANNEL.schema_name;
@@ -71,8 +80,37 @@ pub enum NativeReplayError {
         context: &'static str,
         source: native_stream_types::SensorGeometryError,
     },
+    PiezoPayload {
+        location: &'static str,
+        chunk_ordinal: Option<usize>,
+        source: native_stream_types::PiezoCodecError,
+    },
+    ClockAnchorPayload {
+        location: &'static str,
+        chunk_ordinal: Option<usize>,
+        source: native_stream_types::clock::ClockAnchorError,
+    },
+    ClockAnchorSequence {
+        location: &'static str,
+        chunk_ordinal: Option<usize>,
+        source: native_stream_types::clock::ClockAnchorSequenceError,
+    },
+    ClockAlignment {
+        source: native_stream_types::clock::ClockAlignmentError,
+    },
     IndexScanPanicked,
     Cancelled,
+}
+
+fn write_location(
+    formatter: &mut std::fmt::Formatter<'_>,
+    location: &str,
+    chunk_ordinal: Option<usize>,
+) -> std::fmt::Result {
+    match chunk_ordinal {
+        Some(ordinal) => write!(formatter, "{location} {ordinal}"),
+        None => formatter.write_str(location),
+    }
 }
 
 impl std::fmt::Display for NativeReplayError {
@@ -99,6 +137,36 @@ impl std::fmt::Display for NativeReplayError {
             Self::Geometry { context, source } => {
                 write!(formatter, "replay {context} geometry failed: {source}")
             }
+            Self::PiezoPayload {
+                location,
+                chunk_ordinal,
+                source,
+            } => {
+                write_location(formatter, location, *chunk_ordinal)?;
+                write!(formatter, " piezo payload is invalid: {source}")
+            }
+            Self::ClockAnchorPayload {
+                location,
+                chunk_ordinal,
+                source,
+            } => {
+                write_location(formatter, location, *chunk_ordinal)?;
+                write!(formatter, " clock anchor payload is invalid: {source}")
+            }
+            Self::ClockAnchorSequence {
+                location,
+                chunk_ordinal,
+                source,
+            } => {
+                write_location(formatter, location, *chunk_ordinal)?;
+                write!(formatter, " clock anchor sequence is invalid: {source}")
+            }
+            Self::ClockAlignment { source } => {
+                write!(
+                    formatter,
+                    "replay clock anchor alignment is invalid: {source}"
+                )
+            }
             Self::IndexScanPanicked => formatter.write_str("replay chunk-start scan panicked"),
             Self::Cancelled => write!(formatter, "replay operation cancelled"),
         }
@@ -112,6 +180,10 @@ impl std::error::Error for NativeReplayError {
             Self::Mcap(error) => Some(error),
             Self::IntegerConversion { source, .. } => Some(source),
             Self::Geometry { source, .. } => Some(source),
+            Self::PiezoPayload { source, .. } => Some(source),
+            Self::ClockAnchorPayload { source, .. } => Some(source),
+            Self::ClockAnchorSequence { source, .. } => Some(source),
+            Self::ClockAlignment { source } => Some(source),
             Self::InvalidSource(_)
             | Self::UnsupportedLayout(_)
             | Self::SourceChanged

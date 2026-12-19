@@ -13,6 +13,7 @@ use native_recording::{
     NativeRecorder, NativeRecordingError, NativeRecordingFinalizeError, NativeRecordingPhase,
     RecordingTopic, SOURCE_KIND_METADATA_KEY,
 };
+use native_stream_types::clock::ClockAnchor;
 use native_stream_types::{
     MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeDeviceInfo, NativeEvent,
     NativeRecordingConfiguration, NativeTrigger, PiezoBatch, PiezoSample, decode_piezo_batch,
@@ -672,6 +673,11 @@ fn verify_native_readback(path: &Path) -> Result<(), Box<dyn std::error::Error>>
                 triggers.extend(parse_triggers_payload(data)?);
             }
             Some(RecordingTopic::Rates) => {}
+            Some(RecordingTopic::ClockAnchors) => {
+                ClockAnchor::decode(message.data.as_ref()).map_err(|error| {
+                    invalid_data(format!("invalid clock anchor payload: {error}"))
+                })?;
+            }
             Some(topic) => {
                 return Err(invalid_data(format!(
                     "unexpected native MCAP topic {}",
@@ -926,6 +932,7 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples()
     let mut triggers = Vec::new();
     let mut piezo = Vec::new();
     let mut rates_messages = 0usize;
+    let mut clock_anchor_messages = 0usize;
     for message in mcap::MessageStream::new(&bytes)? {
         let message = message?;
         let data = message.data.as_ref();
@@ -938,6 +945,12 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples()
             }
             Some(RecordingTopic::Piezo) => {
                 piezo.extend(decode_piezo_batch(data)?.samples);
+            }
+            Some(RecordingTopic::ClockAnchors) => {
+                ClockAnchor::decode(data).map_err(|error| {
+                    invalid_data(format!("invalid clock anchor payload: {error}"))
+                })?;
+                clock_anchor_messages += 1;
             }
             Some(topic) => {
                 return Err(invalid_data(format!(
@@ -958,6 +971,7 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples()
     assert_eq!(events, expected_events);
     assert_eq!(triggers, expected_triggers);
     assert!(rates_messages > 0);
+    assert!(clock_anchor_messages > 0);
     assert_eq!(piezo.len(), expected_piezo.len());
     assert_eq!(piezo, expected_piezo);
     Ok(())

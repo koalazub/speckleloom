@@ -43,11 +43,19 @@ pub const PIEZO_CHANNEL: ChannelSpec = ChannelSpec {
     schema_name: "speckle.piezo.v1",
     schema: b"PZO1:count:u32,t_start_device_us:u64,host_start_mono_ns:u64;dt_us:u32,raw:u16,pad:u16,host_dt_us:u32",
 };
+pub const PIEZO_LEGACY_SCHEMA: &[u8] =
+    b"PZO1:t_start_device_us:u64,host_start_mono_ns:u64,count:u32;dt_us:u32,raw:u16,host_dt_us:u32";
+pub const CLOCK_ANCHOR_CHANNEL: ChannelSpec = ChannelSpec {
+    topic: "/clock/anchors",
+    schema_name: "speckle.clock.v1",
+    schema: b"CLK1:source_domain:u8,method:u8,reserved:u16,source_us:u64,host_monotonic_ns:u64,host_wall_unix_ns:u64",
+};
 
-pub const CHANNELS: [ChannelSpec; 5] = [
+pub const CHANNELS: [ChannelSpec; 6] = [
     EVENT_CHANNEL,
     TRIGGER_CHANNEL,
     RATE_CHANNEL,
     FRAME_CHANNEL,
     PIEZO_CHANNEL,
+    CLOCK_ANCHOR_CHANNEL,
 ];

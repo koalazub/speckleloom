@@ -4,9 +4,10 @@ use crate::RawEvt3Error;
 use crate::format::session_id_hex;
 use crate::format::{
     ATTACHMENT_LAYOUT_PROVENANCE, BLOCK_LAYOUT_PROVENANCE, COMPLETION_PROVENANCE, ContainerHeader,
-    ContainerVersion, Evt3InitialState, HOST_RECEIPT_TIME_PROVENANCE, MANIFEST_CONFIG_ENCODING,
-    MANIFEST_EVT3_INITIAL_STATE, MANIFEST_PROVENANCE_ATTACHMENTS, MANIFEST_PROVENANCE_BLOCK_LAYOUT,
-    MANIFEST_PROVENANCE_COMPLETION, MANIFEST_PROVENANCE_CONTAINER, MANIFEST_PROVENANCE_CREATED,
+    ContainerVersion, Evt3InitialState, HOST_RECEIPT_TIME_PROVENANCE, HostClockContract,
+    MANIFEST_CONFIG_ENCODING, MANIFEST_EVT3_INITIAL_STATE, MANIFEST_PROVENANCE_ATTACHMENTS,
+    MANIFEST_PROVENANCE_BLOCK_LAYOUT, MANIFEST_PROVENANCE_COMPLETION,
+    MANIFEST_PROVENANCE_CONTAINER, MANIFEST_PROVENANCE_CREATED, MANIFEST_PROVENANCE_HOST_CLOCK,
     MANIFEST_PROVENANCE_HOST_TIME, MANIFEST_PROVENANCE_SESSION, MANIFEST_PROVENANCE_WRITER,
     MANIFEST_SENSOR_CLOCK_START, MANIFEST_SENSOR_HEIGHT, MANIFEST_SENSOR_WIDTH,
     MANIFEST_SOURCE_KIND, MANIFEST_SOURCE_MODEL, MANIFEST_SOURCE_NAME, MANIFEST_SOURCE_SERIAL,
@@ -23,7 +24,7 @@ pub enum ManifestFieldError {
     ValueLength,
 }
 
-const RESERVED_MANIFEST_KEYS: [&str; 17] = [
+const RESERVED_MANIFEST_KEYS: [&str; 18] = [
     MANIFEST_SOURCE_KIND,
     MANIFEST_SOURCE_MODEL,
     MANIFEST_SOURCE_NAME,
@@ -38,6 +39,7 @@ const RESERVED_MANIFEST_KEYS: [&str; 17] = [
     MANIFEST_PROVENANCE_CREATED,
     MANIFEST_PROVENANCE_SESSION,
     MANIFEST_PROVENANCE_HOST_TIME,
+    MANIFEST_PROVENANCE_HOST_CLOCK,
     MANIFEST_PROVENANCE_BLOCK_LAYOUT,
     MANIFEST_PROVENANCE_COMPLETION,
     MANIFEST_PROVENANCE_ATTACHMENTS,
@@ -86,6 +88,17 @@ impl EvidenceManifest {
         }
     }
 
+    pub fn host_clock_contract(&self) -> Result<HostClockContract, RawEvt3Error> {
+        match self.entries.get(MANIFEST_PROVENANCE_HOST_CLOCK) {
+            None => Ok(HostClockContract::LegacyProcessLocalOrigins),
+            Some(value) => HostClockContract::parse(value).ok_or_else(|| {
+                RawEvt3Error::InvalidContainer(format!(
+                    "manifest host clock contract {value:?} is unsupported"
+                ))
+            }),
+        }
+    }
+
     pub fn evt3_initial_state(&self) -> Result<Option<Evt3InitialState>, RawEvt3Error> {
         self.entries
             .get(MANIFEST_EVT3_INITIAL_STATE)
@@ -127,6 +140,12 @@ impl EvidenceManifest {
         }
         if let Some(state) = spec.evt3_initial_state {
             entries.insert(MANIFEST_EVT3_INITIAL_STATE.to_owned(), state.encode());
+        }
+        if let Some(contract) = spec.host_clock_contract {
+            entries.insert(
+                MANIFEST_PROVENANCE_HOST_CLOCK.to_owned(),
+                contract.as_str().to_owned(),
+            );
         }
         if entries.len() > MAX_MANIFEST_ENTRIES {
             return Err(RawEvt3Error::InvalidConfiguration(format!(
@@ -259,6 +278,7 @@ impl EvidenceManifest {
             return Err(manifest_mismatch(MANIFEST_PROVENANCE_ATTACHMENTS));
         }
         let state = self.evt3_initial_state()?;
+        let _host_clock_contract = self.host_clock_contract()?;
         let start = self.sensor_clock_start()?;
         if let Some(start) = start
             && start.get() > MAX_EVT3_SENSOR_TIME_US

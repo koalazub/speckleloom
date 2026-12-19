@@ -1,6 +1,6 @@
-use crate::agent_bridge::{
-    BridgeCommand, BridgeCommandOutcome, BridgeMessage, BridgeSnapshotEnvelope, BridgeTool,
-    MAX_BRIDGE_MESSAGE_BYTES,
+use crate::rune_app::bridge::{
+    AgentCommand, AgentCommandOutcome, AgentReadTool, AgentSnapshotEnvelope, AgentWireMessage,
+    MAX_AGENT_MESSAGE_BYTES,
 };
 use serde_json::{Value, json};
 use std::{
@@ -132,9 +132,9 @@ pub(super) struct BridgeCommandReply {
 }
 
 pub(super) fn frame_header(payload_len: usize) -> Result<[u8; 4], BridgeError> {
-    if payload_len > MAX_BRIDGE_MESSAGE_BYTES {
+    if payload_len > MAX_AGENT_MESSAGE_BYTES {
         return Err(BridgeError::protocol(format!(
-            "bridge frame length {payload_len} exceeds the {MAX_BRIDGE_MESSAGE_BYTES} byte bound"
+            "bridge frame length {payload_len} exceeds the {MAX_AGENT_MESSAGE_BYTES} byte bound"
         )));
     }
     let context = format!("bridge frame length {payload_len} is too large");
@@ -145,30 +145,30 @@ pub(super) fn frame_header(payload_len: usize) -> Result<[u8; 4], BridgeError> {
 
 pub(super) fn response_payload_len(header: [u8; 4]) -> Result<usize, BridgeError> {
     let payload_len = u32::from_le_bytes(header) as usize;
-    if payload_len > MAX_BRIDGE_MESSAGE_BYTES {
+    if payload_len > MAX_AGENT_MESSAGE_BYTES {
         return Err(BridgeError::protocol(format!(
-            "agent bridge frame length {payload_len} exceeds the {MAX_BRIDGE_MESSAGE_BYTES} byte bound"
+            "agent bridge frame length {payload_len} exceeds the {MAX_AGENT_MESSAGE_BYTES} byte bound"
         )));
     }
     Ok(payload_len)
 }
 
-pub(super) fn encode_request(message: &BridgeMessage) -> Result<Vec<u8>, BridgeError> {
+pub(super) fn encode_request(message: &AgentWireMessage) -> Result<Vec<u8>, BridgeError> {
     serde_json::to_vec(message)
         .map_err(|source| BridgeError::protocol_source("encode bridge request", source))
 }
 
-pub(super) fn decode_response(payload: &[u8]) -> Result<BridgeMessage, BridgeError> {
+pub(super) fn decode_response(payload: &[u8]) -> Result<AgentWireMessage, BridgeError> {
     serde_json::from_slice(payload)
         .map_err(|source| BridgeError::protocol_source("decode agent bridge response", source))
 }
 
 pub(super) fn decode_tool_response(
-    response: BridgeMessage,
+    response: AgentWireMessage,
     request_id: u64,
-) -> Result<BridgeSnapshotEnvelope, BridgeError> {
+) -> Result<AgentSnapshotEnvelope, BridgeError> {
     match response {
-        BridgeMessage::Response {
+        AgentWireMessage::Response {
             id: response_id,
             result,
         } => {
@@ -186,12 +186,12 @@ pub(super) fn decode_tool_response(
 }
 
 pub(super) fn decode_command_response(
-    response: BridgeMessage,
+    response: AgentWireMessage,
     request_id: u64,
-    command: BridgeCommand,
-) -> Result<BridgeCommandOutcome, BridgeError> {
+    command: AgentCommand,
+) -> Result<AgentCommandOutcome, BridgeError> {
     match response {
-        BridgeMessage::CommandResult {
+        AgentWireMessage::CommandResult {
             id: response_id,
             outcome,
         } => {
@@ -215,7 +215,7 @@ pub(super) fn decode_command_response(
 }
 
 pub(super) fn command_reply(
-    outcome: BridgeCommandOutcome,
+    outcome: AgentCommandOutcome,
 ) -> Result<BridgeCommandReply, BridgeError> {
     let accepted = outcome.accepted;
     let structured = serde_json::to_value(&outcome)
@@ -227,21 +227,21 @@ pub(super) fn command_reply(
 }
 
 pub(super) fn section_value(
-    envelope: &BridgeSnapshotEnvelope,
-    tool: BridgeTool,
+    envelope: &AgentSnapshotEnvelope,
+    tool: AgentReadTool,
 ) -> Result<Value, BridgeError> {
     let snapshot = &envelope.snapshot;
     let value = match tool {
-        BridgeTool::Snapshot => serde_json::to_value(envelope),
-        BridgeTool::Acquisition => serde_json::to_value(&snapshot.acquisition),
-        BridgeTool::Recording => serde_json::to_value(&snapshot.recording),
-        BridgeTool::Preview => serde_json::to_value(&snapshot.preview),
-        BridgeTool::Piezo => serde_json::to_value(&snapshot.piezo),
-        BridgeTool::Discovery => serde_json::to_value(&snapshot.discovery),
-        BridgeTool::Configuration => serde_json::to_value(&snapshot.configuration),
-        BridgeTool::RecentDiagnostics => serde_json::to_value(&snapshot.recent_diagnostics),
-        BridgeTool::Replay => serde_json::to_value(&snapshot.replay),
-        BridgeTool::HotPixel => serde_json::to_value(&snapshot.hot_pixel),
+        AgentReadTool::Snapshot => serde_json::to_value(envelope),
+        AgentReadTool::Acquisition => serde_json::to_value(&snapshot.acquisition),
+        AgentReadTool::Recording => serde_json::to_value(&snapshot.recording),
+        AgentReadTool::Preview => serde_json::to_value(&snapshot.preview),
+        AgentReadTool::Piezo => serde_json::to_value(&snapshot.piezo),
+        AgentReadTool::Discovery => serde_json::to_value(&snapshot.discovery),
+        AgentReadTool::Configuration => serde_json::to_value(&snapshot.configuration),
+        AgentReadTool::RecentDiagnostics => serde_json::to_value(&snapshot.recent_diagnostics),
+        AgentReadTool::Replay => serde_json::to_value(&snapshot.replay),
+        AgentReadTool::HotPixel => serde_json::to_value(&snapshot.hot_pixel),
     };
     let context = format!("encode bridge section for {tool:?}");
     value.map_err(|source| BridgeError::protocol_source(context, source))
@@ -253,11 +253,11 @@ mod tests {
 
     #[test]
     fn frame_boundaries_reject_oversized_lengths() {
-        assert!(frame_header(MAX_BRIDGE_MESSAGE_BYTES).is_ok());
-        let header_error = frame_header(MAX_BRIDGE_MESSAGE_BYTES + 1).expect_err("oversized");
+        assert!(frame_header(MAX_AGENT_MESSAGE_BYTES).is_ok());
+        let header_error = frame_header(MAX_AGENT_MESSAGE_BYTES + 1).expect_err("oversized");
         assert_eq!(header_error.kind(), "bridge_protocol");
         assert!(header_error.message().contains("exceeds the"));
-        let header = (MAX_BRIDGE_MESSAGE_BYTES as u32 + 1).to_le_bytes();
+        let header = (MAX_AGENT_MESSAGE_BYTES as u32 + 1).to_le_bytes();
         let response_error = response_payload_len(header).expect_err("oversized response");
         assert_eq!(response_error.kind(), "bridge_protocol");
     }
@@ -272,27 +272,27 @@ mod tests {
 
     #[test]
     fn command_response_validation_rejects_mismatched_id_and_command() {
-        let outcome = BridgeCommandOutcome {
-            command: BridgeCommand::PausePreview,
+        let outcome = AgentCommandOutcome {
+            command: AgentCommand::PausePreview,
             accepted: false,
             message: "denied".to_string(),
         };
-        let response = BridgeMessage::CommandResult {
+        let response = AgentWireMessage::CommandResult {
             id: 8,
             outcome: outcome.clone(),
         };
-        let error = decode_command_response(response.clone(), 9, BridgeCommand::PausePreview)
+        let error = decode_command_response(response.clone(), 9, AgentCommand::PausePreview)
             .expect_err("id mismatch");
         assert_eq!(error.kind(), "bridge_protocol");
         assert!(error.message().contains("does not match request id 9"));
-        let error = decode_command_response(response, 8, BridgeCommand::ResumePreview)
+        let error = decode_command_response(response, 8, AgentCommand::ResumePreview)
             .expect_err("command mismatch");
         assert!(error.message().contains("does not match request command"));
-        let wrong_kind = BridgeMessage::Response {
+        let wrong_kind = AgentWireMessage::Response {
             id: 8,
             result: Box::new(Err("unexpected".to_string())),
         };
-        let error = decode_command_response(wrong_kind, 8, BridgeCommand::PausePreview)
+        let error = decode_command_response(wrong_kind, 8, AgentCommand::PausePreview)
             .expect_err("unexpected message");
         assert!(
             error
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn tool_response_rejects_mismatched_id_and_wrong_direction() {
-        let response = BridgeMessage::Response {
+        let response = AgentWireMessage::Response {
             id: 3,
             result: Box::new(Err("worker error".to_string())),
         };
@@ -316,9 +316,10 @@ mod tests {
         let error = decode_tool_response(response, 3).expect_err("reported error");
         assert_eq!(error.kind(), "bridge_reported_error");
         assert_eq!(error.message(), "worker error");
-        let wrong_kind = BridgeMessage::Command {
+        let wrong_kind = AgentWireMessage::Command {
             id: 3,
-            command: BridgeCommand::PausePreview,
+            command: AgentCommand::PausePreview,
+            destination: None,
         };
         let error = decode_tool_response(wrong_kind, 3).expect_err("unexpected message");
         assert!(

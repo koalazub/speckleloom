@@ -5,10 +5,12 @@ use mcap::{
     records::{ChunkHeader, ChunkIndex, MessageHeader, MessageIndexEntry, Record},
 };
 
+use native_stream_types::clock::{ClockAnchor, ClockAnchorTracker};
+
 use crate::{
-    EVENT_TOPIC, FRAME_TOPIC, MAX_DEVICE_ATTACHMENT_BYTES, MAX_REPLAY_MESSAGES, NativeReplayError,
-    NativeReplayResult, PIEZO_TOPIC, RATE_TOPIC, ReplayOptions, SeekStrategy, SensorGeometry,
-    TRIGGER_TOPIC,
+    CLOCK_ANCHOR_TOPIC, EVENT_TOPIC, FRAME_TOPIC, MAX_DEVICE_ATTACHMENT_BYTES, MAX_REPLAY_MESSAGES,
+    NativeReplayError, NativeReplayResult, PIEZO_TOPIC, RATE_TOPIC, ReplayOptions, SeekStrategy,
+    SensorGeometry, TRIGGER_TOPIC,
     payload::{
         decode_event_payload, decode_trigger_payload, validate_frame_payload, validate_rate_payload,
     },
@@ -36,6 +38,7 @@ struct Builder<'a> {
     channel_message_counts: BTreeMap<u16, u64>,
     last_event_us: Option<u64>,
     last_trigger_us: Option<u64>,
+    clock_anchors: ClockAnchorTracker,
     message_count: u64,
     event_count: u64,
     trigger_count: u64,
@@ -76,6 +79,7 @@ pub(super) fn build_full(input: FullBuildInput<'_>) -> NativeReplayResult<Catalo
         channel_message_counts: BTreeMap::new(),
         last_event_us: None,
         last_trigger_us: None,
+        clock_anchors: ClockAnchorTracker::default(),
         message_count: 0,
         event_count: 0,
         trigger_count: 0,
@@ -567,10 +571,28 @@ impl Builder<'_> {
             RATE_TOPIC => validate_rate_payload(data)?,
             FRAME_TOPIC => validate_frame_payload(data, self.geometry)?,
             PIEZO_TOPIC => {
-                native_stream_types::decode_piezo_batch(data).map_err(|error| {
-                    NativeReplayError::InvalidSource(format!(
-                        "chunk {ordinal} piezo payload is invalid: {error}"
-                    ))
+                native_stream_types::decode_piezo_batch(data).map_err(|source| {
+                    NativeReplayError::PiezoPayload {
+                        location: "chunk",
+                        chunk_ordinal: Some(ordinal),
+                        source,
+                    }
+                })?;
+            }
+            CLOCK_ANCHOR_TOPIC => {
+                let anchor = ClockAnchor::decode(data).map_err(|source| {
+                    NativeReplayError::ClockAnchorPayload {
+                        location: "chunk",
+                        chunk_ordinal: Some(ordinal),
+                        source,
+                    }
+                })?;
+                self.clock_anchors.observe(anchor).map_err(|source| {
+                    NativeReplayError::ClockAnchorSequence {
+                        location: "chunk",
+                        chunk_ordinal: Some(ordinal),
+                        source,
+                    }
                 })?;
             }
             _ => {
@@ -773,6 +795,7 @@ impl Builder<'_> {
             rate_channel_id: self.signatures.rate_channel_id,
             frame_channel_id: self.signatures.frame_channel_id,
             piezo_channel_id: self.signatures.piezo_channel_id,
+            clock_anchor_channel_id: self.signatures.clock_anchor_channel_id,
             event_count: Some(self.event_count),
             trigger_count: Some(self.trigger_count),
             message_count: Some(self.message_count),

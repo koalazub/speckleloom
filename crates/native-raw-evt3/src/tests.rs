@@ -20,11 +20,11 @@ use crate::writer::EvidenceSink;
 use crate::{
     AdmissionError, AttachmentKind, CONTAINER_NAME, CONTAINER_NAME_LEGACY, CONTAINER_VERSION,
     CompletionTimestampError, ContainerVersion, Evt3Encoding, Evt3InitialState,
-    Evt3TimestampStateError, GeometryErrorContext, HostReceipt, IncompleteReason,
-    InitialStateError, ManifestEntry, RawEvt3Attachment, RawEvt3Error, RawEvt3Outcome,
-    RawEvt3PoolConfig, RawEvt3Receipt, RawEvt3Spec, RawEvt3Stream, RawEvt3StreamItem,
-    RawEvt3Writer, RecoveredRecording, RecoveryIssue, RecoveryOutcome, SensorClockStartMicros,
-    SensorGeometry, SinkError, SourceIdentity, SourceKind, SourceModel,
+    Evt3TimestampStateError, GeometryErrorContext, HostClockContract, HostReceipt,
+    IncompleteReason, InitialStateError, ManifestEntry, RawEvt3Attachment, RawEvt3Error,
+    RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Receipt, RawEvt3Spec, RawEvt3Stream,
+    RawEvt3StreamItem, RawEvt3Writer, RecoveredRecording, RecoveryIssue, RecoveryOutcome,
+    SensorClockStartMicros, SensorGeometry, SinkError, SourceIdentity, SourceKind, SourceModel,
 };
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -248,6 +248,50 @@ fn initial_evt3_state_roundtrips_with_a_matching_sensor_clock_seed()
     };
     assert!(matches!(rejected, RawEvt3Error::InvalidConfiguration(_)));
     assert!(!directory.path().join("mismatch.evt3").exists());
+    Ok(())
+}
+
+#[test]
+fn host_clock_contract_roundtrips_and_rejects_unknown_declarations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
+    let shared_path = directory.path().join("shared-clock.evt3");
+    let writer = RawEvt3Writer::create(
+        &shared_path,
+        spec()?.with_host_clock_contract(Some(HostClockContract::SharedProcessHostMonotonicV1)),
+        pool(4, 128)?,
+    )?;
+    writer.admit_block(receipt(0), &payload(8, 1))?;
+    assert!(matches!(
+        writer.finish().outcome,
+        RawEvt3Outcome::Complete(_)
+    ));
+    let recovered = RecoveredRecording::read(&shared_path)?;
+    assert_eq!(
+        recovered.manifest.host_clock_contract()?,
+        HostClockContract::SharedProcessHostMonotonicV1
+    );
+
+    let legacy_path = directory.path().join("legacy-clock.evt3");
+    write_blocks(&legacy_path, &[payload(8, 2)])?;
+    let legacy = RecoveredRecording::read(&legacy_path)?;
+    assert_eq!(
+        legacy.manifest.host_clock_contract()?,
+        HostClockContract::LegacyProcessLocalOrigins
+    );
+
+    let key = b"provenance.host_clock_contract";
+    let value = b"future_unknown_contract";
+    let mut encoded = 1_u32.to_le_bytes().to_vec();
+    encoded.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    encoded.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    encoded.extend_from_slice(key);
+    encoded.extend_from_slice(value);
+    let unknown = crate::format::EvidenceManifest::decode(&encoded)?;
+    assert!(matches!(
+        unknown.host_clock_contract(),
+        Err(RawEvt3Error::InvalidContainer(message)) if message.contains("host clock contract")
+    ));
     Ok(())
 }
 

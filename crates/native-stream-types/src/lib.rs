@@ -1,4 +1,5 @@
 mod batch;
+pub mod clock;
 mod device;
 mod piezo;
 mod recording;

@@ -11,13 +11,14 @@ use std::{
 use anyhow::{Context, anyhow};
 use mcap::{Attachment, Summary};
 use native_raw_evt3::{
-    AttachmentKind, ContainerVersion, Evt3InitialState, HostReceipt, ManifestEntry,
-    RawEvt3Attachment, RawEvt3Error, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec, RawEvt3Writer,
-    RecoveredRecording, RecoveryIssue, RecoveryOutcome, SensorClockStartMicros, SensorGeometry,
-    SourceIdentity, SourceKind, SourceModel,
+    AttachmentKind, ContainerVersion, Evt3InitialState, HostClockContract, HostReceipt,
+    ManifestEntry, RawEvt3Attachment, RawEvt3Error, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec,
+    RawEvt3Writer, RecoveredRecording, RecoveryIssue, RecoveryOutcome, SensorClockStartMicros,
+    SensorGeometry, SourceIdentity, SourceKind, SourceModel,
 };
 use native_recording::NativeRecorder;
 use native_replay::NativeReplayReader;
+use native_stream_types::clock::{ClockAlignment, ClockAlignmentStatus, ClockAnchor};
 use native_stream_types::{
     NativeBatch, NativeDeviceInfo, NativeEvent, NativeRecordingConfiguration, NativeTrigger,
     PiezoBatch, PiezoSample, decode_piezo_batch, encode_piezo_batch,
@@ -537,6 +538,26 @@ fn write_raw_container(
     version: ContainerVersion,
     batches: &[NativeBatch],
 ) -> anyhow::Result<()> {
+    write_raw_container_with_contract(
+        path,
+        native_path,
+        session_id,
+        attachments,
+        version,
+        batches,
+        None,
+    )
+}
+
+fn write_raw_container_with_contract(
+    path: &Path,
+    native_path: &Path,
+    session_id: [u8; 16],
+    attachments: Vec<RawEvt3Attachment>,
+    version: ContainerVersion,
+    batches: &[NativeBatch],
+    host_clock_contract: Option<HostClockContract>,
+) -> anyhow::Result<()> {
     let (entries, _) = manifest_entries(native_path)?;
     let spec = RawEvt3Spec::new(
         SourceIdentity::new(
@@ -550,6 +571,7 @@ fn write_raw_container(
         CREATED_NS,
         session_id,
     )
+    .with_host_clock_contract(host_clock_contract)
     .with_manifest_entries(entries)
     .with_attachments(attachments)
     .with_container_version(version);
@@ -1053,6 +1075,123 @@ fn derived_mcap_copies_piezo_spool_samples_and_rejects_truncated_records() -> an
     )?;
     assert!(error.to_string().contains("ends inside a record header"));
     assert!(!failed_path.exists());
+    Ok(())
+}
+
+#[test]
+fn derived_mcap_records_clock_anchors_conditioned_on_shared_host_clock_contract()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
+    let native_path = directory.path().join("native-fixture.mcap");
+    write_native_fixture(&native_path)?;
+    let batch = PiezoBatch {
+        samples: vec![
+            PiezoSample {
+                device_us: 500,
+                raw: 1_000,
+                host_mono_ns: 1_500_000,
+            },
+            PiezoSample {
+                device_us: 1_500,
+                raw: 1_100,
+                host_mono_ns: 2_500_000,
+            },
+        ],
+    };
+    let encoded = encode_piezo_batch(&batch).context("encode piezo fixture batch")?;
+    let mut spool_bytes = (encoded.len() as u32).to_le_bytes().to_vec();
+    spool_bytes.extend_from_slice(&encoded);
+    for (label, contract, expected_status) in [
+        (
+            "shared-contract",
+            Some(HostClockContract::SharedProcessHostMonotonicV1),
+            ClockAlignmentStatus::CrossModal,
+        ),
+        ("legacy-contract", None, ClockAlignmentStatus::CameraOnly),
+    ] {
+        let raw_path = directory.path().join(format!("{label}.evt3"));
+        let derived_path = directory.path().join(format!("{label}.mcap"));
+        let spool = directory.path().join(format!("{label}.piezo.partial"));
+        fs::write(&spool, &spool_bytes).context("write piezo fixture spool")?;
+        write_raw_container_with_contract(
+            &raw_path,
+            &native_path,
+            [0xcd; 16],
+            Vec::new(),
+            ContainerVersion::CURRENT,
+            &fixture_batches(),
+            contract,
+        )?;
+        let report = derive_raw_evt3_container_with_piezo(
+            &raw_path,
+            &derived_path,
+            &DerivationOptions::default(),
+            Some(&spool),
+        )
+        .context("derive with clock contract")?;
+        let expected_contract = contract.unwrap_or(HostClockContract::LegacyProcessLocalOrigins);
+        assert_eq!(report.host_clock_contract, expected_contract.as_str());
+        let derived_bytes = fs::read(&derived_path).context("read derived anchor MCAP")?;
+        let mut anchors = Vec::new();
+        for message in
+            mcap::MessageStream::new(&derived_bytes).context("open derived anchor messages")?
+        {
+            let message = message.context("read derived anchor message")?;
+            if message.channel.topic == "/clock/anchors" {
+                anchors.push(
+                    ClockAnchor::decode(message.data.as_ref())
+                        .context("decode derived clock anchor")?,
+                );
+            }
+        }
+        let expected_piezo_anchors = if contract.is_some() { 2 } else { 0 };
+        assert_eq!(
+            anchors
+                .iter()
+                .filter(|anchor| {
+                    anchor.source_domain == native_stream_types::clock::ClockDomain::CameraSensorUs
+                })
+                .count(),
+            2,
+            "{label} camera anchors"
+        );
+        assert_eq!(
+            anchors
+                .iter()
+                .filter(|anchor| {
+                    anchor.source_domain == native_stream_types::clock::ClockDomain::PiezoDeviceUs
+                })
+                .count(),
+            expected_piezo_anchors,
+            "{label} piezo anchors"
+        );
+        assert_eq!(
+            report.clock_anchor_count,
+            (2 + expected_piezo_anchors) as u64,
+            "{label} report anchor count"
+        );
+        let alignment =
+            ClockAlignment::from_anchors(anchors).context("validate derived anchor alignment")?;
+        assert_eq!(
+            alignment.summary().alignment_status(),
+            expected_status,
+            "{label} alignment status"
+        );
+        let metadata = read_metadata(&derived_bytes)?;
+        let derivation = metadata
+            .get("raw_derivation")
+            .context("raw_derivation metadata")?;
+        assert_eq!(
+            derivation.get("host_clock_contract").map(String::as_str),
+            Some(expected_contract.as_str())
+        );
+        assert_eq!(
+            derivation
+                .get("clock_anchors_written")
+                .and_then(|value| value.parse::<u64>().ok()),
+            Some((2 + expected_piezo_anchors) as u64)
+        );
+    }
     Ok(())
 }
 

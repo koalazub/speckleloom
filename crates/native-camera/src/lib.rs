@@ -26,6 +26,7 @@ pub use native_acquisition::{
     rejected_hot_pixel_report, rejected_state, reopened_state_from_sensor, unchanged_sensor_state,
     validate_visualization_settings,
 };
+use native_stream_types::clock::{HostClock, host_clock};
 use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeDriverHealth};
 use neuromorphic_drivers::{devices::prophesee_evk4, flag::Flag, usb::Overflow};
 use std::{
@@ -36,7 +37,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -726,17 +727,6 @@ fn microseconds(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
-fn nanoseconds(duration: Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
-}
-
-fn unix_time_ns() -> Option<u64> {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => Some(nanoseconds(duration)),
-        Err(_before_epoch) => None,
-    }
-}
-
 fn byte_count(bytes: usize) -> u64 {
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
@@ -828,33 +818,36 @@ impl TransportTelemetryRecorder {
 }
 
 struct RawSinkReceiptIssuer {
-    monotonic_origin: Instant,
-    unix_ns_at_origin: Option<u64>,
+    clock: HostClock,
     last_monotonic_ns: AtomicU64,
 }
 
 impl RawSinkReceiptIssuer {
     fn capture() -> Self {
-        Self::capture_at(Instant::now(), unix_time_ns())
+        Self::from_clock(*host_clock())
     }
 
+    #[cfg(test)]
     fn capture_at(monotonic_origin: Instant, unix_ns_at_origin: Option<u64>) -> Self {
+        Self::from_clock(HostClock::capture_at(monotonic_origin, unix_ns_at_origin))
+    }
+
+    fn from_clock(clock: HostClock) -> Self {
         Self {
-            monotonic_origin,
-            unix_ns_at_origin: unix_ns_at_origin.filter(|nanoseconds| *nanoseconds != 0),
+            clock,
             last_monotonic_ns: AtomicU64::new(0),
         }
     }
 
     fn receipt_at(&self, received_at: Instant) -> Option<NativeRawBlockReceipt> {
-        let unix_ns_at_origin = self.unix_ns_at_origin?;
-        let derived_ns = nanoseconds(received_at.saturating_duration_since(self.monotonic_origin));
+        let derived_ns = self.clock.monotonic_ns_at(received_at);
         let previous_ns = self
             .last_monotonic_ns
             .fetch_max(derived_ns, AtomicOrdering::Relaxed);
         let monotonic_ns = derived_ns.max(previous_ns);
+        let unix_ns = self.clock.wall_unix_ns_for_monotonic(monotonic_ns)?;
         Some(NativeRawBlockReceipt {
-            unix_ns: unix_ns_at_origin.saturating_add(monotonic_ns),
+            unix_ns,
             monotonic_ns,
         })
     }

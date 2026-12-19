@@ -1,7 +1,8 @@
 use mcap::{read::ChunkReader, records::Record};
 
 use crate::{
-    FRAME_TOPIC, NativeReplayError, NativeReplayResult, PIEZO_TOPIC, RATE_TOPIC, SensorGeometry,
+    CLOCK_ANCHOR_TOPIC, FRAME_TOPIC, NativeReplayError, NativeReplayResult, PIEZO_TOPIC,
+    RATE_TOPIC, SensorGeometry,
     payload::{
         decode_event_payload, decode_trigger_payload, validate_frame_payload, validate_rate_payload,
     },
@@ -170,11 +171,22 @@ fn probe_chunk(
                         RATE_TOPIC => validate_rate_payload(&data)?,
                         FRAME_TOPIC => validate_frame_payload(&data, geometry)?,
                         PIEZO_TOPIC => {
-                            native_stream_types::decode_piezo_batch(&data).map_err(|error| {
-                                NativeReplayError::InvalidSource(format!(
-                                    "chunk {ordinal} piezo payload is invalid: {error}"
-                                ))
+                            native_stream_types::decode_piezo_batch(&data).map_err(|source| {
+                                NativeReplayError::PiezoPayload {
+                                    location: "chunk",
+                                    chunk_ordinal: Some(ordinal),
+                                    source,
+                                }
                             })?;
+                        }
+                        CLOCK_ANCHOR_TOPIC => {
+                            native_stream_types::clock::ClockAnchor::decode(&data).map_err(
+                                |source| NativeReplayError::ClockAnchorPayload {
+                                    location: "chunk",
+                                    chunk_ordinal: Some(ordinal),
+                                    source,
+                                },
+                            )?;
                         }
                         other => {
                             return Err(NativeReplayError::InvalidSource(format!(

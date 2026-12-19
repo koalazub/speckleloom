@@ -2,7 +2,7 @@ use std::{
     fmt::{Display, Formatter},
     io::{self, Read, Write},
     sync::{
-        Arc, OnceLock,
+        Arc,
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
@@ -15,6 +15,7 @@ use native_acquisition::{
     MonoTime, PiezoCoreError, PiezoMachine, PiezoStepOutput, PiezoTransitionError,
     ReaderClock as CoreReaderClock,
 };
+use native_stream_types::clock::host_monotonic_ns;
 use native_stream_types::{PiezoBatch, PiezoSample};
 
 #[cfg(test)]
@@ -238,12 +239,6 @@ impl std::error::Error for PiezoReaderError {
             Self::BatchDelivery { source, .. } => Some(source),
         }
     }
-}
-
-fn host_monotonic_ns() -> u64 {
-    static ANCHOR: OnceLock<Instant> = OnceLock::new();
-    let started = ANCHOR.get_or_init(Instant::now);
-    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn fail(control: &PiezoControl, error: PiezoReaderError) -> Result<(), PiezoReaderError> {

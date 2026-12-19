@@ -1,13 +1,5 @@
 pub(crate) use app_service_core::VoiceIntent;
 
-use crate::agent_bridge::BridgeCommand;
-
-impl From<app_service_core::ServiceCommand> for BridgeCommand {
-    fn from(command: app_service_core::ServiceCommand) -> Self {
-        Self::from_core(command)
-    }
-}
-
 #[cfg(test)]
 pub(super) fn normalize_transcript(transcript: &str) -> String {
     app_service_core::normalize_transcript(transcript)
@@ -20,7 +12,7 @@ pub(super) fn bounded_display_transcript(transcript: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_bridge::BridgeCommand;
+    use crate::rune_app::bridge::AgentCommand;
 
     #[test]
     fn tool_name_mapping_for_every_variant() {
@@ -40,19 +32,19 @@ mod tests {
     #[test]
     fn intent_maps_to_every_bridge_command_variant() {
         let expected = [
-            (VoiceIntent::StartRecording, BridgeCommand::StartRecording),
-            (VoiceIntent::StopRecording, BridgeCommand::StopRecording),
-            (VoiceIntent::PausePreview, BridgeCommand::PausePreview),
-            (VoiceIntent::ResumePreview, BridgeCommand::ResumePreview),
+            (VoiceIntent::StartRecording, AgentCommand::StartRecording),
+            (VoiceIntent::StopRecording, AgentCommand::StopRecording),
+            (VoiceIntent::PausePreview, AgentCommand::PausePreview),
+            (VoiceIntent::ResumePreview, AgentCommand::ResumePreview),
             (
                 VoiceIntent::StartRerunStream,
-                BridgeCommand::StartRerunStream,
+                AgentCommand::StartRerunStream,
             ),
-            (VoiceIntent::StopRerunStream, BridgeCommand::StopRerunStream),
+            (VoiceIntent::StopRerunStream, AgentCommand::StopRerunStream),
         ];
         for (intent, command) in expected {
             assert_eq!(
-                BridgeCommand::from_core(intent.bridge_command()),
+                AgentCommand::from_core(intent.bridge_command()),
                 command,
                 "{intent:?}"
             );
@@ -204,9 +196,7 @@ mod tests {
             let phrase = intent.tool_name().replace('_', " ");
             assert_eq!(VoiceIntent::from_transcript(&phrase), Some(intent));
             assert_eq!(
-                app_service_core::ServiceCommand::from(BridgeCommand::from_core(
-                    intent.bridge_command()
-                )),
+                AgentCommand::from_core(intent.bridge_command()).to_core(),
                 intent.bridge_command()
             );
         }

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use native_stream_types::{NativeEvent, NativeTrigger};
+use native_stream_types::clock::ClockAnchorSummary;
+use native_stream_types::{NativeEvent, NativeTrigger, PiezoSample};
 
 use super::super::provenance::StoredProvenance;
 use super::completion::RecordingCompletion;
@@ -28,9 +29,46 @@ impl TimeStats {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PiezoStats {
+    pub(crate) count: u64,
+    pub(crate) first_device_us: Option<u64>,
+    pub(crate) last_device_us: Option<u64>,
+    pub(crate) first_host_mono_ns: Option<u64>,
+    pub(crate) last_host_mono_ns: Option<u64>,
+}
+
+impl PiezoStats {
+    pub(crate) fn add(&mut self, sample: PiezoSample) -> Result<(), String> {
+        if self
+            .last_device_us
+            .is_some_and(|previous| sample.device_us < previous)
+        {
+            return Err("piezo device timestamps regress within or across MCAP messages".into());
+        }
+        if self
+            .last_host_mono_ns
+            .is_some_and(|previous| sample.host_mono_ns < previous)
+        {
+            return Err("piezo host timestamps regress within or across MCAP messages".into());
+        }
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| "piezo sample count exceeds uint64".to_string())?;
+        self.first_device_us.get_or_insert(sample.device_us);
+        self.last_device_us = Some(sample.device_us);
+        self.first_host_mono_ns.get_or_insert(sample.host_mono_ns);
+        self.last_host_mono_ns = Some(sample.host_mono_ns);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RecordingStats {
     pub(crate) events: TimeStats,
     pub(crate) triggers: TimeStats,
+    pub(crate) piezo: PiezoStats,
+    pub(crate) clock_anchors: ClockAnchorSummary,
     pub(crate) schemas: u64,
     pub(crate) channels: u64,
     pub(crate) geometry: Option<DeviceGeometry>,

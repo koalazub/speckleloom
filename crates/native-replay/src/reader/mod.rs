@@ -14,7 +14,10 @@ use crate::{
     source::SourceFile,
 };
 
-pub use piezo::{read_piezo_samples, read_piezo_samples_with_options};
+pub use piezo::{
+    PiezoReplayTimeline, read_piezo_samples, read_piezo_samples_with_options, read_piezo_timeline,
+    read_piezo_timeline_with_options,
+};
 
 pub(super) struct ActiveChunk {
     pub(super) events: Vec<NativeEvent>,

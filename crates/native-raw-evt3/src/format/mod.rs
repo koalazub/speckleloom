@@ -13,9 +13,10 @@ pub use manifest::ManifestFieldError;
 pub(crate) use types::is_valid_attachment_name;
 pub use types::{
     AttachmentKind, CompletionMarker, ContainerHeader, ContainerVersion, Evt3Encoding,
-    Evt3InitialState, Evt3TimestampStateError, GeometryErrorContext, InitialStateError,
-    ManifestEntry, RawEvt3Attachment, RawEvt3Spec, SensorClockStartMicros, SensorGeometry,
-    SourceIdentity, SourceKind, SourceModel, TextContext, validate_evt3_timestamp_state,
+    Evt3InitialState, Evt3TimestampStateError, GeometryErrorContext, HostClockContract,
+    InitialStateError, ManifestEntry, RawEvt3Attachment, RawEvt3Spec, SensorClockStartMicros,
+    SensorGeometry, SourceIdentity, SourceKind, SourceModel, TextContext,
+    validate_evt3_timestamp_state,
 };
 
 pub const CONTAINER_VERSION: u16 = ContainerVersion::CURRENT.code();
@@ -83,6 +84,7 @@ pub(crate) const MANIFEST_PROVENANCE_WRITER: &str = "provenance.writer";
 pub(crate) const MANIFEST_PROVENANCE_CREATED: &str = "provenance.created_unix_ns";
 pub(crate) const MANIFEST_PROVENANCE_SESSION: &str = "provenance.session_id";
 pub(crate) const MANIFEST_PROVENANCE_HOST_TIME: &str = "provenance.host_receipt_time";
+pub(crate) const MANIFEST_PROVENANCE_HOST_CLOCK: &str = "provenance.host_clock_contract";
 pub(crate) const MANIFEST_PROVENANCE_BLOCK_LAYOUT: &str = "provenance.block_layout";
 pub(crate) const MANIFEST_PROVENANCE_COMPLETION: &str = "provenance.completion";
 pub(crate) const MANIFEST_PROVENANCE_ATTACHMENTS: &str = "provenance.attachments";

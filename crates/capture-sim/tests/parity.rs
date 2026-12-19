@@ -274,6 +274,10 @@ fn mcap_simulated_container_semantics_match_production_native_recorder_with_non_
         (McapChannel::Rates, mcap_contract::RATE_CHANNEL),
         (McapChannel::Frames, mcap_contract::FRAME_CHANNEL),
         (McapChannel::Piezo, mcap_contract::PIEZO_CHANNEL),
+        (
+            McapChannel::ClockAnchors,
+            mcap_contract::CLOCK_ANCHOR_CHANNEL,
+        ),
     ];
     assert_eq!(contract.len(), McapChannel::ALL.len());
     for (channel, production) in contract {

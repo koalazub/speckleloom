@@ -28,10 +28,15 @@ use std::{
 use flatbuffers::FlatBufferBuilder;
 use mcap::records::{MessageHeader, Metadata};
 use mcap::{Attachment, Compression, WriteOptions, Writer as McapWriter};
+use native_stream_types::clock::{
+    CLOCK_ANCHOR_BYTES, CLOCK_ANCHOR_INTERVAL_NS, ClockAnchor, ClockAnchorError, ClockAnchorMethod,
+    ClockAnchorSampler, ClockAnchorSequenceError, ClockDomain, host_clock, host_monotonic_ns_at,
+    host_wall_unix_ns_at, host_wall_unix_ns_for_monotonic,
+};
 use native_stream_types::mcap_contract::{
-    ChannelSpec, EVENT_CHANNEL, EVENT_HEADER_BYTES, EVENT_RECORD_BYTES, FRAME_CHANNEL,
-    MESSAGE_ENCODING, PIEZO_CHANNEL, PIEZO_HEADER_BYTES, PIEZO_RECORD_BYTES, RATE_CHANNEL,
-    RATE_RECORD_BYTES, TRIGGER_CHANNEL, TRIGGER_RECORD_BYTES,
+    CLOCK_ANCHOR_CHANNEL, ChannelSpec, EVENT_CHANNEL, EVENT_HEADER_BYTES, EVENT_RECORD_BYTES,
+    FRAME_CHANNEL, MESSAGE_ENCODING, PIEZO_CHANNEL, PIEZO_HEADER_BYTES, PIEZO_RECORD_BYTES,
+    RATE_CHANNEL, RATE_RECORD_BYTES, TRIGGER_CHANNEL, TRIGGER_RECORD_BYTES,
 };
 use native_stream_types::recording_context::{
     CONTEXT_METADATA_NAME, ContextQuantity, ContextValue, RecordingContext, RecordingIntent,
@@ -41,7 +46,7 @@ use native_stream_types::recording_provenance::{
 };
 use native_stream_types::{
     MAX_NATIVE_BATCH_EVENTS, MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeEvent, NativeTrigger,
-    PiezoBatch, SensorGeometry, encode_piezo_batch,
+    PiezoBatch, PiezoSample, SensorGeometry, encode_piezo_batch,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -706,6 +711,16 @@ pub enum NativeRecordingWriterError {
     PiezoDeviceTimestampsRegress,
     #[error("piezo host timestamps regress within or across native batches")]
     PiezoHostTimestampsRegress,
+    #[error("clock anchor sequence failed: {source}")]
+    ClockAnchorSequence {
+        #[source]
+        source: ClockAnchorSequenceError,
+    },
+    #[error("clock anchor encoding failed: {source}")]
+    ClockAnchorEncode {
+        #[source]
+        source: ClockAnchorError,
+    },
     #[error("event fragment boundary is unavailable")]
     EventFragmentUnavailable,
     #[error("event fragment range is invalid")]
@@ -1209,10 +1224,11 @@ impl WriterIndexBudget {
     fn new(chunk_size_bytes: u64) -> Self {
         Self {
             chunk_size_bytes: chunk_size_bytes as usize,
-            message_count: 1,
+            message_count: 3,
             serialized_message_bytes: MCAP_MESSAGE_HEADER_BYTES
                 + RATE_HEADER_BYTES
-                + RATE_RECORD_BYTES,
+                + RATE_RECORD_BYTES
+                + 2 * (MCAP_MESSAGE_HEADER_BYTES + CLOCK_ANCHOR_BYTES),
         }
     }
 
@@ -1239,11 +1255,13 @@ impl WriterIndexBudget {
         );
         let rate_rows = event_bins.saturating_add(trigger_bins).saturating_add(1);
         let rate_messages = rate_rows.div_ceil(rates::MAX_ROWS);
+        let anchor_messages = 1usize;
         self.message_count = self
             .message_count
             .saturating_add(event_messages)
             .saturating_add(trigger_messages)
-            .saturating_add(rate_messages);
+            .saturating_add(rate_messages)
+            .saturating_add(anchor_messages);
         self.serialized_message_bytes = self
             .serialized_message_bytes
             .saturating_add(batch.events.len().saturating_mul(EVENT_RECORD_BYTES))
@@ -1257,17 +1275,27 @@ impl WriterIndexBudget {
             .saturating_add(rate_rows.saturating_mul(RATE_RECORD_BYTES))
             .saturating_add(
                 rate_messages.saturating_mul(RATE_HEADER_BYTES + MCAP_MESSAGE_HEADER_BYTES),
+            )
+            .saturating_add(
+                anchor_messages.saturating_mul(MCAP_MESSAGE_HEADER_BYTES + CLOCK_ANCHOR_BYTES),
             );
         self
     }
 
     fn with_piezo(mut self, batch: &PiezoBatch) -> Self {
-        self.message_count = self.message_count.saturating_add(1);
+        let anchor_messages = piezo_anchor_upper_bound(batch);
+        self.message_count = self
+            .message_count
+            .saturating_add(1)
+            .saturating_add(anchor_messages);
         self.serialized_message_bytes = self
             .serialized_message_bytes
             .saturating_add(PIEZO_HEADER_BYTES)
             .saturating_add(batch.samples.len().saturating_mul(PIEZO_RECORD_BYTES))
-            .saturating_add(MCAP_MESSAGE_HEADER_BYTES + 8);
+            .saturating_add(MCAP_MESSAGE_HEADER_BYTES + 8)
+            .saturating_add(
+                anchor_messages.saturating_mul(MCAP_MESSAGE_HEADER_BYTES + CLOCK_ANCHOR_BYTES),
+            );
         self
     }
 
@@ -1299,6 +1327,20 @@ fn rate_bin_upper_bound(count: usize, first_us: Option<u64>, last_us: Option<u64
         }
         None => 0,
     }
+}
+
+fn piezo_anchor_upper_bound(batch: &PiezoBatch) -> usize {
+    let Some(first) = batch.samples.first() else {
+        return 0;
+    };
+    let Some(last) = batch.samples.last() else {
+        return 0;
+    };
+    let interval = CLOCK_ANCHOR_INTERVAL_NS.max(1);
+    let span_intervals = last.host_mono_ns.saturating_sub(first.host_mono_ns) / interval;
+    let upper = span_intervals.saturating_add(1);
+    let upper = usize::try_from(upper).unwrap_or(usize::MAX);
+    upper.min(batch.samples.len())
 }
 
 fn combine_cleanup_failures(
@@ -1494,6 +1536,7 @@ impl NativeRecorder {
         if chunk_size_bytes == 0 || chunk_size_bytes > CHUNK_SIZE_BYTES {
             return Err(NativeRecordingError::ChunkSize);
         }
+        let _ = host_clock();
         let index_budget = WriterIndexBudget::new(chunk_size_bytes);
         let geometry = validate_device(device)?;
         let validated_configuration = ValidatedRecordingConfiguration::from_public(configuration)?;
@@ -1814,15 +1857,17 @@ pub enum RecordingTopic {
     Rates,
     Frames,
     Piezo,
+    ClockAnchors,
 }
 
 impl RecordingTopic {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Events,
         Self::Triggers,
         Self::Rates,
         Self::Frames,
         Self::Piezo,
+        Self::ClockAnchors,
     ];
 
     pub fn topic(&self) -> &'static str {
@@ -1851,6 +1896,7 @@ impl RecordingTopic {
             Self::Rates => RATE_CHANNEL,
             Self::Frames => FRAME_CHANNEL,
             Self::Piezo => PIEZO_CHANNEL,
+            Self::ClockAnchors => CLOCK_ANCHOR_CHANNEL,
         }
     }
 }
@@ -2000,6 +2046,7 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
     let mut last_trigger_timestamp = None;
     let mut last_piezo_device_us = None;
     let mut last_piezo_host_mono_ns = None;
+    let mut clock_anchors = ClockAnchorSampler::default();
     let mut worker_data_error: Option<Arc<NativeRecordingWriterError>> = None;
     let mut last_progress = Instant::now();
     while let Some(queued) = next_item(&shared) {
@@ -2036,6 +2083,15 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
                                     &mut sequence,
                                 )
                             })
+                        })
+                        .and_then(|()| {
+                            observe_clock_anchor(
+                                &mut clock_anchors,
+                                &mut writer,
+                                &channels,
+                                camera_batch_clock_anchor(&batch),
+                                &mut sequence,
+                            )
                         });
                         if result.is_ok() {
                             if let Some(event) = batch.events.last() {
@@ -2052,16 +2108,27 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
                 match validate_piezo_batch(&batch, last_piezo_device_us, last_piezo_host_mono_ns) {
                     Err(error) => validation_error = Some(error),
                     Ok(()) => {
-                        result = channels.id(RecordingTopic::Piezo).and_then(|channel_id| {
-                            write_piezo(
-                                &mut writer,
-                                channel_id,
-                                &batch,
-                                &mut scratch,
-                                &mut sequence,
-                                &shared,
-                            )
-                        });
+                        result = channels
+                            .id(RecordingTopic::Piezo)
+                            .and_then(|channel_id| {
+                                write_piezo(
+                                    &mut writer,
+                                    channel_id,
+                                    &batch,
+                                    &mut scratch,
+                                    &mut sequence,
+                                    &shared,
+                                )
+                            })
+                            .and_then(|()| {
+                                write_piezo_clock_anchors(
+                                    &mut clock_anchors,
+                                    &mut writer,
+                                    &channels,
+                                    &batch,
+                                    &mut sequence,
+                                )
+                            });
                         if result.is_ok()
                             && let Some(sample) = batch.samples.last()
                         {
@@ -2124,6 +2191,9 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
                 payload,
                 &mut sequence,
             )
+        })
+        .and_then(|()| {
+            write_final_clock_anchors(&mut writer, &channels, &mut clock_anchors, &mut sequence)
         })
         .and_then(|()| {
             write_final_records(
@@ -2951,6 +3021,90 @@ fn write_piezo(
     Ok(())
 }
 
+fn camera_batch_clock_anchor(batch: &NativeBatch) -> ClockAnchor {
+    ClockAnchor {
+        source_domain: ClockDomain::CameraSensorUs,
+        method: ClockAnchorMethod::CameraBatchReceipt,
+        source_us: batch.sensor_clock_us,
+        host_monotonic_ns: host_monotonic_ns_at(batch.received_at),
+        host_wall_unix_ns: host_wall_unix_ns_at(batch.received_at),
+    }
+}
+
+fn piezo_sample_clock_anchor(sample: PiezoSample) -> ClockAnchor {
+    ClockAnchor {
+        source_domain: ClockDomain::PiezoDeviceUs,
+        method: ClockAnchorMethod::PiezoSamplePair,
+        source_us: sample.device_us,
+        host_monotonic_ns: sample.host_mono_ns,
+        host_wall_unix_ns: host_wall_unix_ns_for_monotonic(sample.host_mono_ns),
+    }
+}
+
+fn observe_clock_anchor(
+    sampler: &mut ClockAnchorSampler,
+    writer: &mut McapWriter<RecordingFile>,
+    channels: &ChannelIds,
+    anchor: ClockAnchor,
+    sequence: &mut u32,
+) -> Result<(), NativeRecordingWriterError> {
+    let Some(anchor) = sampler
+        .observe(anchor)
+        .map_err(|source| NativeRecordingWriterError::ClockAnchorSequence { source })?
+    else {
+        return Ok(());
+    };
+    write_clock_anchor(writer, channels, anchor, sequence)
+}
+
+fn write_clock_anchor(
+    writer: &mut McapWriter<RecordingFile>,
+    channels: &ChannelIds,
+    anchor: ClockAnchor,
+    sequence: &mut u32,
+) -> Result<(), NativeRecordingWriterError> {
+    let encoded = anchor
+        .encode()
+        .map_err(|source| NativeRecordingWriterError::ClockAnchorEncode { source })?;
+    write_message(
+        writer,
+        channels.id(RecordingTopic::ClockAnchors)?,
+        &encoded,
+        sequence,
+    )
+}
+
+fn write_piezo_clock_anchors(
+    sampler: &mut ClockAnchorSampler,
+    writer: &mut McapWriter<RecordingFile>,
+    channels: &ChannelIds,
+    batch: &PiezoBatch,
+    sequence: &mut u32,
+) -> Result<(), NativeRecordingWriterError> {
+    for sample in &batch.samples {
+        observe_clock_anchor(
+            sampler,
+            writer,
+            channels,
+            piezo_sample_clock_anchor(*sample),
+            sequence,
+        )?;
+    }
+    Ok(())
+}
+
+fn write_final_clock_anchors(
+    writer: &mut McapWriter<RecordingFile>,
+    channels: &ChannelIds,
+    sampler: &mut ClockAnchorSampler,
+    sequence: &mut u32,
+) -> Result<(), NativeRecordingWriterError> {
+    for anchor in sampler.finish() {
+        write_clock_anchor(writer, channels, anchor, sequence)?;
+    }
+    Ok(())
+}
+
 fn latch_failure(
     shared: &Arc<SharedRecording>,
     origin: FailureOrigin,
@@ -3316,6 +3470,12 @@ mod tests {
                     assert!((1..=rates::MAX_ROWS).contains(&count));
                     assert_eq!(payload.len(), 8 + count * rates::ROW_BYTES);
                 }
+                Some(RecordingTopic::ClockAnchors) => {
+                    let anchor = native_stream_types::clock::ClockAnchor::decode(payload)?;
+                    let encoded = anchor.encode()?;
+                    let encoded: &[u8] = &encoded;
+                    assert_eq!(encoded, payload);
+                }
                 Some(other) => {
                     return Err(test_error(format!(
                         "unexpected native recording channel {}",
@@ -3357,6 +3517,88 @@ mod tests {
             .map(|topic| topic.topic())
             .collect();
         assert_eq!(distinct_topics.len(), RecordingTopic::ALL.len());
+        Ok(())
+    }
+
+    #[test]
+    fn recording_emits_sampled_clock_anchors_for_camera_and_piezo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use native_stream_types::clock::{ClockAlignment, ClockAlignmentStatus};
+
+        let fixture = RecordingFixture::new()?;
+        let mut recorder = fixture.start()?;
+        let origin = Instant::now();
+        recorder.submit(Arc::new(NativeBatch {
+            events: vec![event(0)],
+            triggers: Vec::new(),
+            sensor_clock_us: 1_000_000,
+            received_at: origin,
+            health: None,
+        }))?;
+        recorder.submit(Arc::new(NativeBatch {
+            events: vec![event(1)],
+            triggers: Vec::new(),
+            sensor_clock_us: 2_000_000,
+            received_at: origin + Duration::from_millis(5),
+            health: None,
+        }))?;
+        recorder.submit_piezo(Arc::new(PiezoBatch {
+            samples: vec![
+                PiezoSample {
+                    device_us: 500,
+                    raw: 100,
+                    host_mono_ns: 7_000_000_000,
+                },
+                PiezoSample {
+                    device_us: 600,
+                    raw: 101,
+                    host_mono_ns: 7_000_010_000,
+                },
+            ],
+        }))?;
+        let receipt = recorder.finish()?;
+        assert_eq!(receipt.events_written, 2);
+        assert_eq!(receipt.piezo_samples_written, 2);
+        let data = fs::read(fixture.0.join("synthetic-burst.mcap"))?;
+        let mut anchors = Vec::new();
+        for message in mcap::MessageStream::new(&data)? {
+            let message = message?;
+            if RecordingTopic::from_topic(&message.channel.topic)
+                == Some(RecordingTopic::ClockAnchors)
+            {
+                anchors.push(ClockAnchor::decode(message.data.as_ref())?);
+            }
+        }
+        assert_eq!(anchors.len(), 4);
+        let camera: Vec<_> = anchors
+            .iter()
+            .copied()
+            .filter(|anchor| anchor.source_domain == ClockDomain::CameraSensorUs)
+            .collect();
+        let piezo: Vec<_> = anchors
+            .iter()
+            .copied()
+            .filter(|anchor| anchor.source_domain == ClockDomain::PiezoDeviceUs)
+            .collect();
+        assert_eq!(camera.len(), 2);
+        assert_eq!(piezo.len(), 2);
+        assert_eq!(camera[0].method, ClockAnchorMethod::CameraBatchReceipt);
+        assert_eq!(camera[0].source_us, 1_000_000);
+        assert_eq!(camera[1].source_us, 2_000_000);
+        assert!(camera[0].host_monotonic_ns < camera[1].host_monotonic_ns);
+        assert!(camera[0].host_wall_unix_ns.is_some());
+        assert_eq!(piezo[0].method, ClockAnchorMethod::PiezoSamplePair);
+        assert_eq!(piezo[0].source_us, 500);
+        assert_eq!(piezo[0].host_monotonic_ns, 7_000_000_000);
+        assert_eq!(piezo[1].source_us, 600);
+        assert_eq!(piezo[1].host_monotonic_ns, 7_000_010_000);
+        let alignment = ClockAlignment::from_anchors(anchors)?;
+        assert_eq!(alignment.summary().camera_count, 2);
+        assert_eq!(alignment.summary().piezo_count, 2);
+        assert_eq!(
+            alignment.summary().alignment_status(),
+            ClockAlignmentStatus::CrossModal
+        );
         Ok(())
     }
 
@@ -4029,16 +4271,22 @@ mod tests {
         let data = fs::read(&path)?;
         let summary = required(mcap::Summary::read(&data)?, "tiny chunk MCAP summary")?;
         let mut rate_messages = 0usize;
+        let mut anchor_messages = 0usize;
         for message in mcap::MessageStream::new(&data)? {
             let message = message?;
-            if RecordingTopic::from_topic(&message.channel.topic) == Some(RecordingTopic::Rates) {
-                rate_messages += 1;
+            match RecordingTopic::from_topic(&message.channel.topic) {
+                Some(RecordingTopic::Rates) => rate_messages += 1,
+                Some(RecordingTopic::ClockAnchors) => {
+                    ClockAnchor::decode(message.data.as_ref())?;
+                    anchor_messages += 1;
+                }
+                _ => {}
             }
         }
         assert!(rate_messages > 0);
         assert_eq!(
             summary.chunk_indexes.len(),
-            1 + 2 * triggers.len() + rate_messages
+            1 + 2 * triggers.len() + rate_messages + anchor_messages
         );
         assert!(
             summary.chunk_indexes.len() * MCAP_CHUNK_INDEX_RESERVE_BYTES
@@ -4105,7 +4353,7 @@ mod tests {
             mcap::Summary::read(&data)?,
             "timestamp fragment MCAP summary",
         )?;
-        assert_eq!(summary.chunk_indexes.len(), 103);
+        assert_eq!(summary.chunk_indexes.len(), 104);
         assert!(summary.chunk_indexes.len() * MCAP_CHUNK_INDEX_RESERVE_BYTES <= reserved);
         for (message, expected_event) in mcap::MessageStream::new(&data)?.zip(&expected) {
             let message = message?;
@@ -4125,7 +4373,7 @@ mod tests {
             );
         }
         let stats = required(summary.stats.as_ref(), "timestamp fragment MCAP statistics")?;
-        assert_eq!(stats.message_count, expected.len() as u64 + 2);
+        assert_eq!(stats.message_count, expected.len() as u64 + 3);
         Ok(())
     }
 

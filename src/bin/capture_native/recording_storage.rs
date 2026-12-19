@@ -18,9 +18,9 @@ use native_acquisition::{
 use native_camera::NativeEvt3State;
 use native_piezo::{PiezoSpoolError, PiezoSpoolWriter};
 use native_raw_evt3::{
-    AttachmentKind, Evt3InitialState, HostReceipt, ManifestEntry, RawEvt3Attachment,
-    RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec, RawEvt3Writer, SensorClockStartMicros,
-    SensorGeometry, SourceIdentity, SourceKind, SourceModel,
+    AttachmentKind, Evt3InitialState, HostClockContract, HostReceipt, ManifestEntry,
+    RawEvt3Attachment, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec, RawEvt3Writer,
+    SensorClockStartMicros, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
 };
 use native_recording::NativeRecorder;
 use native_stream_types::{
@@ -369,6 +369,7 @@ pub(super) fn build_raw_evt3_spec(
     )
     .with_sensor_clock_start(sensor_clock_start)
     .with_evt3_initial_state(evt3_initial_state)
+    .with_host_clock_contract(Some(HostClockContract::SharedProcessHostMonotonicV1))
     .with_manifest_entries(raw_manifest_entries(request.configuration)?)
     .with_attachments(raw_attachments(request.configuration)?);
     Ok((raw_path, spec))

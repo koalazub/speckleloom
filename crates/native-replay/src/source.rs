@@ -9,13 +9,15 @@ use mcap::{
     read::{footer, metadata as read_metadata_record},
     sans_io::{LinearReadEvent, LinearReader as SansIoLinearReader, LinearReaderOptions},
 };
+use native_stream_types::mcap_contract::PIEZO_LEGACY_SCHEMA;
 
 use crate::mapped::SharedMapping;
 use crate::{
-    EVENT_SCHEMA, EVENT_SCHEMA_NAME, EVENT_TOPIC, FRAME_SCHEMA, FRAME_SCHEMA_NAME, FRAME_TOPIC,
-    MESSAGE_ENCODING, NativeReplayError, NativeReplayResult, PIEZO_SCHEMA, PIEZO_SCHEMA_NAME,
-    PIEZO_TOPIC, RATE_SCHEMA, RATE_SCHEMA_NAME, RATE_TOPIC, SensorGeometry, TRIGGER_SCHEMA,
-    TRIGGER_SCHEMA_NAME, TRIGGER_TOPIC,
+    CLOCK_ANCHOR_SCHEMA, CLOCK_ANCHOR_SCHEMA_NAME, CLOCK_ANCHOR_TOPIC, EVENT_SCHEMA,
+    EVENT_SCHEMA_NAME, EVENT_TOPIC, FRAME_SCHEMA, FRAME_SCHEMA_NAME, FRAME_TOPIC, MESSAGE_ENCODING,
+    NativeReplayError, NativeReplayResult, PIEZO_SCHEMA, PIEZO_SCHEMA_NAME, PIEZO_TOPIC,
+    RATE_SCHEMA, RATE_SCHEMA_NAME, RATE_TOPIC, SensorGeometry, TRIGGER_SCHEMA, TRIGGER_SCHEMA_NAME,
+    TRIGGER_TOPIC,
 };
 
 pub const MAX_METADATA_RECORDS: usize = 64;
@@ -241,16 +243,14 @@ pub(crate) fn expected_schema(topic: &str) -> Option<(&'static str, &'static [u8
         RATE_TOPIC => Some((RATE_SCHEMA_NAME, RATE_SCHEMA)),
         FRAME_TOPIC => Some((FRAME_SCHEMA_NAME, FRAME_SCHEMA)),
         PIEZO_TOPIC => Some((PIEZO_SCHEMA_NAME, PIEZO_SCHEMA)),
+        CLOCK_ANCHOR_TOPIC => Some((CLOCK_ANCHOR_SCHEMA_NAME, CLOCK_ANCHOR_SCHEMA)),
         _ => None,
     }
 }
 
-const LEGACY_PIEZO_SCHEMA: &[u8] =
-    b"PZO1:t_start_device_us:u64,host_start_mono_ns:u64,count:u32;dt_us:u32,raw:u16,host_dt_us:u32";
-
 fn accepted_schema_data(name: &str) -> Option<&'static [u8]> {
     match name {
-        PIEZO_SCHEMA_NAME => Some(LEGACY_PIEZO_SCHEMA),
+        PIEZO_SCHEMA_NAME => Some(PIEZO_LEGACY_SCHEMA),
         _ => None,
     }
 }
@@ -291,6 +291,7 @@ fn topic_for_schema(signature: &SchemaSignature) -> Option<(&'static str, &'stat
         RATE_SCHEMA_NAME => Some((RATE_SCHEMA_NAME, RATE_SCHEMA)),
         FRAME_SCHEMA_NAME => Some((FRAME_SCHEMA_NAME, FRAME_SCHEMA)),
         PIEZO_SCHEMA_NAME => Some((PIEZO_SCHEMA_NAME, PIEZO_SCHEMA)),
+        CLOCK_ANCHOR_SCHEMA_NAME => Some((CLOCK_ANCHOR_SCHEMA_NAME, CLOCK_ANCHOR_SCHEMA)),
         _ => None,
     }
 }

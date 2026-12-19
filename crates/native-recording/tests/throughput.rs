@@ -348,6 +348,13 @@ fn readback(
                                 actual_rates.push((center, values));
                             }
                         }
+                        "/clock/anchors" => {
+                            native_stream_types::clock::ClockAnchor::decode(data).map_err(
+                                |error| {
+                                    invalid_data(format!("invalid clock anchor payload: {error}"))
+                                },
+                            )?;
+                        }
                         topic => {
                             return Err(invalid_data(format!(
                                 "unexpected native sensor topic {topic}"

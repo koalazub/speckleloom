@@ -10,6 +10,8 @@ use mcap::{
     records::Record,
     sans_io::{LinearReadEvent, LinearReader, LinearReaderOptions},
 };
+use native_stream_types::clock::{ClockAnchor, ClockAnchorTracker};
+use native_stream_types::decode_piezo_batch;
 use native_stream_types::recording_context::CONTEXT_METADATA_NAME;
 use native_stream_types::recording_provenance::{
     BENCH_METADATA_NAME, RECORDING_CONFIGURATION_METADATA_NAME,
@@ -22,7 +24,7 @@ use crate::provenance;
 
 use super::attachment::decode_device_geometry;
 use super::completion::{CompletionAttachment, RecordingCompletion};
-use super::decode::{decode_sensor_batch, register_topic, validate_schema};
+use super::decode::{decode_sensor_batch, register_topic, validate_piezo_schema, validate_schema};
 use super::model::{
     ChannelInfo, ChecksumStatus, DeviceGeometry, McapPhase, RecordingStats, ScanContext,
     ScanResult, SchemaInfo, SensorRecord,
@@ -31,14 +33,34 @@ use super::recording_provenance::{
     ProvenanceAttachment, provenance_attachment, validate_recording_provenance,
 };
 use super::{
-    EVENT_SCHEMA_DATA, EVENT_SCHEMA_NAME, MAX_CHANNELS, MAX_DEFINITION_BYTES,
-    MAX_MCAP_READ_REQUEST_BYTES, MAX_MCAP_RECORD_BYTES, MAX_RECORDING_CONFIGURATION_BYTES,
-    MAX_RECORDING_CONFIGURATION_FIELDS, MAX_RECORDING_CONFIGURATION_TEXT_BYTES, MAX_SCHEMAS,
-    PROGRESS_INTERVAL_BYTES, TRIGGER_SCHEMA_DATA, TRIGGER_SCHEMA_NAME,
+    CLOCK_ANCHOR_SCHEMA_DATA, CLOCK_ANCHOR_SCHEMA_NAME, EVENT_SCHEMA_DATA, EVENT_SCHEMA_NAME,
+    MAX_CHANNELS, MAX_DEFINITION_BYTES, MAX_MCAP_READ_REQUEST_BYTES, MAX_MCAP_RECORD_BYTES,
+    MAX_RECORDING_CONFIGURATION_BYTES, MAX_RECORDING_CONFIGURATION_FIELDS,
+    MAX_RECORDING_CONFIGURATION_TEXT_BYTES, MAX_SCHEMAS, PROGRESS_INTERVAL_BYTES,
+    TRIGGER_SCHEMA_DATA, TRIGGER_SCHEMA_NAME,
 };
 use crate::observation_scan::{
     BatchCache, BatchKind, BatchSummary, ScanVisitor, payload_may_intersect,
 };
+
+#[derive(Debug, thiserror::Error)]
+enum ScanPayloadError {
+    #[error("invalid MCAP /piezo/samples payload: {source}")]
+    PiezoPayload {
+        #[source]
+        source: native_stream_types::PiezoCodecError,
+    },
+    #[error("invalid MCAP /clock/anchors payload: {source}")]
+    ClockAnchorPayload {
+        #[source]
+        source: native_stream_types::clock::ClockAnchorError,
+    },
+    #[error("invalid MCAP /clock/anchors sequence: {source}")]
+    ClockAnchorSequence {
+        #[source]
+        source: native_stream_types::clock::ClockAnchorSequenceError,
+    },
+}
 
 pub(crate) struct McapState {
     phase: McapPhase,
@@ -48,6 +70,8 @@ pub(crate) struct McapState {
     channels: HashMap<u16, ChannelInfo>,
     event_channel: Option<u16>,
     trigger_channel: Option<u16>,
+    piezo_channel: Option<u16>,
+    clock_anchor_channel: Option<u16>,
     device_geometry: Option<DeviceGeometry>,
     device_attachment_crc: Option<ChecksumStatus>,
     data_section_crc: Option<ChecksumStatus>,
@@ -59,6 +83,7 @@ pub(crate) struct McapState {
     sensor_message_seen: bool,
     last_event_us: Option<u64>,
     last_trigger_us: Option<u64>,
+    clock_anchor_tracker: ClockAnchorTracker,
     stats: RecordingStats,
     stored_provenance: provenance::StoredProvenance,
 }
@@ -73,6 +98,8 @@ impl McapState {
             channels: HashMap::new(),
             event_channel: None,
             trigger_channel: None,
+            piezo_channel: None,
+            clock_anchor_channel: None,
             device_geometry: None,
             device_attachment_crc: None,
             data_section_crc: None,
@@ -84,6 +111,7 @@ impl McapState {
             sensor_message_seen: false,
             last_event_us: None,
             last_trigger_us: None,
+            clock_anchor_tracker: ClockAnchorTracker::default(),
             stats: RecordingStats::default(),
             stored_provenance: provenance::StoredProvenance::default(),
         }
@@ -355,6 +383,10 @@ impl McapState {
         match info.topic.as_str() {
             "/events" => register_topic(&mut self.event_channel, id, "/events")?,
             "/triggers" => register_topic(&mut self.trigger_channel, id, "/triggers")?,
+            "/piezo/samples" => register_topic(&mut self.piezo_channel, id, "/piezo/samples")?,
+            "/clock/anchors" => {
+                register_topic(&mut self.clock_anchor_channel, id, "/clock/anchors")?
+            }
             _ => {}
         }
         let mut bytes = info.topic.len().saturating_add(info.message_encoding.len());
@@ -399,6 +431,37 @@ impl McapState {
                 "MCAP channel {} references unknown schema ID {}",
                 channel.topic, channel.schema_id
             ));
+        }
+        if self.piezo_channel == Some(channel_id) {
+            validate_piezo_schema(&channel, &self.schemas)?;
+            let batch = match decode_piezo_batch(data) {
+                Ok(batch) => batch,
+                Err(source) => {
+                    return Err(ScanPayloadError::PiezoPayload { source }.to_string());
+                }
+            };
+            for sample in batch.samples {
+                self.stats.piezo.add(sample)?;
+            }
+            return Ok(());
+        }
+        if self.clock_anchor_channel == Some(channel_id) {
+            validate_schema(
+                &channel,
+                &self.schemas,
+                CLOCK_ANCHOR_SCHEMA_NAME,
+                CLOCK_ANCHOR_SCHEMA_DATA,
+            )?;
+            let anchor = match ClockAnchor::decode(data) {
+                Ok(anchor) => anchor,
+                Err(source) => {
+                    return Err(ScanPayloadError::ClockAnchorPayload { source }.to_string());
+                }
+            };
+            if let Err(source) = self.clock_anchor_tracker.observe(anchor) {
+                return Err(ScanPayloadError::ClockAnchorSequence { source }.to_string());
+            }
+            return Ok(());
         }
         let context = ScanContext {
             geometry: self.device_geometry,
@@ -503,6 +566,12 @@ impl McapState {
                 TRIGGER_SCHEMA_NAME,
                 TRIGGER_SCHEMA_DATA,
             ),
+            (
+                "/clock/anchors",
+                self.clock_anchor_channel,
+                CLOCK_ANCHOR_SCHEMA_NAME,
+                CLOCK_ANCHOR_SCHEMA_DATA,
+            ),
         ] {
             if let Some(id) = id {
                 let channel = self
@@ -512,10 +581,18 @@ impl McapState {
                 validate_schema(channel, &self.schemas, schema_name, schema_data)?;
             }
         }
+        if let Some(id) = self.piezo_channel {
+            let channel = self
+                .channels
+                .get(&id)
+                .ok_or_else(|| format!("MCAP /piezo/samples channel ID {id} disappeared"))?;
+            validate_piezo_schema(channel, &self.schemas)?;
+        }
         let geometry = self.device_geometry.ok_or_else(|| {
             "MCAP is missing the required device.pcapmsg sensor geometry attachment".to_string()
         })?;
         let mut stats = self.stats;
+        stats.clock_anchors = self.clock_anchor_tracker.into_summary();
         stats.recording_completion = RecordingCompletion::validate(
             self.completion_attachment,
             stats.events.count,

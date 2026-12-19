@@ -280,6 +280,7 @@ pub enum McapChannel {
     Rates,
     Frames,
     Piezo,
+    ClockAnchors,
 }
 
 impl McapChannel {
@@ -289,6 +290,7 @@ impl McapChannel {
         Self::Rates,
         Self::Frames,
         Self::Piezo,
+        Self::ClockAnchors,
     ];
 
     pub const fn code(self) -> u8 {
@@ -298,6 +300,7 @@ impl McapChannel {
             Self::Rates => 3,
             Self::Frames => 4,
             Self::Piezo => 5,
+            Self::ClockAnchors => 6,
         }
     }
 
@@ -308,6 +311,7 @@ impl McapChannel {
             3 => Some(Self::Rates),
             4 => Some(Self::Frames),
             5 => Some(Self::Piezo),
+            6 => Some(Self::ClockAnchors),
             _ => None,
         }
     }
@@ -319,6 +323,7 @@ impl McapChannel {
             Self::Rates => "/dsp/rates",
             Self::Frames => "/dsp/frames",
             Self::Piezo => "/piezo/samples",
+            Self::ClockAnchors => "/clock/anchors",
         }
     }
 
@@ -329,6 +334,7 @@ impl McapChannel {
             Self::Rates => "speckle.rates.v1",
             Self::Frames => "speckle.frames.v1",
             Self::Piezo => "speckle.piezo.v1",
+            Self::ClockAnchors => "speckle.clock.v1",
         }
     }
 }

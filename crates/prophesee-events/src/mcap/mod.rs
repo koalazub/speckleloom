@@ -32,11 +32,15 @@ pub(crate) const MAX_COMPLETION_ERROR_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_CHANNELS: usize = u16::MAX as usize;
 pub(crate) const MAX_SCHEMAS: usize = u16::MAX as usize;
 pub(crate) const MAX_ZSTD_WINDOW_BYTES: u64 = 1 << 27;
-use native_stream_types::mcap_contract::{EVENT_CHANNEL, MESSAGE_ENCODING, TRIGGER_CHANNEL};
+use native_stream_types::mcap_contract::{
+    CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, MESSAGE_ENCODING, TRIGGER_CHANNEL,
+};
 pub(crate) const EVENT_SCHEMA_NAME: &str = EVENT_CHANNEL.schema_name;
 pub(crate) const TRIGGER_SCHEMA_NAME: &str = TRIGGER_CHANNEL.schema_name;
+pub(crate) const CLOCK_ANCHOR_SCHEMA_NAME: &str = CLOCK_ANCHOR_CHANNEL.schema_name;
 pub(crate) const EVENT_SCHEMA_DATA: &[u8] = EVENT_CHANNEL.schema;
 pub(crate) const TRIGGER_SCHEMA_DATA: &[u8] = TRIGGER_CHANNEL.schema;
+pub(crate) const CLOCK_ANCHOR_SCHEMA_DATA: &[u8] = CLOCK_ANCHOR_CHANNEL.schema;
 pub(crate) const INCOMPLETE_MARKER: &str = "INCOMPLETE.txt";
 pub(crate) const EVENT_DTYPE: &str = "[('t', '<u8'), ('x', '<u2'), ('y', '<u2'), ('on', '|b1')]";
 pub(crate) const TRIGGER_DTYPE: &str = "[('t', '<u8'), ('ids', '|u1'), ('rising', '|b1')]";

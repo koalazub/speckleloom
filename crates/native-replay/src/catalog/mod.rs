@@ -80,6 +80,7 @@ pub(crate) struct Catalog {
     pub(crate) rate_channel_id: Option<u16>,
     pub(crate) frame_channel_id: Option<u16>,
     pub(crate) piezo_channel_id: Option<u16>,
+    pub(crate) clock_anchor_channel_id: Option<u16>,
     pub(crate) event_count: Option<u64>,
     pub(crate) trigger_count: Option<u64>,
     pub(crate) message_count: Option<u64>,
@@ -118,6 +119,7 @@ pub(crate) struct Signatures {
     pub(crate) rate_channel_id: Option<u16>,
     pub(crate) frame_channel_id: Option<u16>,
     pub(crate) piezo_channel_id: Option<u16>,
+    pub(crate) clock_anchor_channel_id: Option<u16>,
 }
 
 pub(crate) struct FullBuildInput<'a> {
@@ -291,6 +293,7 @@ pub(crate) fn open(source: &SourceFile, options: &ReplayOptions) -> NativeReplay
         rate_channel_id: signatures.rate_channel_id,
         frame_channel_id: signatures.frame_channel_id,
         piezo_channel_id: signatures.piezo_channel_id,
+        clock_anchor_channel_id: signatures.clock_anchor_channel_id,
         event_count: expected_events,
         trigger_count: expected_triggers,
         message_count,
@@ -369,6 +372,11 @@ impl Signatures {
             RATE_TOPIC => set_once(&mut self.rate_channel_id, id, RATE_TOPIC)?,
             FRAME_TOPIC => set_once(&mut self.frame_channel_id, id, FRAME_TOPIC)?,
             PIEZO_TOPIC => set_once(&mut self.piezo_channel_id, id, PIEZO_TOPIC)?,
+            crate::CLOCK_ANCHOR_TOPIC => set_once(
+                &mut self.clock_anchor_channel_id,
+                id,
+                crate::CLOCK_ANCHOR_TOPIC,
+            )?,
             other => {
                 return Err(NativeReplayError::InvalidSource(format!(
                     "MCAP channel topic {other} is not supported"
