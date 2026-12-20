@@ -2,7 +2,9 @@ use std::{path::PathBuf, time::Duration};
 
 use capture_protocol_core::{ReplayLvdtBatch, ReplayLvdtStatus};
 use event_filters::SensorTimeRange;
-use native_stream_types::{LvdtReplaySample, NativeEvent, NativeTrigger, PiezoSample};
+use native_stream_types::{
+    LvdtChannel, LvdtReplaySample, NativeEvent, NativeTrigger, PiezoSample,
+};
 
 use crate::{LvdtReplayTimeline, ReplayStepTargets};
 use crate::replay_protocol::wire;
@@ -32,7 +34,8 @@ use super::{DiagnosticsPriority, DiagnosticsScheduler, WakeCounters};
 const MAX_REPLAY_ACCUMULATION_MS: u32 = 10_000;
 const MAX_PIEZO_BATCH_SAMPLES: usize = 1024;
 const MAX_REPLAY_LVDT_BATCH_SAMPLES: usize = 8_192;
-const REPLAY_LVDT_RESET_LOOKBACK_US: u64 = 2_000_000;
+const MAX_REPLAY_LVDT_RESET_SAMPLES: usize = 32_768;
+const REPLAY_LVDT_RESET_LOOKBACK_US: u64 = 4_000_000;
 
 #[derive(Debug)]
 pub struct ReplayBatch {
@@ -292,6 +295,7 @@ struct PiezoState {
 
 #[derive(Debug)]
 struct LvdtState {
+    channel: Option<LvdtChannel>,
     samples: Vec<LvdtReplaySample>,
     source_sample_count: u64,
     sequence: u64,
@@ -343,6 +347,7 @@ impl ReplayCore {
     pub fn new(init: ReplayCoreInit) -> Result<Self, ReplayError> {
         let filters = FilterState::new(init.width, init.height).map_err(ReplayError::Initial)?;
         let LvdtReplayTimeline {
+            channel: lvdt_channel,
             samples: lvdt_samples,
             source_sample_count: lvdt_source_sample_count,
             ..
@@ -401,6 +406,7 @@ impl ReplayCore {
                 last_frame_us: None,
             },
             lvdt: LvdtState {
+                channel: lvdt_channel,
                 samples: lvdt_samples,
                 source_sample_count: lvdt_source_sample_count,
                 sequence: 0,
@@ -1959,7 +1965,7 @@ impl ReplayCore {
                     .samples
                     .partition_point(|sample| sample.sensor_time_us < lookback_start_us);
                 let start = upper
-                    .saturating_sub(MAX_REPLAY_LVDT_BATCH_SAMPLES)
+                    .saturating_sub(MAX_REPLAY_LVDT_RESET_SAMPLES)
                     .max(window_start);
                 next_index = upper;
                 self.lvdt
@@ -1998,8 +2004,13 @@ impl ReplayCore {
             self.lvdt.last_cursor_us = Some(sensor_clock_us);
             return Ok(());
         };
+        let channel = match status {
+            ReplayLvdtStatus::Absent => None,
+            ReplayLvdtStatus::Unanchored | ReplayLvdtStatus::Aligned => self.lvdt.channel,
+        };
         let packet = capture_protocol_core::encode_replay_lvdt_batch(&ReplayLvdtBatch {
             generation: self.generation,
+            channel,
             sequence: self.lvdt.sequence,
             reset,
             status,

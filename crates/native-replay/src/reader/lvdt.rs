@@ -8,7 +8,7 @@ use mcap::{
 use native_stream_types::clock::{
     ClockAlignment, ClockAnchor, ClockAnchorSummary, ClockAnchorTracker,
 };
-use native_stream_types::{LvdtReplaySample, decode_lvdt_batch};
+use native_stream_types::{LvdtChannel, LvdtReplaySample, decode_lvdt_batch};
 
 use crate::{
     CLOCK_ANCHOR_SCHEMA_NAME, CLOCK_ANCHOR_TOPIC, LVDT_SCHEMA_NAME, LVDT_TOPIC, MAX_CLOCK_ANCHORS,
@@ -19,6 +19,7 @@ use crate::{
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LvdtReplayTimeline {
+    pub channel: Option<LvdtChannel>,
     pub samples: Vec<LvdtReplaySample>,
     pub alignment: ClockAlignment,
     pub source_sample_count: u64,
@@ -64,6 +65,7 @@ pub fn read_lvdt_timeline_with_options(
     let mut last_host_mono_ns = None;
     let mut source_sample_count = 0_u64;
     let mut lvdt_channel_seen = false;
+    let mut lvdt_channel = None;
     while let Some(event) = reader.next_event() {
         match event? {
             LinearReadEvent::ReadRequest(hint) => {
@@ -147,6 +149,18 @@ pub fn read_lvdt_timeline_with_options(
                                     source,
                                 }
                             })?;
+                            if !decoded.samples.is_empty() {
+                                match lvdt_channel {
+                                    Some(first) if first != decoded.channel => {
+                                        return Err(NativeReplayError::LvdtChannelMismatch {
+                                            first,
+                                            received: decoded.channel,
+                                        });
+                                    }
+                                    Some(_) => {}
+                                    None => lvdt_channel = Some(decoded.channel),
+                                }
+                            }
                             for sample in decoded.samples {
                                 if last_host_mono_ns
                                     .is_some_and(|last| sample.host_mono_ns < last)
@@ -213,7 +227,13 @@ pub fn read_lvdt_timeline_with_options(
             voltage_v: sample.voltage_v,
         });
     }
+    let channel = if source_sample_count > 0 {
+        lvdt_channel
+    } else {
+        None
+    };
     Ok(LvdtReplayTimeline {
+        channel,
         samples: aligned_samples,
         alignment,
         source_sample_count,
@@ -267,9 +287,12 @@ mod tests {
         }
     }
 
-    fn lvdt_batch(samples: &[(u64, f64)]) -> Result<Vec<u8>, LvdtCodecError> {
+    fn lvdt_batch_on(
+        channel: LvdtChannel,
+        samples: &[(u64, f64)],
+    ) -> Result<Vec<u8>, LvdtCodecError> {
         encode_lvdt_batch(&LvdtBatch {
-            channel: LvdtChannel::Three,
+            channel,
             samples: samples
                 .iter()
                 .map(|&(host_mono_ns, voltage_v)| LvdtSample {
@@ -278,6 +301,10 @@ mod tests {
                 })
                 .collect(),
         })
+    }
+
+    fn lvdt_batch(samples: &[(u64, f64)]) -> Result<Vec<u8>, LvdtCodecError> {
+        lvdt_batch_on(LvdtChannel::Three, samples)
     }
 
     fn write_lvdt_recording(
@@ -365,6 +392,7 @@ mod tests {
         ];
         write_valid_lvdt_recording(&path, &anchors, &payloads)?;
         let timeline = read_lvdt_timeline(&path)?;
+        assert_eq!(timeline.channel, Some(LvdtChannel::Three));
         assert_eq!(timeline.source_sample_count, 3);
         assert_eq!(timeline.unanchored_sample_count, 0);
         assert_eq!(timeline.samples.len(), 3);
@@ -410,10 +438,26 @@ mod tests {
             },
         )?;
         let timeline = read_lvdt_timeline(&path)?;
+        assert_eq!(timeline.channel, None);
         assert!(timeline.samples.is_empty());
         assert_eq!(timeline.source_sample_count, 0);
         assert_eq!(timeline.unanchored_sample_count, 0);
         assert_eq!(timeline.alignment, ClockAlignment::default());
+        Ok(())
+    }
+
+    #[test]
+    fn lvdt_timeline_empty_batches_report_no_channel() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("empty-lvdt.mcap");
+        let payloads = [lvdt_batch_on(LvdtChannel::Two, &[])?];
+        write_valid_lvdt_recording(&path, &[], &payloads)?;
+        let timeline = read_lvdt_timeline(&path)?;
+        assert_eq!(timeline.channel, None);
+        assert!(timeline.samples.is_empty());
+        assert_eq!(timeline.source_sample_count, 0);
+        assert_eq!(timeline.unanchored_sample_count, 0);
         Ok(())
     }
 
@@ -425,6 +469,7 @@ mod tests {
         let payloads = [lvdt_batch(&[(100_000_000, 0.25), (150_000_000, 0.75)])?];
         write_valid_lvdt_recording(&path, &[], &payloads)?;
         let timeline = read_lvdt_timeline(&path)?;
+        assert_eq!(timeline.channel, Some(LvdtChannel::Three));
         assert!(timeline.samples.is_empty());
         assert_eq!(timeline.source_sample_count, 2);
         assert_eq!(timeline.unanchored_sample_count, 2);
@@ -514,6 +559,32 @@ mod tests {
             &error,
             NativeReplayError::InvalidSource(message) if message.contains("regress across batches")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn lvdt_timeline_rejects_mixed_channels() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("mixed-lvdt-channels.mcap");
+        let payloads = [
+            lvdt_batch_on(LvdtChannel::One, &[(100_000_000, 0.5)])?,
+            lvdt_batch_on(LvdtChannel::Three, &[(200_000_000, 0.75)])?,
+        ];
+        write_valid_lvdt_recording(&path, &[], &payloads)?;
+        let error = match read_lvdt_timeline(&path) {
+            Ok(_) => return Err(std::io::Error::other("mixed LVDT channels must fail").into()),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            &error,
+            NativeReplayError::LvdtChannelMismatch {
+                first: LvdtChannel::One,
+                received: LvdtChannel::Three,
+            }
+        ));
+        assert!(error.to_string().contains("CH3"));
+        assert!(error.to_string().contains("CH1"));
+        assert!(std::error::Error::source(&error).is_none());
         Ok(())
     }
 

@@ -95,6 +95,10 @@ pub enum NativeReplayError {
         chunk_ordinal: Option<usize>,
         source: native_stream_types::LvdtCodecError,
     },
+    LvdtChannelMismatch {
+        first: native_stream_types::LvdtChannel,
+        received: native_stream_types::LvdtChannel,
+    },
     ClockAnchorPayload {
         location: &'static str,
         chunk_ordinal: Option<usize>,
@@ -163,6 +167,14 @@ impl std::fmt::Display for NativeReplayError {
                 write_location(formatter, location, *chunk_ordinal)?;
                 write!(formatter, " LVDT payload is invalid: {source}")
             }
+            Self::LvdtChannelMismatch { first, received } => {
+                write!(
+                    formatter,
+                    "replay LVDT channel {} does not match {} across batches",
+                    received.label(),
+                    first.label()
+                )
+            }
             Self::ClockAnchorPayload {
                 location,
                 chunk_ordinal,
@@ -209,6 +221,7 @@ impl std::error::Error for NativeReplayError {
             | Self::LimitExceeded(_)
             | Self::InvalidOption(_)
             | Self::StatePoisoned { .. }
+            | Self::LvdtChannelMismatch { .. }
             | Self::IndexScanPanicked
             | Self::Cancelled => None,
         }
