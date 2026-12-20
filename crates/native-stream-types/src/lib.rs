@@ -1,6 +1,7 @@
 mod batch;
 pub mod clock;
 mod device;
+mod lvdt;
 mod piezo;
 mod recording;
 
@@ -21,6 +22,10 @@ pub use geometry::{
     RAW_EVT3_SENSOR_BOUNDS, RERUN_PROJECTION_MAX_PIXELS, RERUN_PROJECTION_SENSOR_BOUNDS,
     SensorGeometry, SensorGeometryBounds, SensorGeometryError, SensorMaskError, SensorMaskProfile,
     UINT16_SENSOR_BOUNDS,
+};
+pub use lvdt::{
+    LvdtBatch, LvdtChannel, LvdtCodecError, LvdtReplaySample, LvdtSample, decode_lvdt_batch,
+    encode_lvdt_batch,
 };
 pub use piezo::{
     MonotonicPiezoSamples, PiezoBatch, PiezoCodecError, PiezoSample, decode_piezo_batch,

@@ -5,6 +5,7 @@ mod commands;
 mod diagnostics;
 mod envelope;
 mod hot_pixel;
+mod lvdt;
 mod message;
 mod packets;
 mod piezo;
@@ -80,6 +81,10 @@ pub use envelope::{
 pub use hot_pixel::{
     HotPixelBaselineReport, HotPixelCandidateReport, decode_hot_pixel_baseline_report,
     encode_hot_pixel_baseline_command, encode_hot_pixel_baseline_report,
+};
+pub use lvdt::{
+    MAX_LVDT_BATCH_SAMPLES, MAX_REPLAY_LVDT_BATCH_SAMPLES, ReplayLvdtBatch, ReplayLvdtStatus,
+    decode_lvdt_batch, decode_replay_lvdt_batch, encode_lvdt_batch, encode_replay_lvdt_batch,
 };
 pub use message::{
     CommonMessage, DeviceIdentity, DeviceStatus, FrameData, Source, decode_device_descriptor,

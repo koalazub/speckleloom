@@ -52,6 +52,7 @@ pub enum Message {
     HotPixelBaselineReport(HotPixelBaselineReport),
     Command,
     Piezo(Box<native_stream_types::PiezoBatch>),
+    Lvdt(Box<native_stream_types::LvdtBatch>),
 }
 
 impl From<CommonMessage> for Message {
@@ -88,6 +89,7 @@ impl From<CommonMessage> for Message {
             CommonMessage::ConfigurationState(state) => Self::ConfigurationState(state),
             CommonMessage::Command(_) => Self::Command,
             CommonMessage::Piezo(batch) => Self::Piezo(batch),
+            CommonMessage::Lvdt(batch) => Self::Lvdt(batch),
         }
     }
 }

@@ -17,6 +17,8 @@ pub const TRIGGER_RECORD_BYTES: usize = 10;
 pub const RATE_RECORD_BYTES: usize = 24;
 pub const PIEZO_HEADER_BYTES: usize = 24;
 pub const PIEZO_RECORD_BYTES: usize = 12;
+pub const LVDT_HEADER_BYTES: usize = 12;
+pub const LVDT_RECORD_BYTES: usize = 16;
 
 pub const EVENT_CHANNEL: ChannelSpec = ChannelSpec {
     topic: "/events",
@@ -45,17 +47,23 @@ pub const PIEZO_CHANNEL: ChannelSpec = ChannelSpec {
 };
 pub const PIEZO_LEGACY_SCHEMA: &[u8] =
     b"PZO1:t_start_device_us:u64,host_start_mono_ns:u64,count:u32;dt_us:u32,raw:u16,host_dt_us:u32";
+pub const LVDT_CHANNEL: ChannelSpec = ChannelSpec {
+    topic: "/lvdt/samples",
+    schema_name: "speckle.lvdt.v1",
+    schema: b"LVD1:channel:u8,reserved:u8[3],count:u32;host_mono_ns:u64,voltage_v:f64",
+};
 pub const CLOCK_ANCHOR_CHANNEL: ChannelSpec = ChannelSpec {
     topic: "/clock/anchors",
     schema_name: "speckle.clock.v1",
     schema: b"CLK1:source_domain:u8,method:u8,reserved:u16,source_us:u64,host_monotonic_ns:u64,host_wall_unix_ns:u64",
 };
 
-pub const CHANNELS: [ChannelSpec; 6] = [
+pub const CHANNELS: [ChannelSpec; 7] = [
     EVENT_CHANNEL,
     TRIGGER_CHANNEL,
     RATE_CHANNEL,
     FRAME_CHANNEL,
     PIEZO_CHANNEL,
+    LVDT_CHANNEL,
     CLOCK_ANCHOR_CHANNEL,
 ];

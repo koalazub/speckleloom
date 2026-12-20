@@ -5,7 +5,7 @@ use std::{
 };
 
 use flatbuffers::{FlatBufferBuilder, VerifierOptions, WIPOffset};
-use native_stream_types::{FrameGeometryError, PiezoCodecError};
+use native_stream_types::{FrameGeometryError, LvdtCodecError, PiezoCodecError};
 
 use crate::configuration::ConfigurationError;
 use crate::pixel_profile::PixelProfileError;
@@ -49,6 +49,9 @@ pub enum ProtocolError {
     HotPixelProfile(PixelProfileError),
     InvalidPiezoBatch,
     PiezoCodec(PiezoCodecError),
+    InvalidLvdtBatch,
+    LvdtCodec(LvdtCodecError),
+    InvalidReplayLvdtBatch,
     Extension {
         payload_type: wire::Payload,
         message: String,
@@ -126,6 +129,12 @@ impl Display for ProtocolError {
                     "The piezo sample batch is invalid. Check the piezo USB cable, then choose Reconnect Piezo.",
                 )
             }
+            ProtocolError::InvalidLvdtBatch | ProtocolError::LvdtCodec(_) => formatter.write_str(
+                "The LVDT sample batch is invalid. Check the LVDT oscilloscope channel and reconnect the oscilloscope.",
+            ),
+            ProtocolError::InvalidReplayLvdtBatch => {
+                formatter.write_str("The replay LVDT frame is invalid. Restart replay and retry.")
+            }
             ProtocolError::Extension { message, .. } => formatter.write_str(message),
         }
     }
@@ -142,6 +151,7 @@ impl Error for ProtocolError {
             Self::InvalidHotPixelCommandEncoding(error) => Some(error.as_ref()),
             Self::HotPixelProfile(error) => Some(error),
             Self::PiezoCodec(error) => Some(error),
+            Self::LvdtCodec(error) => Some(error),
             Self::TruncatedPrefix
             | Self::InvalidLength
             | Self::TooLarge
@@ -158,6 +168,8 @@ impl Error for ProtocolError {
             | Self::InvalidHotPixelCommand
             | Self::InvalidHotPixelReport
             | Self::InvalidPiezoBatch
+            | Self::InvalidLvdtBatch
+            | Self::InvalidReplayLvdtBatch
             | Self::Extension { .. } => None,
         }
     }

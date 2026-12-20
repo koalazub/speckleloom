@@ -7,6 +7,7 @@ enum RawEvidencePhase:ubyte { Idle, Recording, Finalizing, Complete, Failed }
 enum DerivedMcapPhase:ubyte { Idle, Live, LiveUnavailable, DerivingFromRaw, Complete, Unavailable }
 enum VisualizationPhase:ubyte { Disabled, Connecting, Connected, Failed }
 enum PiezoPhase:ubyte { Absent, Connecting, Streaming, Failed }
+enum ReplayLvdtStatus:ubyte { Absent, Unanchored, Aligned }
 enum CommandKind:ubyte { StartRecording, StopRecording, PausePreview, ResumePreview, Shutdown, EnableRerun, DisableRerun, StartHotPixelBaseline, StopHotPixelBaseline, ReconnectPiezo }
 enum DeviceModel:ubyte { Unknown, PropheseeEvk4, PropheseeEvk3Hd }
 enum ClockValue:ubyte { Internal, InternalWithOutputEnabled, External }
@@ -389,6 +390,29 @@ table PiezoBatch {
   samples:[PiezoSample];
 }
 
+struct LvdtSample {
+  host_mono_ns:ulong;
+  voltage_v:double;
+}
+
+table LvdtBatch {
+  channel:ubyte;
+  samples:[LvdtSample];
+}
+
+struct ReplayLvdtSample {
+  sensor_time_us:ulong;
+  voltage_v:double;
+}
+
+table ReplayLvdtBatch {
+  generation:ulong;
+  sequence:ulong;
+  reset:bool;
+  status:ReplayLvdtStatus;
+  samples:[ReplayLvdtSample];
+}
+
 table Frame {
   sequence:ulong;
   width:uint;
@@ -634,7 +658,7 @@ table HotPixelBaselineReport {
   detection_profile:HotPixelDetectionProfile;
 }
 
-union Payload { DeviceList, SessionReady, Diagnostics, Frame, SessionError, SessionFinished, Command, DeviceCapabilities, ConfigurationState, ReplayAnalysisReady, ReplayAnalysisRequest, ReplayAnalysisResult, ReplayAnalysisProgressEvent, ReplayExportCancelRequest, CameraReconnectRequest, HotPixelBaselineReport, PiezoBatch }
+union Payload { DeviceList, SessionReady, Diagnostics, Frame, SessionError, SessionFinished, Command, DeviceCapabilities, ConfigurationState, ReplayAnalysisReady, ReplayAnalysisRequest, ReplayAnalysisResult, ReplayAnalysisProgressEvent, ReplayExportCancelRequest, CameraReconnectRequest, HotPixelBaselineReport, PiezoBatch, LvdtBatch, ReplayLvdtBatch }
 
 table Envelope {
   version:ushort = 1;

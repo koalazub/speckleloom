@@ -9,5 +9,6 @@ pub struct NativeRecordingReceipt {
     pub events_written: u64,
     pub triggers_written: u64,
     pub piezo_samples_written: u64,
+    pub lvdt_samples_written: u64,
     pub bytes_written: u64,
 }

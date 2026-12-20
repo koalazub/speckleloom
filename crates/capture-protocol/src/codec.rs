@@ -13,6 +13,7 @@ enum MessagePayload<'a> {
     ConfigurationState,
     Command(wire::Command<'a>),
     PiezoBatch(wire::PiezoBatch<'a>),
+    LvdtBatch(wire::LvdtBatch<'a>),
     Extension(wire::Payload),
 }
 
@@ -60,6 +61,11 @@ impl<'a> MessagePayload<'a> {
             wire::Payload::PiezoBatch => Self::PiezoBatch(
                 envelope
                     .payload_as_piezo_batch()
+                    .ok_or(ProtocolError::UnknownUnion)?,
+            ),
+            wire::Payload::LvdtBatch => Self::LvdtBatch(
+                envelope
+                    .payload_as_lvdt_batch()
                     .ok_or(ProtocolError::UnknownUnion)?,
             ),
             other => Self::Extension(other),
@@ -168,6 +174,9 @@ where
         }
         MessagePayload::PiezoBatch(batch) => {
             CommonMessage::Piezo(Box::new(crate::piezo::decode_piezo_batch(batch)?))
+        }
+        MessagePayload::LvdtBatch(batch) => {
+            CommonMessage::Lvdt(Box::new(crate::lvdt::decode_lvdt_batch(batch)?))
         }
         MessagePayload::Extension(payload_type) => {
             return extension(payload_type, envelope);

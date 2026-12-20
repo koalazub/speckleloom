@@ -106,6 +106,7 @@ pub enum CommonMessage {
     ConfigurationState(Box<configuration::ConfigurationState>),
     Command(crate::commands::Command),
     Piezo(Box<native_stream_types::PiezoBatch>),
+    Lvdt(Box<native_stream_types::LvdtBatch>),
 }
 
 pub fn decode_device_identity(device: wire::Device<'_>) -> DeviceIdentity {

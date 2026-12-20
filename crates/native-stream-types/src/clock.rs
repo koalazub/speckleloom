@@ -714,6 +714,10 @@ impl ClockAlignment {
         interpolate_source_to_host(&self.piezo, device_us)
     }
 
+    pub fn map_host_monotonic_to_camera_sensor(&self, host_monotonic_ns: u64) -> Option<f64> {
+        interpolate_host_to_source(&self.camera, host_monotonic_ns as f64)
+    }
+
     pub fn has_anchor(&self, domain: ClockDomain) -> bool {
         match domain {
             ClockDomain::CameraSensorUs => !self.camera.is_empty(),
@@ -1063,8 +1067,26 @@ mod tests {
                 .map_piezo_device_to_camera_sensor(500_000)
                 .is_some()
         );
+        let host_mapped = alignment
+            .map_host_monotonic_to_camera_sensor(150_000_000)
+            .ok_or_else(|| test_error("expected host monotonic mapping"))?;
+        assert!((host_mapped - 1_500_000.0).abs() < 1e-6);
+        assert!(
+            alignment
+                .map_host_monotonic_to_camera_sensor(99_999_999)
+                .is_none()
+        );
+        assert!(
+            alignment
+                .map_host_monotonic_to_camera_sensor(200_000_001)
+                .is_none()
+        );
         let camera_only = ClockAlignment::from_anchors([camera_anchor(1_000, 10_000)])?;
         assert_eq!(camera_only.map_piezo_device_to_camera_sensor(1_000), None);
+        assert_eq!(
+            camera_only.map_host_monotonic_to_camera_sensor(10_000),
+            Some(1_000.0)
+        );
         Ok(())
     }
 
