@@ -233,6 +233,21 @@ pub(super) fn run() -> Result<u8, String> {
             return Ok(ERROR_EXIT_CODE);
         }
     };
+    let lvdt_timeline = match native_replay::read_lvdt_timeline(input) {
+        Ok(timeline) => timeline,
+        Err(error) => {
+            let message = format!("LVDT replay scan failed: {error}");
+            fail_session(
+                &output,
+                output_thread,
+                started,
+                0,
+                DiagnosticCategory::Replay,
+                &message,
+            )?;
+            return Ok(ERROR_EXIT_CODE);
+        }
+    };
     let preview = match new_preview(&info, arguments.accumulation_ms) {
         Ok(preview) => preview,
         Err(message) => {
@@ -266,6 +281,7 @@ pub(super) fn run() -> Result<u8, String> {
         accumulation_ms: arguments.accumulation_ms,
         output: output.clone(),
         piezo_samples,
+        lvdt_timeline,
     }) {
         Ok(worker) => worker,
         Err(message) => {

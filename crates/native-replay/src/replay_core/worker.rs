@@ -1,9 +1,10 @@
 use std::{path::PathBuf, time::Duration};
 
+use capture_protocol_core::{ReplayLvdtBatch, ReplayLvdtStatus};
 use event_filters::SensorTimeRange;
-use native_stream_types::{NativeEvent, NativeTrigger, PiezoSample};
+use native_stream_types::{LvdtReplaySample, NativeEvent, NativeTrigger, PiezoSample};
 
-use crate::ReplayStepTargets;
+use crate::{LvdtReplayTimeline, ReplayStepTargets};
 use crate::replay_protocol::wire;
 use crate::replay_protocol::{
     self as protocol, CommandKind, ConfigurationOutcome, ConfigurationStatePacket, ControlMessage,
@@ -30,6 +31,8 @@ use super::{DiagnosticsPriority, DiagnosticsScheduler, WakeCounters};
 
 const MAX_REPLAY_ACCUMULATION_MS: u32 = 10_000;
 const MAX_PIEZO_BATCH_SAMPLES: usize = 1024;
+const MAX_REPLAY_LVDT_BATCH_SAMPLES: usize = 8_192;
+const REPLAY_LVDT_RESET_LOOKBACK_US: u64 = 2_000_000;
 
 #[derive(Debug)]
 pub struct ReplayBatch {
@@ -134,6 +137,8 @@ pub enum ReplayPortError {
     SendFrame(#[source] ReplayPortCause),
     #[error("piezo output failed: {0}")]
     SendPiezo(#[source] ReplayPortCause),
+    #[error("lvdt output failed: {0}")]
+    SendLvdt(#[source] ReplayPortCause),
 }
 
 pub trait ReplayPort {
@@ -165,6 +170,7 @@ pub trait ReplayPort {
     fn send_control(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError>;
     fn send_frame(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError>;
     fn send_piezo(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError>;
+    fn send_lvdt(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError>;
     fn discard_frame(&mut self);
     fn output_failure(&self) -> Option<String>;
     fn output_dropped_frames(&self) -> u64;
@@ -266,6 +272,7 @@ pub struct ReplayCoreInit {
     pub preview_fps: f64,
     pub accumulation_ms: u32,
     pub piezo_samples: Vec<PiezoSample>,
+    pub lvdt_timeline: LvdtReplayTimeline,
     pub now: ReplayTime,
 }
 
@@ -281,6 +288,17 @@ struct PiezoState {
     index: usize,
     first_sensor_us: Option<u64>,
     last_frame_us: Option<u64>,
+}
+
+#[derive(Debug)]
+struct LvdtState {
+    samples: Vec<LvdtReplaySample>,
+    source_sample_count: u64,
+    sequence: u64,
+    emitted: bool,
+    navigation_generation: Option<u64>,
+    last_cursor_us: Option<u64>,
+    next_index: usize,
 }
 
 pub struct ReplayCore {
@@ -318,11 +336,17 @@ pub struct ReplayCore {
     rate_window: EventRateWindow,
     staged_batch: Option<StagedBatch>,
     piezo: PiezoState,
+    lvdt: LvdtState,
 }
 
 impl ReplayCore {
     pub fn new(init: ReplayCoreInit) -> Result<Self, ReplayError> {
         let filters = FilterState::new(init.width, init.height).map_err(ReplayError::Initial)?;
+        let LvdtReplayTimeline {
+            samples: lvdt_samples,
+            source_sample_count: lvdt_source_sample_count,
+            ..
+        } = init.lvdt_timeline;
         Ok(Self {
             generation: init.generation,
             source_path: init.source_path,
@@ -375,6 +399,15 @@ impl ReplayCore {
                 index: 0,
                 first_sensor_us: None,
                 last_frame_us: None,
+            },
+            lvdt: LvdtState {
+                samples: lvdt_samples,
+                source_sample_count: lvdt_source_sample_count,
+                sequence: 0,
+                emitted: false,
+                navigation_generation: None,
+                last_cursor_us: None,
+                next_index: 0,
             },
         })
     }
@@ -1828,6 +1861,7 @@ impl ReplayCore {
             })?;
         ports.send_frame(packet).map_err(ReplayError::Output)?;
         self.emit_piezo(ports, frame.sensor_clock_us)?;
+        self.emit_lvdt(ports, frame.sensor_clock_us)?;
         self.processing_ms = build_time.as_secs_f64() * 1_000.0;
         self.preview_runtime.clear_dirty();
         self.immediate = ImmediateFrame::NotRequested;
@@ -1887,6 +1921,100 @@ impl ReplayCore {
             })
         })?;
         ports.send_piezo(packet).map_err(ReplayError::Output)
+    }
+
+    fn emit_lvdt(
+        &mut self,
+        ports: &mut impl ReplayPort,
+        sensor_clock_us: u64,
+    ) -> Result<(), ReplayError> {
+        let status = if self.lvdt.source_sample_count == 0 {
+            ReplayLvdtStatus::Absent
+        } else if self.lvdt.samples.is_empty() {
+            ReplayLvdtStatus::Unanchored
+        } else {
+            ReplayLvdtStatus::Aligned
+        };
+        let navigation_generation = self.timeline.navigation_generation;
+        let reset = !self.lvdt.emitted
+            || self.lvdt.navigation_generation != Some(navigation_generation)
+            || self
+                .lvdt
+                .last_cursor_us
+                .is_some_and(|last| sensor_clock_us < last);
+        let mut next_index = self.lvdt.next_index;
+        let samples = if reset {
+            self.lvdt.emitted = true;
+            self.lvdt.navigation_generation = Some(navigation_generation);
+            self.lvdt.last_cursor_us = Some(sensor_clock_us);
+            if status == ReplayLvdtStatus::Aligned {
+                let upper = self
+                    .lvdt
+                    .samples
+                    .partition_point(|sample| sample.sensor_time_us <= sensor_clock_us);
+                let lookback_start_us =
+                    sensor_clock_us.saturating_sub(REPLAY_LVDT_RESET_LOOKBACK_US);
+                let window_start = self
+                    .lvdt
+                    .samples
+                    .partition_point(|sample| sample.sensor_time_us < lookback_start_us);
+                let start = upper
+                    .saturating_sub(MAX_REPLAY_LVDT_BATCH_SAMPLES)
+                    .max(window_start);
+                next_index = upper;
+                self.lvdt
+                    .samples
+                    .iter()
+                    .skip(start)
+                    .take(upper.saturating_sub(start))
+                    .copied()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        } else if status == ReplayLvdtStatus::Aligned {
+            let due_end = self
+                .lvdt
+                .samples
+                .partition_point(|sample| sample.sensor_time_us <= sensor_clock_us);
+            let start = self.lvdt.next_index.min(due_end);
+            let take = due_end
+                .saturating_sub(start)
+                .min(MAX_REPLAY_LVDT_BATCH_SAMPLES);
+            if take == 0 {
+                self.lvdt.last_cursor_us = Some(sensor_clock_us);
+                return Ok(());
+            }
+            next_index = start.saturating_add(take);
+            self.lvdt.last_cursor_us = Some(sensor_clock_us);
+            self.lvdt
+                .samples
+                .iter()
+                .skip(start)
+                .take(take)
+                .copied()
+                .collect::<Vec<_>>()
+        } else {
+            self.lvdt.last_cursor_us = Some(sensor_clock_us);
+            return Ok(());
+        };
+        let packet = capture_protocol_core::encode_replay_lvdt_batch(&ReplayLvdtBatch {
+            generation: self.generation,
+            sequence: self.lvdt.sequence,
+            reset,
+            status,
+            samples,
+        })
+        .map_err(|source| {
+            ReplayError::Protocol(protocol::ReplayProtocolError::Protocol {
+                context: "replay LVDT batch",
+                source,
+            })
+        })?;
+        ports.send_lvdt(packet).map_err(ReplayError::Output)?;
+        self.lvdt.next_index = next_index;
+        self.lvdt.sequence = self.lvdt.sequence.saturating_add(1);
+        Ok(())
     }
 
     pub fn finish_loop(

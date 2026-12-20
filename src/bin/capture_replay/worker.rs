@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use native_replay::NativeReplayReader;
+use native_replay::{LvdtReplayTimeline, NativeReplayReader};
 use native_replay::replay_core::{
     ReplayBatch, ReplayBatchStep, ReplayControlAction, ReplayControlEvent, ReplayCore,
     ReplayCoreInit, ReplayError, ReplayExportCompletion, ReplayExportRequest, ReplayFrame,
@@ -62,6 +62,7 @@ pub(super) struct WorkerInit {
     pub(super) accumulation_ms: u32,
     pub(super) output: OutputBus,
     pub(super) piezo_samples: Vec<PiezoSample>,
+    pub(super) lvdt_timeline: LvdtReplayTimeline,
 }
 
 struct WorkerPorts<'a> {
@@ -343,6 +344,12 @@ impl ReplayPort for WorkerPorts<'_> {
             .map_err(|error| ReplayPortError::SendPiezo(ReplayPortCause::message(error)))
     }
 
+    fn send_lvdt(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError> {
+        self.output
+            .send_lvdt(packet)
+            .map_err(|error| ReplayPortError::SendLvdt(ReplayPortCause::message(error)))
+    }
+
     fn discard_frame(&mut self) {
         self.output.discard_frame();
     }
@@ -377,9 +384,10 @@ impl Worker {
             accumulation_ms,
             output,
             piezo_samples,
+            lvdt_timeline,
         } = init;
         let origin = Instant::now();
-        let core = ReplayCore::new(ReplayCoreInit {
+        let core = match ReplayCore::new(ReplayCoreInit {
             generation,
             source_path,
             source_label,
@@ -395,9 +403,12 @@ impl Worker {
             preview_fps,
             accumulation_ms,
             piezo_samples,
+            lvdt_timeline,
             now: ReplayTime::ZERO,
-        })
-        .map_err(|error| error.to_string())?;
+        }) {
+            Ok(core) => core,
+            Err(error) => return Err(error.to_string()),
+        };
         Ok(Self {
             core,
             reader,
@@ -757,6 +768,7 @@ mod tests {
                 accumulation_ms: 50,
                 output,
                 piezo_samples: Vec::new(),
+                lvdt_timeline: LvdtReplayTimeline::default(),
             })
             .expect("worker");
             Self {
@@ -1030,6 +1042,7 @@ mod tests {
             accumulation_ms: 50,
             output,
             piezo_samples: Vec::new(),
+            lvdt_timeline: LvdtReplayTimeline::default(),
         })
         .expect("worker");
         worker

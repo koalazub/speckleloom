@@ -16,14 +16,15 @@ use std::{
 };
 
 use native_stream_types::mcap_contract::{
-    CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, FRAME_CHANNEL, MESSAGE_ENCODING, PIEZO_CHANNEL,
-    RATE_CHANNEL, TRIGGER_CHANNEL,
+    CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, FRAME_CHANNEL, LVDT_CHANNEL, MESSAGE_ENCODING,
+    PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
 };
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch};
 
 pub use native_stream_types::SensorGeometry;
 pub use reader::{
-    NativeReplayReader, PiezoReplayTimeline, read_piezo_samples, read_piezo_samples_with_options,
+    LvdtReplayTimeline, NativeReplayReader, PiezoReplayTimeline, read_lvdt_timeline,
+    read_lvdt_timeline_with_options, read_piezo_samples, read_piezo_samples_with_options,
     read_piezo_timeline, read_piezo_timeline_with_options,
 };
 pub use source::SourceIdentity;
@@ -35,10 +36,14 @@ pub const FRAME_TOPIC: &str = FRAME_CHANNEL.topic;
 pub const PIEZO_TOPIC: &str = PIEZO_CHANNEL.topic;
 pub const PIEZO_SCHEMA_NAME: &str = PIEZO_CHANNEL.schema_name;
 pub const PIEZO_SCHEMA: &[u8] = PIEZO_CHANNEL.schema;
+pub const LVDT_TOPIC: &str = LVDT_CHANNEL.topic;
+pub const LVDT_SCHEMA_NAME: &str = LVDT_CHANNEL.schema_name;
+pub const LVDT_SCHEMA: &[u8] = LVDT_CHANNEL.schema;
 pub const CLOCK_ANCHOR_TOPIC: &str = CLOCK_ANCHOR_CHANNEL.topic;
 pub const CLOCK_ANCHOR_SCHEMA_NAME: &str = CLOCK_ANCHOR_CHANNEL.schema_name;
 pub const CLOCK_ANCHOR_SCHEMA: &[u8] = CLOCK_ANCHOR_CHANNEL.schema;
 pub const MAX_PIEZO_REPLAY_SAMPLES: usize = 4_000_000;
+pub const MAX_LVDT_REPLAY_SAMPLES: usize = 4_000_000;
 pub const MAX_CLOCK_ANCHORS: usize =
     native_stream_types::clock::MAX_CLOCK_ALIGNMENT_ANCHORS_PER_DOMAIN * 2;
 pub const EVENT_SCHEMA_NAME: &str = EVENT_CHANNEL.schema_name;
@@ -84,6 +89,11 @@ pub enum NativeReplayError {
         location: &'static str,
         chunk_ordinal: Option<usize>,
         source: native_stream_types::PiezoCodecError,
+    },
+    LvdtPayload {
+        location: &'static str,
+        chunk_ordinal: Option<usize>,
+        source: native_stream_types::LvdtCodecError,
     },
     ClockAnchorPayload {
         location: &'static str,
@@ -145,6 +155,14 @@ impl std::fmt::Display for NativeReplayError {
                 write_location(formatter, location, *chunk_ordinal)?;
                 write!(formatter, " piezo payload is invalid: {source}")
             }
+            Self::LvdtPayload {
+                location,
+                chunk_ordinal,
+                source,
+            } => {
+                write_location(formatter, location, *chunk_ordinal)?;
+                write!(formatter, " LVDT payload is invalid: {source}")
+            }
             Self::ClockAnchorPayload {
                 location,
                 chunk_ordinal,
@@ -181,6 +199,7 @@ impl std::error::Error for NativeReplayError {
             Self::IntegerConversion { source, .. } => Some(source),
             Self::Geometry { source, .. } => Some(source),
             Self::PiezoPayload { source, .. } => Some(source),
+            Self::LvdtPayload { source, .. } => Some(source),
             Self::ClockAnchorPayload { source, .. } => Some(source),
             Self::ClockAnchorSequence { source, .. } => Some(source),
             Self::ClockAlignment { source } => Some(source),

@@ -9,7 +9,7 @@ pub mod diagnostic_category;
 pub use diagnostic_category::DiagnosticCategory;
 
 use capture_protocol_core::{
-    CommonMessage, DeviceDescriptor, FramePacket,
+    CommonMessage, DeviceDescriptor, FramePacket, ReplayLvdtBatch, decode_replay_lvdt_batch,
     configuration::{self, BiasField, DeviceSensorConfiguration, TransportOptions},
 };
 #[cfg(test)]
@@ -505,6 +505,7 @@ pub enum WorkerMessage {
         request_id: u64,
         progress: DecodedExportProgress,
     },
+    ReplayLvdt(ReplayLvdtBatch),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -585,12 +586,24 @@ pub fn decode_worker_message(bytes: &[u8]) -> Result<WorkerMessage, DecodeError>
         wire::Payload::ReplayAnalysisReady => decode_replay_ready(&envelope),
         wire::Payload::ReplayAnalysisResult => decode_replay_result(&envelope),
         wire::Payload::ReplayAnalysisProgressEvent => decode_replay_progress(&envelope),
+        wire::Payload::ReplayLvdtBatch => decode_replay_lvdt(&envelope),
         _ => capture_protocol_core::decode_size_prefixed(bytes, &mut 0)
             .map(WorkerMessage::from)
             .map_err(|source| {
                 DecodeError::protocol_source(DiagnosticCategory::Protocol, true, source)
             }),
     }
+}
+
+fn decode_replay_lvdt(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, DecodeError> {
+    let batch = envelope
+        .payload_as_replay_lvdt_batch()
+        .ok_or_else(|| DecodeError::protocol("missing ReplayLvdtBatch payload"))?;
+    decode_replay_lvdt_batch(batch)
+        .map(WorkerMessage::ReplayLvdt)
+        .map_err(|source| {
+            DecodeError::protocol_source(DiagnosticCategory::Protocol, true, source)
+        })
 }
 
 fn decode_replay_ready(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, DecodeError> {

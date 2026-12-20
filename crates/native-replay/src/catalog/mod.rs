@@ -80,6 +80,7 @@ pub(crate) struct Catalog {
     pub(crate) rate_channel_id: Option<u16>,
     pub(crate) frame_channel_id: Option<u16>,
     pub(crate) piezo_channel_id: Option<u16>,
+    pub(crate) lvdt_channel_id: Option<u16>,
     pub(crate) clock_anchor_channel_id: Option<u16>,
     pub(crate) event_count: Option<u64>,
     pub(crate) trigger_count: Option<u64>,
@@ -119,6 +120,7 @@ pub(crate) struct Signatures {
     pub(crate) rate_channel_id: Option<u16>,
     pub(crate) frame_channel_id: Option<u16>,
     pub(crate) piezo_channel_id: Option<u16>,
+    pub(crate) lvdt_channel_id: Option<u16>,
     pub(crate) clock_anchor_channel_id: Option<u16>,
 }
 
@@ -293,6 +295,7 @@ pub(crate) fn open(source: &SourceFile, options: &ReplayOptions) -> NativeReplay
         rate_channel_id: signatures.rate_channel_id,
         frame_channel_id: signatures.frame_channel_id,
         piezo_channel_id: signatures.piezo_channel_id,
+        lvdt_channel_id: signatures.lvdt_channel_id,
         clock_anchor_channel_id: signatures.clock_anchor_channel_id,
         event_count: expected_events,
         trigger_count: expected_triggers,
@@ -372,6 +375,7 @@ impl Signatures {
             RATE_TOPIC => set_once(&mut self.rate_channel_id, id, RATE_TOPIC)?,
             FRAME_TOPIC => set_once(&mut self.frame_channel_id, id, FRAME_TOPIC)?,
             PIEZO_TOPIC => set_once(&mut self.piezo_channel_id, id, PIEZO_TOPIC)?,
+            crate::LVDT_TOPIC => set_once(&mut self.lvdt_channel_id, id, crate::LVDT_TOPIC)?,
             crate::CLOCK_ANCHOR_TOPIC => set_once(
                 &mut self.clock_anchor_channel_id,
                 id,

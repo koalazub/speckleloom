@@ -93,6 +93,7 @@ mod tests {
                 events_written: 6,
                 triggers_written: 4,
                 piezo_samples_written: 0,
+                lvdt_samples_written: 0,
                 bytes_written: 1_024,
             },
         }

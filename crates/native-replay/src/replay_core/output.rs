@@ -49,6 +49,7 @@ pub enum OutputPacketKind {
     Control,
     Frame,
     Piezo,
+    Lvdt,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +67,7 @@ pub struct OutputQueue {
     peak_control_bytes: usize,
     frame: Option<Vec<u8>>,
     piezo: Option<Vec<u8>>,
+    lvdt: Option<Vec<u8>>,
     closed: bool,
     failed: Option<String>,
     dropped_frames: u64,
@@ -82,6 +84,7 @@ impl OutputQueue {
             peak_control_bytes: 0,
             frame: None,
             piezo: None,
+            lvdt: None,
             closed: false,
             failed: None,
             dropped_frames: 0,
@@ -138,6 +141,17 @@ impl OutputQueue {
         Ok(())
     }
 
+    pub fn offer_lvdt(&mut self, packet: Vec<u8>) -> Result<(), OutputError> {
+        if let Some(error) = &self.failed {
+            return Err(OutputError::Failed(error.clone()));
+        }
+        if self.closed {
+            return Err(OutputError::Closed);
+        }
+        self.lvdt = Some(packet);
+        Ok(())
+    }
+
     pub fn discard_frame(&mut self) {
         if self.frame.take().is_some() {
             self.dropped_frames = self.dropped_frames.saturating_add(1);
@@ -170,6 +184,12 @@ impl OutputQueue {
                 bytes: packet,
             });
         }
+        if let Some(packet) = self.lvdt.take() {
+            return Some(OutputPacket {
+                kind: OutputPacketKind::Lvdt,
+                bytes: packet,
+            });
+        }
         None
     }
 
@@ -180,6 +200,7 @@ impl OutputQueue {
         self.control_bytes = 0;
         self.frame = None;
         self.piezo = None;
+        self.lvdt = None;
         recorded
     }
 
@@ -199,7 +220,10 @@ impl OutputQueue {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.control.is_empty() && self.frame.is_none() && self.piezo.is_none()
+        self.control.is_empty()
+            && self.frame.is_none()
+            && self.piezo.is_none()
+            && self.lvdt.is_none()
     }
 
     pub fn queued_control_count(&self) -> usize {
@@ -224,6 +248,10 @@ impl OutputQueue {
 
     pub fn has_piezo(&self) -> bool {
         self.piezo.is_some()
+    }
+
+    pub fn has_lvdt(&self) -> bool {
+        self.lvdt.is_some()
     }
 
     pub fn dropped_frames(&self) -> u64 {

@@ -3,8 +3,9 @@ use std::{
     time::Duration,
 };
 
+use capture_protocol_core::{ReplayLvdtBatch, ReplayLvdtStatus};
 use event_filters::{FilterSpec, PlaybackSelection};
-use native_replay::ReplayStepTargets;
+use native_replay::{LvdtReplayTimeline, ReplayStepTargets};
 use native_replay::replay_core::{
     DiagnosticsPriority, ImmediateFrame, OutputError, OutputLimits, OutputQueue, Playback,
     PreviewRuntime, ReplayBatch, ReplayBatchStep, ReplayClipMode, ReplayControlAction,
@@ -17,7 +18,7 @@ use native_replay::replay_core::{
 use native_replay::replay_protocol::{
     self as protocol, ReplayCommand, ReplayOperation, VisualizationSettings, wire,
 };
-use native_stream_types::{NativeEvent, NativeTrigger};
+use native_stream_types::{LvdtReplaySample, NativeEvent, NativeTrigger};
 
 struct MockPort {
     source_path: PathBuf,
@@ -344,6 +345,10 @@ impl ReplayPort for MockPort {
         self.send_packet(packet, ReplayPortError::SendPiezo)
     }
 
+    fn send_lvdt(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError> {
+        self.send_packet(packet, ReplayPortError::SendLvdt)
+    }
+
     fn discard_frame(&mut self) {}
 
     fn output_failure(&self) -> Option<String> {
@@ -382,6 +387,7 @@ fn core_init(
         preview_fps: 120.0,
         accumulation_ms: 50,
         piezo_samples: Vec::new(),
+        lvdt_timeline: LvdtReplayTimeline::default(),
         now,
     }
 }
@@ -1060,6 +1066,9 @@ fn output_queue_enforces_byte_count_replace_latest_and_deadlines()
     assert_eq!(queue.dropped_frames(), 2);
     assert!(!queue.has_frame());
     queue.offer_piezo(vec![7])?;
+    queue.offer_lvdt(vec![6])?;
+    assert!(queue.has_lvdt());
+    queue.offer_lvdt(vec![5])?;
     queue.close(ReplayTime::from_nanoseconds(1_000));
     let deadline = queue
         .write_deadline(ReplayTime::from_nanoseconds(4_000_000_000))
@@ -1076,6 +1085,9 @@ fn output_queue_enforces_byte_count_replace_latest_and_deadlines()
     assert_eq!(second.bytes, vec![4, 5, 6, 7]);
     let third = queue.next_packet().ok_or("missing piezo packet")?;
     assert_eq!(third.bytes, vec![7]);
+    let fourth = queue.next_packet().ok_or("missing lvdt packet")?;
+    assert_eq!(fourth.bytes, vec![5]);
+    assert_eq!(fourth.kind, native_replay::replay_core::OutputPacketKind::Lvdt);
     assert_eq!(queue.next_packet(), None);
     assert!(queue.is_empty());
     assert!(queue.is_closed());
@@ -1083,10 +1095,12 @@ fn output_queue_enforces_byte_count_replace_latest_and_deadlines()
     let mut failed = OutputQueue::new(limits);
     failed.enqueue_control(vec![1, 2])?;
     failed.offer_frame(vec![3])?;
+    failed.offer_lvdt(vec![4])?;
     let recorded = failed.record_failure("protocol output failed: stalled".to_owned());
     assert_eq!(recorded, "protocol output failed: stalled");
     assert_eq!(failed.failed(), Some("protocol output failed: stalled"));
     assert!(failed.is_empty());
+    assert!(!failed.has_lvdt());
     assert!(failed.is_closed());
     assert_eq!(
         failed.enqueue_control(vec![1]),
@@ -1186,5 +1200,262 @@ fn timeline_pacing_diagnostics_and_wait_plan_are_deterministic()
         core.diagnostics.pending_deadline(),
         Some(ReplayTime::from_nanoseconds(150_000_010))
     );
+    Ok(())
+}
+
+fn lvdt_timeline(
+    samples: Vec<LvdtReplaySample>,
+    source_sample_count: u64,
+) -> LvdtReplayTimeline {
+    LvdtReplayTimeline {
+        samples,
+        source_sample_count,
+        ..LvdtReplayTimeline::default()
+    }
+}
+
+fn lvdt_samples(times: &[u64]) -> Vec<LvdtReplaySample> {
+    times
+        .iter()
+        .map(|&sensor_time_us| LvdtReplaySample {
+            sensor_time_us,
+            voltage_v: 0.5,
+        })
+        .collect()
+}
+
+fn emit_lvdt_frame_at(
+    core: &mut ReplayCore,
+    port: &mut MockPort,
+    cursor_us: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    core.timeline.cursor_us = cursor_us;
+    port.preview_clock_us = Some(cursor_us);
+    core.preview_runtime.set_data(true);
+    core.preview_runtime.mark_dirty();
+    core.emit_frame(port, ReplayTime::ZERO)?;
+    Ok(())
+}
+
+fn take_lvdt_batches(
+    port: &mut MockPort,
+) -> Result<Vec<ReplayLvdtBatch>, Box<dyn std::error::Error>> {
+    Ok(decode_packets(port.take_packets())?
+        .into_iter()
+        .filter_map(|message| match message {
+            protocol::WorkerMessage::ReplayLvdt(batch) => Some(batch),
+            _ => None,
+        })
+        .collect())
+}
+
+fn lvdt_times(batch: &ReplayLvdtBatch) -> Vec<u64> {
+    batch
+        .samples
+        .iter()
+        .map(|sample| sample.sensor_time_us)
+        .collect()
+}
+
+#[test]
+fn lvdt_reset_batches_report_absent_and_unanchored_status()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
+    let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO))?;
+    emit_lvdt_frame_at(&mut core, &mut port, 100)?;
+    let batches = take_lvdt_batches(&mut port)?;
+    let first = batches.first().ok_or("missing absent LVDT reset")?;
+    assert_eq!(first.generation, 7);
+    assert_eq!(first.sequence, 0);
+    assert!(first.reset);
+    assert_eq!(first.status, ReplayLvdtStatus::Absent);
+    assert!(first.samples.is_empty());
+
+    let mut init = core_init(7, 0, 1_000, false, ReplayTime::ZERO);
+    init.lvdt_timeline = lvdt_timeline(Vec::new(), 3);
+    let mut core = ReplayCore::new(init)?;
+    emit_lvdt_frame_at(&mut core, &mut port, 100)?;
+    let batches = take_lvdt_batches(&mut port)?;
+    let first = batches.first().ok_or("missing unanchored LVDT reset")?;
+    assert_eq!(first.generation, 7);
+    assert_eq!(first.sequence, 0);
+    assert!(first.reset);
+    assert_eq!(first.status, ReplayLvdtStatus::Unanchored);
+    assert!(first.samples.is_empty());
+    Ok(())
+}
+
+#[test]
+fn lvdt_aligned_playback_bounds_lookback_and_catches_up_backlog_without_duplicates()
+-> Result<(), Box<dyn std::error::Error>> {
+    let samples = (0_u64..9_000)
+        .map(|sensor_time_us| LvdtReplaySample {
+            sensor_time_us,
+            voltage_v: 0.5,
+        })
+        .collect::<Vec<_>>();
+    let mut init = core_init(7, 0, 10_000, false, ReplayTime::ZERO);
+    init.lvdt_timeline = lvdt_timeline(samples.clone(), 9_000);
+    let mut port = MockPort::new("/sim/source.mcap", 0, 10_000);
+    let mut core = ReplayCore::new(init)?;
+    emit_lvdt_frame_at(&mut core, &mut port, 8_999)?;
+    let batches = take_lvdt_batches(&mut port)?;
+    let reset = batches.first().ok_or("missing aligned reset batch")?;
+    assert_eq!(reset.generation, 7);
+    assert_eq!(reset.sequence, 0);
+    assert!(reset.reset);
+    assert_eq!(reset.status, ReplayLvdtStatus::Aligned);
+    assert_eq!(reset.samples.len(), 8_192);
+    assert_eq!(
+        reset.samples.first().map(|sample| sample.sensor_time_us),
+        Some(808)
+    );
+    assert_eq!(
+        reset.samples.last().map(|sample| sample.sensor_time_us),
+        Some(8_999)
+    );
+    emit_lvdt_frame_at(&mut core, &mut port, 8_999)?;
+    assert!(take_lvdt_batches(&mut port)?.is_empty());
+
+    let mut init = core_init(7, 0, 10_000, false, ReplayTime::ZERO);
+    init.lvdt_timeline = lvdt_timeline(samples, 9_000);
+    let mut core = ReplayCore::new(init)?;
+    emit_lvdt_frame_at(&mut core, &mut port, 0)?;
+    let reset_batches = take_lvdt_batches(&mut port)?;
+    let reset = reset_batches
+        .first()
+        .ok_or("missing forward reset batch")?;
+    assert!(reset.reset);
+    assert_eq!(reset.sequence, 0);
+    assert_eq!(lvdt_times(reset), vec![0]);
+    emit_lvdt_frame_at(&mut core, &mut port, 8_999)?;
+    let first_backlog_batches = take_lvdt_batches(&mut port)?;
+    let first_backlog = first_backlog_batches
+        .first()
+        .ok_or("missing first backlog batch")?;
+    assert!(!first_backlog.reset);
+    assert_eq!(first_backlog.sequence, 1);
+    assert_eq!(first_backlog.samples.len(), 8_192);
+    assert_eq!(
+        first_backlog
+            .samples
+            .first()
+            .map(|sample| sample.sensor_time_us),
+        Some(1)
+    );
+    assert_eq!(
+        first_backlog
+            .samples
+            .last()
+            .map(|sample| sample.sensor_time_us),
+        Some(8_192)
+    );
+    emit_lvdt_frame_at(&mut core, &mut port, 8_999)?;
+    let remaining_batches = take_lvdt_batches(&mut port)?;
+    let remaining = remaining_batches
+        .first()
+        .ok_or("missing remaining backlog batch")?;
+    assert!(!remaining.reset);
+    assert_eq!(remaining.sequence, 2);
+    assert_eq!(remaining.samples.len(), 807);
+    assert_eq!(
+        remaining
+            .samples
+            .first()
+            .map(|sample| sample.sensor_time_us),
+        Some(8_193)
+    );
+    assert_eq!(
+        remaining
+            .samples
+            .last()
+            .map(|sample| sample.sensor_time_us),
+        Some(8_999)
+    );
+    emit_lvdt_frame_at(&mut core, &mut port, 8_999)?;
+    assert!(take_lvdt_batches(&mut port)?.is_empty());
+    let mut emitted = lvdt_times(reset);
+    emitted.extend(lvdt_times(first_backlog));
+    emitted.extend(lvdt_times(remaining));
+    let expected = (0_u64..9_000).collect::<Vec<_>>();
+    assert_eq!(emitted, expected);
+    Ok(())
+}
+
+#[test]
+fn lvdt_aligned_resets_on_navigation_backward_cursor_seek_and_loop()
+-> Result<(), Box<dyn std::error::Error>> {
+    let samples = lvdt_samples(&[0, 100, 150, 200, 250, 300]);
+    let mut init = core_init(7, 0, 1_000, false, ReplayTime::ZERO);
+    init.lvdt_timeline = lvdt_timeline(samples, 6);
+    let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
+    let mut core = ReplayCore::new(init)?;
+    emit_lvdt_frame_at(&mut core, &mut port, 180)?;
+    let batches = take_lvdt_batches(&mut port)?;
+    let first = batches.first().ok_or("missing initial LVDT reset")?;
+    assert!(first.reset);
+    assert_eq!(first.generation, 7);
+    assert_eq!(first.sequence, 0);
+    assert_eq!(first.status, ReplayLvdtStatus::Aligned);
+    assert_eq!(lvdt_times(first), vec![0, 100, 150]);
+    emit_lvdt_frame_at(&mut core, &mut port, 260)?;
+    let batches = take_lvdt_batches(&mut port)?;
+    let second = batches.first().ok_or("missing forward LVDT batch")?;
+    assert!(!second.reset);
+    assert_eq!(second.sequence, 1);
+    assert_eq!(lvdt_times(second), vec![200, 250]);
+    emit_lvdt_frame_at(&mut core, &mut port, 260)?;
+    assert!(take_lvdt_batches(&mut port)?.is_empty());
+    emit_lvdt_frame_at(&mut core, &mut port, 400)?;
+    let batches = take_lvdt_batches(&mut port)?;
+    let third = batches.first().ok_or("missing final forward LVDT batch")?;
+    assert!(!third.reset);
+    assert_eq!(third.sequence, 2);
+    assert_eq!(lvdt_times(third), vec![300]);
+
+    emit_lvdt_frame_at(&mut core, &mut port, 120)?;
+    let batches = take_lvdt_batches(&mut port)?;
+    let backward = batches
+        .first()
+        .ok_or("missing backward cursor LVDT reset")?;
+    assert!(backward.reset);
+    assert_eq!(backward.sequence, 3);
+    assert_eq!(lvdt_times(backward), vec![0, 100]);
+    emit_lvdt_frame_at(&mut core, &mut port, 400)?;
+    let batches = take_lvdt_batches(&mut port)?;
+    let caught_up = batches
+        .first()
+        .ok_or("missing LVDT batch after backward reset")?;
+    assert!(!caught_up.reset);
+    assert_eq!(caught_up.sequence, 4);
+    assert_eq!(lvdt_times(caught_up), vec![150, 200, 250, 300]);
+
+    let seek = replay_command(
+        7,
+        1,
+        "/sim/source.mcap",
+        ReplayOperation::Seek {
+            sensor_time_us: 150,
+        },
+    );
+    core.handle_replay_command(&mut port, ReplayTime::ZERO, seek)?;
+    port.take_packets();
+    emit_lvdt_frame_at(&mut core, &mut port, 150)?;
+    let batches = take_lvdt_batches(&mut port)?;
+    let sought = batches.first().ok_or("missing seek LVDT reset")?;
+    assert!(sought.reset);
+    assert_eq!(sought.sequence, 5);
+    assert_eq!(sought.generation, 7);
+    assert_eq!(lvdt_times(sought), vec![0, 100, 150]);
+
+    core.loop_to(&mut port, ReplayTime::ZERO, 0)?;
+    port.take_packets();
+    emit_lvdt_frame_at(&mut core, &mut port, 0)?;
+    let batches = take_lvdt_batches(&mut port)?;
+    let looped = batches.first().ok_or("missing loop LVDT reset")?;
+    assert!(looped.reset);
+    assert_eq!(looped.sequence, 6);
+    assert_eq!(looped.generation, 7);
+    assert_eq!(lvdt_times(looped), vec![0]);
     Ok(())
 }

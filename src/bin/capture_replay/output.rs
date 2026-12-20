@@ -188,6 +188,17 @@ impl OutputBus {
         Ok(())
     }
 
+    pub(super) fn send_lvdt(&self, packet: Vec<u8>) -> Result<(), String> {
+        let mut state = self.shared.lock();
+        match state.queue.offer_lvdt(packet) {
+            Ok(()) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        drop(state);
+        self.shared.changed.notify_one();
+        Ok(())
+    }
+
     pub(super) fn discard_frame(&self) {
         self.shared.lock().queue.discard_frame();
     }

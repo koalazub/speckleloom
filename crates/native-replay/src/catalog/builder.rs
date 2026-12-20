@@ -8,9 +8,9 @@ use mcap::{
 use native_stream_types::clock::{ClockAnchor, ClockAnchorTracker};
 
 use crate::{
-    CLOCK_ANCHOR_TOPIC, EVENT_TOPIC, FRAME_TOPIC, MAX_DEVICE_ATTACHMENT_BYTES, MAX_REPLAY_MESSAGES,
-    NativeReplayError, NativeReplayResult, PIEZO_TOPIC, RATE_TOPIC, ReplayOptions, SeekStrategy,
-    SensorGeometry, TRIGGER_TOPIC,
+    CLOCK_ANCHOR_TOPIC, EVENT_TOPIC, FRAME_TOPIC, LVDT_TOPIC, MAX_DEVICE_ATTACHMENT_BYTES,
+    MAX_REPLAY_MESSAGES, NativeReplayError, NativeReplayResult, PIEZO_TOPIC, RATE_TOPIC,
+    ReplayOptions, SeekStrategy, SensorGeometry, TRIGGER_TOPIC,
     payload::{
         decode_event_payload, decode_trigger_payload, validate_frame_payload, validate_rate_payload,
     },
@@ -579,6 +579,15 @@ impl Builder<'_> {
                     }
                 })?;
             }
+            LVDT_TOPIC => {
+                native_stream_types::decode_lvdt_batch(data).map_err(|source| {
+                    NativeReplayError::LvdtPayload {
+                        location: "chunk",
+                        chunk_ordinal: Some(ordinal),
+                        source,
+                    }
+                })?;
+            }
             CLOCK_ANCHOR_TOPIC => {
                 let anchor = ClockAnchor::decode(data).map_err(|source| {
                     NativeReplayError::ClockAnchorPayload {
@@ -795,6 +804,7 @@ impl Builder<'_> {
             rate_channel_id: self.signatures.rate_channel_id,
             frame_channel_id: self.signatures.frame_channel_id,
             piezo_channel_id: self.signatures.piezo_channel_id,
+            lvdt_channel_id: self.signatures.lvdt_channel_id,
             clock_anchor_channel_id: self.signatures.clock_anchor_channel_id,
             event_count: Some(self.event_count),
             trigger_count: Some(self.trigger_count),
