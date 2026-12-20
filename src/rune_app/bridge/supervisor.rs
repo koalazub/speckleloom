@@ -10,7 +10,7 @@ use capture_protocol_core::configuration::{ConfigurationState, Evk4DeviceCapabil
 use capture_protocol_core::wire;
 use capture_protocol_core::{
     CommandKind, CommonMessage, DeviceStatus, Diagnostics, FrameData, HotPixelBaselineReport,
-    ProtocolError, Source, decode_size_prefixed_ext,
+    ProtocolError, ReplayLvdtBatch, Source, decode_size_prefixed_ext,
 };
 use supervisor_core::FrameDecoder;
 
@@ -29,6 +29,8 @@ pub const MAX_SESSION_ERRORS: usize = 64;
 pub const MAX_REPLAY_EVENTS: usize = 128;
 pub const MAX_DEVICE_RECORDS: usize = 16;
 pub const CONTROL_QUEUE_CAPACITY: usize = 32;
+pub const MAX_REPLAY_LVDT_BATCHES: usize = 256;
+pub const MAX_REPLAY_LVDT_QUEUED_SAMPLES: usize = 131_072;
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const STOP_KILL_GRACE: Duration = Duration::from_secs(1);
 
@@ -118,6 +120,7 @@ pub struct SupervisorSnapshot {
     pub replay_ready_generation: Option<u64>,
     pub replay_ready: Option<ReplayAnalysisReady>,
     pub replay_events_dropped: u64,
+    pub replay_lvdt_dropped_batches: u64,
     pub piezo_available: bool,
     pub configuration_state: Option<Box<ConfigurationState>>,
     pub device_capabilities: Option<Box<Evk4DeviceCapabilities>>,
@@ -145,6 +148,7 @@ impl Default for SupervisorSnapshot {
             replay_ready_generation: None,
             replay_ready: None,
             replay_events_dropped: 0,
+            replay_lvdt_dropped_batches: 0,
             piezo_available: false,
             configuration_state: None,
             device_capabilities: None,
@@ -284,6 +288,7 @@ pub enum SupervisorMessage {
     ConfigurationState(Box<ConfigurationState>),
     Command,
     Piezo,
+    ReplayLvdt(ReplayLvdtBatch),
     HotPixelReport(HotPixelBaselineReport),
     ReplayReady {
         generation: u64,
@@ -389,6 +394,13 @@ fn decode_supervisor_packet(
                     })?;
                 Ok(SupervisorMessage::ReplayResultSnapshot { result })
             }
+            wire::Payload::ReplayLvdtBatch => {
+                let batch = envelope
+                    .payload_as_replay_lvdt_batch()
+                    .ok_or(ProtocolError::UnknownUnion)?;
+                let batch = capture_protocol_core::decode_replay_lvdt_batch(batch)?;
+                Ok(SupervisorMessage::ReplayLvdt(batch))
+            }
             other => Err(ProtocolError::UnsupportedPayload(other)),
         },
     )
@@ -453,6 +465,8 @@ struct SupervisorState {
     replay_events: VecDeque<ReplaySupervisorEvent>,
     replay_events_dropped: u64,
     replay_frontend_events: VecDeque<ReplayFrontendEvent>,
+    replay_lvdt_events: VecDeque<ReplayLvdtBatch>,
+    replay_lvdt_queued_samples: usize,
     stop_requested: bool,
     stop_message: Option<String>,
     fault: Option<Arc<SupervisorError>>,
@@ -481,6 +495,8 @@ impl SupervisorShared {
                 replay_events: VecDeque::new(),
                 replay_events_dropped: 0,
                 replay_frontend_events: VecDeque::new(),
+                replay_lvdt_events: VecDeque::new(),
+                replay_lvdt_queued_samples: 0,
                 stop_requested: false,
                 stop_message: None,
                 fault: None,
@@ -804,6 +820,37 @@ impl SupervisorShared {
                         snapshot_changed = true;
                     }
                 }
+                SupervisorMessage::ReplayLvdt(batch) => {
+                    let samples = batch.samples.len();
+                    let mut dropped = 0_u64;
+                    while !state.replay_lvdt_events.is_empty()
+                        && (state.replay_lvdt_events.len() >= MAX_REPLAY_LVDT_BATCHES
+                            || state.replay_lvdt_queued_samples.saturating_add(samples)
+                                > MAX_REPLAY_LVDT_QUEUED_SAMPLES)
+                    {
+                        if let Some(old) = state.replay_lvdt_events.pop_front() {
+                            state.replay_lvdt_queued_samples = state
+                                .replay_lvdt_queued_samples
+                                .saturating_sub(old.samples.len());
+                        }
+                        dropped = dropped.saturating_add(1);
+                    }
+                    if samples <= MAX_REPLAY_LVDT_QUEUED_SAMPLES {
+                        state.replay_lvdt_queued_samples =
+                            state.replay_lvdt_queued_samples.saturating_add(samples);
+                        state.replay_lvdt_events.push_back(batch);
+                    } else {
+                        dropped = dropped.saturating_add(1);
+                    }
+                    if dropped > 0 {
+                        let snapshot = Arc::make_mut(&mut state.snapshot);
+                        snapshot.replay_lvdt_dropped_batches =
+                            snapshot.replay_lvdt_dropped_batches.saturating_add(dropped);
+                        state.revision = state.revision.wrapping_add(1).max(1);
+                        snapshot_changed = true;
+                    }
+                    replay_pushed = true;
+                }
                 SupervisorMessage::HotPixelReport(report) => {
                     let snapshot = Arc::make_mut(&mut state.snapshot);
                     snapshot.hot_pixel_report = Some(report);
@@ -905,6 +952,12 @@ impl SupervisorShared {
     fn take_replay_frontend_events(&self) -> Vec<ReplayFrontendEvent> {
         let mut state = lock_unpoisoned(&self.state);
         state.replay_frontend_events.drain(..).collect()
+    }
+
+    fn take_replay_lvdt_events(&self) -> Vec<ReplayLvdtBatch> {
+        let mut state = lock_unpoisoned(&self.state);
+        state.replay_lvdt_queued_samples = 0;
+        state.replay_lvdt_events.drain(..).collect()
     }
 }
 
@@ -1726,6 +1779,23 @@ impl SupervisorController {
         }
     }
 
+    pub fn take_replay_lvdt_events(&mut self) -> Vec<ReplayLvdtBatch> {
+        match self.shared() {
+            Some(shared) => shared.take_replay_lvdt_events(),
+            None => Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_push_replay_lvdt_batch(&mut self, batch: ReplayLvdtBatch) {
+        let accepted = self
+            .shared()
+            .is_some_and(|shared| shared.accept_message(SupervisorMessage::ReplayLvdt(batch)));
+        if !accepted {
+            return;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn test_handle(wake: Arc<WakeNotify>) -> Self {
         let shared = SupervisorShared::new_idle(Arc::clone(&wake));
@@ -1774,14 +1844,16 @@ mod tests {
     use super::{
         ReplayClipProgress, ReplayOutcome, ReplaySupervisorEventKind, SupervisorLaunch,
         SupervisorMessage, SupervisorPhase, SupervisorShared, capture_worker_arguments,
-        default_worker_program, replay_worker_arguments,
+        decode_supervisor_packet, default_worker_program, replay_worker_arguments,
     };
     use app_service_core::SessionLifecycle;
     use capture_protocol_core::wire;
     use capture_protocol_core::{
         AcquisitionDiagnostics, DerivedMcapDiagnostics, Diagnostics, PiezoDiagnostics,
-        PreviewDiagnostics, RawEvidenceDiagnostics, RecordingDiagnostics, VisualizationDiagnostics,
+        PreviewDiagnostics, RawEvidenceDiagnostics, RecordingDiagnostics, ReplayLvdtBatch,
+        ReplayLvdtStatus, VisualizationDiagnostics,
     };
+    use native_stream_types::{LvdtChannel, LvdtReplaySample};
     use std::path::Path;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1975,6 +2047,58 @@ mod tests {
         ));
         assert_eq!(shared.snapshot().replay_events_dropped, 3);
         assert!(shared.take_replay_events().is_empty());
+    }
+
+    fn replay_lvdt_batch(
+        generation: u64,
+        sequence: u64,
+        reset: bool,
+        samples: usize,
+    ) -> ReplayLvdtBatch {
+        ReplayLvdtBatch {
+            generation,
+            sequence,
+            reset,
+            status: ReplayLvdtStatus::Aligned,
+            channel: Some(LvdtChannel::Three),
+            samples: (0..samples)
+                .map(|index| LvdtReplaySample {
+                    sensor_time_us: index as u64,
+                    voltage_v: 0.1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn replay_lvdt_packets_decode_and_queues_are_bounded() -> Result<(), String> {
+        let batch = replay_lvdt_batch(4, 9, true, 2);
+        let packet = capture_protocol_core::encode_replay_lvdt_batch(&batch)
+            .map_err(|error| error.to_string())?;
+        let mut sequence = 0;
+        let message =
+            decode_supervisor_packet(&packet, &mut sequence).map_err(|error| error.to_string())?;
+        assert!(matches!(message, SupervisorMessage::ReplayLvdt(ref decoded) if decoded == &batch));
+        let shared = SupervisorShared::new_idle(Arc::new(WakeNotify::new()));
+        for index in 0..=(super::MAX_REPLAY_LVDT_BATCHES as u64 + 1) {
+            assert!(
+                shared.accept_message(SupervisorMessage::ReplayLvdt(replay_lvdt_batch(
+                    4,
+                    10 + index,
+                    false,
+                    1
+                )))
+            );
+        }
+        let events = shared.take_replay_lvdt_events();
+        assert_eq!(events.len(), super::MAX_REPLAY_LVDT_BATCHES);
+        assert_eq!(shared.snapshot().replay_lvdt_dropped_batches, 2);
+        assert!(shared.take_replay_lvdt_events().is_empty());
+        let large = replay_lvdt_batch(4, 100, true, 1);
+        assert!(shared.accept_message(SupervisorMessage::ReplayLvdt(large)));
+        let remaining = shared.take_replay_lvdt_events();
+        assert_eq!(remaining.len(), 1);
+        Ok(())
     }
 
     #[test]

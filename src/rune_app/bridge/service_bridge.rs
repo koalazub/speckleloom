@@ -332,6 +332,18 @@ impl ServiceBridge {
         self.supervisor.take_replay_frontend_events()
     }
 
+    pub fn take_replay_lvdt_events(&mut self) -> Vec<capture_protocol_core::ReplayLvdtBatch> {
+        self.supervisor.take_replay_lvdt_events()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push_replay_lvdt_batch(
+        &mut self,
+        batch: capture_protocol_core::ReplayLvdtBatch,
+    ) {
+        self.supervisor.test_push_replay_lvdt_batch(batch);
+    }
+
     pub fn submit_replay_request(
         &mut self,
         request: &crate::replay_analysis::ReplayAnalysisRequest,

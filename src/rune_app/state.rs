@@ -63,6 +63,7 @@ pub struct AppState {
     pub clock: f64,
     pub last_submitted_frame_sequence: Option<u64>,
     pub last_replay_ready_generation: Option<u64>,
+    pub last_replay_lvdt_dropped_batches: u64,
     pub hot_pixel_requested_generation: u64,
     pub agent_bridge_attempt: Option<std::path::PathBuf>,
     pub voice_listener_enabled: Option<bool>,

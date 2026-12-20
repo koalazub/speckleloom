@@ -16,10 +16,11 @@ use super::needle_math::{
     AppliedWaveform, CalibrationDirection, CalibrationDomain, CalibrationPoint,
     DEFAULT_PREVIEW_WINDOW_S, LVDT_HISTORY_CAPACITY, LimitProximity, LvdtObservation, LvdtTrace,
     MAX_PREVIEW_WINDOW_S, MIN_CALIBRATION_SEPARATION_MM, MIN_PREVIEW_WINDOW_S, MechanicsGeometry,
-    NeedleCalibration, NeedleMotion, NeedleSoftLimits, NeedleTravelRange, StrokeEnvelope,
-    TARGET_NUDGE_STEP_MM, calibration_direction_for_positions, calibration_from_points,
-    limit_color, limit_proximity, needle_position_mm, resolve_motion,
+    NeedleCalibration, NeedleMotion, NeedleSoftLimits, NeedleTravelRange, ReadingFreshness,
+    StrokeEnvelope, TARGET_NUDGE_STEP_MM, calibration_direction_for_positions,
+    calibration_from_points, limit_color, limit_proximity, needle_position_mm, resolve_motion,
 };
+use super::replay_lvdt::{ReplayLvdtObservation, ReplayLvdtStatus};
 use super::style::{
     HAIRLINE_REM, NEEDLE_BALL_MIN_RADIUS_REM, NEEDLE_BAND_INSET_REM, NEEDLE_BAND_RADIUS_REM,
     NEEDLE_BAND_VERTICAL_INSET_REM, NEEDLE_BODY_CAP_RADIUS_REM, NEEDLE_BODY_RADIUS_REM,
@@ -181,6 +182,9 @@ pub struct NeedlePlotState {
     pub trace: Arc<LvdtTrace>,
     pub window_seconds: f64,
     pub phase: f32,
+    pub replay_lvdt_status: ReplayLvdtStatus,
+    pub replay_lvdt_channel: Option<native_stream_types::LvdtChannel>,
+    pub replay_cursor_us: Option<u64>,
     pub revision: u64,
 }
 
@@ -208,6 +212,9 @@ impl Default for NeedlePlotState {
             trace: Arc::new(LvdtTrace::empty()),
             window_seconds: DEFAULT_PREVIEW_WINDOW_S,
             phase: 0.0,
+            replay_lvdt_status: ReplayLvdtStatus::Inactive,
+            replay_lvdt_channel: None,
+            replay_cursor_us: None,
             revision: 0,
         }
     }
@@ -326,6 +333,115 @@ impl NeedlePlotState {
         self.waveform = waveform;
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    pub fn set_window_seconds(&mut self, seconds: f64) -> bool {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return false;
+        }
+        let seconds = clamp_f64(seconds, MIN_PREVIEW_WINDOW_S, MAX_PREVIEW_WINDOW_S);
+        if self.window_seconds.to_bits() == seconds.to_bits() {
+            return false;
+        }
+        self.window_seconds = seconds;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn apply_replay_lvdt(&mut self, observation: &ReplayLvdtObservation) -> bool {
+        let current_voltage_v = observation
+            .current_sample
+            .map(|sample| sample.voltage_v)
+            .filter(|value| value.is_finite());
+        let new_range = NeedleTravelRange::derive(
+            self.calibration.as_ref(),
+            self.scope_half_travel_mm,
+            self.limits,
+        );
+        let new_target_mm = if new_range.calibrated {
+            new_range.clamp_mm(self.target_mm)
+        } else {
+            0.0
+        };
+        let new_gesture =
+            if !new_range.calibrated && matches!(self.gesture, NeedleGesture::TargetDrag) {
+                NeedleGesture::Idle
+            } else {
+                self.gesture
+            };
+        let new_motion = match observation.status {
+            ReplayLvdtStatus::Aligned => match observation.current_sample {
+                Some(sample) if sample.voltage_v.is_finite() => match self.calibration.as_ref() {
+                    Some(calibration) => match calibration.displacement_mm(sample.voltage_v) {
+                        Ok(position_mm) => NeedleMotion::ReplayMeasuredLvdt {
+                            position_mm,
+                            raw_mean_voltage_v: sample.voltage_v,
+                            freshness: ReadingFreshness::Live,
+                        },
+                        Err(_) => NeedleMotion::Failed,
+                    },
+                    None => NeedleMotion::Uncalibrated {
+                        raw_mean_voltage_v: Some(sample.voltage_v),
+                    },
+                },
+                _ => NeedleMotion::Unavailable,
+            },
+            _ => NeedleMotion::Unavailable,
+        };
+        let mut new_envelope = StrokeEnvelope::default();
+        if self.calibration.is_some() && observation.status == ReplayLvdtStatus::Aligned {
+            for &(_, value) in observation.trace.as_slice() {
+                if value.is_finite() {
+                    new_envelope.observe(value, None);
+                }
+            }
+        }
+        let new_trace = observation.trace;
+        let window_seconds =
+            if observation.window_seconds.is_finite() && observation.window_seconds > 0.0 {
+                clamp_f64(
+                    observation.window_seconds,
+                    MIN_PREVIEW_WINDOW_S,
+                    MAX_PREVIEW_WINDOW_S,
+                )
+            } else {
+                self.window_seconds
+            };
+        let new_phase = if observation.phase.is_finite() {
+            observation.phase
+        } else {
+            self.phase
+        };
+        let changed = self.range != new_range
+            || self.live_voltage_v != current_voltage_v
+            || self.live_peak_to_peak_v.is_some()
+            || self.target_mm.to_bits() != new_target_mm.to_bits()
+            || self.gesture != new_gesture
+            || self.motion != new_motion
+            || self.envelope != new_envelope
+            || *self.trace != new_trace
+            || self.window_seconds.to_bits() != window_seconds.to_bits()
+            || self.phase.to_bits() != new_phase.to_bits()
+            || self.replay_lvdt_status != observation.status
+            || self.replay_lvdt_channel != observation.channel
+            || self.replay_cursor_us != observation.cursor_us;
+        if changed {
+            self.range = new_range;
+            self.live_voltage_v = current_voltage_v;
+            self.live_peak_to_peak_v = None;
+            self.target_mm = new_target_mm;
+            self.gesture = new_gesture;
+            self.motion = new_motion;
+            self.envelope = new_envelope;
+            self.trace = Arc::new(new_trace);
+            self.window_seconds = window_seconds;
+            self.phase = new_phase;
+            self.replay_lvdt_status = observation.status;
+            self.replay_lvdt_channel = observation.channel;
+            self.replay_cursor_us = observation.cursor_us;
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
     }
 
     pub fn set_phase(&mut self, phase: f32) -> bool {
@@ -1368,6 +1484,56 @@ pub fn scope_channel_label(selected_channel: u8) -> &'static str {
     }
 }
 
+fn configured_lvdt_channel(index: u8) -> native_stream_types::LvdtChannel {
+    match index {
+        0 => native_stream_types::LvdtChannel::One,
+        1 => native_stream_types::LvdtChannel::Two,
+        2 => native_stream_types::LvdtChannel::Three,
+        _ => native_stream_types::LvdtChannel::Four,
+    }
+}
+
+fn needle_replay_status_text(
+    state: &NeedlePlotState,
+    configured_channel: native_stream_types::LvdtChannel,
+) -> Option<String> {
+    match state.replay_lvdt_status {
+        ReplayLvdtStatus::Inactive => None,
+        ReplayLvdtStatus::Waiting => Some("LVDT: waiting for replay data".to_owned()),
+        ReplayLvdtStatus::Absent => Some("LVDT: absent in recording".to_owned()),
+        ReplayLvdtStatus::Unanchored => {
+            Some("LVDT: unanchored (no camera clock coverage)".to_owned())
+        }
+        ReplayLvdtStatus::Overflowed => {
+            Some("LVDT: replay buffer overflow; seek to resync".to_owned())
+        }
+        ReplayLvdtStatus::Invalid => Some("LVDT: invalid replay samples".to_owned()),
+        ReplayLvdtStatus::Aligned => {
+            if let Some(recording_channel) = state.replay_lvdt_channel
+                && recording_channel != configured_channel
+            {
+                return Some(format!(
+                    "LVDT replay on {} · calibration saved for {} is not applied (showing volts)",
+                    recording_channel.label(),
+                    configured_channel.label()
+                ));
+            }
+            let has_sample = state.motion.raw_mean_voltage_v().is_some();
+            if state.calibration.is_some() {
+                if has_sample {
+                    Some("LVDT replay · measured displacement".to_owned())
+                } else {
+                    Some("LVDT replay · waiting for sample at cursor".to_owned())
+                }
+            } else if has_sample {
+                Some("LVDT replay · uncalibrated (showing volts)".to_owned())
+            } else {
+                Some("LVDT replay · waiting for sample at cursor".to_owned())
+            }
+        }
+    }
+}
+
 pub fn needle_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
     let rem = rem_size_for_width(cx.window_width());
     let palette = Palette::for_dark(cx.system_dark());
@@ -1378,7 +1544,14 @@ pub fn needle_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
     let min_mm = app.plots.needle.range.min_mm;
     let max_mm = app.plots.needle.range.max_mm;
     let calibrated = app.plots.needle.range.calibrated;
-    let channel_label = scope_channel_label(app.plots.selected_channel);
+    let configured_channel = configured_lvdt_channel(app.plots.selected_channel);
+    let channel_label = app
+        .plots
+        .needle
+        .replay_lvdt_channel
+        .map(native_stream_types::LvdtChannel::label)
+        .unwrap_or_else(|| scope_channel_label(app.plots.selected_channel));
+    let replay_status_text = needle_replay_status_text(&app.plots.needle, configured_channel);
     let mode_label = if app.plots.needle_exploded {
         "Exploded"
     } else {
@@ -1523,7 +1696,12 @@ pub fn needle_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
                 .gap(rem * SPACE_SM_REM)
                 .child(text("Needle").color(Palette::color(palette.text)))
                 .child(text(channel_label).color(Palette::color(palette.secondary)))
-                .child(text(mode_label).color(Palette::color(palette.secondary))),
+                .child(text(mode_label).color(Palette::color(palette.secondary)))
+                .children(replay_status_text.map(|status| {
+                    text(status)
+                        .key("needle-lvdt-status")
+                        .color(Palette::color(palette.secondary))
+                })),
         )
         .child(mechanics_canvas)
         .child(waveform_canvas)
@@ -1533,8 +1711,35 @@ pub fn needle_view(app: &AppState, cx: &mut Cx<AppState>) -> El {
 #[cfg(test)]
 mod tests {
     use super::super::needle_math::WaveformFunction;
+    use super::super::replay_lvdt::ReplayLvdtModel;
     use super::super::style::assert_shape_finite_bounded;
     use super::*;
+    use capture_protocol_core::{ReplayLvdtBatch, ReplayLvdtStatus as WireReplayLvdtStatus};
+    use native_stream_types::{LvdtChannel, LvdtReplaySample};
+
+    fn replay_batch(
+        generation: u64,
+        sequence: u64,
+        reset: bool,
+        status: WireReplayLvdtStatus,
+        channel: Option<LvdtChannel>,
+        samples: &[(u64, f64)],
+    ) -> ReplayLvdtBatch {
+        ReplayLvdtBatch {
+            generation,
+            sequence,
+            reset,
+            status,
+            channel,
+            samples: samples
+                .iter()
+                .map(|&(sensor_time_us, voltage_v)| LvdtReplaySample {
+                    sensor_time_us,
+                    voltage_v,
+                })
+                .collect(),
+        }
+    }
 
     fn calibration() -> NeedleCalibration {
         calibration_from_points(
@@ -1809,6 +2014,107 @@ mod tests {
         assert!(mechanism.retained_bytes() < 512 * 1024);
         assert!(waveform.retained_bytes() < 512 * 1024);
         assert!(calibration_shape.retained_bytes() < 512 * 1024);
+    }
+
+    #[test]
+    fn replay_lvdt_drives_needle_position_from_measured_samples() {
+        let mut state = NeedlePlotState::default();
+        assert!(state.apply(NeedleAction::SetCalibration(Some(calibration()))));
+        let mut model = ReplayLvdtModel::default();
+        assert!(model.mark_waiting());
+        assert!(model.ingest_batch(replay_batch(
+            11,
+            1,
+            true,
+            WireReplayLvdtStatus::Aligned,
+            Some(LvdtChannel::Three),
+            &[(1_000_000, -0.5), (1_500_000, 0.25), (2_000_000, 0.5)],
+        )));
+        assert!(model.set_cursor(Some(1_500_000)));
+        let observation = model.observation(state.calibration.as_ref(), state.window_seconds);
+        assert!(state.apply_replay_lvdt(&observation));
+        assert_eq!(state.replay_lvdt_status, ReplayLvdtStatus::Aligned);
+        assert_eq!(state.replay_lvdt_channel, Some(LvdtChannel::Three));
+        assert_eq!(state.replay_cursor_us, Some(1_500_000));
+        assert!(matches!(
+            state.motion,
+            NeedleMotion::ReplayMeasuredLvdt { .. }
+        ));
+        let position = needle_position_mm(&state.motion, &AppliedWaveform::default(), 0.0);
+        assert!((position - 0.25).abs() < 1e-9);
+        let later = needle_position_mm(&state.motion, &AppliedWaveform::default(), 0.5);
+        assert!((later - position).abs() < 1e-12);
+        assert!(!state.trace.is_empty());
+        assert!(!state.apply_replay_lvdt(&observation));
+        let palette = Palette::DARK;
+        let mechanism = needle_mechanism_shape(&state, 640.0, 260.0, 16.0, palette);
+        assert_shape_finite_bounded(&mechanism, 640.0, 260.0);
+        let waveform = needle_waveform_shape(&state, 640.0, 220.0, 16.0, palette);
+        assert_shape_finite_bounded(&waveform, 640.0, 220.0);
+
+        let mut unavailable_model = ReplayLvdtModel::default();
+        assert!(unavailable_model.mark_waiting());
+        assert!(unavailable_model.ingest_batch(replay_batch(
+            12,
+            1,
+            true,
+            WireReplayLvdtStatus::Absent,
+            None,
+            &[],
+        )));
+        let absent =
+            unavailable_model.observation(state.calibration.as_ref(), state.window_seconds);
+        assert!(state.apply_replay_lvdt(&absent));
+        assert_eq!(state.replay_lvdt_status, ReplayLvdtStatus::Absent);
+        assert_eq!(state.motion, NeedleMotion::Unavailable);
+        assert!(state.trace.is_empty());
+        assert_eq!(state.replay_lvdt_channel, None);
+    }
+
+    #[test]
+    fn replay_lvdt_uncalibrated_keeps_measurements_in_volts_and_reports_status() {
+        let mut state = NeedlePlotState::default();
+        let mut model = ReplayLvdtModel::default();
+        assert!(model.mark_waiting());
+        assert!(model.ingest_batch(replay_batch(
+            21,
+            1,
+            true,
+            WireReplayLvdtStatus::Aligned,
+            Some(LvdtChannel::Two),
+            &[(1_000_000, 0.4)],
+        )));
+        assert!(model.set_cursor(Some(1_000_000)));
+        let observation = model.observation(state.calibration.as_ref(), state.window_seconds);
+        assert!(state.apply_replay_lvdt(&observation));
+        assert!(matches!(
+            state.motion,
+            NeedleMotion::Uncalibrated {
+                raw_mean_voltage_v: Some(value)
+            } if (value - 0.4).abs() < 1e-12
+        ));
+        assert_eq!(
+            needle_position_mm(&state.motion, &AppliedWaveform::default(), 0.0),
+            0.0
+        );
+        assert_eq!(
+            needle_replay_status_text(&state, LvdtChannel::Two).as_deref(),
+            Some("LVDT replay · uncalibrated (showing volts)")
+        );
+        assert_eq!(
+            needle_replay_status_text(&state, LvdtChannel::Four).as_deref(),
+            Some("LVDT replay on CH2 · calibration saved for CH4 is not applied (showing volts)")
+        );
+        assert!(state.apply(NeedleAction::SetCalibration(Some(calibration()))));
+        let calibrated = model.observation(state.calibration.as_ref(), state.window_seconds);
+        assert!(state.apply_replay_lvdt(&calibrated));
+        assert_eq!(
+            needle_replay_status_text(&state, LvdtChannel::Two).as_deref(),
+            Some("LVDT replay · measured displacement")
+        );
+        assert!(state.set_window_seconds(12.0));
+        assert!((state.window_seconds - MAX_PREVIEW_WINDOW_S).abs() < 1e-12);
+        assert!(!state.set_window_seconds(f64::NAN));
     }
 
     #[test]

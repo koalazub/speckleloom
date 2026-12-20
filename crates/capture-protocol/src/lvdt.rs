@@ -46,7 +46,34 @@ pub struct ReplayLvdtBatch {
     pub sequence: u64,
     pub reset: bool,
     pub status: ReplayLvdtStatus,
+    pub channel: Option<LvdtChannel>,
     pub samples: Vec<LvdtReplaySample>,
+}
+
+fn validate_replay_lvdt_batch(batch: &ReplayLvdtBatch) -> Result<(), ProtocolError> {
+    if batch.samples.len() > MAX_REPLAY_LVDT_BATCH_SAMPLES {
+        return Err(ProtocolError::InvalidReplayLvdtBatch);
+    }
+    match (batch.status, batch.channel) {
+        (ReplayLvdtStatus::Absent, Some(_)) => return Err(ProtocolError::InvalidReplayLvdtBatch),
+        (ReplayLvdtStatus::Unanchored | ReplayLvdtStatus::Aligned, None) => {
+            return Err(ProtocolError::InvalidReplayLvdtBatch);
+        }
+        _ => {}
+    }
+    if batch.status != ReplayLvdtStatus::Aligned && !batch.samples.is_empty() {
+        return Err(ProtocolError::InvalidReplayLvdtBatch);
+    }
+    let mut previous_sensor_time_us = None;
+    for sample in &batch.samples {
+        if !sample.voltage_v.is_finite()
+            || previous_sensor_time_us.is_some_and(|previous| sample.sensor_time_us < previous)
+        {
+            return Err(ProtocolError::InvalidReplayLvdtBatch);
+        }
+        previous_sensor_time_us = Some(sample.sensor_time_us);
+    }
+    Ok(())
 }
 
 pub fn decode_lvdt_batch(batch: wire::LvdtBatch<'_>) -> Result<LvdtBatch, ProtocolError> {
@@ -102,47 +129,31 @@ pub fn decode_replay_lvdt_batch(
     let samples = batch
         .samples()
         .ok_or(ProtocolError::InvalidReplayLvdtBatch)?;
-    if samples.len() > MAX_REPLAY_LVDT_BATCH_SAMPLES {
-        return Err(ProtocolError::InvalidReplayLvdtBatch);
-    }
-    let mut decoded = Vec::with_capacity(samples.len());
-    let mut previous_sensor_time_us = None;
-    for sample in samples {
-        let sensor_time_us = sample.sensor_time_us();
-        let voltage_v = sample.voltage_v();
-        if !voltage_v.is_finite()
-            || previous_sensor_time_us.is_some_and(|previous| sensor_time_us < previous)
-        {
-            return Err(ProtocolError::InvalidReplayLvdtBatch);
-        }
-        previous_sensor_time_us = Some(sensor_time_us);
-        decoded.push(LvdtReplaySample {
-            sensor_time_us,
-            voltage_v,
-        });
-    }
-    Ok(ReplayLvdtBatch {
+    let channel = match batch.channel() {
+        0 => None,
+        code => Some(LvdtChannel::from_code(code).ok_or(ProtocolError::InvalidReplayLvdtBatch)?),
+    };
+    let decoded = samples
+        .iter()
+        .map(|sample| LvdtReplaySample {
+            sensor_time_us: sample.sensor_time_us(),
+            voltage_v: sample.voltage_v(),
+        })
+        .collect::<Vec<_>>();
+    let batch = ReplayLvdtBatch {
         generation: batch.generation(),
         sequence: batch.sequence(),
         reset: batch.reset(),
         status: ReplayLvdtStatus::from_wire(batch.status())?,
+        channel,
         samples: decoded,
-    })
+    };
+    validate_replay_lvdt_batch(&batch)?;
+    Ok(batch)
 }
 
 pub fn encode_replay_lvdt_batch(batch: &ReplayLvdtBatch) -> Result<Vec<u8>, ProtocolError> {
-    if batch.samples.len() > MAX_REPLAY_LVDT_BATCH_SAMPLES {
-        return Err(ProtocolError::InvalidReplayLvdtBatch);
-    }
-    let mut previous_sensor_time_us = None;
-    for sample in &batch.samples {
-        if !sample.voltage_v.is_finite()
-            || previous_sensor_time_us.is_some_and(|previous| sample.sensor_time_us < previous)
-        {
-            return Err(ProtocolError::InvalidReplayLvdtBatch);
-        }
-        previous_sensor_time_us = Some(sample.sensor_time_us);
-    }
+    validate_replay_lvdt_batch(batch)?;
     let mut builder = FlatBufferBuilder::new();
     let samples = batch
         .samples
@@ -157,6 +168,7 @@ pub fn encode_replay_lvdt_batch(batch: &ReplayLvdtBatch) -> Result<Vec<u8>, Prot
             sequence: batch.sequence,
             reset: batch.reset,
             status: batch.status.to_wire(),
+            channel: batch.channel.map_or(0, LvdtChannel::code),
             samples: Some(samples),
         },
     );

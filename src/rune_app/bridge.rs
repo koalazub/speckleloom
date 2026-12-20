@@ -53,9 +53,10 @@ pub use shutdown::{
     ShutdownOutcome, ShutdownPhaseView, ShutdownRejection, ShutdownSnapshot,
 };
 pub use supervisor::{
-    CompletionReason, PreviewFrameHandle, ReplayFrontendEvent, SessionErrorRecord,
-    SupervisorController, SupervisorLaunch, SupervisorMessage, SupervisorPhase, SupervisorSnapshot,
-    capture_worker_arguments, default_worker_program, replay_worker_arguments,
+    CompletionReason, MAX_REPLAY_LVDT_BATCHES, MAX_REPLAY_LVDT_QUEUED_SAMPLES, PreviewFrameHandle,
+    ReplayFrontendEvent, SessionErrorRecord, SupervisorController, SupervisorLaunch,
+    SupervisorMessage, SupervisorPhase, SupervisorSnapshot, capture_worker_arguments,
+    default_worker_program, replay_worker_arguments,
 };
 pub use voice::{
     MAX_VOICE_TRANSCRIPTS, VoiceError, VoiceLifecycle, VoiceListener, VoiceListenerCore,

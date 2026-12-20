@@ -410,6 +410,7 @@ table ReplayLvdtBatch {
   sequence:ulong;
   reset:bool;
   status:ReplayLvdtStatus;
+  channel:ubyte;
   samples:[ReplayLvdtSample];
 }
 

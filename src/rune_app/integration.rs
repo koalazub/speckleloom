@@ -14,9 +14,14 @@ use crate::rune_app::bridge::{
     ReplayPlaybackOptions, ShutdownAction, ShutdownIntent, SourceLaunchRequest, SupervisorPhase,
     VoiceListenerPhase,
 };
+use crate::rune_app::plots::{
+    AppliedWaveform, NeedleAction, NeedleCalibration, NeedleSoftLimits,
+    WaveformFunction as PlotWaveformFunction, plot_window_seconds,
+};
 use crate::rune_app::preview::PreviewFrame;
 use crate::rune_app::settings::{
-    CalibrationChange, SettingsCommand as RuneSettingsCommand, SettingsGroup as RuneGroup,
+    CalibrationChange, Preferences, SettingsCommand as RuneSettingsCommand,
+    SettingsGroup as RuneGroup,
 };
 use crate::rune_app::shell::{
     BenchTargets, CameraHardwareState, CaptureSource, CloseIntent, CloseResult, CommandProblem,
@@ -58,6 +63,34 @@ fn map_source(source: capture_protocol_core::Source) -> CaptureSource {
         capture_protocol_core::Source::Camera => CaptureSource::Camera,
         capture_protocol_core::Source::Synthetic => CaptureSource::Synthetic,
         capture_protocol_core::Source::Replay => CaptureSource::Replay,
+    }
+}
+
+fn applied_needle_waveform(preferences: &Preferences) -> AppliedWaveform {
+    let wavegen = preferences.bench_preset().wavegen;
+    let function = match wavegen.waveform {
+        native_instruments::WaveformFunction::Sine => PlotWaveformFunction::Sine,
+        native_instruments::WaveformFunction::Square => PlotWaveformFunction::Square,
+        native_instruments::WaveformFunction::Ramp => PlotWaveformFunction::Ramp,
+        native_instruments::WaveformFunction::Pulse => PlotWaveformFunction::Pulse,
+        native_instruments::WaveformFunction::Noise => PlotWaveformFunction::Noise,
+        native_instruments::WaveformFunction::Dc => PlotWaveformFunction::Dc,
+    };
+    AppliedWaveform {
+        function,
+        frequency_hz: wavegen.frequency_hz,
+        amplitude_vpp: wavegen.amplitude_vpp,
+        offset_v: wavegen.offset_v,
+        phase_deg: wavegen.phase_deg,
+    }
+}
+
+fn scope_channel_number_to_lvdt(number: u8) -> native_stream_types::LvdtChannel {
+    match number {
+        1 => native_stream_types::LvdtChannel::One,
+        2 => native_stream_types::LvdtChannel::Two,
+        3 => native_stream_types::LvdtChannel::Three,
+        _ => native_stream_types::LvdtChannel::Four,
     }
 }
 
@@ -294,6 +327,7 @@ impl AppState {
         changed |= self.drain_recording_context_outbox(tx);
         changed |= self.apply_pending_launch();
         changed |= self.sync_preview_evidence();
+        changed |= self.sync_replay_needle();
         let revision = self.base.bridge.visible_revision();
         if self.base.revision != revision {
             self.base.revision = revision;
@@ -586,6 +620,98 @@ impl AppState {
         {
             changed = true;
         }
+        changed
+    }
+
+    fn sync_replay_needle(&mut self) -> bool {
+        let mut changed = false;
+        let snapshot = self.base.bridge.supervisor_snapshot();
+        let replay_source = snapshot.source == Some(capture_protocol_core::Source::Replay);
+        let replay_presentation_phase = matches!(
+            snapshot.phase,
+            SupervisorPhase::Running | SupervisorPhase::Stopping | SupervisorPhase::Completed
+        );
+        let batches = self.base.bridge.take_replay_lvdt_events();
+        if !replay_source || !replay_presentation_phase {
+            changed |= self.plots.replay_lvdt.reset_inactive();
+        } else {
+            if snapshot.phase == SupervisorPhase::Running {
+                changed |= self.plots.replay_lvdt.mark_waiting();
+            }
+            if snapshot.replay_lvdt_dropped_batches != self.last_replay_lvdt_dropped_batches {
+                let increased =
+                    snapshot.replay_lvdt_dropped_batches > self.last_replay_lvdt_dropped_batches;
+                self.last_replay_lvdt_dropped_batches = snapshot.replay_lvdt_dropped_batches;
+                if increased && snapshot.phase != SupervisorPhase::Completed {
+                    changed |= self.plots.replay_lvdt.mark_overflowed();
+                }
+            }
+            for batch in batches {
+                changed |= self.plots.replay_lvdt.ingest_batch(batch);
+            }
+        }
+        let cursor_us = if replay_source && replay_presentation_phase {
+            self.replay
+                .displayed_cursor_us()
+                .or_else(|| {
+                    self.preview
+                        .paint_evidence()
+                        .map(|evidence| evidence.sensor_clock_us)
+                })
+                .or_else(|| {
+                    snapshot
+                        .latest_frame
+                        .as_ref()
+                        .map(|frame| frame.sensor_clock_us)
+                })
+        } else {
+            None
+        };
+        changed |= self.plots.replay_lvdt.set_cursor(cursor_us);
+
+        let preferences = self.settings.preferences();
+        let configured_scope_channel = preferences.needle_scope_channel();
+        let configured_channel = scope_channel_number_to_lvdt(configured_scope_channel.number());
+        let waveform = applied_needle_waveform(preferences);
+        let timebase_s_per_div = preferences.bench_preset().scope.timebase_scale_s_per_div;
+        let window_seconds = plot_window_seconds(&waveform, Some(timebase_s_per_div));
+        let soft_limits = preferences.needle_soft_limits();
+        let saved_calibration =
+            preferences
+                .needle_calibration()
+                .map(|calibration| NeedleCalibration {
+                    zero_voltage_v: calibration.zero_voltage_v,
+                    volts_per_mm: calibration.volts_per_mm,
+                    calibrated_unix_ms: calibration.calibrated_unix_ms,
+                });
+        let selected_channel = configured_scope_channel.number().saturating_sub(1);
+        let recording_channel = self.plots.replay_lvdt.channel();
+        let calibration_mismatch = replay_source
+            && recording_channel.is_some_and(|recording| recording != configured_channel);
+        let effective_calibration = if calibration_mismatch {
+            None
+        } else {
+            saved_calibration
+        };
+        changed |= self
+            .plots
+            .needle
+            .apply(NeedleAction::SetCalibration(effective_calibration));
+        changed |= self.plots.needle.set_soft_limits(NeedleSoftLimits {
+            min_mm: soft_limits.min_mm,
+            max_mm: soft_limits.max_mm,
+        });
+        changed |= self.plots.needle.set_waveform(waveform);
+        changed |= self.plots.needle.set_window_seconds(window_seconds);
+        if self.plots.selected_channel != selected_channel {
+            self.plots.selected_channel = selected_channel;
+            changed = true;
+        }
+        let observation = self.plots.replay_lvdt.observation(
+            self.plots.needle.calibration.as_ref(),
+            self.plots.needle.window_seconds,
+        );
+        changed |= self.plots.needle.apply_replay_lvdt(&observation);
         changed
     }
 
@@ -1713,5 +1839,151 @@ impl AppState {
             }
             ShutdownAction::None | ShutdownAction::Wait => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capture_protocol_core::{
+        ReplayLvdtBatch, ReplayLvdtStatus as WireReplayLvdtStatus, Source,
+    };
+    use native_stream_types::{LvdtChannel, LvdtReplaySample};
+    use std::sync::Arc;
+
+    use crate::rune_app::bridge::{PreviewFrameHandle, SupervisorSnapshot};
+    use crate::rune_app::plots::ReplayLvdtStatus as PlotReplayLvdtStatus;
+    use crate::rune_app::settings::{
+        CalibrationChange, NeedleCalibration as SavedNeedleCalibration,
+        NeedleSoftLimits as SavedNeedleSoftLimits, ScopeChannel as SavedScopeChannel,
+        SettingsCommand,
+    };
+
+    fn replay_snapshot(
+        phase: SupervisorPhase,
+        source: Source,
+        cursor_us: u64,
+    ) -> SupervisorSnapshot {
+        SupervisorSnapshot {
+            phase,
+            source: Some(source),
+            session_generation: 3,
+            latest_frame: Some(Arc::new(PreviewFrameHandle {
+                sequence: 1,
+                sensor_clock_us: cursor_us,
+                width: 4,
+                height: 4,
+                positive_count: 0,
+                negative_count: 0,
+                pixels: Arc::from(vec![0_u8; 16]),
+            })),
+            ..SupervisorSnapshot::default()
+        }
+    }
+
+    fn replay_batch(channel: Option<LvdtChannel>, samples: &[(u64, f64)]) -> ReplayLvdtBatch {
+        ReplayLvdtBatch {
+            generation: 42,
+            sequence: 1,
+            reset: true,
+            status: WireReplayLvdtStatus::Aligned,
+            channel,
+            samples: samples
+                .iter()
+                .map(|&(sensor_time_us, voltage_v)| LvdtReplaySample {
+                    sensor_time_us,
+                    voltage_v,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn replay_needle_tracks_lvdt_samples_with_settings_calibration() -> Result<(), String> {
+        let mut app = AppState::default();
+        app.settings
+            .apply_command_in_memory(SettingsCommand::SetNeedleCalibration(
+                CalibrationChange::Set(SavedNeedleCalibration {
+                    zero_voltage_v: 0.0,
+                    volts_per_mm: 1.0,
+                    calibrated_unix_ms: 1_000,
+                    provenance: "fixture".to_owned(),
+                }),
+            ))
+            .map_err(|error| error.to_string())?;
+        app.settings
+            .apply_command_in_memory(SettingsCommand::SetNeedleSoftLimits(
+                SavedNeedleSoftLimits {
+                    min_mm: -1.0,
+                    max_mm: 1.0,
+                },
+            ))
+            .map_err(|error| error.to_string())?;
+        app.settings
+            .apply_command_in_memory(SettingsCommand::SetNeedleScopeChannel(
+                SavedScopeChannel::Three,
+            ))
+            .map_err(|error| error.to_string())?;
+        app.base.bridge.test_install_supervisor();
+        app.base.bridge.test_push_snapshot(replay_snapshot(
+            SupervisorPhase::Running,
+            Source::Replay,
+            1_500_000,
+        ));
+        app.base.bridge.test_push_replay_lvdt_batch(replay_batch(
+            Some(LvdtChannel::Three),
+            &[(1_000_000, -0.5), (1_500_000, 0.25)],
+        ));
+        assert!(app.sync_replay_needle());
+        assert_eq!(
+            app.plots.needle.replay_lvdt_status,
+            PlotReplayLvdtStatus::Aligned
+        );
+        assert_eq!(
+            app.plots.needle.replay_lvdt_channel,
+            Some(LvdtChannel::Three)
+        );
+        assert_eq!(app.plots.needle.replay_cursor_us, Some(1_500_000));
+        assert!(matches!(
+            app.plots.needle.motion,
+            crate::rune_app::plots::NeedleMotion::ReplayMeasuredLvdt {
+                position_mm,
+                ..
+            } if (position_mm - 0.25).abs() < 1e-9
+        ));
+        assert_eq!(app.plots.needle.trace.len(), 2);
+        assert!(!app.sync_replay_needle());
+
+        app.settings
+            .apply_command_in_memory(SettingsCommand::SetNeedleScopeChannel(
+                SavedScopeChannel::Four,
+            ))
+            .map_err(|error| error.to_string())?;
+        assert!(app.sync_replay_needle());
+        assert!(matches!(
+            app.plots.needle.motion,
+            crate::rune_app::plots::NeedleMotion::Uncalibrated {
+                raw_mean_voltage_v: Some(value)
+            } if (value - 0.25).abs() < 1e-12
+        ));
+        assert!(app.plots.needle.calibration.is_none());
+        assert_eq!(app.plots.needle.trace.len(), 2);
+
+        app.base.bridge.test_push_snapshot(replay_snapshot(
+            SupervisorPhase::Running,
+            Source::Camera,
+            1_500_000,
+        ));
+        assert!(app.sync_replay_needle());
+        assert_eq!(
+            app.plots.needle.replay_lvdt_status,
+            PlotReplayLvdtStatus::Inactive
+        );
+        assert!(app.plots.needle.trace.is_empty());
+        assert_eq!(
+            app.plots.needle.motion,
+            crate::rune_app::plots::NeedleMotion::Unavailable
+        );
+        Ok(())
     }
 }

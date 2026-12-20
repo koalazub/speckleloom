@@ -3,6 +3,7 @@ mod math;
 mod needle;
 mod needle_math;
 mod piezo;
+mod replay_lvdt;
 mod sparkline;
 mod style;
 mod timeline;
@@ -12,6 +13,7 @@ pub use math::*;
 pub use needle::*;
 pub use needle_math::*;
 pub use piezo::*;
+pub use replay_lvdt::*;
 pub use sparkline::*;
 pub use style::*;
 pub use timeline::*;
@@ -20,6 +22,7 @@ pub use timeline::*;
 pub struct PlotsState {
     pub piezo: PiezoPlotState,
     pub needle: NeedlePlotState,
+    pub replay_lvdt: ReplayLvdtModel,
     pub sparkline: SparklineState,
     pub timeline: TimelinePlotState,
     pub needle_exploded: bool,

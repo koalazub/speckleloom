@@ -1,4 +1,7 @@
+use std::collections::VecDeque;
 use std::f64::consts::TAU;
+
+use native_stream_types::LvdtReplaySample;
 
 use crate::rune_ui::Palette;
 use crate::rune_ui::tokens::MIN_REM;
@@ -607,10 +610,16 @@ pub enum NeedleMotion {
         freshness: ReadingFreshness,
         raw_mean_voltage_v: f64,
     },
+    ReplayMeasuredLvdt {
+        position_mm: f64,
+        raw_mean_voltage_v: f64,
+        freshness: ReadingFreshness,
+    },
     AppliedWaveformEstimate {
         amplitude_mm: f64,
     },
     Failed,
+    Unavailable,
 }
 
 impl Default for NeedleMotion {
@@ -625,14 +634,20 @@ impl NeedleMotion {
     pub fn has_mm_travel(&self) -> bool {
         matches!(
             self,
-            Self::MeasuredLvdt { .. } | Self::AppliedWaveformEstimate { .. }
+            Self::MeasuredLvdt { .. }
+                | Self::ReplayMeasuredLvdt { .. }
+                | Self::AppliedWaveformEstimate { .. }
         )
     }
 
     pub fn center_mm(&self) -> f64 {
         match self {
             Self::MeasuredLvdt { center_mm, .. } => *center_mm,
-            Self::Uncalibrated { .. } | Self::AppliedWaveformEstimate { .. } | Self::Failed => 0.0,
+            Self::ReplayMeasuredLvdt { position_mm, .. } => *position_mm,
+            Self::Uncalibrated { .. }
+            | Self::AppliedWaveformEstimate { .. }
+            | Self::Failed
+            | Self::Unavailable => 0.0,
         }
     }
 
@@ -640,7 +655,10 @@ impl NeedleMotion {
         match self {
             Self::MeasuredLvdt { amplitude_mm, .. }
             | Self::AppliedWaveformEstimate { amplitude_mm } => *amplitude_mm,
-            Self::Uncalibrated { .. } | Self::Failed => 0.0,
+            Self::ReplayMeasuredLvdt { .. }
+            | Self::Uncalibrated { .. }
+            | Self::Failed
+            | Self::Unavailable => 0.0,
         }
     }
 
@@ -649,14 +667,19 @@ impl NeedleMotion {
             Self::Uncalibrated { raw_mean_voltage_v } => *raw_mean_voltage_v,
             Self::MeasuredLvdt {
                 raw_mean_voltage_v, ..
+            }
+            | Self::ReplayMeasuredLvdt {
+                raw_mean_voltage_v, ..
             } => Some(*raw_mean_voltage_v),
-            Self::AppliedWaveformEstimate { .. } | Self::Failed => None,
+            Self::AppliedWaveformEstimate { .. } | Self::Failed | Self::Unavailable => None,
         }
     }
 
     pub fn live(&self) -> bool {
         match self {
-            Self::MeasuredLvdt { freshness, .. } => *freshness == ReadingFreshness::Live,
+            Self::MeasuredLvdt { freshness, .. } | Self::ReplayMeasuredLvdt { freshness, .. } => {
+                *freshness == ReadingFreshness::Live
+            }
             Self::Uncalibrated {
                 raw_mean_voltage_v: Some(_),
             } => true,
@@ -664,7 +687,8 @@ impl NeedleMotion {
                 raw_mean_voltage_v: None,
             }
             | Self::AppliedWaveformEstimate { .. }
-            | Self::Failed => false,
+            | Self::Failed
+            | Self::Unavailable => false,
         }
     }
 }
@@ -732,6 +756,9 @@ pub fn needle_position_mm(
     waveform: &AppliedWaveform,
     progress_cycles: f64,
 ) -> f64 {
+    if let NeedleMotion::ReplayMeasuredLvdt { position_mm, .. } = motion {
+        return *position_mm;
+    }
     if !progress_cycles.is_finite() || !motion.has_mm_travel() || motion.amplitude_mm() <= 0.0 {
         return motion.center_mm();
     }
@@ -746,6 +773,7 @@ pub enum WaveformFunction {
     Square,
     Ramp,
     Pulse,
+    Noise,
     Dc,
 }
 
@@ -756,9 +784,24 @@ impl WaveformFunction {
             Self::Square => "Square",
             Self::Ramp => "Ramp",
             Self::Pulse => "Pulse",
+            Self::Noise => "Noise",
             Self::Dc => "DC",
         }
     }
+}
+
+fn replay_noise_unit(fraction: f64) -> f64 {
+    let quantized = (fraction * 1_000_000.0).floor();
+    let index = if quantized.is_finite() && quantized >= 0.0 {
+        quantized.min((u64::MAX - 1) as f64) as u64
+    } else {
+        0
+    };
+    let mixed = index
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mantissa = (mixed >> 11) as f64 / ((1_u64 << 53) as f64);
+    mantissa * 2.0 - 1.0
 }
 
 pub fn normalized_waveform(function: WaveformFunction, cycle_fraction: f64) -> f64 {
@@ -783,6 +826,7 @@ pub fn normalized_waveform(function: WaveformFunction, cycle_fraction: f64) -> f
                 -1.0
             }
         }
+        WaveformFunction::Noise => replay_noise_unit(fraction),
         WaveformFunction::Dc => 0.0,
     }
 }
@@ -979,6 +1023,72 @@ impl LvdtTrace {
             if let Some(slot) = trace.points.get_mut(trace.count) {
                 *slot = (fraction, value);
                 trace.count += 1;
+            }
+        }
+        trace
+    }
+
+    pub fn from_replay_window(
+        samples: &VecDeque<LvdtReplaySample>,
+        calibration: Option<&NeedleCalibration>,
+        cursor_us: u64,
+        window_us: u64,
+    ) -> Self {
+        let window_us = window_us.max(1);
+        let start_us = cursor_us.saturating_sub(window_us);
+        let first = samples.partition_point(|sample| sample.sensor_time_us < start_us);
+        let end = samples.partition_point(|sample| sample.sensor_time_us <= cursor_us);
+        let count = end.saturating_sub(first);
+        if count == 0 {
+            return Self::empty();
+        }
+        let mut trace = Self::empty();
+        let capacity = LVDT_HISTORY_CAPACITY.min(trace.points.len());
+        let mut append = |sample: &LvdtReplaySample| {
+            let value = match calibration {
+                Some(calibration) => match calibration.displacement_mm(sample.voltage_v) {
+                    Ok(value) => value,
+                    Err(_) => return,
+                },
+                None => sample.voltage_v,
+            };
+            if !value.is_finite() {
+                return;
+            }
+            let elapsed = sample.sensor_time_us.saturating_sub(start_us) as f64;
+            let fraction = clamp_unit((elapsed / window_us as f64) as f32);
+            if let Some(slot) = trace.points.get_mut(trace.count) {
+                *slot = (fraction, value);
+                trace.count += 1;
+            }
+        };
+        if count <= capacity {
+            for index in first..end {
+                if let Some(sample) = samples.get(index) {
+                    append(sample);
+                }
+            }
+            return trace;
+        }
+        if capacity <= 1 {
+            if let Some(sample) = samples.get(first) {
+                append(sample);
+            }
+            return trace;
+        }
+        let Some(last_index) = end.checked_sub(1) else {
+            return Self::empty();
+        };
+        let mut previous_index = None;
+        for step in 0..capacity {
+            let offset = step.saturating_mul(count - 1) / (capacity - 1);
+            let index = first.saturating_add(offset).min(last_index);
+            if previous_index == Some(index) {
+                continue;
+            }
+            previous_index = Some(index);
+            if let Some(sample) = samples.get(index) {
+                append(sample);
             }
         }
         trace
