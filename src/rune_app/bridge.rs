@@ -1,4 +1,5 @@
 mod agent;
+mod bench;
 mod command;
 mod discovery;
 mod error;
@@ -42,8 +43,9 @@ pub use rerun::{
     RerunPlaybackLink,
 };
 pub use service_bridge::{
-    COMMAND_CONFIRM_TIMEOUT_SECONDS, DEFAULT_PREVIEW_FPS, ReplayPlaybackOptions, ServiceBridge,
-    SourceLaunchRequest,
+    BRIDGE_RECORDING_PREPARATION_TIMEOUT_SECONDS, BridgePreparationStage,
+    BridgeRecordingPreparation, COMMAND_CONFIRM_TIMEOUT_SECONDS, DEFAULT_PREVIEW_FPS,
+    ReplayPlaybackOptions, ServiceBridge, SourceLaunchRequest,
 };
 pub use settings_store::{
     FileSettingsStorage, SettingsCompletion, SettingsPersistence, default_settings_path,

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
-use rune::{AppHandle, Cx, El, MenuError, QuitReason, SharedWindowSpec, Tx, WindowHandle};
+use rune::{AppHandle, Chrome, Cx, El, MenuError, QuitReason, SharedWindowSpec, Tx, WindowHandle};
 
 use crate::rune_app::{
     about, device_controls,
@@ -14,6 +14,11 @@ use crate::rune_app::{
 pub const PRIMARY_TITLE: &str = "Prophesee Capture";
 pub const PRIMARY_SIZE: (f32, f32) = (1100.0, 800.0);
 pub const PRIMARY_MIN_SIZE: (f32, f32) = (640.0, 480.0);
+pub const STANDARD_CHROME: Chrome = Chrome {
+    full_size_content: false,
+    traffic_lights: None,
+    drag_regions: false,
+};
 pub const MAX_PENDING_COMMANDS: usize = 128;
 pub const RECORDING_STOP_DEADLINE_SECS: f64 = 4.0;
 pub const CLEANUP_DEADLINE_SECS: f64 = 4.0;
@@ -132,6 +137,7 @@ pub fn shared_window_spec(slot: WindowSlot) -> Option<SharedWindowSpec<AppState>
     let surface = surface_spec(slot);
     let mut spec = SharedWindowSpec::new(surface.key.as_str(), surface.title, surface.size, view)
         .keep_running()
+        .chrome(STANDARD_CHROME)
         .poll(AppState::poll)
         .on_key(AppState::on_key)
         .on_close(on_secondary_closed);
@@ -1072,8 +1078,8 @@ mod tests {
     use super::{
         AppCommand, CLEANUP_DEADLINE_SECS, CloseGateError, CloseGatePhase, CloseIntent,
         CloseQuitGate, CommandQueueError, FileOpenSource, GateDecision, GateRejection, GateTick,
-        MAX_PENDING_COMMANDS, RECORDING_STOP_DEADLINE_SECS, RecordingGatePhase, WindowSlot,
-        WindowsState, shared_window_spec, surface_spec,
+        MAX_PENDING_COMMANDS, RECORDING_STOP_DEADLINE_SECS, RecordingGatePhase, STANDARD_CHROME,
+        WindowSlot, WindowsState, shared_window_spec, surface_spec,
     };
     use crate::rune_app::menus::MAX_RECENT_RECORDINGS;
     use std::path::PathBuf;
@@ -1108,6 +1114,38 @@ mod tests {
                 assert_eq!(spec.key(), slot.key().as_str());
                 assert_eq!(spec.title.as_str(), slot.title());
             }
+        }
+    }
+
+    #[test]
+    fn secondary_surfaces_use_standard_native_chrome_and_keep_geometry() {
+        assert_eq!(
+            STANDARD_CHROME,
+            rune::Chrome {
+                full_size_content: false,
+                traffic_lights: None,
+                drag_regions: false,
+            }
+        );
+        assert_eq!(STANDARD_CHROME.titlebar_inset(), 0.0);
+        assert!(STANDARD_CHROME.traffic_light_rects().is_none());
+        for slot in WindowSlot::ALL {
+            let Some(spec) = shared_window_spec(slot) else {
+                assert_eq!(slot, WindowSlot::Primary);
+                continue;
+            };
+            let surface = surface_spec(slot);
+            assert_eq!(spec.key(), surface.key.as_str());
+            assert_eq!(spec.title.as_str(), surface.title);
+            assert_eq!(spec.size, surface.size);
+            assert_eq!(spec.min_size, surface.min_size);
+            assert!(spec.min_size.is_some());
+            assert_eq!(spec.chrome, STANDARD_CHROME);
+            assert!(!spec.chrome.full_size_content);
+            assert!(spec.chrome.traffic_lights.is_none());
+            assert!(!spec.chrome.drag_regions);
+            assert_eq!(spec.chrome.titlebar_inset(), 0.0);
+            assert!(spec.chrome.traffic_light_rects().is_none());
         }
     }
 

@@ -11,6 +11,10 @@ use app_service_core::{
 };
 use capture_protocol_core::wire;
 use capture_protocol_core::{CommandKind, Diagnostics, Source};
+use native_instruments::{
+    BenchInstrumentTargets, BenchInstrumentsUpdate, BenchPreset, InstrumentDisplayState,
+    ScopeChannel,
+};
 use rune::{Key, KeyEvent, Tx};
 
 use super::agent::{
@@ -18,6 +22,7 @@ use super::agent::{
     AgentPendingRequest, AgentRequestKind, AgentSnapshotEnvelope, AgentWireMessage,
     failure_payload, serialize_wire,
 };
+use super::bench::{BenchConfig, BenchController};
 use super::command::{encode_service_command, encode_simple_command, resolve_recording_path};
 use super::discovery::{
     AutoConnectFailureClass, CameraCandidate, CameraDiscovery, CameraDiscoverySnapshot,
@@ -46,6 +51,60 @@ use super::wake::WakeNotify;
 pub const DEFAULT_PREVIEW_FPS: u16 = 120;
 pub const COMMAND_CONFIRM_TIMEOUT_SECONDS: f64 = 5.0;
 const MAX_PENDING_COMMANDS: usize = 16;
+pub const BRIDGE_RECORDING_PREPARATION_TIMEOUT_SECONDS: f64 = 15.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgePreparationStage {
+    CalibratingHotPixels,
+    DarkeningDisplays,
+    ArmingBench,
+}
+
+impl BridgePreparationStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CalibratingHotPixels => "Calibrating hot pixels",
+            Self::DarkeningDisplays => "Darkening displays",
+            Self::ArmingBench => "Arming bench",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgeRecordingPreparation {
+    Idle,
+    Active {
+        stage: BridgePreparationStage,
+        destination: PathBuf,
+        preset_summary: String,
+    },
+    Failed {
+        stage: BridgePreparationStage,
+        message: String,
+    },
+    Cancelled {
+        stage: BridgePreparationStage,
+        message: String,
+    },
+}
+
+impl Default for BridgeRecordingPreparation {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+struct ActiveBenchPreparation {
+    stage: BridgePreparationStage,
+    destination: Option<String>,
+    targets: BenchInstrumentTargets,
+    preset: BenchPreset,
+    display_generation_required: Option<u64>,
+    arm_generation: Option<u64>,
+    arm_started: bool,
+    darken_started: bool,
+    deadline: f64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayPlaybackOptions {
@@ -100,6 +159,14 @@ enum PendingResolution {
 
 pub struct ServiceBridge {
     wake: Arc<WakeNotify>,
+    bench: BenchController,
+    bench_requested_config: BenchConfig,
+    bench_config_initialized: bool,
+    bench_config_pending: bool,
+    bench_preparation_active: Option<ActiveBenchPreparation>,
+    bench_preparation_view: BridgeRecordingPreparation,
+    bench_darkened_for_recording: bool,
+    last_recording_active: bool,
     service: AppService,
     supervisor: SupervisorController,
     replay: ReplayAnalysisManager,
@@ -160,9 +227,21 @@ impl ServiceBridge {
         settings: Settings,
     ) -> Self {
         let wake = Arc::new(WakeNotify::new());
+        let bench = BenchController::new(Arc::clone(&wake));
         let service = AppService::new(settings.clone());
         let last_service_state = service.state_view();
         Self {
+            bench,
+            bench_requested_config: BenchConfig {
+                targets: BenchInstrumentTargets::None,
+                preset: BenchPreset::default(),
+            },
+            bench_config_initialized: false,
+            bench_config_pending: false,
+            bench_preparation_active: None,
+            bench_preparation_view: BridgeRecordingPreparation::Idle,
+            bench_darkened_for_recording: false,
+            last_recording_active: false,
             supervisor: SupervisorController::new(Arc::clone(&wake)),
             replay: ReplayAnalysisManager::new(),
             discovery: CameraDiscovery::new(Arc::clone(&wake)),
@@ -286,6 +365,190 @@ impl ServiceBridge {
 
     pub fn settings(&self) -> &Settings {
         self.service.settings()
+    }
+
+    pub fn bench_update(&self) -> &BenchInstrumentsUpdate {
+        self.bench.update()
+    }
+
+    pub fn bench_revision(&self) -> u64 {
+        self.bench.revision()
+    }
+
+    pub fn bench_targets(&self) -> BenchInstrumentTargets {
+        self.bench
+            .desired_config()
+            .map_or(BenchInstrumentTargets::None, |config| config.targets)
+    }
+
+    pub fn bench_active_preset(&self) -> BenchPreset {
+        self.bench
+            .desired_config()
+            .map_or(self.bench_requested_config.preset, |config| config.preset)
+    }
+
+    pub fn bench_applying_targets(&self) -> Option<BenchInstrumentTargets> {
+        self.bench.applying_targets()
+    }
+
+    pub fn bench_output_on(&self) -> Option<bool> {
+        self.bench.output_on()
+    }
+
+    pub fn bench_last_error(&self) -> Option<&str> {
+        self.bench.last_error()
+    }
+
+    pub fn bench_preparation(&self) -> &BridgeRecordingPreparation {
+        &self.bench_preparation_view
+    }
+
+    pub fn bench_preparation_active(&self) -> bool {
+        self.bench_preparation_active.is_some()
+    }
+
+    pub fn sync_bench_configuration(
+        &mut self,
+        targets: BenchInstrumentTargets,
+        preset: BenchPreset,
+    ) -> bool {
+        let next = BenchConfig { targets, preset };
+        if self.bench_config_initialized && self.bench_requested_config == next {
+            return false;
+        }
+        self.bench_config_initialized = true;
+        self.bench_requested_config = next;
+        self.bench_config_pending = true;
+        self.try_apply_bench_configuration();
+        true
+    }
+
+    fn bench_config_busy(&self) -> bool {
+        self.bench_preparation_active.is_some() || self.recording_context_locked()
+    }
+
+    fn recording_context_locked(&self) -> bool {
+        self.service.recording().is_active()
+            || self.service.recording().pending_sequence().is_some()
+            || matches!(
+                self.supervisor
+                    .snapshot()
+                    .diagnostics
+                    .as_ref()
+                    .and_then(|diagnostics| diagnostics.recording.phase),
+                Some(
+                    wire::RecordingPhase::Starting
+                        | wire::RecordingPhase::Recording
+                        | wire::RecordingPhase::Flushing
+                )
+            )
+    }
+
+    fn try_apply_bench_configuration(&mut self) -> bool {
+        if !self.bench_config_pending || self.bench_config_busy() {
+            return false;
+        }
+        self.bench_config_pending = false;
+        let config = self.bench_requested_config;
+        let darken = self.service.settings().darken_bench_displays;
+        if !config.targets.is_empty() || darken {
+            self.bench.ensure_started();
+        }
+        let changed = self.bench.sync_desired(config.targets, config.preset);
+        if let Some(error) = self.bench.last_error().map(str::to_owned) {
+            self.set_status_line(format!("Bench settings could not be applied: {error}"));
+        }
+        self.refresh_hardware_observation();
+        changed
+    }
+
+    pub fn apply_bench_targets(
+        &mut self,
+        requested: BenchInstrumentTargets,
+    ) -> Result<(), BridgeError> {
+        self.ensure_admission()?;
+        if self.recording_context_locked() || self.bench_preparation_active.is_some() {
+            return Err(BridgeError::InvalidInput(
+                "Stop recording or cancel preparation before changing bench settings.",
+            ));
+        }
+        let current = self
+            .bench
+            .desired_config()
+            .map_or(BenchInstrumentTargets::None, |config| config.targets);
+        let targets = BenchInstrumentTargets::from_sections(
+            current.includes_wavegen() || requested.includes_wavegen(),
+            current.includes_scope() || requested.includes_scope(),
+        );
+        let preset = self.bench_requested_config.preset;
+        match self.bench.apply_targets(targets, preset) {
+            Ok(_) => {
+                let summary = bench_preset_summary(targets, &preset);
+                self.set_status_line(format!("Bench presets applied with output off: {summary}."));
+                self.refresh_hardware_observation();
+                self.mark_visible();
+                Ok(())
+            }
+            Err(error) => {
+                self.set_status_line(format!("Could not apply bench presets: {error}"));
+                Err(BridgeError::BenchInstrument(error))
+            }
+        }
+    }
+
+    pub fn recheck_bench_usb(&mut self) -> Result<(), BridgeError> {
+        self.ensure_admission()?;
+        if self.recording_context_locked() || self.bench_preparation_active.is_some() {
+            return Err(BridgeError::InvalidInput(
+                "Stop recording or cancel preparation before rechecking bench USB.",
+            ));
+        }
+        match self.bench.recheck() {
+            Ok(_) => {
+                self.set_status_line("Bench USB status refreshed.");
+                self.refresh_hardware_observation();
+                self.mark_visible();
+                Ok(())
+            }
+            Err(error) => {
+                self.set_status_line(format!("Bench USB recheck failed: {error}"));
+                Err(BridgeError::BenchInstrument(error))
+            }
+        }
+    }
+
+    pub fn measure_bench_lvdt(&mut self, channel: ScopeChannel) -> Result<(), BridgeError> {
+        self.ensure_admission()?;
+        self.bench
+            .measure_lvdt(channel)
+            .map_err(BridgeError::BenchInstrument)
+    }
+
+    pub fn cancel_bench_preparation(&mut self) -> Result<bool, BridgeError> {
+        self.ensure_admission()?;
+        let Some(active) = self.bench_preparation_active.take() else {
+            return Ok(false);
+        };
+        let mut message = "Recording preparation cancelled.".to_owned();
+        if active.arm_started
+            && let Err(error) = self.bench.fence_arm()
+        {
+            message.push_str(&format!(
+                " The wavegen output could not be restaged off: {error}"
+            ));
+        }
+        if active.darken_started
+            && let Err(error) = self.bench.restore_displays()
+        {
+            message.push_str(&format!(" Bench displays could not be restored: {error}"));
+        }
+        self.bench_preparation_view = BridgeRecordingPreparation::Cancelled {
+            stage: active.stage,
+            message: message.clone(),
+        };
+        self.set_status_line(message);
+        self.mark_visible();
+        Ok(true)
     }
 
     pub fn notices(&self) -> &app_service_core::NotificationCenter {
@@ -702,7 +965,358 @@ impl ServiceBridge {
     }
 
     pub fn start_recording(&mut self, destination: Option<&str>) -> Result<(), BridgeError> {
-        self.submit_command(ServiceCommand::StartRecording, destination)
+        self.ensure_admission()?;
+        if self.bench_preparation_active.is_some() {
+            return Err(BridgeError::InvalidInput(
+                "Recording preparation is already active.",
+            ));
+        }
+        let plan = self.service.reconcile_plan().clone();
+        let preparation = plan.preparation;
+        if !preparation.any() {
+            return self.submit_command_from_source(
+                ServiceCommand::StartRecording,
+                CommandSource::Ui,
+                destination,
+            );
+        }
+        if self.service.preparation().failure().is_some() {
+            self.retry_preparation()?;
+        }
+        self.bench_preparation_view = BridgeRecordingPreparation::Idle;
+        let destination_owned = destination.map(str::to_owned);
+        let destination_display = destination_owned
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(self.service.settings().output_dir.clone()));
+        let targets = BenchInstrumentTargets::from_sections(
+            plan.requirements.wavegen_required(),
+            plan.requirements.scope_required(),
+        );
+        let preset = self.bench_requested_config.preset;
+        let preset_summary = bench_preset_summary(targets, &preset);
+        if preparation.calibrate_hot_pixels {
+            self.fail_bench_preparation_immediate(
+                BridgePreparationStage::CalibratingHotPixels,
+                "Hot-pixel pre-calibration is not connected to the Rune capture worker yet. Disable Pre-calibrate pixels in Settings, then start recording again.".to_owned(),
+            );
+            return Ok(());
+        }
+        let first_stage = if preparation.darken_displays {
+            BridgePreparationStage::DarkeningDisplays
+        } else {
+            BridgePreparationStage::ArmingBench
+        };
+        if let Err(error) = (BenchConfig { targets, preset }).validate() {
+            self.fail_bench_preparation_immediate(
+                first_stage,
+                format!("Bench preset is invalid: {error}"),
+            );
+            return Ok(());
+        }
+        if !self.bench.has_session() {
+            self.bench.ensure_started();
+        }
+        if !self.bench.has_session() {
+            self.fail_bench_preparation_immediate(
+                first_stage,
+                "The bench instrument worker is unavailable. Check the USB connections, then start recording again.".to_owned(),
+            );
+            return Ok(());
+        }
+        self.bench.set_desired_for_arm(targets, preset);
+        let deadline = self.clock + BRIDGE_RECORDING_PREPARATION_TIMEOUT_SECONDS;
+        if preparation.darken_displays {
+            match self.bench.darken_displays() {
+                Ok(generation) => {
+                    self.bench_preparation_active = Some(ActiveBenchPreparation {
+                        stage: BridgePreparationStage::DarkeningDisplays,
+                        destination: destination_owned,
+                        targets,
+                        preset,
+                        display_generation_required: Some(generation),
+                        arm_generation: None,
+                        arm_started: false,
+                        darken_started: true,
+                        deadline,
+                    });
+                    self.bench_preparation_view = BridgeRecordingPreparation::Active {
+                        stage: BridgePreparationStage::DarkeningDisplays,
+                        destination: destination_display,
+                        preset_summary,
+                    };
+                    self.set_status_line("Preparing recording: darkening bench displays…");
+                    self.mark_visible();
+                    Ok(())
+                }
+                Err(error) => {
+                    self.fail_bench_preparation_immediate(
+                        BridgePreparationStage::DarkeningDisplays,
+                        error.to_string(),
+                    );
+                    Ok(())
+                }
+            }
+        } else {
+            self.bench_preparation_active = Some(ActiveBenchPreparation {
+                stage: BridgePreparationStage::ArmingBench,
+                destination: destination_owned,
+                targets,
+                preset,
+                display_generation_required: None,
+                arm_generation: None,
+                arm_started: false,
+                darken_started: false,
+                deadline,
+            });
+            self.bench_preparation_view = BridgeRecordingPreparation::Active {
+                stage: BridgePreparationStage::ArmingBench,
+                destination: destination_display,
+                preset_summary,
+            };
+            self.begin_bench_arming();
+            Ok(())
+        }
+    }
+
+    fn begin_bench_arming(&mut self) {
+        let Some(active) = self.bench_preparation_active.as_ref() else {
+            return;
+        };
+        let targets = active.targets;
+        let preset = active.preset;
+        let deadline = self.clock + BRIDGE_RECORDING_PREPARATION_TIMEOUT_SECONDS;
+        if let Some(active) = self.bench_preparation_active.as_mut() {
+            active.stage = BridgePreparationStage::ArmingBench;
+            active.arm_started = true;
+            active.deadline = deadline;
+        }
+        self.bench.set_desired_for_arm(targets, preset);
+        match self.bench.arm_for_recording(targets, preset) {
+            Ok(generation) => {
+                if let Some(active) = self.bench_preparation_active.as_mut() {
+                    active.arm_generation = Some(generation);
+                }
+                self.set_status_line("Preparing recording: arming bench instruments…");
+                self.mark_visible();
+            }
+            Err(error) => {
+                self.fail_active_bench_preparation(error.to_string());
+            }
+        }
+    }
+
+    fn complete_core_preparation_step(
+        &mut self,
+        step: app_service_core::PreparationStep,
+    ) -> Result<(), BridgeError> {
+        if self.service.preparation().progress().is_completed(step) {
+            return Ok(());
+        }
+        self.complete_preparation_step(step)
+    }
+
+    fn fail_core_preparation(&mut self, message: String) {
+        let next = self.service.preparation().next_step();
+        if let Some(step) = next {
+            if let Err(error) = self.fail_preparation_step(step, message.clone()) {
+                self.set_status_line(format!("{message} ({error})"));
+            }
+        } else {
+            self.set_status_line(message);
+        }
+        self.mark_visible();
+    }
+
+    fn fail_bench_preparation_immediate(
+        &mut self,
+        stage: BridgePreparationStage,
+        mut message: String,
+    ) {
+        if let Err(error) = self.bench.fence_arm() {
+            message.push_str(&format!(" Wavegen cleanup failed: {error}."));
+        }
+        if self.bench.has_session()
+            && let Err(error) = self.bench.restore_displays()
+        {
+            message.push_str(&format!(" Display restore failed: {error}."));
+        }
+        self.bench_preparation_view = BridgeRecordingPreparation::Failed {
+            stage,
+            message: message.clone(),
+        };
+        self.fail_core_preparation(message);
+    }
+
+    fn fail_active_bench_preparation(&mut self, mut message: String) {
+        let Some(active) = self.bench_preparation_active.take() else {
+            return;
+        };
+        if active.arm_started
+            && let Err(error) = self.bench.fence_arm()
+        {
+            message.push_str(&format!(" Wavegen cleanup failed: {error}."));
+        }
+        if active.darken_started
+            && let Err(error) = self.bench.restore_displays()
+        {
+            message.push_str(&format!(" Display restore failed: {error}."));
+        }
+        self.bench_preparation_view = BridgeRecordingPreparation::Failed {
+            stage: active.stage,
+            message: message.clone(),
+        };
+        self.fail_core_preparation(message);
+    }
+
+    fn finish_bench_preparation(&mut self) {
+        let Some(active) = self.bench_preparation_active.take() else {
+            return;
+        };
+        let destination = active.destination.clone();
+        match self.submit_command_from_source(
+            ServiceCommand::StartRecording,
+            CommandSource::Ui,
+            destination.as_deref(),
+        ) {
+            Ok(()) => {
+                self.bench_preparation_view = BridgeRecordingPreparation::Idle;
+                self.bench.finish_preparation_arm();
+                if active.darken_started {
+                    self.bench_darkened_for_recording = true;
+                }
+                self.last_recording_active = true;
+                self.mark_visible();
+            }
+            Err(error) => {
+                let mut message = format!("Could not start recording: {error}");
+                if active.arm_started
+                    && let Err(error) = self.bench.fence_arm()
+                {
+                    message.push_str(&format!(" Wavegen cleanup failed: {error}."));
+                }
+                if active.darken_started
+                    && let Err(error) = self.bench.restore_displays()
+                {
+                    message.push_str(&format!(" Display restore failed: {error}."));
+                }
+                self.bench_preparation_view = BridgeRecordingPreparation::Failed {
+                    stage: active.stage,
+                    message: message.clone(),
+                };
+                self.fail_core_preparation(message);
+            }
+        }
+    }
+
+    fn advance_bench_preparation(&mut self, clock: f64) {
+        let Some(active) = self.bench_preparation_active.as_ref() else {
+            return;
+        };
+        let stage = active.stage;
+        let deadline = active.deadline;
+        let targets = active.targets;
+        let preset = active.preset;
+        let display_generation = active.display_generation_required;
+        let arm_generation = active.arm_generation;
+        if clock >= deadline {
+            self.fail_active_bench_preparation(
+                "Timed out waiting for bench instruments to verify over USB. Check their connections, then start recording again."
+                    .to_owned(),
+            );
+            return;
+        }
+        let update = self.bench.update().clone();
+        match stage {
+            BridgePreparationStage::CalibratingHotPixels => {}
+            BridgePreparationStage::DarkeningDisplays => {
+                let Some(display_generation) = display_generation else {
+                    return;
+                };
+                if let Err(error) = native_instruments::recording_display_gate_for_generation(
+                    true,
+                    display_generation,
+                    &update,
+                ) {
+                    let terminal = update.display_generation >= display_generation
+                        && (matches!(
+                            update.wavegen_display,
+                            InstrumentDisplayState::Unreachable
+                                | InstrumentDisplayState::Failed { .. }
+                        ) || matches!(
+                            update.scope_display,
+                            InstrumentDisplayState::Unreachable
+                                | InstrumentDisplayState::Failed { .. }
+                        ));
+                    if terminal {
+                        self.fail_active_bench_preparation(error);
+                    }
+                    return;
+                }
+                if let Err(error) = self.complete_core_preparation_step(
+                    app_service_core::PreparationStep::DarkenDisplays,
+                ) {
+                    self.fail_active_bench_preparation(error.to_string());
+                    return;
+                }
+                if targets.is_empty() {
+                    self.finish_bench_preparation();
+                } else {
+                    self.begin_bench_arming();
+                }
+            }
+            BridgePreparationStage::ArmingBench => {
+                if let Some(display_generation) = display_generation
+                    && let Err(error) = native_instruments::recording_display_gate_for_generation(
+                        true,
+                        display_generation,
+                        &update,
+                    )
+                {
+                    self.fail_active_bench_preparation(error);
+                    return;
+                }
+                let Some(arm_generation) = arm_generation else {
+                    return;
+                };
+                match native_instruments::recording_setup_gate(
+                    targets,
+                    arm_generation,
+                    &preset,
+                    &update,
+                ) {
+                    Ok(()) => {
+                        if let Err(error) = self.complete_core_preparation_step(
+                            app_service_core::PreparationStep::ArmBench,
+                        ) {
+                            self.fail_active_bench_preparation(error.to_string());
+                            return;
+                        }
+                        self.finish_bench_preparation();
+                    }
+                    Err(error) => {
+                        if update.setup_generation >= arm_generation {
+                            self.fail_active_bench_preparation(error);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_recording_bench_lifecycle(&mut self) -> bool {
+        let active = self.recording_context_locked();
+        let mut changed = false;
+        if self.last_recording_active && !active && self.bench_darkened_for_recording {
+            self.bench_darkened_for_recording = false;
+            if let Err(error) = self.bench.restore_displays() {
+                self.set_status_line(format!("Could not restore bench displays: {error}"));
+            }
+            changed = true;
+            self.mark_visible();
+        }
+        self.last_recording_active = active;
+        changed
     }
 
     pub fn stop_recording(&mut self) -> Result<(), BridgeError> {
@@ -759,13 +1373,10 @@ impl ServiceBridge {
             ),
         }
         .map_err(BridgeError::Supervisor)?;
-        if let SourceLaunchRequest::Replay { path, .. } = &request {
-            self.replay.bind_source(path.clone());
+        if let SourceLaunchRequest::Replay { .. } = &request {
             self.rerun
                 .configure(None)
                 .map_err(|error| BridgeError::Rerun(error))?;
-        } else {
-            self.replay.clear_source();
         }
         let launch = SupervisorLaunch {
             program: default_worker_program(source),
@@ -775,6 +1386,11 @@ impl ServiceBridge {
         self.supervisor
             .start_session(launch)
             .map_err(BridgeError::Supervisor)?;
+        if let SourceLaunchRequest::Replay { path, .. } = request {
+            self.replay.bind_source(path);
+        } else {
+            self.replay.clear_source();
+        }
         self.pending_commands.clear();
         self.last_session_generation = 0;
         self.run_internal(ServiceInput::ObserveSource {
@@ -810,7 +1426,6 @@ impl ServiceBridge {
             .map_err(BridgeError::Supervisor)?;
         if stopped {
             self.set_status_line("Stopping capture…");
-            self.mark_visible();
         }
         Ok(stopped)
     }
@@ -1224,6 +1839,24 @@ impl ServiceBridge {
         self.agent.stop();
         self.rerun.shutdown();
         self.discovery.cancel_search();
+        let mut cleanup_error = None;
+        if let Some(active) = self.bench_preparation_active.take() {
+            if active.arm_started
+                && let Err(error) = self.bench.fence_arm()
+            {
+                cleanup_error = Some(format!("Shutdown wavegen cleanup failed: {error}"));
+            }
+            if active.darken_started
+                && let Err(error) = self.bench.restore_displays()
+            {
+                cleanup_error = Some(format!("Shutdown display restore failed: {error}"));
+            }
+            self.bench_preparation_view = BridgeRecordingPreparation::Idle;
+        }
+        if let Some(error) = cleanup_error {
+            self.set_status_line(error);
+        }
+        self.bench.shutdown();
         let snapshot = self.supervisor.snapshot();
         if !snapshot.phase.is_active() {
             self.shutdown.note_cleanup_settled(generation);
@@ -1245,7 +1878,13 @@ impl ServiceBridge {
         let voice_idle = !self.voice.is_active();
         let agent_idle = !self.agent.is_active();
         let discovery_idle = !self.discovery.snapshot().status.is_searching();
-        let settled = supervisor_idle && jobs_idle && voice_idle && agent_idle && discovery_idle;
+        let bench_idle = self.bench.is_shutdown_settled();
+        let settled = supervisor_idle
+            && jobs_idle
+            && voice_idle
+            && agent_idle
+            && discovery_idle
+            && bench_idle;
         if settled {
             self.shutdown.note_cleanup_settled(generation);
         }
@@ -1292,6 +1931,8 @@ impl ServiceBridge {
         self.event_jobs.reopen_after_rejected_shutdown();
         self.voice.reopen_after_rejected_shutdown();
         self.rerun.reopen_after_rejected_shutdown();
+        self.bench_config_pending = true;
+        self.try_apply_bench_configuration();
     }
 
     fn request_voice_stop(&mut self) {
@@ -1348,6 +1989,11 @@ impl ServiceBridge {
             )
         {
             observation.camera = HardwarePresence::Available;
+        }
+        if let Some(presence) = self.bench.presence() {
+            observation.waveform_generator = presence.waveform_generator;
+            observation.oscilloscope = presence.oscilloscope;
+            observation.display = presence.display;
         }
         if observation == self.hardware_observation {
             return;
@@ -1654,6 +2300,9 @@ impl ServiceBridge {
         if let Some(deadline) = discovery.retry_deadline_clock {
             consider(deadline.max(clock));
         }
+        if let Some(active) = self.bench_preparation_active.as_ref() {
+            consider(active.deadline.max(clock));
+        }
         next
     }
 
@@ -1714,6 +2363,10 @@ impl ServiceBridge {
 
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
         self.clock = clock;
+        if self.bench.poll_update().is_some() {
+            self.refresh_hardware_observation();
+            self.mark_visible();
+        }
         if let Some((snapshot, revision)) = self.supervisor.refresh() {
             self.reconcile_snapshot(&snapshot);
             self.publish_agent_for_snapshot(&snapshot);
@@ -1808,6 +2461,9 @@ impl ServiceBridge {
         {
             self.run_internal(ServiceInput::DrainBridgeQueue);
         }
+        self.try_apply_bench_configuration();
+        self.sync_recording_bench_lifecycle();
+        self.advance_bench_preparation(clock);
         self.check_pending_deadlines(clock);
         let _shutdown_action = self.poll_shutdown(clock);
         let current_state = self.service.state_view();
@@ -1878,6 +2534,40 @@ impl ServiceBridge {
     #[cfg(test)]
     pub(crate) fn test_take_sent(&mut self) -> Vec<Vec<u8>> {
         self.supervisor.test_take_sent()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_install_bench_links(
+        &mut self,
+        wavegen: Option<Box<dyn native_instruments::InstrumentLink>>,
+        scope: Option<Box<dyn native_instruments::InstrumentLink>>,
+    ) -> Result<(), String> {
+        self.bench.install_test_links(wavegen, scope)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_bench_published_sequence(&self) -> u64 {
+        self.bench.published_sequence()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_wait_bench_published_after(
+        &self,
+        after: u64,
+        timeout: std::time::Duration,
+    ) -> Result<u64, String> {
+        self.bench.wait_published_after(after, timeout)
+    }
+}
+
+fn bench_preset_summary(targets: BenchInstrumentTargets, preset: &BenchPreset) -> String {
+    match targets {
+        BenchInstrumentTargets::None => "No bench instruments".to_owned(),
+        BenchInstrumentTargets::WavegenOnly => preset.wavegen.summary(),
+        BenchInstrumentTargets::ScopeOnly => preset.scope.summary(),
+        BenchInstrumentTargets::Both => {
+            format!("{} · {}", preset.wavegen.summary(), preset.scope.summary())
+        }
     }
 }
 

@@ -1,183 +1,90 @@
 use crate::rune_ui::tokens::{
-    COLLAPSED_RAIL_WIDTH, COLUMN_GUTTER_WIDTH, MIN_SHELL_VIEWPORT_HEIGHT, MIN_SHELL_VIEWPORT_WIDTH,
-    RAIL_DEFAULT_WIDTH, RAIL_MIN_WIDTH, VIEWPORT_INSET,
+    COLLAPSED_RAIL_WIDTH_REM, COLUMN_GUTTER_WIDTH_REM, MIN_SHELL_VIEWPORT_HEIGHT,
+    RAIL_DEFAULT_WIDTH_REM, RAIL_MIN_WIDTH_REM, VIEWPORT_INSET_REM, rem_size_for_width,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ShellLayout {
-    pub rails: bool,
-}
-
-pub fn shell_layout(viewport_width: f32, viewport_height: f32) -> ShellLayout {
-    ShellLayout {
-        rails: viewport_width >= MIN_SHELL_VIEWPORT_WIDTH
-            && viewport_height > MIN_SHELL_VIEWPORT_HEIGHT,
-    }
-}
-
-pub fn is_wide(width: f32) -> bool {
-    width >= MIN_SHELL_VIEWPORT_WIDTH
-}
+pub const SHELL_MIN_CENTRE_WIDTH_REM: f32 = 32.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RailSide {
-    Left,
-    Right,
-}
-
-impl RailSide {
-    pub fn direction(self) -> f32 {
-        match self {
-            Self::Left => 1.0,
-            Self::Right => -1.0,
-        }
-    }
-
-    pub fn collapse_label(self) -> &'static str {
-        match self {
-            Self::Left => "Hide controls",
-            Self::Right => "Hide inspection",
-        }
-    }
-
-    pub fn expand_label(self) -> &'static str {
-        match self {
-            Self::Left => "Show controls",
-            Self::Right => "Show inspection",
-        }
-    }
-
-    pub fn collapse_glyph(self) -> &'static str {
-        match self {
-            Self::Left => "‹",
-            Self::Right => "›",
-        }
-    }
-
-    pub fn expand_glyph(self) -> &'static str {
-        match self {
-            Self::Left => "›",
-            Self::Right => "‹",
-        }
-    }
+pub enum ShellMode {
+    Rails,
+    Stacked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RailSlot {
-    pub width: f32,
-    pub collapsed: bool,
-}
-
-impl RailSlot {
-    pub fn effective_width(self) -> f32 {
-        if self.collapsed {
-            COLLAPSED_RAIL_WIDTH
-        } else {
-            self.width
-        }
-    }
+pub struct ShellLayoutInput {
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub left_width_rem: f32,
+    pub left_collapsed: bool,
+    pub right_width_rem: f32,
+    pub right_collapsed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SplitDrag {
-    pub side: RailSide,
-    pub start_x: f32,
-    pub start_width: f32,
+pub struct ShellLayoutDecision {
+    pub mode: ShellMode,
+    pub rem_size: f32,
+    pub left_width_pts: f32,
+    pub right_width_pts: f32,
+    pub centre_width_pts: f32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct LayoutState {
-    pub left: RailSlot,
-    pub right: RailSlot,
-    pub drag: Option<SplitDrag>,
-}
-
-impl Default for LayoutState {
-    fn default() -> Self {
-        let slot = RailSlot {
-            width: RAIL_DEFAULT_WIDTH,
-            collapsed: false,
-        };
-        Self {
-            left: slot,
-            right: slot,
-            drag: None,
-        }
+impl ShellLayoutDecision {
+    pub fn docks_rails(self) -> bool {
+        self.mode == ShellMode::Rails
     }
 }
 
-impl LayoutState {
-    pub fn slot(&self, side: RailSide) -> &RailSlot {
-        match side {
-            RailSide::Left => &self.left,
-            RailSide::Right => &self.right,
-        }
+fn finite_nonnegative(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
     }
+}
 
-    fn slot_mut(&mut self, side: RailSide) -> &mut RailSlot {
-        match side {
-            RailSide::Left => &mut self.left,
-            RailSide::Right => &mut self.right,
-        }
+fn effective_rail_width_rem(stored_width_rem: f32, collapsed: bool) -> f32 {
+    if collapsed {
+        return COLLAPSED_RAIL_WIDTH_REM;
     }
-
-    pub fn width(&self, side: RailSide) -> f32 {
-        self.slot(side).width
+    if stored_width_rem.is_finite() {
+        stored_width_rem.max(RAIL_MIN_WIDTH_REM)
+    } else {
+        RAIL_DEFAULT_WIDTH_REM
     }
+}
 
-    pub fn is_collapsed(&self, side: RailSide) -> bool {
-        self.slot(side).collapsed
+pub fn resolve_shell_layout(input: ShellLayoutInput) -> ShellLayoutDecision {
+    let viewport_width = finite_nonnegative(input.viewport_width);
+    let viewport_height = finite_nonnegative(input.viewport_height);
+    let rem_size = rem_size_for_width(viewport_width);
+    let content_width_pts = (viewport_width - 2.0 * VIEWPORT_INSET_REM * rem_size).max(0.0);
+    let stacked = ShellLayoutDecision {
+        mode: ShellMode::Stacked,
+        rem_size,
+        left_width_pts: content_width_pts,
+        right_width_pts: content_width_pts,
+        centre_width_pts: content_width_pts,
+    };
+    if viewport_height <= MIN_SHELL_VIEWPORT_HEIGHT || viewport_width <= 0.0 {
+        return stacked;
     }
-
-    pub fn toggle_collapsed(&mut self, side: RailSide, collapsed: bool) -> bool {
-        let slot = self.slot_mut(side);
-        if slot.collapsed == collapsed {
-            return false;
-        }
-        slot.collapsed = collapsed;
-        if self.drag.is_some_and(|drag| drag.side == side) {
-            self.drag = None;
-        }
-        true
+    let left_rem = effective_rail_width_rem(input.left_width_rem, input.left_collapsed);
+    let right_rem = effective_rail_width_rem(input.right_width_rem, input.right_collapsed);
+    let expanded_rails = u8::from(!input.left_collapsed) + u8::from(!input.right_collapsed);
+    let gutter_rem = f32::from(expanded_rails) * COLUMN_GUTTER_WIDTH_REM;
+    let available_rem = viewport_width / rem_size - 2.0 * VIEWPORT_INSET_REM - gutter_rem;
+    let centre_rem = available_rem - left_rem - right_rem;
+    if centre_rem + f32::EPSILON < SHELL_MIN_CENTRE_WIDTH_REM {
+        return stacked;
     }
-
-    pub fn begin_drag(&mut self, side: RailSide, x: f32) {
-        if self.is_collapsed(side) {
-            return;
-        }
-        self.drag = Some(SplitDrag {
-            side,
-            start_x: x,
-            start_width: self.width(side),
-        });
-    }
-
-    pub fn resize(&mut self, viewport_width: f32, x: f32) -> bool {
-        let Some(drag) = self.drag else {
-            return false;
-        };
-        let gutters = u16::from(!self.left.collapsed) + u16::from(!self.right.collapsed);
-        let available =
-            viewport_width - f32::from(gutters) * COLUMN_GUTTER_WIDTH - 2.0 * VIEWPORT_INSET;
-        if available < RAIL_MIN_WIDTH {
-            return false;
-        }
-        let width = (drag.start_width + (x - drag.start_x) * drag.side.direction())
-            .clamp(RAIL_MIN_WIDTH, available);
-        let slot = self.slot_mut(drag.side);
-        if (slot.width - width).abs() <= f32::EPSILON {
-            return false;
-        }
-        slot.width = width;
-        true
-    }
-
-    pub fn finish_drag(&mut self) {
-        self.drag = None;
-    }
-
-    pub fn reset_width(&mut self, side: RailSide) {
-        self.slot_mut(side).width = RAIL_DEFAULT_WIDTH;
+    ShellLayoutDecision {
+        mode: ShellMode::Rails,
+        rem_size,
+        left_width_pts: left_rem * rem_size,
+        right_width_pts: right_rem * rem_size,
+        centre_width_pts: centre_rem * rem_size,
     }
 }
 
@@ -185,127 +92,135 @@ impl LayoutState {
 mod tests {
     use super::*;
     use crate::rune_ui::tokens::{
-        COLLAPSED_RAIL_WIDTH, COLUMN_GUTTER_WIDTH, MIN_SHELL_VIEWPORT_HEIGHT, RAIL_DEFAULT_WIDTH,
-        RAIL_MIN_WIDTH, VIEWPORT_INSET,
+        COLLAPSED_RAIL_WIDTH_REM, MIN_SHELL_VIEWPORT_HEIGHT, RAIL_DEFAULT_WIDTH_REM,
+        RAIL_MIN_WIDTH_REM,
     };
 
-    fn viewport() -> f32 {
-        1200.0
+    fn input(
+        viewport_width: f32,
+        viewport_height: f32,
+        left_width_rem: f32,
+        left_collapsed: bool,
+        right_width_rem: f32,
+        right_collapsed: bool,
+    ) -> ShellLayoutInput {
+        ShellLayoutInput {
+            viewport_width,
+            viewport_height,
+            left_width_rem,
+            left_collapsed,
+            right_width_rem,
+            right_collapsed,
+        }
+    }
+
+    fn default_input(viewport_width: f32, viewport_height: f32) -> ShellLayoutInput {
+        input(
+            viewport_width,
+            viewport_height,
+            RAIL_DEFAULT_WIDTH_REM,
+            false,
+            RAIL_DEFAULT_WIDTH_REM,
+            false,
+        )
     }
 
     #[test]
-    fn shell_layout_stacks_below_the_supported_rail_width() {
-        assert!(!shell_layout(640.0, 480.0).rails);
-        assert!(!shell_layout(739.0, 900.0).rails);
-        assert!(shell_layout(740.0, 900.0).rails);
-        assert!(shell_layout(1200.0, 600.0).rails);
-        assert!(!shell_layout(1200.0, MIN_SHELL_VIEWPORT_HEIGHT).rails);
-        assert!(is_wide(740.0));
-        assert!(!is_wide(739.0));
+    fn supported_viewport_table_matches_the_shell_contract() {
+        for (width, height) in [
+            (640.0, 480.0),
+            (740.0, 480.0),
+            (740.0, 900.0),
+            (900.0, 700.0),
+        ] {
+            let decision = resolve_shell_layout(default_input(width, height));
+            assert_eq!(
+                decision.mode,
+                ShellMode::Stacked,
+                "{width}x{height} must stack"
+            );
+            assert!(!decision.docks_rails());
+        }
+        for (width, height) in [(1100.0, 480.0), (1100.0, 800.0), (1440.0, 900.0)] {
+            let decision = resolve_shell_layout(default_input(width, height));
+            assert_eq!(
+                decision.mode,
+                ShellMode::Rails,
+                "{width}x{height} must dock rails"
+            );
+            assert!(decision.docks_rails());
+            let minimum_centre = SHELL_MIN_CENTRE_WIDTH_REM * decision.rem_size;
+            assert!(
+                decision.centre_width_pts + 0.001 >= minimum_centre,
+                "{width}x{height} centre {} < {minimum_centre}",
+                decision.centre_width_pts
+            );
+        }
     }
 
     #[test]
-    fn rail_sides_have_directional_labels_and_glyphs() {
-        assert_eq!(RailSide::Left.direction(), 1.0);
-        assert_eq!(RailSide::Right.direction(), -1.0);
-        assert_eq!(RailSide::Left.collapse_label(), "Hide controls");
-        assert_eq!(RailSide::Right.expand_label(), "Show inspection");
-        assert_eq!(RailSide::Left.collapse_glyph(), "‹");
-        assert_eq!(RailSide::Right.expand_glyph(), "‹");
+    fn short_viewports_stack_even_when_wide_enough() {
+        let at_limit = resolve_shell_layout(default_input(1400.0, MIN_SHELL_VIEWPORT_HEIGHT));
+        assert_eq!(at_limit.mode, ShellMode::Stacked);
+        let above_limit =
+            resolve_shell_layout(default_input(1400.0, MIN_SHELL_VIEWPORT_HEIGHT + 1.0));
+        assert_eq!(above_limit.mode, ShellMode::Rails);
     }
 
     #[test]
-    fn rail_widths_can_fill_the_viewport_independently() {
-        let mut layout = LayoutState::default();
-        layout.left.width = 300.0;
-        layout.right.width = 260.0;
-        let maximum = viewport() - 2.0 * COLUMN_GUTTER_WIDTH - 2.0 * VIEWPORT_INSET;
-        layout.begin_drag(RailSide::Left, 100.0);
-        layout.resize(viewport(), 10_000.0);
-        assert_eq!(layout.left.width, maximum);
-        layout.begin_drag(RailSide::Left, 100.0);
-        layout.resize(viewport(), -10_000.0);
-        assert_eq!(layout.left.width, RAIL_MIN_WIDTH);
-    }
-
-    #[test]
-    fn rail_maximum_ignores_the_other_rail_width_and_collapse_state() {
-        let mut layout = LayoutState::default();
-        layout.right.width = 900.0;
-        layout.begin_drag(RailSide::Left, 0.0);
-        layout.resize(viewport(), 10_000.0);
+    fn collapsing_one_rail_frees_enough_centre_width_to_dock() {
+        let stacked = resolve_shell_layout(default_input(900.0, 700.0));
+        assert_eq!(stacked.mode, ShellMode::Stacked);
+        let collapsed_left = resolve_shell_layout(input(
+            900.0,
+            700.0,
+            RAIL_DEFAULT_WIDTH_REM,
+            true,
+            RAIL_DEFAULT_WIDTH_REM,
+            false,
+        ));
+        assert_eq!(collapsed_left.mode, ShellMode::Rails);
         assert_eq!(
-            layout.left.width,
-            viewport() - 2.0 * COLUMN_GUTTER_WIDTH - 2.0 * VIEWPORT_INSET
+            collapsed_left.left_width_pts,
+            COLLAPSED_RAIL_WIDTH_REM * collapsed_left.rem_size
         );
-        assert_eq!(layout.right.width, 900.0);
-        layout.toggle_collapsed(RailSide::Right, true);
-        layout.begin_drag(RailSide::Left, 0.0);
-        layout.resize(viewport(), 10_000.0);
         assert_eq!(
-            layout.left.width,
-            viewport() - COLUMN_GUTTER_WIDTH - 2.0 * VIEWPORT_INSET
+            collapsed_left.right_width_pts,
+            RAIL_DEFAULT_WIDTH_REM * collapsed_left.rem_size
         );
-        assert_eq!(layout.right.width, 900.0);
-        assert!(layout.is_collapsed(RailSide::Right));
     }
 
     #[test]
-    fn right_rail_drag_inverts_the_pointer_delta() {
-        let mut layout = LayoutState::default();
-        layout.right.width = 280.0;
-        layout.begin_drag(RailSide::Right, 100.0);
-        layout.resize(viewport(), 60.0);
-        assert_eq!(layout.right.width, 320.0);
-        layout.begin_drag(RailSide::Right, 100.0);
-        layout.resize(viewport(), 160.0);
-        assert_eq!(layout.right.width, 260.0);
+    fn stored_widths_below_minimum_resolve_to_minimum_without_mutation() {
+        let stored = RAIL_MIN_WIDTH_REM * 0.25;
+        let decision = resolve_shell_layout(input(1440.0, 900.0, stored, false, stored, false));
+        assert_eq!(decision.mode, ShellMode::Rails);
+        assert_eq!(
+            decision.left_width_pts,
+            RAIL_MIN_WIDTH_REM * decision.rem_size
+        );
+        assert_eq!(
+            decision.right_width_pts,
+            RAIL_MIN_WIDTH_REM * decision.rem_size
+        );
     }
 
     #[test]
-    fn collapse_cancels_a_drag_on_the_same_side() {
-        let mut layout = LayoutState::default();
-        layout.begin_drag(RailSide::Left, 100.0);
-        assert!(layout.toggle_collapsed(RailSide::Left, true));
-        assert!(layout.drag.is_none());
-        assert!(!layout.toggle_collapsed(RailSide::Left, true));
-        layout.begin_drag(RailSide::Left, 100.0);
-        assert!(layout.drag.is_none());
-    }
-
-    #[test]
-    fn resize_reports_only_real_width_changes() {
-        let mut layout = LayoutState::default();
-        layout.begin_drag(RailSide::Left, 100.0);
-        assert!(!layout.resize(viewport(), 100.0));
-        assert!(layout.resize(viewport(), 180.0));
-        assert_eq!(layout.left.width, RAIL_DEFAULT_WIDTH + 80.0);
-    }
-
-    #[test]
-    fn double_click_reset_and_collapse_are_independent() {
-        let mut layout = LayoutState::default();
-        layout.left.width = 320.0;
-        layout.toggle_collapsed(RailSide::Left, true);
-        assert!(layout.is_collapsed(RailSide::Left));
-        assert_eq!(layout.left.width, 320.0);
-        assert_eq!(layout.left.effective_width(), COLLAPSED_RAIL_WIDTH);
-        layout.reset_width(RailSide::Left);
-        assert_eq!(layout.left.width, RAIL_DEFAULT_WIDTH);
-        layout.toggle_collapsed(RailSide::Left, false);
-        assert!(!layout.is_collapsed(RailSide::Left));
-        assert_eq!(layout.width(RailSide::Left), RAIL_DEFAULT_WIDTH);
-        layout.begin_drag(RailSide::Left, 100.0);
-        layout.finish_drag();
-        assert!(layout.drag.is_none());
-    }
-
-    #[test]
-    fn tiny_viewport_refuses_rail_resize() {
-        let mut layout = LayoutState::default();
-        layout.begin_drag(RailSide::Left, 100.0);
-        let original = layout.left.width;
-        assert!(!layout.resize(10.0, 1000.0));
-        assert_eq!(layout.left.width, original);
+    fn oversized_or_non_finite_inputs_never_panic_or_dock() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+            let decision =
+                resolve_shell_layout(input(bad, bad, f32::NAN, false, f32::INFINITY, false));
+            assert_eq!(decision.mode, ShellMode::Stacked);
+            assert!(decision.centre_width_pts.is_finite());
+        }
+        let wide_stored = resolve_shell_layout(input(1440.0, 900.0, 1000.0, false, 1000.0, false));
+        assert_eq!(wide_stored.mode, ShellMode::Stacked);
+        let nan_stored =
+            resolve_shell_layout(input(1440.0, 900.0, f32::NAN, false, f32::NAN, false));
+        assert_eq!(nan_stored.mode, ShellMode::Rails);
+        assert_eq!(
+            nan_stored.left_width_pts,
+            RAIL_DEFAULT_WIDTH_REM * nan_stored.rem_size
+        );
     }
 }

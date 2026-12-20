@@ -11,11 +11,12 @@ use capture_protocol_core::wire;
 use rune::Tx;
 
 use crate::rune_app::bridge::{
-    ReplayPlaybackOptions, ShutdownAction, ShutdownIntent, SourceLaunchRequest, SupervisorPhase,
-    VoiceListenerPhase,
+    BridgePreparationStage, BridgeRecordingPreparation, ReplayPlaybackOptions, ShutdownAction,
+    ShutdownIntent, SourceLaunchRequest, SupervisorPhase, VoiceListenerPhase,
 };
 use crate::rune_app::plots::{
-    AppliedWaveform, NeedleAction, NeedleCalibration, NeedleSoftLimits,
+    AppliedWaveform, LVDT_HISTORY_CAPACITY, LvdtLiveStatus, LvdtObservation, NeedleAction,
+    NeedleCalibration, NeedleObservation, NeedleSoftLimits,
     WaveformFunction as PlotWaveformFunction, plot_window_seconds,
 };
 use crate::rune_app::preview::PreviewFrame;
@@ -25,9 +26,10 @@ use crate::rune_app::settings::{
 };
 use crate::rune_app::shell::{
     BenchTargets, CameraHardwareState, CaptureSource, CloseIntent, CloseResult, CommandProblem,
-    CommandStateSnapshot, DiagnosticsSnapshot, HardwareSnapshot, InstrumentSetupState,
-    NotificationFeed, PaintedPreviewFrame as ShellPaintedPreviewFrame, PendingLaunch, PiezoPhase,
-    PlaybackShortcut, RecordingPhase, RenameResult, ReplayCompletion, ReplaySnapshot, RerunPhase,
+    CommandStateSnapshot, DiagnosticsSnapshot, HardwareSnapshot, InstrumentDisplayState,
+    InstrumentSetupState, NotificationFeed, PaintedPreviewFrame as ShellPaintedPreviewFrame,
+    PendingLaunch, PiezoPhase, PlaybackShortcut, PreparationStage, RecordingPhase,
+    RecordingPreparationState, RenameResult, ReplayCompletion, ReplaySnapshot, RerunPhase,
     ScopeChannel, SessionNotice, SessionPhase, SessionSnapshot, SettingsGroup, SettingsUpdate,
     ShellCommand, ShellPreferences, ShellSnapshot,
 };
@@ -91,6 +93,112 @@ fn scope_channel_number_to_lvdt(number: u8) -> native_stream_types::LvdtChannel 
         2 => native_stream_types::LvdtChannel::Two,
         3 => native_stream_types::LvdtChannel::Three,
         _ => native_stream_types::LvdtChannel::Four,
+    }
+}
+
+fn bench_targets_from_preferences(
+    preferences: &Preferences,
+) -> native_instruments::BenchInstrumentTargets {
+    native_instruments::BenchInstrumentTargets::from_sections(
+        preferences.auto_setup_bench() && preferences.auto_setup_wavegen(),
+        preferences.auto_setup_bench() && preferences.auto_setup_scope(),
+    )
+}
+
+fn map_bridge_preparation_stage(stage: BridgePreparationStage) -> PreparationStage {
+    match stage {
+        BridgePreparationStage::CalibratingHotPixels => PreparationStage::CalibratingHotPixels,
+        BridgePreparationStage::DarkeningDisplays => PreparationStage::DarkeningDisplays,
+        BridgePreparationStage::ArmingBench => PreparationStage::ArmingBench,
+    }
+}
+
+fn map_bridge_preparation(value: &BridgeRecordingPreparation) -> RecordingPreparationState {
+    match value {
+        BridgeRecordingPreparation::Idle => RecordingPreparationState::Idle,
+        BridgeRecordingPreparation::Active {
+            stage,
+            destination,
+            preset_summary,
+        } => RecordingPreparationState::Active {
+            stage: map_bridge_preparation_stage(*stage),
+            destination: destination.clone(),
+            preset_summary: preset_summary.clone(),
+        },
+        BridgeRecordingPreparation::Failed { stage, message } => {
+            RecordingPreparationState::Failed {
+                stage: map_bridge_preparation_stage(*stage),
+                message: message.clone(),
+            }
+        }
+        BridgeRecordingPreparation::Cancelled { stage, message } => {
+            RecordingPreparationState::Cancelled {
+                stage: map_bridge_preparation_stage(*stage),
+                message: message.clone(),
+            }
+        }
+    }
+}
+
+fn map_native_setup_state(
+    state: &native_instruments::InstrumentSetupState,
+    summary: &str,
+) -> InstrumentSetupState {
+    match state {
+        native_instruments::InstrumentSetupState::Idle => InstrumentSetupState::Idle,
+        native_instruments::InstrumentSetupState::Staged { .. } => InstrumentSetupState::Staged {
+            summary: if summary.is_empty() {
+                "Staged, output off".to_owned()
+            } else {
+                format!("{summary} · output off")
+            },
+        },
+        native_instruments::InstrumentSetupState::Armed { .. } => InstrumentSetupState::Armed {
+            summary: if summary.is_empty() {
+                "Armed, output on".to_owned()
+            } else {
+                format!("{summary} · output on")
+            },
+        },
+        native_instruments::InstrumentSetupState::Unreachable => InstrumentSetupState::Unreachable,
+        native_instruments::InstrumentSetupState::Failed {
+            message,
+            technical_detail,
+        } => InstrumentSetupState::Failed {
+            message: message.clone(),
+            technical_detail: technical_detail.clone(),
+        },
+    }
+}
+
+fn map_native_display_state(
+    state: &native_instruments::InstrumentDisplayState,
+) -> InstrumentDisplayState {
+    match state {
+        native_instruments::InstrumentDisplayState::Unknown => InstrumentDisplayState::Unknown,
+        native_instruments::InstrumentDisplayState::Unreachable => {
+            InstrumentDisplayState::Unreachable
+        }
+        native_instruments::InstrumentDisplayState::Failed { message } => {
+            InstrumentDisplayState::Failed {
+                message: message.clone(),
+            }
+        }
+        native_instruments::InstrumentDisplayState::DarkConfirmed => {
+            InstrumentDisplayState::DarkConfirmed
+        }
+        native_instruments::InstrumentDisplayState::BlankedConfirmed => {
+            InstrumentDisplayState::BlankedConfirmed
+        }
+    }
+}
+
+fn map_bench_instrument_targets(
+    targets: native_instruments::BenchInstrumentTargets,
+) -> BenchTargets {
+    BenchTargets {
+        wavegen: targets.includes_wavegen(),
+        scope: targets.includes_scope(),
     }
 }
 
@@ -313,6 +421,7 @@ impl AppState {
         }
         changed |= self.drain_settings_effects();
         changed |= self.sync_settings();
+        changed |= self.sync_bench_configuration();
         changed |= self.sync_agent_bridge();
         changed |= self.sync_voice_runtime();
         changed |= self.sync_replay_host_context();
@@ -325,9 +434,10 @@ impl AppState {
         changed |= self.drain_replay_outbox();
         changed |= self.drain_device_commands(tx);
         changed |= self.drain_recording_context_outbox(tx);
-        changed |= self.apply_pending_launch();
+        changed |= self.apply_pending_launch(tx);
         changed |= self.sync_preview_evidence();
         changed |= self.sync_replay_needle();
+        changed |= self.sync_live_needle();
         let revision = self.base.bridge.visible_revision();
         if self.base.revision != revision {
             self.base.revision = revision;
@@ -491,6 +601,14 @@ impl AppState {
         false
     }
 
+    fn sync_bench_configuration(&mut self) -> bool {
+        let preferences = self.settings.preferences();
+        let targets = bench_targets_from_preferences(preferences);
+        self.base
+            .bridge
+            .sync_bench_configuration(targets, preferences.bench_preset())
+    }
+
     fn sync_replay_host_context(&mut self) -> bool {
         let snapshot = self.base.bridge.supervisor_snapshot();
         let service = self.base.bridge.service_state();
@@ -632,8 +750,10 @@ impl AppState {
             SupervisorPhase::Running | SupervisorPhase::Stopping | SupervisorPhase::Completed
         );
         let batches = self.base.bridge.take_replay_lvdt_events();
+        let mut replay_inactive_transition = false;
         if !replay_source || !replay_presentation_phase {
-            changed |= self.plots.replay_lvdt.reset_inactive();
+            replay_inactive_transition = self.plots.replay_lvdt.reset_inactive();
+            changed |= replay_inactive_transition;
         } else {
             if snapshot.phase == SupervisorPhase::Running {
                 changed |= self.plots.replay_lvdt.mark_waiting();
@@ -707,11 +827,180 @@ impl AppState {
             self.plots.selected_channel = selected_channel;
             changed = true;
         }
-        let observation = self.plots.replay_lvdt.observation(
-            self.plots.needle.calibration.as_ref(),
-            self.plots.needle.window_seconds,
+        if (replay_source && replay_presentation_phase) || replay_inactive_transition {
+            let observation = self.plots.replay_lvdt.observation(
+                self.plots.needle.calibration.as_ref(),
+                self.plots.needle.window_seconds,
+            );
+            changed |= self.plots.needle.apply_replay_lvdt(&observation);
+        }
+        changed
+    }
+
+    fn sync_live_needle(&mut self) -> bool {
+        let snapshot = self.base.bridge.supervisor_snapshot();
+        let live_camera = snapshot.source == Some(capture_protocol_core::Source::Camera)
+            && matches!(
+                snapshot.phase,
+                SupervisorPhase::Starting | SupervisorPhase::Running
+            );
+        let needle_visible = self
+            .shell
+            .active_centre_panes()
+            .contains(crate::rune_app::shell::CentrePaneKind::Needle);
+        let active = live_camera && needle_visible;
+        let selected_channel = self.settings.preferences().needle_scope_channel();
+        let mut changed = false;
+        if self.last_needle_lvdt_channel != selected_channel {
+            self.last_needle_lvdt_channel = selected_channel;
+            self.needle_lvdt_gate.reset_for_channel_change();
+            self.live_lvdt_samples.clear();
+            self.live_lvdt_attempted_generation = None;
+            self.live_lvdt_failed_generation = None;
+            changed = true;
+        }
+        let update = self.base.bridge.bench_update().clone();
+        let reading = update.lvdt.clone();
+        if self.needle_lvdt_gate.observe(&reading, active) {
+            changed = true;
+        }
+        if !active {
+            return changed;
+        }
+        let channel_matches = update.lvdt_channel == selected_channel;
+        let reading_status = if !channel_matches {
+            LvdtLiveStatus::Unknown
+        } else {
+            match &reading {
+                native_instruments::LvdtReading::Measured { mean_voltage_v, .. }
+                    if mean_voltage_v.is_finite() =>
+                {
+                    LvdtLiveStatus::Measured
+                }
+                native_instruments::LvdtReading::Measured { .. }
+                | native_instruments::LvdtReading::Failed { .. } => LvdtLiveStatus::Failed,
+                native_instruments::LvdtReading::Unknown => LvdtLiveStatus::Unknown,
+            }
+        };
+        let (live_voltage_v, live_peak_to_peak_v, live_captured_unix_ms) = if channel_matches {
+            match &reading {
+                native_instruments::LvdtReading::Measured {
+                    mean_voltage_v,
+                    peak_to_peak_voltage_v,
+                    measured_unix_ms,
+                } => (
+                    Some(*mean_voltage_v).filter(|value| value.is_finite()),
+                    peak_to_peak_voltage_v.filter(|value| value.is_finite() && *value >= 0.0),
+                    *measured_unix_ms,
+                ),
+                native_instruments::LvdtReading::Failed { .. }
+                | native_instruments::LvdtReading::Unknown => (None, None, 0),
+            }
+        } else {
+            self.live_lvdt_samples.clear();
+            (None, None, 0)
+        };
+        if channel_matches
+            && let native_instruments::LvdtReading::Measured {
+                mean_voltage_v,
+                peak_to_peak_voltage_v,
+                measured_unix_ms,
+            } = &reading
+            && mean_voltage_v.is_finite()
+            && !self
+                .live_lvdt_samples
+                .back()
+                .is_some_and(|last| last.measured_unix_ms == *measured_unix_ms)
+        {
+            if self.live_lvdt_samples.len() >= LVDT_HISTORY_CAPACITY {
+                self.live_lvdt_samples.pop_front();
+            }
+            self.live_lvdt_samples.push_back(LvdtObservation {
+                measured_unix_ms: *measured_unix_ms,
+                mean_voltage_v: *mean_voltage_v,
+                peak_to_peak_voltage_v: peak_to_peak_voltage_v
+                    .filter(|value| value.is_finite() && *value >= 0.0),
+            });
+            changed = true;
+        }
+        let scope_half_travel_mm = self
+            .plots
+            .needle
+            .calibration
+            .as_ref()
+            .and_then(|calibration| {
+                let snapshot = update.scope_snapshot.as_ref()?;
+                let readback = crate::needle_model::ScopeReadback::from_snapshot(snapshot);
+                let scale = readback.ch4_scale_v_per_div?;
+                let volts_per_mm = calibration.volts_per_mm.abs();
+                if !volts_per_mm.is_finite() || volts_per_mm <= 0.0 {
+                    return None;
+                }
+                let half =
+                    scale * crate::needle_model::SCOPE_VERTICAL_DIVISIONS / 2.0 / volts_per_mm;
+                (half.is_finite() && half > 0.0).then_some(half)
+            });
+        let now_unix_ms = if update.updated_unix_ms > 0 {
+            update.updated_unix_ms
+        } else {
+            live_captured_unix_ms
+        };
+        let observation = NeedleObservation {
+            live_voltage_v,
+            live_peak_to_peak_v,
+            live_captured_unix_ms,
+            live_status: reading_status,
+            scope_half_travel_mm,
+            samples: self.live_lvdt_samples.iter().copied().collect(),
+            now_unix_ms,
+            window_ms: self.plots.needle.window_seconds * 1_000.0,
+            phase: self.plots.needle.phase,
+        };
+        changed |= self.plots.needle.observe(&observation);
+        let setup_generation = update.setup_generation;
+        let reading_failed = reading_status == LvdtLiveStatus::Failed;
+        if reading_failed {
+            if self.live_lvdt_attempted_generation == Some(setup_generation) {
+                if self.live_lvdt_failed_generation != Some(setup_generation) {
+                    self.live_lvdt_failed_generation = Some(setup_generation);
+                }
+                return changed;
+            }
+            if self.live_lvdt_failed_generation == Some(setup_generation) {
+                return changed;
+            }
+        }
+        let scope_ready = matches!(
+            update.scope_setup,
+            native_instruments::InstrumentSetupState::Staged { .. }
+                | native_instruments::InstrumentSetupState::Armed { .. }
         );
-        changed |= self.plots.needle.apply_replay_lvdt(&observation);
+        let signature = crate::needle_model::BenchRequestSignature::from_update_for_channel(
+            &update,
+            selected_channel,
+        );
+        if scope_ready
+            && self
+                .needle_lvdt_gate
+                .should_request(update.updated_unix_ms, &signature)
+        {
+            let (request_ok, result) = match self.base.bridge.measure_bench_lvdt(selected_channel) {
+                Ok(()) => (true, Ok(())),
+                Err(error) => (
+                    false,
+                    Err(crate::needle_model::LvdtRequestError::rejected(
+                        error.to_string(),
+                    )),
+                ),
+            };
+            self.needle_lvdt_gate
+                .mark_requested(update.updated_unix_ms, signature, result);
+            if request_ok {
+                self.live_lvdt_attempted_generation = Some(setup_generation);
+                self.live_lvdt_failed_generation = None;
+            }
+            changed = true;
+        }
         changed
     }
 
@@ -820,7 +1109,7 @@ impl AppState {
             preview_pending: service.preview_pending,
             rerun_phase: map_rerun_phase(snapshot.visualization_phase()),
             rerun_pending: service.rerun_pending,
-            preparation: self.shell.preparation.clone(),
+            preparation: map_bridge_preparation(self.base.bridge.bench_preparation()),
             calibration: self.shell.calibration.clone(),
             problem,
             status_message: Some(self.base.bridge.status_line().to_owned()),
@@ -938,11 +1227,59 @@ impl AppState {
             },
             HardwarePresence::Unknown => InstrumentSetupState::Unknown,
         };
-        let targets = BenchTargets {
-            wavegen: self.settings.preferences().auto_setup_bench()
-                && self.settings.preferences().auto_setup_wavegen(),
-            scope: self.settings.preferences().auto_setup_bench()
-                && self.settings.preferences().auto_setup_scope(),
+        let bench_targets = self.base.bridge.bench_targets();
+        let targets = map_bench_instrument_targets(bench_targets);
+        let active_preset = self.base.bridge.bench_active_preset();
+        let wavegen_summary = if targets.wavegen {
+            active_preset.wavegen.summary()
+        } else {
+            String::new()
+        };
+        let scope_summary = if targets.scope {
+            active_preset.scope.summary()
+        } else {
+            String::new()
+        };
+        let bench_updated = self.base.bridge.bench_update();
+        let using_bench = bench_updated.updated_unix_ms != 0;
+        let applying = self
+            .base
+            .bridge
+            .bench_applying_targets()
+            .map(map_bench_instrument_targets);
+        let (
+            wavegen_setup,
+            scope_setup,
+            wavegen_display,
+            scope_display,
+            applying,
+            wavegen_output_on,
+        ) = if using_bench {
+            (
+                map_native_setup_state(&bench_updated.wavegen_setup, &wavegen_summary),
+                map_native_setup_state(&bench_updated.scope_setup, &scope_summary),
+                map_native_display_state(&bench_updated.wavegen_display),
+                map_native_display_state(&bench_updated.scope_display),
+                applying,
+                self.base.bridge.bench_output_on(),
+            )
+        } else {
+            (
+                if observation.waveform_generator == HardwarePresence::Unknown {
+                    existing.wavegen_setup
+                } else {
+                    setup_from_presence(observation.waveform_generator)
+                },
+                if observation.oscilloscope == HardwarePresence::Unknown {
+                    existing.scope_setup
+                } else {
+                    setup_from_presence(observation.oscilloscope)
+                },
+                existing.wavegen_display,
+                existing.scope_display,
+                existing.applying,
+                existing.wavegen_output_on,
+            )
         };
         let hardware = HardwareSnapshot {
             camera_hardware,
@@ -953,23 +1290,16 @@ impl AppState {
             piezo_message: diagnostics.and_then(|diagnostics| diagnostics.piezo.message.clone()),
             piezo_samples_received: diagnostics
                 .and_then(|diagnostics| diagnostics.piezo.samples_received),
-            wavegen_setup: if observation.waveform_generator == HardwarePresence::Unknown {
-                existing.wavegen_setup
-            } else {
-                setup_from_presence(observation.waveform_generator)
-            },
-            scope_setup: if observation.oscilloscope == HardwarePresence::Unknown {
-                existing.scope_setup
-            } else {
-                setup_from_presence(observation.oscilloscope)
-            },
-            wavegen_display: existing.wavegen_display,
-            scope_display: existing.scope_display,
+            wavegen_setup,
+            scope_setup,
+            wavegen_display,
+            scope_display,
             targets,
             darken_displays: self.settings.preferences().darken_bench_displays(),
-            wavegen_summary: existing.wavegen_summary,
-            scope_summary: existing.scope_summary,
-            applying: existing.applying,
+            wavegen_summary,
+            scope_summary,
+            applying,
+            wavegen_output_on,
         };
         let mut changed = self.shell.sync_hardware(hardware.clone());
         let command_problem = self
@@ -1313,13 +1643,25 @@ impl AppState {
         changed
     }
 
-    fn apply_pending_launch(&mut self) -> bool {
-        let snapshot = self.base.bridge.supervisor_snapshot();
-        if matches!(
-            snapshot.phase,
-            SupervisorPhase::Starting | SupervisorPhase::Running | SupervisorPhase::Stopping
-        ) {
+    fn apply_pending_launch(&mut self, tx: &mut Tx) -> bool {
+        if self.shell.pending_launch.is_none() {
             return false;
+        }
+        let snapshot = self.base.bridge.supervisor_snapshot();
+        match snapshot.phase {
+            SupervisorPhase::Starting | SupervisorPhase::Running => {
+                match self.base.bridge.stop_source() {
+                    Ok(true) => return true,
+                    Ok(false) => return false,
+                    Err(error) => {
+                        self.shell.pending_launch = None;
+                        self.shell.set_status(error.to_string());
+                        return true;
+                    }
+                }
+            }
+            SupervisorPhase::Stopping => return false,
+            SupervisorPhase::Idle | SupervisorPhase::Completed | SupervisorPhase::Error => {}
         }
         let Some(pending) = self.shell.take_pending_launch() else {
             return false;
@@ -1331,12 +1673,24 @@ impl AppState {
                     end_us_exclusive: None,
                     looping: self.shell.replay.looping,
                 };
-                if let Err(error) = self.base.bridge.start_replay(
+                match self.base.bridge.start_replay(
                     request.path,
                     playback,
                     self.display_preview_fps(),
                 ) {
-                    self.shell.set_status(error.to_string());
+                    Ok(()) => {
+                        let shortcuts = self
+                            .settings
+                            .preferences()
+                            .playback_shortcuts()
+                            .clone()
+                            .into();
+                        self.replay = crate::rune_app::replay::ReplayState::default();
+                        self.replay.set_playback_shortcuts(shortcuts);
+                    }
+                    Err(error) => {
+                        self.shell.set_status(error.to_string());
+                    }
                 }
             }
             PendingLaunch::Source(source) => {
@@ -1353,6 +1707,7 @@ impl AppState {
                                 },
                             }
                         } else {
+                            crate::rune_app::dialogs::open_recording_dialog(self, tx);
                             return true;
                         }
                     }
@@ -1523,9 +1878,18 @@ impl AppState {
                         .to_owned(),
                 );
             }
-            ShellCommand::CancelCalibration | ShellCommand::CancelRecordingPreparation => {
+            ShellCommand::CancelCalibration => {
                 self.shell
                     .set_status("No calibration preparation is active.");
+            }
+            ShellCommand::CancelRecordingPreparation => {
+                match self.base.bridge.cancel_bench_preparation() {
+                    Ok(true) => {}
+                    Ok(false) => self
+                        .shell
+                        .set_status("No bench recording preparation is active."),
+                    Err(error) => fail_status(self, error.to_string()),
+                }
             }
             ShellCommand::TogglePreview => {
                 if let Err(error) = self.base.bridge.toggle_preview() {
@@ -1552,40 +1916,34 @@ impl AppState {
                     fail_status(self, error.to_string());
                 }
             }
-            ShellCommand::RecheckBenchUsb
-            | ShellCommand::ApplyWavegenSettings
-            | ShellCommand::ApplyScopeSettings => {
-                self.shell.set_status(
-                    "Bench instrument commands are not connected to the Rune service yet.",
-                );
+            ShellCommand::RecheckBenchUsb => {
+                if let Err(error) = self.base.bridge.recheck_bench_usb() {
+                    fail_status(self, error.to_string());
+                }
+            }
+            ShellCommand::ApplyWavegenSettings => {
+                if let Err(error) = self
+                    .base
+                    .bridge
+                    .apply_bench_targets(native_instruments::BenchInstrumentTargets::WavegenOnly)
+                {
+                    fail_status(self, error.to_string());
+                }
+            }
+            ShellCommand::ApplyScopeSettings => {
+                if let Err(error) = self
+                    .base
+                    .bridge
+                    .apply_bench_targets(native_instruments::BenchInstrumentTargets::ScopeOnly)
+                {
+                    fail_status(self, error.to_string());
+                }
             }
             ShellCommand::OpenRecording => {
                 crate::rune_app::dialogs::open_recording_dialog(self, tx);
             }
-            ShellCommand::OpenRecordingFile { path } => {
-                let playback = ReplayPlaybackOptions {
-                    start_us: None,
-                    end_us_exclusive: None,
-                    looping: self.shell.replay.looping,
-                };
-                match self.base.bridge.start_replay(
-                    path.clone(),
-                    playback,
-                    self.display_preview_fps(),
-                ) {
-                    Ok(()) => {
-                        self.shell.pending_launch = None;
-                        let shortcuts = self
-                            .settings
-                            .preferences()
-                            .playback_shortcuts()
-                            .clone()
-                            .into();
-                        self.replay = crate::rune_app::replay::ReplayState::default();
-                        self.replay.set_playback_shortcuts(shortcuts);
-                    }
-                    Err(error) => fail_status(self, error.to_string()),
-                }
+            ShellCommand::ApplyPendingLaunch => {
+                self.apply_pending_launch(tx);
             }
             ShellCommand::InspectRecording => {
                 crate::rune_app::dialogs::inspect_provenance_dialog(self, tx);

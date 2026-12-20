@@ -148,33 +148,6 @@ impl ScopeChannel {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ShakerAmplifierPower {
-    #[default]
-    Off,
-    On,
-}
-
-impl ShakerAmplifierPower {
-    pub fn is_on(self) -> bool {
-        matches!(self, Self::On)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "OFF",
-            Self::On => "ON",
-        }
-    }
-
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Off => Self::On,
-            Self::On => Self::Off,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PlaybackShortcut {
     TogglePlayback,
@@ -278,9 +251,7 @@ pub enum ShellCommand {
     ApplyWavegenSettings,
     ApplyScopeSettings,
     OpenRecording,
-    OpenRecordingFile {
-        path: PathBuf,
-    },
+    ApplyPendingLaunch,
     InspectRecording,
     OpenOutputFolder,
     ChooseOutputFolder,

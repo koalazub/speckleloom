@@ -1,3 +1,7 @@
+use crate::rune_ui::layout::{
+    SHELL_MIN_CENTRE_WIDTH_REM, ShellLayoutDecision, ShellLayoutInput, resolve_shell_layout,
+};
+
 use super::style::{
     COLUMN_GUTTER_WIDTH_REM, RAIL_DEFAULT_WIDTH_REM, RAIL_MIN_WIDTH_REM, VIEWPORT_INSET_REM,
 };
@@ -89,6 +93,18 @@ impl Default for RailSlot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RailPresentation {
+    Docked { width_pts: f32 },
+    Stacked,
+}
+
+impl RailPresentation {
+    pub fn is_docked(self) -> bool {
+        matches!(self, Self::Docked { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SplitDrag {
     pub side: RailSide,
     pub start_x: f32,
@@ -139,6 +155,29 @@ impl ShellLayoutState {
         self.slot(side).collapsed
     }
 
+    pub fn plan(&self, viewport_width: f32, viewport_height: f32) -> ShellLayoutDecision {
+        resolve_shell_layout(ShellLayoutInput {
+            viewport_width,
+            viewport_height,
+            left_width_rem: self.left.width_rem,
+            left_collapsed: self.left.collapsed,
+            right_width_rem: self.right.width_rem,
+            right_collapsed: self.right.collapsed,
+        })
+    }
+
+    pub fn effective_width_rem(&self, side: RailSide) -> f32 {
+        let slot = self.slot(side);
+        if slot.collapsed {
+            return crate::rune_ui::tokens::COLLAPSED_RAIL_WIDTH_REM;
+        }
+        if slot.width_rem.is_finite() {
+            slot.width_rem.max(RAIL_MIN_WIDTH_REM)
+        } else {
+            RAIL_DEFAULT_WIDTH_REM
+        }
+    }
+
     pub fn toggle_collapsed(&mut self, side: RailSide, collapsed: bool) -> bool {
         let slot = self.slot_mut(side);
         if slot.collapsed == collapsed {
@@ -174,13 +213,19 @@ impl ShellLayoutState {
         let gutters = u16::from(!self.left.collapsed) + u16::from(!self.right.collapsed);
         let available_pts =
             viewport_width - f32::from(gutters) * gutter - 2.0 * rem_size * VIEWPORT_INSET_REM;
-        if available_pts < rem_size * RAIL_MIN_WIDTH_REM {
+        let other = match drag.side {
+            RailSide::Left => self.effective_width_rem(RailSide::Right),
+            RailSide::Right => self.effective_width_rem(RailSide::Left),
+        };
+        let maximum_pts = available_pts - rem_size * (other + SHELL_MIN_CENTRE_WIDTH_REM);
+        let minimum_pts = rem_size * RAIL_MIN_WIDTH_REM;
+        if maximum_pts < minimum_pts {
             return false;
         }
-        let available_rem = available_pts / rem_size;
         let candidate =
             drag.start_width_rem + ((x - drag.start_x) / rem_size) * drag.side.direction();
-        let width_rem = candidate.clamp(RAIL_MIN_WIDTH_REM, available_rem);
+        let maximum_rem = maximum_pts / rem_size;
+        let width_rem = candidate.clamp(RAIL_MIN_WIDTH_REM, maximum_rem);
         let slot = self.slot_mut(drag.side);
         if (slot.width_rem - width_rem).abs() <= f32::EPSILON {
             return false;
@@ -218,7 +263,11 @@ mod tests {
         }
         layout.left.width_rem = 300.0 / 16.0;
         layout.right.width_rem = 260.0 / 16.0;
-        let maximum = viewport() - 2.0 * 10.0 - 2.0 * 12.0;
+        let maximum = viewport()
+            - 2.0 * rem() * VIEWPORT_INSET_REM
+            - 2.0 * rem() * COLUMN_GUTTER_WIDTH_REM
+            - 260.0
+            - rem() * SHELL_MIN_CENTRE_WIDTH_REM;
         layout.begin_drag(RailSide::Left, 100.0);
         layout.resize(viewport(), rem(), 10_000.0);
         if (layout.width_pts(RailSide::Left, rem()) - maximum).abs() > 0.01 {
@@ -290,6 +339,66 @@ mod tests {
         }
         if layout.resize(viewport(), rem(), 100.0) {
             return Err("same-position resize must report no change".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shell_plan_keeps_preview_room_and_never_mutates_stored_widths() -> Result<(), String> {
+        let mut layout = ShellLayoutState::default();
+        layout.left.width_rem = 21.0;
+        layout.right.width_rem = 19.0;
+        for (width, height, rails) in [
+            (640.0, 480.0, false),
+            (740.0, 900.0, false),
+            (900.0, 700.0, false),
+            (1100.0, 480.0, true),
+            (1100.0, 800.0, true),
+            (1440.0, 900.0, true),
+        ] {
+            let decision = layout.plan(width, height);
+            if decision.docks_rails() != rails {
+                return Err(format!(
+                    "{width}x{height} expected rails={rails}, got {:?}",
+                    decision.mode
+                ));
+            }
+            if decision.docks_rails() {
+                let minimum_centre = SHELL_MIN_CENTRE_WIDTH_REM * decision.rem_size;
+                if decision.centre_width_pts + 0.001 < minimum_centre {
+                    return Err(format!(
+                        "{width}x{height} centre {} below {minimum_centre}",
+                        decision.centre_width_pts
+                    ));
+                }
+            }
+        }
+        if (layout.left.width_rem - 21.0).abs() > f32::EPSILON
+            || (layout.right.width_rem - 19.0).abs() > f32::EPSILON
+        {
+            return Err("planning layouts must not rewrite stored rail widths".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn drag_clamp_preserves_minimum_centre_and_other_rail() -> Result<(), String> {
+        let mut layout = ShellLayoutState::default();
+        layout.right.width_rem = 19.0;
+        layout.begin_drag(RailSide::Left, 0.0);
+        if !layout.resize(1440.0, rem(), 10_000.0) {
+            return Err("drag should resize within the available room".into());
+        }
+        let decision = layout.plan(1440.0, 900.0);
+        if !decision.docks_rails() {
+            return Err("clamped drag must keep the shell in rails mode".into());
+        }
+        let minimum_centre = SHELL_MIN_CENTRE_WIDTH_REM * decision.rem_size;
+        if decision.centre_width_pts + 0.001 < minimum_centre {
+            return Err("clamped drag consumed the minimum centre width".into());
+        }
+        if (layout.right.width_rem - 19.0).abs() > f32::EPSILON {
+            return Err("dragging the left rail must not rewrite the right rail".into());
         }
         Ok(())
     }

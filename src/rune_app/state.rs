@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use app_service_core::{
@@ -6,6 +7,9 @@ use app_service_core::{
 };
 use capture_protocol_core::recording_context::RecordingContext;
 use rune::{KeyEvent, Tx, Waker};
+
+use crate::needle_model::LvdtRequestGate;
+use crate::rune_app::plots::LvdtObservation;
 
 use crate::rune_app::{
     bridge::{
@@ -67,6 +71,11 @@ pub struct AppState {
     pub hot_pixel_requested_generation: u64,
     pub agent_bridge_attempt: Option<std::path::PathBuf>,
     pub voice_listener_enabled: Option<bool>,
+    pub live_lvdt_samples: VecDeque<LvdtObservation>,
+    pub needle_lvdt_gate: LvdtRequestGate,
+    pub last_needle_lvdt_channel: native_instruments::ScopeChannel,
+    pub live_lvdt_attempted_generation: Option<u64>,
+    pub live_lvdt_failed_generation: Option<u64>,
 }
 
 impl AppState {

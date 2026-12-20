@@ -8,6 +8,9 @@ result
 *.raw
 *.npz
 
+# App page snapshots (local showcase gallery)
+snapshots/
+
 # Beads / Dolt files (added by bd init)
 .dolt/
 *.db

@@ -10,7 +10,7 @@ use crate::rune_ui::palette::ButtonTone;
 use super::centre::{CentrePaneKind, CentrePaneList, CentreView, centre_preview_title};
 use super::commands::{CaptureSource, CloseIntent, RecordingRenameTarget, ScopeChannel};
 use super::keys;
-use super::layout::RailSide;
+use super::layout::{RailPresentation, RailSide};
 use super::model::{LeftRailTab, PrimaryAction, RecordingPhase, SessionPhase};
 use super::notifications::{AlertAction, AlertEntry, ApparatusStatus, bench_failure_details};
 use super::palette::PaletteEntry;
@@ -20,7 +20,7 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
     let ui = Ui::new(cx);
     let width = cx.window_width();
     let height = cx.window_height();
-    let wide = crate::rune_ui::shell_layout(width, height).rails;
+    let shell_layout = app.shell.layout.plan(width, height);
     let focus_mode = app.shell.focus_view;
     let mut root = col()
         .key("capture-shell-root")
@@ -51,10 +51,10 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_h(0.0)
             .padding(ui.px(VIEWPORT_INSET_REM))
             .child(centre_pane(ui, app, cx, true, false))
-    } else if wide {
-        capture_body_wide(ui, app, cx, width, height)
+    } else if shell_layout.docks_rails() {
+        capture_body_wide(ui, app, cx, width, shell_layout)
     } else {
-        capture_body_narrow(ui, app, cx, width, height)
+        capture_body_narrow(ui, app, cx)
     };
     root = root.child(body);
     let alerts = app.shell.visible_alerts();
@@ -67,7 +67,13 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
     root
 }
 
-fn capture_body_wide(ui: Ui, app: &AppState, cx: &mut Cx<AppState>, width: f32, height: f32) -> El {
+fn capture_body_wide(
+    ui: Ui,
+    app: &AppState,
+    cx: &mut Cx<AppState>,
+    viewport_width: f32,
+    layout: crate::rune_ui::ShellLayoutDecision,
+) -> El {
     let shell = &app.shell;
     let mut body = row()
         .key("capture-body")
@@ -84,27 +90,34 @@ fn capture_body_wide(ui: Ui, app: &AppState, cx: &mut Cx<AppState>, width: f32, 
         body = body.child(collapsed_rail(ui, RailSide::Left));
     } else {
         body = body
-            .child(left_rail(ui, app, width, height, true))
-            .child(splitter(ui, RailSide::Left, app, width));
+            .child(left_rail(
+                ui,
+                app,
+                RailPresentation::Docked {
+                    width_pts: layout.left_width_pts,
+                },
+            ))
+            .child(splitter(ui, RailSide::Left, app, viewport_width));
     }
     body = body.child(centre_pane(ui, app, cx, false, true));
     if shell.layout.is_collapsed(RailSide::Right) {
         body = body.child(collapsed_rail(ui, RailSide::Right));
     } else {
         body = body
-            .child(splitter(ui, RailSide::Right, app, width))
-            .child(right_rail(ui, app, cx, width, height, true));
+            .child(splitter(ui, RailSide::Right, app, viewport_width))
+            .child(right_rail(
+                ui,
+                app,
+                cx,
+                RailPresentation::Docked {
+                    width_pts: layout.right_width_pts,
+                },
+            ));
     }
     body
 }
 
-fn capture_body_narrow(
-    ui: Ui,
-    app: &AppState,
-    cx: &mut Cx<AppState>,
-    width: f32,
-    height: f32,
-) -> El {
+fn capture_body_narrow(ui: Ui, app: &AppState, cx: &mut Cx<AppState>) -> El {
     contained_scroll("capture-body")
         .role("main")
         .label("Capture workspace")
@@ -112,8 +125,8 @@ fn capture_body_narrow(
         .padding(ui.px(VIEWPORT_INSET_REM))
         .gap(ui.px(RAIL_SECTION_GAP_REM))
         .child(centre_pane(ui, app, cx, false, false))
-        .child(left_rail(ui, app, width, height, false))
-        .child(right_rail(ui, app, cx, width, height, false))
+        .child(left_rail(ui, app, RailPresentation::Stacked))
+        .child(right_rail(ui, app, cx, RailPresentation::Stacked))
 }
 
 fn toolbar(ui: Ui, app: &AppState) -> El {
@@ -439,14 +452,14 @@ fn splitter(ui: Ui, side: RailSide, app: &AppState, viewport_width: f32) -> El {
         )
 }
 
-fn rail_heading(ui: Ui, title: &'static str, side: RailSide, wide: bool) -> El {
+fn rail_heading(ui: Ui, title: &'static str, side: RailSide, presentation: RailPresentation) -> El {
     let mut heading_row = row()
         .w_full()
         .items_center()
         .justify_between()
         .gap(ui.px(SPACE_SM_REM))
         .child(card_title(ui, title));
-    if wide {
+    if presentation.is_docked() {
         heading_row = heading_row.child(icon_button(
             ui,
             side.collapse_key(),
@@ -461,20 +474,14 @@ fn rail_heading(ui: Ui, title: &'static str, side: RailSide, wide: bool) -> El {
     heading_row
 }
 
-fn left_rail(
-    ui: Ui,
-    app: &AppState,
-    _viewport_width: f32,
-    _viewport_height: f32,
-    wide: bool,
-) -> El {
+fn left_rail(ui: Ui, app: &AppState, presentation: RailPresentation) -> El {
     let shell = &app.shell;
     let mut content = col()
         .key("shell-left-rail-content")
         .w_full()
         .min_w(0.0)
         .gap(ui.px(RAIL_SECTION_GAP_REM))
-        .child(rail_heading(ui, "Capture", RailSide::Left, wide))
+        .child(rail_heading(ui, "Capture", RailSide::Left, presentation))
         .child(left_rail_tabs(ui, app));
     content = match shell.left_tab {
         LeftRailTab::Source => content
@@ -483,12 +490,12 @@ fn left_rail(
         LeftRailTab::Setup => content.child(setup_pane(ui, app)),
         LeftRailTab::Bench => content.child(bench_pane(ui, app)),
     };
-    if wide {
-        col()
+    match presentation {
+        RailPresentation::Docked { width_pts } => col()
             .key("shell-left-rail")
             .role("group")
             .label("Source and session controls")
-            .w(ui.px(shell.layout.width_rem(RailSide::Left)))
+            .w(width_pts)
             .h_full()
             .min_h(0.0)
             .shrink_by(0.0)
@@ -497,33 +504,30 @@ fn left_rail(
                     .grow(1.0)
                     .min_h(0.0)
                     .child(content),
-            )
-    } else {
-        col()
+            ),
+        RailPresentation::Stacked => col()
             .key("shell-left-rail")
             .role("group")
             .label("Source and session controls")
             .w_full()
             .min_w(0.0)
-            .child(content)
+            .child(content),
     }
 }
 
-fn right_rail(
-    ui: Ui,
-    app: &AppState,
-    cx: &mut Cx<AppState>,
-    _viewport_width: f32,
-    _viewport_height: f32,
-    wide: bool,
-) -> El {
+fn right_rail(ui: Ui, app: &AppState, cx: &mut Cx<AppState>, presentation: RailPresentation) -> El {
     let shell = &app.shell;
     let mut content = col()
         .key("shell-right-rail-content")
         .w_full()
         .min_w(0.0)
         .gap(ui.px(RAIL_SECTION_GAP_REM))
-        .child(rail_heading(ui, "Inspection", RailSide::Right, wide))
+        .child(rail_heading(
+            ui,
+            "Inspection",
+            RailSide::Right,
+            presentation,
+        ))
         .child(recording_pane(ui, app))
         .child(replay_pane(ui, app, cx))
         .child(rerun_pane(ui, app));
@@ -533,12 +537,12 @@ fn right_rail(
     content = content
         .child(diagnostics_pane(ui, app))
         .child(session_pane(ui, app));
-    if wide {
-        col()
+    match presentation {
+        RailPresentation::Docked { width_pts } => col()
             .key("shell-right-rail")
             .role("group")
             .label("Inspection, telemetry and diagnostics")
-            .w(ui.px(shell.layout.width_rem(RailSide::Right)))
+            .w(width_pts)
             .h_full()
             .min_h(0.0)
             .shrink_by(0.0)
@@ -547,15 +551,14 @@ fn right_rail(
                     .grow(1.0)
                     .min_h(0.0)
                     .child(content),
-            )
-    } else {
-        col()
+            ),
+        RailPresentation::Stacked => col()
             .key("shell-right-rail")
             .role("group")
             .label("Inspection, telemetry and diagnostics")
             .w_full()
             .min_w(0.0)
-            .child(content)
+            .child(content),
     }
 }
 
@@ -1336,13 +1339,15 @@ fn recording_pane(ui: Ui, app: &AppState) -> El {
     .w_full()
     .description("Measure hot pixels, apply the mask, reopen and verify the camera, then record.");
     let reconnect_enabled = !closing && !shell.recording_busy();
-    let amplifier_on = shell.shaker_amplifier_power.is_on();
-    let amplifier_caption = if amplifier_on {
-        "Power amplifier marked ON (operator check)."
-    } else {
-        "Power amplifier OFF: no drive reaches the shaker needle."
+    let amplifier_state = shell.hardware.amplifier_output_state();
+    let amplifier_caption = amplifier_state.caption();
+    let amplifier_color = match amplifier_state {
+        super::notifications::AmplifierOutputState::On => ui.success_color(),
+        super::notifications::AmplifierOutputState::Off => ui.secondary_color(),
+        super::notifications::AmplifierOutputState::Unknown => ui.warning_color(),
     };
     let amplifier_row = row()
+        .key("recording-amplifier-status")
         .w_full()
         .min_w(0.0)
         .items_center()
@@ -1354,31 +1359,17 @@ fn recording_pane(ui: Ui, app: &AppState) -> El {
                 .grow(1.0)
                 .gap(ui.px(SPACE_XS_REM))
                 .child(medium(ui, "Power amplifier"))
-                .child(caption_colored(
-                    ui,
-                    amplifier_caption,
-                    if amplifier_on {
-                        ui.success_color()
-                    } else {
-                        ui.warning_color()
-                    },
-                )),
+                .child(caption_colored(ui, amplifier_caption, amplifier_color)),
         )
-        .child(toggle_switch(
+        .child(caption_colored(
             ui,
-            "recording-shaker-amplifier-toggle",
-            "Shaker power amplifier",
-            amplifier_on,
-            !closing,
-            |state: &mut AppState, _tx: &mut Tx| {
-                state.shell.toggle_shaker_amplifier_power();
-            },
+            amplifier_state.short_label(),
+            amplifier_color,
         ));
-    let mut tiles = row()
+    let mut tiles = col()
         .key("recording-toggle-grid")
         .w_full()
         .min_w(0.0)
-        .flex_wrap()
         .gap(ui.px(SPACE_SM_REM));
     let tile_enabled = !closing;
     tiles = tiles
@@ -1490,7 +1481,8 @@ fn recording_pane(ui: Ui, app: &AppState) -> El {
                 },
             )
             .w_full()
-            .description("Cancel bench preparation without recording."),
+            .description("Cancel bench preparation without recording.")
+            .key("cancel-preparation-toggle"),
         );
     }
     pane_el = pane_el
@@ -1528,23 +1520,24 @@ fn recording_pane(ui: Ui, app: &AppState) -> El {
                 },
             )
             .w_full()
-            .description("Edit bench presets in Settings"),
+            .description("Edit bench presets in Settings")
+            .key("recording-bench-settings"),
         );
     }
     if let Some(status) = shell.calibration.status_text() {
-        pane_el = pane_el.child(caption(ui, status));
+        pane_el = pane_el.child(caption(ui, status).key("recording-calibration-caption"));
     }
     if let Some(status) = shell.preparation.status_text() {
-        pane_el = pane_el.child(caption(ui, status));
+        pane_el = pane_el.child(caption(ui, status).key("recording-preparation-caption"));
     }
     if let Some(status) = shell.bench_displays_status() {
-        pane_el = pane_el.child(caption(ui, status));
+        pane_el = pane_el.child(caption(ui, status).key("recording-bench-displays-caption"));
     }
     if let Some(status) = shell.bench_setup_status() {
-        pane_el = pane_el.child(caption(ui, status));
+        pane_el = pane_el.child(caption(ui, status).key("recording-bench-setup-caption"));
     }
     if let Some(status) = shell.voice_listener_caption() {
-        pane_el = pane_el.child(caption(ui, status));
+        pane_el = pane_el.child(caption(ui, status).key("recording-voice-caption"));
     }
     let folder_actions = action_row(ui)
         .child(
@@ -1693,8 +1686,8 @@ fn toggle_tile(
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
     row()
-        .min_w(ui.px(RECORDING_TOGGLE_TILE_BASIS_REM))
-        .grow(1.0)
+        .w_full()
+        .min_w(0.0)
         .items_center()
         .justify_between()
         .gap(ui.px(SPACE_SM_REM))

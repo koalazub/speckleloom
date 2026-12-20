@@ -133,11 +133,20 @@ impl NeedleKeyAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LvdtLiveStatus {
+    #[default]
+    Unknown,
+    Measured,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NeedleObservation {
     pub live_voltage_v: Option<f64>,
     pub live_peak_to_peak_v: Option<f64>,
     pub live_captured_unix_ms: u64,
+    pub live_status: LvdtLiveStatus,
     pub scope_half_travel_mm: Option<f64>,
     pub samples: Vec<LvdtObservation>,
     pub now_unix_ms: u64,
@@ -151,6 +160,7 @@ impl Default for NeedleObservation {
             live_voltage_v: None,
             live_peak_to_peak_v: None,
             live_captured_unix_ms: 0,
+            live_status: LvdtLiveStatus::Unknown,
             scope_half_travel_mm: None,
             samples: Vec::new(),
             now_unix_ms: 0,
@@ -173,6 +183,7 @@ pub struct NeedlePlotState {
     pub live_voltage_v: Option<f64>,
     pub live_peak_to_peak_v: Option<f64>,
     pub live_captured_unix_ms: u64,
+    pub live_status: LvdtLiveStatus,
     pub scope_half_travel_mm: Option<f64>,
     pub target_mm: f64,
     pub gesture: NeedleGesture,
@@ -203,6 +214,7 @@ impl Default for NeedlePlotState {
             live_voltage_v: None,
             live_peak_to_peak_v: None,
             live_captured_unix_ms: 0,
+            live_status: LvdtLiveStatus::Unknown,
             scope_half_travel_mm: None,
             target_mm: 0.0,
             gesture: NeedleGesture::Idle,
@@ -231,15 +243,19 @@ impl NeedlePlotState {
             observation.scope_half_travel_mm,
             self.limits,
         );
-        let new_motion = resolve_motion(
-            self.calibration.as_ref(),
-            live_voltage_v,
-            live_peak,
-            self.limits,
-            &self.waveform,
-            observation.now_unix_ms,
-            observation.live_captured_unix_ms,
-        );
+        let new_motion = if observation.live_status == LvdtLiveStatus::Failed {
+            NeedleMotion::Failed
+        } else {
+            resolve_motion(
+                self.calibration.as_ref(),
+                live_voltage_v,
+                live_peak,
+                self.limits,
+                &self.waveform,
+                observation.now_unix_ms,
+                observation.live_captured_unix_ms,
+            )
+        };
         let mut new_envelope = self.envelope;
         if let Some(calibration) = self.calibration.as_ref()
             && let Some(voltage) = live_voltage_v
@@ -294,6 +310,7 @@ impl NeedlePlotState {
             || self.live_voltage_v != live_voltage_v
             || self.live_peak_to_peak_v != live_peak
             || self.live_captured_unix_ms != observation.live_captured_unix_ms
+            || self.live_status != observation.live_status
             || self.scope_half_travel_mm.filter(|value| value.is_finite())
                 != observation
                     .scope_half_travel_mm
@@ -310,6 +327,7 @@ impl NeedlePlotState {
             self.live_voltage_v = live_voltage_v;
             self.live_peak_to_peak_v = live_peak;
             self.live_captured_unix_ms = observation.live_captured_unix_ms;
+            self.live_status = observation.live_status;
             self.scope_half_travel_mm = observation
                 .scope_half_travel_mm
                 .filter(|value| value.is_finite() && *value > 0.0);
@@ -1916,6 +1934,7 @@ mod tests {
             live_voltage_v: Some(0.25),
             live_peak_to_peak_v: Some(0.5),
             live_captured_unix_ms: 1_300,
+            live_status: LvdtLiveStatus::Measured,
             scope_half_travel_mm: Some(0.8),
             samples,
             now_unix_ms: 2_000,
@@ -1988,6 +2007,7 @@ mod tests {
             live_voltage_v: Some(0.25),
             live_peak_to_peak_v: Some(0.5),
             live_captured_unix_ms: 1_300,
+            live_status: LvdtLiveStatus::Measured,
             scope_half_travel_mm: Some(0.8),
             samples: (0..64u64)
                 .map(|index| LvdtObservation {

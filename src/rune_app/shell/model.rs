@@ -12,7 +12,7 @@ use super::centre::{
 };
 use super::commands::{
     BenchSectionToggle, CaptureSource, CloseIntent, RecordingRenameTarget, ScopeChannel,
-    SettingsGroup, SettingsUpdate, ShakerAmplifierPower, ShellCommand,
+    SettingsGroup, SettingsUpdate, ShellCommand,
 };
 use super::layout::ShellLayoutState;
 use super::notifications::{
@@ -1287,7 +1287,6 @@ pub struct ShellState {
     pub recording_context_summary: String,
     pub suggested_recording_name: String,
     pub pending_recording_path: Option<PathBuf>,
-    pub shaker_amplifier_power: ShakerAmplifierPower,
     pub needle_calibration_saved: bool,
     pub painted_preview: Option<PaintedPreviewFrame>,
     pub close: CloseState,
@@ -1335,7 +1334,6 @@ impl Default for ShellState {
             recording_context_summary: "Next recording: bench capture.".to_owned(),
             suggested_recording_name: "recording.mcap".to_owned(),
             pending_recording_path: None,
-            shaker_amplifier_power: ShakerAmplifierPower::Off,
             needle_calibration_saved: false,
             painted_preview: None,
             close: CloseState::Open,
@@ -2081,18 +2079,6 @@ impl ShellState {
         Ok(())
     }
 
-    pub fn toggle_shaker_amplifier_power(&mut self) {
-        self.shaker_amplifier_power = self.shaker_amplifier_power.toggled();
-        self.set_status(match self.shaker_amplifier_power {
-            ShakerAmplifierPower::On => {
-                "Power amplifier marked ON. Confirm live needle travel and smooth motion before recording."
-            }
-            ShakerAmplifierPower::Off => {
-                "Power amplifier marked OFF. The shaker needle receives no drive power."
-            }
-        });
-    }
-
     pub fn select_scope_channel(&mut self, channel: ScopeChannel) {
         if self.close.blocks_actions() {
             self.fail_action(ShellError::Closing);
@@ -2221,13 +2207,18 @@ impl ShellState {
         if self.recording_active() {
             return Err(ShellError::RecordingActiveOpen);
         }
+        let session_active = self.session.is_active();
         self.replay.loaded_path = Some(path.clone());
         self.replay.completion = None;
         self.replay.completion_announced = false;
         self.source_mode.select(CaptureSource::Replay);
-        self.pending_launch = Some(PendingLaunch::Replay(ReplayRequest { path: path.clone() }));
-        self.push_command(ShellCommand::OpenRecordingFile { path });
-        self.set_status("Opening the recording…");
+        self.pending_launch = Some(PendingLaunch::Replay(ReplayRequest { path }));
+        self.push_command(ShellCommand::ApplyPendingLaunch);
+        self.set_status(if session_active {
+            "Stopping the active session to open the recording…"
+        } else {
+            "Opening the recording…"
+        });
         Ok(())
     }
 

@@ -8,6 +8,7 @@ use app_service_core::{
 };
 use capture_protocol_core::ProtocolError;
 use capture_protocol_core::recording_context::RecordingContextCodecError;
+use native_instruments::InstrumentError;
 use native_stream_types::recording_context::RecordingContextError;
 use supervisor_core::FramingFault;
 
@@ -211,6 +212,7 @@ pub enum BridgeError {
     RecordingContextValidation { source: RecordingContextError },
     Recording(RecordingError),
     Preparation(PreparationError),
+    BenchInstrument(InstrumentError),
     BridgeIntent(BridgeIntentError),
     BridgeQueue(QueueRejection),
     VoiceDisabled,
@@ -251,6 +253,7 @@ impl Display for BridgeError {
             }
             Self::Recording(error) => error.fmt(formatter),
             Self::Preparation(error) => error.fmt(formatter),
+            Self::BenchInstrument(error) => error.fmt(formatter),
             Self::BridgeIntent(error) => error.fmt(formatter),
             Self::BridgeQueue(error) => write!(formatter, "{}", error.message()),
             Self::VoiceDisabled => formatter.write_str("voice commands are disabled"),
@@ -289,6 +292,7 @@ impl std::error::Error for BridgeError {
             Self::RecordingContextValidation { source } => Some(source),
             Self::Recording(error) => Some(error),
             Self::Preparation(error) => Some(error),
+            Self::BenchInstrument(error) => Some(error),
             Self::BridgeIntent(error) => Some(error),
             Self::InternalFault(error) => Some(error.as_ref()),
             Self::ShuttingDown { .. }
@@ -344,6 +348,12 @@ impl From<AgentBridgeError> for BridgeError {
 impl From<VoiceError> for BridgeError {
     fn from(error: VoiceError) -> Self {
         Self::Voice(error)
+    }
+}
+
+impl From<InstrumentError> for BridgeError {
+    fn from(error: InstrumentError) -> Self {
+        Self::BenchInstrument(error)
     }
 }
 

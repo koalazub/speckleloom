@@ -1,0 +1,1777 @@
+{
+  "role": "window",
+  "children": [
+    {
+      "actions": [
+        "focus"
+      ],
+      "states": [
+        "focused"
+      ],
+      "children": [
+        {
+          "role": "toolbar",
+          "children": [
+            {
+              "role": "label",
+              "name": "Prophesee Capture"
+            },
+            {
+              "role": "label",
+              "name": "Ready"
+            },
+            {
+              "states": [
+                "live-polite"
+              ],
+              "children": [
+                {
+                  "role": "label",
+                  "name": "Camera: Ready"
+                }
+              ],
+              "key": "session-phase-chip",
+              "name": "Camera: Ready",
+              "role": "status"
+            },
+            {
+              "states": [
+                "live-polite"
+              ],
+              "children": [
+                {
+                  "role": "label",
+                  "name": "○ Idle"
+                }
+              ],
+              "key": "recording-status-chip",
+              "name": "○ Idle",
+              "role": "status"
+            },
+            {
+              "states": [
+                "live-polite"
+              ],
+              "children": [
+                {
+                  "role": "label",
+                  "name": "Preview: Unavailable"
+                }
+              ],
+              "key": "preview-status-chip",
+              "name": "Preview: Unavailable",
+              "role": "status"
+            },
+            {
+              "actions": [
+                "click",
+                "focus"
+              ],
+              "role": "button",
+              "description": "Close",
+              "key": "close-window-button",
+              "name": "Close"
+            },
+            {
+              "actions": [
+                "click",
+                "focus"
+              ],
+              "role": "button",
+              "description": "Quit",
+              "key": "quit-button",
+              "name": "Quit"
+            },
+            {
+              "actions": [
+                "click",
+                "focus"
+              ],
+              "role": "button",
+              "description": "About",
+              "key": "about-button",
+              "name": "About"
+            },
+            {
+              "role": "group",
+              "children": [
+                {
+                  "actions": [
+                    "click",
+                    "focus"
+                  ],
+                  "role": "button",
+                  "description": "Start the preview to see live events.",
+                  "key": "apparatus-evk4-preview",
+                  "name": "EVK4 preview: Stopped"
+                },
+                {
+                  "actions": [
+                    "click",
+                    "focus"
+                  ],
+                  "role": "button",
+                  "description": "Piezo contact diagnostics are unavailable.",
+                  "key": "apparatus-piezo-contact",
+                  "name": "Piezo contact: Unknown"
+                },
+                {
+                  "actions": [
+                    "click",
+                    "focus"
+                  ],
+                  "role": "button",
+                  "children": [
+                    {
+                      "role": "label",
+                      "name": "Wavegen 33521A"
+                    }
+                  ],
+                  "description": "Click to connect the waveform generator and apply the saved preset.",
+                  "key": "apparatus-wavegen",
+                  "name": "Keysight 33521A wavegen: Not active"
+                },
+                {
+                  "actions": [
+                    "click",
+                    "focus"
+                  ],
+                  "role": "button",
+                  "children": [
+                    {
+                      "role": "label",
+                      "name": "Scope DSO-X 2024A"
+                    }
+                  ],
+                  "description": "Click to connect the oscilloscope and apply the saved preset.",
+                  "key": "apparatus-scope",
+                  "name": "Keysight DSO-X 2024A scope: Not active"
+                }
+              ],
+              "key": "apparatus-status-row"
+            }
+          ],
+          "key": "capture-toolbar",
+          "name": "Capture session"
+        },
+        {
+          "actions": [
+            "scroll-up",
+            "scroll-down",
+            "set-scroll-offset"
+          ],
+          "states": [
+            "clips"
+          ],
+          "children": [
+            {
+              "actions": [
+                "scroll-into-view"
+              ],
+              "role": "group",
+              "children": [
+                {
+                  "actions": [
+                    "scroll-into-view"
+                  ],
+                  "role": "group",
+                  "children": [
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "group",
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Event preview"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Waiting for the first painted preview frame."
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "selected"
+                          ],
+                          "description": "Events",
+                          "key": "centre-view-events",
+                          "name": "Events",
+                          "role": "tab"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "unselected"
+                          ],
+                          "description": "Split",
+                          "key": "centre-view-split",
+                          "name": "Split",
+                          "role": "tab"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "unselected"
+                          ],
+                          "description": "Contact",
+                          "key": "centre-view-piezo",
+                          "name": "Contact",
+                          "role": "tab"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "unselected"
+                          ],
+                          "description": "Needle",
+                          "key": "centre-view-needle",
+                          "name": "Needle",
+                          "role": "tab"
+                        }
+                      ],
+                      "key": "preview-title-pane",
+                      "name": "Preview"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "group",
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "group",
+                          "children": [
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "group",
+                              "children": [
+                                {
+                                  "actions": [
+                                    "scroll-into-view"
+                                  ],
+                                  "role": "group",
+                                  "children": [
+                                    {
+                                      "actions": [
+                                        "scroll-into-view"
+                                      ],
+                                      "role": "group",
+                                      "children": [
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "group",
+                                          "key": "preview-fallback"
+                                        },
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "image",
+                                          "description": "Live event camera preview",
+                                          "key": "preview-effect",
+                                          "name": "Event preview"
+                                        }
+                                      ],
+                                      "description": "Scroll or pinch to zoom, drag to pan. Space toggles preview pause.",
+                                      "key": "preview-viewport",
+                                      "name": "Event preview viewport"
+                                    },
+                                    {
+                                      "actions": [
+                                        "scroll-into-view"
+                                      ],
+                                      "role": "toolbar",
+                                      "children": [
+                                        {
+                                          "actions": [
+                                            "click",
+                                            "focus",
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "button",
+                                          "key": "preview-toggle-pause",
+                                          "name": "Pause preview"
+                                        },
+                                        {
+                                          "actions": [
+                                            "click",
+                                            "focus",
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "button",
+                                          "key": "preview-reset-view",
+                                          "name": "Fit preview"
+                                        },
+                                        {
+                                          "actions": [
+                                            "click",
+                                            "focus",
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "button",
+                                          "key": "preview-zoom-in",
+                                          "name": "Zoom in"
+                                        },
+                                        {
+                                          "actions": [
+                                            "click",
+                                            "focus",
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "button",
+                                          "key": "preview-zoom-out",
+                                          "name": "Zoom out"
+                                        },
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "progress-indicator",
+                                          "key": "preview-playhead",
+                                          "name": "Playhead"
+                                        }
+                                      ],
+                                      "key": "preview-controls",
+                                      "name": "Preview controls"
+                                    }
+                                  ],
+                                  "key": "preview-root",
+                                  "name": "Preview"
+                                }
+                              ],
+                              "key": "centre-events-view"
+                            }
+                          ],
+                          "key": "centre-pane-slot-events",
+                          "name": "Event preview"
+                        }
+                      ],
+                      "key": "preview-panes"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "group",
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Preview runs independently from recording and replay."
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "disabled"
+                          ],
+                          "description": "Preview Unavailable",
+                          "key": "toggle-preview",
+                          "name": "Preview Unavailable",
+                          "role": "button"
+                        }
+                      ],
+                      "key": "preview-footer",
+                      "name": "Preview actions"
+                    }
+                  ],
+                  "key": "preview-card",
+                  "name": "Preview"
+                }
+              ],
+              "key": "shell-center",
+              "name": "Event preview and replay timeline"
+            },
+            {
+              "actions": [
+                "scroll-into-view"
+              ],
+              "role": "group",
+              "children": [
+                {
+                  "actions": [
+                    "scroll-into-view"
+                  ],
+                  "role": "group",
+                  "children": [
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "label",
+                      "name": "Capture"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "tab-list",
+                      "children": [
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "selected"
+                          ],
+                          "description": "Source",
+                          "key": "left-rail-tab-source",
+                          "name": "Source",
+                          "role": "tab"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "unselected"
+                          ],
+                          "description": "Setup",
+                          "key": "left-rail-tab-setup",
+                          "name": "Setup",
+                          "role": "tab"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "unselected"
+                          ],
+                          "description": "Bench",
+                          "key": "left-rail-tab-bench",
+                          "name": "Bench",
+                          "role": "tab"
+                        }
+                      ],
+                      "key": "left-rail-tabs",
+                      "name": "Capture navigation"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "group",
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "SOURCE"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "radio-group",
+                          "children": [
+                            {
+                              "actions": [
+                                "click",
+                                "focus",
+                                "scroll-into-view"
+                              ],
+                              "states": [
+                                "checked"
+                              ],
+                              "description": "Preview a connected event camera without recording.",
+                              "key": "source-camera",
+                              "name": "Camera",
+                              "role": "radio-button"
+                            },
+                            {
+                              "actions": [
+                                "click",
+                                "focus",
+                                "scroll-into-view"
+                              ],
+                              "states": [
+                                "unchecked"
+                              ],
+                              "description": "Preview generated test events without a camera.",
+                              "key": "source-synthetic",
+                              "name": "Synthetic",
+                              "role": "radio-button"
+                            },
+                            {
+                              "actions": [
+                                "click",
+                                "focus",
+                                "scroll-into-view"
+                              ],
+                              "states": [
+                                "unchecked"
+                              ],
+                              "description": "Open an MCAP or raw EVT3 recording.",
+                              "key": "source-replay",
+                              "name": "Replay",
+                              "role": "radio-button"
+                            }
+                          ],
+                          "key": "source-group",
+                          "name": "Source"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "role": "button",
+                          "description": "Check USB and start the preview when one camera is found.",
+                          "key": "connect-camera",
+                          "name": "Connect Camera"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "role": "button",
+                          "description": "Start Camera Preview",
+                          "key": "primary-capture",
+                          "name": "Start Camera Preview"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "role": "button",
+                          "description": "Open an MCAP or EVT3 recording",
+                          "key": "open-recording-rail",
+                          "name": "Open Recording…"
+                        }
+                      ],
+                      "key": "shell-source-pane",
+                      "name": "Source"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "group",
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "VIEW"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "role": "button",
+                          "description": "Hide the rails and toolbar to expand the preview. Press Esc to exit focus view.",
+                          "key": "preview-focus-toggle",
+                          "name": "Enter Focus View"
+                        }
+                      ],
+                      "key": "shell-view-pane",
+                      "name": "View"
+                    }
+                  ],
+                  "key": "shell-left-rail-content"
+                }
+              ],
+              "key": "shell-left-rail",
+              "name": "Source and session controls"
+            },
+            {
+              "actions": [
+                "scroll-into-view"
+              ],
+              "role": "group",
+              "children": [
+                {
+                  "actions": [
+                    "scroll-into-view"
+                  ],
+                  "role": "group",
+                  "children": [
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "label",
+                      "name": "Inspection"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "group",
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Recording"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "role": "button",
+                          "children": [
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "FILE NAME"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "recording.mcap"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Saves to Prophesee Capture"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "✎"
+                            }
+                          ],
+                          "description": "Choose the file name for the next recording",
+                          "key": "recording-name-action",
+                          "name": "Recording file name"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "disabled"
+                          ],
+                          "description": "Start MCAP recording, separate from calibration.",
+                          "key": "record-toggle",
+                          "name": "Start Recording",
+                          "role": "button"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "disabled"
+                          ],
+                          "description": "Measure hot pixels, apply the mask, reopen and verify the camera, then record.",
+                          "key": "calibrate-toggle",
+                          "name": "Calibrate Hot Pixels + Record",
+                          "role": "button"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "role": "button",
+                          "description": "Reconnect EVK4, piezo, wavegen and scope, then reapply the saved bench presets.",
+                          "key": "reconnect-all",
+                          "name": "Reconnect All"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "group",
+                          "children": [
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Power amplifier"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Output status unknown — no wavegen OUTPut readback."
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Unknown"
+                            }
+                          ],
+                          "key": "recording-amplifier-status"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "group",
+                          "children": [
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Auto-setup bench"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Stage on launch, arm on record"
+                            },
+                            {
+                              "actions": [
+                                "click",
+                                "focus",
+                                "scroll-into-view"
+                              ],
+                              "states": [
+                                "unchecked"
+                              ],
+                              "description": "Auto-setup bench",
+                              "key": "recording-auto-setup-toggle",
+                              "name": "Auto-setup bench",
+                              "role": "switch"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Auto-connect EVK4"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Start the camera preview at launch"
+                            },
+                            {
+                              "actions": [
+                                "click",
+                                "focus",
+                                "scroll-into-view"
+                              ],
+                              "states": [
+                                "checked"
+                              ],
+                              "description": "Auto-connect EVK4",
+                              "key": "recording-auto-connect-toggle",
+                              "name": "Auto-connect EVK4",
+                              "role": "switch"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Darken bench displays"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Blank bench screens while recording"
+                            },
+                            {
+                              "actions": [
+                                "click",
+                                "focus",
+                                "scroll-into-view"
+                              ],
+                              "states": [
+                                "unchecked"
+                              ],
+                              "description": "Darken bench displays",
+                              "key": "recording-bench-toggle",
+                              "name": "Darken bench displays",
+                              "role": "switch"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Voice commands"
+                            },
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "label",
+                              "name": "Use Hex voice commands when active"
+                            },
+                            {
+                              "actions": [
+                                "click",
+                                "focus",
+                                "scroll-into-view"
+                              ],
+                              "states": [
+                                "checked"
+                              ],
+                              "description": "Voice commands",
+                              "key": "recording-voice-toggle",
+                              "name": "Voice commands",
+                              "role": "switch"
+                            }
+                          ],
+                          "key": "recording-toggle-grid"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "key": "recording-voice-caption",
+                          "name": "Voice commands active when Hex is running."
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "role": "button",
+                          "description": "Change Folder",
+                          "key": "choose-folder",
+                          "name": "Change Folder"
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "role": "button",
+                          "description": "Open Folder",
+                          "key": "open-output-folder",
+                          "name": "Open Folder"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Preview does not write a file. Choose the file name before recording."
+                        }
+                      ],
+                      "key": "recording-pane",
+                      "name": "Recording"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "group",
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "REPLAY"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Replay"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "No recording loaded."
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "role": "button",
+                          "description": "Open Recording…",
+                          "key": "replay-open-recording",
+                          "name": "Open Recording…"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "disabled"
+                          ],
+                          "description": "Replay the loaded recording from the start.",
+                          "key": "replay-from-start",
+                          "name": "↺ Replay from Start",
+                          "role": "button"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Loop"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "disabled",
+                            "unchecked"
+                          ],
+                          "description": "Loop replay",
+                          "key": "replay-loop-toggle",
+                          "name": "Loop replay",
+                          "role": "switch"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "group",
+                          "children": [
+                            {
+                              "actions": [
+                                "scroll-into-view"
+                              ],
+                              "role": "group",
+                              "children": [
+                                {
+                                  "actions": [
+                                    "scroll-into-view"
+                                  ],
+                                  "role": "group",
+                                  "children": [
+                                    {
+                                      "actions": [
+                                        "scroll-into-view"
+                                      ],
+                                      "role": "group",
+                                      "children": [
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "group",
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-current-time",
+                                              "name": "Replay timecode Unavailable",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "children": [
+                                                {
+                                                  "actions": [
+                                                    "scroll-into-view"
+                                                  ],
+                                                  "role": "label",
+                                                  "name": "Unavailable"
+                                                }
+                                              ],
+                                              "key": "replay-duration",
+                                              "name": "Replay duration Unavailable"
+                                            },
+                                            {
+                                              "actions": [
+                                                "click",
+                                                "focus",
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-time-unit-menu",
+                                              "name": "Clock ▾",
+                                              "role": "button"
+                                            }
+                                          ],
+                                          "key": "replay-time-range",
+                                          "name": "Replay position and source duration"
+                                        },
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "group",
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-seek-back",
+                                              "name": "Back",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-step-back",
+                                              "name": "⏮ Back",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-play-pause",
+                                              "name": "▶ Play",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-step-forward",
+                                              "name": "Forward ⏭",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-seek-forward",
+                                              "name": "Forward",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-speed-menu",
+                                              "name": "1x ▾",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "children": [
+                                                {
+                                                  "actions": [
+                                                    "scroll-into-view"
+                                                  ],
+                                                  "role": "label",
+                                                  "name": "Compact"
+                                                }
+                                              ],
+                                              "key": "replay-compact-status",
+                                              "name": "Compact replay layout"
+                                            }
+                                          ],
+                                          "key": "replay-transport-buttons",
+                                          "name": "Transport controls"
+                                        },
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "group",
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-set-in",
+                                              "name": "Set In",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-set-out",
+                                              "name": "Set Out",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-clear-range",
+                                              "name": "Clear Range",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-loop-toggle",
+                                              "name": "Loop Off",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "children": [
+                                                {
+                                                  "actions": [
+                                                    "scroll-into-view"
+                                                  ],
+                                                  "role": "label",
+                                                  "name": "Range · Not set · In Not set · Out Not set"
+                                                }
+                                              ],
+                                              "key": "replay-selected-range",
+                                              "name": "Replay range summary"
+                                            }
+                                          ],
+                                          "key": "replay-range-controls",
+                                          "name": "Playback range controls"
+                                        },
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "states": [
+                                            "live-polite"
+                                          ],
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "name": "Replay controls need a replay recording."
+                                            }
+                                          ],
+                                          "key": "replay-transport-status",
+                                          "name": "Replay status",
+                                          "role": "status"
+                                        }
+                                      ],
+                                      "key": "replay-transport-section",
+                                      "name": "Replay transport"
+                                    },
+                                    {
+                                      "actions": [
+                                        "scroll-into-view"
+                                      ],
+                                      "role": "group",
+                                      "children": [
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "slider",
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "image",
+                                              "key": "replay-timeline-cursor",
+                                              "name": "Replay cursor"
+                                            }
+                                          ],
+                                          "key": "replay-timeline-scrubber",
+                                          "name": "Replay scrubber"
+                                        },
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "group",
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "group",
+                                              "key": "replay-activity-bars",
+                                              "name": "Activity overview"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "group",
+                                              "key": "replay-range-selection",
+                                              "name": "Selected playback range"
+                                            }
+                                          ],
+                                          "key": "replay-timeline-track",
+                                          "name": "Playback range"
+                                        },
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "label",
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "name": "Sensor-time range unavailable"
+                                            }
+                                          ],
+                                          "key": "replay-timeline-summary",
+                                          "name": "Replay timeline summary"
+                                        }
+                                      ],
+                                      "key": "replay-timeline-section",
+                                      "name": "Replay timeline"
+                                    },
+                                    {
+                                      "actions": [
+                                        "scroll-into-view"
+                                      ],
+                                      "role": "group",
+                                      "children": [
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "label",
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "name": "Compact layout · 480px viewport"
+                                            }
+                                          ],
+                                          "key": "replay-compact-layout",
+                                          "name": "Compact layout"
+                                        }
+                                      ],
+                                      "key": "replay-compact-actions",
+                                      "name": "Replay actions"
+                                    },
+                                    {
+                                      "actions": [
+                                        "scroll-into-view"
+                                      ],
+                                      "role": "group",
+                                      "children": [
+                                        {
+                                          "actions": [
+                                            "click",
+                                            "focus",
+                                            "scroll-into-view"
+                                          ],
+                                          "states": [
+                                            "unchecked"
+                                          ],
+                                          "key": "replay-filter-drawer-toggle",
+                                          "name": "Filters",
+                                          "role": "button"
+                                        },
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "label",
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "name": "Filters hidden. Reopen to edit or apply."
+                                            }
+                                          ],
+                                          "key": "replay-filter-drawer-hint",
+                                          "name": "Filter drawer hint"
+                                        }
+                                      ],
+                                      "key": "replay-filter-rail",
+                                      "name": "Analysis filters"
+                                    },
+                                    {
+                                      "actions": [
+                                        "scroll-into-view"
+                                      ],
+                                      "role": "group",
+                                      "children": [
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "states": [
+                                            "live-polite"
+                                          ],
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "name": "Replay only"
+                                            }
+                                          ],
+                                          "key": "replay-native-job-status",
+                                          "name": "Rerun status",
+                                          "role": "status"
+                                        },
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "states": [
+                                            "live-polite"
+                                          ],
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "name": "Select a replay recording to inspect Rerun status."
+                                            }
+                                          ],
+                                          "key": "replay-rerun-clock-status",
+                                          "name": "Replay clock status",
+                                          "role": "status"
+                                        },
+                                        {
+                                          "actions": [
+                                            "click",
+                                            "focus",
+                                            "scroll-into-view"
+                                          ],
+                                          "states": [
+                                            "unchecked"
+                                          ],
+                                          "key": "replay-rerun-details-toggle",
+                                          "name": "Show Details",
+                                          "role": "button"
+                                        }
+                                      ],
+                                      "key": "replay-rerun-section",
+                                      "name": "Rerun analysis"
+                                    },
+                                    {
+                                      "actions": [
+                                        "scroll-into-view"
+                                      ],
+                                      "role": "group",
+                                      "children": [
+                                        {
+                                          "actions": [
+                                            "click",
+                                            "focus",
+                                            "scroll-into-view"
+                                          ],
+                                          "states": [
+                                            "unchecked"
+                                          ],
+                                          "key": "replay-secondary-tools-toggle",
+                                          "name": "Export and Details",
+                                          "role": "button"
+                                        },
+                                        {
+                                          "actions": [
+                                            "scroll-into-view"
+                                          ],
+                                          "role": "group",
+                                          "children": [
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "name": "Export selected clip"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "children": [
+                                                {
+                                                  "actions": [
+                                                    "scroll-into-view"
+                                                  ],
+                                                  "role": "label",
+                                                  "name": "Set an in and out point"
+                                                }
+                                              ],
+                                              "key": "replay-export-destination",
+                                              "name": "Export destination"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "group",
+                                              "children": [
+                                                {
+                                                  "actions": [
+                                                    "scroll-into-view"
+                                                  ],
+                                                  "states": [
+                                                    "disabled",
+                                                    "checked"
+                                                  ],
+                                                  "key": "replay-export-mode-original",
+                                                  "name": "Original events",
+                                                  "role": "button"
+                                                },
+                                                {
+                                                  "actions": [
+                                                    "scroll-into-view"
+                                                  ],
+                                                  "states": [
+                                                    "disabled",
+                                                    "unchecked"
+                                                  ],
+                                                  "key": "replay-export-mode-derived",
+                                                  "name": "Filtered derived",
+                                                  "role": "button"
+                                                }
+                                              ],
+                                              "key": "replay-export-modes"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "states": [
+                                                "disabled",
+                                                "unchecked"
+                                              ],
+                                              "key": "replay-export-clip",
+                                              "name": "Export Clip",
+                                              "role": "button"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "label",
+                                              "name": "Technical details"
+                                            },
+                                            {
+                                              "actions": [
+                                                "scroll-into-view"
+                                              ],
+                                              "role": "group",
+                                              "children": [
+                                                {
+                                                  "actions": [
+                                                    "scroll-into-view"
+                                                  ],
+                                                  "role": "label",
+                                                  "children": [
+                                                    {
+                                                      "actions": [
+                                                        "scroll-into-view"
+                                                      ],
+                                                      "role": "label",
+                                                      "name": "Sensor-time range unavailable"
+                                                    }
+                                                  ],
+                                                  "key": "replay-technical-timeline",
+                                                  "name": "Sensor time range"
+                                                },
+                                                {
+                                                  "actions": [
+                                                    "scroll-into-view"
+                                                  ],
+                                                  "role": "label",
+                                                  "children": [
+                                                    {
+                                                      "actions": [
+                                                        "scroll-into-view"
+                                                      ],
+                                                      "role": "label",
+                                                      "name": "Unavailable"
+                                                    }
+                                                  ],
+                                                  "key": "replay-applied-filters-summary",
+                                                  "name": "Applied filters"
+                                                }
+                                              ],
+                                              "key": "replay-technical-details",
+                                              "name": "Technical replay details"
+                                            }
+                                          ],
+                                          "key": "replay-secondary-tools-content"
+                                        }
+                                      ],
+                                      "key": "replay-export-section",
+                                      "name": "Clip export and details"
+                                    }
+                                  ],
+                                  "key": "replay-analysis-panel",
+                                  "name": "Replay timeline, filters and Rerun actions"
+                                }
+                              ],
+                              "key": "replay-analysis-root",
+                              "name": "Replay timeline, filters and Rerun actions"
+                            }
+                          ],
+                          "key": "replay-analysis-host"
+                        }
+                      ],
+                      "key": "replay-pane",
+                      "name": "Replay"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "group",
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "RERUN"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Rerun"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "disabled"
+                          ],
+                          "description": "Stream live events to Rerun.",
+                          "key": "rerun-toggle",
+                          "name": "Rerun Unavailable",
+                          "role": "button"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Connect the live Rerun stream."
+                        }
+                      ],
+                      "key": "rerun-pane",
+                      "name": "Rerun"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "group",
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "DIAGNOSTICS"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "states": [
+                            "live-polite"
+                          ],
+                          "key": "session-status",
+                          "name": "○ Idle",
+                          "role": "status"
+                        }
+                      ],
+                      "key": "diagnostics-pane",
+                      "name": "Diagnostics"
+                    },
+                    {
+                      "actions": [
+                        "scroll-into-view"
+                      ],
+                      "role": "group",
+                      "children": [
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "SESSION"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Ready"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
+                          "role": "label",
+                          "name": "Next recording: bench capture."
+                        },
+                        {
+                          "actions": [
+                            "click",
+                            "focus",
+                            "scroll-into-view"
+                          ],
+                          "role": "button",
+                          "description": "Show Details",
+                          "key": "session-details-toggle",
+                          "name": "Show Details"
+                        }
+                      ],
+                      "key": "session-pane",
+                      "name": "Session"
+                    }
+                  ],
+                  "key": "shell-right-rail-content"
+                }
+              ],
+              "key": "shell-right-rail",
+              "name": "Inspection, telemetry and diagnostics"
+            }
+          ],
+          "key": "capture-body",
+          "name": "Capture workspace",
+          "role": "main"
+        }
+      ],
+      "key": "capture-shell-root",
+      "name": "Prophesee Capture",
+      "role": "group"
+    },
+    {
+      "states": [
+        "live-polite"
+      ],
+      "role": "status"
+    }
+  ],
+  "name": "Prophesee Capture"
+}

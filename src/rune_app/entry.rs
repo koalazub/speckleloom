@@ -49,7 +49,11 @@ pub fn headless_app(state: AppState) -> App<AppState> {
 }
 
 fn build_app(init: impl FnOnce() -> AppState + 'static, attach_handle: bool) -> App<AppState> {
-    let base = preview::attach(App::new(spec()).window_key(windows::WindowKey::CAPTURE.as_str()));
+    let base = preview::attach(
+        App::new(spec())
+            .chrome(windows::STANDARD_CHROME)
+            .window_key(windows::WindowKey::CAPTURE.as_str()),
+    );
     let handle = base.handle();
     let startup_error: Rc<Cell<Option<MenuSyncError>>> = Rc::new(Cell::new(None));
     let base = match menus::menu_items(&MenuState::default()) {
@@ -227,7 +231,8 @@ fn on_file_drag(state: &mut AppState, active: bool, _tx: &mut Tx) {
 mod tests {
     use std::ffi::OsString;
 
-    use super::{CliAction, cli_action, spec};
+    use super::{CliAction, build_app, cli_action, headless_app, spec};
+    use crate::rune_app::{state::AppState, windows};
 
     #[test]
     fn primary_spec_registers_hooks_and_window_geometry() {
@@ -239,6 +244,19 @@ mod tests {
         assert!(spec.poll.is_some());
         assert!(spec.on_key.is_some());
         assert_eq!(spec.scenes.len(), super::headless::HeadlessScene::ALL.len());
+    }
+
+    #[test]
+    fn primary_app_builder_uses_standard_native_chrome() {
+        let app = build_app(AppState::default, true);
+        assert_eq!(app.chrome, windows::STANDARD_CHROME);
+        assert!(!app.chrome.full_size_content);
+        assert!(app.chrome.traffic_lights.is_none());
+        assert!(!app.chrome.drag_regions);
+        assert_eq!(app.chrome.titlebar_inset(), 0.0);
+        assert!(app.chrome.traffic_light_rects().is_none());
+        let headless = headless_app(AppState::default());
+        assert_eq!(headless.chrome, windows::STANDARD_CHROME);
     }
 
     #[test]

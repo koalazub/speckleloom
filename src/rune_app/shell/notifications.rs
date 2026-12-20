@@ -424,6 +424,40 @@ pub enum InstrumentDisplayState {
     BlankedConfirmed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AmplifierOutputState {
+    #[default]
+    Unknown,
+    Off,
+    On,
+}
+
+impl AmplifierOutputState {
+    pub fn from_readback(output_on: Option<bool>) -> Self {
+        match output_on {
+            Some(true) => Self::On,
+            Some(false) => Self::Off,
+            None => Self::Unknown,
+        }
+    }
+
+    pub fn caption(self) -> &'static str {
+        match self {
+            Self::On => "Output ON — confirmed by wavegen OUTPut readback.",
+            Self::Off => "Output OFF — confirmed by wavegen OUTPut readback.",
+            Self::Unknown => "Output status unknown — no wavegen OUTPut readback.",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::On => "ON",
+            Self::Off => "OFF",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HardwareSnapshot {
     pub camera_hardware: CameraHardwareState,
@@ -442,6 +476,7 @@ pub struct HardwareSnapshot {
     pub wavegen_summary: String,
     pub scope_summary: String,
     pub applying: Option<BenchTargets>,
+    pub wavegen_output_on: Option<bool>,
 }
 
 impl Default for HardwareSnapshot {
@@ -463,11 +498,16 @@ impl Default for HardwareSnapshot {
             wavegen_summary: String::new(),
             scope_summary: String::new(),
             applying: None,
+            wavegen_output_on: None,
         }
     }
 }
 
 impl HardwareSnapshot {
+    pub fn amplifier_output_state(&self) -> AmplifierOutputState {
+        AmplifierOutputState::from_readback(self.wavegen_output_on)
+    }
+
     pub fn is_searching_camera(&self) -> bool {
         matches!(self.camera_hardware, CameraHardwareState::Searching)
     }
@@ -491,6 +531,14 @@ impl HardwareSnapshot {
             format!(
                 "Scope display: {}",
                 bench_display_token(&self.scope_display)
+            ),
+            format!(
+                "Wavegen output: {}",
+                match self.wavegen_output_on {
+                    Some(true) => "on (readback confirmed)",
+                    Some(false) => "off (readback confirmed)",
+                    None => "unknown",
+                }
             ),
         ];
         for (label, detail) in bench_failure_details(self) {

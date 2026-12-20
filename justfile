@@ -103,6 +103,15 @@ rune-pin-check:
 rune-headless:
     cargo nextest run -p prophesee-capture --lib --locked --no-fail-fast -E 'test(rune_app::headless) | test(rune_app::entry)'
 
+rune-a11y-golden:
+    cargo nextest run -p prophesee-capture --locked --no-fail-fast --test rune_a11y_golden
+
+rune-a11y-bless:
+    with-env { RUNE_BLESS: "1" } { cargo nextest run -p prophesee-capture --locked --no-fail-fast --test rune_a11y_golden }
+
+snapshots:
+    nu --no-config-file tools/gallery.nu
+
 headless-perf-gate:
     cargo nextest run -p prophesee-capture --locked --test rune_headless_perf_gate --no-capture
 

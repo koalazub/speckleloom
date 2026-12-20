@@ -1,5 +1,6 @@
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use capture_protocol_core::configuration::{
     BiasField, ConfigurationState, DeviceSensorConfiguration,
@@ -26,7 +27,8 @@ use crate::rune_app::preview::{
 };
 use crate::rune_app::recording_context::{ClosePrompt, RecordingContextMode};
 use crate::rune_app::settings::{
-    SettingsGroup as PreferencesGroup, SettingsLoadError, SettingsPopup, SettingsState,
+    SettingsCommand, SettingsGroup as PreferencesGroup, SettingsLoadError, SettingsPopup,
+    SettingsState,
 };
 use crate::rune_app::shell::{
     self, AlertState, CaptureSource, CentrePaneKind, CentreView, HardwareSnapshot, LeftRailTab,
@@ -2031,14 +2033,30 @@ fn bench_recording_tiles_and_bench_setup_cards_toggle_and_open_settings() -> Tes
     assert!(rt.request_close_window("settings"));
     rt.frame(0.0);
 
-    click(&mut rt, "recording-shaker-amplifier-toggle")?;
-    assert!(rt.state.shell.shaker_amplifier_power.is_on());
+    assert!(has_key(&rt, "recording-amplifier-status"));
+    assert!(!has_key(&rt, "recording-shaker-amplifier-toggle"));
     assert!(rt.elements().iter().any(|element| {
         element
             .text
             .as_deref()
-            .is_some_and(|text| text.contains("Power amplifier marked ON"))
+            .is_some_and(|text| text.contains("Output status unknown"))
     }));
+    let hardware = &rt.state.shell.hardware;
+    assert_eq!(
+        hardware.amplifier_output_state().caption(),
+        "Output status unknown — no wavegen OUTPut readback."
+    );
+    let mut observed = hardware.clone();
+    observed.wavegen_output_on = Some(true);
+    assert_eq!(
+        observed.amplifier_output_state().caption(),
+        "Output ON — confirmed by wavegen OUTPut readback."
+    );
+    observed.wavegen_output_on = Some(false);
+    assert_eq!(
+        observed.amplifier_output_state().caption(),
+        "Output OFF — confirmed by wavegen OUTPut readback."
+    );
     Ok(())
 }
 
@@ -2299,5 +2317,826 @@ fn clean_close_and_quit_shutdown_gate_journeys() -> TestResult<()> {
         expired_gate.state.bridge().supervisor_snapshot().phase,
         SupervisorPhase::Stopping
     );
+    Ok(())
+}
+
+#[test]
+fn opening_recording_during_active_session_stops_first_then_replays() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("switch.mcap");
+    std::fs::write(&path, b"")?;
+    let mut rt = mount_spec(JOURNEY_SIZE)?;
+    install_test_supervisor(&mut rt)?;
+    click(&mut rt, "primary-capture")?;
+    push_running_snapshot(
+        &mut rt,
+        Source::Camera,
+        1,
+        1,
+        false,
+        wire::RecordingPhase::Idle,
+        false,
+        None,
+        true,
+    );
+    assert!(rt.state.shell.camera_running());
+
+    click(&mut rt, "open-recording-rail")?;
+    rt.resolve_file_dialog(Some(path.clone()))
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    rt.frame(DT);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.bridge().supervisor_snapshot().phase,
+        SupervisorPhase::Stopping
+    );
+    assert!(matches!(
+        rt.state.shell.pending_launch,
+        Some(shell::PendingLaunch::Replay(_))
+    ));
+    assert_eq!(rt.state.shell.selected_source(), CaptureSource::Replay);
+    assert_eq!(rt.state.shell.session_source(), CaptureSource::Camera);
+    assert_eq!(
+        rt.state.bridge().replay_source_path().as_deref(),
+        None,
+        "replay must not bind before the active session is terminal"
+    );
+
+    let status_before = rt.state.bridge().status_line().to_owned();
+    rt.frame(DT);
+    assert_eq!(
+        rt.state.bridge().supervisor_snapshot().phase,
+        SupervisorPhase::Stopping
+    );
+    assert!(rt.state.shell.pending_launch.is_some());
+    assert_eq!(rt.state.bridge().status_line(), status_before);
+
+    let mut completed = rt.state.bridge().supervisor_snapshot().as_ref().clone();
+    completed.phase = SupervisorPhase::Completed;
+    completed.message = "Stopped.".to_owned();
+    completed.completion_reason = Some(crate::rune_app::bridge::CompletionReason::OperatorStop);
+    push_snapshot(&mut rt, completed);
+    rt.frame(0.0);
+    let snapshot = rt.state.bridge().supervisor_snapshot();
+    assert_eq!(snapshot.phase, SupervisorPhase::Starting);
+    assert_eq!(snapshot.source, Some(Source::Replay));
+    assert_eq!(
+        rt.state.bridge().replay_source_path().as_deref(),
+        Some(path.as_path())
+    );
+    assert!(rt.state.shell.pending_launch.is_none());
+    assert_eq!(rt.state.shell.selected_source(), CaptureSource::Replay);
+    assert_eq!(
+        rt.state.shell.replay.loaded_path.as_deref(),
+        Some(path.as_path())
+    );
+    push_running_snapshot(
+        &mut rt,
+        Source::Replay,
+        2,
+        1,
+        false,
+        wire::RecordingPhase::Idle,
+        false,
+        None,
+        false,
+    );
+    assert!(matches!(
+        rt.state.shell.session.phase(),
+        SessionPhase::Running
+    ));
+    assert_eq!(rt.state.shell.session_source(), CaptureSource::Replay);
+    Ok(())
+}
+
+#[test]
+fn pending_open_supersedes_older_request_and_recording_blocks_open() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let first = directory.path().join("first.mcap");
+    let second = directory.path().join("second.mcap");
+    std::fs::write(&first, b"")?;
+    std::fs::write(&second, b"")?;
+    let mut rt = mount_spec(JOURNEY_SIZE)?;
+    install_test_supervisor(&mut rt)?;
+    click(&mut rt, "primary-capture")?;
+    push_running_snapshot(
+        &mut rt,
+        Source::Camera,
+        1,
+        1,
+        false,
+        wire::RecordingPhase::Idle,
+        false,
+        None,
+        true,
+    );
+    click(&mut rt, "open-recording-rail")?;
+    rt.resolve_file_dialog(Some(first.clone()))
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    rt.frame(DT);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.shell.pending_launch,
+        Some(shell::PendingLaunch::Replay(ref request)) if request.path == first
+    ));
+    click(&mut rt, "open-recording-rail")?;
+    rt.resolve_file_dialog(Some(second.clone()))
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    rt.frame(DT);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.shell.pending_launch,
+        Some(shell::PendingLaunch::Replay(ref request)) if request.path == second
+    ));
+    let mut completed = rt.state.bridge().supervisor_snapshot().as_ref().clone();
+    completed.phase = SupervisorPhase::Completed;
+    completed.message = "Stopped.".to_owned();
+    completed.completion_reason = Some(crate::rune_app::bridge::CompletionReason::NaturalEnd);
+    push_snapshot(&mut rt, completed);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.bridge().replay_source_path().as_deref(),
+        Some(second.as_path())
+    );
+    assert_eq!(
+        rt.state.shell.replay.loaded_path.as_deref(),
+        Some(second.as_path())
+    );
+
+    let mut recording = mount_spec(JOURNEY_SIZE)?;
+    install_test_supervisor(&mut recording)?;
+    click(&mut recording, "primary-capture")?;
+    push_running_snapshot(
+        &mut recording,
+        Source::Camera,
+        1,
+        1,
+        false,
+        wire::RecordingPhase::Recording,
+        false,
+        Some("/tmp/active.mcap"),
+        true,
+    );
+    assert_eq!(
+        recording.state.shell.recording.phase,
+        Some(RecordingPhase::Recording)
+    );
+    click(&mut recording, "open-recording-rail")?;
+    assert!(
+        recording.file_dialog().is_none(),
+        "recording-active open must be rejected before opening a file dialog"
+    );
+    assert!(recording.state.shell.pending_launch.is_none());
+
+    let mut completed = recording
+        .state
+        .bridge()
+        .supervisor_snapshot()
+        .as_ref()
+        .clone();
+    completed.phase = SupervisorPhase::Completed;
+    completed.message = "Stopped.".to_owned();
+    push_snapshot(&mut recording, completed);
+    let status_before = recording.state.bridge().status_line().to_owned();
+    let stopped = recording.state.bridge_mut().stop_source()?;
+    assert!(!stopped);
+    assert_eq!(recording.state.bridge().status_line(), status_before);
+    Ok(())
+}
+
+struct TestWavegenLink {
+    writes: Arc<Mutex<Vec<String>>>,
+    function: String,
+    frequency: String,
+    voltage: String,
+    offset: String,
+    phase: String,
+    output_on: bool,
+    sync_on: bool,
+    display_on: bool,
+}
+
+impl TestWavegenLink {
+    fn new(writes: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            writes,
+            function: "SINusoid".to_owned(),
+            frequency: "0.5".to_owned(),
+            voltage: "0.36".to_owned(),
+            offset: "0.18".to_owned(),
+            phase: "0".to_owned(),
+            output_on: false,
+            sync_on: false,
+            display_on: true,
+        }
+    }
+}
+
+impl native_instruments::InstrumentLink for TestWavegenLink {
+    fn query(&mut self, command: &str) -> Result<String, native_instruments::InstrumentError> {
+        match command {
+            "*IDN?" => Ok("Keysight Technologies,33521A,MY50002254,1.0".to_owned()),
+            "FUNCtion?" => Ok(self.function.clone()),
+            "FREQuency?" => Ok(self.frequency.clone()),
+            "VOLTage?" => Ok(self.voltage.clone()),
+            "VOLTage:OFFSet?" => Ok(self.offset.clone()),
+            "PHASe?" => Ok(self.phase.clone()),
+            "OUTPut?" => Ok(if self.output_on { "1" } else { "0" }.to_owned()),
+            "OUTPut:SYNC?" => Ok(if self.sync_on { "1" } else { "0" }.to_owned()),
+            "DISPlay?" => Ok(if self.display_on { "1" } else { "0" }.to_owned()),
+            "SYSTem:ERRor?" => Ok("+0,No error".to_owned()),
+            other => Err(native_instruments::InstrumentError::BulkIn {
+                context: "unexpected wavegen query".to_owned(),
+                source: other.to_owned(),
+            }),
+        }
+    }
+
+    fn write(&mut self, command: &str) -> Result<(), native_instruments::InstrumentError> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(command.to_owned());
+        if command == "*CLS" {
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix("DISPlay ") {
+            self.display_on = value.eq_ignore_ascii_case("ON") || value == "1";
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix("FUNCtion ") {
+            self.function = value.to_owned();
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix("FREQuency ") {
+            self.frequency = value.to_owned();
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix("VOLTage:OFFSet ") {
+            self.offset = value.to_owned();
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix("VOLTage ") {
+            self.voltage = value.to_owned();
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix("PHASe ") {
+            self.phase = value.to_owned();
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix("OUTPut:SYNC ") {
+            self.sync_on = value.eq_ignore_ascii_case("ON") || value == "1";
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix("OUTPut ") {
+            self.output_on = value.eq_ignore_ascii_case("ON") || value == "1";
+            return Ok(());
+        }
+        Ok(())
+    }
+}
+
+struct TestScopeLink {
+    writes: Arc<Mutex<Vec<String>>>,
+    ch4_display_on: bool,
+    ch4_scale: String,
+    ch4_coupling: String,
+    timebase_scale: String,
+    waveform_intensity: u64,
+    labels_on: bool,
+    fail_display_off: bool,
+    mean_voltage_v: f64,
+    peak_to_peak_voltage_v: f64,
+}
+
+impl TestScopeLink {
+    fn new(writes: Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            writes,
+            ch4_display_on: true,
+            ch4_scale: "0.2".to_owned(),
+            ch4_coupling: "DC".to_owned(),
+            timebase_scale: "0.5".to_owned(),
+            waveform_intensity: 75,
+            labels_on: true,
+            fail_display_off: false,
+            mean_voltage_v: 0.17,
+            peak_to_peak_voltage_v: 0.35,
+        }
+    }
+}
+
+impl native_instruments::InstrumentLink for TestScopeLink {
+    fn query(&mut self, command: &str) -> Result<String, native_instruments::InstrumentError> {
+        match command {
+            "*IDN?" => Ok("Keysight Technologies,DSO-X 2024A,MY51290250,1.0".to_owned()),
+            ":CHANnel4:DISPlay?" => Ok(if self.ch4_display_on { "1" } else { "0" }.to_owned()),
+            ":CHANnel4:SCALe?" => Ok(self.ch4_scale.clone()),
+            ":CHANnel4:COUPling?" => Ok(self.ch4_coupling.clone()),
+            ":TIMebase:SCALe?" => Ok(self.timebase_scale.clone()),
+            ":DISPlay:INTensity:WAVeform?" => Ok(self.waveform_intensity.to_string()),
+            ":DISPlay:LABel?" => Ok(if self.labels_on { "1" } else { "0" }.to_owned()),
+            ":MEASure:VAVerage? CHANnel4" => Ok(self.mean_voltage_v.to_string()),
+            ":MEASure:VPP? CHANnel4" => Ok(self.peak_to_peak_voltage_v.to_string()),
+            other => Err(native_instruments::InstrumentError::BulkIn {
+                context: "unexpected scope query".to_owned(),
+                source: other.to_owned(),
+            }),
+        }
+    }
+
+    fn write(&mut self, command: &str) -> Result<(), native_instruments::InstrumentError> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(command.to_owned());
+        if let Some(value) = command.strip_prefix(":DISPlay:INTensity:WAVeform ") {
+            if value == "0" && self.fail_display_off {
+                return Err(native_instruments::InstrumentError::BulkOut {
+                    context: "injected scope display failure".to_owned(),
+                    source: "intensity command rejected".to_owned(),
+                });
+            }
+            self.waveform_intensity = value.parse().unwrap_or(self.waveform_intensity);
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix(":DISPlay:LABel ") {
+            self.labels_on = value.eq_ignore_ascii_case("ON") || value == "1";
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix(":CHANnel4:DISPlay ") {
+            self.ch4_display_on = value.eq_ignore_ascii_case("ON") || value == "1";
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix(":CHANnel4:SCALe ") {
+            self.ch4_scale = value.to_owned();
+            return Ok(());
+        }
+        if let Some(value) = command.strip_prefix(":TIMebase:SCALe ") {
+            self.timebase_scale = value.to_owned();
+            return Ok(());
+        }
+        Ok(())
+    }
+}
+
+fn wait_for_bench(
+    rt: &mut Runtime<AppState>,
+    label: &str,
+    predicate: impl Fn(&ServiceBridge) -> bool,
+) -> TestResult<()> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let seen = rt.state.bridge().test_bench_published_sequence();
+        rt.frame(DT);
+        if predicate(rt.state.bridge()) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::other(format!(
+                "timed out waiting for bench update {label}: update={:?} preparation={:?} status={}",
+                rt.state.bridge().bench_update(),
+                rt.state.bridge().bench_preparation(),
+                rt.state.bridge().status_line()
+            ))
+            .into());
+        }
+        rt.state
+            .bridge()
+            .test_wait_bench_published_after(seen, Duration::from_millis(800))
+            .map_err(std::io::Error::other)?;
+    }
+}
+
+fn mount_bench_app(
+    directory: &TempDir,
+    darken: bool,
+    wavegen: Option<Box<dyn native_instruments::InstrumentLink>>,
+    scope: Option<Box<dyn native_instruments::InstrumentLink>>,
+) -> TestResult<Runtime<AppState>> {
+    let mut state = isolated_state(directory)?;
+    state
+        .settings
+        .apply_command_in_memory(SettingsCommand::SetAutoSetupBench(true))
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    if darken {
+        state
+            .settings
+            .apply_command_in_memory(SettingsCommand::SetDarkenBenchDisplays(true))
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+    }
+    let mut rt = mount_app_state((1200.0, 900.0), state);
+    rt.state
+        .bridge_mut()
+        .test_install_bench_links(wavegen, scope)
+        .map_err(std::io::Error::other)?;
+    install_test_supervisor(&mut rt)?;
+    Ok(rt)
+}
+
+#[test]
+fn bench_auto_setup_stages_persisted_preset_with_output_off() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+    let scope_writes = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = mount_bench_app(
+        &directory,
+        false,
+        Some(Box::new(TestWavegenLink::new(Arc::clone(&wavegen_writes)))),
+        Some(Box::new(TestScopeLink::new(Arc::clone(&scope_writes)))),
+    )?;
+    wait_for_bench(&mut rt, "staged setup", |bridge| {
+        let update = bridge.bench_update();
+        update.applied_targets == native_instruments::BenchInstrumentTargets::Both
+            && matches!(
+                update.wavegen_setup,
+                native_instruments::InstrumentSetupState::Staged { .. }
+            )
+            && matches!(
+                update.scope_setup,
+                native_instruments::InstrumentSetupState::Staged { .. }
+            )
+    })?;
+    let update = rt.state.bridge().bench_update().clone();
+    assert_eq!(
+        update.applied_targets,
+        native_instruments::BenchInstrumentTargets::Both
+    );
+    assert_eq!(
+        update.applied_preset,
+        Some(native_instruments::BenchPreset::default())
+    );
+    assert_eq!(
+        update
+            .wavegen_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.get(
+                &native_instruments::AttributeId::WaveformGenerator(
+                    native_instruments::WavegenAttribute::OutputOn
+                )
+            )),
+        Some(&native_instruments::InstrumentValue::Bool(false))
+    );
+    let hardware = rt.state.shell.hardware.clone();
+    assert_eq!(hardware.targets, shell::BenchTargets::both());
+    assert!(matches!(
+        hardware.wavegen_setup,
+        shell::InstrumentSetupState::Staged { .. }
+    ));
+    assert!(matches!(
+        hardware.scope_setup,
+        shell::InstrumentSetupState::Staged { .. }
+    ));
+    assert_eq!(hardware.wavegen_output_on, Some(false));
+    assert_eq!(
+        hardware.wavegen_summary,
+        native_instruments::BenchPreset::default().wavegen.summary()
+    );
+    assert_eq!(
+        hardware.scope_summary,
+        native_instruments::BenchPreset::default().scope.summary()
+    );
+    assert!(rt.elements().iter().any(|element| {
+        element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("Output OFF — confirmed by wavegen OUTPut readback"))
+    }));
+    let wavegen = wavegen_writes.lock().expect("wavegen write log").clone();
+    for expected in [
+        "OUTPut:SYNC OFF",
+        "OUTPut OFF",
+        "FUNCtion SINusoid",
+        "FREQuency 0.5",
+        "VOLTage 0.36",
+        "VOLTage:OFFSet 0.18",
+    ] {
+        assert!(
+            wavegen.iter().any(|command| command == expected),
+            "missing wavegen command {expected}: {wavegen:?}"
+        );
+    }
+    assert!(
+        !wavegen.iter().any(|command| command == "OUTPut ON"),
+        "staging must keep wavegen output off: {wavegen:?}"
+    );
+    let scope = scope_writes.lock().expect("scope write log").clone();
+    assert!(scope.iter().any(|command| command == ":CHANnel4:SCALe 0.2"));
+    assert!(scope.iter().any(|command| command == ":TIMebase:SCALe 0.5"));
+    Ok(())
+}
+
+#[test]
+fn prepared_recording_darkens_arms_starts_and_stop_keeps_output_on() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+    let scope_writes = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = mount_bench_app(
+        &directory,
+        true,
+        Some(Box::new(TestWavegenLink::new(Arc::clone(&wavegen_writes)))),
+        Some(Box::new(TestScopeLink::new(Arc::clone(&scope_writes)))),
+    )?;
+    wait_for_bench(&mut rt, "staged setup", |bridge| {
+        let update = bridge.bench_update();
+        matches!(
+            update.wavegen_setup,
+            native_instruments::InstrumentSetupState::Staged { .. }
+        ) && matches!(
+            update.scope_setup,
+            native_instruments::InstrumentSetupState::Staged { .. }
+        )
+    })?;
+
+    click(&mut rt, "primary-capture")?;
+    push_running_snapshot(
+        &mut rt,
+        Source::Camera,
+        1,
+        1,
+        false,
+        wire::RecordingPhase::Idle,
+        false,
+        None,
+        true,
+    );
+    assert!(rt.state.shell.camera_running());
+
+    click(&mut rt, "record-toggle")?;
+    wait_for_bench(&mut rt, "prepared recording start", |bridge| {
+        matches!(
+            bridge.service_state().recording_phase,
+            app_service_core::RecordingPhase::Starting { .. }
+        )
+    })?;
+    assert_eq!(
+        sent_command_kinds(&mut rt)?,
+        vec![CommandKind::StartRecording]
+    );
+    let update = rt.state.bridge().bench_update().clone();
+    assert!(matches!(
+        update.wavegen_setup,
+        native_instruments::InstrumentSetupState::Armed { .. }
+    ));
+    assert_eq!(
+        update.wavegen_display,
+        native_instruments::InstrumentDisplayState::DarkConfirmed
+    );
+    assert_eq!(
+        update.scope_display,
+        native_instruments::InstrumentDisplayState::BlankedConfirmed
+    );
+    assert_eq!(rt.state.bridge().bench_output_on(), Some(true));
+    assert_eq!(rt.state.shell.hardware.wavegen_output_on, Some(true));
+    assert!(rt.elements().iter().any(|element| {
+        element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("Output ON — confirmed by wavegen OUTPut readback"))
+    }));
+
+    let writes_before_restore = wavegen_writes.lock().expect("wavegen write log").clone();
+    let display_off_pos = writes_before_restore
+        .iter()
+        .position(|command| command == "DISPlay OFF")
+        .expect("wavegen display must darken");
+    let output_on_pos = writes_before_restore
+        .iter()
+        .position(|command| command == "OUTPut ON")
+        .expect("wavegen must arm");
+    assert!(
+        display_off_pos < output_on_pos,
+        "displays must darken strictly before output turns on: {writes_before_restore:?}"
+    );
+    assert!(
+        writes_before_restore
+            .iter()
+            .any(|command| command == "OUTPut:SYNC ON"),
+        "default sync must be enabled after arming: {writes_before_restore:?}"
+    );
+
+    push_running_snapshot(
+        &mut rt,
+        Source::Camera,
+        1,
+        2,
+        false,
+        wire::RecordingPhase::Recording,
+        false,
+        Some("/tmp/bench-recording.mcap"),
+        true,
+    );
+    assert_eq!(
+        rt.state.shell.recording.phase,
+        Some(RecordingPhase::Recording)
+    );
+
+    let writes_at_start = writes_before_restore.len();
+    click(&mut rt, "record-toggle")?;
+    assert_eq!(
+        sent_command_kinds(&mut rt)?,
+        vec![CommandKind::StopRecording]
+    );
+    push_running_snapshot(
+        &mut rt,
+        Source::Camera,
+        1,
+        3,
+        false,
+        wire::RecordingPhase::Completed,
+        true,
+        Some("/tmp/bench-recording.mcap"),
+        true,
+    );
+    wait_for_bench(&mut rt, "display restore", |bridge| {
+        let update = bridge.bench_update();
+        update.display_generation >= 2
+            && matches!(
+                update.wavegen_display,
+                native_instruments::InstrumentDisplayState::Unknown
+            )
+            && matches!(
+                update.scope_display,
+                native_instruments::InstrumentDisplayState::Unknown
+            )
+    })?;
+    let post_stop = wavegen_writes.lock().expect("wavegen write log")[writes_at_start..].to_vec();
+    assert!(
+        post_stop.iter().any(|command| command == "DISPlay ON"),
+        "recording stop must restore displays: {post_stop:?}"
+    );
+    assert!(
+        !post_stop
+            .iter()
+            .any(|command| command == "OUTPut OFF" || command == "OUTPut:SYNC OFF"),
+        "stop recording must keep wavegen output on: {post_stop:?}"
+    );
+    let stopped = rt.state.bridge().bench_update().clone();
+    assert!(matches!(
+        stopped.wavegen_setup,
+        native_instruments::InstrumentSetupState::Armed { .. }
+    ));
+    assert_eq!(rt.state.bridge().bench_output_on(), Some(true));
+    assert_eq!(rt.state.shell.hardware.wavegen_output_on, Some(true));
+
+    let writes_before_recheck = wavegen_writes.lock().expect("wavegen write log").len();
+    let seen = rt.state.bridge().test_bench_published_sequence();
+    rt.state.bridge_mut().recheck_bench_usb()?;
+    rt.state
+        .bridge()
+        .test_wait_bench_published_after(seen, Duration::from_secs(2))
+        .map_err(std::io::Error::other)?;
+    rt.frame(DT);
+    let recheck_writes =
+        wavegen_writes.lock().expect("wavegen write log")[writes_before_recheck..].to_vec();
+    assert!(
+        !recheck_writes
+            .iter()
+            .any(|command| command.starts_with("OUTPut")
+                || command.starts_with("FUNCtion")
+                || command.starts_with("VOLTage")
+                || command.starts_with("FREQuency")),
+        "USB recheck after stop must not disarm the armed wavegen: {recheck_writes:?}"
+    );
+    assert!(matches!(
+        rt.state.bridge().bench_update().wavegen_setup,
+        native_instruments::InstrumentSetupState::Armed { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn failed_display_darkening_blocks_recording_and_restores_displays() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+    let scope_writes = Arc::new(Mutex::new(Vec::new()));
+    let mut scope = TestScopeLink::new(Arc::clone(&scope_writes));
+    scope.fail_display_off = true;
+    let mut rt = mount_bench_app(
+        &directory,
+        true,
+        Some(Box::new(TestWavegenLink::new(Arc::clone(&wavegen_writes)))),
+        Some(Box::new(scope)),
+    )?;
+    wait_for_bench(&mut rt, "staged setup", |bridge| {
+        matches!(
+            bridge.bench_update().wavegen_setup,
+            native_instruments::InstrumentSetupState::Staged { .. }
+        )
+    })?;
+    click(&mut rt, "primary-capture")?;
+    push_running_snapshot(
+        &mut rt,
+        Source::Camera,
+        1,
+        1,
+        false,
+        wire::RecordingPhase::Idle,
+        false,
+        None,
+        true,
+    );
+    click(&mut rt, "record-toggle")?;
+    wait_for_bench(&mut rt, "preparation failure", |bridge| {
+        matches!(
+            bridge.bench_preparation(),
+            crate::rune_app::bridge::BridgeRecordingPreparation::Failed { .. }
+        ) && bridge.bench_update().display_generation >= 2
+    })?;
+    rt.frame(DT);
+    assert!(matches!(
+        rt.state.shell.preparation,
+        shell::RecordingPreparationState::Failed { .. }
+    ));
+    assert!(rt.state.shell.preparation.alert().is_some());
+    assert!(sent_command_kinds(&mut rt)?.is_empty());
+    let wavegen = wavegen_writes.lock().expect("wavegen write log").clone();
+    assert!(
+        !wavegen.iter().any(|command| command == "OUTPut ON"),
+        "failed darkening must never arm output: {wavegen:?}"
+    );
+    assert!(
+        wavegen.iter().any(|command| command == "DISPlay ON"),
+        "display restoration must be attempted after failed preparation: {wavegen:?}"
+    );
+    assert_ne!(rt.state.bridge().bench_output_on(), Some(true));
+    Ok(())
+}
+
+#[test]
+fn live_bench_lvdt_measurement_drives_needle_from_scope_readback() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+    let scope_writes = Arc::new(Mutex::new(Vec::new()));
+    let mut state = isolated_state(&directory)?;
+    state
+        .settings
+        .apply_command_in_memory(SettingsCommand::SetAutoSetupBench(true))
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    state
+        .settings
+        .apply_command_in_memory(SettingsCommand::SetNeedleCalibration(
+            crate::rune_app::settings::CalibrationChange::Set(
+                crate::rune_app::settings::NeedleCalibration {
+                    zero_voltage_v: 0.0,
+                    volts_per_mm: 1.0,
+                    calibrated_unix_ms: 1_000,
+                    provenance: "fixture".to_owned(),
+                },
+            ),
+        ))
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    state.shell.set_centre_view(CentreView::Needle);
+    let mut rt = mount_app_state((1200.0, 900.0), state);
+    rt.state
+        .bridge_mut()
+        .test_install_bench_links(
+            Some(Box::new(TestWavegenLink::new(Arc::clone(&wavegen_writes)))),
+            Some(Box::new(TestScopeLink::new(Arc::clone(&scope_writes)))),
+        )
+        .map_err(std::io::Error::other)?;
+    install_test_supervisor(&mut rt)?;
+    wait_for_bench(&mut rt, "staged scope", |bridge| {
+        matches!(
+            bridge.bench_update().scope_setup,
+            native_instruments::InstrumentSetupState::Staged { .. }
+        )
+    })?;
+    rt.state.shell.set_centre_view(CentreView::Needle);
+    click(&mut rt, "primary-capture")?;
+    push_running_snapshot(
+        &mut rt,
+        Source::Camera,
+        1,
+        1,
+        false,
+        wire::RecordingPhase::Idle,
+        false,
+        None,
+        true,
+    );
+    wait_for_bench(&mut rt, "measured LVDT", |bridge| {
+        matches!(
+            bridge.bench_update().lvdt,
+            native_instruments::LvdtReading::Measured { .. }
+        )
+    })?;
+    rt.frame(DT);
+    let needle = &rt.state.plots.needle;
+    assert!(matches!(
+        needle.motion,
+        crate::rune_app::plots::NeedleMotion::MeasuredLvdt {
+            center_mm,
+            ..
+        } if (center_mm - 0.17).abs() < 1e-6
+    ));
+    assert_eq!(
+        needle.live_status,
+        crate::rune_app::plots::LvdtLiveStatus::Measured
+    );
+    assert!((needle.live_voltage_v.expect("measured voltage") - 0.17).abs() < 1e-6);
+    assert!((needle.scope_half_travel_mm.expect("scope half travel") - 0.8).abs() < 1e-9);
+    assert!(!needle.trace.is_empty());
+    assert!(needle.range.calibrated);
     Ok(())
 }
