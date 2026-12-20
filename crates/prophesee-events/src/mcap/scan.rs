@@ -16,6 +16,7 @@ use native_stream_types::recording_context::CONTEXT_METADATA_NAME;
 use native_stream_types::recording_provenance::{
     BENCH_METADATA_NAME, RECORDING_CONFIGURATION_METADATA_NAME,
 };
+use native_stream_types::{LvdtBatch, LvdtCodecError};
 use sha2::{Digest, Sha256};
 
 use crate::cancellation::Cancellation;
@@ -24,7 +25,10 @@ use crate::provenance;
 
 use super::attachment::decode_device_geometry;
 use super::completion::{CompletionAttachment, RecordingCompletion};
-use super::decode::{decode_sensor_batch, register_topic, validate_piezo_schema, validate_schema};
+use super::decode::{
+    decode_sensor_batch, register_topic, validate_lvdt_schema, validate_piezo_schema,
+    validate_schema,
+};
 use super::model::{
     ChannelInfo, ChecksumStatus, DeviceGeometry, McapPhase, RecordingStats, ScanContext,
     ScanResult, SchemaInfo, SensorRecord,
@@ -34,10 +38,10 @@ use super::recording_provenance::{
 };
 use super::{
     CLOCK_ANCHOR_SCHEMA_DATA, CLOCK_ANCHOR_SCHEMA_NAME, EVENT_SCHEMA_DATA, EVENT_SCHEMA_NAME,
-    MAX_CHANNELS, MAX_DEFINITION_BYTES, MAX_MCAP_READ_REQUEST_BYTES, MAX_MCAP_RECORD_BYTES,
-    MAX_RECORDING_CONFIGURATION_BYTES, MAX_RECORDING_CONFIGURATION_FIELDS,
-    MAX_RECORDING_CONFIGURATION_TEXT_BYTES, MAX_SCHEMAS, PROGRESS_INTERVAL_BYTES,
-    TRIGGER_SCHEMA_DATA, TRIGGER_SCHEMA_NAME,
+    LVDT_SCHEMA_DATA, LVDT_SCHEMA_NAME, LvdtStats, MAX_CHANNELS, MAX_DEFINITION_BYTES,
+    MAX_MCAP_READ_REQUEST_BYTES, MAX_MCAP_RECORD_BYTES, MAX_RECORDING_CONFIGURATION_BYTES,
+    MAX_RECORDING_CONFIGURATION_FIELDS, MAX_RECORDING_CONFIGURATION_TEXT_BYTES, MAX_SCHEMAS,
+    PROGRESS_INTERVAL_BYTES, TRIGGER_SCHEMA_DATA, TRIGGER_SCHEMA_NAME,
 };
 use crate::observation_scan::{
     BatchCache, BatchKind, BatchSummary, ScanVisitor, payload_may_intersect,
@@ -49,6 +53,11 @@ enum ScanPayloadError {
     PiezoPayload {
         #[source]
         source: native_stream_types::PiezoCodecError,
+    },
+    #[error("invalid MCAP /lvdt/samples payload: {source}")]
+    LvdtPayload {
+        #[source]
+        source: LvdtCodecError,
     },
     #[error("invalid MCAP /clock/anchors payload: {source}")]
     ClockAnchorPayload {
@@ -62,6 +71,11 @@ enum ScanPayloadError {
     },
 }
 
+fn decode_lvdt_batch(data: &[u8]) -> Result<LvdtBatch, ScanPayloadError> {
+    native_stream_types::decode_lvdt_batch(data)
+        .map_err(|source| ScanPayloadError::LvdtPayload { source })
+}
+
 pub(crate) struct McapState {
     phase: McapPhase,
     record_count: u64,
@@ -71,6 +85,7 @@ pub(crate) struct McapState {
     event_channel: Option<u16>,
     trigger_channel: Option<u16>,
     piezo_channel: Option<u16>,
+    lvdt_channel: Option<u16>,
     clock_anchor_channel: Option<u16>,
     device_geometry: Option<DeviceGeometry>,
     device_attachment_crc: Option<ChecksumStatus>,
@@ -99,6 +114,7 @@ impl McapState {
             event_channel: None,
             trigger_channel: None,
             piezo_channel: None,
+            lvdt_channel: None,
             clock_anchor_channel: None,
             device_geometry: None,
             device_attachment_crc: None,
@@ -384,6 +400,7 @@ impl McapState {
             "/events" => register_topic(&mut self.event_channel, id, "/events")?,
             "/triggers" => register_topic(&mut self.trigger_channel, id, "/triggers")?,
             "/piezo/samples" => register_topic(&mut self.piezo_channel, id, "/piezo/samples")?,
+            "/lvdt/samples" => register_topic(&mut self.lvdt_channel, id, "/lvdt/samples")?,
             "/clock/anchors" => {
                 register_topic(&mut self.clock_anchor_channel, id, "/clock/anchors")?
             }
@@ -461,6 +478,16 @@ impl McapState {
             if let Err(source) = self.clock_anchor_tracker.observe(anchor) {
                 return Err(ScanPayloadError::ClockAnchorSequence { source }.to_string());
             }
+            return Ok(());
+        }
+        if self.lvdt_channel == Some(channel_id) {
+            validate_lvdt_schema(&channel, &self.schemas)?;
+            let batch = match decode_lvdt_batch(data) {
+                Ok(batch) => batch,
+                Err(error) => return Err(error.to_string()),
+            };
+            let stats: &mut LvdtStats = &mut self.stats.lvdt;
+            stats.add_batch(&batch)?;
             return Ok(());
         }
         let context = ScanContext {
@@ -571,6 +598,12 @@ impl McapState {
                 self.clock_anchor_channel,
                 CLOCK_ANCHOR_SCHEMA_NAME,
                 CLOCK_ANCHOR_SCHEMA_DATA,
+            ),
+            (
+                "/lvdt/samples",
+                self.lvdt_channel,
+                LVDT_SCHEMA_NAME,
+                LVDT_SCHEMA_DATA,
             ),
         ] {
             if let Some(id) = id {
@@ -758,5 +791,25 @@ pub(crate) fn report_progress(stage: &str, completed_bytes: u64, total_bytes: u6
             "{}",
             child_progress::progress_line(stage, completed_bytes, total_bytes)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lvdt_scan_payload_error_preserves_codec_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let error = match decode_lvdt_batch(&[0_u8; 11]) {
+            Ok(_) => return Err("short LVDT payload must be rejected".into()),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("invalid MCAP /lvdt/samples payload"));
+        assert!(error.to_string().contains("shorter than the LVD1 header"));
+        let source = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<LvdtCodecError>());
+        assert!(matches!(source, Some(LvdtCodecError::TruncatedHeader)));
+        Ok(())
     }
 }

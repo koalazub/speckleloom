@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use native_stream_types::mcap_contract::{PIEZO_CHANNEL, PIEZO_LEGACY_SCHEMA};
+use native_stream_types::mcap_contract::{LVDT_CHANNEL, PIEZO_CHANNEL, PIEZO_LEGACY_SCHEMA};
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeEvent, NativeTrigger};
 
 use super::super::observation_scan::BatchKind;
@@ -33,6 +33,18 @@ pub(crate) fn validate_piezo_schema(
         schemas,
         PIEZO_CHANNEL.schema_name,
         &[PIEZO_CHANNEL.schema, PIEZO_LEGACY_SCHEMA],
+    )
+}
+
+pub(crate) fn validate_lvdt_schema(
+    channel: &ChannelInfo,
+    schemas: &HashMap<u16, SchemaInfo>,
+) -> Result<(), String> {
+    validate_schema(
+        channel,
+        schemas,
+        LVDT_CHANNEL.schema_name,
+        LVDT_CHANNEL.schema,
     )
 }
 

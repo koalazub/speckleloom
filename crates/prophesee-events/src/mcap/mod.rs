@@ -9,7 +9,7 @@ mod tests;
 
 pub(crate) use completion::RecordingCompletion;
 pub(crate) use model::{
-    DeviceGeometry, RecordingStats, ScanContext, ScanResult, SensorRecord, TimeStats,
+    DeviceGeometry, LvdtStats, RecordingStats, ScanContext, ScanResult, SensorRecord, TimeStats,
 };
 pub(crate) use recording_provenance::{
     ProvenanceAttachment, provenance_attachment, recording_provenance_json,
@@ -33,11 +33,13 @@ pub(crate) const MAX_CHANNELS: usize = u16::MAX as usize;
 pub(crate) const MAX_SCHEMAS: usize = u16::MAX as usize;
 pub(crate) const MAX_ZSTD_WINDOW_BYTES: u64 = 1 << 27;
 use native_stream_types::mcap_contract::{
-    CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, MESSAGE_ENCODING, TRIGGER_CHANNEL,
+    CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, LVDT_CHANNEL, MESSAGE_ENCODING, TRIGGER_CHANNEL,
 };
 pub(crate) const EVENT_SCHEMA_NAME: &str = EVENT_CHANNEL.schema_name;
 pub(crate) const TRIGGER_SCHEMA_NAME: &str = TRIGGER_CHANNEL.schema_name;
 pub(crate) const CLOCK_ANCHOR_SCHEMA_NAME: &str = CLOCK_ANCHOR_CHANNEL.schema_name;
+pub(crate) const LVDT_SCHEMA_NAME: &str = LVDT_CHANNEL.schema_name;
+pub(crate) const LVDT_SCHEMA_DATA: &[u8] = LVDT_CHANNEL.schema;
 pub(crate) const EVENT_SCHEMA_DATA: &[u8] = EVENT_CHANNEL.schema;
 pub(crate) const TRIGGER_SCHEMA_DATA: &[u8] = TRIGGER_CHANNEL.schema;
 pub(crate) const CLOCK_ANCHOR_SCHEMA_DATA: &[u8] = CLOCK_ANCHOR_CHANNEL.schema;

@@ -280,6 +280,7 @@ pub enum McapChannel {
     Rates,
     Frames,
     Piezo,
+    Lvdt,
     ClockAnchors,
 }
 
@@ -290,6 +291,7 @@ impl McapChannel {
         Self::Rates,
         Self::Frames,
         Self::Piezo,
+        Self::Lvdt,
         Self::ClockAnchors,
     ];
 
@@ -301,6 +303,7 @@ impl McapChannel {
             Self::Frames => 4,
             Self::Piezo => 5,
             Self::ClockAnchors => 6,
+            Self::Lvdt => 7,
         }
     }
 
@@ -312,6 +315,7 @@ impl McapChannel {
             4 => Some(Self::Frames),
             5 => Some(Self::Piezo),
             6 => Some(Self::ClockAnchors),
+            7 => Some(Self::Lvdt),
             _ => None,
         }
     }
@@ -323,6 +327,7 @@ impl McapChannel {
             Self::Rates => "/dsp/rates",
             Self::Frames => "/dsp/frames",
             Self::Piezo => "/piezo/samples",
+            Self::Lvdt => "/lvdt/samples",
             Self::ClockAnchors => "/clock/anchors",
         }
     }
@@ -334,6 +339,7 @@ impl McapChannel {
             Self::Rates => "speckle.rates.v1",
             Self::Frames => "speckle.frames.v1",
             Self::Piezo => "speckle.piezo.v1",
+            Self::Lvdt => "speckle.lvdt.v1",
             Self::ClockAnchors => "speckle.clock.v1",
         }
     }

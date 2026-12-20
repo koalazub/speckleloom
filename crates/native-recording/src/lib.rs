@@ -35,8 +35,9 @@ use native_stream_types::clock::{
 };
 use native_stream_types::mcap_contract::{
     CLOCK_ANCHOR_CHANNEL, ChannelSpec, EVENT_CHANNEL, EVENT_HEADER_BYTES, EVENT_RECORD_BYTES,
-    FRAME_CHANNEL, MESSAGE_ENCODING, PIEZO_CHANNEL, PIEZO_HEADER_BYTES, PIEZO_RECORD_BYTES,
-    RATE_CHANNEL, RATE_RECORD_BYTES, TRIGGER_CHANNEL, TRIGGER_RECORD_BYTES,
+    FRAME_CHANNEL, LVDT_CHANNEL, LVDT_HEADER_BYTES, LVDT_RECORD_BYTES, MESSAGE_ENCODING,
+    PIEZO_CHANNEL, PIEZO_HEADER_BYTES, PIEZO_RECORD_BYTES, RATE_CHANNEL, RATE_RECORD_BYTES,
+    TRIGGER_CHANNEL, TRIGGER_RECORD_BYTES,
 };
 use native_stream_types::recording_context::{
     CONTEXT_METADATA_NAME, ContextQuantity, ContextValue, RecordingContext, RecordingIntent,
@@ -45,8 +46,8 @@ use native_stream_types::recording_provenance::{
     BENCH_METADATA_NAME, RECORDING_CONFIGURATION_METADATA_NAME,
 };
 use native_stream_types::{
-    MAX_NATIVE_BATCH_EVENTS, MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeEvent, NativeTrigger,
-    PiezoBatch, PiezoSample, SensorGeometry, encode_piezo_batch,
+    LvdtBatch, MAX_NATIVE_BATCH_EVENTS, MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeEvent,
+    NativeTrigger, PiezoBatch, PiezoSample, SensorGeometry, encode_lvdt_batch, encode_piezo_batch,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -156,6 +157,7 @@ pub enum IncompleteOutputCleanupError {
 pub enum AdmittedPayloadKind {
     CameraBatch,
     PiezoBatch,
+    LvdtBatch,
 }
 
 impl Display for AdmittedPayloadKind {
@@ -163,6 +165,7 @@ impl Display for AdmittedPayloadKind {
         formatter.write_str(match self {
             Self::CameraBatch => "batch",
             Self::PiezoBatch => "piezo batch",
+            Self::LvdtBatch => "lvdt batch",
         })
     }
 }
@@ -711,6 +714,8 @@ pub enum NativeRecordingWriterError {
     PiezoDeviceTimestampsRegress,
     #[error("piezo host timestamps regress within or across native batches")]
     PiezoHostTimestampsRegress,
+    #[error("lvdt host timestamps regress within or across native batches")]
+    LvdtHostTimestampsRegress,
     #[error("clock anchor sequence failed: {source}")]
     ClockAnchorSequence {
         #[source]
@@ -743,6 +748,11 @@ pub enum NativeRecordingWriterError {
     PiezoEncode {
         #[source]
         source: native_stream_types::PiezoCodecError,
+    },
+    #[error("lvdt batch encoding failed: {source}")]
+    LvdtEncode {
+        #[source]
+        source: native_stream_types::LvdtCodecError,
     },
     #[error("rate derivation failed: {source}")]
     Rates {
@@ -1017,6 +1027,7 @@ pub struct NativeRecordingStats {
     pub events_written: u64,
     pub triggers_written: u64,
     pub piezo_samples_written: u64,
+    pub lvdt_samples_written: u64,
     pub bytes_written: u64,
     pub error: Option<String>,
     pub failure_kind: Option<NativeRecordingFailureKind>,
@@ -1025,6 +1036,7 @@ pub struct NativeRecordingStats {
 enum WriterItem {
     Camera(Arc<NativeBatch>),
     Piezo(Arc<PiezoBatch>),
+    Lvdt(Arc<LvdtBatch>),
 }
 
 struct QueuedWriterItem {
@@ -1047,6 +1059,7 @@ struct SharedState {
     events_written: u64,
     triggers_written: u64,
     piezo_samples_written: u64,
+    lvdt_samples_written: u64,
     events_on_written: u64,
     events_off_written: u64,
     rising_triggers_written: u64,
@@ -1173,6 +1186,56 @@ impl SharedState {
         Ok(())
     }
 
+    fn admit_lvdt(&mut self, batch: Arc<LvdtBatch>) -> Result<(), NativeRecordingError> {
+        if let Some((cause, error)) = self.failure() {
+            return Err(NativeRecordingError::stored(cause, error));
+        }
+        if !self.lifecycle.is_recording() {
+            return Err(NativeRecordingError::state(
+                NativeRecordingStateError::NotAcceptingBatches {
+                    phase: self.lifecycle.phase(),
+                },
+            ));
+        }
+        if batch.samples.is_empty() {
+            return Ok(());
+        }
+        let batch_bytes = lvdt_retained_bytes(&batch);
+        let index_budget = self.index_budget.with_lvdt(&batch);
+        let index_increase = index_budget
+            .reserve_bytes()
+            .saturating_sub(self.index_budget.reserve_bytes());
+        if batch_bytes.saturating_add(index_increase)
+            > self.queue_capacity_bytes.saturating_sub(self.queue_bytes)
+        {
+            let source = NativeRecordingAdmissionError::QueueOverflow {
+                payload: AdmittedPayloadKind::LvdtBatch,
+                batch_bytes,
+                index_increase,
+                queue_bytes: self.queue_bytes,
+                queue_capacity_bytes: self.queue_capacity_bytes,
+            };
+            let message = source.to_string();
+            self.lifecycle.fail(
+                FailureOrigin::Writer,
+                NativeRecordingFailureCause::Admission(source.clone()),
+                message.clone(),
+            );
+            return Err(NativeRecordingError::Admission { message, source });
+        }
+        self.queue_bytes += batch_bytes;
+        self.queue_capacity_bytes -= index_increase;
+        self.index_budget = index_budget;
+        self.queue_batches += 1;
+        self.queue_high_water_bytes = self.queue_high_water_bytes.max(self.queue_bytes);
+        self.queue_high_water_batches = self.queue_high_water_batches.max(self.queue_batches);
+        self.pending.push_back(QueuedWriterItem {
+            item: WriterItem::Lvdt(batch),
+            owned_bytes: batch_bytes,
+        });
+        Ok(())
+    }
+
     fn snapshot(&self) -> NativeRecordingStats {
         NativeRecordingStats {
             phase: self.lifecycle.phase(),
@@ -1199,6 +1262,7 @@ impl SharedState {
             events_written: self.events_written,
             triggers_written: self.triggers_written,
             piezo_samples_written: self.piezo_samples_written,
+            lvdt_samples_written: self.lvdt_samples_written,
             bytes_written: self.bytes_written,
             error: self.error().map(str::to_owned),
             failure_kind: self.lifecycle.failure_kind(),
@@ -1296,6 +1360,16 @@ impl WriterIndexBudget {
             .saturating_add(
                 anchor_messages.saturating_mul(MCAP_MESSAGE_HEADER_BYTES + CLOCK_ANCHOR_BYTES),
             );
+        self
+    }
+
+    fn with_lvdt(mut self, batch: &LvdtBatch) -> Self {
+        self.message_count = self.message_count.saturating_add(1);
+        self.serialized_message_bytes = self
+            .serialized_message_bytes
+            .saturating_add(LVDT_HEADER_BYTES)
+            .saturating_add(batch.samples.len().saturating_mul(LVDT_RECORD_BYTES))
+            .saturating_add(MCAP_MESSAGE_HEADER_BYTES);
         self
     }
 
@@ -1620,6 +1694,7 @@ impl NativeRecorder {
                 events_written: 0,
                 triggers_written: 0,
                 piezo_samples_written: 0,
+                lvdt_samples_written: 0,
                 events_on_written: 0,
                 events_off_written: 0,
                 rising_triggers_written: 0,
@@ -1743,6 +1818,25 @@ impl NativeRecorder {
         result
     }
 
+    pub fn submit_lvdt(&mut self, batch: Arc<LvdtBatch>) -> Result<(), NativeRecordingError> {
+        self.submit_lvdt_classified(batch)
+    }
+
+    pub fn submit_lvdt_classified(
+        &mut self,
+        batch: Arc<LvdtBatch>,
+    ) -> Result<(), NativeRecordingError> {
+        if self.shared.poisoned.load(Ordering::SeqCst) {
+            return Err(NativeRecordingError::StatePoisoned);
+        }
+        let result = lock_shared(&self.shared).admit_lvdt(batch);
+        self.shared.changed.notify_one();
+        if result.is_err() {
+            (self.shared.status_changed)();
+        }
+        result
+    }
+
     pub fn stats(&self) -> NativeRecordingStats {
         lock_shared(&self.shared).snapshot()
     }
@@ -1857,16 +1951,18 @@ pub enum RecordingTopic {
     Rates,
     Frames,
     Piezo,
+    Lvdt,
     ClockAnchors,
 }
 
 impl RecordingTopic {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Events,
         Self::Triggers,
         Self::Rates,
         Self::Frames,
         Self::Piezo,
+        Self::Lvdt,
         Self::ClockAnchors,
     ];
 
@@ -1896,6 +1992,7 @@ impl RecordingTopic {
             Self::Rates => RATE_CHANNEL,
             Self::Frames => FRAME_CHANNEL,
             Self::Piezo => PIEZO_CHANNEL,
+            Self::Lvdt => LVDT_CHANNEL,
             Self::ClockAnchors => CLOCK_ANCHOR_CHANNEL,
         }
     }
@@ -2046,6 +2143,7 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
     let mut last_trigger_timestamp = None;
     let mut last_piezo_device_us = None;
     let mut last_piezo_host_mono_ns = None;
+    let mut last_lvdt_host_mono_ns = None;
     let mut clock_anchors = ClockAnchorSampler::default();
     let mut worker_data_error: Option<Arc<NativeRecordingWriterError>> = None;
     let mut last_progress = Instant::now();
@@ -2134,6 +2232,28 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
                         {
                             last_piezo_device_us = Some(sample.device_us);
                             last_piezo_host_mono_ns = Some(sample.host_mono_ns);
+                        }
+                    }
+                }
+            }
+            WriterItem::Lvdt(batch) => {
+                match validate_lvdt_batch(&batch, last_lvdt_host_mono_ns) {
+                    Err(error) => validation_error = Some(error),
+                    Ok(()) => {
+                        result = channels.id(RecordingTopic::Lvdt).and_then(|channel_id| {
+                            write_lvdt(
+                                &mut writer,
+                                channel_id,
+                                &batch,
+                                &mut scratch,
+                                &mut sequence,
+                                &shared,
+                            )
+                        });
+                        if result.is_ok()
+                            && let Some(sample) = batch.samples.last()
+                        {
+                            last_lvdt_host_mono_ns = Some(sample.host_mono_ns);
                         }
                     }
                 }
@@ -2255,6 +2375,7 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
             events_written: state.events_written,
             triggers_written: state.triggers_written,
             piezo_samples_written: state.piezo_samples_written,
+            lvdt_samples_written: state.lvdt_samples_written,
             bytes_written,
         }
     };
@@ -2973,6 +3094,59 @@ fn piezo_retained_bytes(batch: &PiezoBatch) -> usize {
         .saturating_add(2 * size_of::<usize>())
 }
 
+fn lvdt_retained_bytes(batch: &LvdtBatch) -> usize {
+    batch
+        .retained_bytes()
+        .saturating_add(2 * size_of::<usize>())
+}
+
+fn validate_lvdt_batch(
+    batch: &LvdtBatch,
+    previous_host_mono_ns: Option<u64>,
+) -> Result<(), NativeRecordingWriterError> {
+    let mut last_host_mono_ns = previous_host_mono_ns;
+    for (index, sample) in batch.samples.iter().enumerate() {
+        if !sample.voltage_v.is_finite() {
+            return Err(NativeRecordingWriterError::LvdtEncode {
+                source: native_stream_types::LvdtCodecError::NonFiniteVoltage { index },
+            });
+        }
+        if last_host_mono_ns.is_some_and(|previous| sample.host_mono_ns < previous) {
+            return Err(NativeRecordingWriterError::LvdtHostTimestampsRegress);
+        }
+        last_host_mono_ns = Some(sample.host_mono_ns);
+    }
+    Ok(())
+}
+
+fn write_lvdt(
+    writer: &mut McapWriter<RecordingFile>,
+    channel_id: u16,
+    batch: &LvdtBatch,
+    scratch: &mut Vec<u8>,
+    sequence: &mut u32,
+    shared: &Arc<SharedRecording>,
+) -> Result<(), NativeRecordingWriterError> {
+    let payload = encode_lvdt_batch(batch)
+        .map_err(|source| NativeRecordingWriterError::LvdtEncode { source })?;
+    scratch.clear();
+    scratch.extend_from_slice(&payload);
+    write_message(writer, channel_id, scratch, sequence)?;
+    let count = u64::try_from(batch.samples.len()).map_err(|source| {
+        NativeRecordingWriterError::CountConversion {
+            context: "lvdt sample count",
+            source,
+        }
+    })?;
+    let mut state = lock_shared(shared);
+    state.lvdt_samples_written = state.lvdt_samples_written.checked_add(count).ok_or(
+        NativeRecordingWriterError::PublishedCounterOverflow {
+            counter: "written lvdt sample count",
+        },
+    )?;
+    Ok(())
+}
+
 fn validate_piezo_batch(
     batch: &PiezoBatch,
     previous_device_us: Option<u64>,
@@ -3463,6 +3637,12 @@ mod tests {
                         assert_eq!(Some(actual), expected_triggers.get(trigger_count).copied());
                         trigger_count += 1;
                     }
+                }
+                Some(RecordingTopic::Piezo) => {
+                    native_stream_types::decode_piezo_batch(payload)?;
+                }
+                Some(RecordingTopic::Lvdt) => {
+                    native_stream_types::decode_lvdt_batch(payload)?;
                 }
                 Some(RecordingTopic::Rates) => {
                     assert_eq!(byte_slice(payload, 0..4, "RTE1 magic")?, b"RTE1");
@@ -4580,6 +4760,159 @@ mod tests {
             other => {
                 return Err(test_error(format!("unexpected finalize error {other:?}")));
             }
+        }
+        Ok(())
+    }
+
+    fn lvdt_sample(host_mono_ns: u64, voltage_v: f64) -> native_stream_types::LvdtSample {
+        native_stream_types::LvdtSample {
+            host_mono_ns,
+            voltage_v,
+        }
+    }
+
+    #[test]
+    fn lvdt_admission_charges_owned_samples_and_ignores_empty_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = RecordingFixture::new()?;
+        let recorder = fixture.start()?;
+        let shared = Arc::clone(&recorder.shared);
+        let mut state = lock_shared(&shared);
+        let base_budget = WriterIndexBudget::new(CHUNK_SIZE_BYTES);
+        let batch = Arc::new(LvdtBatch {
+            channel: native_stream_types::LvdtChannel::Two,
+            samples: (0..8)
+                .map(|index| lvdt_sample(1_000 + index * 10, index as f64 * 0.25 - 0.5))
+                .collect(),
+        });
+        let budget = base_budget.with_lvdt(&batch);
+        assert_eq!(budget.message_count, base_budget.message_count + 1);
+        assert_eq!(
+            budget.serialized_message_bytes - base_budget.serialized_message_bytes,
+            LVDT_HEADER_BYTES + 8 * LVDT_RECORD_BYTES + MCAP_MESSAGE_HEADER_BYTES
+        );
+        state.admit_lvdt(Arc::new(LvdtBatch {
+            channel: native_stream_types::LvdtChannel::Two,
+            samples: Vec::new(),
+        }))?;
+        assert_eq!(state.queue_bytes, 0);
+        assert_eq!(state.queue_batches, 0);
+        assert_eq!(state.pending.len(), 0);
+        let expected_bytes = lvdt_retained_bytes(&batch);
+        assert_eq!(expected_bytes, batch.retained_bytes() + 2 * size_of::<usize>());
+        state.admit_lvdt(Arc::clone(&batch))?;
+        assert_eq!(state.queue_bytes, expected_bytes);
+        assert_eq!(state.queue_batches, 1);
+        assert_eq!(state.index_budget.message_count, budget.message_count);
+        assert_eq!(
+            state.index_budget.serialized_message_bytes,
+            budget.serialized_message_bytes
+        );
+        assert_eq!(state.snapshot().lvdt_samples_written, 0);
+        drop(state);
+        let receipt = recorder.finish()?;
+        assert_eq!(receipt.lvdt_samples_written, 8);
+        assert_readback(&fixture.0.join("synthetic-burst.mcap"), 0, &[])?;
+        Ok(())
+    }
+
+    #[test]
+    fn lvdt_admission_rejects_a_batch_larger_than_the_queue_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = RecordingFixture::new()?;
+        let mut recorder = fixture.start()?;
+        let shared = Arc::clone(&recorder.shared);
+        lock_shared(&shared).queue_capacity_bytes = 0;
+        let batch = Arc::new(LvdtBatch {
+            channel: native_stream_types::LvdtChannel::One,
+            samples: vec![lvdt_sample(1_000, 0.25)],
+        });
+        let error = match recorder.submit_lvdt(batch) {
+            Ok(()) => return Err(test_error("zero-budget lvdt admission unexpectedly succeeded")),
+            Err(error) => error,
+        };
+        let NativeRecordingError::Admission { source, .. } = &error else {
+            return Err(test_error(format!(
+                "unexpected lvdt admission error {error:?}"
+            )));
+        };
+        assert!(matches!(
+            source,
+            NativeRecordingAdmissionError::QueueOverflow {
+                payload: AdmittedPayloadKind::LvdtBatch,
+                ..
+            }
+        ));
+        assert_eq!(
+            lock_shared(&shared).snapshot().phase,
+            NativeRecordingPhase::Failed
+        );
+        let finalization = recorder.finalize();
+        assert!(finalization.result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lvdt_writer_rejects_regressing_host_timestamps_and_nonfinite_voltage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (label, batches, expected) in [
+            (
+                "regression",
+                vec![
+                    Arc::new(LvdtBatch {
+                        channel: native_stream_types::LvdtChannel::Three,
+                        samples: vec![lvdt_sample(2_000, 0.5)],
+                    }),
+                    Arc::new(LvdtBatch {
+                        channel: native_stream_types::LvdtChannel::Three,
+                        samples: vec![lvdt_sample(1_000, 0.5)],
+                    }),
+                ],
+                "lvdt host timestamps regress",
+            ),
+            (
+                "nonfinite",
+                vec![Arc::new(LvdtBatch {
+                    channel: native_stream_types::LvdtChannel::Three,
+                    samples: vec![lvdt_sample(1_000, f64::NAN)],
+                })],
+                "voltage is not finite",
+            ),
+        ] {
+            let fixture = RecordingFixture::new()?;
+            let mut recorder = fixture.start()?;
+            for batch in batches {
+                recorder.submit_lvdt(batch)?;
+            }
+            let error = match recorder.finish() {
+                Ok(receipt) => {
+                    return Err(test_error(format!(
+                        "{label} LVDT error unexpectedly finalized: {receipt:?}"
+                    )));
+                }
+                Err(error) => error,
+            };
+            let NativeRecordingFinalizeError::WriterFailed { source, .. } = &error else {
+                return Err(test_error(format!(
+                    "{label}: unexpected LVDT finalize error {error:?}"
+                )));
+            };
+            match label {
+                "regression" => assert!(matches!(
+                    source.as_ref(),
+                    NativeRecordingWriterError::LvdtHostTimestampsRegress
+                )),
+                _ => assert!(matches!(
+                    source.as_ref(),
+                    NativeRecordingWriterError::LvdtEncode {
+                        source: native_stream_types::LvdtCodecError::NonFiniteVoltage {
+                            index: 0
+                        }
+                    }
+                )),
+            }
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(std::error::Error::source(&error).is_some());
         }
         Ok(())
     }

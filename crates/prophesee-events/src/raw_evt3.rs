@@ -16,7 +16,8 @@ pub use decode::{
 pub use derive::{
     DERIVATION_VERSION, DerivationError, DerivationOptions, OutputReservationError,
     RawDerivationReport, derivation_cache_fingerprint, derive_raw_evt3_container,
-    derive_raw_evt3_container_with_piezo, derived_output_is_published, incomplete_marker_path,
+    derive_raw_evt3_container_with_piezo, derive_raw_evt3_container_with_spools,
+    derived_output_is_published, incomplete_marker_path,
 };
 pub use seek::{
     DecodedEvt3Block, RawSeekError, TailSeekReport, seek_evt3_tail, seek_raw_evt3_tail,

@@ -5,7 +5,8 @@ use std::time::Instant;
 use anyhow::{Context, anyhow};
 use native_recording::NativeRecorder;
 use native_stream_types::{
-    NativeBatch, NativeDeviceInfo, NativeEvent, NativeRecordingConfiguration,
+    LvdtBatch, LvdtChannel, LvdtSample, NativeBatch, NativeDeviceInfo, NativeEvent,
+    NativeRecordingConfiguration,
 };
 use prophesee_events::replay_index::{ReplayIndexError, build_replay_index};
 
@@ -262,6 +263,64 @@ fn replay_index_refuses_to_overwrite_existing_destination() -> anyhow::Result<()
         fs::read(&index).context("preserved index")?,
         b"known-good-index"
     );
+    Ok(())
+}
+
+#[test]
+fn replay_index_accepts_native_lvdt_batches() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temporary directory")?;
+    let source = directory.path().join("lvdt.mcap");
+    let index = directory.path().join("lvdt.idx");
+    let device = NativeDeviceInfo {
+        name: "lvdt-fixture".into(),
+        serial: "replay-index-test".into(),
+        width: 4,
+        height: 3,
+    };
+    let configuration = NativeRecordingConfiguration {
+        attachments: Vec::new(),
+        metadata: vec![("source_kind".into(), "synthetic".into())],
+    };
+    let mut recorder =
+        NativeRecorder::start(&source, &device, Some(&configuration)).context("start recorder")?;
+    recorder
+        .submit(Arc::new(NativeBatch {
+            events: vec![NativeEvent {
+                t_us: 0,
+                x: 0,
+                y: 0,
+                on: true,
+            }],
+            triggers: Vec::new(),
+            sensor_clock_us: 0,
+            received_at: Instant::now(),
+            health: None,
+        }))
+        .context("submit event")?;
+    recorder
+        .submit_lvdt(Arc::new(LvdtBatch {
+            channel: LvdtChannel::Three,
+            samples: vec![
+                LvdtSample {
+                    host_mono_ns: 5_000_000,
+                    voltage_v: -0.125,
+                },
+                LvdtSample {
+                    host_mono_ns: 5_000_100,
+                    voltage_v: 0.5,
+                },
+            ],
+        }))
+        .context("submit lvdt batch")?;
+    let receipt = recorder.finish().context("finish recording")?;
+    assert_eq!(receipt.lvdt_samples_written, 2);
+
+    let report = build_replay_index(&source, &index).context("build replay index")?;
+    assert_eq!(report.event_count, 1);
+    assert!(report.message_count >= 2);
+    let data = fs::read(&index).context("read replay index")?;
+    assert_eq!(u32_at(&data, 8)?, 3);
+    assert!(u32_at(&data, 128)? >= 1);
     Ok(())
 }
 

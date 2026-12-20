@@ -15,9 +15,9 @@ use native_recording::{
 };
 use native_stream_types::clock::ClockAnchor;
 use native_stream_types::{
-    MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeDeviceInfo, NativeEvent,
-    NativeRecordingConfiguration, NativeTrigger, PiezoBatch, PiezoSample, decode_piezo_batch,
-    mcap_contract::MESSAGE_ENCODING,
+    LvdtBatch, LvdtChannel, LvdtSample, MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeDeviceInfo,
+    NativeEvent, NativeRecordingConfiguration, NativeTrigger, PiezoBatch, PiezoSample,
+    decode_lvdt_batch, decode_piezo_batch, mcap_contract::MESSAGE_ENCODING,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -673,6 +673,16 @@ fn verify_native_readback(path: &Path) -> Result<(), Box<dyn std::error::Error>>
                 triggers.extend(parse_triggers_payload(data)?);
             }
             Some(RecordingTopic::Rates) => {}
+            Some(RecordingTopic::Piezo) => {
+                decode_piezo_batch(message.data.as_ref()).map_err(|error| {
+                    invalid_data(format!("invalid piezo payload: {error}"))
+                })?;
+            }
+            Some(RecordingTopic::Lvdt) => {
+                decode_lvdt_batch(message.data.as_ref()).map_err(|error| {
+                    invalid_data(format!("invalid lvdt payload: {error}"))
+                })?;
+            }
             Some(RecordingTopic::ClockAnchors) => {
                 ClockAnchor::decode(message.data.as_ref()).map_err(|error| {
                     invalid_data(format!("invalid clock anchor payload: {error}"))
@@ -931,6 +941,7 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples()
     let mut events = Vec::new();
     let mut triggers = Vec::new();
     let mut piezo = Vec::new();
+    let mut lvdt = Vec::new();
     let mut rates_messages = 0usize;
     let mut clock_anchor_messages = 0usize;
     for message in mcap::MessageStream::new(&bytes)? {
@@ -945,6 +956,9 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples()
             }
             Some(RecordingTopic::Piezo) => {
                 piezo.extend(decode_piezo_batch(data)?.samples);
+            }
+            Some(RecordingTopic::Lvdt) => {
+                lvdt.extend(decode_lvdt_batch(data)?.samples);
             }
             Some(RecordingTopic::ClockAnchors) => {
                 ClockAnchor::decode(data).map_err(|error| {
@@ -974,5 +988,71 @@ fn full_recording_carries_events_triggers_rates_and_piezo_samples()
     assert!(clock_anchor_messages > 0);
     assert_eq!(piezo.len(), expected_piezo.len());
     assert_eq!(piezo, expected_piezo);
+    assert!(lvdt.is_empty());
+    Ok(())
+}
+
+#[test]
+fn lvdt_samples_round_trip_through_native_mcap_reader() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = ScratchDirectory::new()?;
+    let path = scratch.path().join("lvdt.mcap");
+    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))?;
+    let first = LvdtBatch {
+        channel: LvdtChannel::Three,
+        samples: vec![
+            LvdtSample {
+                host_mono_ns: 9_000_000_000,
+                voltage_v: -0.125,
+            },
+            LvdtSample {
+                host_mono_ns: 9_000_100_000,
+                voltage_v: 0.375,
+            },
+        ],
+    };
+    let second = LvdtBatch {
+        channel: LvdtChannel::Three,
+        samples: vec![LvdtSample {
+            host_mono_ns: 9_500_000_000,
+            voltage_v: 0.5,
+        }],
+    };
+    let expected: Vec<LvdtSample> = first
+        .samples
+        .iter()
+        .chain(second.samples.iter())
+        .copied()
+        .collect();
+    recorder.submit_lvdt(Arc::new(first))?;
+    recorder.submit_lvdt(Arc::new(second))?;
+    let receipt = recorder.finish()?;
+    assert_eq!(receipt.lvdt_samples_written, 3);
+    assert_eq!(receipt.events_written, 0);
+    assert_eq!(receipt.triggers_written, 0);
+    assert_eq!(receipt.piezo_samples_written, 0);
+    let bytes = fs::read(&path)?;
+    let summary = mcap::Summary::read(&bytes)?
+        .ok_or_else(|| invalid_data("lvdt MCAP summary is missing"))?;
+    assert!(
+        summary
+            .schemas
+            .values()
+            .any(|schema| schema.name == RecordingTopic::Lvdt.schema_name()),
+        "lvdt schema missing from MCAP summary"
+    );
+    let mut decoded = Vec::new();
+    let mut lvdt_messages = 0usize;
+    for message in mcap::MessageStream::new(&bytes)? {
+        let message = message?;
+        if RecordingTopic::from_topic(&message.channel.topic) == Some(RecordingTopic::Lvdt) {
+            lvdt_messages += 1;
+            assert!(message.data.starts_with(b"LVD1"));
+            let batch = decode_lvdt_batch(message.data.as_ref())?;
+            assert_eq!(batch.channel, LvdtChannel::Three);
+            decoded.extend(batch.samples);
+        }
+    }
+    assert_eq!(lvdt_messages, 2);
+    assert_eq!(decoded, expected);
     Ok(())
 }

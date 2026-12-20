@@ -33,7 +33,7 @@ use native_stream_types::recording_provenance::{
     RecordingProvenanceKey, SnapshotMetadata,
 };
 use native_stream_types::{
-    MAX_NATIVE_BATCH_EVENTS, NativeEvent, NativeTrigger, decode_piezo_batch,
+    MAX_NATIVE_BATCH_EVENTS, NativeEvent, NativeTrigger, decode_lvdt_batch, decode_piezo_batch,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -49,7 +49,7 @@ use super::{
 
 use native_stream_types::mcap_contract::{
     CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, EVENT_HEADER_BYTES, EVENT_RECORD_BYTES, FRAME_CHANNEL,
-    MESSAGE_ENCODING, PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
+    LVDT_CHANNEL, MESSAGE_ENCODING, PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
 };
 
 const EVENT_SCHEMA_NAME: &str = EVENT_CHANNEL.schema_name;
@@ -62,9 +62,12 @@ const RATE_SCHEMA_DATA: &[u8] = RATE_CHANNEL.schema;
 const FRAME_SCHEMA_DATA: &[u8] = FRAME_CHANNEL.schema;
 const PIEZO_SCHEMA_NAME: &str = PIEZO_CHANNEL.schema_name;
 const PIEZO_SCHEMA_DATA: &[u8] = PIEZO_CHANNEL.schema;
+const LVDT_SCHEMA_NAME: &str = LVDT_CHANNEL.schema_name;
+const LVDT_SCHEMA_DATA: &[u8] = LVDT_CHANNEL.schema;
 const CLOCK_ANCHOR_SCHEMA_NAME: &str = CLOCK_ANCHOR_CHANNEL.schema_name;
 const CLOCK_ANCHOR_SCHEMA_DATA: &[u8] = CLOCK_ANCHOR_CHANNEL.schema;
 const MAX_PIEZO_SPOOL_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_LVDT_SPOOL_RECORD_BYTES: usize = 1024 * 1024;
 const CHUNK_SIZE_BYTES: u64 = 1024 * 1024;
 pub const DERIVATION_VERSION: &str = "raw-evt3-to-mcap-v1";
 const INCOMPLETE_SUFFIX: &str = ".incomplete";
@@ -257,6 +260,10 @@ pub enum DerivationError {
     MissingDerivedChannel { channel: &'static str },
     #[error("derived piezo channel was not registered")]
     MissingPiezoChannel,
+    #[error("derived lvdt channel was not registered")]
+    MissingLvdtChannel,
+    #[error("LVDT spool derivation requires the shared process host monotonic clock contract")]
+    LvdtSpoolRequiresSharedHostClock,
     #[error("clock anchor sequence failed: {source}")]
     ClockAnchorSequence {
         #[source]
@@ -329,6 +336,36 @@ pub enum DerivationError {
     },
     #[error("piezo spool {path} timestamps regress")]
     PiezoSpoolTimestampRegression { path: PathBuf },
+    #[error("lvdt spool {path} could not be opened: {source}")]
+    LvdtSpoolOpen {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("lvdt spool {path} ends inside a record header")]
+    LvdtSpoolTruncatedHeader { path: PathBuf },
+    #[error("cannot read lvdt spool {path}: {source}")]
+    LvdtSpoolRead {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("lvdt spool {path} has invalid record length {length}")]
+    LvdtSpoolRecordLength { path: PathBuf, length: usize },
+    #[error("cannot read lvdt spool {path} record: {source}")]
+    LvdtSpoolReadRecord {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("lvdt spool {path} payload is invalid: {source}")]
+    LvdtSpoolPayload {
+        path: PathBuf,
+        #[source]
+        source: native_stream_types::LvdtCodecError,
+    },
+    #[error("lvdt spool {path} host timestamps regress")]
+    LvdtSpoolTimestampRegression { path: PathBuf },
     #[error("derived event fragment count is invalid: {source}")]
     EventFragmentCountInvalid {
         #[source]
@@ -460,6 +497,7 @@ pub struct RawDerivationReport {
     pub sensor_clock_seed_source: &'static str,
     pub sensor_clock_seed_us: Option<u64>,
     pub piezo_sample_count: u64,
+    pub lvdt_sample_count: u64,
     pub clock_anchor_count: u64,
     pub host_clock_contract: &'static str,
     pub output_bytes: u64,
@@ -494,6 +532,7 @@ struct ChannelIds {
     triggers: u16,
     rates: u16,
     piezo: Option<u16>,
+    lvdt: Option<u16>,
     clock_anchors: u16,
 }
 
@@ -502,7 +541,7 @@ pub fn derive_raw_evt3_container(
     output: &Path,
     options: &DerivationOptions,
 ) -> Result<RawDerivationReport, DerivationError> {
-    derive_raw_evt3_container_with_piezo(container, output, options, None)
+    derive_raw_evt3_container_with_spools(container, output, options, None, None)
 }
 
 pub fn derive_raw_evt3_container_with_piezo(
@@ -510,6 +549,16 @@ pub fn derive_raw_evt3_container_with_piezo(
     output: &Path,
     options: &DerivationOptions,
     piezo_spool: Option<&Path>,
+) -> Result<RawDerivationReport, DerivationError> {
+    derive_raw_evt3_container_with_spools(container, output, options, piezo_spool, None)
+}
+
+pub fn derive_raw_evt3_container_with_spools(
+    container: &Path,
+    output: &Path,
+    options: &DerivationOptions,
+    piezo_spool: Option<&Path>,
+    lvdt_spool: Option<&Path>,
 ) -> Result<RawDerivationReport, DerivationError> {
     if options.checkpoint_interval_blocks == 0 {
         return Err(DerivationError::ZeroCheckpointInterval);
@@ -534,6 +583,10 @@ pub fn derive_raw_evt3_container_with_piezo(
         return Err(DerivationError::CheckpointSidecarExists { path: sidecar });
     }
     let stream = RawEvt3Stream::open(container)?;
+    let host_clock_contract = stream.manifest().host_clock_contract()?;
+    if lvdt_spool.is_some() && host_clock_contract != HostClockContract::SharedProcessHostMonotonicV1 {
+        return Err(DerivationError::LvdtSpoolRequiresSharedHostClock);
+    }
     let provenance = build_provenance(stream.header(), stream.manifest(), stream.attachments())?;
     let source_sha256 = hash_file(container)?;
     let header = stream.header().clone();
@@ -546,6 +599,7 @@ pub fn derive_raw_evt3_container_with_piezo(
         options,
         file,
         piezo_spool,
+        lvdt_spool,
     )?;
     committed_file
         .sync_all()
@@ -671,7 +725,12 @@ fn write_derivation(
     options: &DerivationOptions,
     file: File,
     piezo_spool: Option<&Path>,
+    lvdt_spool: Option<&Path>,
 ) -> Result<(RawDerivationReport, File), DerivationError> {
+    let host_clock_contract = stream.manifest().host_clock_contract()?;
+    if lvdt_spool.is_some() && host_clock_contract != HostClockContract::SharedProcessHostMonotonicV1 {
+        return Err(DerivationError::LvdtSpoolRequiresSharedHostClock);
+    }
     let Ok(width) = u16::try_from(header.geometry.width_px()) else {
         return Err(DerivationError::SensorWidthOverflow);
     };
@@ -685,8 +744,8 @@ fn write_derivation(
         provenance,
         header.created_unix_ns,
         piezo_spool.is_some(),
+        lvdt_spool.is_some(),
     )?;
-    let host_clock_contract = stream.manifest().host_clock_contract()?;
     let manifest_sensor_clock = stream.manifest().sensor_clock_start()?;
     let manifest_initial_state = stream.manifest().evt3_initial_state()?;
     let (mut decoder, mut time_basis) = match manifest_initial_state {
@@ -818,6 +877,13 @@ fn write_derivation(
         last_log_time,
         piezo_sampler,
     )?;
+    let lvdt_sample_count = write_lvdt_spool(
+        &mut writer,
+        &channels,
+        lvdt_spool,
+        &mut sequence,
+        last_log_time,
+    )?;
     let final_anchor_log_time = completion.completed_unix_ns.max(last_log_time);
     for anchor in clock_anchors.finish() {
         write_clock_anchor(
@@ -865,6 +931,7 @@ fn write_derivation(
                 capture_elapsed_seconds,
                 host_clock_contract,
                 clock_anchor_count,
+                lvdt_sample_count,
             }),
         })
         .map_err(|source| DerivationError::WriteMcapMetadata {
@@ -946,6 +1013,7 @@ fn write_derivation(
         suppressed_events: decoder.suppressed_events(),
         suppressed_triggers: decoder.suppressed_triggers(),
         piezo_sample_count,
+        lvdt_sample_count,
         clock_anchor_count,
         host_clock_contract: host_clock_contract.as_str(),
         output_bytes: 0,
@@ -1364,6 +1432,7 @@ fn write_initial_records(
     provenance: &DerivedProvenance,
     log_time: u64,
     include_piezo: bool,
+    include_lvdt: bool,
 ) -> Result<ChannelIds, DerivationError> {
     let schemas = [
         ("/events", EVENT_SCHEMA_NAME, EVENT_SCHEMA_DATA),
@@ -1371,6 +1440,7 @@ fn write_initial_records(
         ("/dsp/rates", RATE_SCHEMA_NAME, RATE_SCHEMA_DATA),
         ("/dsp/frames", FRAME_SCHEMA_NAME, FRAME_SCHEMA_DATA),
         ("/piezo/samples", PIEZO_SCHEMA_NAME, PIEZO_SCHEMA_DATA),
+        ("/lvdt/samples", LVDT_SCHEMA_NAME, LVDT_SCHEMA_DATA),
         (
             "/clock/anchors",
             CLOCK_ANCHOR_SCHEMA_NAME,
@@ -1381,9 +1451,13 @@ fn write_initial_records(
     let mut triggers = None;
     let mut rates = None;
     let mut piezo = None;
+    let mut lvdt = None;
     let mut clock_anchors = None;
     for (topic, schema_name, schema_data) in schemas {
         if topic == "/piezo/samples" && !include_piezo {
+            continue;
+        }
+        if topic == "/lvdt/samples" && !include_lvdt {
             continue;
         }
         let schema_id = writer
@@ -1400,6 +1474,7 @@ fn write_initial_records(
             "/triggers" => triggers = Some(channel_id),
             "/dsp/rates" => rates = Some(channel_id),
             "/piezo/samples" => piezo = Some(channel_id),
+            "/lvdt/samples" => lvdt = Some(channel_id),
             "/clock/anchors" => clock_anchors = Some(channel_id),
             _ => {}
         }
@@ -1477,6 +1552,7 @@ fn write_initial_records(
             channel: "/dsp/rates",
         })?,
         piezo,
+        lvdt,
         clock_anchors: clock_anchors.ok_or(DerivationError::MissingDerivedChannel {
             channel: "/clock/anchors",
         })?,
@@ -1583,6 +1659,87 @@ fn write_piezo_spool(
                 write_clock_anchor(writer, channels, anchor, sequence, log_time)?;
             }
         }
+    }
+    Ok(total_samples)
+}
+
+fn write_lvdt_spool(
+    writer: &mut McapWriter<File>,
+    channels: &ChannelIds,
+    spool_path: Option<&Path>,
+    sequence: &mut u32,
+    log_time: u64,
+) -> Result<u64, DerivationError> {
+    let Some(spool_path) = spool_path else {
+        return Ok(0);
+    };
+    let Some(channel_id) = channels.lvdt else {
+        return Err(DerivationError::MissingLvdtChannel);
+    };
+    let spool_path = spool_path.to_path_buf();
+    let mut file = File::open(&spool_path).map_err(|source| DerivationError::LvdtSpoolOpen {
+        path: spool_path.clone(),
+        source,
+    })?;
+    let mut header = [0_u8; 4];
+    let mut last_host_mono_ns = None;
+    let mut total_samples = 0_u64;
+    loop {
+        let mut header_bytes = 0_usize;
+        while header_bytes < header.len() {
+            let remaining = header.get_mut(header_bytes..).ok_or_else(|| {
+                DerivationError::LvdtSpoolTruncatedHeader {
+                    path: spool_path.clone(),
+                }
+            })?;
+            match file.read(remaining) {
+                Ok(0) if header_bytes == 0 => break,
+                Ok(0) => {
+                    return Err(DerivationError::LvdtSpoolTruncatedHeader {
+                        path: spool_path.clone(),
+                    });
+                }
+                Ok(read) => header_bytes += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(source) => {
+                    return Err(DerivationError::LvdtSpoolRead {
+                        path: spool_path.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+        if header_bytes == 0 {
+            break;
+        }
+        let length = u32::from_le_bytes(header) as usize;
+        if length == 0 || length > MAX_LVDT_SPOOL_RECORD_BYTES {
+            return Err(DerivationError::LvdtSpoolRecordLength {
+                path: spool_path.clone(),
+                length,
+            });
+        }
+        let mut payload = vec![0_u8; length];
+        file.read_exact(&mut payload)
+            .map_err(|source| DerivationError::LvdtSpoolReadRecord {
+                path: spool_path.clone(),
+                source,
+            })?;
+        let batch =
+            decode_lvdt_batch(&payload).map_err(|source| DerivationError::LvdtSpoolPayload {
+                path: spool_path.clone(),
+                source,
+            })?;
+        for sample in &batch.samples {
+            if last_host_mono_ns.is_some_and(|previous| sample.host_mono_ns < previous) {
+                return Err(DerivationError::LvdtSpoolTimestampRegression {
+                    path: spool_path.clone(),
+                });
+            }
+            last_host_mono_ns = Some(sample.host_mono_ns);
+        }
+        total_samples = total_samples.saturating_add(batch.samples.len() as u64);
+        write_message(writer, channel_id, &payload, sequence, log_time)?;
     }
     Ok(total_samples)
 }
@@ -1728,6 +1885,7 @@ struct DerivationMetadata<'a> {
     capture_elapsed_seconds: f64,
     host_clock_contract: HostClockContract,
     clock_anchor_count: u64,
+    lvdt_sample_count: u64,
 }
 
 fn derivation_metadata(input: DerivationMetadata<'_>) -> BTreeMap<String, String> {
@@ -1741,6 +1899,7 @@ fn derivation_metadata(input: DerivationMetadata<'_>) -> BTreeMap<String, String
         capture_elapsed_seconds,
         host_clock_contract,
         clock_anchor_count,
+        lvdt_sample_count,
     } = input;
     let header = &summary.header;
     let mut metadata = BTreeMap::new();
@@ -1752,6 +1911,10 @@ fn derivation_metadata(input: DerivationMetadata<'_>) -> BTreeMap<String, String
     metadata.insert(
         "clock_anchors_written".into(),
         clock_anchor_count.to_string(),
+    );
+    metadata.insert(
+        "lvdt_samples_written".into(),
+        lvdt_sample_count.to_string(),
     );
     metadata.insert("decoder".into(), NATIVE_DECODER_IDENTITY.into());
     metadata.insert(

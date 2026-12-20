@@ -20,8 +20,9 @@ use native_recording::NativeRecorder;
 use native_replay::NativeReplayReader;
 use native_stream_types::clock::{ClockAlignment, ClockAlignmentStatus, ClockAnchor};
 use native_stream_types::{
-    NativeBatch, NativeDeviceInfo, NativeEvent, NativeRecordingConfiguration, NativeTrigger,
-    PiezoBatch, PiezoSample, decode_piezo_batch, encode_piezo_batch,
+    LvdtBatch, LvdtChannel, LvdtSample, NativeBatch, NativeDeviceInfo, NativeEvent,
+    NativeRecordingConfiguration, NativeTrigger, PiezoBatch, PiezoSample, decode_lvdt_batch,
+    decode_piezo_batch, encode_lvdt_batch, encode_piezo_batch,
 };
 use prophesee_events::{
     provenance::CompletionClassification,
@@ -29,8 +30,8 @@ use prophesee_events::{
         CheckpointError, CheckpointSidecarError, DerivationError, DerivationOptions, Evt3Decoder,
         RawEvt3ReadError, RawEvt3Recording, RawSeekError, checkpoint_sidecar_path,
         derivation_cache_fingerprint, derive_raw_evt3_container,
-        derive_raw_evt3_container_with_piezo, read_checkpoint_sidecar, seek_evt3_tail,
-        seek_raw_evt3_tail, sequential_tail_digest,
+        derive_raw_evt3_container_with_piezo, derive_raw_evt3_container_with_spools,
+        read_checkpoint_sidecar, seek_evt3_tail, seek_raw_evt3_tail, sequential_tail_digest,
     },
 };
 use sha2::{Digest, Sha256};
@@ -1075,6 +1076,155 @@ fn derived_mcap_copies_piezo_spool_samples_and_rejects_truncated_records() -> an
     )?;
     assert!(error.to_string().contains("ends inside a record header"));
     assert!(!failed_path.exists());
+    Ok(())
+}
+
+#[test]
+fn derived_mcap_copies_lvdt_spool_samples_with_shared_host_clock_contract()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("temp directory")?;
+    let native_path = directory.path().join("native-lvdt-fixture.mcap");
+    write_native_fixture(&native_path)?;
+    let raw_path = directory.path().join("with-lvdt.evt3");
+    write_raw_container_with_contract(
+        &raw_path,
+        &native_path,
+        [0xad; 16],
+        Vec::new(),
+        ContainerVersion::CURRENT,
+        &fixture_batches(),
+        Some(HostClockContract::SharedProcessHostMonotonicV1),
+    )?;
+    let first = LvdtBatch {
+        channel: LvdtChannel::Two,
+        samples: vec![
+            LvdtSample {
+                host_mono_ns: 1_000_000,
+                voltage_v: -0.25,
+            },
+            LvdtSample {
+                host_mono_ns: 1_500_000,
+                voltage_v: 0.5,
+            },
+        ],
+    };
+    let second = LvdtBatch {
+        channel: LvdtChannel::Two,
+        samples: vec![LvdtSample {
+            host_mono_ns: 2_000_000,
+            voltage_v: 0.125,
+        }],
+    };
+    let first_payload = encode_lvdt_batch(&first).context("encode first lvdt spool batch")?;
+    let second_payload = encode_lvdt_batch(&second).context("encode second lvdt spool batch")?;
+    let mut spool_bytes = (first_payload.len() as u32).to_le_bytes().to_vec();
+    spool_bytes.extend_from_slice(&first_payload);
+    spool_bytes.extend_from_slice(&(second_payload.len() as u32).to_le_bytes());
+    spool_bytes.extend_from_slice(&second_payload);
+    let spool = directory.path().join("with-lvdt.lvdt.partial");
+    fs::write(&spool, &spool_bytes).context("write lvdt fixture spool")?;
+    let derived_path = directory.path().join("with-lvdt.mcap");
+    let report = derive_raw_evt3_container_with_spools(
+        &raw_path,
+        &derived_path,
+        &DerivationOptions::default(),
+        None,
+        Some(&spool),
+    )
+    .context("derive with lvdt spool")?;
+    assert_eq!(report.lvdt_sample_count, 3);
+    let derived_bytes = fs::read(&derived_path).context("read derived lvdt MCAP")?;
+    let metadata = read_metadata(&derived_bytes)?;
+    let derivation = metadata
+        .get("raw_derivation")
+        .context("raw_derivation metadata")?;
+    assert_eq!(
+        derivation
+            .get("lvdt_samples_written")
+            .map(String::as_str),
+        Some("3")
+    );
+    let summary = Summary::read(&derived_bytes)?
+        .context("read derived lvdt MCAP summary")?;
+    assert!(
+        summary.schemas.values().any(|schema| {
+            let schema_data: &[u8] = schema.data.as_ref();
+            schema.name == native_stream_types::mcap_contract::LVDT_CHANNEL.schema_name
+                && schema_data == native_stream_types::mcap_contract::LVDT_CHANNEL.schema
+        }),
+        "derived MCAP is missing the LVDT schema"
+    );
+    let lvdt_messages = mcap::MessageStream::new(&derived_bytes)
+        .context("open derived lvdt messages")?
+        .map(|message| message.context("read derived lvdt message"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let lvdt_batches = lvdt_messages
+        .iter()
+        .filter(|message| message.channel.topic == "/lvdt/samples")
+        .map(|message| decode_lvdt_batch(message.data.as_ref()).context("decode derived lvdt batch"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert_eq!(lvdt_batches, vec![first, second]);
+
+    let legacy_raw_path = directory.path().join("with-lvdt-legacy.evt3");
+    write_raw_container_with_contract(
+        &legacy_raw_path,
+        &native_path,
+        [0xae; 16],
+        Vec::new(),
+        ContainerVersion::CURRENT,
+        &fixture_batches(),
+        None,
+    )?;
+    let legacy_output = directory.path().join("with-lvdt-legacy.mcap");
+    let error = expect_err(
+        derive_raw_evt3_container_with_spools(
+            &legacy_raw_path,
+            &legacy_output,
+            &DerivationOptions::default(),
+            None,
+            Some(&spool),
+        ),
+        "legacy clock contract must reject an LVDT spool",
+    )?;
+    assert!(matches!(
+        error,
+        DerivationError::LvdtSpoolRequiresSharedHostClock
+    ));
+    assert!(!legacy_output.exists());
+    assert!(!PathBuf::from(format!("{}.incomplete", legacy_output.display())).exists());
+    assert!(!checkpoint_sidecar_path(&legacy_output).exists());
+
+    let regressing = LvdtBatch {
+        channel: LvdtChannel::Two,
+        samples: vec![LvdtSample {
+            host_mono_ns: 500_000,
+            voltage_v: 0.25,
+        }],
+    };
+    let regressing_payload = encode_lvdt_batch(&regressing).context("encode regressing lvdt")?;
+    let mut regressing_spool = (first_payload.len() as u32).to_le_bytes().to_vec();
+    regressing_spool.extend_from_slice(&first_payload);
+    regressing_spool.extend_from_slice(&(regressing_payload.len() as u32).to_le_bytes());
+    regressing_spool.extend_from_slice(&regressing_payload);
+    let regressing_path = directory.path().join("regressing.lvdt.partial");
+    fs::write(&regressing_path, &regressing_spool).context("write regressing lvdt spool")?;
+    let regressing_output = directory.path().join("regressing.mcap");
+    let error = expect_err(
+        derive_raw_evt3_container_with_spools(
+            &raw_path,
+            &regressing_output,
+            &DerivationOptions::default(),
+            None,
+            Some(&regressing_path),
+        ),
+        "regressing LVDT spool timestamps must be rejected",
+    )?;
+    assert!(matches!(
+        error,
+        DerivationError::LvdtSpoolTimestampRegression { .. }
+    ));
+    assert!(!regressing_output.exists());
+    assert!(!PathBuf::from(format!("{}.incomplete", regressing_output.display())).exists());
     Ok(())
 }
 

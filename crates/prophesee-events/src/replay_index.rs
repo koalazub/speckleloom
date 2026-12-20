@@ -24,7 +24,7 @@ use crate::checked_mmap::{CheckedMmapError, map_file};
 
 use native_stream_types::clock::{ClockAnchor, ClockAnchorError};
 use native_stream_types::mcap_contract::{
-    CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, FRAME_CHANNEL, PIEZO_CHANNEL, RATE_CHANNEL,
+    CLOCK_ANCHOR_CHANNEL, EVENT_CHANNEL, FRAME_CHANNEL, LVDT_CHANNEL, PIEZO_CHANNEL, RATE_CHANNEL,
     TRIGGER_CHANNEL,
 };
 use native_stream_types::{SensorGeometry, UINT16_SENSOR_BOUNDS};
@@ -41,6 +41,7 @@ const TRIGGER_TOPIC: &str = TRIGGER_CHANNEL.topic;
 const RATE_TOPIC: &str = RATE_CHANNEL.topic;
 const FRAME_TOPIC: &str = FRAME_CHANNEL.topic;
 const PIEZO_TOPIC: &str = PIEZO_CHANNEL.topic;
+const LVDT_TOPIC: &str = LVDT_CHANNEL.topic;
 const CLOCK_ANCHOR_TOPIC: &str = CLOCK_ANCHOR_CHANNEL.topic;
 const MAX_BATCH_EVENTS: usize = 200_000;
 const DATA_END_RECORD_LEN: u64 = 13;
@@ -403,6 +404,12 @@ pub enum ReplayIndexError {
         #[source]
         source: native_stream_types::PiezoCodecError,
     },
+    #[error("chunk {ordinal} LVDT payload is invalid: {source}")]
+    ChunkLvdtPayload {
+        ordinal: usize,
+        #[source]
+        source: native_stream_types::LvdtCodecError,
+    },
     #[error("chunk {ordinal} clock anchor payload is invalid: {source}")]
     ChunkClockAnchorPayload {
         ordinal: usize,
@@ -681,16 +688,18 @@ enum ChannelSlot {
     Rates,
     Frames,
     Piezo,
+    Lvdt,
     ClockAnchors,
 }
 
 impl ChannelSlot {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Events,
         Self::Triggers,
         Self::Rates,
         Self::Frames,
         Self::Piezo,
+        Self::Lvdt,
         Self::ClockAnchors,
     ];
     const REQUIRED: [Self; 4] = [Self::Events, Self::Triggers, Self::Rates, Self::Frames];
@@ -702,6 +711,7 @@ impl ChannelSlot {
             RATE_TOPIC => Some(Self::Rates),
             FRAME_TOPIC => Some(Self::Frames),
             PIEZO_TOPIC => Some(Self::Piezo),
+            LVDT_TOPIC => Some(Self::Lvdt),
             CLOCK_ANCHOR_TOPIC => Some(Self::ClockAnchors),
             _ => None,
         }
@@ -714,6 +724,7 @@ impl ChannelSlot {
             Self::Rates => (&b"RTE1"[..], "RTE1"),
             Self::Frames => (&b"FRM1"[..], "FRM1"),
             Self::Piezo => (&b"PZO1"[..], "PZO1"),
+            Self::Lvdt => (&b"LVD1"[..], "LVD1"),
             Self::ClockAnchors => (&b"CLK1"[..], "CLK1"),
         }
     }
@@ -726,6 +737,7 @@ struct ChannelMessageCounts {
     rates: u64,
     frames: u64,
     piezo: u64,
+    lvdt: u64,
     clock_anchors: u64,
 }
 
@@ -737,6 +749,7 @@ impl ChannelMessageCounts {
             ChannelSlot::Rates => self.rates,
             ChannelSlot::Frames => self.frames,
             ChannelSlot::Piezo => self.piezo,
+            ChannelSlot::Lvdt => self.lvdt,
             ChannelSlot::ClockAnchors => self.clock_anchors,
         }
     }
@@ -748,6 +761,7 @@ impl ChannelMessageCounts {
             ChannelSlot::Rates => &mut self.rates,
             ChannelSlot::Frames => &mut self.frames,
             ChannelSlot::Piezo => &mut self.piezo,
+            ChannelSlot::Lvdt => &mut self.lvdt,
             ChannelSlot::ClockAnchors => &mut self.clock_anchors,
         };
         *target += count;
@@ -765,6 +779,7 @@ struct AssignedChannels {
     rates: Option<u16>,
     frames: Option<u16>,
     piezo: Option<u16>,
+    lvdt: Option<u16>,
     clock_anchors: Option<u16>,
 }
 
@@ -776,6 +791,7 @@ impl AssignedChannels {
             ChannelSlot::Rates => self.rates,
             ChannelSlot::Frames => self.frames,
             ChannelSlot::Piezo => self.piezo,
+            ChannelSlot::Lvdt => self.lvdt,
             ChannelSlot::ClockAnchors => self.clock_anchors,
         }
     }
@@ -787,6 +803,7 @@ impl AssignedChannels {
             ChannelSlot::Rates => &mut self.rates,
             ChannelSlot::Frames => &mut self.frames,
             ChannelSlot::Piezo => &mut self.piezo,
+            ChannelSlot::Lvdt => &mut self.lvdt,
             ChannelSlot::ClockAnchors => &mut self.clock_anchors,
         };
         target.replace(channel_id).is_some()
@@ -1843,6 +1860,7 @@ fn decode_chunk(
                 native_stream_types::decode_piezo_batch(&message.data)
                     .map_err(|source| ReplayIndexError::ChunkPiezoPayload { ordinal, source })?;
             }
+            ChannelSlot::Lvdt => validate_lvdt_batch(&message.data, ordinal)?,
             ChannelSlot::ClockAnchors => {
                 ClockAnchor::decode(&message.data).map_err(|source| {
                     ReplayIndexError::ChunkClockAnchorPayload { ordinal, source }
@@ -2140,6 +2158,12 @@ fn validate_rate_batch(data: &[u8], ordinal: usize) -> Result<(), ReplayIndexErr
     Ok(())
 }
 
+fn validate_lvdt_batch(data: &[u8], ordinal: usize) -> Result<(), ReplayIndexError> {
+    native_stream_types::decode_lvdt_batch(data)
+        .map(|_| ())
+        .map_err(|source| ReplayIndexError::ChunkLvdtPayload { ordinal, source })
+}
+
 fn validate_frame_batch(
     data: &[u8],
     geometry: Geometry,
@@ -2217,7 +2241,8 @@ mod tests {
     use super::{
         Geometry, IndexFile, ReplayIndexError, buffered_crc, build_replay_index,
         cleanup_failed_output, decode_event_batch, decode_trigger_batch, inspect_replay_index,
-        source_identity, unix_ns, validate_frame_batch, validate_rate_batch, write_index_file,
+        source_identity, unix_ns, validate_frame_batch, validate_lvdt_batch, validate_rate_batch,
+        write_index_file,
     };
     use anyhow::{Context, Result, anyhow};
     use native_replay::replay_index_codec::{
@@ -2614,6 +2639,44 @@ mod tests {
         assert!(matches!(
             error,
             ReplayIndexError::FrameLengthMismatch { ordinal: 11 }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn lvdt_payload_errors_are_typed_and_preserve_the_codec_source() -> Result<()> {
+        use native_stream_types::{LvdtBatch, LvdtChannel, LvdtSample, encode_lvdt_batch};
+
+        let error = validate_lvdt_batch(b"not-lvdt0000", 12)
+            .expect_err("invalid LVDT payload magic must fail");
+        let ReplayIndexError::ChunkLvdtPayload { ordinal, source } = &error else {
+            return Err(anyhow!("unexpected LVDT payload error: {error}"));
+        };
+        assert_eq!(*ordinal, 12);
+        assert!(matches!(
+            source,
+            native_stream_types::LvdtCodecError::InvalidMagic
+        ));
+        assert!(std::error::Error::source(&error).is_some());
+
+        let valid = encode_lvdt_batch(&LvdtBatch {
+            channel: LvdtChannel::Three,
+            samples: vec![LvdtSample {
+                host_mono_ns: 1_000,
+                voltage_v: 0.25,
+            }],
+        })?;
+        validate_lvdt_batch(&valid, 0)?;
+        let mut nonfinite = valid;
+        nonfinite[20..28].copy_from_slice(&f64::NAN.to_le_bytes());
+        let error = validate_lvdt_batch(&nonfinite, 4)
+            .expect_err("nonfinite LVDT voltage must fail");
+        assert!(matches!(
+            error,
+            ReplayIndexError::ChunkLvdtPayload {
+                ordinal: 4,
+                source: native_stream_types::LvdtCodecError::NonFiniteVoltage { index: 0 }
+            }
         ));
         Ok(())
     }

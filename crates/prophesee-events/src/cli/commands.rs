@@ -609,12 +609,13 @@ fn print_raw_derivation_report(report: &raw_evt3::RawDerivationReport) {
         report.last_trigger_us
     );
     println!(
-        "  receipts: first_unix_ns={:?} last_unix_ns={:?} clock_contract={} clock_anchors={} piezo_samples={}",
+        "  receipts: first_unix_ns={:?} last_unix_ns={:?} clock_contract={} clock_anchors={} piezo_samples={} lvdt_samples={}",
         report.first_receipt_unix_ns,
         report.last_receipt_unix_ns,
         report.host_clock_contract,
         report.clock_anchor_count,
-        report.piezo_sample_count
+        report.piezo_sample_count,
+        report.lvdt_sample_count
     );
     println!(
         "  checkpoints: count={} interval_blocks={} resynchronisations={} suppressed_events={} suppressed_triggers={}",

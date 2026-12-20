@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use native_stream_types::clock::ClockAnchorSummary;
-use native_stream_types::{NativeEvent, NativeTrigger, PiezoSample};
+use native_stream_types::{LvdtBatch, LvdtChannel, NativeEvent, NativeTrigger, PiezoSample};
 
 use super::super::provenance::StoredProvenance;
 use super::completion::RecordingCompletion;
@@ -64,10 +64,52 @@ impl PiezoStats {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LvdtStats {
+    pub(crate) channel: Option<LvdtChannel>,
+    pub(crate) count: u64,
+    pub(crate) first_host_mono_ns: Option<u64>,
+    pub(crate) last_host_mono_ns: Option<u64>,
+}
+
+impl LvdtStats {
+    pub(crate) fn add_batch(&mut self, batch: &LvdtBatch) -> Result<(), String> {
+        if let Some(previous) = self.last_host_mono_ns
+            && let Some(first) = batch.samples.first()
+            && first.host_mono_ns < previous
+        {
+            return Err("lvdt host timestamps regress within or across MCAP messages".into());
+        }
+        for sample in &batch.samples {
+            if !sample.voltage_v.is_finite() {
+                return Err(format!(
+                    "lvdt sample {} voltage is not finite",
+                    self.count
+                ));
+            }
+            if self
+                .last_host_mono_ns
+                .is_some_and(|previous| sample.host_mono_ns < previous)
+            {
+                return Err("lvdt host timestamps regress within or across MCAP messages".into());
+            }
+            self.count = self
+                .count
+                .checked_add(1)
+                .ok_or_else(|| "lvdt sample count exceeds uint64".to_string())?;
+            self.channel.get_or_insert(batch.channel);
+            self.first_host_mono_ns.get_or_insert(sample.host_mono_ns);
+            self.last_host_mono_ns = Some(sample.host_mono_ns);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RecordingStats {
     pub(crate) events: TimeStats,
     pub(crate) triggers: TimeStats,
     pub(crate) piezo: PiezoStats,
+    pub(crate) lvdt: LvdtStats,
     pub(crate) clock_anchors: ClockAnchorSummary,
     pub(crate) schemas: u64,
     pub(crate) channels: u64,

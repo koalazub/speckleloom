@@ -5,7 +5,7 @@ use std::{
 };
 
 use native_stream_types::clock::ClockAlignmentStatus;
-use native_stream_types::{NativeEvent, NativeTrigger};
+use native_stream_types::{LvdtChannel, NativeEvent, NativeTrigger};
 
 use crate::mcap::{
     EVENT_DTYPE, INCOMPLETE_MARKER, MAX_MCAP_RECORD_BYTES, MAX_ZSTD_WINDOW_BYTES, TRIGGER_DTYPE,
@@ -200,6 +200,10 @@ fn optional_timestamp(value: Option<u64>) -> String {
     value.map_or_else(|| "null".into(), |timestamp| format!("\"{timestamp}\""))
 }
 
+fn optional_lvdt_channel(value: Option<LvdtChannel>) -> String {
+    value.map_or_else(|| "null".into(), |channel| format!("\"{}\"", channel.label()))
+}
+
 pub(crate) fn metadata_json(
     stats: &RecordingStats,
     source_sha256: &[u8; 32],
@@ -235,6 +239,7 @@ fn metadata_json_fields(
     summary_section_crc: &'static str,
 ) -> String {
     let piezo = &stats.piezo;
+    let lvdt = &stats.lvdt;
     let anchors = &stats.clock_anchors;
     let alignment = anchors.alignment_status();
     let cross_modal = alignment == ClockAlignmentStatus::CrossModal;
@@ -261,6 +266,13 @@ fn metadata_json_fields(
             "\"host_time_domain\": \"host_monotonic_ns\", ",
             "\"host_time_unit\": \"nanoseconds\", ",
             "\"device_t_min_us\": {}, \"device_t_max_us\": {}, ",
+            "\"host_monotonic_min_ns\": {}, \"host_monotonic_max_ns\": {}}},\n",
+            "  \"lvdt_samples\": {{\"count\": \"{}\", ",
+            "\"channel\": {}, ",
+            "\"time_domain\": \"host_monotonic_ns\", ",
+            "\"time_unit\": \"nanoseconds\", ",
+            "\"host_time_domain\": \"host_monotonic_ns\", ",
+            "\"host_time_unit\": \"nanoseconds\", ",
             "\"host_monotonic_min_ns\": {}, \"host_monotonic_max_ns\": {}}},\n",
             "  \"clock_anchors\": {{\"count\": \"{}\", \"camera_count\": \"{}\", ",
             "\"piezo_count\": \"{}\", ",
@@ -302,6 +314,10 @@ fn metadata_json_fields(
         optional_timestamp(piezo.last_device_us),
         optional_timestamp(piezo.first_host_mono_ns),
         optional_timestamp(piezo.last_host_mono_ns),
+        lvdt.count,
+        optional_lvdt_channel(lvdt.channel),
+        optional_timestamp(lvdt.first_host_mono_ns),
+        optional_timestamp(lvdt.last_host_mono_ns),
         anchors.count,
         anchors.camera_count,
         anchors.piezo_count,

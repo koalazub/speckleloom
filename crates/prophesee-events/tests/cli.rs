@@ -17,7 +17,9 @@ use mcap::{
 use native_recording::{NativeRecorder, SOURCE_KIND_METADATA_KEY};
 use native_stream_types::clock::{ClockAnchor, ClockAnchorMethod, ClockDomain};
 use native_stream_types::mcap_contract::CLOCK_ANCHOR_CHANNEL;
-use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeEvent, NativeTrigger};
+use native_stream_types::{
+    LvdtBatch, LvdtChannel, LvdtSample, NativeBatch, NativeDeviceInfo, NativeEvent, NativeTrigger,
+};
 use sha2::{Digest, Sha256};
 
 #[path = "cli/interval_cost.rs"]
@@ -3338,6 +3340,76 @@ fn corrupt_truncated_and_existing_outputs_fail_without_partial_publication() -> 
     println!(
         "invalid_inputs=corrupt_crc,truncated existing_output_preserved={}",
         existing.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn native_lvdt_recording_inspects_and_exports_host_monotonic_samples() -> anyhow::Result<()> {
+    let scratch = ScratchDirectory::new("lvdt-inspect-export")?;
+    let input = scratch.path().join("lvdt.mcap");
+    let mut recorder = NativeRecorder::start(&input, &device(), Some(&native_configuration()))
+        .context("start LVDT recorder")?;
+    let events = vec![NativeEvent {
+        t_us: 1_000_000,
+        x: 1,
+        y: 1,
+        on: true,
+    }];
+    recorder
+        .submit(std::sync::Arc::new(NativeBatch {
+            events: events.clone(),
+            triggers: Vec::new(),
+            sensor_clock_us: 1_000_000,
+            received_at: std::time::Instant::now(),
+            health: None,
+        }))
+        .context("submit event batch")?;
+    recorder
+        .submit_lvdt(std::sync::Arc::new(LvdtBatch {
+            channel: LvdtChannel::Two,
+            samples: vec![
+                LvdtSample {
+                    host_mono_ns: 9_000_000_000,
+                    voltage_v: -0.25,
+                },
+                LvdtSample {
+                    host_mono_ns: 9_000_100_000,
+                    voltage_v: 0.5,
+                },
+            ],
+        }))
+        .context("submit LVDT batch")?;
+    let receipt = recorder.finish().context("finish LVDT recording")?;
+    assert_eq!(receipt.lvdt_samples_written, 2);
+
+    let inspected = inspect(&input)?;
+    assert_success(&inspected, "LVDT MCAP inspect");
+    let inspect_json = String::from_utf8_lossy(&inspected.stdout);
+    assert!(
+        inspect_json.contains(
+            "\"lvdt_samples\": {\"count\": \"2\", \"channel\": \"CH2\", \"time_domain\": \"host_monotonic_ns\", \"time_unit\": \"nanoseconds\""
+        ),
+        "{inspect_json}"
+    );
+    assert!(
+        inspect_json.contains(
+            "\"host_monotonic_min_ns\": \"9000000000\", \"host_monotonic_max_ns\": \"9000100000\""
+        ),
+        "{inspect_json}"
+    );
+
+    let exported = scratch.path().join("lvdt-export");
+    let export_result = export(&input, &exported)?;
+    assert_success(&export_result, "LVDT MCAP export");
+    verify_export_readback(&input, &exported, &events, &[], false)?;
+    let export_metadata =
+        fs::read_to_string(exported.join("metadata.json")).context("read LVDT export metadata")?;
+    assert!(
+        export_metadata.contains(
+            "\"lvdt_samples\": {\"count\": \"2\", \"channel\": \"CH2\", \"time_domain\": \"host_monotonic_ns\""
+        ),
+        "{export_metadata}"
     );
     Ok(())
 }
