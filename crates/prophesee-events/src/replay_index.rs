@@ -2669,8 +2669,8 @@ mod tests {
         validate_lvdt_batch(&valid, 0)?;
         let mut nonfinite = valid;
         nonfinite[20..28].copy_from_slice(&f64::NAN.to_le_bytes());
-        let error = validate_lvdt_batch(&nonfinite, 4)
-            .expect_err("nonfinite LVDT voltage must fail");
+        let error =
+            validate_lvdt_batch(&nonfinite, 4).expect_err("nonfinite LVDT voltage must fail");
         assert!(matches!(
             error,
             ReplayIndexError::ChunkLvdtPayload {

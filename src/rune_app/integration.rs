@@ -1855,9 +1855,9 @@ mod tests {
     use crate::rune_app::plots::ReplayLvdtStatus as PlotReplayLvdtStatus;
     use crate::rune_app::settings::{
         CalibrationChange, NeedleCalibration as SavedNeedleCalibration,
-        NeedleSoftLimits as SavedNeedleSoftLimits, ScopeChannel as SavedScopeChannel,
-        SettingsCommand,
+        NeedleSoftLimits as SavedNeedleSoftLimits, SettingsCommand,
     };
+    use native_instruments::ScopeChannel as SavedScopeChannel;
 
     fn replay_snapshot(
         phase: SupervisorPhase,

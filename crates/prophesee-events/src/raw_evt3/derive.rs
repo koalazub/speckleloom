@@ -584,7 +584,9 @@ pub fn derive_raw_evt3_container_with_spools(
     }
     let stream = RawEvt3Stream::open(container)?;
     let host_clock_contract = stream.manifest().host_clock_contract()?;
-    if lvdt_spool.is_some() && host_clock_contract != HostClockContract::SharedProcessHostMonotonicV1 {
+    if lvdt_spool.is_some()
+        && host_clock_contract != HostClockContract::SharedProcessHostMonotonicV1
+    {
         return Err(DerivationError::LvdtSpoolRequiresSharedHostClock);
     }
     let provenance = build_provenance(stream.header(), stream.manifest(), stream.attachments())?;
@@ -598,8 +600,10 @@ pub fn derive_raw_evt3_container_with_spools(
         &provenance,
         options,
         file,
-        piezo_spool,
-        lvdt_spool,
+        DerivationSpools {
+            piezo: piezo_spool,
+            lvdt: lvdt_spool,
+        },
     )?;
     committed_file
         .sync_all()
@@ -717,6 +721,12 @@ fn write_clock_anchor(
     write_message(writer, channels.clock_anchors, &encoded, sequence, log_time)
 }
 
+#[derive(Clone, Copy)]
+struct DerivationSpools<'a> {
+    piezo: Option<&'a Path>,
+    lvdt: Option<&'a Path>,
+}
+
 fn write_derivation(
     header: &ContainerHeader,
     mut stream: RawEvt3Stream,
@@ -724,11 +734,16 @@ fn write_derivation(
     provenance: &DerivedProvenance,
     options: &DerivationOptions,
     file: File,
-    piezo_spool: Option<&Path>,
-    lvdt_spool: Option<&Path>,
+    spools: DerivationSpools<'_>,
 ) -> Result<(RawDerivationReport, File), DerivationError> {
+    let DerivationSpools {
+        piezo: piezo_spool,
+        lvdt: lvdt_spool,
+    } = spools;
     let host_clock_contract = stream.manifest().host_clock_contract()?;
-    if lvdt_spool.is_some() && host_clock_contract != HostClockContract::SharedProcessHostMonotonicV1 {
+    if lvdt_spool.is_some()
+        && host_clock_contract != HostClockContract::SharedProcessHostMonotonicV1
+    {
         return Err(DerivationError::LvdtSpoolRequiresSharedHostClock);
     }
     let Ok(width) = u16::try_from(header.geometry.width_px()) else {
@@ -1912,10 +1927,7 @@ fn derivation_metadata(input: DerivationMetadata<'_>) -> BTreeMap<String, String
         "clock_anchors_written".into(),
         clock_anchor_count.to_string(),
     );
-    metadata.insert(
-        "lvdt_samples_written".into(),
-        lvdt_sample_count.to_string(),
-    );
+    metadata.insert("lvdt_samples_written".into(), lvdt_sample_count.to_string());
     metadata.insert("decoder".into(), NATIVE_DECODER_IDENTITY.into());
     metadata.insert(
         "primary_artifact".into(),

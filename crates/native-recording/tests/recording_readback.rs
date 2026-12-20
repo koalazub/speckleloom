@@ -674,14 +674,12 @@ fn verify_native_readback(path: &Path) -> Result<(), Box<dyn std::error::Error>>
             }
             Some(RecordingTopic::Rates) => {}
             Some(RecordingTopic::Piezo) => {
-                decode_piezo_batch(message.data.as_ref()).map_err(|error| {
-                    invalid_data(format!("invalid piezo payload: {error}"))
-                })?;
+                decode_piezo_batch(message.data.as_ref())
+                    .map_err(|error| invalid_data(format!("invalid piezo payload: {error}")))?;
             }
             Some(RecordingTopic::Lvdt) => {
-                decode_lvdt_batch(message.data.as_ref()).map_err(|error| {
-                    invalid_data(format!("invalid lvdt payload: {error}"))
-                })?;
+                decode_lvdt_batch(message.data.as_ref())
+                    .map_err(|error| invalid_data(format!("invalid lvdt payload: {error}")))?;
             }
             Some(RecordingTopic::ClockAnchors) => {
                 ClockAnchor::decode(message.data.as_ref()).map_err(|error| {
@@ -1031,8 +1029,8 @@ fn lvdt_samples_round_trip_through_native_mcap_reader() -> Result<(), Box<dyn st
     assert_eq!(receipt.triggers_written, 0);
     assert_eq!(receipt.piezo_samples_written, 0);
     let bytes = fs::read(&path)?;
-    let summary = mcap::Summary::read(&bytes)?
-        .ok_or_else(|| invalid_data("lvdt MCAP summary is missing"))?;
+    let summary =
+        mcap::Summary::read(&bytes)?.ok_or_else(|| invalid_data("lvdt MCAP summary is missing"))?;
     assert!(
         summary
             .schemas

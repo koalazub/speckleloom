@@ -192,6 +192,7 @@ pub enum ReplayViolation {
         control_bytes: u64,
         frame_pending: bool,
         piezo_pending: bool,
+        lvdt_pending: bool,
     },
     FinalizationOutputFailed {
         actor: ActorId,
@@ -738,9 +739,10 @@ impl fmt::Display for OracleViolation {
                     control_bytes,
                     frame_pending,
                     piezo_pending,
+                    lvdt_pending,
                 } => write!(
                     formatter,
-                    "actor {} finalized with undrained output control_count={control_count} control_bytes={control_bytes} frame_pending={frame_pending} piezo_pending={piezo_pending}",
+                    "actor {} finalized with undrained output control_count={control_count} control_bytes={control_bytes} frame_pending={frame_pending} piezo_pending={piezo_pending} lvdt_pending={lvdt_pending}",
                     actor.raw()
                 ),
                 ReplayViolation::FinalizationOutputFailed { actor } => write!(
@@ -1949,6 +1951,7 @@ struct ReplayClosedSnapshot {
     control_bytes: u64,
     frame_pending: bool,
     piezo_pending: bool,
+    lvdt_pending: bool,
     failed: bool,
 }
 
@@ -1962,6 +1965,7 @@ struct ReplayActorState {
     control_bytes: u64,
     frame_pending: bool,
     piezo_pending: bool,
+    lvdt_pending: bool,
     dropped_frames: u64,
     output_failed: bool,
     output_closed: Option<ReplayClosedSnapshot>,
@@ -2279,6 +2283,7 @@ impl ReplayOracle {
                     control_bytes,
                     frame_pending,
                     piezo_pending,
+                    lvdt_pending,
                     dropped_frames,
                 } => {
                     if state.output_failed {
@@ -2317,7 +2322,8 @@ impl ReplayOracle {
                             state.control_bytes.saturating_add(bytes),
                         ),
                         crate::trace::ReplayOutputTraceKind::Frame
-                        | crate::trace::ReplayOutputTraceKind::Piezo => {
+                        | crate::trace::ReplayOutputTraceKind::Piezo
+                        | crate::trace::ReplayOutputTraceKind::Lvdt => {
                             (state.control_count, state.control_bytes)
                         }
                     };
@@ -2347,6 +2353,7 @@ impl ReplayOracle {
                     state.control_bytes = control_bytes;
                     state.frame_pending = frame_pending;
                     state.piezo_pending = piezo_pending;
+                    state.lvdt_pending = lvdt_pending;
                     state.dropped_frames = dropped_frames;
                 }
                 ReplayOutputTraceEvent::Discarded {
@@ -2354,6 +2361,7 @@ impl ReplayOracle {
                     control_bytes,
                     frame_pending,
                     piezo_pending,
+                    lvdt_pending,
                     dropped_frames,
                 } => {
                     if dropped_frames < state.dropped_frames {
@@ -2370,6 +2378,7 @@ impl ReplayOracle {
                     state.control_bytes = control_bytes;
                     state.frame_pending = frame_pending;
                     state.piezo_pending = piezo_pending;
+                    state.lvdt_pending = lvdt_pending;
                     state.dropped_frames = dropped_frames;
                 }
                 ReplayOutputTraceEvent::Written { kind, bytes } => {
@@ -2408,6 +2417,15 @@ impl ReplayOracle {
                             }
                             state.piezo_pending = false;
                         }
+                        crate::trace::ReplayOutputTraceKind::Lvdt => {
+                            if !state.lvdt_pending {
+                                return Err(replay_failure(
+                                    ReplayViolation::OutputWrittenUnaccounted { actor },
+                                    context,
+                                ));
+                            }
+                            state.lvdt_pending = false;
+                        }
                     }
                 }
                 ReplayOutputTraceEvent::Closed {
@@ -2415,6 +2433,7 @@ impl ReplayOracle {
                     control_bytes,
                     frame_pending,
                     piezo_pending,
+                    lvdt_pending,
                     failed,
                 } => {
                     state.output_closed = Some(ReplayClosedSnapshot {
@@ -2422,12 +2441,14 @@ impl ReplayOracle {
                         control_bytes,
                         frame_pending,
                         piezo_pending,
+                        lvdt_pending,
                         failed,
                     });
                     state.control_count = control_count;
                     state.control_bytes = control_bytes;
                     state.frame_pending = frame_pending;
                     state.piezo_pending = piezo_pending;
+                    state.lvdt_pending = lvdt_pending;
                     state.output_failed |= failed;
                 }
                 ReplayOutputTraceEvent::Failed { failure } => {
@@ -2469,6 +2490,7 @@ impl ReplayOracle {
                         || closed.control_bytes != 0
                         || closed.frame_pending
                         || closed.piezo_pending
+                        || closed.lvdt_pending
                     {
                         return Err(replay_failure(
                             ReplayViolation::FinalizationUndrained {
@@ -2477,6 +2499,7 @@ impl ReplayOracle {
                                 control_bytes: closed.control_bytes,
                                 frame_pending: closed.frame_pending,
                                 piezo_pending: closed.piezo_pending,
+                                lvdt_pending: closed.lvdt_pending,
                             },
                             context,
                         ));
@@ -4754,6 +4777,7 @@ mod tests {
                             control_bytes: 4,
                             frame_pending: false,
                             piezo_pending: false,
+                            lvdt_pending: false,
                             dropped_frames: 0,
                         },
                     },
@@ -4774,6 +4798,7 @@ mod tests {
                             control_bytes: 8,
                             frame_pending: false,
                             piezo_pending: false,
+                            lvdt_pending: false,
                             dropped_frames: 0,
                         },
                     },
@@ -4824,6 +4849,7 @@ mod tests {
                         control_bytes: 0,
                         frame_pending: false,
                         piezo_pending: false,
+                        lvdt_pending: false,
                         failed: true,
                     },
                 },

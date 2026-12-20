@@ -15,9 +15,7 @@ use crate::{
     source::SourceFile,
 };
 
-pub use lvdt::{
-    LvdtReplayTimeline, read_lvdt_timeline, read_lvdt_timeline_with_options,
-};
+pub use lvdt::{LvdtReplayTimeline, read_lvdt_timeline, read_lvdt_timeline_with_options};
 pub use piezo::{
     PiezoReplayTimeline, read_piezo_samples, read_piezo_samples_with_options, read_piezo_timeline,
     read_piezo_timeline_with_options,

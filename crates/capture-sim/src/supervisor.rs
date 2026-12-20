@@ -1601,6 +1601,7 @@ fn message_kind(message: &CommonMessage) -> &'static str {
         CommonMessage::ConfigurationState(_) => "configuration_state",
         CommonMessage::Command(_) => "command",
         CommonMessage::Piezo(_) => "piezo",
+        CommonMessage::Lvdt(_) => "lvdt",
     }
 }
 

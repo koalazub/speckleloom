@@ -201,7 +201,10 @@ fn optional_timestamp(value: Option<u64>) -> String {
 }
 
 fn optional_lvdt_channel(value: Option<LvdtChannel>) -> String {
-    value.map_or_else(|| "null".into(), |channel| format!("\"{}\"", channel.label()))
+    value.map_or_else(
+        || "null".into(),
+        |channel| format!("\"{}\"", channel.label()),
+    )
 }
 
 pub(crate) fn metadata_json(

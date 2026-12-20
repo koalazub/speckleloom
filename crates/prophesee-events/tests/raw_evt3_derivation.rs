@@ -1080,8 +1080,7 @@ fn derived_mcap_copies_piezo_spool_samples_and_rejects_truncated_records() -> an
 }
 
 #[test]
-fn derived_mcap_copies_lvdt_spool_samples_with_shared_host_clock_contract()
--> anyhow::Result<()> {
+fn derived_mcap_copies_lvdt_spool_samples_with_shared_host_clock_contract() -> anyhow::Result<()> {
     let directory = tempfile::tempdir().context("temp directory")?;
     let native_path = directory.path().join("native-lvdt-fixture.mcap");
     write_native_fixture(&native_path)?;
@@ -1139,13 +1138,10 @@ fn derived_mcap_copies_lvdt_spool_samples_with_shared_host_clock_contract()
         .get("raw_derivation")
         .context("raw_derivation metadata")?;
     assert_eq!(
-        derivation
-            .get("lvdt_samples_written")
-            .map(String::as_str),
+        derivation.get("lvdt_samples_written").map(String::as_str),
         Some("3")
     );
-    let summary = Summary::read(&derived_bytes)?
-        .context("read derived lvdt MCAP summary")?;
+    let summary = Summary::read(&derived_bytes)?.context("read derived lvdt MCAP summary")?;
     assert!(
         summary.schemas.values().any(|schema| {
             let schema_data: &[u8] = schema.data.as_ref();
@@ -1161,7 +1157,9 @@ fn derived_mcap_copies_lvdt_spool_samples_with_shared_host_clock_contract()
     let lvdt_batches = lvdt_messages
         .iter()
         .filter(|message| message.channel.topic == "/lvdt/samples")
-        .map(|message| decode_lvdt_batch(message.data.as_ref()).context("decode derived lvdt batch"))
+        .map(|message| {
+            decode_lvdt_batch(message.data.as_ref()).context("decode derived lvdt batch")
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
     assert_eq!(lvdt_batches, vec![first, second]);
 

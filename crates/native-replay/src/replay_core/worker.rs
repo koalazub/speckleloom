@@ -2,11 +2,8 @@ use std::{path::PathBuf, time::Duration};
 
 use capture_protocol_core::{ReplayLvdtBatch, ReplayLvdtStatus};
 use event_filters::SensorTimeRange;
-use native_stream_types::{
-    LvdtChannel, LvdtReplaySample, NativeEvent, NativeTrigger, PiezoSample,
-};
+use native_stream_types::{LvdtChannel, LvdtReplaySample, NativeEvent, NativeTrigger, PiezoSample};
 
-use crate::{LvdtReplayTimeline, ReplayStepTargets};
 use crate::replay_protocol::wire;
 use crate::replay_protocol::{
     self as protocol, CommandKind, ConfigurationOutcome, ConfigurationStatePacket, ControlMessage,
@@ -14,6 +11,7 @@ use crate::replay_protocol::{
     MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, PlaybackSelection, ReplayCommand, ReplayDiagnostics,
     ReplayOperation, ReplaySnapshot, VisualizationSettings,
 };
+use crate::{LvdtReplayTimeline, ReplayStepTargets};
 
 use super::export::{
     ReplayClipMode, ReplayExportChildError, ReplayExportCompletion, ReplayExportLifecycle,

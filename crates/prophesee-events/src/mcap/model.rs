@@ -81,10 +81,7 @@ impl LvdtStats {
         }
         for sample in &batch.samples {
             if !sample.voltage_v.is_finite() {
-                return Err(format!(
-                    "lvdt sample {} voltage is not finite",
-                    self.count
-                ));
+                return Err(format!("lvdt sample {} voltage is not finite", self.count));
             }
             if self
                 .last_host_mono_ns

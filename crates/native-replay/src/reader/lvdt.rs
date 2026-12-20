@@ -162,8 +162,7 @@ pub fn read_lvdt_timeline_with_options(
                                 }
                             }
                             for sample in decoded.samples {
-                                if last_host_mono_ns
-                                    .is_some_and(|last| sample.host_mono_ns < last)
+                                if last_host_mono_ns.is_some_and(|last| sample.host_mono_ns < last)
                                 {
                                     return Err(NativeReplayError::InvalidSource(
                                         "LVDT sample timestamps regress across batches".to_owned(),
@@ -267,7 +266,9 @@ mod tests {
     use native_stream_types::clock::{
         ClockAlignmentStatus, ClockAnchor, ClockAnchorMethod, ClockDomain,
     };
-    use native_stream_types::{LvdtBatch, LvdtChannel, LvdtCodecError, LvdtSample, encode_lvdt_batch};
+    use native_stream_types::{
+        LvdtBatch, LvdtChannel, LvdtCodecError, LvdtSample, encode_lvdt_batch,
+    };
 
     use crate::{
         CLOCK_ANCHOR_SCHEMA, CLOCK_ANCHOR_SCHEMA_NAME, CLOCK_ANCHOR_TOPIC, LVDT_SCHEMA,
@@ -320,12 +321,8 @@ mod tests {
             .open(path)?;
         let mut writer = Writer::new(std::io::BufWriter::new(file))?;
         let lvdt_schema = writer.add_schema(schema_name, MESSAGE_ENCODING, schema_data)?;
-        let lvdt_channel = writer.add_channel(
-            lvdt_schema,
-            LVDT_TOPIC,
-            MESSAGE_ENCODING,
-            &BTreeMap::new(),
-        )?;
+        let lvdt_channel =
+            writer.add_channel(lvdt_schema, LVDT_TOPIC, MESSAGE_ENCODING, &BTreeMap::new())?;
         let clock_schema = writer.add_schema(
             CLOCK_ANCHOR_SCHEMA_NAME,
             MESSAGE_ENCODING,
@@ -447,8 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn lvdt_timeline_empty_batches_report_no_channel() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn lvdt_timeline_empty_batches_report_no_channel() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("empty-lvdt.mcap");
         let payloads = [lvdt_batch_on(LvdtChannel::Two, &[])?];

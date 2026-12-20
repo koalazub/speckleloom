@@ -9,8 +9,9 @@ pub mod diagnostic_category;
 pub use diagnostic_category::DiagnosticCategory;
 
 use capture_protocol_core::{
-    CommonMessage, DeviceDescriptor, FramePacket, ReplayLvdtBatch, decode_replay_lvdt_batch,
+    CommonMessage, DeviceDescriptor, FramePacket, ReplayLvdtBatch,
     configuration::{self, BiasField, DeviceSensorConfiguration, TransportOptions},
+    decode_replay_lvdt_batch,
 };
 #[cfg(test)]
 pub use event_filters::replay::PlaybackSelectionError;
@@ -601,9 +602,7 @@ fn decode_replay_lvdt(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, De
         .ok_or_else(|| DecodeError::protocol("missing ReplayLvdtBatch payload"))?;
     decode_replay_lvdt_batch(batch)
         .map(WorkerMessage::ReplayLvdt)
-        .map_err(|source| {
-            DecodeError::protocol_source(DiagnosticCategory::Protocol, true, source)
-        })
+        .map_err(|source| DecodeError::protocol_source(DiagnosticCategory::Protocol, true, source))
 }
 
 fn decode_replay_ready(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, DecodeError> {

@@ -799,13 +799,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lvdt_scan_payload_error_preserves_codec_source()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn lvdt_scan_payload_error_preserves_codec_source() -> Result<(), Box<dyn std::error::Error>> {
         let error = match decode_lvdt_batch(&[0_u8; 11]) {
             Ok(_) => return Err("short LVDT payload must be rejected".into()),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("invalid MCAP /lvdt/samples payload"));
+        assert!(
+            error
+                .to_string()
+                .contains("invalid MCAP /lvdt/samples payload")
+        );
         assert!(error.to_string().contains("shorter than the LVD1 header"));
         let source = std::error::Error::source(&error)
             .and_then(|source| source.downcast_ref::<LvdtCodecError>());

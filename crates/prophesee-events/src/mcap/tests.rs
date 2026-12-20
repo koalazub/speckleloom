@@ -255,9 +255,7 @@ fn lvdt_batch(samples: &[(u64, f64)]) -> LvdtBatch {
     }
 }
 
-fn scan_lvdt_fixture(
-    path: &std::path::Path,
-) -> Result<String, Box<dyn std::error::Error>> {
+fn scan_lvdt_fixture(path: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
     let mut file = std::fs::File::open(path)?;
     match super::scan_mcap(&mut file, |_| Ok(())) {
         Ok(_) => Err("LVDT fixture unexpectedly passed scan".into()),
@@ -314,7 +312,10 @@ fn scan_rejects_malformed_nonfinite_regressing_and_count_limited_lvdt_payloads()
         &[b"XXXX00000000".to_vec()],
     )?;
     let error = scan_lvdt_fixture(&malformed)?;
-    assert!(error.contains("invalid MCAP /lvdt/samples payload"), "{error}");
+    assert!(
+        error.contains("invalid MCAP /lvdt/samples payload"),
+        "{error}"
+    );
     assert!(error.contains("magic is not LVD1"), "{error}");
 
     let valid = encode_lvdt_batch(&lvdt_batch(&[(1_000, 0.25)]))?;
@@ -377,7 +378,7 @@ fn scan_rejects_malformed_nonfinite_regressing_and_count_limited_lvdt_payloads()
         &bad_schema_path,
         LVDT_CHANNEL.schema_name,
         b"LVD1:legacy",
-        &[valid.clone()],
+        std::slice::from_ref(&valid),
     )?;
     let error = scan_lvdt_fixture(&bad_schema_path)?;
     assert!(error.contains("schema does not match"), "{error}");

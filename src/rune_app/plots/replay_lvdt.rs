@@ -145,6 +145,18 @@ impl ReplayLvdtModel {
         {
             return false;
         }
+        if self.generation != 0
+            && batch.generation == self.generation
+            && !batch.reset
+            && batch.sequence != self.sequence.saturating_add(1)
+        {
+            self.samples.clear();
+            self.status = ReplayLvdtStatus::Invalid;
+            self.generation = batch.generation;
+            self.sequence = batch.sequence;
+            self.channel = batch.channel;
+            return true;
+        }
         let status = ReplayLvdtStatus::from_wire(batch.status);
         let generation_changed = self.generation != batch.generation;
         let reset = batch.reset || generation_changed;
@@ -354,6 +366,47 @@ mod tests {
     }
 
     #[test]
+    fn ingest_sequence_gap_marks_invalid_until_reset() {
+        let mut model = ReplayLvdtModel::default();
+        assert!(model.ingest_batch(batch(
+            7,
+            1,
+            true,
+            WireStatus::Aligned,
+            Some(LvdtChannel::Two),
+            &[(1_000, 0.1)],
+        )));
+        assert!(model.ingest_batch(batch(
+            7,
+            3,
+            false,
+            WireStatus::Aligned,
+            Some(LvdtChannel::Two),
+            &[(2_000, 0.2)],
+        )));
+        assert_eq!(model.status(), ReplayLvdtStatus::Invalid);
+        assert_eq!(model.sample_count(), 0);
+        assert!(!model.ingest_batch(batch(
+            7,
+            4,
+            false,
+            WireStatus::Aligned,
+            Some(LvdtChannel::Two),
+            &[(3_000, 0.3)],
+        )));
+        assert!(model.ingest_batch(batch(
+            7,
+            5,
+            true,
+            WireStatus::Aligned,
+            Some(LvdtChannel::Two),
+            &[(3_000, 0.3)],
+        )));
+        assert_eq!(model.status(), ReplayLvdtStatus::Aligned);
+        assert_eq!(model.sample_count(), 1);
+    }
+
+    #[test]
     fn ingest_rejects_regression_overflow_until_reset() {
         let mut model = ReplayLvdtModel::default();
         assert!(model.ingest_batch(batch(
@@ -446,7 +499,7 @@ mod tests {
             .last()
             .copied()
             .expect("last point");
-        assert!((last.0 - 0.5).abs() < 1e-5);
+        assert!((last.0 - 0.9).abs() < 1e-5);
         assert!((last.1 - 0.25).abs() < 1e-9);
         assert_eq!(observation.phase, 1.0);
 
@@ -469,7 +522,7 @@ mod tests {
             &[(1_000_000, 0.1)],
         )));
         assert!(model.set_cursor(Some(2_000_000)));
-        let stale = model.observation(Some(&calibration), 1.0);
+        let stale = model.observation(Some(&calibration), 0.5);
         assert!(stale.current_sample.is_none());
         assert!(stale.trace.is_empty());
         assert_eq!(stale.phase, 0.0);

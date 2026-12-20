@@ -2236,28 +2236,26 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, WriterFailu
                     }
                 }
             }
-            WriterItem::Lvdt(batch) => {
-                match validate_lvdt_batch(&batch, last_lvdt_host_mono_ns) {
-                    Err(error) => validation_error = Some(error),
-                    Ok(()) => {
-                        result = channels.id(RecordingTopic::Lvdt).and_then(|channel_id| {
-                            write_lvdt(
-                                &mut writer,
-                                channel_id,
-                                &batch,
-                                &mut scratch,
-                                &mut sequence,
-                                &shared,
-                            )
-                        });
-                        if result.is_ok()
-                            && let Some(sample) = batch.samples.last()
-                        {
-                            last_lvdt_host_mono_ns = Some(sample.host_mono_ns);
-                        }
+            WriterItem::Lvdt(batch) => match validate_lvdt_batch(&batch, last_lvdt_host_mono_ns) {
+                Err(error) => validation_error = Some(error),
+                Ok(()) => {
+                    result = channels.id(RecordingTopic::Lvdt).and_then(|channel_id| {
+                        write_lvdt(
+                            &mut writer,
+                            channel_id,
+                            &batch,
+                            &mut scratch,
+                            &mut sequence,
+                            &shared,
+                        )
+                    });
+                    if result.is_ok()
+                        && let Some(sample) = batch.samples.last()
+                    {
+                        last_lvdt_host_mono_ns = Some(sample.host_mono_ns);
                     }
                 }
-            }
+            },
         }
         release_batch(&shared, retained_bytes);
         if let Some(error) = validation_error {
@@ -4799,7 +4797,10 @@ mod tests {
         assert_eq!(state.queue_batches, 0);
         assert_eq!(state.pending.len(), 0);
         let expected_bytes = lvdt_retained_bytes(&batch);
-        assert_eq!(expected_bytes, batch.retained_bytes() + 2 * size_of::<usize>());
+        assert_eq!(
+            expected_bytes,
+            batch.retained_bytes() + 2 * size_of::<usize>()
+        );
         state.admit_lvdt(Arc::clone(&batch))?;
         assert_eq!(state.queue_bytes, expected_bytes);
         assert_eq!(state.queue_batches, 1);
@@ -4828,7 +4829,11 @@ mod tests {
             samples: vec![lvdt_sample(1_000, 0.25)],
         });
         let error = match recorder.submit_lvdt(batch) {
-            Ok(()) => return Err(test_error("zero-budget lvdt admission unexpectedly succeeded")),
+            Ok(()) => {
+                return Err(test_error(
+                    "zero-budget lvdt admission unexpectedly succeeded",
+                ));
+            }
             Err(error) => error,
         };
         let NativeRecordingError::Admission { source, .. } = &error else {
@@ -4905,9 +4910,7 @@ mod tests {
                 _ => assert!(matches!(
                     source.as_ref(),
                     NativeRecordingWriterError::LvdtEncode {
-                        source: native_stream_types::LvdtCodecError::NonFiniteVoltage {
-                            index: 0
-                        }
+                        source: native_stream_types::LvdtCodecError::NonFiniteVoltage { index: 0 }
                     }
                 )),
             }

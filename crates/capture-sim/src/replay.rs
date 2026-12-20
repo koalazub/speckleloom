@@ -4,7 +4,6 @@ use std::{
     time::Duration,
 };
 
-use native_replay::ReplayStepTargets;
 use native_replay::replay_core::{
     OutputError, OutputLimits, OutputPacketKind, OutputQueue, ReplayBatch, ReplayBatchStep,
     ReplayControlAction, ReplayControlEvent, ReplayCore, ReplayCoreInit, ReplayError,
@@ -17,6 +16,7 @@ use native_replay::replay_protocol::{
     self as protocol, DiagnosticCategory, ReplayCommand, ReplayOperation, VisualizationSettings,
     wire,
 };
+use native_replay::{LvdtReplayTimeline, ReplayStepTargets};
 use native_stream_types::{NativeEvent, NativeTrigger};
 
 use crate::clock::{SimDuration, SimTime, WakeAt};
@@ -253,6 +253,7 @@ impl SimPort {
                 control_bytes: self.output.queued_control_bytes() as u64,
                 frame_pending: self.output.has_frame(),
                 piezo_pending: self.output.has_piezo(),
+                lvdt_pending: self.output.has_lvdt(),
                 dropped_frames: self.output.dropped_frames(),
             },
         });
@@ -265,6 +266,7 @@ impl SimPort {
                 control_bytes: self.output.queued_control_bytes() as u64,
                 frame_pending: self.output.has_frame(),
                 piezo_pending: self.output.has_piezo(),
+                lvdt_pending: self.output.has_lvdt(),
                 dropped_frames: self.output.dropped_frames(),
             },
         });
@@ -585,6 +587,21 @@ impl ReplayPort for SimPort {
                 let kind = Self::output_failure_kind(&error);
                 self.push_output_failure(kind);
                 Err(ReplayPortError::SendPiezo(ReplayPortCause::new(error)))
+            }
+        }
+    }
+
+    fn send_lvdt(&mut self, packet: Vec<u8>) -> Result<(), ReplayPortError> {
+        let bytes = packet.len() as u64;
+        match self.output.offer_lvdt(packet) {
+            Ok(()) => {
+                self.push_output_enqueued(ReplayOutputTraceKind::Lvdt, bytes);
+                Ok(())
+            }
+            Err(error) => {
+                let kind = Self::output_failure_kind(&error);
+                self.push_output_failure(kind);
+                Err(ReplayPortError::SendLvdt(ReplayPortCause::new(error)))
             }
         }
     }
@@ -1171,6 +1188,7 @@ impl ReplaySession {
             preview_fps: 120.0,
             accumulation_ms,
             piezo_samples: Vec::new(),
+            lvdt_timeline: LvdtReplayTimeline::default(),
             now: ReplayTime::from_nanoseconds(start_time.nanoseconds()),
         };
         let core = ReplayCore::new(init).map_err(|error| error.to_string())?;
@@ -1562,6 +1580,7 @@ impl ReplaySession {
                 OutputPacketKind::Control => ReplayOutputTraceKind::Control,
                 OutputPacketKind::Frame => ReplayOutputTraceKind::Frame,
                 OutputPacketKind::Piezo => ReplayOutputTraceKind::Piezo,
+                OutputPacketKind::Lvdt => ReplayOutputTraceKind::Lvdt,
             };
             let bytes = packet.bytes.len() as u64;
             self.record_trace(
@@ -1921,6 +1940,7 @@ impl ReplaySession {
                     control_bytes: self.port.output.queued_control_bytes() as u64,
                     frame_pending: self.port.output.has_frame(),
                     piezo_pending: self.port.output.has_piezo(),
+                    lvdt_pending: self.port.output.has_lvdt(),
                     failed,
                 },
             },

@@ -249,6 +249,7 @@ pub enum ReplayOutputTraceKind {
     Control,
     Frame,
     Piezo,
+    Lvdt,
 }
 
 impl ReplayOutputTraceKind {
@@ -257,6 +258,7 @@ impl ReplayOutputTraceKind {
             Self::Control => "control",
             Self::Frame => "frame",
             Self::Piezo => "piezo",
+            Self::Lvdt => "lvdt",
         }
     }
 }
@@ -306,6 +308,7 @@ pub enum ReplayOutputTraceEvent {
         control_bytes: u64,
         frame_pending: bool,
         piezo_pending: bool,
+        lvdt_pending: bool,
         dropped_frames: u64,
     },
     Discarded {
@@ -313,6 +316,7 @@ pub enum ReplayOutputTraceEvent {
         control_bytes: u64,
         frame_pending: bool,
         piezo_pending: bool,
+        lvdt_pending: bool,
         dropped_frames: u64,
     },
     Written {
@@ -324,6 +328,7 @@ pub enum ReplayOutputTraceEvent {
         control_bytes: u64,
         frame_pending: bool,
         piezo_pending: bool,
+        lvdt_pending: bool,
         failed: bool,
     },
     Failed {
@@ -1272,6 +1277,7 @@ fn encode_replay_output_event(output: &mut Vec<u8>, event: ReplayOutputTraceEven
             control_bytes,
             frame_pending,
             piezo_pending,
+            lvdt_pending,
             dropped_frames,
         } => {
             push_key_token(output, "output", "enqueued");
@@ -1281,6 +1287,7 @@ fn encode_replay_output_event(output: &mut Vec<u8>, event: ReplayOutputTraceEven
             push_key_u64(output, "control_bytes", control_bytes);
             push_key_u64(output, "frame_pending", u64::from(frame_pending));
             push_key_u64(output, "piezo_pending", u64::from(piezo_pending));
+            push_key_u64(output, "lvdt_pending", u64::from(lvdt_pending));
             push_key_u64(output, "dropped_frames", dropped_frames);
         }
         ReplayOutputTraceEvent::Discarded {
@@ -1288,6 +1295,7 @@ fn encode_replay_output_event(output: &mut Vec<u8>, event: ReplayOutputTraceEven
             control_bytes,
             frame_pending,
             piezo_pending,
+            lvdt_pending,
             dropped_frames,
         } => {
             push_key_token(output, "output", "discarded");
@@ -1295,6 +1303,7 @@ fn encode_replay_output_event(output: &mut Vec<u8>, event: ReplayOutputTraceEven
             push_key_u64(output, "control_bytes", control_bytes);
             push_key_u64(output, "frame_pending", u64::from(frame_pending));
             push_key_u64(output, "piezo_pending", u64::from(piezo_pending));
+            push_key_u64(output, "lvdt_pending", u64::from(lvdt_pending));
             push_key_u64(output, "dropped_frames", dropped_frames);
         }
         ReplayOutputTraceEvent::Written { kind, bytes } => {
@@ -1307,6 +1316,7 @@ fn encode_replay_output_event(output: &mut Vec<u8>, event: ReplayOutputTraceEven
             control_bytes,
             frame_pending,
             piezo_pending,
+            lvdt_pending,
             failed,
         } => {
             push_key_token(output, "output", "closed");
@@ -1314,6 +1324,7 @@ fn encode_replay_output_event(output: &mut Vec<u8>, event: ReplayOutputTraceEven
             push_key_u64(output, "control_bytes", control_bytes);
             push_key_u64(output, "frame_pending", u64::from(frame_pending));
             push_key_u64(output, "piezo_pending", u64::from(piezo_pending));
+            push_key_u64(output, "lvdt_pending", u64::from(lvdt_pending));
             push_key_u64(output, "failed", u64::from(failed));
         }
         ReplayOutputTraceEvent::Failed { failure } => {

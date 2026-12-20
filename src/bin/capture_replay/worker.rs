@@ -4,7 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use native_replay::{LvdtReplayTimeline, NativeReplayReader};
 use native_replay::replay_core::{
     ReplayBatch, ReplayBatchStep, ReplayControlAction, ReplayControlEvent, ReplayCore,
     ReplayCoreInit, ReplayError, ReplayExportCompletion, ReplayExportRequest, ReplayFrame,
@@ -14,6 +13,7 @@ use native_replay::replay_core::{
 use native_replay::replay_protocol::{
     self as protocol, DeviceInfo, DiagnosticCategory, VisualizationSettings,
 };
+use native_replay::{LvdtReplayTimeline, NativeReplayReader};
 use native_stream_types::{NativeBatch, PiezoSample};
 
 use super::{

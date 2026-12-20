@@ -53,6 +53,7 @@ pub enum Message {
     Command,
     Piezo(Box<native_stream_types::PiezoBatch>),
     Lvdt(Box<native_stream_types::LvdtBatch>),
+    ReplayLvdt(capture_protocol_core::ReplayLvdtBatch),
 }
 
 impl From<CommonMessage> for Message {
@@ -148,6 +149,12 @@ fn decode_extension(
             crate::replay_analysis_wire::decode_result_envelope(envelope),
         )
         .map(Message::ReplayAnalysisResult),
+        wire::Payload::ReplayLvdtBatch => {
+            let batch = envelope
+                .payload_as_replay_lvdt_batch()
+                .ok_or(ProtocolError::UnknownUnion)?;
+            capture_protocol_core::decode_replay_lvdt_batch(batch).map(Message::ReplayLvdt)
+        }
         other => Err(ProtocolError::UnsupportedPayload(other)),
     }
 }

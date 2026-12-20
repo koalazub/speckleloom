@@ -288,6 +288,7 @@ pub enum SupervisorMessage {
     ConfigurationState(Box<ConfigurationState>),
     Command,
     Piezo,
+    LiveLvdt,
     ReplayLvdt(ReplayLvdtBatch),
     HotPixelReport(HotPixelBaselineReport),
     ReplayReady {
@@ -353,6 +354,7 @@ impl From<CommonMessage> for SupervisorMessage {
             CommonMessage::ConfigurationState(state) => Self::ConfigurationState(state),
             CommonMessage::Command(_) => Self::Command,
             CommonMessage::Piezo(_) => Self::Piezo,
+            CommonMessage::Lvdt(_) => Self::LiveLvdt,
         }
     }
 }
@@ -816,6 +818,19 @@ impl SupervisorShared {
                     if !state.snapshot.piezo_available {
                         let snapshot = Arc::make_mut(&mut state.snapshot);
                         snapshot.piezo_available = true;
+                        state.revision = state.revision.wrapping_add(1).max(1);
+                        snapshot_changed = true;
+                    }
+                }
+                SupervisorMessage::LiveLvdt => {
+                    let snapshot = Arc::make_mut(&mut state.snapshot);
+                    let before = snapshot.session_errors.len();
+                    push_session_error(
+                        snapshot,
+                        "lvdt",
+                        "Live LVDT streaming is not connected to the Rune needle view; use replay LVDT.",
+                    );
+                    if snapshot.session_errors.len() != before {
                         state.revision = state.revision.wrapping_add(1).max(1);
                         snapshot_changed = true;
                     }
@@ -1788,11 +1803,8 @@ impl SupervisorController {
 
     #[cfg(test)]
     pub(super) fn test_push_replay_lvdt_batch(&mut self, batch: ReplayLvdtBatch) {
-        let accepted = self
-            .shared()
-            .is_some_and(|shared| shared.accept_message(SupervisorMessage::ReplayLvdt(batch)));
-        if !accepted {
-            return;
+        if let Some(shared) = self.shared() {
+            shared.accept_message(SupervisorMessage::ReplayLvdt(batch));
         }
     }
 
@@ -2098,6 +2110,17 @@ mod tests {
         assert!(shared.accept_message(SupervisorMessage::ReplayLvdt(large)));
         let remaining = shared.take_replay_lvdt_events();
         assert_eq!(remaining.len(), 1);
+
+        let sample_shared = SupervisorShared::new_idle(Arc::new(WakeNotify::new()));
+        let samples_per_batch = super::MAX_REPLAY_LVDT_QUEUED_SAMPLES / 3;
+        for index in 0..4_u64 {
+            assert!(sample_shared.accept_message(SupervisorMessage::ReplayLvdt(
+                replay_lvdt_batch(5, index, false, samples_per_batch)
+            )));
+        }
+        let queued = sample_shared.take_replay_lvdt_events();
+        assert_eq!(queued.len(), 3);
+        assert_eq!(sample_shared.snapshot().replay_lvdt_dropped_batches, 1);
         Ok(())
     }
 

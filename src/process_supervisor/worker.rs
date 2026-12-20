@@ -534,6 +534,21 @@ fn accept_stdout_message(
             }
             stdout_latch.signal(WakeReason::StdoutState);
         }
+        capture_protocol::Message::Lvdt(_) => {
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.push_session_error(
+                    crate::session_diagnostics::DiagnosticCategory::NativeWorker,
+                    "Live LVDT streaming is not connected to the legacy bench supervisor.",
+                );
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::ReplayLvdt(_) => {
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
         capture_protocol::Message::Diagnostics(diagnostics) => {
             {
                 let mut state = stdout_state

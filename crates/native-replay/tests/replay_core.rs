@@ -5,7 +5,6 @@ use std::{
 
 use capture_protocol_core::{ReplayLvdtBatch, ReplayLvdtStatus};
 use event_filters::{FilterSpec, PlaybackSelection};
-use native_replay::{LvdtReplayTimeline, ReplayStepTargets};
 use native_replay::replay_core::{
     DiagnosticsPriority, ImmediateFrame, OutputError, OutputLimits, OutputQueue, Playback,
     PreviewRuntime, ReplayBatch, ReplayBatchStep, ReplayClipMode, ReplayControlAction,
@@ -18,6 +17,7 @@ use native_replay::replay_core::{
 use native_replay::replay_protocol::{
     self as protocol, ReplayCommand, ReplayOperation, VisualizationSettings, wire,
 };
+use native_replay::{LvdtReplayTimeline, ReplayStepTargets};
 use native_stream_types::{LvdtChannel, LvdtReplaySample, NativeEvent, NativeTrigger};
 
 struct MockPort {
@@ -1087,7 +1087,10 @@ fn output_queue_enforces_byte_count_replace_latest_and_deadlines()
     assert_eq!(third.bytes, vec![7]);
     let fourth = queue.next_packet().ok_or("missing lvdt packet")?;
     assert_eq!(fourth.bytes, vec![5]);
-    assert_eq!(fourth.kind, native_replay::replay_core::OutputPacketKind::Lvdt);
+    assert_eq!(
+        fourth.kind,
+        native_replay::replay_core::OutputPacketKind::Lvdt
+    );
     assert_eq!(queue.next_packet(), None);
     assert!(queue.is_empty());
     assert!(queue.is_closed());
@@ -1203,10 +1206,7 @@ fn timeline_pacing_diagnostics_and_wait_plan_are_deterministic()
     Ok(())
 }
 
-fn lvdt_timeline(
-    samples: Vec<LvdtReplaySample>,
-    source_sample_count: u64,
-) -> LvdtReplayTimeline {
+fn lvdt_timeline(samples: Vec<LvdtReplaySample>, source_sample_count: u64) -> LvdtReplayTimeline {
     LvdtReplayTimeline {
         channel: (source_sample_count > 0).then_some(LvdtChannel::Three),
         samples,
@@ -1259,8 +1259,8 @@ fn lvdt_times(batch: &ReplayLvdtBatch) -> Vec<u64> {
 }
 
 #[test]
-fn lvdt_reset_batches_report_absent_and_unanchored_status()
--> Result<(), Box<dyn std::error::Error>> {
+fn lvdt_reset_batches_report_absent_and_unanchored_status() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
     let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO))?;
     emit_lvdt_frame_at(&mut core, &mut port, 100)?;
@@ -1326,9 +1326,7 @@ fn lvdt_aligned_playback_bounds_lookback_and_catches_up_backlog_without_duplicat
     let mut core = ReplayCore::new(init)?;
     emit_lvdt_frame_at(&mut core, &mut port, 0)?;
     let reset_batches = take_lvdt_batches(&mut port)?;
-    let reset = reset_batches
-        .first()
-        .ok_or("missing forward reset batch")?;
+    let reset = reset_batches.first().ok_or("missing forward reset batch")?;
     assert!(reset.reset);
     assert_eq!(reset.sequence, 0);
     assert_eq!(lvdt_times(reset), vec![0]);
@@ -1372,10 +1370,7 @@ fn lvdt_aligned_playback_bounds_lookback_and_catches_up_backlog_without_duplicat
         Some(8_193)
     );
     assert_eq!(
-        remaining
-            .samples
-            .last()
-            .map(|sample| sample.sensor_time_us),
+        remaining.samples.last().map(|sample| sample.sensor_time_us),
         Some(8_999)
     );
     emit_lvdt_frame_at(&mut core, &mut port, 8_999)?;
@@ -1393,9 +1388,7 @@ fn lvdt_aligned_reset_lookback_uses_wide_window_and_caps_newest_samples()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut port = MockPort::new("/sim/source.mcap", 0, 10_000_000);
 
-    let times = (0_u64..30_000)
-        .map(|index| index * 100)
-        .collect::<Vec<_>>();
+    let times = (0_u64..30_000).map(|index| index * 100).collect::<Vec<_>>();
     let mut init = core_init(7, 0, 10_000_000, false, ReplayTime::ZERO);
     init.lvdt_timeline = lvdt_timeline(lvdt_samples(&times), 30_000);
     let mut core = ReplayCore::new(init)?;
@@ -1413,9 +1406,7 @@ fn lvdt_aligned_reset_lookback_uses_wide_window_and_caps_newest_samples()
         Some(2_999_900)
     );
 
-    let times = (0_u64..40_000)
-        .map(|index| index * 100)
-        .collect::<Vec<_>>();
+    let times = (0_u64..40_000).map(|index| index * 100).collect::<Vec<_>>();
     let mut init = core_init(7, 0, 10_000_000, false, ReplayTime::ZERO);
     init.lvdt_timeline = lvdt_timeline(lvdt_samples(&times), 40_000);
     let mut core = ReplayCore::new(init)?;
