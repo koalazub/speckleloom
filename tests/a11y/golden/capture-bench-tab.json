@@ -121,12 +121,6 @@
                     "focus"
                   ],
                   "role": "button",
-                  "children": [
-                    {
-                      "role": "label",
-                      "name": "Wavegen 33521A"
-                    }
-                  ],
                   "description": "Click to connect the waveform generator and apply the saved preset.",
                   "key": "apparatus-wavegen",
                   "name": "Keysight 33521A wavegen: Not active"
@@ -137,12 +131,6 @@
                     "focus"
                   ],
                   "role": "button",
-                  "children": [
-                    {
-                      "role": "label",
-                      "name": "Scope DSO-X 2024A"
-                    }
-                  ],
                   "description": "Click to connect the oscilloscope and apply the saved preset.",
                   "key": "apparatus-scope",
                   "name": "Keysight DSO-X 2024A scope: Not active"
@@ -190,15 +178,6 @@
                             "scroll-into-view"
                           ],
                           "role": "button",
-                          "children": [
-                            {
-                              "actions": [
-                                "scroll-into-view"
-                              ],
-                              "role": "label",
-                              "name": "‹"
-                            }
-                          ],
                           "description": "Hide controls",
                           "key": "left-rail-collapse",
                           "name": "Hide controls"
@@ -732,15 +711,6 @@
                             "scroll-into-view"
                           ],
                           "role": "button",
-                          "children": [
-                            {
-                              "actions": [
-                                "scroll-into-view"
-                              ],
-                              "role": "label",
-                              "name": "›"
-                            }
-                          ],
                           "description": "Hide inspection",
                           "key": "right-rail-collapse",
                           "name": "Hide inspection"
@@ -765,36 +735,6 @@
                                 "scroll-into-view"
                               ],
                               "role": "button",
-                              "children": [
-                                {
-                                  "actions": [
-                                    "scroll-into-view"
-                                  ],
-                                  "role": "label",
-                                  "name": "FILE NAME"
-                                },
-                                {
-                                  "actions": [
-                                    "scroll-into-view"
-                                  ],
-                                  "role": "label",
-                                  "name": "recording.mcap"
-                                },
-                                {
-                                  "actions": [
-                                    "scroll-into-view"
-                                  ],
-                                  "role": "label",
-                                  "name": "Saves to Prophesee Capture"
-                                },
-                                {
-                                  "actions": [
-                                    "scroll-into-view"
-                                  ],
-                                  "role": "label",
-                                  "name": "✎"
-                                }
-                              ],
                               "description": "Choose the file name for the next recording",
                               "key": "recording-name-action",
                               "name": "Recording file name"
@@ -1869,7 +1809,7 @@
       ],
       "key": "capture-shell-root",
       "name": "Prophesee Capture",
-      "role": "group"
+      "role": "application"
     },
     {
       "states": [
