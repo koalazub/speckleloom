@@ -1,7 +1,7 @@
 {
   "schema": "prophesee-benchmark-artifacts-v1",
   "measured_at": "2026-12-23",
-  "method": "du -sk <app bundle>; stat -f %z <main executable>; du -k <main executable>; shasum -a 256 <main executable>; blood minimal wrapper bytes = bundle du -sk * 1024",
+  "method": "du -sk <app bundle>; stat -f %z <main executable>; du -k <main executable>; shasum -a 256 <main executable>; blood bundle bytes = bundle du -sk * 1024",
   "cohorts": [
     {
       "cohort": "gpui",
@@ -37,19 +37,19 @@
     },
     {
       "cohort": "rune_with_blood",
-      "bundle_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/blood-bundle/Prophesee Capture.app",
-      "executable_path": "/private/var/folders/v9/80jf1vpd79n7p0hq6cbylgfc0000gn/T/opencode/blood-bundle/Prophesee Capture.app/Contents/MacOS/prophesee-capture",
-      "bundle_allocated_kib": 4048,
-      "executable_bytes": 3146048,
-      "executable_allocated_kib": 3076,
-      "executable_sha256": "6cd69231250b9ddb29a61315154332cf379aff1644a8d86c28d68f3a45427a9d",
-      "signature_kind": "adhoc_signed_minimal_launch_wrapper",
+      "bundle_path": "/Applications/Prophesee Capture.app",
+      "executable_path": "/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-capture",
+      "bundle_allocated_kib": 241360,
+      "executable_bytes": 2746720,
+      "executable_allocated_kib": 2684,
+      "executable_sha256": "78f0924c8bc869ff4ee629ef07a917c253fb5394a4a6df620c5d870d20de38ae",
+      "signature_kind": "ad_hoc_signed_packaged_bundle",
       "helper_binary_count": 0,
-      "embedded_rerun_app": false,
-      "minimal_wrapper": true,
-      "minimal_wrapper_bytes": 4145152,
-      "installer_packaged": false,
-      "bundle_scope": "minimal launch wrapper not installer-packaged"
+      "embedded_rerun_app": true,
+      "minimal_wrapper": false,
+      "minimal_wrapper_bytes": null,
+      "installer_packaged": true,
+      "bundle_scope": "packaged_app_bundle"
     }
   ]
 }

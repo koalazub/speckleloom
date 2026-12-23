@@ -1,0 +1,1264 @@
+namespace prophesee_capture
+
+@derive(Copy, Eq)
+priv struct NeedleTestPiezoRecord {
+    dt_us: u32
+    raw: u16
+    host_dt_us: u32
+}
+
+@derive(Copy, Eq)
+priv struct NeedleTestLvdtRecord {
+    host_mono_ns: u64
+    voltage_v: f64
+}
+
+priv fn needle_test_nan() -> f64 {
+    std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+}
+
+priv fn needle_test_close_tol(left: f64, right: f64, tolerance: f64) -> bool {
+    std.f64.is_finite(left) && std.f64.is_finite(right) && std.f64.abs(left - right) <= tolerance
+}
+
+priv fn needle_test_close(left: f64, right: f64) -> bool {
+    needle_test_close_tol(left, right, 1e-9)
+}
+
+priv fn needle_test_calibration() -> NeedleCalibration fails { NeedleCalibrationError } {
+    let point_a = CalibrationPoint { position_mm: -0.5, voltage_v: -0.5, captured_unix_ms: 1_000u64 }
+    let point_b = CalibrationPoint { position_mm: 0.5, voltage_v: 0.5, captured_unix_ms: 2_000u64 }
+    calibration_from_points(point_a, point_b, 3_000u64)?
+}
+
+priv fn needle_test_validation_error(calibration: NeedleCalibration) -> Option<NeedleCalibrationError> {
+    let result: Option<NeedleCalibrationError> = try {
+        let _ = NeedleCalibration.validate_for_motion(calibration)?
+        Option<NeedleCalibrationError>.None
+    } catch {
+        err => .Some(err)
+    }
+    result
+}
+
+priv fn needle_test_soft_limits() -> NeedleSoftLimits {
+    NeedleSoftLimits { min_mm: -2.0, max_mm: 2.0 }
+}
+
+priv fn needle_test_push_string(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn needle_test_record(mut out: Vec<u8>, opcode: u8, body: Vec<u8>) {
+    out.push_byte(opcode)
+    out.push_u64_le(body.len())
+    out.push_bytes(body.view_of())
+}
+
+priv fn needle_test_schema_record(mut out: Vec<u8>, id: u16, name: str, schema: str) {
+    let body: Vec<u8> = []
+    body.push_u16_le(id)
+    needle_test_push_string(mut body, name)
+    needle_test_push_string(mut body, "speckle-bin-v1")
+    body.push_u32_le(schema.len().to_u32())
+    body.push_str(schema)
+    needle_test_record(mut out, 3u8, body)
+}
+
+priv fn needle_test_channel_record(mut out: Vec<u8>, id: u16, schema_id: u16, topic: str) {
+    let body: Vec<u8> = []
+    body.push_u16_le(id)
+    body.push_u16_le(schema_id)
+    needle_test_push_string(mut body, topic)
+    needle_test_push_string(mut body, "speckle-bin-v1")
+    body.push_u32_le(0u32)
+    needle_test_record(mut out, 4u8, body)
+}
+
+priv fn needle_test_run_stats_record(mut out: Vec<u8>) {
+    let map: Vec<u8> = []
+    needle_test_push_string(mut map, "sensor_width")
+    needle_test_push_string(mut map, "16")
+    needle_test_push_string(mut map, "sensor_height")
+    needle_test_push_string(mut map, "16")
+    needle_test_push_string(mut map, "events_total")
+    needle_test_push_string(mut map, "1")
+    needle_test_push_string(mut map, "triggers_total")
+    needle_test_push_string(mut map, "0")
+    let body: Vec<u8> = []
+    needle_test_push_string(mut body, "run_stats")
+    body.push_u32_le(map.len().to_u32())
+    body.push_bytes(map.view_of())
+    needle_test_record(mut out, 12u8, body)
+}
+
+priv fn needle_test_event_payload() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"EVB1")
+    out.push_u32_le(1u32)
+    out.push_u64_le(1_000u64)
+    out.push_u32_le(0u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(2u16)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    out
+}
+
+priv fn needle_test_append_message(
+    mut inner: Vec<u8>,
+    channel_id: u16,
+    sequence: u32,
+    log_time: u64,
+    payload: [u8],
+) {
+    let body: Vec<u8> = []
+    body.push_u16_le(channel_id)
+    body.push_u32_le(sequence)
+    body.push_u64_le(log_time)
+    body.push_u64_le(log_time)
+    body.push_bytes(payload)
+    needle_test_record(mut inner, 5u8, body)
+}
+
+priv fn needle_test_build_mcap(
+    piezo_payload: Vec<u8>,
+    include_piezo: bool,
+    lvdt_payload: Vec<u8>,
+    include_lvdt: bool,
+) -> Vec<u8> {
+    let inner: Vec<u8> = []
+    let event_payload = needle_test_event_payload()
+    needle_test_append_message(mut inner, 1u16, 0u32, 1_000u64, event_payload.view_of())
+    let max_log = 1_000u64
+    if include_piezo {
+        needle_test_append_message(mut inner, 3u16, 0u32, 2_000u64, piezo_payload.view_of())
+        max_log = 2_000u64
+    }
+    if include_lvdt {
+        needle_test_append_message(mut inner, 4u16, 0u32, 3_000u64, lvdt_payload.view_of())
+        max_log = 3_000u64
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(MCAP_FILE_MAGIC)
+    let header: Vec<u8> = []
+    needle_test_push_string(mut header, "")
+    needle_test_push_string(mut header, "needle-test")
+    needle_test_record(mut out, 1u8, header)
+    needle_test_schema_record(mut out, 1u16, "speckle.events.v1", "EVB1:dt_us:u32,x:u16,y:u16,polarity:u8,pad:u8;t_start_us:u64")
+    needle_test_schema_record(mut out, 2u16, "speckle.triggers.v1", "TRG1:t_us:u64,id:u8,rising:u8")
+    if include_piezo {
+        needle_test_schema_record(mut out, 3u16, "speckle.piezo.v1", RecordingTopic.Piezo.schema_text())
+    }
+    if include_lvdt {
+        needle_test_schema_record(mut out, 4u16, "speckle.lvdt.v1", RecordingTopic.Lvdt.schema_text())
+    }
+    needle_test_channel_record(mut out, 1u16, 1u16, "/events")
+    needle_test_channel_record(mut out, 2u16, 2u16, "/triggers")
+    if include_piezo {
+        needle_test_channel_record(mut out, 3u16, 3u16, "/piezo/samples")
+    }
+    if include_lvdt {
+        needle_test_channel_record(mut out, 4u16, 4u16, "/lvdt/samples")
+    }
+    needle_test_run_stats_record(mut out)
+    let chunk_body: Vec<u8> = []
+    chunk_body.push_u64_le(1_000u64)
+    chunk_body.push_u64_le(max_log)
+    chunk_body.push_u64_le(inner.len())
+    chunk_body.push_u32_le(0u32)
+    needle_test_push_string(mut chunk_body, "")
+    chunk_body.push_u64_le(inner.len())
+    chunk_body.push_bytes(inner.view_of())
+    needle_test_record(mut out, 6u8, chunk_body)
+    let data_end: Vec<u8> = []
+    data_end.push_u32_le(0u32)
+    needle_test_record(mut out, 15u8, data_end)
+    let footer: Vec<u8> = []
+    footer.push_u64_le(0u64)
+    footer.push_u64_le(0u64)
+    footer.push_u32_le(0u32)
+    needle_test_record(mut out, 2u8, footer)
+    out.push_bytes(MCAP_FILE_MAGIC)
+    out
+}
+
+priv fn needle_test_mcap_piezo(payload: Vec<u8>) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    needle_test_build_mcap(payload, true, empty, false)
+}
+
+priv fn needle_test_mcap_lvdt(payload: Vec<u8>) -> Vec<u8> {
+    let empty: Vec<u8> = []
+    needle_test_build_mcap(empty, false, payload, true)
+}
+
+priv fn needle_test_mcap_both(piezo: Vec<u8>, lvdt: Vec<u8>) -> Vec<u8> {
+    needle_test_build_mcap(piezo, true, lvdt, true)
+}
+
+priv fn needle_test_mcap_empty() -> Vec<u8> {
+    let empty_piezo: Vec<u8> = []
+    let empty_lvdt: Vec<u8> = []
+    needle_test_build_mcap(empty_piezo, false, empty_lvdt, false)
+}
+
+priv fn needle_test_piezo_legacy_payload(
+    t_start_device_us: u64,
+    host_start_mono_ns: u64,
+    records: [NeedleTestPiezoRecord],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"PZO1")
+    out.push_u64_le(t_start_device_us)
+    out.push_u64_le(host_start_mono_ns)
+    out.push_u32_le(records.len().to_u32())
+    for record in records {
+        out.push_u32_le(record.dt_us)
+        out.push_u16_le(record.raw)
+        out.push_u32_le(record.host_dt_us)
+    }
+    out
+}
+
+priv fn needle_test_piezo_current_payload(
+    t_start_device_us: u64,
+    host_start_mono_ns: u64,
+    records: [NeedleTestPiezoRecord],
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"PZO1")
+    out.push_u32_le(records.len().to_u32())
+    out.push_u64_le(t_start_device_us)
+    out.push_u64_le(host_start_mono_ns)
+    for record in records {
+        out.push_u32_le(record.dt_us)
+        out.push_u16_le(record.raw)
+        out.push_u16_le(0u16)
+        out.push_u32_le(record.host_dt_us)
+    }
+    out
+}
+
+priv fn needle_test_lvdt_payload(channel: u8, records: [NeedleTestLvdtRecord]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"LVD1")
+    out.push_byte(channel)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(records.len().to_u32())
+    for record in records {
+        out.push_u64_le(record.host_mono_ns)
+        out.push_u64_le(std.f64.to_bits(record.voltage_v))
+    }
+    out
+}
+
+priv fn needle_test_sine_piezo_payload() -> Vec<u8> {
+    let records: Vec<NeedleTestPiezoRecord> = []
+    let index = 0u64
+    while index < 24u64 {
+        let phase = index.to_f64() / 8.0
+        let raw_value = 1_000.0 + 100.0 * std.f64.sin(std.f64.TAU * phase)
+        let dt = (index * 1_000u64).to_u32()
+        records.push(NeedleTestPiezoRecord {
+            dt_us: dt
+            raw: raw_value.to_u16()
+            host_dt_us: dt
+        })
+        index += 1u64
+    }
+    needle_test_piezo_legacy_payload(5_000_000u64, 7_000_000_000u64, records.view_of())
+}
+
+test "needle calibration fits two points and validates math failures" {
+    let calibration = needle_test_calibration()?
+    assert needle_test_close(calibration.zero_voltage_v, 0.0)
+    assert needle_test_close(calibration.volts_per_mm, 1.0)
+    assert calibration.calibrated_unix_ms == 3_000u64
+    assert calibration.provenance.len() > 0u64
+    assert needle_test_close(NeedleCalibration.displacement_mm(calibration, 0.25)?, 0.25)
+    assert needle_test_close(NeedleCalibration.peak_to_peak_mm(calibration, 0.5)?, 0.5)
+    assert needle_test_close(NeedleCalibration.voltage_for_mm(calibration, 0.25)?, 0.25)
+
+    let zero_error = needle_test_validation_error(NeedleCalibration.new(needle_test_nan(), 1.0, 1u64, "fixture"))
+    assert zero_error == .Some(NeedleCalibrationError.CalibrationZeroNotFinite)
+    let slope_error = needle_test_validation_error(NeedleCalibration.new(0.0, 0.0, 1u64, "fixture"))
+    assert slope_error == .Some(NeedleCalibrationError.CalibrationSlopeInvalid)
+    let timestamp_error = needle_test_validation_error(NeedleCalibration.new(0.0, 1.0, 0u64, "fixture"))
+    assert timestamp_error == .Some(NeedleCalibrationError.CalibrationTimestampRequired)
+    let provenance_error = needle_test_validation_error(NeedleCalibration.new(0.0, 1.0, 1u64, "   "))
+    assert provenance_error == .Some(NeedleCalibrationError.CalibrationProvenanceRequired)
+    let control_error = needle_test_validation_error(NeedleCalibration.new(0.0, 1.0, 1u64, "bad\nline"))
+    assert control_error == .Some(NeedleCalibrationError.CalibrationProvenanceControl)
+
+    let voltage_error: Option<NeedleCalibrationError> = try {
+        let _ = NeedleCalibration.displacement_mm(calibration, needle_test_nan())?
+        Option<NeedleCalibrationError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert voltage_error == .Some(NeedleCalibrationError.LvdtVoltageNotFinite)
+
+    let peak_error: Option<NeedleCalibrationError> = try {
+        let _ = NeedleCalibration.peak_to_peak_mm(calibration, -1.0)?
+        Option<NeedleCalibrationError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert peak_error == .Some(NeedleCalibrationError.LvdtPeakToPeakVoltageInvalid)
+
+    let position_error: Option<NeedleCalibrationError> = try {
+        let _ = NeedleCalibration.voltage_for_mm(calibration, needle_test_nan())?
+        Option<NeedleCalibrationError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert position_error == .Some(NeedleCalibrationError.VoltagePositionNotFinite)
+
+    let overlap_error: Option<NeedleCalibrationError> = try {
+        let _ = fit_calibration_from_points(
+            CalibrationPoint { position_mm: 0.0, voltage_v: 0.0, captured_unix_ms: 1u64 },
+            CalibrationPoint { position_mm: 0.0, voltage_v: 1.0, captured_unix_ms: 2u64 },
+            3u64,
+            "fixture",
+        )?
+        Option<NeedleCalibrationError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert overlap_error == .Some(NeedleCalibrationError.PointsNotDistinct)
+
+    let flat_error: Option<NeedleCalibrationError> = try {
+        let _ = fit_calibration_from_points(
+            CalibrationPoint { position_mm: -1.0, voltage_v: 0.5, captured_unix_ms: 1u64 },
+            CalibrationPoint { position_mm: 1.0, voltage_v: 0.5, captured_unix_ms: 2u64 },
+            3u64,
+            "fixture",
+        )?
+        Option<NeedleCalibrationError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert flat_error == .Some(NeedleCalibrationError.CalibrationSlopeInvalid)
+
+    let point_error: Option<NeedleCalibrationError> = try {
+        let _ = fit_calibration_from_points(
+            CalibrationPoint { position_mm: 0.0, voltage_v: 0.0, captured_unix_ms: 1u64 },
+            CalibrationPoint { position_mm: 1.0, voltage_v: needle_test_nan(), captured_unix_ms: 2u64 },
+            3u64,
+            "fixture",
+        )?
+        Option<NeedleCalibrationError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert point_error == .Some(NeedleCalibrationError.PointVoltageNotFinite { point: CalibrationPointLabel.B })
+
+    let built = build_calibration(
+        ScopeChannel.Four,
+        CalibrationDirection.AToBExtends,
+        1.0,
+        CapturedVoltage { mean_voltage_v: -0.5, measured_unix_ms: 10u64 },
+        CapturedVoltage { mean_voltage_v: 0.5, measured_unix_ms: 20u64 },
+        30u64,
+    )?
+    assert needle_test_close(built.zero_voltage_v, 0.0)
+    assert needle_test_close(built.volts_per_mm, 1.0)
+    assert built.provenance.contains("CH4")
+    assert needle_test_close(parse_calibration_separation_mm(" 1.25 ")?, 1.25)
+}
+
+test "needle limits directions travel ranges and stroke envelopes stay truthful" {
+    let limits = needle_test_soft_limits()
+    assert needle_test_close(limits.span_mm(), 4.0)
+    assert limit_proximity(0.0, limits) is .Safe
+    assert limit_proximity(1.9, limits) is .Approaching
+    assert limit_proximity(2.5, limits) is .Exceeded
+    assert limit_proximity(needle_test_nan(), limits) is .Unknown
+    let invalid_limits = NeedleSoftLimits { min_mm: 1.0, max_mm: 2.0 }
+    assert limit_proximity(0.0, invalid_limits) is .Unknown
+    let limits_error: Option<NeedleError> = try {
+        let _ = invalid_limits.validate()?
+        Option<NeedleError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert limits_error == .Some(NeedleError.SoftLimitsBracketZero)
+    assert LimitProximity.Approaching.more_severe(LimitProximity.Safe) is .Approaching
+    assert LimitProximity.Unknown.more_severe(LimitProximity.Safe) is .Unknown
+    assert LimitProximity.Exceeded.more_severe(LimitProximity.Approaching) is .Exceeded
+    assert LimitProximity.Safe.label() == "Within soft limits"
+
+    let extends = CalibrationDirection.AToBExtends.positions_mm(1.0)?
+    assert needle_test_close(extends.0, -0.5)
+    assert needle_test_close(extends.1, 0.5)
+    let retracts = CalibrationDirection.AToBRetracts.positions_mm(1.0)?
+    assert needle_test_close(retracts.0, 0.5)
+    assert needle_test_close(retracts.1, -0.5)
+    let separation_error: Option<NeedleCalibrationError> = try {
+        let _ = CalibrationDirection.AToBRetracts.positions_mm(0.0)?
+        Option<NeedleCalibrationError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert separation_error == .Some(NeedleCalibrationError.SeparationNotFinite)
+    assert calibration_direction_for_positions(-0.5, 0.5) is .AToBExtends
+    assert calibration_direction_for_positions(0.5, -0.5) is .AToBRetracts
+    let parse_error: Option<NeedleCalibrationError> = try {
+        let _ = parse_calibration_separation_mm("not-a-number")?
+        Option<NeedleCalibrationError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert parse_error == .Some(NeedleCalibrationError.SeparationNotNumber)
+
+    let calibration = needle_test_calibration()?
+    let locked = NeedleTravelRange.derive(Option<NeedleCalibration>.None, Option<f64>.None, limits)
+    assert !locked.calibrated
+    assert locked.min_mm == -2.0 && locked.max_mm == 2.0
+    assert needle_test_close(locked.clamp_mm(5.0), 2.0)
+    assert needle_test_close(locked.clamp_mm(needle_test_nan()), 0.0)
+    assert locked.target_from_axis_fraction(0.5) is .None
+    let calibrated = NeedleTravelRange.derive(.Some(calibration.clone()), .Some(0.8), limits)
+    assert calibrated.calibrated
+    assert calibrated.scope_limited
+    assert needle_test_close(calibrated.min_mm, -0.8)
+    assert needle_test_close(calibrated.max_mm, 0.8)
+    assert needle_test_close(calibrated.target_from_axis_fraction(0.5) ?? 0.0, 0.4)
+    assert needle_test_close(calibrated.target_from_axis_fraction(-0.5) ?? 0.0, -0.4)
+    assert needle_test_close(calibrated.target_from_axis_fraction(9.0) ?? 0.0, 0.8)
+    assert needle_test_close(calibrated.axis_fraction_for_mm(0.4), 0.5)
+    assert needle_test_close(calibrated.axis_fraction_for_mm(-0.4), -0.5)
+    let separated = calibrated.clamp_point_mm(-0.5, .Some(-0.5))
+    assert needle_test_close_tol(separated, -0.45, 1e-9)
+    assert needle_test_close(calibrated.clamp_point_mm(0.0, .Some(-0.5)), 0.0)
+    assert needle_test_close(calibrated.clamp_point_mm(0.2, .Some(needle_test_nan())), 0.2)
+    assert needle_test_close(needle_scope_half_travel_mm(calibration, 0.2) ?? 0.0, 0.8)
+    assert needle_scope_half_travel_mm(calibration, 0.0) is .None
+
+    let envelope = StrokeEnvelope.empty()
+    assert envelope.peak_extension_mm() is .None
+    assert envelope.proximity(limits) is .Unknown
+    envelope.observe(0.5, .Some(0.4))
+    envelope.observe(-0.2, .Some(0.2))
+    assert needle_test_close(envelope.peak_extension_mm() ?? 0.0, 0.7)
+    assert needle_test_close(envelope.peak_retraction_mm() ?? 0.0, -0.3)
+    assert needle_test_close(envelope.peak_to_peak_mm() ?? 0.0, 1.0)
+    assert envelope.proximity(limits) is .Safe
+    envelope.observe(needle_test_nan(), .Some(1.0))
+    envelope.reset()
+    assert envelope.peak_to_peak_mm() is .None
+    assert envelope.proximity(limits) is .Unknown
+}
+
+test "needle waveforms normalize and resolve measured stale estimated and replay motion" {
+    assert needle_test_close(normalized_waveform(WaveformFunction.Sine, 0.0), 0.0)
+    assert needle_test_close(normalized_waveform(WaveformFunction.Sine, 0.25), 1.0)
+    assert needle_test_close(normalized_waveform(WaveformFunction.Sine, 0.5), 0.0)
+    assert needle_test_close(normalized_waveform(WaveformFunction.Square, 0.0), 1.0)
+    assert needle_test_close(normalized_waveform(WaveformFunction.Square, 0.75), -1.0)
+    assert needle_test_close(normalized_waveform(WaveformFunction.Ramp, 0.0), -1.0)
+    assert needle_test_close(normalized_waveform(WaveformFunction.Ramp, 0.75), 0.5)
+    assert needle_test_close(normalized_waveform(WaveformFunction.Pulse, 0.1), 1.0)
+    assert needle_test_close(normalized_waveform(WaveformFunction.Pulse, 0.5), -1.0)
+    assert needle_test_close(normalized_waveform(WaveformFunction.Dc, 0.25), 0.0)
+    assert needle_test_close(normalized_waveform(WaveformFunction.Sine, needle_test_nan()), 0.0)
+    let noise_a = normalized_waveform(WaveformFunction.Noise, 0.1)
+    let noise_b = normalized_waveform(WaveformFunction.Noise, 0.1)
+    assert noise_a == noise_b && noise_a >= -1.0 && noise_a <= 1.0
+
+    let waveform = AppliedWaveform.new(WaveformFunction.Sine, 2.0, 1.0, 0.5, 0.0)
+    assert needle_test_close(waveform.value_at_time_v(0.0), 0.5)
+    assert needle_test_close(waveform.value_at_time_v(0.125), 1.0)
+    assert needle_test_close(waveform.value_at_time_v(needle_test_nan()), 0.5)
+    let bounds = waveform.plot_bounds()
+    assert bounds.0 < 0.0 && bounds.1 > 1.0
+    let bad_waveform = AppliedWaveform.new(WaveformFunction.Sine, -1.0, needle_test_nan(), needle_test_nan(), 0.0)
+    let sanitized = bad_waveform.sanitized()
+    assert sanitized.frequency_hz == 1_000.0
+    assert sanitized.amplitude_vpp == 0.0
+    assert sanitized.offset_v == 0.0
+    assert sanitized.phase_deg == 0.0
+    assert needle_test_close(plot_window_seconds(waveform, .Some(0.001)), 0.5)
+    assert needle_test_close(plot_window_seconds(waveform, .Some(10.0)), 8.0)
+    assert needle_test_close(plot_window_seconds(waveform, .None), 1.0)
+    assert needle_test_close(plot_window_seconds(AppliedWaveform.default(), .None), 0.5)
+
+    let calibration = needle_test_calibration()?
+    let limits = needle_test_soft_limits()
+    let default_waveform = AppliedWaveform.default()
+    let reading = NeedleReading.Measured {
+        mean_voltage_v: 0.25
+        peak_to_peak_voltage_v: .Some(0.5)
+        measured_unix_ms: 2_000u64
+    }
+    let measured = resolve_needle_motion(reading, .Some(calibration.clone()), limits, default_waveform, 2_000u64)
+    assert measured.source() is .MeasuredLvdt
+    assert measured.live() && !measured.stale()
+    assert measured.measured()
+    assert measured.is_measured_mm() && !measured.is_approximate() && measured.has_mm_travel()
+    assert needle_test_close(measured.center_mm(), 0.25)
+    assert needle_test_close(measured.amplitude_mm(), 0.25)
+    assert measured.raw_mean_voltage_v() == .Some(0.25)
+    assert needle_test_close(needle_position_mm(measured, default_waveform, 0.25), 0.5)
+
+    let stale = resolve_needle_motion(reading, .Some(calibration.clone()), limits, default_waveform, 9_000u64)
+    assert stale.stale() && !stale.live()
+    assert needle_test_close(stale.center_mm(), 0.25)
+    assert needle_test_close(stale.amplitude_mm(), 0.0)
+
+    let estimate = resolve_needle_motion(NeedleReading.Unavailable, .Some(calibration.clone()), limits, default_waveform, 2_000u64)
+    assert estimate.source() is .AppliedWaveformEstimate
+    assert estimate.is_approximate() && !estimate.is_measured_mm() && estimate.has_mm_travel()
+    assert needle_test_close(estimate.amplitude_mm(), 1.6)
+    assert needle_test_close(estimate.center_mm(), 0.0)
+    assert motion_limit_proximity(estimate, StrokeEnvelope.empty(), limits, 0.0) is .Unknown
+
+    let failed = resolve_needle_motion(NeedleReading.Failed, .Some(calibration.clone()), limits, default_waveform, 2_000u64)
+    assert failed is .Failed
+    assert failed.source() is .Failed
+    let bad_peak = resolve_needle_motion(
+        NeedleReading.Measured { mean_voltage_v: 0.25, peak_to_peak_voltage_v: .Some(-1.0), measured_unix_ms: 2_000u64 },
+        .Some(calibration.clone()),
+        limits,
+        default_waveform,
+        2_000u64,
+    )
+    assert bad_peak is .Failed
+
+    let uncalibrated = resolve_needle_motion(reading, Option<NeedleCalibration>.None, limits, default_waveform, 2_000u64)
+    assert uncalibrated.source() is .Uncalibrated
+    assert uncalibrated.live()
+    assert !uncalibrated.has_mm_travel() && !uncalibrated.is_measured_mm()
+    assert uncalibrated.raw_mean_voltage_v() == .Some(0.25)
+    let invalid_calibration = NeedleCalibration.new(0.0, 1.0, 0u64, "fixture")
+    let invalid_resolution = resolve_needle_motion(reading, .Some(invalid_calibration), limits, default_waveform, 2_000u64)
+    assert invalid_resolution.source() is .Uncalibrated
+
+    let replay = NeedleMotion.ReplayMeasuredLvdt {
+        position_mm: 0.4
+        raw_mean_voltage_v: 0.4
+        freshness: ReadingFreshness.Archived
+    }
+    assert replay.source() is .ReplayMeasuredLvdt
+    assert replay.measured() && replay.is_measured_mm()
+    assert needle_test_close(needle_position_mm(replay, default_waveform, 0.25), 0.4)
+    let relative = NeedleMotion.RelativePiezoApproximation {
+        baseline_raw: 1_000.0
+        peak_to_peak_raw: 200.0
+        normalized: 0.5
+        counts: 1_050.0
+    }
+    assert relative.source() is .RelativePiezoApproximation
+    assert relative.is_approximate() && !relative.has_mm_travel() && !relative.is_measured_mm()
+    assert needle_test_close(relative.center_mm(), 0.0)
+    assert needle_test_close(relative.amplitude_mm(), 0.0)
+    assert needle_test_close(needle_position_mm(relative, default_waveform, 0.25), 0.0)
+
+    let edge = NeedleMotion.MeasuredLvdt {
+        center_mm: 1.9
+        amplitude_mm: 0.1
+        freshness: ReadingFreshness.Live
+        raw_mean_voltage_v: 1.9
+        peak_to_peak_voltage_v: .Some(0.2)
+    }
+    assert motion_limit_proximity(edge, StrokeEnvelope.empty(), limits, 1.9) is .Approaching
+    let invalid_limits = NeedleSoftLimits { min_mm: 1.0, max_mm: 2.0 }
+    assert needle_test_close(estimate_needle_waveform_amplitude_mm(invalid_limits, default_waveform), 0.0)
+    assert needle_test_close(estimate_needle_waveform_amplitude_mm(limits, AppliedWaveform.new(WaveformFunction.Sine, 1.0, 0.1, 0.0, 0.0)), 0.5)
+}
+
+test "needle motion track stays bounded and rejects invalid timestamps and values" {
+    let zero_capacity_error: Option<NeedleMotionError> = try {
+        let _ = NeedleMotionTrack.new(0u64)?
+        Option<NeedleMotionError>.None
+    } catch {
+        err => .Some(err)
+    }
+    match zero_capacity_error {
+        .Some(error) => match error {
+            .InvalidTraceCapacity { requested, limit } => assert requested == 0u64 && limit == NEEDLE_MAX_TRACE_CAPACITY
+            _ => assert false
+        }
+        .None => assert false
+    }
+    let over_capacity_error: Option<NeedleMotionError> = try {
+        let _ = NeedleMotionTrack.new(NEEDLE_MAX_TRACE_CAPACITY + 1u64)?
+        Option<NeedleMotionError>.None
+    } catch {
+        err => .Some(err)
+    }
+    match over_capacity_error {
+        .Some(error) => match error {
+            .InvalidTraceCapacity { requested, limit } => assert requested == NEEDLE_MAX_TRACE_CAPACITY + 1u64 && limit == NEEDLE_MAX_TRACE_CAPACITY
+            _ => assert false
+        }
+        .None => assert false
+    }
+
+    let track = NeedleMotionTrack.new(3u64)?
+    assert track.capacity() == 3u64
+    assert track.is_empty() && track.latest() is .None && track.sample_at(0u64) is .None
+    let first = NeedleTraceSample {
+        timestamp_us: 1_000u64
+        source: NeedleMotionSource.ReplayMeasuredLvdt
+        value: NeedleSampleValue.MeasuredMillimeters { position_mm: 0.5 }
+        freshness: ReadingFreshness.Archived
+    }
+    track.push_sample(first)?
+    track.push_sample(NeedleTraceSample {
+        timestamp_us: 2_000u64
+        source: NeedleMotionSource.ReplayMeasuredLvdt
+        value: NeedleSampleValue.MeasuredMillimeters { position_mm: 1.0 }
+        freshness: ReadingFreshness.Archived
+    })?
+    track.push_sample(NeedleTraceSample {
+        timestamp_us: 3_000u64
+        source: NeedleMotionSource.ReplayMeasuredLvdt
+        value: NeedleSampleValue.MeasuredMillimeters { position_mm: -0.25 }
+        freshness: ReadingFreshness.Archived
+    })?
+    assert track.len() == 3u64
+    assert track.dropped_samples() == 0u64
+    track.push_sample(NeedleTraceSample {
+        timestamp_us: 4_000u64
+        source: NeedleMotionSource.ReplayMeasuredLvdt
+        value: NeedleSampleValue.MeasuredMillimeters { position_mm: 0.25 }
+        freshness: ReadingFreshness.Archived
+    })?
+    assert track.len() == 3u64
+    assert track.dropped_samples() == 1u64
+    let oldest = match track.sample_at(0u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    assert oldest.timestamp_us == 2_000u64
+    let newest = match track.latest() { .Some(value) => value, .None => fail std.NotFound {} }
+    assert newest.timestamp_us == 4_000u64
+    assert needle_test_close(track.peak_extension_mm() ?? 0.0, 1.0)
+    assert needle_test_close(track.peak_retraction_mm() ?? 0.0, -0.25)
+    assert needle_test_close(track.peak_to_peak_mm() ?? 0.0, 1.25)
+    assert track.proximity(needle_test_soft_limits()) is .Safe
+
+    let duplicate_error: Option<NeedleMotionError> = try {
+        let duplicate = NeedleTraceSample {
+            timestamp_us: 4_000u64
+            source: NeedleMotionSource.ReplayMeasuredLvdt
+            value: NeedleSampleValue.Unknown
+            freshness: ReadingFreshness.Unknown
+        }
+        track.push_sample(duplicate)?
+        Option<NeedleMotionError>.None
+    } catch {
+        err => .Some(err)
+    }
+    match duplicate_error {
+        .Some(error) => match error {
+            .DuplicateTimestamp { timestamp_us } => assert timestamp_us == 4_000u64
+            _ => assert false
+        }
+        .None => assert false
+    }
+    let regression_error: Option<NeedleMotionError> = try {
+        let regression = NeedleTraceSample {
+            timestamp_us: 3_500u64
+            source: NeedleMotionSource.ReplayMeasuredLvdt
+            value: NeedleSampleValue.Unknown
+            freshness: ReadingFreshness.Unknown
+        }
+        track.push_sample(regression)?
+        Option<NeedleMotionError>.None
+    } catch {
+        err => .Some(err)
+    }
+    match regression_error {
+        .Some(error) => match error {
+            .TimestampRegression { previous_us, timestamp_us } => assert previous_us == 4_000u64 && timestamp_us == 3_500u64
+            _ => assert false
+        }
+        .None => assert false
+    }
+    let nonfinite_error: Option<NeedleMotionError> = try {
+        let bad = NeedleTraceSample {
+            timestamp_us: 5_000u64
+            source: NeedleMotionSource.MeasuredLvdt
+            value: NeedleSampleValue.MeasuredMillimeters { position_mm: needle_test_nan() }
+            freshness: ReadingFreshness.Live
+        }
+        track.push_sample(bad)?
+        Option<NeedleMotionError>.None
+    } catch {
+        err => .Some(err)
+    }
+    match nonfinite_error {
+        .Some(error) => match error {
+            .NonFiniteSample { source } => assert source is .MeasuredLvdt
+            _ => assert false
+        }
+        .None => assert false
+    }
+    track.record_motion(5_000u64, NeedleMotion.Failed)?
+    let failed_sample = match track.latest() { .Some(value) => value, .None => fail std.NotFound {} }
+    assert failed_sample.source is .Failed
+    assert failed_sample.value is .Unknown
+    assert failed_sample.measured_mm() is .None
+    assert track.trace_snapshot().len() == 3u64
+    track.clear()
+    assert track.is_empty() && track.dropped_samples() == 0u64
+    assert track.proximity(needle_test_soft_limits()) is .Unknown
+
+    let live_track = NeedleMotionTrack.new_default()?
+    assert live_track.capacity() == NEEDLE_DEFAULT_TRACE_CAPACITY
+    let calibration = needle_test_calibration()?
+    let limits = needle_test_soft_limits()
+    let waveform = AppliedWaveform.default()
+    let observed = live_track.observe(
+        1_000u64,
+        NeedleReading.Measured { mean_voltage_v: 0.25, peak_to_peak_voltage_v: .Some(0.5), measured_unix_ms: 2_000u64 },
+        .Some(calibration),
+        limits,
+        waveform,
+        2_000u64,
+    )?
+    assert observed.measured()
+    let live_sample = match live_track.latest() { .Some(value) => value, .None => fail std.NotFound {} }
+    assert live_sample.is_calibrated_mm()
+    assert needle_test_close(live_sample.measured_mm() ?? 0.0, 0.25)
+    assert live_sample.freshness.is_live()
+}
+
+test "LVD1 payloads decode valid records and reject malformed payloads with typed errors" {
+    let records: [NeedleTestLvdtRecord] = [
+        NeedleTestLvdtRecord { host_mono_ns: 10_000_000u64, voltage_v: 0.25 },
+        NeedleTestLvdtRecord { host_mono_ns: 11_000_000u64, voltage_v: -0.5 },
+    ]
+    let payload = needle_test_lvdt_payload(2u8, records)
+    let decoded = decode_lvdt_payload(payload.view_of())?
+    assert decoded.channel == 2u8
+    assert decoded.samples.len() == 2u64
+    let first = match decoded.samples.get_cloned(0u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    let second = match decoded.samples.get_cloned(1u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    assert first.host_mono_ns == 10_000_000u64 && needle_test_close(first.voltage_v, 0.25)
+    assert second.host_mono_ns == 11_000_000u64 && needle_test_close(second.voltage_v, -0.5)
+    assert first.timestamp_us() == 10_000u64 && second.timestamp_us() == 11_000u64
+
+    let short_error: Option<NeedlePayloadError> = try {
+        let _ = decode_lvdt_payload(b"LVD1")?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert short_error == .Some(NeedlePayloadError.HeaderTooShort { kind: NeedlePayloadKind.Lvdt, actual: 4u64, minimum: NEEDLE_LVDT_HEADER_BYTES })
+
+    let bad_magic = payload.clone()
+    std.bytes.set_byte(mut bad_magic, 0u64, 0u8)
+    let magic_error: Option<NeedlePayloadError> = try {
+        let _ = decode_lvdt_payload(bad_magic.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert magic_error == .Some(NeedlePayloadError.BadHeader { kind: NeedlePayloadKind.Lvdt })
+
+    let bad_reserved = payload.clone()
+    std.bytes.set_byte(mut bad_reserved, 5u64, 1u8)
+    let reserved_error: Option<NeedlePayloadError> = try {
+        let _ = decode_lvdt_payload(bad_reserved.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert reserved_error == .Some(NeedlePayloadError.NonZeroReserved { offset: 5u64, value: 1u8 })
+
+    let truncated = payload.clone()
+    truncated.truncate(payload.len() - 1u64)
+    let truncated_error: Option<NeedlePayloadError> = try {
+        let _ = decode_lvdt_payload(truncated.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert truncated_error == .Some(NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, offset: payload.len() - 1u64 })
+
+    let extra = payload.clone()
+    extra.push_byte(0u8)
+    let extra_error: Option<NeedlePayloadError> = try {
+        let _ = decode_lvdt_payload(extra.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert extra_error == .Some(NeedlePayloadError.LengthMismatch { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, count: 2u64, required: payload.len(), actual: payload.len() + 1u64 })
+
+    let limit_payload: Vec<u8> = []
+    limit_payload.push_bytes(b"LVD1")
+    limit_payload.push_byte(1u8)
+    limit_payload.push_byte(0u8)
+    limit_payload.push_byte(0u8)
+    limit_payload.push_byte(0u8)
+    limit_payload.push_u32_le((NEEDLE_MAX_PAYLOAD_SAMPLES + 1u64).to_u32())
+    let limit_error: Option<NeedlePayloadError> = try {
+        let _ = decode_lvdt_payload(limit_payload.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert limit_error == .Some(NeedlePayloadError.CountLimitExceeded { kind: NeedlePayloadKind.Lvdt, count: NEEDLE_MAX_PAYLOAD_SAMPLES + 1u64, limit: NEEDLE_MAX_PAYLOAD_SAMPLES })
+
+    let nan_records: [NeedleTestLvdtRecord] = [
+        NeedleTestLvdtRecord { host_mono_ns: 1_000u64, voltage_v: needle_test_nan() },
+    ]
+    let nan_payload = needle_test_lvdt_payload(1u8, nan_records)
+    let nan_error: Option<NeedlePayloadError> = try {
+        let _ = decode_lvdt_payload(nan_payload.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert nan_error == .Some(NeedlePayloadError.NonFiniteVoltage { ordinal: 0u64 })
+}
+
+test "PZO1 payloads decode legacy and current layouts and reject malformed payloads" {
+    let records: [NeedleTestPiezoRecord] = [
+        NeedleTestPiezoRecord { dt_us: 0u32, raw: 1_000u16, host_dt_us: 0u32 },
+        NeedleTestPiezoRecord { dt_us: 500u32, raw: 1_100u16, host_dt_us: 500u32 },
+    ]
+    let legacy_payload = needle_test_piezo_legacy_payload(1_000_000u64, 2_000_000_000u64, records)
+    let legacy = decode_piezo_payload(legacy_payload.view_of())?
+    assert legacy.layout is .PiezoLegacy
+    assert legacy.t_start_device_us == 1_000_000u64
+    assert legacy.host_start_mono_ns == 2_000_000_000u64
+    assert legacy.samples.len() == 2u64
+    let first = match legacy.samples.get_cloned(0u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    let second = match legacy.samples.get_cloned(1u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    assert first.device_time_us == 1_000_000u64 && first.host_time_mono_ns == 2_000_000_000u64
+    assert second.device_time_us == 1_000_500u64 && second.host_time_mono_ns == 2_000_500_000u64
+    assert second.dt_us == 500u32 && second.host_dt_us == 500u32 && second.raw == 1_100u16
+
+    let current_payload = needle_test_piezo_current_payload(1_000_000u64, 2_000_000_000u64, records)
+    let current = decode_piezo_payload(current_payload.view_of())?
+    assert current.layout is .PiezoCurrent
+    assert current.t_start_device_us == 1_000_000u64
+    assert current.host_start_mono_ns == 2_000_000_000u64
+    assert current.samples.len() == 2u64
+    let current_second = match current.samples.get_cloned(1u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    assert current_second.device_time_us == 1_000_500u64
+    assert current_second.host_time_mono_ns == 2_000_500_000u64
+
+    let short_error: Option<NeedlePayloadError> = try {
+        let _ = decode_piezo_payload(b"PZO1")?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert short_error == .Some(NeedlePayloadError.HeaderTooShort { kind: NeedlePayloadKind.Piezo, actual: 4u64, minimum: NEEDLE_PIEZO_HEADER_BYTES })
+
+    let bad_magic = legacy_payload.clone()
+    std.bytes.set_byte(mut bad_magic, 0u64, 0u8)
+    let magic_error: Option<NeedlePayloadError> = try {
+        let _ = decode_piezo_payload(bad_magic.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert magic_error == .Some(NeedlePayloadError.BadHeader { kind: NeedlePayloadKind.Piezo })
+
+    let truncated = legacy_payload.clone()
+    truncated.truncate(legacy_payload.len() - 1u64)
+    let truncated_error: Option<NeedlePayloadError> = try {
+        let _ = decode_piezo_payload(truncated.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert truncated_error == .Some(NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Piezo, layout: NeedlePayloadLayout.PiezoLegacy, offset: legacy_payload.len() - 1u64 })
+
+    let extra = legacy_payload.clone()
+    extra.push_byte(0u8)
+    let extra_error: Option<NeedlePayloadError> = try {
+        let _ = decode_piezo_payload(extra.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert extra_error == .Some(NeedlePayloadError.LengthMismatch { kind: NeedlePayloadKind.Piezo, layout: NeedlePayloadLayout.PiezoLegacy, count: 2u64, required: legacy_payload.len(), actual: legacy_payload.len() + 1u64 })
+
+    let one_record: [NeedleTestPiezoRecord] = [
+        NeedleTestPiezoRecord { dt_us: 0u32, raw: 1u16, host_dt_us: 0u32 },
+    ]
+    let current_bad_pad = needle_test_piezo_current_payload(1_000_000u64, 2_000_000u64, one_record)
+    std.bytes.set_byte(mut current_bad_pad, 30u64, 1u8)
+    let pad_error: Option<NeedlePayloadError> = try {
+        let _ = decode_piezo_payload(current_bad_pad.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert pad_error == .Some(NeedlePayloadError.NonZeroPadding { kind: NeedlePayloadKind.Piezo, ordinal: 0u64, value: 1u16 })
+
+    let limit_payload: Vec<u8> = []
+    limit_payload.push_bytes(b"PZO1")
+    limit_payload.push_u32_le(70_000u32)
+    limit_payload.push_u64_le(0u64)
+    limit_payload.push_u32_le(0u32)
+    limit_payload.push_u32_le(70_000u32)
+    let limit_error: Option<NeedlePayloadError> = try {
+        let _ = decode_piezo_payload(limit_payload.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert limit_error == .Some(NeedlePayloadError.CountLimitExceeded { kind: NeedlePayloadKind.Piezo, count: 70_000u64, limit: NEEDLE_MAX_PAYLOAD_SAMPLES })
+
+    let overflow_records: [NeedleTestPiezoRecord] = [
+        NeedleTestPiezoRecord { dt_us: 1u32, raw: 1u16, host_dt_us: 0u32 },
+    ]
+    let overflow_payload = needle_test_piezo_legacy_payload(std.u64.MAX, 0u64, overflow_records)
+    let overflow_error: Option<NeedlePayloadError> = try {
+        let _ = decode_piezo_payload(overflow_payload.view_of())?
+        Option<NeedlePayloadError>.None
+    } catch {
+        err => .Some(err)
+    }
+    assert overflow_error == .Some(NeedlePayloadError.TimestampOverflow { kind: NeedlePayloadKind.Piezo, ordinal: 0u64, base_us: std.u64.MAX, delta_us: 1u64 })
+}
+
+test "MCAP decodes needle channels without disturbing event sensor messages" {
+    let records: [NeedleTestPiezoRecord] = [
+        NeedleTestPiezoRecord { dt_us: 0u32, raw: 1_000u16, host_dt_us: 0u32 },
+        NeedleTestPiezoRecord { dt_us: 500u32, raw: 1_100u16, host_dt_us: 500u32 },
+    ]
+    let piezo_payload = needle_test_piezo_legacy_payload(1_000_000u64, 2_000_000_000u64, records)
+    let piezo_bytes = needle_test_mcap_piezo(piezo_payload.clone())
+    let piezo_scan = scan_mcap(piezo_bytes.view_of())?
+    assert piezo_scan.piezo_channel_id == .Some(3u16)
+    assert piezo_scan.lvdt_channel_id is .None
+    assert piezo_scan.geometry.width == 16u32 && piezo_scan.geometry.height == 16u32
+    let piezo_chunk = match piezo_scan.chunks.get_cloned(0u64) { .Some(value) => value, .None => fail McapError.NoChunks }
+    let piezo_decoded = decode_chunk(piezo_bytes.view_of(), piezo_scan, piezo_chunk)?
+    assert piezo_decoded.message_count == 2u64
+    assert piezo_decoded.event_count == 1u64
+    assert piezo_decoded.trigger_count == 0u64
+    assert piezo_decoded.needle_messages.len() == 1u64
+    assert piezo_decoded.needle_payload_bytes == piezo_payload.len()
+    let piezo_message = match piezo_decoded.needle_messages.get_cloned(0u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    assert piezo_message.channel is .Piezo
+    assert piezo_message.channel_id == 3u16
+    assert piezo_message.sequence == 0u32
+    assert piezo_message.log_time == 2_000u64
+    assert piezo_message.payload.len() == piezo_payload.len()
+
+    let lvdt_records: [NeedleTestLvdtRecord] = [
+        NeedleTestLvdtRecord { host_mono_ns: 10_000_000u64, voltage_v: 0.25 },
+        NeedleTestLvdtRecord { host_mono_ns: 11_000_000u64, voltage_v: 0.5 },
+    ]
+    let lvdt_payload = needle_test_lvdt_payload(2u8, lvdt_records)
+    let lvdt_bytes = needle_test_mcap_lvdt(lvdt_payload.clone())
+    let lvdt_scan = scan_mcap(lvdt_bytes.view_of())?
+    assert lvdt_scan.lvdt_channel_id == .Some(4u16)
+    assert lvdt_scan.piezo_channel_id is .None
+    let lvdt_chunk = match lvdt_scan.chunks.get_cloned(0u64) { .Some(value) => value, .None => fail McapError.NoChunks }
+    let lvdt_decoded = decode_chunk(lvdt_bytes.view_of(), lvdt_scan, lvdt_chunk)?
+    assert lvdt_decoded.needle_messages.len() == 1u64
+    assert lvdt_decoded.event_count == 1u64
+    let lvdt_message = match lvdt_decoded.needle_messages.get_cloned(0u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    assert lvdt_message.channel is .Lvdt
+    assert lvdt_message.channel_id == 4u16
+    assert lvdt_message.log_time == 3_000u64
+    assert lvdt_message.payload.len() == lvdt_payload.len()
+
+    let both_bytes = needle_test_mcap_both(piezo_payload, lvdt_payload)
+    let both_scan = scan_mcap(both_bytes.view_of())?
+    assert both_scan.piezo_channel_id == .Some(3u16)
+    assert both_scan.lvdt_channel_id == .Some(4u16)
+    let both_chunk = match both_scan.chunks.get_cloned(0u64) { .Some(value) => value, .None => fail McapError.NoChunks }
+    let both_decoded = decode_chunk(both_bytes.view_of(), both_scan, both_chunk)?
+    assert both_decoded.message_count == 3u64
+    assert both_decoded.event_count == 1u64
+    assert both_decoded.needle_messages.len() == 2u64
+}
+
+test "MCAP needle mapping labels piezo approximation without fabricating millimetres" {
+    let payload = needle_test_sine_piezo_payload()
+    let bytes = needle_test_mcap_piezo(payload)
+    let limits = needle_test_soft_limits()
+    let mapping = map_needle_motion_from_mcap(
+        bytes.view_of(),
+        Option<NeedleCalibration>.None,
+        limits,
+        Option<AppliedWaveform>.None,
+        32u64,
+    )?
+    assert mapping.provenance is .RelativePiezoApproximation
+    assert mapping.label().contains("Piezo")
+    assert mapping.caveat().contains("not calibrated millimetres")
+    assert mapping.has_piezo_channel && !mapping.has_lvdt_channel
+    assert mapping.lvdt_sample_count == 0u64
+    assert mapping.piezo_sample_count == 24u64
+    assert mapping.retained_samples == 24u64
+    assert mapping.dropped_samples == 0u64
+    assert mapping.sample_count() == 24u64
+    assert mapping.has_measured_mm() == false
+    assert mapping.is_approximate()
+    assert mapping.time_base is .SensorDeviceUs
+    assert mapping.time_base.label() == "Sensor device microseconds"
+    assert mapping.center_mm is .None
+    assert mapping.amplitude_mm is .None
+    assert mapping.peak_to_peak_mm is .None
+    assert mapping.raw_voltage_min_v is .None
+    assert mapping.proximity is .Unknown
+    assert mapping.envelope.peak_to_peak_mm() is .None
+    let baseline = mapping.baseline_raw ?? 0.0
+    let peak_to_peak = mapping.peak_to_peak_raw ?? 0.0
+    assert needle_test_close_tol(baseline, 1_000.0, 2.0)
+    assert peak_to_peak > 190.0 && peak_to_peak <= 200.0
+    assert needle_test_close(mapping.relative_amplitude_raw ?? 0.0, peak_to_peak / 2.0)
+    let period_us = mapping.dominant_period_us ?? 0.0
+    let frequency_hz = mapping.dominant_frequency_hz ?? 0.0
+    assert needle_test_close_tol(period_us, 8_000.0, 1_000.0)
+    assert needle_test_close_tol(frequency_hz, 125.0, 10.0)
+    for sample in mapping.trace {
+        assert sample.source is .RelativePiezoApproximation
+        assert sample.freshness is .Archived
+        assert !sample.is_calibrated_mm()
+        assert sample.measured_mm() is .None
+        assert sample.displacement_mm_estimate() is .None
+        let normalized = sample.value.relative_normalized() ?? 2.0
+        assert normalized >= -1.0 && normalized <= 1.0
+        let counts = sample.value.relative_counts() ?? 0.0
+        assert counts >= 850.0 && counts <= 1_150.0
+    }
+
+    let bounded = map_needle_motion_from_mcap(
+        bytes.view_of(),
+        Option<NeedleCalibration>.None,
+        limits,
+        Option<AppliedWaveform>.None,
+        8u64,
+    )?
+    assert bounded.retained_samples == 8u64
+    assert bounded.sample_count() == 8u64
+    assert bounded.piezo_sample_count == 24u64
+    assert bounded.dropped_samples == 16u64
+    assert bounded.trace.len() == 8u64
+
+    let invalid_budget: Option<NeedleMotionError> = try {
+        let _ = map_needle_motion_from_mcap(
+            bytes.view_of(),
+            Option<NeedleCalibration>.None,
+            limits,
+            Option<AppliedWaveform>.None,
+            0u64,
+        )?
+        Option<NeedleMotionError>.None
+    } catch {
+        err => .Some(err)
+    }
+    match invalid_budget {
+        .Some(error) => match error {
+            .InvalidTraceCapacity { requested, limit } => assert requested == 0u64 && limit == NEEDLE_MAX_TRACE_CAPACITY
+            _ => assert false
+        }
+        .None => assert false
+    }
+}
+
+test "MCAP needle mapping prefers LVDT and distinguishes calibration states" {
+    let lvdt_records: [NeedleTestLvdtRecord] = [
+        NeedleTestLvdtRecord { host_mono_ns: 10_000_000u64, voltage_v: 0.0 },
+        NeedleTestLvdtRecord { host_mono_ns: 11_000_000u64, voltage_v: 0.5 },
+        NeedleTestLvdtRecord { host_mono_ns: 12_000_000u64, voltage_v: 1.0 },
+    ]
+    let lvdt_payload = needle_test_lvdt_payload(2u8, lvdt_records)
+    let calibration = needle_test_calibration()?
+    let limits = needle_test_soft_limits()
+    let calibrated_bytes = needle_test_mcap_lvdt(lvdt_payload.clone())
+    let calibrated = map_needle_motion_from_mcap(
+        calibrated_bytes.view_of(),
+        .Some(calibration.clone()),
+        limits,
+        Option<AppliedWaveform>.None,
+        8u64,
+    )?
+    assert calibrated.provenance is .MeasuredLvdtCalibrated
+    assert calibrated.label().contains("calibrated")
+    assert calibrated.has_measured_mm()
+    assert !calibrated.is_approximate()
+    assert calibrated.time_base is .HostMonotonicUs
+    assert calibrated.has_lvdt_channel && !calibrated.has_piezo_channel
+    assert calibrated.lvdt_sample_count == 3u64
+    assert calibrated.piezo_sample_count == 0u64
+    assert calibrated.retained_samples == 3u64
+    assert calibrated.dropped_samples == 0u64
+    assert needle_test_close(calibrated.center_mm ?? 0.0, 0.5)
+    assert needle_test_close(calibrated.amplitude_mm ?? 0.0, 0.5)
+    assert needle_test_close(calibrated.peak_to_peak_mm ?? 0.0, 1.0)
+    assert needle_test_close(calibrated.raw_voltage_min_v ?? 0.0, 0.0)
+    assert needle_test_close(calibrated.raw_voltage_max_v ?? 0.0, 1.0)
+    assert needle_test_close(calibrated.raw_voltage_peak_to_peak_v ?? 0.0, 1.0)
+    assert needle_test_close(calibrated.envelope.peak_extension_mm() ?? 0.0, 1.0)
+    assert needle_test_close(calibrated.envelope.peak_retraction_mm() ?? 0.0, 0.0)
+    assert calibrated.proximity is .Safe
+    assert calibrated.baseline_raw is .None
+    assert calibrated.peak_to_peak_raw is .None
+    let first = match calibrated.trace.get_cloned(0u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    let second = match calibrated.trace.get_cloned(1u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    let third = match calibrated.trace.get_cloned(2u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    assert first.source is .ReplayMeasuredLvdt
+    assert first.timestamp_us == 10_000u64
+    assert needle_test_close(first.measured_mm() ?? 0.0, 0.0)
+    assert needle_test_close(second.measured_mm() ?? 0.0, 0.5)
+    assert needle_test_close(third.measured_mm() ?? 0.0, 1.0)
+    assert third.value.is_calibrated_mm()
+
+    let uncalibrated_bytes = needle_test_mcap_lvdt(lvdt_payload.clone())
+    let uncalibrated = map_needle_motion_from_mcap(
+        uncalibrated_bytes.view_of(),
+        Option<NeedleCalibration>.None,
+        limits,
+        Option<AppliedWaveform>.None,
+        8u64,
+    )?
+    assert uncalibrated.provenance is .MeasuredLvdtUncalibrated
+    assert !uncalibrated.has_measured_mm()
+    assert uncalibrated.center_mm is .None
+    assert uncalibrated.amplitude_mm is .None
+    assert uncalibrated.peak_to_peak_mm is .None
+    assert uncalibrated.proximity is .Unknown
+    assert uncalibrated.envelope.peak_extension_mm() is .None
+    assert uncalibrated.caveat().contains("millimetres are unavailable")
+    assert needle_test_close(uncalibrated.raw_voltage_min_v ?? 0.0, 0.0)
+    assert needle_test_close(uncalibrated.raw_voltage_max_v ?? 0.0, 1.0)
+    let raw_sample = match uncalibrated.trace.get_cloned(0u64) { .Some(value) => value, .None => fail std.NotFound {} }
+    assert raw_sample.source is .ReplayMeasuredLvdt
+    assert raw_sample.measured_mm() is .None
+    assert raw_sample.displacement_mm_estimate() is .None
+    assert needle_test_close(raw_sample.value.lvdt_voltage_v() ?? 0.0, 0.0)
+    assert !raw_sample.is_calibrated_mm()
+
+    let invalid_calibration = NeedleCalibration.new(0.0, 1.0, 0u64, "fixture")
+    let invalid_bytes = needle_test_mcap_lvdt(lvdt_payload.clone())
+    let calibration_failure = try {
+        let _ = map_needle_motion_from_mcap(
+            invalid_bytes.view_of(),
+            .Some(invalid_calibration),
+            limits,
+            Option<AppliedWaveform>.None,
+            8u64,
+        )?
+        false
+    } catch {
+        err => match err {
+            .Calibration { source } => source is .CalibrationTimestampRequired
+            _ => false
+        }
+    }
+    assert calibration_failure
+
+    let piezo_records: [NeedleTestPiezoRecord] = [
+        NeedleTestPiezoRecord { dt_us: 0u32, raw: 1_000u16, host_dt_us: 0u32 },
+        NeedleTestPiezoRecord { dt_us: 1_000u32, raw: 1_100u16, host_dt_us: 1_000u32 },
+    ]
+    let piezo_payload = needle_test_piezo_legacy_payload(1_000_000u64, 2_000_000_000u64, piezo_records)
+    let both_bytes = needle_test_mcap_both(piezo_payload, lvdt_payload)
+    let both = map_needle_motion_from_mcap(
+        both_bytes.view_of(),
+        .Some(calibration),
+        limits,
+        Option<AppliedWaveform>.None,
+        8u64,
+    )?
+    assert both.provenance is .MeasuredLvdtCalibrated
+    assert both.has_lvdt_channel && both.has_piezo_channel
+    assert both.lvdt_sample_count == 3u64
+    assert both.piezo_sample_count == 0u64
+    assert needle_test_close(both.amplitude_mm ?? 0.0, 0.5)
+}
+
+test "MCAP needle mapping falls back to waveform estimate or unavailable and wraps payload errors" {
+    let empty_bytes = needle_test_mcap_empty()
+    let limits = needle_test_soft_limits()
+    let waveform = AppliedWaveform.default()
+    let estimate = map_needle_motion_from_mcap(
+        empty_bytes.view_of(),
+        Option<NeedleCalibration>.None,
+        limits,
+        .Some(waveform),
+        8u64,
+    )?
+    assert estimate.provenance is .AppliedWaveformEstimateOnly
+    assert estimate.label().contains("estimate")
+    assert estimate.caveat().contains("not a measurement")
+    assert !estimate.has_measured_mm()
+    assert estimate.is_approximate()
+    assert !estimate.has_lvdt_channel && !estimate.has_piezo_channel
+    assert estimate.retained_samples == 0u64
+    assert estimate.trace.len() == 0u64
+    assert needle_test_close(estimate.amplitude_mm ?? 0.0, 1.6)
+    assert needle_test_close(estimate.center_mm ?? 1.0, 0.0)
+    assert needle_test_close(estimate.peak_to_peak_mm ?? 0.0, 3.2)
+    assert estimate.proximity is .Unknown
+
+    let unavailable = map_needle_motion_from_mcap_default(
+        empty_bytes.view_of(),
+        Option<NeedleCalibration>.None,
+        limits,
+        Option<AppliedWaveform>.None,
+    )?
+    assert unavailable.provenance is .Unavailable
+    assert !unavailable.has_measured_mm()
+    assert !unavailable.is_approximate()
+    assert unavailable.trace.len() == 0u64
+    assert unavailable.center_mm is .None
+    assert unavailable.amplitude_mm is .None
+    assert unavailable.proximity is .Unknown
+
+    let records: [NeedleTestPiezoRecord] = [
+        NeedleTestPiezoRecord { dt_us: 0u32, raw: 1_000u16, host_dt_us: 0u32 },
+        NeedleTestPiezoRecord { dt_us: 500u32, raw: 1_100u16, host_dt_us: 500u32 },
+    ]
+    let good_payload = needle_test_piezo_legacy_payload(5_000_000u64, 7_000_000_000u64, records)
+    let malformed_payload = good_payload.clone()
+    malformed_payload.truncate(good_payload.len() - 1u64)
+    let malformed_bytes = needle_test_mcap_piezo(malformed_payload)
+    let payload_failure = try {
+        let _ = map_needle_motion_from_mcap(
+            malformed_bytes.view_of(),
+            Option<NeedleCalibration>.None,
+            limits,
+            Option<AppliedWaveform>.None,
+            8u64,
+        )?
+        false
+    } catch {
+        err => match err {
+            .Payload { source } => match source {
+                .Truncated { kind, layout, offset } => kind is .Piezo && layout is .PiezoLegacy && offset == good_payload.len() - 1u64
+                _ => false
+            }
+            _ => false
+        }
+    }
+    assert payload_failure
+
+    let bad_magic_bytes: Vec<u8> = []
+    let bad_magic_failure = try {
+        let _ = map_needle_motion_from_mcap(
+            bad_magic_bytes.view_of(),
+            Option<NeedleCalibration>.None,
+            limits,
+            Option<AppliedWaveform>.None,
+            8u64,
+        )?
+        false
+    } catch {
+        err => match err {
+            .Mcap { source } => match source {
+                .TooShort { actual, minimum } => actual == 0u64 && minimum == 45u64
+                _ => false
+            }
+            _ => false
+        }
+    }
+    assert bad_magic_failure
+}

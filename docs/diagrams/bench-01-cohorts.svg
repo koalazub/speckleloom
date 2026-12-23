@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-labelledby="tb1 db1">
+  <title id="tb1">Three-Cohort Benchmark Continuity</title>
+  <desc id="db1">Shows the three fixed benchmark cohorts: Cohort 1 GPUI baseline, Cohort 2 Rune before Blood, and Cohort 3 Pure Blood v0.0.19, with archived hybrid FFI evidence explicitly separated from active results.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace; }
+    </style>
+    <filter id="shadow" x="-5%" y="-6%" width="110%" height="116%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrSlate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#475569"/>
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#2563EB"/>
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="524" rx="18" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <text x="44" y="44" class="sans" font-size="11" font-weight="700" fill="#2563EB" letter-spacing="1.6">BENCHMARK COHORTS</text>
+  <text x="44" y="74" class="sans" font-size="24" font-weight="700" fill="#0F172A">Three Fixed Cohorts Across the Architecture Migration</text>
+  <text x="44" y="96" class="sans" font-size="13.5" fill="#475569">Every cohort is tracked by commit and packaging profile so performance trade-offs stay grounded in verifiable evidence.</text>
+  <line x1="44" y1="114" x2="1156" y2="114" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <g filter="url(#shadow)">
+    <rect x="44" y="142" width="336" height="238" rx="14" fill="#FFFFFF" stroke="#C2410C" stroke-width="1.6"/>
+  </g>
+  <rect x="44" y="142" width="336" height="44" rx="14" fill="#FFF7ED"/>
+  <rect x="44" y="172" width="336" height="14" fill="#FFF7ED"/>
+  <line x1="44" y1="186" x2="380" y2="186" stroke="#FED7AA" stroke-width="1"/>
+  <text x="64" y="169" class="mono" font-size="11.5" font-weight="700" fill="#9A3412">COHORT 01 · FROZEN BASELINE</text>
+  <text x="64" y="218" class="sans" font-size="19" font-weight="700" fill="#0F172A">GPUI Baseline</text>
+  <text x="64" y="241" class="mono" font-size="12" fill="#9A3412">commit 24ed3a8f</text>
+  <text x="64" y="272" class="sans" font-size="12.5" fill="#475569">Original Rust + GPUI desktop app.</text>
+  <text x="64" y="294" class="sans" font-size="12.5" fill="#475569">• 5 live desktop launch/idle trials</text>
+  <text x="64" y="314" class="sans" font-size="12.5" fill="#475569">• 1 frozen debug replay run (n=1)</text>
+  <text x="64" y="334" class="sans" font-size="12.5" fill="#64748B">• No event-preview harness (N/A)</text>
+  <rect x="64" y="348" width="236" height="20" rx="5" fill="#F1F5F9"/>
+  <text x="74" y="362" class="mono" font-size="10.5" fill="#475569">Nix bundle · 4 helpers + Rerun</text>
+
+  <line x1="380" y1="261" x2="424" y2="261" stroke="#475569" stroke-width="2.6" marker-end="url(#arrSlate)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="432" y="142" width="336" height="238" rx="14" fill="#FFFFFF" stroke="#0F766E" stroke-width="1.6"/>
+  </g>
+  <rect x="432" y="142" width="336" height="44" rx="14" fill="#F0FDFA"/>
+  <rect x="432" y="172" width="336" height="14" fill="#F0FDFA"/>
+  <line x1="432" y1="186" x2="768" y2="186" stroke="#99F6E4" stroke-width="1"/>
+  <text x="452" y="169" class="mono" font-size="11.5" font-weight="700" fill="#115E59">COHORT 02 · MEASURED</text>
+  <text x="452" y="218" class="sans" font-size="19" font-weight="700" fill="#0F172A">Rune before Blood</text>
+  <text x="452" y="241" class="mono" font-size="12" fill="#0F766E">commit 3fadaf10 · pin 8d5f857</text>
+  <text x="452" y="272" class="sans" font-size="12.5" fill="#475569">Rust + Rune rewrite before Blood.</text>
+  <text x="452" y="294" class="sans" font-size="12.5" fill="#475569">• 5 live desktop launch/idle trials</text>
+  <text x="452" y="314" class="sans" font-size="12.5" fill="#475569">• 15 verified replay runs (median)</text>
+  <text x="452" y="334" class="sans" font-size="12.5" fill="#64748B">• Separate Rune preview on pin 080b6271</text>
+  <rect x="452" y="348" width="236" height="20" rx="5" fill="#F1F5F9"/>
+  <text x="462" y="362" class="mono" font-size="10.5" fill="#475569">Nix bundle · 4 helpers + Rerun</text>
+
+  <line x1="768" y1="261" x2="812" y2="261" stroke="#2563EB" stroke-width="2.8" marker-end="url(#arrBlue)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="820" y="138" width="336" height="246" rx="14" fill="#EFF6FF" stroke="#2563EB" stroke-width="2.2"/>
+  </g>
+  <rect x="820" y="138" width="336" height="46" rx="14" fill="#2563EB"/>
+  <rect x="820" y="170" width="336" height="14" fill="#2563EB"/>
+  <text x="840" y="167" class="mono" font-size="11.5" font-weight="700" fill="#FFFFFF">COHORT 03 · CURRENT PURE BLOOD</text>
+  <text x="840" y="216" class="sans" font-size="19" font-weight="700" fill="#0F172A">Pure Blood v0.0.19</text>
+  <text x="840" y="239" class="mono" font-size="12" fill="#1D4ED8">app 0.1.0 · ui 0.1.0 @ v0.0.19</text>
+  <text x="840" y="270" class="sans" font-size="12.5" fill="#1E3A8A">Single native Blood UI + core binary.</text>
+  <text x="840" y="292" class="sans" font-size="12.5" fill="#1E3A8A">• 5 installed-bundle live trials</text>
+  <text x="840" y="312" class="sans" font-size="12.5" fill="#1E3A8A">• 15 verified pure-Blood replay runs</text>
+  <text x="840" y="332" class="sans" font-size="12.5" fill="#1E3A8A">• End-to-end CPU-histogram UI loop</text>
+  <rect x="840" y="348" width="276" height="22" rx="5" fill="#DBEAFE"/>
+  <text x="850" y="363" class="mono" font-size="10.5" font-weight="600" fill="#1D4ED8">Packaged app · 0 helpers + Rerun</text>
+
+  <rect x="44" y="410" width="1112" height="92" rx="12" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <rect x="64" y="428" width="194" height="24" rx="12" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="161" y="444" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#475569">EXCLUDED FROM ACTIVE TABLES</text>
+  <text x="274" y="444" class="sans" font-size="13.5" font-weight="700" fill="#0F172A">Superseded Hybrid FFI / Metal Cohort Archived Separately</text>
+  <text x="64" y="476" class="sans" font-size="12.5" fill="#475569">Intermediate Rust-FFI Blood evidence is quarantined under <tspan class="mono" font-size="12" font-weight="600" fill="#334155">benchmarks/evidence/superseded-hybrid/</tspan> and never mixed into active reports.</text>
+</svg>

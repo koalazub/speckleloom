@@ -23,6 +23,10 @@ struct MenuItemModel: Equatable, Sendable {
     let kind: Kind
 }
 
+struct MenuCallbacks: Sendable {
+    let callback: @convention(c) (Int32) -> Void
+}
+
 struct MenuRootModel: Equatable, Sendable {
     let title: String
     var items: [MenuItemModel]
@@ -100,6 +104,10 @@ final class NativeMenuController {
 
     private var builder: Builder?
     private var committedRouter: MenuActionRouter?
+
+    func begin(callbacks: MenuCallbacks) -> MenuStatus {
+        begin(callback: callbacks.callback)
+    }
 
     func begin(callback: @escaping @convention(c) (Int32) -> Void) -> MenuStatus {
         guard builder == nil else {

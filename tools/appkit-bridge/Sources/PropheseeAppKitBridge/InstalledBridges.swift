@@ -51,12 +51,12 @@ final class InstalledBridges {
     }
 
     func installSystemPreferencesObserver(
-        callback: @escaping @convention(c) (UInt32) -> Void
+        callbacks: SystemPreferencesCallbacks
     ) -> SystemPreferencesInstallStatus {
         guard systemPreferencesObserver == nil else {
             return .alreadyInstalled
         }
-        systemPreferencesObserver = SystemPreferencesObserver(callback: callback)
+        systemPreferencesObserver = SystemPreferencesObserver(callbacks: callbacks)
         return .installed
     }
 

@@ -12,6 +12,89 @@ pub fn focus_view_mods() -> ui.Mods {
     ui.Mods { cmd: true, shift: true }
 }
 
+pub const COMMAND_PALETTE_SHORTCUT_CHAR: u32 = 107u32
+
+priv fn wrap_setup_bench_msg(move msg: SetupBenchMsg) -> Msg {
+    Msg.SetupBench(move msg)
+}
+
+priv fn wrap_command_msg(move msg: prophesee_capture.commands.CommandMessage) -> Msg {
+    Msg.Command(move msg)
+}
+
+pub fn command_palette_search_id() -> ui.Id {
+    ui.key("capture-root")
+        .child("command-palette-scope")
+        .child("command-palette-layer")
+        .child("command-palette-panel")
+        .child("command-palette-search")
+}
+
+priv fn shell_palette(theme: ui.Theme) -> Palette {
+    if theme_is_light(theme) {
+        Palette.for_theme(PaletteTheme.Light)
+    } else {
+        Palette.for_theme(PaletteTheme.Dark)
+    }
+}
+
+pub fn cleanup_shutdown(mut s: AppState, stage: prophesee_capture.app_loop.ShutdownStage) -> prophesee_capture.app_loop.ShutdownStageOutcome {
+    match stage {
+        prophesee_capture.app_loop.ShutdownStage.FlushRecording => {
+            let runtime_active = match s.runtime.recording {
+                RecordingLifecycle.Idle { .. }
+                | RecordingLifecycle.Completed { .. }
+                | RecordingLifecycle.Failed { .. } => false
+                _ => true
+            }
+            let phase_active = match s.recording_phase {
+                RecordingPhase.Idle | RecordingPhase.Completed | RecordingPhase.Failed => false
+                _ => true
+            }
+            if runtime_active || phase_active {
+                s.show_message("Shutdown blocked: recording flush failed because no recording writer is connected; stop recording and verify the MCAP file before quitting.")
+                prophesee_capture.app_loop.ShutdownStageOutcome.Failed {
+                    fault: prophesee_capture.app_loop.ShutdownFault.RecordingFlushFailed
+                }
+            } else {
+                prophesee_capture.app_loop.ShutdownStageOutcome.Confirmed
+            }
+        }
+        prophesee_capture.app_loop.ShutdownStage.DisarmWavegen => {
+            let disarm_unconfirmed = match s.wavegen_output {
+                WavegenDisplayState.ConfirmedOff => false
+                WavegenDisplayState.Unknown => s.wavegen_state is HardwareState.Ready || s.bridge_state is HardwareState.Ready
+                WavegenDisplayState.ConfirmedOn
+                | WavegenDisplayState.DisarmPending
+                | WavegenDisplayState.Faulted => true
+            }
+            if disarm_unconfirmed {
+                s.report_wavegen_output(WavegenDisplayState.Faulted)
+                s.show_message("Shutdown blocked: Wavegen disarm failed; turn off the power amplifier and the 33521A front-panel output, verify the shaker is de-energized, then retry.")
+                prophesee_capture.app_loop.ShutdownStageOutcome.Failed {
+                    fault: prophesee_capture.app_loop.ShutdownFault.WavegenDisarmFailed
+                }
+            } else {
+                prophesee_capture.app_loop.ShutdownStageOutcome.Confirmed
+            }
+        }
+        prophesee_capture.app_loop.ShutdownStage.RestoreDisplays => match s.setup_bench.bench.display_restore {
+            DisplayRestoreState.Restorable => {
+                s.show_message("Shutdown blocked: restore bench displays failed; restore the 33521A and DSO-X 2024A front panels manually, then retry.")
+                prophesee_capture.app_loop.ShutdownStageOutcome.Failed {
+                    fault: prophesee_capture.app_loop.ShutdownFault.DisplayRestoreFailed
+                }
+            }
+            DisplayRestoreState.Unknown | DisplayRestoreState.Unavailable { .. } => {
+                prophesee_capture.app_loop.ShutdownStageOutcome.Confirmed
+            }
+        }
+        prophesee_capture.app_loop.ShutdownStage.ReapWorkers => {
+            prophesee_capture.app_loop.ShutdownStageOutcome.Confirmed
+        }
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub struct TrackpadScroll {
     pub dx: f32
@@ -307,20 +390,32 @@ priv fn bench_tab_detail(tab: BenchTab) -> str {
 priv fn draw_left_rail_body(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
     let body_style = body_style(mut v, theme, rem)
     let section_style = section_style(mut v, theme, rem)
-    v.row("rail-tabs", ui.Box { w: .Fill, h: .Hug, gap: rem * TAB_GAP_REM, align: .Center }, |mut v| {
-        nav_button(mut v, "rail-tab-source", "Source", s.bench_tab is .Source, theme, rem, .SelectBenchTab(0u64))
-        nav_button(mut v, "rail-tab-setup", "Setup", s.bench_tab is .Setup, theme, rem, .SelectBenchTab(1u64))
-        nav_button(mut v, "rail-tab-bench", "Bench", s.bench_tab is .Bench, theme, rem, .SelectBenchTab(2u64))
-    })
-    heading_text(mut v, "rail-section-title", s.bench_tab.label(), section_style)
-    v.text_box("rail-section-detail", bench_tab_detail(s.bench_tab), .Fill, .Hug, body_style)
-    v.row("source-choices", ui.Box { w: .Fill, h: .Hug, gap: rem * TAB_GAP_REM, align: .Center }, |mut v| {
-        nav_button(mut v, "source-camera", "Camera", s.selected_source == 0u64, theme, rem, .SelectSource(0u64))
-        nav_button(mut v, "source-synthetic", "Synthetic", s.selected_source == 1u64, theme, rem, .SelectSource(1u64))
-        nav_button(mut v, "source-replay", "Replay", s.selected_source == 2u64, theme, rem, .SelectSource(2u64))
-    })
-    pane_button(mut v, "open-recording", "Open Recording", theme, rem, .BridgeRequired)
-    pane_button(mut v, "connect-camera", "Connect Camera", theme, rem, .BridgeRequired)
+    if s.surface is .Capture {
+        v.row("rail-tabs", ui.Box { w: .Fill, h: .Hug, gap: rem * TAB_GAP_REM, align: .Center }, |mut v| {
+            nav_button(mut v, "rail-tab-source", "Source", s.bench_tab is .Source, theme, rem, .SelectBenchTab(0u64))
+            nav_button(mut v, "rail-tab-setup", "Setup", s.bench_tab is .Setup, theme, rem, .SelectBenchTab(1u64))
+            nav_button(mut v, "rail-tab-bench", "Bench", s.bench_tab is .Bench, theme, rem, .SelectBenchTab(2u64))
+        })
+        match s.bench_tab {
+            BenchTab.Source => {
+                heading_text(mut v, "rail-section-title", s.bench_tab.label(), section_style)
+                v.text_box("rail-section-detail", bench_tab_detail(s.bench_tab), .Fill, .Hug, body_style)
+                v.row("source-choices", ui.Box { w: .Fill, h: .Hug, gap: rem * TAB_GAP_REM, align: .Center }, |mut v| {
+                    nav_button(mut v, "source-camera", "Camera", s.selected_source == 0u64, theme, rem, .SelectSource(0u64))
+                    nav_button(mut v, "source-synthetic", "Synthetic", s.selected_source == 1u64, theme, rem, .SelectSource(1u64))
+                    nav_button(mut v, "source-replay", "Replay", s.selected_source == 2u64, theme, rem, .SelectSource(2u64))
+                })
+                pane_button(mut v, "open-recording", "Open Recording", theme, rem, Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand { command: prophesee_capture.commands.CommandId.SourceOpenRecording }))
+                pane_button(mut v, "connect-camera", "Connect Camera", theme, rem, Msg.Interactive(InteractiveMsg.Hardware(InteractiveHardwareMsg.Request(InteractiveHardwareRequest.ReconnectCamera))))
+            }
+            BenchTab.Setup => {
+                draw_setup_pane(mut v, s.setup_bench, theme, rem, true, wrap_setup_bench_msg)
+            }
+            BenchTab.Bench => {
+                draw_bench_pane(mut v, s.setup_bench, theme, rem, true, wrap_setup_bench_msg)
+            }
+        }
+    }
     heading_text(mut v, "surface-nav-title", "Surfaces", section_style)
     v.row("surface-nav-primary", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
         nav_button(mut v, "nav-capture", "Capture", s.surface is .Capture, theme, rem, .SelectSurface(.Capture))
@@ -395,8 +490,8 @@ priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32
                     disabled_button(mut v, "preview-pause", "Pause preview", theme, rem)
                     disabled_button(mut v, "preview-fit", "Fit preview", theme, rem)
                 } else {
-                    pane_button(mut v, "preview-pause", "Pause preview", theme, rem, .BridgeRequired)
-                    pane_button(mut v, "preview-fit", "Fit preview", theme, rem, .BridgeRequired)
+                    pane_button(mut v, "preview-pause", "Pause preview", theme, rem, Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand { command: prophesee_capture.commands.CommandId.PreviewPause }))
+                    pane_button(mut v, "preview-fit", "Fit preview", theme, rem, Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand { command: prophesee_capture.commands.CommandId.PreviewFit }))
                 }
             })
             v.text_box("preview-caption", "Preview, recording and Rerun remain independent operations.", .Fill, .Hug, body_style(mut v, theme, rem))
@@ -422,17 +517,18 @@ priv fn draw_right_rail_body(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, 
     v.text_box("amplifier-status", s.wavegen_output.amplifier_caption(), .Fill, .Hug, amplifier_style)
     if rail_actions_stacked(width_pts, rem) {
         v.col("recording-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-            pane_button(mut v, "record-start", "Start Recording", theme, rem, .BridgeRequired)
-            pane_button(mut v, "record-stop", "Stop Recording", theme, rem, .BridgeRequired)
+            pane_button(mut v, "record-start", "Start Recording", theme, rem, Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand { command: prophesee_capture.commands.CommandId.RecordingStart }))
+            pane_button(mut v, "record-stop", "Stop Recording", theme, rem, Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand { command: prophesee_capture.commands.CommandId.RecordingStop }))
         })
     } else {
         v.row("recording-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
-            pane_button(mut v, "record-start", "Start Recording", theme, rem, .BridgeRequired)
-            pane_button(mut v, "record-stop", "Stop Recording", theme, rem, .BridgeRequired)
+            pane_button(mut v, "record-start", "Start Recording", theme, rem, Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand { command: prophesee_capture.commands.CommandId.RecordingStart }))
+            pane_button(mut v, "record-stop", "Stop Recording", theme, rem, Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand { command: prophesee_capture.commands.CommandId.RecordingStop }))
         })
     }
-    pane_button(mut v, "reconnect-all", "Reconnect All", theme, rem, .BridgeRequired)
+    pane_button(mut v, "reconnect-all", "Reconnect All", theme, rem, Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand { command: prophesee_capture.commands.CommandId.BenchReconnectAll }))
     v.text_box("bench-note", "Stage presets before recording: displays darken, then wavegen output and sync arm only after readback passes.", .Fill, .Hug, body_style(mut v, theme, rem))
+    draw_plot_contract_summary(mut v, theme, rem)
 }
 
 priv fn draw_right_rail(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, width_pts: f32, stacked: bool) {
@@ -515,9 +611,9 @@ pub fn scroll_contained<Msg>(mut v: ui.View<Msg>, key: str, box: ui.Box, body: |
 }
 
 pub fn draw(s: AppState, mut v: ui.View<Msg>) {
-    let vp = v.vp()
-    let width: f32 = vp.w
-    let height: f32 = vp.h
+    let vp = prophesee_capture.platform.viewport_snapshot(v)
+    let width: f32 = vp.width_pts
+    let height: f32 = vp.height_pts
     let rem: f32 = rem_size_for_width(width)
     let decision: ShellLayoutDecision = if s.focus_view {
         resolve_focus_layout(width, height)
@@ -531,6 +627,8 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
             v.key(.Char { ch: 116u32 }, ui.Mods { cmd: true }, .ToggleTheme)
             v.key(.Char { ch: DISARM_SHORTCUT_CHAR }, disarm_mods(), .DisarmShaker)
             v.key(.Char { ch: FOCUS_VIEW_SHORTCUT_CHAR }, focus_view_mods(), .ToggleFocusView)
+            v.key(.Char { ch: COMMAND_PALETTE_SHORTCUT_CHAR }, ui.Mods { cmd: true }, Msg.Command(prophesee_capture.commands.CommandMessage.TogglePalette))
+            v.key(.Char { ch: COMMAND_PALETTE_SHORTCUT_CHAR }, ui.Mods { ctrl: true }, Msg.Command(prophesee_capture.commands.CommandMessage.TogglePalette))
             if s.focus_view {
                 draw_focus_bar(mut v, s, theme, rem)
             } else {
@@ -538,6 +636,23 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
             }
             draw_body(mut v, s, theme, rem, decision)
         })
+        if s.commands.overlay is prophesee_capture.commands.CommandOverlay.Palette {
+            let palette = shell_palette(theme)
+            let context = s.command_context()
+            let commands_state = s.commands.clone()
+            v.scope("command-palette-scope", wrap_command_msg, |mut cv| {
+                prophesee_capture.commands.draw_command_palette(mut cv, commands_state, context, palette, rem)
+            })
+        } else if s.commands.overlay is prophesee_capture.commands.CommandOverlay.ShortcutMenu {
+            let palette = shell_palette(theme)
+            let context = s.command_context()
+            let settings = s.settings.clone()
+            let shortcuts = s.shortcuts.clone()
+            let commands_state = s.commands.clone()
+            v.scope("shortcut-menu-scope", wrap_command_msg, |mut cv| {
+                prophesee_capture.commands.draw_shortcut_menu(mut cv, commands_state, settings, shortcuts, context, palette, rem)
+            })
+        }
         if s.show_notice {
             v.col("notice-layer", ui.Box {
                 w: .Fill
@@ -577,11 +692,15 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
 
 pub fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let was_notice_open: bool = s.show_notice
+    let was_palette_open: bool = s.commands.overlay is prophesee_capture.commands.CommandOverlay.Palette
     s.on(move msg)
+    let palette_open: bool = s.commands.overlay is prophesee_capture.commands.CommandOverlay.Palette
     if !was_notice_open && s.show_notice {
         cmds.focus(notice_dismiss_id())
     } else if was_notice_open && !s.show_notice {
         cmds.focus(disarm_shaker_id(s.focus_view))
+    } else if !was_palette_open && palette_open {
+        cmds.focus(command_palette_search_id())
     }
     move cmds
 }
@@ -596,11 +715,15 @@ pub fn main() -> u8 {
     } {
         let args: Vec<str> = std.os.args()
         match parse_cli(args.view_of()) {
-            .App => ui.run("Prophesee Capture", 1100.0, 800.0, AppState {}, draw, on)
+            .App => prophesee_capture.app_loop.run_app("Prophesee Capture", 1100.0, 800.0, AppState {}, Msg.RequestQuit, Msg.RequestClose, draw, on, cleanup_shutdown)
             .BenchReplay { input, output, seek_samples } => run_bench_replay(input, output, seek_samples)
+            .BenchReplaySeries { input, output_dir, runs, seek_samples } => run_replay_bench_series(input, output_dir, runs, seek_samples)
             .BenchEventRender { output_json, screenshot_png, frames } => run_bench_event_render(output_json, screenshot_png, frames)
+            .BenchmarkReport { reference, output_json, output_svg } => run_benchmark_report(reference, output_json, output_svg)
+            .BenchmarkPoster { reference, output_png } => run_benchmark_poster(reference, output_png)
+            .NeedleApproximation { input, output } => run_needle_approximation(input, output)
             .InvalidUsage => {
-                std.sys.Stdio.eprintln("usage: prophesee_capture [--headless-render <png> --frames <n>] | --bench-replay <input.mcap> <output.json> [seek_samples] | --bench-event-render <output.json> <screenshot.png> [frames]")
+                std.sys.Stdio.eprintln("usage: prophesee_capture [--headless-render <png> --frames <n>] | --bench-replay <input.mcap> <output.json> [seek_samples] | --bench-replay-series <input.mcap> <output_dir> [runs] [seek_samples] | --bench-event-render <output.json> <screenshot.png> [frames] | --benchmark-report <evidence> <output.json> <output.svg> | --benchmark-poster <evidence> <output.png> | --needle-approximation <input.mcap> <output.json>")
                 2u8
             }
         }

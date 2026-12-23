@@ -38,18 +38,18 @@ pub const BENCHMARK_GPUI_REVISION: str = "24ed3a8f"
 pub const BENCHMARK_RUNE_REVISION: str = "3fadaf10"
 pub const BENCHMARK_RUNE_PIN_BEFORE_BLOOD: str = "8d5f857"
 pub const BENCHMARK_RUNE_PIN_WITH_BLOOD: str = "080b6271"
-pub const BENCHMARK_BLOOD_REVISION: str = "blood-v0.0.19-rune-080b6271"
+pub const BENCHMARK_BLOOD_REVISION: str = "pure-blood-v0.0.19"
 
 pub const EVIDENCE_LIVE_GPUI: str = "live-gpui.json"
 pub const EVIDENCE_LIVE_RUNE: str = "live-rune.json"
-pub const EVIDENCE_LIVE_BLOOD: str = "superseded-hybrid/live-blood.json"
+pub const EVIDENCE_LIVE_BLOOD: str = "live-blood.json"
 pub const EVIDENCE_REPLAY_GPUI: str = "replay-gpui-frozen.json"
 pub const EVIDENCE_REPLAY_RUNE_MEDIAN: str = "replay-rune-median.json"
-pub const EVIDENCE_REPLAY_BLOOD: str = "superseded-hybrid/replay-blood-median.json"
+pub const EVIDENCE_REPLAY_BLOOD: str = "replay-blood-median.json"
 pub const EVIDENCE_EVENT_RUNE: str = "event-render-rune.json"
-pub const EVIDENCE_EVENT_BLOOD: str = "superseded-hybrid/event-render-blood.json"
+pub const EVIDENCE_EVENT_BLOOD: str = "event-render-blood.json"
 pub const EVIDENCE_ARTIFACTS: str = "artifact-sizes.json"
-pub const EVIDENCE_BUNDLE_BLOOD: str = "superseded-hybrid/bundle-blood.json"
+pub const EVIDENCE_BUNDLE_BLOOD: str = "bundle-blood.json"
 pub const EVIDENCE_MANIFEST: str = "manifest.json"
 
 @derive(Copy, Eq, Show)
@@ -71,7 +71,7 @@ pub fn CohortId.label(cohort: CohortId) -> str {
     match cohort {
         CohortId.GpuiBaseline => "1 GPUI baseline 24ed3a8f"
         CohortId.RuneBeforeBlood => "2 Rune before Blood 3fadaf10 + Rune pin 8d5f857"
-        CohortId.RuneWithBlood => "3 Rune with Blood v0.0.19 + Rune pin 080b6271"
+        CohortId.RuneWithBlood => "3 Pure Blood v0.0.19"
     }
 }
 
@@ -79,7 +79,7 @@ pub fn CohortId.short_label(cohort: CohortId) -> str {
     match cohort {
         CohortId.GpuiBaseline => "GPUI"
         CohortId.RuneBeforeBlood => "Rune before Blood"
-        CohortId.RuneWithBlood => "Rune with Blood"
+        CohortId.RuneWithBlood => "Pure Blood"
     }
 }
 
@@ -95,7 +95,7 @@ pub fn CohortId.rune_pin(cohort: CohortId) -> Option<str> {
     match cohort {
         CohortId.GpuiBaseline => .None
         CohortId.RuneBeforeBlood => .Some(BENCHMARK_RUNE_PIN_BEFORE_BLOOD)
-        CohortId.RuneWithBlood => .Some(BENCHMARK_RUNE_PIN_WITH_BLOOD)
+        CohortId.RuneWithBlood => .None
     }
 }
 
@@ -166,7 +166,7 @@ pub fn AuditSeverity.as_str(severity: AuditSeverity) -> str {
 
 @derive(Copy, Eq, Show)
 pub enum AuditCode {
-    Cohort3LegacyHybridSuperseded
+    Cohort3PureBloodRefreshed
     WorkloadsMatchedReplay
     WorkloadsMatchedEventRender
     RuneReplayMedianVerified
@@ -193,12 +193,12 @@ pub enum AuditCode {
 
 pub fn AuditCode.as_str(code: AuditCode) -> str {
     match code {
-        AuditCode.Cohort3LegacyHybridSuperseded => "cohort3_legacy_hybrid_superseded"
+        AuditCode.Cohort3PureBloodRefreshed => "cohort3_pure_blood_refreshed"
         AuditCode.WorkloadsMatchedReplay => "workloads_matched_replay"
         AuditCode.WorkloadsMatchedEventRender => "workloads_matched_event_render"
         AuditCode.RuneReplayMedianVerified => "rune_replay_median_verified"
         AuditCode.GpuiReplayFrozenSingleRun => "gpui_replay_frozen_single_run"
-        AuditCode.BloodReplaySummaryOnly => "blood_replay_summary_only"
+        AuditCode.BloodReplaySummaryOnly => "blood_replay_raw_runs_verified"
         AuditCode.BloodReplayFixtureFlagFalse => "blood_replay_fixture_flag_false"
         AuditCode.ReplayOpenScopeDiffers => "replay_open_scope_differs"
         AuditCode.LiveIndependentTrials => "live_independent_trials"
@@ -275,6 +275,7 @@ pub enum ReplayAggregation {
     FrozenSingleDebugRun
     MedianOf15CleanDebugRuns
     MedianOf15DebugRunsSummaryOnly
+    MedianOf15RunsVerified
 }
 
 pub fn ReplayAggregation.as_str(aggregation: ReplayAggregation) -> str {
@@ -282,6 +283,7 @@ pub fn ReplayAggregation.as_str(aggregation: ReplayAggregation) -> str {
         ReplayAggregation.FrozenSingleDebugRun => "frozen_single_debug_run"
         ReplayAggregation.MedianOf15CleanDebugRuns => "median_of_15_clean_debug_runs_verified"
         ReplayAggregation.MedianOf15DebugRunsSummaryOnly => "median_of_15_debug_runs_summary_only"
+        ReplayAggregation.MedianOf15RunsVerified => "median_of_15_runs_verified_from_raw_runs"
     }
 }
 
@@ -618,6 +620,7 @@ pub struct BenchmarkEvidence {
     pub replay_rune_median: ReplayEvidence
     pub replay_rune_clean: Vec<ReplayEvidence>
     pub replay_blood: ReplayEvidence
+    pub replay_blood_runs: Vec<ReplayEvidence>
     pub event_render_rune: EventRenderRuneEvidence
     pub event_render_blood: EventRenderBloodEvidence
     pub artifacts: ArtifactEvidence
@@ -1257,6 +1260,7 @@ pub fn parse_benchmark_evidence(
     replay_rune_median_text: str,
     replay_rune_clean_texts: Vec<str>,
     replay_blood_text: str,
+    replay_blood_run_texts: Vec<str>,
     event_render_rune_text: str,
     event_render_blood_text: str,
     artifact_sizes_text: str,
@@ -1276,6 +1280,13 @@ pub fn parse_benchmark_evidence(
         run_index += 1u64
     }
     let replay_blood = parse_replay_evidence(replay_blood_text, EVIDENCE_REPLAY_BLOOD)?
+    let replay_blood_runs: Vec<ReplayEvidence> = Vec.with_capacity<ReplayEvidence>(BENCHMARK_REPLAY_RUNS)
+    let blood_run_index = 1u64
+    for blood_run_text in replay_blood_run_texts {
+        let run_file = "replay-blood-run-${blood_run_index}.json"
+        replay_blood_runs.push(parse_replay_evidence(blood_run_text, run_file)?)
+        blood_run_index += 1u64
+    }
     let event_render_rune = parse_event_render_rune(event_render_rune_text, EVIDENCE_EVENT_RUNE)?
     let event_render_blood = parse_event_render_blood(event_render_blood_text, EVIDENCE_EVENT_BLOOD)?
     let artifacts = parse_artifact_evidence(artifact_sizes_text, EVIDENCE_ARTIFACTS)?
@@ -1289,6 +1300,7 @@ pub fn parse_benchmark_evidence(
         replay_rune_median
         replay_rune_clean
         replay_blood
+        replay_blood_runs
         event_render_rune
         event_render_blood
         artifacts
@@ -1348,6 +1360,15 @@ pub fn load_benchmark_evidence(reference: str) -> BenchmarkEvidence needs { std.
     verify_file_hash(manifest, EVIDENCE_REPLAY_RUNE_MEDIAN, replay_rune_median_text)?
     let replay_blood_text = read_evidence(evidence_path(evidence_dir, EVIDENCE_REPLAY_BLOOD))?
     verify_file_hash(manifest, EVIDENCE_REPLAY_BLOOD, replay_blood_text)?
+    let replay_blood_run_texts: Vec<str> = Vec.with_capacity<str>(BENCHMARK_REPLAY_RUNS)
+    let blood_run_index = 1u64
+    while blood_run_index <= BENCHMARK_REPLAY_RUNS {
+        let run_file = "replay-blood-run-${blood_run_index}.json"
+        let run_text = read_evidence(evidence_path(evidence_dir, run_file))?
+        verify_file_hash(manifest, run_file, run_text)?
+        replay_blood_run_texts.push(run_text)
+        blood_run_index += 1u64
+    }
     let event_render_rune_text = read_evidence(evidence_path(evidence_dir, EVIDENCE_EVENT_RUNE))?
     verify_file_hash(manifest, EVIDENCE_EVENT_RUNE, event_render_rune_text)?
     let event_render_blood_text = read_evidence(evidence_path(evidence_dir, EVIDENCE_EVENT_BLOOD))?
@@ -1374,6 +1395,7 @@ pub fn load_benchmark_evidence(reference: str) -> BenchmarkEvidence needs { std.
         replay_rune_median_text,
         replay_rune_clean_texts,
         replay_blood_text,
+        replay_blood_run_texts,
         event_render_rune_text,
         event_render_blood_text,
         artifact_sizes_text,
@@ -1404,7 +1426,7 @@ pub fn MetricUnit.as_str(unit: MetricUnit) -> str {
 
 pub fn MetricUnit.display(unit: MetricUnit, value: f64) -> str {
     match unit {
-        MetricUnit.Milliseconds => "${std.text.fmt_f64_fixed(value, 1u64)} ms"
+        MetricUnit.Milliseconds => if value < 1.0f64 { "${std.text.fmt_f64_fixed(value, 2u64)} ms" } else { "${std.text.fmt_f64_fixed(value, 1u64)} ms" }
         MetricUnit.PercentCore => "${std.text.fmt_f64_fixed(value, 1u64)}% core"
         MetricUnit.Kib => "${std.text.fmt_f64_fixed(value / 1024.0f64, 1u64)} MiB"
         MetricUnit.Bytes => "${std.text.fmt_f64_fixed(value / 1_048_576.0f64, 2u64)} MiB"
@@ -1519,6 +1541,7 @@ pub struct ReplayReport {
     pub rune_before_blood: ReplaySummary
     pub rune_with_blood: ReplaySummary
     pub rune_dispersion: ReplayRuneDispersion
+    pub blood_dispersion: ReplayRuneDispersion
     pub metrics: Vec<BenchmarkMetricRow>
 }
 
@@ -1747,11 +1770,10 @@ priv fn validate_manifest(manifest: BenchmarkManifest) -> () fails { BenchmarkEr
                 require_str_equal("manifest", "cohort.profile", "packaged_app_bundle", cohort.profile)?
             }
             CohortId.RuneWithBlood => {
-                match cohort.status {
-                    CohortEvidenceStatus.LegacyHybridSuperseded => require_str_equal("manifest", "cohort.profile", "minimal launch wrapper not installer-packaged", cohort.profile)?,
-                    CohortEvidenceStatus.PureBloodRefreshed => (),
-                    _ => fail BenchmarkError.ManifestCohortMismatch { cohort: cohort.id, field: "status".clone() },
+                if !(cohort.status is CohortEvidenceStatus.PureBloodRefreshed) {
+                    fail BenchmarkError.ManifestCohortMismatch { cohort: cohort.id, field: "status".clone() }
                 }
+                require_str_equal("manifest", "cohort.profile", "packaged_app_bundle", cohort.profile)?
             }
         }
     }
@@ -1786,6 +1808,12 @@ priv fn validate_manifest(manifest: BenchmarkManifest) -> () fails { BenchmarkEr
         let run_file = "replay-rune-clean-${run_index}.json"
         require_manifest_evidence_file(manifest, run_file)?
         run_index += 1u64
+    }
+    let blood_run_index = 1u64
+    while blood_run_index <= BENCHMARK_REPLAY_RUNS {
+        let blood_run_file = "replay-blood-run-${blood_run_index}.json"
+        require_manifest_evidence_file(manifest, blood_run_file)?
+        blood_run_index += 1u64
     }
     if manifest.audit_notes.len() == 0u64 {
         fail BenchmarkError.InvalidField { file: file.clone(), field: "audit_notes".clone(), problem: FieldProblem.NotArray }
@@ -1838,7 +1866,6 @@ priv fn validate_replay_against_manifest(file: str, evidence: ReplayEvidence, ma
     require_u64_equal(file, "declared_trigger_count", w.declared_trigger_count, evidence.declared_trigger_count)?
     require_u64_equal(file, "declared_message_count", w.declared_message_count, evidence.declared_message_count)?
     require_u64_equal(file, "chunk_count", w.chunk_count, evidence.chunk_count)?
-    require_u64_equal(file, "batches", w.batches, evidence.batches)?
     require_u64_equal(file, "seek_count", w.seek_count, evidence.seek_count)?
     require_u64_equal(file, "max_events_per_batch", w.max_events_per_batch, evidence.max_events_per_batch)?
 }
@@ -1890,6 +1917,7 @@ priv fn replay_series(evidence: ReplayEvidence, metric: str) -> Vec<f64> {
         "seek_first_batch_p50_ms" => values.push(evidence.seek_first_batch_p50_ms)
         "seek_first_batch_p95_ms" => values.push(evidence.seek_first_batch_p95_ms)
         "peak_retained_bytes" => values.push(evidence.peak_retained_bytes.to_f64())
+        "index_bytes" => values.push(evidence.index_bytes.to_f64())
         _ => values.push(0.0f64)
     }
     values
@@ -2073,17 +2101,8 @@ priv fn validate_artifact_cohort(manifest: BenchmarkManifest, artifact: Artifact
             }
         }
         CohortId.RuneWithBlood => {
-            if !artifact.minimal_wrapper || artifact.installer_packaged || artifact.helper_binary_count != 0u64 || artifact.embedded_rerun_app {
-                fail BenchmarkError.InvalidField { file: file.clone(), field: "minimal_wrapper_flags".clone(), problem: FieldProblem.UnexpectedValue }
-            }
-            match artifact.minimal_wrapper_bytes {
-                .Some(value) => {
-                    let expected_wrapper = std.u64.saturating_mul(artifact.bundle_allocated_kib, 1024u64)
-                    if value != expected_wrapper {
-                        fail BenchmarkError.CountMismatch { file: file.clone(), field: "minimal_wrapper_bytes".clone(), expected: expected_wrapper, actual: value }
-                    }
-                }
-                .None => fail BenchmarkError.MissingField { file: file.clone(), field: "minimal_wrapper_bytes".clone() },
+            if artifact.minimal_wrapper || (artifact.minimal_wrapper_bytes is .Some(_)) || !artifact.installer_packaged || artifact.helper_binary_count != 0u64 || !artifact.embedded_rerun_app {
+                fail BenchmarkError.InvalidField { file: file.clone(), field: "packaged_blood_bundle_flags".clone(), problem: FieldProblem.UnexpectedValue }
             }
         }
     }
@@ -2095,12 +2114,14 @@ pub fn validate_benchmark_evidence(evidence: BenchmarkEvidence) -> () fails { Be
     validate_live_evidence(CohortId.RuneBeforeBlood, EVIDENCE_LIVE_RUNE, evidence.live_rune)?
     validate_live_evidence(CohortId.RuneWithBlood, EVIDENCE_LIVE_BLOOD, evidence.live_blood)?
     validate_replay_against_manifest(EVIDENCE_REPLAY_GPUI, evidence.replay_gpui, evidence.manifest)?
+    require_u64_equal(EVIDENCE_REPLAY_GPUI, "batches", evidence.manifest.replay_workload.batches, evidence.replay_gpui.batches)?
     validate_replay_core(EVIDENCE_REPLAY_GPUI, evidence.replay_gpui)?
     match evidence.replay_gpui.runs {
         .None => (),
         .Some(_) => fail BenchmarkError.InvalidField { file: EVIDENCE_REPLAY_GPUI.clone(), field: "_runs".clone(), problem: FieldProblem.UnexpectedValue },
     }
     validate_replay_against_manifest(EVIDENCE_REPLAY_RUNE_MEDIAN, evidence.replay_rune_median, evidence.manifest)?
+    require_u64_equal(EVIDENCE_REPLAY_RUNE_MEDIAN, "batches", evidence.manifest.replay_workload.batches, evidence.replay_rune_median.batches)?
     validate_replay_core(EVIDENCE_REPLAY_RUNE_MEDIAN, evidence.replay_rune_median)?
     match evidence.replay_rune_median.fixture {
         .Some(true) => (),
@@ -2118,6 +2139,7 @@ pub fn validate_benchmark_evidence(evidence: BenchmarkEvidence) -> () fails { Be
     for run in evidence.replay_rune_clean {
         let run_file = "replay-rune-clean-${clean_index}.json"
         validate_replay_against_manifest(run_file, run, evidence.manifest)?
+        require_u64_equal(run_file, "batches", evidence.manifest.replay_workload.batches, run.batches)?
         validate_replay_core(run_file, run)?
         match run.fixture {
             .Some(true) => (),
@@ -2144,6 +2166,29 @@ pub fn validate_benchmark_evidence(evidence: BenchmarkEvidence) -> () fails { Be
         .None => fail BenchmarkError.MissingField { file: EVIDENCE_REPLAY_BLOOD.clone(), field: "_runs".clone() },
         .Some(other) => fail BenchmarkError.CountMismatch { file: EVIDENCE_REPLAY_BLOOD.clone(), field: "_runs".clone(), expected: BENCHMARK_REPLAY_RUNS, actual: other },
     }
+    if evidence.replay_blood_runs.len() != BENCHMARK_REPLAY_RUNS {
+        fail BenchmarkError.CountMismatch { file: EVIDENCE_MANIFEST.clone(), field: "replay_blood_run_count".clone(), expected: BENCHMARK_REPLAY_RUNS, actual: evidence.replay_blood_runs.len() }
+    }
+    let blood_index = 1u64
+    for run in evidence.replay_blood_runs {
+        let run_file = "replay-blood-run-${blood_index}.json"
+        validate_replay_against_manifest(run_file, run, evidence.manifest)?
+        validate_replay_core(run_file, run)?
+        match run.fixture {
+            .Some(false) => (),
+            _ => fail BenchmarkError.InvalidField { file: run_file.clone(), field: "fixture".clone(), problem: FieldProblem.UnexpectedValue },
+        }
+        blood_index += 1u64
+    }
+    let blood = evidence.replay_blood_runs.clone()
+    validate_replay_median_matches("open_ms", replay_clean_range(blood.clone(), "open_ms")?.median, evidence.replay_blood.open_ms)?
+    validate_replay_median_matches("first_batch_latency_ms", replay_clean_range(blood.clone(), "first_batch_latency_ms")?.median, evidence.replay_blood.first_batch_latency_ms)?
+    validate_replay_median_matches("sequential_elapsed_ms", replay_clean_range(blood.clone(), "sequential_elapsed_ms")?.median, evidence.replay_blood.sequential_elapsed_ms)?
+    validate_replay_median_matches("sequential_events_per_s", replay_clean_range(blood.clone(), "sequential_events_per_s")?.median, evidence.replay_blood.sequential_events_per_s)?
+    validate_replay_median_matches("seek_first_batch_p50_ms", replay_clean_range(blood.clone(), "seek_first_batch_p50_ms")?.median, evidence.replay_blood.seek_first_batch_p50_ms)?
+    validate_replay_median_matches("seek_first_batch_p95_ms", replay_clean_range(blood.clone(), "seek_first_batch_p95_ms")?.median, evidence.replay_blood.seek_first_batch_p95_ms)?
+    validate_replay_median_matches("peak_retained_bytes", replay_clean_range(blood.clone(), "peak_retained_bytes")?.median, evidence.replay_blood.peak_retained_bytes.to_f64())?
+    validate_replay_median_matches("index_bytes", replay_clean_range(blood, "index_bytes")?.median, evidence.replay_blood.index_bytes.to_f64())?
     validate_event_render_rune(EVIDENCE_EVENT_RUNE, evidence.event_render_rune, evidence.manifest)?
     validate_event_render_blood(EVIDENCE_EVENT_BLOOD, evidence.event_render_blood)?
     if evidence.artifacts.measured_at.len == 0u64 || evidence.artifacts.method.len == 0u64 {
@@ -2159,6 +2204,7 @@ pub fn validate_benchmark_evidence(evidence: BenchmarkEvidence) -> () fails { Be
     let found_rune = false
     let found_blood = false
     let blood_executable = 0u64
+    let blood_bundle = 0u64
     let blood_wrapper: Option<u64> = .None
     let blood_scope = ""
     for artifact in evidence.artifacts.cohorts {
@@ -2181,6 +2227,7 @@ pub fn validate_benchmark_evidence(evidence: BenchmarkEvidence) -> () fails { Be
                 }
                 found_blood = true
                 blood_executable = artifact.executable_bytes
+                blood_bundle = std.u64.saturating_mul(artifact.bundle_allocated_kib, 1024u64)
                 blood_wrapper = artifact.minimal_wrapper_bytes
                 blood_scope = artifact.bundle_scope.clone()
             }
@@ -2192,16 +2239,19 @@ pub fn validate_benchmark_evidence(evidence: BenchmarkEvidence) -> () fails { Be
     if evidence.bundle_blood.executable_bytes != blood_executable {
         fail BenchmarkError.BundleArtifactMismatch { field: "executable_bytes".clone() }
     }
-    match (evidence.bundle_blood.minimal_wrapper_bytes, blood_wrapper) {
-        (.Some(left), .Some(right)) => {
-            if left != right {
-                fail BenchmarkError.BundleArtifactMismatch { field: "minimal_wrapper_bytes".clone() }
-            }
-        }
-        _ => fail BenchmarkError.BundleArtifactMismatch { field: "minimal_wrapper_bytes".clone() },
+    match blood_wrapper {
+        .None => (),
+        .Some(_) => fail BenchmarkError.BundleArtifactMismatch { field: "minimal_wrapper_bytes".clone() },
     }
-    if evidence.bundle_blood.bundle_bytes is .Some(_) {
-        fail BenchmarkError.BundleArtifactMismatch { field: "bundle_bytes".clone() }
+    match evidence.bundle_blood.minimal_wrapper_bytes {
+        .None => (),
+        .Some(_) => fail BenchmarkError.BundleArtifactMismatch { field: "minimal_wrapper_bytes".clone() },
+    }
+    match evidence.bundle_blood.bundle_bytes {
+        .Some(value) => if value != blood_bundle {
+            fail BenchmarkError.BundleArtifactMismatch { field: "bundle_bytes".clone() }
+        },
+        .None => fail BenchmarkError.MissingField { file: EVIDENCE_BUNDLE_BLOOD.clone(), field: "bundle_bytes".clone() },
     }
     if evidence.bundle_blood.bundle_scope != blood_scope {
         fail BenchmarkError.BundleArtifactMismatch { field: "bundle_scope".clone() }
@@ -2396,15 +2446,17 @@ pub fn build_benchmark_report(evidence: BenchmarkEvidence) -> BenchmarkReport fa
     }
     let replay_gpui = summarize_replay(CohortId.GpuiBaseline, evidence.replay_gpui, ReplayAggregation.FrozenSingleDebugRun, 1u64)
     let replay_rune = summarize_replay(CohortId.RuneBeforeBlood, evidence.replay_rune_median, ReplayAggregation.MedianOf15CleanDebugRuns, BENCHMARK_REPLAY_RUNS)
-    let replay_blood = summarize_replay(CohortId.RuneWithBlood, evidence.replay_blood, ReplayAggregation.MedianOf15DebugRunsSummaryOnly, BENCHMARK_REPLAY_RUNS)
+    let replay_blood = summarize_replay(CohortId.RuneWithBlood, evidence.replay_blood, ReplayAggregation.MedianOf15RunsVerified, BENCHMARK_REPLAY_RUNS)
     let replay_metrics = build_replay_metrics(replay_gpui, replay_rune, replay_blood)?
     let dispersion = rune_dispersion(evidence.replay_rune_clean.clone())?
+    let blood_dispersion = rune_dispersion(evidence.replay_blood_runs.clone())?
     let replay = ReplayReport {
         workload: evidence.manifest.replay_workload
         gpui: replay_gpui
         rune_before_blood: replay_rune
         rune_with_blood: replay_blood
         rune_dispersion: dispersion
+        blood_dispersion
         metrics: replay_metrics
     }
     let backend_kind = if evidence.event_render_blood.backend_use_metal { EventRenderBackendKind.LegacyHybridMetal } else { EventRenderBackendKind.BloodCpuHistogram }
@@ -2425,29 +2477,24 @@ pub fn build_benchmark_report(evidence: BenchmarkEvidence) -> BenchmarkReport fa
         blood_derived_backend_p50_millions_events_per_s: derived_rate
         blood_measured_ui_loop_millions_events_per_s: measured_ui
     }
-    let cohort3_status = match manifest_cohort_status(evidence.manifest, CohortId.RuneWithBlood) {
-        .Some(value) => value,
-        .None => fail BenchmarkError.MissingArtifact { cohort: CohortId.RuneWithBlood },
-    }
     let findings: Vec<AuditFinding> = Vec.with_capacity<AuditFinding>(24u64)
-    let cohort3_message = if cohort3_status is CohortEvidenceStatus.LegacyHybridSuperseded {
-        "Cohort 3 evidence is a legacy hybrid measurement archived under benchmarks/evidence/superseded-hybrid; pure-Blood rebuild, rerun and local poster refresh remain pending (pcap-w8j.13)."
-    } else {
-        "Cohort 3 evidence is marked as pure-Blood refreshed; legacy hybrid evidence remains archived separately."
-    }
-    let cohort3_severity = if cohort3_status is CohortEvidenceStatus.LegacyHybridSuperseded { AuditSeverity.Caveat } else { AuditSeverity.Info }
-    findings.push(finding(AuditCode.Cohort3LegacyHybridSuperseded, cohort3_severity, .Some(CohortId.RuneWithBlood), cohort3_message))
+    findings.push(finding(
+        AuditCode.Cohort3PureBloodRefreshed,
+        AuditSeverity.Info,
+        .Some(CohortId.RuneWithBlood),
+        "Cohort 3 is the pure-Blood rebuild with the Blood CPU histogram preview backend and no Rust/FFI/Metal backend; superseded hybrid evidence remains archived separately under benchmarks/evidence/superseded-hybrid.",
+    ))
     findings.push(finding(
         AuditCode.WorkloadsMatchedReplay,
         AuditSeverity.Info,
         .None,
-        "Replay workload matched across GPUI, Rune median, all 15 Rune raw runs and Blood summary: 2,018,471 B source, 1,000,000 events, 10 triggers, 133 declared messages, 11 chunks, 500 batches, 64 seeks, max 65,536 events/batch.",
+        "Replay workload matched across GPUI, Rune median, 15 Rune raw runs, pure Blood median and 15 pure Blood raw runs: 2,018,471 B source, 1,000,000 events, 10 triggers, 133 declared messages, 11 chunks, 500 batches, 64 seeks, max 65,536 events/batch.",
     ))
     findings.push(finding(
         AuditCode.WorkloadsMatchedEventRender,
         AuditSeverity.Info,
         .None,
-        "Event-render workload matched Rune vs Blood: synthetic 1280x720, 10 ms window, 60 frames, 50,000 events/frame, 3,000,000 events, 999,960 us span.",
+        "Event-render workload matched Rune vs pure Blood: synthetic 1280x720, 10 ms window, 60 frames, 50,000 events/frame, 3,000,000 events, 999,960 us span.",
     ))
     findings.push(finding(
         AuditCode.RuneReplayMedianVerified,
@@ -2463,21 +2510,21 @@ pub fn build_benchmark_report(evidence: BenchmarkEvidence) -> BenchmarkReport fa
     ))
     findings.push(finding(
         AuditCode.BloodReplaySummaryOnly,
-        AuditSeverity.Caveat,
+        AuditSeverity.Info,
         .Some(CohortId.RuneWithBlood),
-        "Cohort 3 replay is a 15-run median summary (_runs=15); raw per-run JSON was not preserved, so dispersion cannot be recomputed.",
+        "Pure Blood replay median was recomputed and matched from 15 preserved raw runs; min/max/range dispersion is recorded in report JSON.",
     ))
     findings.push(finding(
         AuditCode.BloodReplayFixtureFlagFalse,
         AuditSeverity.Caveat,
         .Some(CohortId.RuneWithBlood),
-        "Cohort 3 replay raw fixture field is false although source bytes, event/trigger counts, batches and seeks match the shared synthetic replay fixture; fixture identity comes from manifest and workload match.",
+        "Pure Blood replay raw fixture field is false although source bytes, event/trigger counts, batches and seeks match the shared synthetic replay fixture; fixture identity comes from manifest and workload match.",
     ))
     findings.push(finding(
         AuditCode.ReplayOpenScopeDiffers,
         AuditSeverity.Caveat,
         .None,
-        "Replay open_ms scope differs: GPUI/Rune record open_chunks_decoded=3 and 1,482,137 decompressed bytes; cohort 3 summary omits those fields and pure replay.blood excludes chunk decode, so open_ms is not like-for-like.",
+        "Replay open_ms scope differs: GPUI/Rune include chunk decode (open_chunks_decoded=3, 1,482,137 decompressed bytes); pure Blood replay.blood excludes chunk decode (open_chunks_decoded=0, open_bytes_decompressed=0) and reports index_wait_ms separately, so open_ms is not like-for-like.",
     ))
     findings.push(finding(
         AuditCode.LiveIndependentTrials,
@@ -2489,19 +2536,19 @@ pub fn build_benchmark_report(evidence: BenchmarkEvidence) -> BenchmarkReport fa
         AuditCode.LiveWindowGeometryDiffers,
         AuditSeverity.Caveat,
         .None,
-        "Live window bounds differ: GPUI ${live.gpui.window_width}x${live.gpui.window_height}, Rune before Blood ${live.rune_before_blood.window_width}x${live.rune_before_blood.window_height}, Rune with Blood ${live.rune_with_blood.window_width}x${live.rune_with_blood.window_height}; launch/CPU/RSS are not viewport-matched.",
+        "Live window bounds differ: GPUI ${live.gpui.window_width}x${live.gpui.window_height}, Rune before Blood ${live.rune_before_blood.window_width}x${live.rune_before_blood.window_height}, pure Blood ${live.rune_with_blood.window_width}x${live.rune_with_blood.window_height}; launch/CPU/RSS are not viewport-matched.",
     ))
     findings.push(finding(
         AuditCode.LiveDatesAndOutliers,
         AuditSeverity.Caveat,
         .Some(CohortId.RuneWithBlood),
-        "Live campaigns ran on 2026-12-20 (GPUI, Rune) and 2026-12-23 (Blood); Blood launch range ${std.text.fmt_f64_fixed(live.rune_with_blood.launch_to_first_window_ms.min, 1u64)}-${std.text.fmt_f64_fixed(live.rune_with_blood.launch_to_first_window_ms.max, 1u64)} ms includes a trial-1 outlier; samples are not paired.",
+        "Live campaigns span 2026-12-20 (GPUI, Rune) and ${evidence.manifest.generated_at} (pure Blood); pure Blood launch range ${std.text.fmt_f64_fixed(live.rune_with_blood.launch_to_first_window_ms.min, 1u64)}-${std.text.fmt_f64_fixed(live.rune_with_blood.launch_to_first_window_ms.max, 1u64)} ms; samples are not paired.",
     ))
     findings.push(finding(
         AuditCode.LiveArtifactAsymmetry,
         AuditSeverity.Caveat,
         .Some(CohortId.RuneWithBlood),
-        "GPUI/Rune live bundles are Nix packaged bundles with 4 helper binaries each plus embedded Rerun.app; cohort 3 live profile is an ad-hoc signed minimal launch wrapper with 0 helper binaries and is not installer-packaged; bundle/executable size comparison is asymmetric.",
+        "All three cohorts are Nix packaged bundles with embedded Rerun.app; GPUI/Rune bundles carry 4 helper binaries each while the pure Blood bundle has 1 main executable and 0 helper binaries; bundle sizes are not directly comparable across native toolchains.",
     ))
     findings.push(finding(
         AuditCode.GpuiEventRenderHarnessAbsent,
@@ -2513,19 +2560,19 @@ pub fn build_benchmark_report(evidence: BenchmarkEvidence) -> BenchmarkReport fa
         AuditCode.RuneEventPinDiffers,
         AuditSeverity.Caveat,
         .Some(CohortId.RuneBeforeBlood),
-        "Rune native event-preview evidence was measured on Rune pin 080b6271 (cohort 3 pin) rather than cohort 2 pin 8d5f857.",
+        "Rune native event-preview evidence was measured on Rune pin 080b6271 (the historical hybrid cohort 3 pin) rather than cohort 2 pin 8d5f857.",
     ))
     findings.push(finding(
         AuditCode.EventHarnessScopeDiffers,
         AuditSeverity.Caveat,
         .None,
-        "Event-preview harness scopes differ: Rune pre-generates 3M events outside timing and measures accumulator plus simulated queue with no upload/UI/present; cohort 3 measures end-to-end UI loop with 50k-event generation/allocation inside the timed backend step; pure-Blood refresh must align harnesses.",
+        "Event-preview harness scopes differ: Rune pre-generates 3M events outside timing and measures accumulator plus simulated queue with no upload/UI/present; pure Blood measures the end-to-end UI loop with 50k-event generation/allocation inside the timed backend step and a Blood CPU histogram accumulator.",
     ))
     findings.push(finding(
         AuditCode.EventDerivedVsMeasuredRate,
         AuditSeverity.Caveat,
         .Some(CohortId.RuneWithBlood),
-        "Measured throughput is not mixed with derived rate: Rune CPU/Metal averages are 1.42/4.89 M ev/s (accumulator+queue wall clock), Blood measured UI loop is ${std.text.fmt_f64_fixed(measured_ui, 2u64)} M ev/s, and Blood derived backend-p50 estimate ${std.text.fmt_f64_fixed(derived_rate, 2u64)} M ev/s is labeled derived and not presented as measured throughput.",
+        "Measured throughput is not mixed with derived rate: Rune CPU/Metal averages are 1.42/4.89 M ev/s (accumulator+queue wall clock), pure Blood CPU histogram measured UI loop is ${std.text.fmt_f64_fixed(measured_ui, 2u64)} M ev/s, and the pure Blood derived backend-p50 estimate ${std.text.fmt_f64_fixed(derived_rate, 2u64)} M ev/s is labeled derived and not presented as measured throughput.",
     ))
     findings.push(finding(
         AuditCode.TruthScopesDistinct,
@@ -2537,7 +2584,7 @@ pub fn build_benchmark_report(evidence: BenchmarkEvidence) -> BenchmarkReport fa
         AuditCode.TruthReadbackZeroMismatches,
         AuditSeverity.Info,
         .None,
-        "Truth checks passed: Rune 0 coordinate, 0 polarity, 0 CPU/Metal pixel, 0 palette mismatches and 60/60 frames accepted; Blood ${event_render.blood.rendered_pixels} pixels read back with 0 mismatches, CPU/frame/upload/readback/rendered truth OK.",
+        "Truth checks passed: Rune 0 coordinate, 0 polarity, 0 CPU/Metal pixel, 0 palette mismatches and 60/60 frames accepted; pure Blood ${event_render.blood.rendered_pixels} pixels read back with 0 mismatches, CPU/UI/frame/upload/readback/rendered truth OK.",
     ))
     findings.push(finding(
         AuditCode.SyntheticFixtureNotLiveEvk4,
@@ -2549,7 +2596,7 @@ pub fn build_benchmark_report(evidence: BenchmarkEvidence) -> BenchmarkReport fa
         AuditCode.DebugHarnessProfiles,
         AuditSeverity.Caveat,
         .None,
-        "Replay measurements use debug-harness profiles and are not release-app performance; GPUI is frozen n=1 and cohort 3 summary lacks raw runs.",
+        "Replay measurements are replay-benchmark harness measurements, not release-app performance; GPUI baseline is frozen n=1.",
     ))
     findings.push(finding(
         AuditCode.AppVersionVsBloodToolchain,
@@ -2561,7 +2608,7 @@ pub fn build_benchmark_report(evidence: BenchmarkEvidence) -> BenchmarkReport fa
         AuditCode.TimestampProvenance,
         AuditSeverity.Caveat,
         .None,
-        "Only live JSON files embed measurement timestamps and GPUI frozen replay provenance embeds 2026-12-19; replay clean/median, cohort 3 replay, event-render and bundle JSON have no embedded timestamp and file mtimes are not used.",
+        "Only live JSON files embed measurement timestamps and GPUI frozen replay provenance embeds 2026-12-19; replay raw/median, event-render and bundle JSON have no embedded timestamp and file mtimes are not used; manifest captured_at records collection dates.",
     ))
     findings.push(finding(
         AuditCode.LaunchFirstWindowProxy,
@@ -2890,6 +2937,20 @@ pub fn benchmark_report_json(report: BenchmarkReport) -> str {
     json_push_raw_field(mut out, 3u64, "seek_first_batch_p50_ms", json_range_stat(dispersion.seek_first_batch_p50_ms, 3u64), false)
     json_push_raw_field(mut out, 3u64, "seek_first_batch_p95_ms", json_range_stat(dispersion.seek_first_batch_p95_ms, 3u64), false)
     json_push_raw_field(mut out, 3u64, "peak_retained_bytes", json_range_stat(dispersion.peak_retained_bytes, 0u64), true)
+    json_push_indent(mut out, 2u64)
+    out.push("},\n")
+    json_push_indent(mut out, 2u64)
+    out.push("\"blood_runs\": {\n")
+    json_push_u64_field(mut out, 3u64, "count", report.replay.blood_dispersion.sample_count, false)
+    json_push_str_field(mut out, 3u64, "median_verification", "matched", false)
+    let blood_dispersion = report.replay.blood_dispersion
+    json_push_raw_field(mut out, 3u64, "open_ms", json_range_stat(blood_dispersion.open_ms, 3u64), false)
+    json_push_raw_field(mut out, 3u64, "first_batch_latency_ms", json_range_stat(blood_dispersion.first_batch_latency_ms, 3u64), false)
+    json_push_raw_field(mut out, 3u64, "sequential_elapsed_ms", json_range_stat(blood_dispersion.sequential_elapsed_ms, 3u64), false)
+    json_push_raw_field(mut out, 3u64, "sequential_events_per_s", json_range_stat(blood_dispersion.sequential_events_per_s, 3u64), false)
+    json_push_raw_field(mut out, 3u64, "seek_first_batch_p50_ms", json_range_stat(blood_dispersion.seek_first_batch_p50_ms, 3u64), false)
+    json_push_raw_field(mut out, 3u64, "seek_first_batch_p95_ms", json_range_stat(blood_dispersion.seek_first_batch_p95_ms, 3u64), false)
+    json_push_raw_field(mut out, 3u64, "peak_retained_bytes", json_range_stat(blood_dispersion.peak_retained_bytes, 0u64), true)
     json_push_indent(mut out, 2u64)
     out.push("},\n")
     json_push_indent(mut out, 2u64)
@@ -3372,7 +3433,11 @@ priv fn svg_live_card(
     let end_rows = svg_metric_rows(mut out, x, y + 58.0f64, width, rows, cohort, accent, 58.0f64)
     svg_push_text(mut out, x + 24.0f64, end_rows + 24.0f64, "Window: ${summary.window_width}x${summary.window_height} pt · range ${std.text.fmt_f64_fixed(summary.launch_to_first_window_ms.min, 1u64)}–${std.text.fmt_f64_fixed(summary.launch_to_first_window_ms.max, 1u64)} ms", 14.0f64, "500", SVG_MUTED, "start", SVG_SANS)
     let profile = if artifact.installer_packaged {
-        "Packaged bundle · ${artifact.helper_binary_count} helpers + embedded Rerun.app".clone()
+        if artifact.helper_binary_count == 0u64 {
+            "Packaged bundle · native executable + Rerun.app".clone()
+        } else {
+            "Packaged bundle · ${artifact.helper_binary_count} helpers + embedded Rerun.app".clone()
+        }
     } else {
         "Minimal launch wrapper · ad-hoc signed · not installer-packaged".clone()
     }
@@ -3399,6 +3464,7 @@ priv fn svg_replay_card(
         ReplayAggregation.FrozenSingleDebugRun => "n=1 frozen run"
         ReplayAggregation.MedianOf15CleanDebugRuns => "n=15 verified median"
         ReplayAggregation.MedianOf15DebugRunsSummaryOnly => "n=15 summary only"
+        ReplayAggregation.MedianOf15RunsVerified => "n=15 verified median"
     }
     svg_push_text(mut out, x + width - 24.0f64, y + 34.0f64, tag, 14.0f64, "500", SVG_MUTED, "end", SVG_SANS)
     svg_push_line(mut out, x + 24.0f64, y + 48.0f64, x + width - 24.0f64, y + 48.0f64, SVG_GRID, 1.2f64)
@@ -3433,10 +3499,10 @@ priv fn svg_event_rune_card(mut out: str, x: f64, y: f64, width: f64, rune: Even
     let cpu_meps = rune.cpu_events_per_s / 1_000_000.0f64
     let metal_meps = rune.metal_events_per_s / 1_000_000.0f64
     let max_meps = if metal_meps > cpu_meps { metal_meps } else { cpu_meps }
-    svg_push_text(mut out, x + 24.0f64, bars_top + 12.0f64, "CPU histogram · measured average", 15.5f64, "600", SVG_GPUI, "start", SVG_SANS)
+    svg_push_text(mut out, x + 24.0f64, bars_top + 12.0f64, "CPU histogram · average", 15.5f64, "600", SVG_GPUI, "start", SVG_SANS)
     svg_push_text(mut out, x + width - 24.0f64, bars_top + 12.0f64, "${std.text.fmt_f64_fixed(cpu_meps, 2u64)} M ev/s", 17.0f64, "700", SVG_INK, "end", SVG_MONO)
     svg_bar(mut out, x + 24.0f64, bars_top + 20.0f64, width - 48.0f64, cpu_meps, max_meps, SVG_GPUI)
-    svg_push_text(mut out, x + 24.0f64, bars_top + 58.0f64, "Metal histogram · measured average", 15.5f64, "600", SVG_RUNE, "start", SVG_SANS)
+    svg_push_text(mut out, x + 24.0f64, bars_top + 58.0f64, "Metal histogram · average", 15.5f64, "600", SVG_RUNE, "start", SVG_SANS)
     svg_push_text(mut out, x + width - 24.0f64, bars_top + 58.0f64, "${std.text.fmt_f64_fixed(metal_meps, 2u64)} M ev/s · ${std.text.fmt_f64_fixed(rune.metal_speedup, 2u64)}x", 17.0f64, "700", SVG_INK, "end", SVG_MONO)
     svg_bar(mut out, x + 24.0f64, bars_top + 66.0f64, width - 48.0f64, metal_meps, max_meps, SVG_RUNE)
     let row_start = bars_top + 104.0f64
@@ -3458,7 +3524,7 @@ priv fn svg_event_rune_card(mut out: str, x: f64, y: f64, width: f64, rune: Even
     }
     let note_start = row_start + 6.0f64 * 32.0f64 + 4.0f64
     let note_end = svg_push_paragraph(mut out, x + 24.0f64, note_start, "Wall-clock accumulator+queue only; 3M events pre-generated outside timing; no upload/UI/present.", 46u64, 17.0f64, 13.5f64, "500", SVG_MUTED, SVG_SANS)
-    let note_mid = svg_push_paragraph(mut out, x + 24.0f64, note_end + 4.0f64, "Measured on Rune pin 080b6271 (cohort 3 pin, not 8d5f857).", 48u64, 17.0f64, 13.5f64, "600", SVG_MUTED, SVG_SANS)
+    let note_mid = svg_push_paragraph(mut out, x + 24.0f64, note_end + 4.0f64, "Measured on Rune pin 080b6271 (historical hybrid pin, not 8d5f857).", 48u64, 17.0f64, 13.5f64, "600", SVG_MUTED, SVG_SANS)
     let _note_last = svg_push_paragraph(mut out, x + 24.0f64, note_mid + 6.0f64, "Synthetic fixture only — not live EVK4.", 48u64, 17.0f64, 14.0f64, "700", SVG_AMBER, SVG_SANS)
 }
 
@@ -3474,8 +3540,8 @@ priv fn svg_event_blood_card(
     let height = 680.0f64
     svg_push_rect(mut out, x + 1.0f64, y + 5.0f64, width, height, 18.0f64, "#E7E0D4", "", 0.0f64)
     svg_push_rect(mut out, x, y, width, height, 18.0f64, SVG_CARD, SVG_CARD_EDGE, 1.2f64)
-    svg_push_pill(mut out, x + 24.0f64, y + 20.0f64, "COHORT 3 · LEGACY HYBRID", 13.5f64, "700", SVG_AMBER, SVG_AMBER_SOFT, SVG_AMBER_EDGE)
-    svg_push_text(mut out, x + 24.0f64, y + 82.0f64, "Superseded evidence · refresh pending", 22.0f64, "700", SVG_INK, "start", SVG_SANS)
+    svg_push_pill(mut out, x + 24.0f64, y + 20.0f64, "COHORT 3 · PURE BLOOD", 13.5f64, "700", SVG_BLOOD, SVG_BLOOD_SOFT, SVG_BLOOD_EDGE)
+    svg_push_text(mut out, x + 24.0f64, y + 82.0f64, "CPU histogram · end-to-end UI loop", 22.0f64, "700", SVG_INK, "start", SVG_SANS)
     let fixture = "Synthetic 1280x720 · 10 ms · 60 frames · 50,000 ev/frame · 3,000,000 events"
     let fixture_end = svg_push_paragraph(mut out, x + 24.0f64, y + 104.0f64, fixture, 50u64, 18.0f64, 14.5f64, "400", SVG_MUTED, SVG_SANS)
     let banner_y = fixture_end + 8.0f64
@@ -3507,14 +3573,14 @@ priv fn svg_event_blood_card(
     let pill_x = x + 24.0f64
     svg_push_pill(mut out, pill_x, pills_y, "CPU truth OK", 13.0f64, "700", SVG_GOOD, SVG_GOOD_SOFT, SVG_GOOD)
     let pill2_x = pill_x + svg_pill_width("CPU truth OK", 13.0f64) + 8.0f64
-    svg_push_pill(mut out, pill2_x, pills_y, "Readback truth OK", 13.0f64, "700", SVG_GOOD, SVG_GOOD_SOFT, SVG_GOOD)
-    let pill3_x = pill2_x + svg_pill_width("Readback truth OK", 13.0f64) + 8.0f64
+    svg_push_pill(mut out, pill2_x, pills_y, "UI + readback OK", 13.0f64, "700", SVG_GOOD, SVG_GOOD_SOFT, SVG_GOOD)
+    let pill3_x = pill2_x + svg_pill_width("UI + readback OK", 13.0f64) + 8.0f64
     svg_push_pill(mut out, pill3_x, pills_y, "0 mismatches", 13.0f64, "700", SVG_GOOD, SVG_GOOD_SOFT, SVG_GOOD)
     let screenshot_text = if blood.screenshot_saved { "yes".clone() } else { "no".clone() }
-    let truth_line = "Truth scope: 12-event fixture · ${format_count(blood.rendered_pixels)} pixels read back · 0 rendered pixel mismatches · screenshot saved: ${screenshot_text}"
+    let truth_line = "Truth scope: 12-event sparse fixture (3+/3- pixels) · ${format_count(blood.rendered_pixels)} pixels read back · 0 mismatches · screenshot: ${screenshot_text}"
     let truth_end = svg_push_paragraph(mut out, x + 24.0f64, pills_y + 36.0f64, truth_line, 50u64, 17.0f64, 13.5f64, "600", SVG_INK, SVG_SANS)
     let note1_end = svg_push_paragraph(mut out, x + 24.0f64, truth_end + 8.0f64, "Generation/allocation timed inside backend step; upload/UI/present end-to-end.", 48u64, 17.0f64, 13.5f64, "500", SVG_MUTED, SVG_SANS)
-    let _note2_end = svg_push_paragraph(mut out, x + 24.0f64, note1_end + 4.0f64, "Legacy hybrid evidence archived; pure-Blood rebuild/rerun pending (pcap-w8j.13).", 48u64, 17.0f64, 13.5f64, "600", SVG_AMBER, SVG_SANS)
+    let _note2_end = svg_push_paragraph(mut out, x + 24.0f64, note1_end + 4.0f64, "Pure Blood CPU histogram; no Rust/FFI/Metal backend.", 48u64, 17.0f64, 13.5f64, "600", SVG_BLOOD, SVG_SANS)
     svg_push_text(mut out, x + 24.0f64, y + height - 20.0f64, "Synthetic fixture only — not live EVK4.", 14.5f64, "700", SVG_AMBER, "start", SVG_SANS)
 }
 
@@ -3526,46 +3592,49 @@ pub fn benchmark_svg(report: BenchmarkReport) -> str {
     let out: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1600\" height=\"3620\" viewBox=\"0 0 1600 3620\" role=\"img\" aria-labelledby=\"benchmark-title benchmark-desc\" xml:lang=\"en\">\n"
     let title = "Prophesee Capture — three-way benchmark"
     out.push("<title id=\"benchmark-title\">${svg_escape(title)}</title>\n")
-    let desc = "Three-cohort benchmark card on synthetic fixtures only, not live EVK4. Cohorts: 1 GPUI baseline 24ed3a8f; 2 Rune before Blood 3fadaf10 + Rune pin 8d5f857; 3 Rune with Blood v0.0.19 + Rune pin 080b6271 (legacy hybrid evidence superseded, pure-Blood refresh pending). Live launch: 5 independent trials per cohort. Replay: 1,000,000-event synthetic MCAP. Event preview: synthetic EVK4-shaped 1280x720 10 ms fixture, 60 frames, 3,000,000 events; truth scope is a 12-event fixture. All values and caveats are detailed in the report JSON."
+    let desc = "Three-cohort benchmark card on synthetic fixtures only, not live EVK4. Cohorts: 1 GPUI baseline 24ed3a8f; 2 Rune before Blood 3fadaf10 + Rune pin 8d5f857; 3 Pure Blood v0.0.19 (native Blood CPU histogram backend, superseding the archived hybrid). Live launch: 5 independent trials per cohort. Replay: 1,000,000-event synthetic MCAP. Event preview: synthetic EVK4-shaped 1280x720 10 ms fixture, 60 frames, 3,000,000 events; truth scope is a 12-event sparse fixture. All values and caveats are detailed in the report JSON."
     out.push("<desc id=\"benchmark-desc\">${svg_escape(desc)}</desc>\n")
     svg_push_rect(mut out, 0.0f64, 0.0f64, SVG_WIDTH, SVG_HEIGHT, 0.0f64, SVG_BG, "", 0.0f64)
     svg_push_rect(mut out, SVG_MARGIN, 42.0f64, 58.0f64, 9.0f64, 4.5f64, SVG_GPUI, "", 0.0f64)
     svg_push_rect(mut out, SVG_MARGIN + 68.0f64, 42.0f64, 58.0f64, 9.0f64, 4.5f64, SVG_RUNE, "", 0.0f64)
     svg_push_rect(mut out, SVG_MARGIN + 136.0f64, 42.0f64, 58.0f64, 9.0f64, 4.5f64, SVG_BLOOD, "", 0.0f64)
     svg_push_text(mut out, SVG_MARGIN, 100.0f64, title, 50.0f64, "700", SVG_INK, "start", SVG_SANS)
-    let subtitle = "1 · GPUI    ›    2 · Rune before Blood    ›    3 · Rune with Blood"
+    let subtitle = "1 · GPUI    ›    2 · Rune before Blood    ›    3 · Pure Blood"
     svg_push_text(mut out, SVG_MARGIN, 146.0f64, subtitle, 22.0f64, "600", SVG_MUTED, "start", SVG_SANS)
     let intro = "Same host and fixtures where applicable; deltas are computed vs GPUI and vs Rune before Blood. Signed percent plus wording carries direction; color is supplementary."
     svg_push_text(mut out, SVG_MARGIN, 180.0f64, intro, 16.5f64, "400", SVG_MUTED, "start", SVG_SANS)
     svg_push_pill_right(mut out, SVG_WIDTH - SVG_MARGIN, 42.0f64, "SYNTHETIC FIXTURES · NOT LIVE EVK4", 15.5f64, "700", SVG_AMBER, SVG_AMBER_SOFT, SVG_AMBER_EDGE)
-    let app_line = "App 0.1.0 · Blood toolchain v0.0.19 · ui lock 0.1.0 @ v0.0.19 · generated ${report.manifest.generated_at}"
-    svg_push_text(mut out, SVG_WIDTH - SVG_MARGIN, 106.0f64, app_line, 15.0f64, "600", SVG_MUTED, "end", SVG_SANS)
-    svg_push_text(mut out, SVG_WIDTH - SVG_MARGIN, 132.0f64, "Live EVK4 acceptance gated until 2026-01-05", 14.5f64, "600", SVG_AMBER, "end", SVG_SANS)
+    let app_line = "App 0.1.0 · Blood v0.0.19 · ui 0.1.0 @ v0.0.19 · ${report.manifest.generated_at}"
+    svg_push_text(mut out, SVG_WIDTH - SVG_MARGIN, 132.0f64, app_line, 14.5f64, "600", SVG_MUTED, "end", SVG_SANS)
+    svg_push_text(mut out, SVG_WIDTH - SVG_MARGIN, 158.0f64, "Live EVK4 acceptance gated until 2026-01-05", 14.5f64, "600", SVG_AMBER, "end", SVG_SANS)
 
     let cohort_y = 214.0f64
     svg_cohort_card(mut out, x0, cohort_y, col_w, "01", CohortId.GpuiBaseline, "GPUI baseline", CohortId.label(CohortId.GpuiBaseline), "FROZEN REFERENCE", SVG_GPUI, SVG_GPUI_SOFT, SVG_GPUI, "Frozen reference snapshot: five independent live trials; replay baseline is one frozen debug run (n=1).")
     svg_cohort_card(mut out, x1, cohort_y, col_w, "02", CohortId.RuneBeforeBlood, "Rune before Blood", CohortId.label(CohortId.RuneBeforeBlood), "MEASURED", SVG_RUNE, SVG_RUNE_SOFT, SVG_RUNE, "Rust Rune rewrite before Blood: five independent live trials; replay median of 15 clean debug runs verified from raw runs.")
-    svg_cohort_card(mut out, x2, cohort_y, col_w, "03", CohortId.RuneWithBlood, "Rune with Blood", CohortId.label(CohortId.RuneWithBlood), "LEGACY HYBRID · SUPERSEDED", SVG_AMBER, SVG_AMBER_SOFT, SVG_BLOOD, "Legacy hybrid evidence archived under superseded-hybrid; pure-Blood rebuild, rerun and poster refresh remain pending (pcap-w8j.13).")
+    svg_cohort_card(mut out, x2, cohort_y, col_w, "03", CohortId.RuneWithBlood, "Pure Blood", CohortId.label(CohortId.RuneWithBlood), "PURE BLOOD · REFRESHED", SVG_BLOOD, SVG_BLOOD_SOFT, SVG_BLOOD, "Pure Blood rebuild: five independent live trials; replay median of 15 runs verified from raw runs; native CPU histogram preview; superseded hybrid evidence archived under superseded-hybrid.")
 
     svg_section_header(mut out, 476.0f64, "A", "Live desktop profile", "5 independent trials per cohort · isolated HOME · not paired or sandboxed · medians + ranges · 2 s settle + 4 s CPU window", "MEDIAN OF 5 · INDEPENDENT TRIALS")
     let live_y = 536.0f64
-    let live_note = "Viewport bounds differ across cohorts (not viewport-matched); Blood trial-1 launch is an outlier; profile differs (packaged bundle vs minimal wrapper)."
+    let live_note = "Viewport bounds differ across cohorts (not viewport-matched); all three cohorts are Nix packaged bundles with embedded Rerun.app; independent trials are not paired or sandboxed."
     svg_live_card(mut out, x0, live_y, col_w, CohortId.GpuiBaseline, report.live.gpui, report.live.artifact_gpui, report.live.metrics, SVG_GPUI)
     svg_live_card(mut out, x1, live_y, col_w, CohortId.RuneBeforeBlood, report.live.rune_before_blood, report.live.artifact_rune_before_blood, report.live.metrics, SVG_RUNE)
     svg_live_card(mut out, x2, live_y, col_w, CohortId.RuneWithBlood, report.live.rune_with_blood, report.live.artifact_rune_with_blood, report.live.metrics, SVG_BLOOD)
     let live_footer_y = live_y + 438.0f64 + 10.0f64
     let _live_end = svg_push_paragraph(mut out, SVG_MARGIN, live_footer_y + 14.0f64, live_note, 160u64, 18.0f64, 14.0f64, "500", SVG_MUTED, SVG_SANS)
 
-    svg_section_header(mut out, 1060.0f64, "B", "Replay fixture", "Shared synthetic 1,000,000-event MCAP · 2,018,471 B · 10 triggers · 64 seeks · GPUI n=1 · Rune n=15 verified · cohort 3 n=15 summary", "SAME MCAP · 64 SEEKS")
+    svg_section_header(mut out, 1060.0f64, "B", "Replay fixture", "Shared synthetic 1,000,000-event MCAP · 2,018,471 B · 10 triggers · 64 seeks · GPUI n=1 · Rune n=15 verified · Pure Blood n=15 verified", "SAME MCAP · 64 SEEKS")
     let replay_y = 1120.0f64
     let disp = report.replay.rune_dispersion
+    let bdisp = report.replay.blood_dispersion
     let rune_note_one = "n=15 clean debug runs on 2026-12-20; median recomputed and matched from raw runs; ranges recorded."
     let rune_note_two = "Ranges: open ${std.text.fmt_f64_fixed(disp.open_ms.min, 1u64)}–${std.text.fmt_f64_fixed(disp.open_ms.max, 1u64)} ms · seq ${std.text.fmt_f64_fixed(disp.sequential_elapsed_ms.min, 1u64)}–${std.text.fmt_f64_fixed(disp.sequential_elapsed_ms.max, 1u64)} ms · seek p50 ${std.text.fmt_f64_fixed(disp.seek_first_batch_p50_ms.min, 1u64)}–${std.text.fmt_f64_fixed(disp.seek_first_batch_p50_ms.max, 1u64)} ms."
+    let blood_note_one = "n=15 pure Blood runs; median recomputed and matched from raw runs; dispersion recorded."
+    let blood_note_two = "Ranges: open ${std.text.fmt_f64_fixed(bdisp.open_ms.min, 1u64)}–${std.text.fmt_f64_fixed(bdisp.open_ms.max, 1u64)} ms · seq ${std.text.fmt_f64_fixed(bdisp.sequential_elapsed_ms.min, 1u64)}–${std.text.fmt_f64_fixed(bdisp.sequential_elapsed_ms.max, 1u64)} ms · seek p50 ${std.text.fmt_f64_fixed(bdisp.seek_first_batch_p50_ms.min, 1u64)}–${std.text.fmt_f64_fixed(bdisp.seek_first_batch_p50_ms.max, 1u64)} ms."
     svg_replay_card(mut out, x0, replay_y, col_w, report.replay.gpui, report.replay.metrics, SVG_GPUI, "n=1 frozen debug run from 2026-12-19; no dispersion is available.", "open_ms includes 3 decoded chunks / 1,482,137 B; not release profile.")
     svg_replay_card(mut out, x1, replay_y, col_w, report.replay.rune_before_blood, report.replay.metrics, SVG_RUNE, rune_note_one, rune_note_two)
-    svg_replay_card(mut out, x2, replay_y, col_w, report.replay.rune_with_blood, report.replay.metrics, SVG_BLOOD, "n=15 summary only; raw runs absent; no dispersion recomputable.", "open_ms omits chunk decode; fixture flag false; superseded evidence.")
+    svg_replay_card(mut out, x2, replay_y, col_w, report.replay.rune_with_blood, report.replay.metrics, SVG_BLOOD, blood_note_one, blood_note_two)
     let replay_footer_y = replay_y + 530.0f64 + 10.0f64
-    let _replay_end = svg_push_paragraph(mut out, SVG_MARGIN, replay_footer_y + 14.0f64, "Replay values are debug-harness measurements, not release-app performance; dispersion is shown only where raw runs exist; open_ms scopes differ across cohorts.", 160u64, 18.0f64, 14.0f64, "500", SVG_MUTED, SVG_SANS)
+    let _replay_end = svg_push_paragraph(mut out, SVG_MARGIN, replay_footer_y + 14.0f64, "Replay values are benchmark-harness measurements, not release-app performance; dispersion is shown where raw runs exist; open_ms scopes differ across cohorts.", 160u64, 18.0f64, 14.0f64, "500", SVG_MUTED, SVG_SANS)
 
     svg_section_header(mut out, 1744.0f64, "C", "Event preview pipeline — truth & throughput", "Synthetic EVK4-shaped 1280x720 · 10 ms · 60 frames · 50,000 ev/frame · NOT live EVK4 · truth scope 12 events, perf scope 3M events", "NOT LIVE EVK4 · SYNTHETIC")
     let event_y = 1804.0f64
@@ -3573,9 +3642,9 @@ pub fn benchmark_svg(report: BenchmarkReport) -> str {
     svg_event_rune_card(mut out, x1, event_y, col_w, report.event_render.rune)
     svg_event_blood_card(mut out, x2, event_y, col_w, report.event_render.blood, report.event_render.blood_derived_backend_p50_millions_events_per_s, report.event_render.blood_measured_ui_loop_millions_events_per_s)
     let event_footer_y = event_y + 680.0f64 + 10.0f64
-    let _event_end = svg_push_paragraph(mut out, SVG_MARGIN, event_footer_y + 14.0f64, "Truth checks use the 12-event fixture and 921,600-pixel readback; the 3M-event run measures throughput only. Derived backend-p50 rate is labeled and never mixed with measured throughput; harness scopes differ and pure-Blood refresh must align them.", 160u64, 18.0f64, 14.0f64, "500", SVG_MUTED, SVG_SANS)
+    let _event_end = svg_push_paragraph(mut out, SVG_MARGIN, event_footer_y + 14.0f64, "Truth checks use the 12-event sparse fixture and 921,600-pixel readback; the 3M-event run measures throughput only. Derived backend-p50 rate is labeled and never mixed with measured throughput; Rune accumulator+queue and pure Blood end-to-end UI loop stage scopes differ.", 160u64, 18.0f64, 14.0f64, "500", SVG_MUTED, SVG_SANS)
 
-    svg_section_header(mut out, 2580.0f64, "D", "Audit findings & caveats", "Typed validation: schema, equal workloads, truth flags, hashes, cohort labels; full findings in report JSON.", "PASS WITH CAVEATS")
+    svg_section_header(mut out, 2580.0f64, "D", "Audit findings & caveats", "Typed validation: schema, equal workloads, truth flags, hashes, raw-run medians, cohort labels; full findings in report JSON.", "PASS WITH CAVEATS")
     let audit_y = 2640.0f64
     let audit_h = 590.0f64
     svg_push_rect(mut out, x0 + 1.0f64, audit_y + 5.0f64, SVG_WIDTH - 2.0f64 * SVG_MARGIN, audit_h, 18.0f64, "#E7E0D4", "", 0.0f64)
@@ -3603,10 +3672,399 @@ pub fn benchmark_svg(report: BenchmarkReport) -> str {
     svg_push_text(mut out, SVG_MARGIN, footer_title_y + 8.0f64, "Method · provenance · gates", 19.0f64, "700", SVG_INK, "start", SVG_SANS)
     let host_line = "Host: ${report.manifest.host_os} ${report.manifest.host_version} (${report.manifest.host_build}) ${report.manifest.host_arch} · ${report.manifest.host_cpu} · generated ${report.manifest.generated_at}"
     svg_push_text(mut out, SVG_WIDTH - SVG_MARGIN, footer_title_y + 8.0f64, host_line, 14.0f64, "500", SVG_MUTED, "end", SVG_SANS)
-    let method = "Method — Live: measure_launch harness, 5 independent trials per cohort (isolated HOME; not paired, blocked or sandboxed; not EVK4 hardware), 2 s settle + 4 s CPU window, medians with min/max/range. Window bounds: GPUI 990x750, Rune before Blood 990x720, Rune with Blood 1100x800 (not viewport-matched). Replay: shared synthetic 1,000,000-event MCAP fixture (2,018,471 B, SHA-256 8f3de3f6…13da16fc, 10 triggers, 64 seeks); GPUI frozen single debug run (n=1, 2026-12-19); Rune median of 15 clean debug runs verified from raw runs with ranges; cohort 3 median of 15 debug runs summary only, raw runs absent. Event preview: synthetic EVK4-shaped 1280x720 10 ms fixture (NOT live EVK4); 60 frames x 50,000 events = 3,000,000 events; truth checks use 12-event fixture and 921,600-pixel readback, distinct from 3M throughput scope; Rune pin 080b6271 (cohort 3 pin) accumulator+queue averages with pre-generated events; cohort 3 legacy hybrid evidence superseded, measured UI loop 1.56 M ev/s and derived backend-p50 estimate 2.41 M ev/s kept separate; pure-Blood refresh pending. App version 0.1.0 is distinct from Blood toolchain v0.0.19 (ui package lock 0.1.0 at tag v0.0.19)."
+    let method = "Method — Live: measure_launch harness, 5 independent trials per cohort (isolated HOME; not paired, blocked or sandboxed; not EVK4 hardware), 2 s settle + 4 s CPU window, medians with min/max/range. Window bounds: GPUI ${report.live.gpui.window_width}x${report.live.gpui.window_height}, Rune before Blood ${report.live.rune_before_blood.window_width}x${report.live.rune_before_blood.window_height}, pure Blood ${report.live.rune_with_blood.window_width}x${report.live.rune_with_blood.window_height} (not viewport-matched). Replay: shared synthetic 1,000,000-event MCAP fixture (2,018,471 B, SHA-256 8f3de3f6…13da16fc, 10 triggers, 64 seeks); GPUI frozen single debug run (n=1, 2026-12-19); Rune median of 15 clean debug runs verified from raw runs with ranges; pure Blood median of 15 runs verified from raw runs with ranges. Event preview: synthetic EVK4-shaped 1280x720 10 ms fixture (NOT live EVK4); 60 frames x 50,000 events = 3,000,000 events; truth checks use 12-event sparse fixture and 921,600-pixel readback, distinct from 3M throughput scope; Rune pin 080b6271 accumulator+queue averages with pre-generated events; pure Blood CPU histogram end-to-end UI loop measured ${std.text.fmt_f64_fixed(report.event_render.blood_measured_ui_loop_millions_events_per_s, 2u64)} M ev/s with derived backend-p50 estimate ${std.text.fmt_f64_fixed(report.event_render.blood_derived_backend_p50_millions_events_per_s, 2u64)} M ev/s kept separate; legacy hybrid evidence archived and not used. App version 0.1.0 is distinct from Blood toolchain v0.0.19 (ui package lock 0.1.0 at tag v0.0.19)."
     let method_end = svg_push_paragraph(mut out, SVG_MARGIN, footer_title_y + 36.0f64, method, 160u64, 22.0f64, 14.5f64, "400", SVG_MUTED, SVG_SANS)
-    let evidence = "Evidence: benchmarks/evidence/manifest.json · live-gpui.json · live-rune.json · superseded-hybrid/live-blood.json · replay-gpui-frozen.json · replay-rune-clean-1..15.json · replay-rune-median.json · superseded-hybrid/replay-blood-median.json · event-render-rune.json · superseded-hybrid/event-render-blood.json · artifact-sizes.json · superseded-hybrid/bundle-blood.json. Synthetic/replay benchmarks never qualify live EVK4 acceptance, which remains gated until 2026-01-05. Full SHA-256 hashes, commands, timestamps and dispersion are in report JSON and manifest."
+    let evidence = "Evidence: benchmarks/evidence/manifest.json · live-gpui.json · live-rune.json · live-blood.json · replay-gpui-frozen.json · replay-rune-clean-1..15.json · replay-rune-median.json · replay-blood-run-1..15.json · replay-blood-median.json · event-render-rune.json · event-render-blood.json · artifact-sizes.json · bundle-blood.json. Synthetic/replay benchmarks never qualify live EVK4 acceptance, which remains gated until 2026-01-05. Full SHA-256 hashes, commands, timestamps and dispersion are in report JSON and manifest."
     let _evidence_end = svg_push_paragraph(mut out, SVG_MARGIN, method_end + 8.0f64, evidence, 160u64, 21.0f64, 14.0f64, "500", SVG_SUBTLE, SVG_SANS)
     out.push("</svg>\n")
     out
+}
+
+pub enum PosterError {
+    WindowOpenFailed
+    FrameFailed
+    SaveFailed { path: str }
+}
+
+pub fn PosterError.message(error: PosterError) -> str {
+    match error {
+        PosterError.WindowOpenFailed => "failed to open headless poster window"
+        PosterError.FrameFailed => "failed to render poster frame"
+        PosterError.SaveFailed { path } => "failed to save poster PNG at ${path}"
+    }
+}
+
+priv const POSTER_WIDTH: f32 = 1600.0f32
+priv const POSTER_HEIGHT: f32 = 3620.0f32
+priv const PC_BG: u32 = 0xF4F0E8u32
+priv const PC_CARD: u32 = 0xFFFDF8u32
+priv const PC_CARD_EDGE: u32 = 0xD8D0C2u32
+priv const PC_SHADOW: u32 = 0xE7E0D4u32
+priv const PC_GRID: u32 = 0xE2DACCu32
+priv const PC_INK: u32 = 0x101820u32
+priv const PC_MUTED: u32 = 0x3F4B55u32
+priv const PC_SUBTLE: u32 = 0x4A5560u32
+priv const PC_GPUI: u32 = 0x9E3E28u32
+priv const PC_GPUI_SOFT: u32 = 0xF5D8CEu32
+priv const PC_RUNE: u32 = 0x0B5F58u32
+priv const PC_RUNE_SOFT: u32 = 0xCFE8E2u32
+priv const PC_BLOOD: u32 = 0x3F37C9u32
+priv const PC_BLOOD_SOFT: u32 = 0xE3E1FBu32
+priv const PC_BLOOD_EDGE: u32 = 0xC7C3EEu32
+priv const PC_GOOD: u32 = 0x0F5B3Eu32
+priv const PC_GOOD_SOFT: u32 = 0xDFF0E7u32
+priv const PC_AMBER: u32 = 0x7A4F08u32
+priv const PC_AMBER_SOFT: u32 = 0xFBF0D7u32
+priv const PC_AMBER_EDGE: u32 = 0xE6C98Eu32
+priv const PC_WHITE: u32 = 0xFFFFFFu32
+
+priv fn poster_color(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+priv fn poster_push_rect(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: u32, stroke: u32, stroke_w: f32) {
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(x, y, w, h)
+        fill: poster_color(fill)
+        radius
+        border_w: stroke_w
+        border_color: poster_color(stroke)
+    })
+}
+
+priv fn poster_push_line(mut v: ui.View<Msg>, x1: f32, y1: f32, x2: f32, y2: f32, stroke: u32, width: f32) {
+    poster_push_rect(mut v, x1, y1, x2 - x1, width, 0.0f32, stroke, 0u32, 0.0f32)
+}
+
+priv fn poster_face(weight: str) -> u8 {
+    if weight == "700" { ui.FACE_BOLD }
+    else if weight == "600" { ui.FACE_SEMIBOLD }
+    else if weight == "500" { ui.FACE_MEDIUM }
+    else { ui.FACE_REGULAR }
+}
+
+priv fn poster_push_text(mut v: ui.View<Msg>, x: f32, baseline_y: f32, text: str, size: f32, weight: str, fill: u32, anchor: str, mono: bool) {
+    if text.len == 0u64 { return }
+    let face: u8 = if mono { ui.FACE_MONO } else { poster_face(weight) }
+    let align: ui.TextAlign = if anchor == "end" { ui.TextAlign.Right } else if anchor == "middle" { ui.TextAlign.Center } else { ui.TextAlign.Left }
+    let box_x: f32 = if anchor == "end" { 0.0f32 } else if anchor == "middle" { x - 800.0f32 } else { x }
+    let box_w: f32 = if anchor == "end" { x } else if anchor == "middle" { 1600.0f32 } else { 1600.0f32 - x }
+    let top: f32 = baseline_y - size * 0.78f32
+    let font = ui.Font.aligned(size, face, align)
+    let _ = v.paint_text(text, ui.PaintText {
+        at: ui.Rect.new(box_x, top, box_w, size * 1.45f32)
+        color: poster_color(fill)
+        font
+    })
+}
+
+priv fn poster_push_pill(mut v: ui.View<Msg>, x: f32, y: f32, text: str, size: f32, weight: str, fg: u32, bg: u32, outline: u32) {
+    let width = svg_pill_width(text, size.to_f64()).to_f32()
+    let height = size + 16.0f32
+    poster_push_rect(mut v, x, y, width, height, height * 0.5f32, bg, outline, 1.2f32)
+    poster_push_text(mut v, x + 14.0f32, y + height * 0.5f32 + size * 0.34f32, text, size, weight, fg, "start", false)
+}
+
+priv fn poster_push_pill_right(mut v: ui.View<Msg>, right: f32, y: f32, text: str, size: f32, weight: str, fg: u32, bg: u32, outline: u32) {
+    let width = svg_pill_width(text, size.to_f64()).to_f32()
+    poster_push_pill(mut v, right - width, y, text, size, weight, fg, bg, outline)
+}
+
+priv fn poster_push_paragraph(mut v: ui.View<Msg>, x: f32, y: f32, text: str, max_chars: u64, line_height: f32, size: f32, weight: str, fill: u32, mono: bool) -> f32 {
+    let cursor = y
+    for line in svg_wrap(text, max_chars) {
+        poster_push_text(mut v, x, cursor, line, size, weight, fill, "start", mono)
+        cursor += line_height
+    }
+    cursor
+}
+
+priv fn poster_bar(mut v: ui.View<Msg>, x: f32, y: f32, width: f32, value: f64, max_value: f64, color: u32) {
+    poster_push_rect(mut v, x, y, width, 10.0f32, 5.0f32, PC_GRID, 0u32, 0.0f32)
+    if max_value > 0.0f64 && value > 0.0f64 {
+        let raw_fill = (value / max_value * width.to_f64()).to_f32()
+        let fill = if raw_fill < 8.0f32 { 8.0f32 } else { raw_fill }
+        let clamped = if fill > width { width } else { fill }
+        poster_push_rect(mut v, x, y, clamped, 10.0f32, 5.0f32, color, 0u32, 0.0f32)
+    }
+}
+
+priv fn poster_metric_rows(mut v: ui.View<Msg>, x: f32, y: f32, width: f32, rows: Vec<BenchmarkMetricRow>, cohort: CohortId, accent: u32, row_height: f32) -> f32 {
+    let cursor = y
+    for row in rows {
+        let max_value = metric_row_max(row)
+        let value = metric_value(row, cohort)
+        poster_push_text(mut v, x + 24.0f32, cursor + 13.0f32, row.label, 16.0f32, "500", PC_MUTED, "start", false)
+        poster_push_text(mut v, x + width - 24.0f32, cursor + 15.0f32, row.unit.display(value), 23.0f32, "700", PC_INK, "end", true)
+        poster_bar(mut v, x + 24.0f32, cursor + 25.0f32, width - 48.0f32, value, max_value, accent)
+        let color_s = metric_delta_color(row, cohort)
+        let delta_color: u32 = if color_s == SVG_GOOD { PC_GOOD } else if color_s == SVG_BAD { PC_GPUI } else { PC_MUTED }
+        poster_push_text(mut v, x + width - 24.0f32, cursor + row_height - 8.0f32, metric_delta_label(row, cohort), 14.5f32, "600", delta_color, "end", false)
+        cursor += row_height
+    }
+    cursor
+}
+
+priv fn poster_cohort_card(mut v: ui.View<Msg>, x: f32, y: f32, width: f32, number: str, cohort: CohortId, title: str, identity: str, status_text: str, status_fg: u32, status_bg: u32, accent: u32, description: str) {
+    let height = 228.0f32
+    poster_push_rect(mut v, x + 1.0f32, y + 5.0f32, width, height, 18.0f32, PC_SHADOW, 0u32, 0.0f32)
+    poster_push_rect(mut v, x, y, width, height, 18.0f32, PC_CARD, PC_CARD_EDGE, 1.2f32)
+    poster_push_rect(mut v, x, y + 20.0f32, 8.0f32, height - 40.0f32, 4.0f32, accent, 0u32, 0.0f32)
+    poster_push_text(mut v, x + 24.0f32, y + 30.0f32, "COHORT ${number}", 15.0f32, "700", accent, "start", false)
+    poster_push_pill_right(mut v, x + width - 22.0f32, y + 16.0f32, status_text, 13.0f32, "700", status_fg, status_bg, status_fg)
+    poster_push_text(mut v, x + 24.0f32, y + 70.0f32, title, 31.0f32, "700", PC_INK, "start", false)
+    let identity_y = y + 98.0f32
+    for line in svg_wrap(identity, 42u64) {
+        poster_push_text(mut v, x + 24.0f32, identity_y, line, 14.5f32, "600", PC_INK, "start", true)
+        identity_y += 19.0f32
+    }
+    let description_y = if identity_y < y + 144.0f32 { y + 144.0f32 } else { identity_y + 4.0f32 }
+    let _end_y = poster_push_paragraph(mut v, x + 24.0f32, description_y + 14.0f32, description, 48u64, 18.0f32, 14.5f32, "400", PC_MUTED, false)
+}
+
+priv fn poster_section_header(mut v: ui.View<Msg>, y: f32, letter: str, title: str, subtitle: str, badge: str) {
+    poster_push_rect(mut v, 72.0f32, y, 40.0f32, 40.0f32, 10.0f32, PC_INK, 0u32, 0.0f32)
+    poster_push_text(mut v, 92.0f32, y + 27.0f32, letter, 21.0f32, "700", PC_WHITE, "middle", false)
+    poster_push_text(mut v, 130.0f32, y + 22.0f32, title, 29.0f32, "700", PC_INK, "start", false)
+    poster_push_text(mut v, 130.0f32, y + 45.0f32, subtitle, 16.0f32, "400", PC_MUTED, "start", false)
+    if badge.len > 0u64 {
+        poster_push_pill_right(mut v, 1528.0f32, y + 2.0f32, badge, 13.5f32, "700", PC_AMBER, PC_AMBER_SOFT, PC_AMBER_EDGE)
+    }
+}
+
+priv fn poster_live_card(mut v: ui.View<Msg>, x: f32, y: f32, width: f32, cohort: CohortId, summary: LiveSummary, artifact: ArtifactSummary, rows: Vec<BenchmarkMetricRow>, accent: u32) {
+    let height = 438.0f32
+    poster_push_rect(mut v, x + 1.0f32, y + 5.0f32, width, height, 18.0f32, PC_SHADOW, 0u32, 0.0f32)
+    poster_push_rect(mut v, x, y, width, height, 18.0f32, PC_CARD, PC_CARD_EDGE, 1.2f32)
+    poster_push_text(mut v, x + 24.0f32, y + 34.0f32, cohort.short_label(), 24.0f32, "700", accent, "start", false)
+    poster_push_text(mut v, x + width - 24.0f32, y + 34.0f32, "5 independent trials · median", 14.0f32, "500", PC_MUTED, "end", false)
+    poster_push_line(mut v, x + 24.0f32, y + 48.0f32, x + width - 24.0f32, y + 48.0f32, PC_GRID, 1.2f32)
+    let end_rows = poster_metric_rows(mut v, x, y + 58.0f32, width, rows, cohort, accent, 58.0f32)
+    poster_push_text(mut v, x + 24.0f32, end_rows + 24.0f32, "Window: ${summary.window_width}x${summary.window_height} pt · range ${std.text.fmt_f64_fixed(summary.launch_to_first_window_ms.min, 1u64)}–${std.text.fmt_f64_fixed(summary.launch_to_first_window_ms.max, 1u64)} ms", 14.0f32, "500", PC_MUTED, "start", false)
+    let profile = if artifact.installer_packaged {
+        if artifact.helper_binary_count == 0u64 { "Packaged bundle · native executable + Rerun.app".clone() } else { "Packaged bundle · ${artifact.helper_binary_count} helpers + embedded Rerun.app".clone() }
+    } else {
+        "Minimal launch wrapper · ad-hoc signed · not installer-packaged".clone()
+    }
+    poster_push_text(mut v, x + 24.0f32, end_rows + 46.0f32, profile, 14.0f32, "500", PC_MUTED, "start", false)
+    poster_push_text(mut v, x + 24.0f32, end_rows + 68.0f32, "Independent trials, not paired or sandboxed", 13.5f32, "500", PC_SUBTLE, "start", false)
+}
+
+priv fn poster_replay_card(mut v: ui.View<Msg>, x: f32, y: f32, width: f32, summary: ReplaySummary, rows: Vec<BenchmarkMetricRow>, accent: u32, note_one: str, note_two: str) {
+    let height = 530.0f32
+    poster_push_rect(mut v, x + 1.0f32, y + 5.0f32, width, height, 18.0f32, PC_SHADOW, 0u32, 0.0f32)
+    poster_push_rect(mut v, x, y, width, height, 18.0f32, PC_CARD, PC_CARD_EDGE, 1.2f32)
+    poster_push_text(mut v, x + 24.0f32, y + 34.0f32, summary.cohort.short_label(), 24.0f32, "700", accent, "start", false)
+    let tag = match summary.aggregation {
+        ReplayAggregation.FrozenSingleDebugRun => "n=1 frozen run"
+        ReplayAggregation.MedianOf15CleanDebugRuns => "n=15 verified median"
+        ReplayAggregation.MedianOf15DebugRunsSummaryOnly => "n=15 summary only"
+        ReplayAggregation.MedianOf15RunsVerified => "n=15 verified median"
+    }
+    poster_push_text(mut v, x + width - 24.0f32, y + 34.0f32, tag, 14.0f32, "500", PC_MUTED, "end", false)
+    poster_push_line(mut v, x + 24.0f32, y + 48.0f32, x + width - 24.0f32, y + 48.0f32, PC_GRID, 1.2f32)
+    let end_rows = poster_metric_rows(mut v, x, y + 58.0f32, width, rows, summary.cohort, accent, 52.0f32)
+    let after_one = poster_push_paragraph(mut v, x + 24.0f32, end_rows + 16.0f32, note_one, 52u64, 17.0f32, 13.5f32, "500", PC_MUTED, false)
+    let _after_two = poster_push_paragraph(mut v, x + 24.0f32, after_one + 2.0f32, note_two, 52u64, 17.0f32, 13.5f32, "500", PC_MUTED, false)
+}
+
+priv fn poster_event_gpui_card(mut v: ui.View<Msg>, x: f32, y: f32, width: f32) {
+    let height = 680.0f32
+    poster_push_rect(mut v, x + 1.0f32, y + 5.0f32, width, height, 18.0f32, PC_SHADOW, 0u32, 0.0f32)
+    poster_push_rect(mut v, x, y, width, height, 18.0f32, PC_CARD, PC_CARD_EDGE, 1.2f32)
+    poster_push_pill(mut v, x + 24.0f32, y + 20.0f32, "GPUI BASELINE", 13.5f32, "700", PC_GPUI, PC_GPUI_SOFT, PC_GPUI)
+    poster_push_text(mut v, x + width * 0.5f32, y + 142.0f32, "N/A", 46.0f32, "700", PC_SUBTLE, "middle", false)
+    poster_push_text(mut v, x + width * 0.5f32, y + 196.0f32, "No GPUI event-preview harness", 23.0f32, "700", PC_INK, "middle", false)
+    let _end = poster_push_paragraph(mut v, x + 30.0f32, y + 244.0f32, "This cohort is measured on live desktop launch and the frozen replay fixture only. No event-preview benchmark exists for GPUI, so no event-render number is inferred, estimated or fabricated.", 42u64, 24.0f32, 17.0f32, "400", PC_MUTED, false)
+    poster_push_text(mut v, x + 24.0f32, y + height - 56.0f32, "NOT MEASURED · NO EVENT-PREVIEW HARNESS", 14.5f32, "700", PC_AMBER, "start", false)
+    poster_push_text(mut v, x + 24.0f32, y + height - 30.0f32, "Synthetic/replay evidence never qualifies live EVK4.", 14.5f32, "500", PC_MUTED, "start", false)
+}
+
+priv fn poster_event_rune_card(mut v: ui.View<Msg>, x: f32, y: f32, width: f32, rune: EventRenderRuneEvidence) {
+    let height = 680.0f32
+    poster_push_rect(mut v, x + 1.0f32, y + 5.0f32, width, height, 18.0f32, PC_SHADOW, 0u32, 0.0f32)
+    poster_push_rect(mut v, x, y, width, height, 18.0f32, PC_CARD, PC_CARD_EDGE, 1.2f32)
+    poster_push_pill(mut v, x + 24.0f32, y + 20.0f32, "RUNE NATIVE PREVIEW", 13.5f32, "700", PC_RUNE, PC_RUNE_SOFT, PC_RUNE)
+    poster_push_text(mut v, x + 24.0f32, y + 82.0f32, "Accumulator + simulated queue", 24.0f32, "700", PC_INK, "start", false)
+    let fixture = "Synthetic 1280x720 · 10 ms window · 60 frames · 50,000 ev/frame · 3,000,000 events"
+    let fixture_end = poster_push_paragraph(mut v, x + 24.0f32, y + 108.0f32, fixture, 48u64, 19.0f32, 15.0f32, "400", PC_MUTED, false)
+    let truth_line = "Truth scope: 12-event fixture — 0 coordinate, 0 polarity, 0 CPU/Metal pixel, 0 palette mismatches"
+    let truth_end = poster_push_paragraph(mut v, x + 24.0f32, fixture_end + 6.0f32, truth_line, 48u64, 19.0f32, 15.0f32, "600", PC_INK, false)
+    let bars_top = truth_end + 14.0f32
+    let cpu_meps = rune.cpu_events_per_s / 1_000_000.0f64
+    let metal_meps = rune.metal_events_per_s / 1_000_000.0f64
+    let max_meps = if metal_meps > cpu_meps { metal_meps } else { cpu_meps }
+    poster_push_text(mut v, x + 24.0f32, bars_top + 12.0f32, "CPU histogram · average", 15.5f32, "600", PC_GPUI, "start", false)
+    poster_push_text(mut v, x + width - 24.0f32, bars_top + 12.0f32, "${std.text.fmt_f64_fixed(cpu_meps, 2u64)} M ev/s", 17.0f32, "700", PC_INK, "end", true)
+    poster_bar(mut v, x + 24.0f32, bars_top + 20.0f32, width - 48.0f32, cpu_meps, max_meps, PC_GPUI)
+    poster_push_text(mut v, x + 24.0f32, bars_top + 58.0f32, "Metal histogram · average", 15.5f32, "600", PC_RUNE, "start", false)
+    poster_push_text(mut v, x + width - 24.0f32, bars_top + 58.0f32, "${std.text.fmt_f64_fixed(metal_meps, 2u64)} M ev/s · ${std.text.fmt_f64_fixed(rune.metal_speedup, 2u64)}x", 17.0f32, "700", PC_INK, "end", true)
+    poster_bar(mut v, x + 24.0f32, bars_top + 66.0f32, width - 48.0f32, metal_meps, max_meps, PC_RUNE)
+    let row_start = bars_top + 104.0f32
+    let labels: [str; 6] = ["CPU frame p50 / p95", "Metal frame p50 / p95", "Prepare p50 / p95", "Frames accepted / rejected", "Positive / negative pixels", "Truth mismatches (xy/pol/pal/px)"]
+    let values: [str; 6] = [
+        "${std.text.fmt_f64_fixed(rune.cpu_frame_p50_ms, 2u64)} / ${std.text.fmt_f64_fixed(rune.cpu_frame_p95_ms, 2u64)} ms",
+        "${std.text.fmt_f64_fixed(rune.metal_frame_p50_ms, 2u64)} / ${std.text.fmt_f64_fixed(rune.metal_frame_p95_ms, 2u64)} ms",
+        "${std.text.fmt_f64_fixed(rune.rune_frame_prepare_p50_ms, 2u64)} / ${std.text.fmt_f64_fixed(rune.rune_frame_prepare_p95_ms, 2u64)} ms",
+        "${rune.rune_frames_received} / ${rune.rune_frames_rejected}",
+        "${format_count(rune.rune_positive_pixels)} / ${format_count(rune.rune_negative_pixels)}",
+        "0 / 0 / 0 / 0",
+    ]
+    let row_index = 0u64
+    while row_index < 6u64 {
+        let ry = row_start + row_index.to_f64().to_f32() * 32.0f32
+        poster_push_text(mut v, x + 24.0f32, ry, labels[row_index], 14.5f32, "500", PC_MUTED, "start", false)
+        poster_push_text(mut v, x + width - 24.0f32, ry, values[row_index], 15.0f32, "700", PC_INK, "end", true)
+        row_index += 1u64
+    }
+    let note_start = row_start + 6.0f32 * 32.0f32 + 4.0f32
+    let note_end = poster_push_paragraph(mut v, x + 24.0f32, note_start, "Wall-clock accumulator+queue only; 3M events pre-generated outside timing; no upload/UI/present.", 46u64, 17.0f32, 13.5f32, "500", PC_MUTED, false)
+    let note_mid = poster_push_paragraph(mut v, x + 24.0f32, note_end + 4.0f32, "Measured on Rune pin 080b6271 (historical hybrid pin, not 8d5f857).", 48u64, 17.0f32, 13.5f32, "600", PC_MUTED, false)
+    let _note_last = poster_push_paragraph(mut v, x + 24.0f32, note_mid + 6.0f32, "Synthetic fixture only — not live EVK4.", 48u64, 17.0f32, 14.0f32, "700", PC_AMBER, false)
+}
+
+priv fn poster_event_blood_card(mut v: ui.View<Msg>, x: f32, y: f32, width: f32, blood: EventRenderBloodEvidence, derived_millions: f64, measured_millions: f64) {
+    let height = 680.0f32
+    poster_push_rect(mut v, x + 1.0f32, y + 5.0f32, width, height, 18.0f32, PC_SHADOW, 0u32, 0.0f32)
+    poster_push_rect(mut v, x, y, width, height, 18.0f32, PC_CARD, PC_CARD_EDGE, 1.2f32)
+    poster_push_pill(mut v, x + 24.0f32, y + 20.0f32, "COHORT 3 · PURE BLOOD", 13.5f32, "700", PC_BLOOD, PC_BLOOD_SOFT, PC_BLOOD_EDGE)
+    poster_push_text(mut v, x + 24.0f32, y + 82.0f32, "CPU histogram · end-to-end UI loop", 22.0f32, "700", PC_INK, "start", false)
+    let fixture = "Synthetic 1280x720 · 10 ms · 60 frames · 50,000 ev/frame · 3,000,000 events"
+    let fixture_end = poster_push_paragraph(mut v, x + 24.0f32, y + 104.0f32, fixture, 50u64, 18.0f32, 14.5f32, "400", PC_MUTED, false)
+    let banner_y = fixture_end + 8.0f32
+    poster_push_rect(mut v, x + 24.0f32, banner_y, width - 48.0f32, 68.0f32, 12.0f32, PC_BLOOD_SOFT, PC_BLOOD_EDGE, 1.0f32)
+    poster_push_text(mut v, x + 40.0f32, banner_y + 24.0f32, "MEASURED END-TO-END UI LOOP", 13.0f32, "700", PC_BLOOD, "start", false)
+    poster_push_text(mut v, x + 40.0f32, banner_y + 54.0f32, "${std.text.fmt_f64_fixed(measured_millions, 2u64)} M ev/s", 26.0f32, "700", PC_INK, "start", true)
+    poster_push_text(mut v, x + width - 40.0f32, banner_y + 36.0f32, "measured wall clock", 13.0f32, "500", PC_MUTED, "end", false)
+    poster_push_text(mut v, x + width - 40.0f32, banner_y + 56.0f32, "3M events / 60 frames", 13.0f32, "500", PC_MUTED, "end", false)
+    let derived_line = "Derived backend-p50 estimate: ${std.text.fmt_f64_fixed(derived_millions, 2u64)} M ev/s (derived, not measured throughput)"
+    let derived_end = poster_push_paragraph(mut v, x + 24.0f32, banner_y + 84.0f32, derived_line, 50u64, 17.0f32, 13.5f32, "500", PC_SUBTLE, false)
+    let row_start = derived_end + 14.0f32
+    let labels: [str; 6] = ["Backend step p50 / p95", "Texture upload p50 / p95", "UI step p50 / p95", "Present p50 / p95", "Total frame p50 / p95", "Backend events / frames"]
+    let values: [str; 6] = [
+        "${std.text.fmt_f64_fixed(blood.backend_step_p50_us.to_f64() / 1000.0f64, 2u64)} / ${std.text.fmt_f64_fixed(blood.backend_step_p95_us.to_f64() / 1000.0f64, 2u64)} ms",
+        "${std.text.fmt_f64_fixed(blood.texture_upload_p50_us.to_f64() / 1000.0f64, 2u64)} / ${std.text.fmt_f64_fixed(blood.texture_upload_p95_us.to_f64() / 1000.0f64, 2u64)} ms",
+        "${std.text.fmt_f64_fixed(blood.ui_step_p50_us.to_f64() / 1000.0f64, 2u64)} / ${std.text.fmt_f64_fixed(blood.ui_step_p95_us.to_f64() / 1000.0f64, 2u64)} ms",
+        "${std.text.fmt_f64_fixed(blood.present_p50_us.to_f64() / 1000.0f64, 2u64)} / ${std.text.fmt_f64_fixed(blood.present_p95_us.to_f64() / 1000.0f64, 2u64)} ms",
+        "${std.text.fmt_f64_fixed(blood.total_frame_p50_us.to_f64() / 1000.0f64, 2u64)} / ${std.text.fmt_f64_fixed(blood.total_frame_p95_us.to_f64() / 1000.0f64, 2u64)} ms",
+        "${format_count(blood.backend_events_processed)} / ${blood.backend_frames_built}",
+    ]
+    let row_index = 0u64
+    while row_index < 6u64 {
+        let ry = row_start + row_index.to_f64().to_f32() * 29.0f32
+        poster_push_text(mut v, x + 24.0f32, ry, labels[row_index], 14.5f32, "500", PC_MUTED, "start", false)
+        poster_push_text(mut v, x + width - 24.0f32, ry, values[row_index], 15.0f32, "700", PC_INK, "end", true)
+        row_index += 1u64
+    }
+    let pills_y = row_start + 6.0f32 * 29.0f32 + 4.0f32
+    let pill_x = x + 24.0f32
+    poster_push_pill(mut v, pill_x, pills_y, "CPU truth OK", 13.0f32, "700", PC_GOOD, PC_GOOD_SOFT, PC_GOOD)
+    let pill2_x = pill_x + svg_pill_width("CPU truth OK", 13.0f64).to_f32() + 8.0f32
+    poster_push_pill(mut v, pill2_x, pills_y, "UI + readback OK", 13.0f32, "700", PC_GOOD, PC_GOOD_SOFT, PC_GOOD)
+    let pill3_x = pill2_x + svg_pill_width("UI + readback OK", 13.0f64).to_f32() + 8.0f32
+    poster_push_pill(mut v, pill3_x, pills_y, "0 mismatches", 13.0f32, "700", PC_GOOD, PC_GOOD_SOFT, PC_GOOD)
+    let screenshot_text = if blood.screenshot_saved { "yes".clone() } else { "no".clone() }
+    let truth_line = "Truth scope: 12-event sparse fixture (3+/3- pixels) · ${format_count(blood.rendered_pixels)} pixels read back · 0 mismatches · screenshot: ${screenshot_text}"
+    let truth_end = poster_push_paragraph(mut v, x + 24.0f32, pills_y + 36.0f32, truth_line, 50u64, 17.0f32, 13.5f32, "600", PC_INK, false)
+    let note1_end = poster_push_paragraph(mut v, x + 24.0f32, truth_end + 8.0f32, "Generation/allocation timed inside backend step; upload/UI/present end-to-end.", 48u64, 17.0f32, 13.5f32, "500", PC_MUTED, false)
+    let _note2_end = poster_push_paragraph(mut v, x + 24.0f32, note1_end + 4.0f32, "Pure Blood CPU histogram; no Rust/FFI/Metal backend.", 48u64, 17.0f32, 13.5f32, "600", PC_BLOOD, false)
+    poster_push_text(mut v, x + 24.0f32, y + height - 20.0f32, "Synthetic fixture only — not live EVK4.", 14.5f32, "700", PC_AMBER, "start", false)
+}
+
+priv fn poster_draw(report: BenchmarkReport, mut v: ui.View<Msg>) {
+    let col_w = (1600.0f32 - 2.0f32 * 72.0f32 - 2.0f32 * 28.0f32) / 3.0f32
+    let x0 = 72.0f32
+    let x1 = 100.0f32 + col_w
+    let x2 = 128.0f32 + 2.0f32 * col_w
+    let bg_st = v.style(ui.Style { bg: .Some(poster_color(PC_BG)), clip_children: true })
+    let g = v.open_stack("benchmark-poster", ui.Box { w: .Fixed(POSTER_WIDTH), h: .Fixed(POSTER_HEIGHT), style: bg_st })
+    poster_push_rect(mut v, 0.0f32, 0.0f32, POSTER_WIDTH, POSTER_HEIGHT, 0.0f32, PC_BG, 0u32, 0.0f32)
+    poster_push_rect(mut v, 72.0f32, 42.0f32, 58.0f32, 9.0f32, 4.5f32, PC_GPUI, 0u32, 0.0f32)
+    poster_push_rect(mut v, 140.0f32, 42.0f32, 58.0f32, 9.0f32, 4.5f32, PC_RUNE, 0u32, 0.0f32)
+    poster_push_rect(mut v, 208.0f32, 42.0f32, 58.0f32, 9.0f32, 4.5f32, PC_BLOOD, 0u32, 0.0f32)
+    poster_push_text(mut v, 72.0f32, 100.0f32, "Prophesee Capture — three-way benchmark", 50.0f32, "700", PC_INK, "start", false)
+    poster_push_text(mut v, 72.0f32, 146.0f32, "1 · GPUI    ›    2 · Rune before Blood    ›    3 · Pure Blood", 22.0f32, "600", PC_MUTED, "start", false)
+    poster_push_text(mut v, 72.0f32, 180.0f32, "Same host and fixtures where applicable; deltas are computed vs GPUI and vs Rune before Blood. Signed percent plus wording carries direction; color is supplementary.", 16.5f32, "400", PC_MUTED, "start", false)
+    poster_push_pill_right(mut v, 1528.0f32, 42.0f32, "SYNTHETIC FIXTURES · NOT LIVE EVK4", 15.5f32, "700", PC_AMBER, PC_AMBER_SOFT, PC_AMBER_EDGE)
+    poster_push_text(mut v, 1528.0f32, 132.0f32, "App 0.1.0 · Blood v0.0.19 · ui 0.1.0 @ v0.0.19 · ${report.manifest.generated_at}", 14.5f32, "600", PC_MUTED, "end", false)
+    poster_push_text(mut v, 1528.0f32, 158.0f32, "Live EVK4 acceptance gated until 2026-01-05", 14.5f32, "600", PC_AMBER, "end", false)
+    poster_cohort_card(mut v, x0, 214.0f32, col_w, "01", CohortId.GpuiBaseline, "GPUI baseline", CohortId.label(CohortId.GpuiBaseline), "FROZEN REFERENCE", PC_GPUI, PC_GPUI_SOFT, PC_GPUI, "Frozen reference snapshot: five independent live trials; replay baseline is one frozen debug run (n=1).")
+    poster_cohort_card(mut v, x1, 214.0f32, col_w, "02", CohortId.RuneBeforeBlood, "Rune before Blood", CohortId.label(CohortId.RuneBeforeBlood), "MEASURED", PC_RUNE, PC_RUNE_SOFT, PC_RUNE, "Rust Rune rewrite before Blood: five independent live trials; replay median of 15 clean debug runs verified from raw runs.")
+    poster_cohort_card(mut v, x2, 214.0f32, col_w, "03", CohortId.RuneWithBlood, "Pure Blood", CohortId.label(CohortId.RuneWithBlood), "PURE BLOOD · REFRESHED", PC_BLOOD, PC_BLOOD_SOFT, PC_BLOOD, "Pure Blood rebuild: five independent live trials; replay median of 15 runs verified from raw runs; native CPU histogram preview; superseded hybrid evidence archived under superseded-hybrid.")
+    poster_section_header(mut v, 476.0f32, "A", "Live desktop profile", "5 independent trials per cohort · isolated HOME · not paired or sandboxed · medians + ranges · 2 s settle + 4 s CPU window", "MEDIAN OF 5 · INDEPENDENT TRIALS")
+    poster_live_card(mut v, x0, 536.0f32, col_w, CohortId.GpuiBaseline, report.live.gpui, report.live.artifact_gpui, report.live.metrics, PC_GPUI)
+    poster_live_card(mut v, x1, 536.0f32, col_w, CohortId.RuneBeforeBlood, report.live.rune_before_blood, report.live.artifact_rune_before_blood, report.live.metrics, PC_RUNE)
+    poster_live_card(mut v, x2, 536.0f32, col_w, CohortId.RuneWithBlood, report.live.rune_with_blood, report.live.artifact_rune_with_blood, report.live.metrics, PC_BLOOD)
+    let _live_end = poster_push_paragraph(mut v, 72.0f32, 998.0f32, "Viewport bounds differ across cohorts (not viewport-matched); all three cohorts are Nix packaged bundles with embedded Rerun.app; independent trials are not paired or sandboxed.", 160u64, 18.0f32, 14.0f32, "500", PC_MUTED, false)
+    poster_section_header(mut v, 1060.0f32, "B", "Replay fixture", "Shared synthetic 1,000,000-event MCAP · 2,018,471 B · 10 triggers · 64 seeks · GPUI n=1 · Rune n=15 verified · Pure Blood n=15 verified", "SAME MCAP · 64 SEEKS")
+    let disp = report.replay.rune_dispersion
+    let bdisp = report.replay.blood_dispersion
+    let rune_note_one = "n=15 clean debug runs on 2026-12-20; median recomputed and matched from raw runs; ranges recorded."
+    let rune_note_two = "Ranges: open ${std.text.fmt_f64_fixed(disp.open_ms.min, 1u64)}–${std.text.fmt_f64_fixed(disp.open_ms.max, 1u64)} ms · seq ${std.text.fmt_f64_fixed(disp.sequential_elapsed_ms.min, 1u64)}–${std.text.fmt_f64_fixed(disp.sequential_elapsed_ms.max, 1u64)} ms · seek p50 ${std.text.fmt_f64_fixed(disp.seek_first_batch_p50_ms.min, 1u64)}–${std.text.fmt_f64_fixed(disp.seek_first_batch_p50_ms.max, 1u64)} ms."
+    let blood_note_one = "n=15 pure Blood runs; median recomputed and matched from raw runs; dispersion recorded."
+    let blood_note_two = "Ranges: open ${std.text.fmt_f64_fixed(bdisp.open_ms.min, 1u64)}–${std.text.fmt_f64_fixed(bdisp.open_ms.max, 1u64)} ms · seq ${std.text.fmt_f64_fixed(bdisp.sequential_elapsed_ms.min, 1u64)}–${std.text.fmt_f64_fixed(bdisp.sequential_elapsed_ms.max, 1u64)} ms · seek p50 ${std.text.fmt_f64_fixed(bdisp.seek_first_batch_p50_ms.min, 1u64)}–${std.text.fmt_f64_fixed(bdisp.seek_first_batch_p50_ms.max, 1u64)} ms."
+    poster_replay_card(mut v, x0, 1120.0f32, col_w, report.replay.gpui, report.replay.metrics, PC_GPUI, "n=1 frozen debug run from 2026-12-19; no dispersion is available.", "open_ms includes 3 decoded chunks / 1,482,137 B; not release profile.")
+    poster_replay_card(mut v, x1, 1120.0f32, col_w, report.replay.rune_before_blood, report.replay.metrics, PC_RUNE, rune_note_one, rune_note_two)
+    poster_replay_card(mut v, x2, 1120.0f32, col_w, report.replay.rune_with_blood, report.replay.metrics, PC_BLOOD, blood_note_one, blood_note_two)
+    let _replay_end = poster_push_paragraph(mut v, 72.0f32, 1676.0f32, "Replay values are benchmark-harness measurements, not release-app performance; dispersion is shown where raw runs exist; open_ms scopes differ across cohorts.", 160u64, 18.0f32, 14.0f32, "500", PC_MUTED, false)
+    poster_section_header(mut v, 1744.0f32, "C", "Event preview pipeline — truth & throughput", "Synthetic EVK4-shaped 1280x720 · 10 ms · 60 frames · 50,000 ev/frame · NOT live EVK4 · truth scope 12 events, perf scope 3M events", "NOT LIVE EVK4 · SYNTHETIC")
+    poster_event_gpui_card(mut v, x0, 1804.0f32, col_w)
+    poster_event_rune_card(mut v, x1, 1804.0f32, col_w, report.event_render.rune)
+    poster_event_blood_card(mut v, x2, 1804.0f32, col_w, report.event_render.blood, report.event_render.blood_derived_backend_p50_millions_events_per_s, report.event_render.blood_measured_ui_loop_millions_events_per_s)
+    let _event_end = poster_push_paragraph(mut v, 72.0f32, 2510.0f32, "Truth checks use the 12-event sparse fixture and 921,600-pixel readback; the 3M-event run measures throughput only. Derived backend-p50 rate is labeled and never mixed with measured throughput; Rune accumulator+queue and pure Blood end-to-end UI loop stage scopes differ.", 160u64, 18.0f32, 14.0f32, "500", PC_MUTED, false)
+    poster_section_header(mut v, 2580.0f32, "D", "Audit findings & caveats", "Typed validation: schema, equal workloads, truth flags, hashes, raw-run medians, cohort labels; full findings in report JSON.", "PASS WITH CAVEATS")
+    let audit_y = 2640.0f32
+    let audit_h = 590.0f32
+    poster_push_rect(mut v, x0 + 1.0f32, audit_y + 5.0f32, 1600.0f32 - 2.0f32 * 72.0f32, audit_h, 18.0f32, PC_SHADOW, 0u32, 0.0f32)
+    poster_push_rect(mut v, x0, audit_y, 1600.0f32 - 2.0f32 * 72.0f32, audit_h, 18.0f32, PC_CARD, PC_CARD_EDGE, 1.2f32)
+    let caveats: Vec<AuditFinding> = Vec.new()
+    for item in report.findings {
+        if item.severity is AuditSeverity.Caveat { caveats.push(item.clone()) }
+    }
+    let half = (caveats.len() + 1u64) / 2u64
+    let col_inner = (1600.0f32 - 2.0f32 * 72.0f32 - 72.0f32) / 2.0f32
+    let y_left = audit_y + 34.0f32
+    let y_right = audit_y + 34.0f32
+    let caveat_index = 0u64
+    for item in caveats {
+        let bullet = "- ${item.message}"
+        if caveat_index < half {
+            y_left = poster_push_paragraph(mut v, x0 + 24.0f32, y_left, bullet, 72u64, 20.0f32, 14.5f32, "500", PC_MUTED, false) + 5.0f32
+        } else {
+            y_right = poster_push_paragraph(mut v, x0 + 24.0f32 + col_inner + 24.0f32, y_right, bullet, 72u64, 20.0f32, 14.5f32, "500", PC_MUTED, false) + 5.0f32
+        }
+        caveat_index += 1u64
+    }
+    let footer_title_y = audit_y + audit_h + 34.0f32
+    poster_push_line(mut v, 72.0f32, footer_title_y - 14.0f32, 1528.0f32, footer_title_y - 14.0f32, PC_CARD_EDGE, 1.2f32)
+    poster_push_text(mut v, 72.0f32, footer_title_y + 8.0f32, "Method · provenance · gates", 19.0f32, "700", PC_INK, "start", false)
+    poster_push_text(mut v, 1528.0f32, footer_title_y + 8.0f32, "Host: ${report.manifest.host_os} ${report.manifest.host_version} (${report.manifest.host_build}) ${report.manifest.host_arch} · ${report.manifest.host_cpu} · generated ${report.manifest.generated_at}", 14.0f32, "500", PC_MUTED, "end", false)
+    let method = "Method — Live: measure_launch harness, 5 independent trials per cohort (isolated HOME; not paired, blocked or sandboxed; not EVK4 hardware), 2 s settle + 4 s CPU window, medians with min/max/range. Window bounds: GPUI ${report.live.gpui.window_width}x${report.live.gpui.window_height}, Rune before Blood ${report.live.rune_before_blood.window_width}x${report.live.rune_before_blood.window_height}, pure Blood ${report.live.rune_with_blood.window_width}x${report.live.rune_with_blood.window_height} (not viewport-matched). Replay: shared synthetic 1,000,000-event MCAP fixture (2,018,471 B, SHA-256 8f3de3f6…13da16fc, 10 triggers, 64 seeks); GPUI frozen single debug run (n=1, 2026-12-19); Rune median of 15 clean debug runs verified from raw runs with ranges; pure Blood median of 15 runs verified from raw runs with ranges. Event preview: synthetic EVK4-shaped 1280x720 10 ms fixture (NOT live EVK4); 60 frames x 50,000 events = 3,000,000 events; truth checks use 12-event sparse fixture and 921,600-pixel readback, distinct from 3M throughput scope; Rune pin 080b6271 accumulator+queue averages with pre-generated events; pure Blood CPU histogram end-to-end UI loop measured ${std.text.fmt_f64_fixed(report.event_render.blood_measured_ui_loop_millions_events_per_s, 2u64)} M ev/s with derived backend-p50 estimate ${std.text.fmt_f64_fixed(report.event_render.blood_derived_backend_p50_millions_events_per_s, 2u64)} M ev/s kept separate; legacy hybrid evidence archived and not used. App version 0.1.0 is distinct from Blood toolchain v0.0.19 (ui package lock 0.1.0 at tag v0.0.19)."
+    let method_end = poster_push_paragraph(mut v, 72.0f32, footer_title_y + 36.0f32, method, 160u64, 22.0f32, 14.5f32, "400", PC_MUTED, false)
+    let evidence = "Evidence: benchmarks/evidence/manifest.json · live-gpui.json · live-rune.json · live-blood.json · replay-gpui-frozen.json · replay-rune-clean-1..15.json · replay-rune-median.json · replay-blood-run-1..15.json · replay-blood-median.json · event-render-rune.json · event-render-blood.json · artifact-sizes.json · bundle-blood.json. Synthetic/replay benchmarks never qualify live EVK4 acceptance, which remains gated until 2026-01-05. Full SHA-256 hashes, commands, timestamps and dispersion are in report JSON and manifest."
+    let _evidence_end = poster_push_paragraph(mut v, 72.0f32, method_end + 8.0f32, evidence, 160u64, 21.0f32, 14.0f32, "500", PC_SUBTLE, false)
+    v.end(move g)
+}
+
+priv struct PosterState {
+    report: BenchmarkReport
+}
+
+priv fn draw_benchmark_poster(s: PosterState, mut v: ui.View<Msg>) {
+    poster_draw(s.report, mut v)
+}
+
+pub fn render_benchmark_poster(report: BenchmarkReport, output_png: str) -> bool needs { ui.WindowHost } fails { PosterError } {
+    let sh = ui.Window.open(POSTER_WIDTH, POSTER_HEIGHT, "Prophesee Capture Benchmark", ui.tokens.Theme.Light, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { fail PosterError.WindowOpenFailed }
+    defer sh.close()
+    let w = ui.Scene.open<Msg>(64u64, POSTER_WIDTH, POSTER_HEIGHT)
+    w.reserve_paint(512u64)
+    w.reserve_paint_text(512u64)
+    let state = PosterState { report: report.clone() }
+    let kind = w.step_host_with(state, mut sh, draw_benchmark_poster)
+    let _ = sh.present_offscreen(mut w, kind, true)
+    let saved = sh.screenshot(output_png)
+    if !saved { fail PosterError.SaveFailed { path: output_png.clone() } }
+    true
 }

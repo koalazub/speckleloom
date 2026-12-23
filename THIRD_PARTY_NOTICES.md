@@ -27,10 +27,10 @@ Retained benchmark evidence and the local `snapshots/00-benchmark-comparison.png
 | --- | --- | --- | --- | --- |
 | GPUI and gpui_platform | 0.3.0, gpui revision `29358526635178823e10facbc4c0d1f713deeb0f` | Apache-2.0 | https://github.com/zed-industries/gpui | Cohort 1 GPUI baseline (commit `24ed3a8f`) |
 | font-kit | Zed fork, revision `94b0f28` | MIT OR Apache-2.0 | https://github.com/zed-industries/font-kit | Cohort 1 GPUI baseline font dependency |
-| Rune | 0.0.1, historical pins `8d5f85715696d29f424ffc80a0d0c5f89957e0d0` (pin `8d5f857`) and `080b6271e3f0d3e15b2d7c0a718265217a6a8084` (pin `080b6271`) | MIT | https://github.com/anomalyco/rune | Cohort 2 Rune before Blood (commit `3fadaf10`) and Cohort 3 Rune with Blood v0.0.19 |
-| Rune forks (winit, wgpu, naga, accesskit) | Historical pins as above | MIT OR Apache-2.0 | https://github.com/anomalyco/rune | Cohort 2 and Cohort 3 historical Rune UI stack |
+| Rune | 0.0.1, historical pins `8d5f85715696d29f424ffc80a0d0c5f89957e0d0` (pin `8d5f857`) and `080b6271e3f0d3e15b2d7c0a718265217a6a8084` (pin `080b6271`) | MIT | https://github.com/anomalyco/rune | Cohort 2 Rune before Blood (commit `3fadaf10`) and the archived superseded Cohort 3 Rune-with-Blood hybrid evidence |
+| Rune forks (winit, wgpu, naga, accesskit) | Historical pins as above | MIT OR Apache-2.0 | https://github.com/anomalyco/rune | Cohort 2 and archived superseded hybrid Rune UI stack |
 
-GPUI and Rune were used by the legacy comparison implementations only; the shipped product contains no GPUI, Rune or other legacy runtime code.
+GPUI and Rune were used by the legacy comparison implementations only; the shipped product and active Cohort 3 are pure Blood and contain no GPUI, Rune or other legacy runtime code.
 
 ## Licensing notes
 

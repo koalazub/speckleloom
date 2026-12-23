@@ -120,7 +120,7 @@
         git_id=$(receipt_id "blood.pkg.git.v1" "${bloodUrl}" "${bloodPin.commit}" "${dep.path}" "${dep.hash}")
         printf '%s' "$git_id" > "$out/.git-$git_id"
         ws_id=$(receipt_id "blood.pkg.ws-member.v1" "${bloodUrl}" "${bloodPin.commit}" "${dep.name}")
-        printf '%s\\n%s\\n' "$ws_id" "${dep.path}" > "$out/.ws-$ws_id"
+        printf '%s\n%s\n' "$ws_id" "${dep.path}" > "$out/.ws-$ws_id"
         ${lib.optionalString (dep ? tagRef) ''
           tag_id=$(receipt_id "blood.pkg.tag.v1" "${bloodUrl}" "${dep.tagRef}" "${bloodPin.commit}")
           printf '%s' "$tag_id" > "$out/.tag-$tag_id"
@@ -144,12 +144,17 @@
               context="$1"
               shift
               {
-                printf "\\\\$(printf '%03o' "$#")"
+                printf "\\$(printf '%03o' "$#")"
                 for part in "$@"; do
-                  printf "\\\\$(printf '%03o' "''${#part}")"
+                  len=''${#part}
+                  while [ "$len" -ge 128 ]; do
+                    printf "\\$(printf '%03o' $(( (len & 127) | 128 )))"
+                    len=$(( len >> 7 ))
+                  done
+                  printf "\\$(printf '%03o' "$len")"
                   printf '%s' "$part"
                 done
-              } | b3sum --derive-key "$context" --no-names | tr -d '\\n'
+              } | b3sum --derive-key "$context" --no-names | tr -d '\n'
             }
             ${bloodPackageTreeSetup}
             ${bloodPackageReceiptSetup}
@@ -176,6 +181,9 @@
         buildPhase = ''
           runHook preBuild
           chmod -R u+w .
+          mkdir -p benchmarks
+          cp -R ${source}/benchmarks/evidence benchmarks/evidence
+          chmod -R u+w benchmarks
           work="$TMPDIR/prophesee-capture-build"
           mkdir -p "$work/home"
           cp -R ${bloodPackageCache} "$work/blood-cache"

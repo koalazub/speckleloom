@@ -5,11 +5,14 @@ pub const MCAP_EVENT_MAGIC: [u8; 4] = b"EVB1"
 pub const MCAP_TRIGGER_MAGIC: [u8; 4] = b"TRG1"
 pub const MCAP_EVENT_TOPIC: str = "/events"
 pub const MCAP_TRIGGER_TOPIC: str = "/triggers"
+pub const MCAP_PIEZO_TOPIC: str = "/piezo/samples"
+pub const MCAP_LVDT_TOPIC: str = "/lvdt/samples"
 pub const MCAP_EVENT_SCHEMA_NAME: str = "speckle.events.v1"
 pub const MCAP_TRIGGER_SCHEMA_NAME: str = "speckle.triggers.v1"
 pub const MCAP_MESSAGE_ENCODING: str = "speckle-bin-v1"
 pub const MCAP_MAX_CHUNK_BYTES: u64 = 8_388_608u64
 pub const MCAP_MAX_BATCH_EVENTS: u64 = 200_000u64
+pub const MCAP_MAX_NEEDLE_MESSAGES_PER_CHUNK: u64 = 16_384u64
 pub const MCAP_ACTIVITY_BUCKET_US: u64 = 10_000u64
 pub const MCAP_RECORD_HEADER_BYTES: u64 = 9u64
 pub const MCAP_FOOTER_RECORD_BYTES: u64 = 29u64
@@ -24,6 +27,8 @@ pub enum McapCompression {
 pub enum ChannelRole {
     Event
     Trigger
+    Piezo
+    Lvdt
     Other
 }
 
@@ -119,6 +124,20 @@ pub struct SensorMessage {
     pub count: u64
 }
 
+@derive(Copy, Eq)
+pub enum NeedleMcapChannel {
+    Piezo
+    Lvdt
+}
+
+pub struct NeedleMcapMessage {
+    pub channel: NeedleMcapChannel
+    pub channel_id: u16
+    pub sequence: u32
+    pub log_time: u64
+    pub payload: Vec<u8>
+}
+
 pub struct DecodedChunk {
     pub message_count: u64
     pub event_count: u64
@@ -127,6 +146,8 @@ pub struct DecodedChunk {
     pub retained_bytes: u64
     pub sensor_messages: Vec<SensorMessage>
     pub activity: Vec<ActivityBucket>
+    pub needle_messages: Vec<NeedleMcapMessage>
+    pub needle_payload_bytes: u64
 }
 
 @derive(Copy, Eq)
@@ -163,6 +184,8 @@ pub struct McapScan {
     pub declared_trigger_count: Option<u64>
     pub schema_count: u64
     pub channel_count: u64
+    pub piezo_channel_id: Option<u16> = Option.None
+    pub lvdt_channel_id: Option<u16> = Option.None
 }
 
 pub enum PayloadError {
@@ -226,6 +249,7 @@ pub enum McapError {
     SummaryChunkCountMismatch { declared: u64, actual: u64 }
     SummaryChannelCountMismatch { declared: u64, actual: u64 }
     SummarySchemaCountMismatch { declared: u64, actual: u64 }
+    NeedleMessageLimit { chunk_ordinal: u64, limit: u64 }
     TimestampRegression { stream: SensorKind, chunk_ordinal: u64, previous_us: u64, first_us: u64 }
     Payload { source: PayloadError }
 }
@@ -277,6 +301,8 @@ pub fn ChannelRole.label(role: ChannelRole) -> str {
     match role {
         .Event => "event"
         .Trigger => "trigger"
+        .Piezo => "piezo"
+        .Lvdt => "lvdt"
         .Other => "other"
     }
 }
@@ -369,6 +395,7 @@ pub fn McapError.message(error: McapError) -> str {
         .SummaryChunkCountMismatch { declared, actual } => "MCAP summary declares ${declared} chunks but the data section has ${actual}"
         .SummaryChannelCountMismatch { declared, actual } => "MCAP summary declares ${declared} channels but ${actual} were parsed"
         .SummarySchemaCountMismatch { declared, actual } => "MCAP summary declares ${declared} schemas but ${actual} were parsed"
+        .NeedleMessageLimit { chunk_ordinal, limit } => "MCAP chunk ${chunk_ordinal} has more than ${limit} needle channel messages"
         .TimestampRegression { stream, chunk_ordinal, previous_us, first_us } => "MCAP chunk ${chunk_ordinal} ${stream.label()} timestamps regress from ${previous_us} to ${first_us}"
         .Payload { source } => "MCAP payload is invalid: ${source.message()}"
     }
@@ -485,6 +512,10 @@ priv fn parse_channel_role(topic: str) -> ChannelRole {
         ChannelRole.Event
     } else if topic == MCAP_TRIGGER_TOPIC {
         ChannelRole.Trigger
+    } else if topic == MCAP_PIEZO_TOPIC {
+        ChannelRole.Piezo
+    } else if topic == MCAP_LVDT_TOPIC {
+        ChannelRole.Lvdt
     } else {
         ChannelRole.Other
     }
@@ -958,7 +989,7 @@ pub fn scan_mcap(bytes: [u8]) -> McapScan fails { McapError } {
                 let topic = parsed.topic
                 let encoding = parsed.encoding
                 let role = parse_channel_role(topic)
-                if role != ChannelRole.Other && encoding != MCAP_MESSAGE_ENCODING {
+                if (role is .Event || role is .Trigger) && encoding != MCAP_MESSAGE_ENCODING {
                     fail McapError.UnsupportedChannelEncoding { channel_id, encoding }
                 }
                 if !channels.contains(channel_id) {
@@ -1059,7 +1090,7 @@ pub fn scan_mcap(bytes: [u8]) -> McapScan fails { McapError } {
                     let topic = parsed.topic
                     let encoding = parsed.encoding
                     let role = parse_channel_role(topic)
-                    if role != ChannelRole.Other && encoding != MCAP_MESSAGE_ENCODING {
+                    if (role is .Event || role is .Trigger) && encoding != MCAP_MESSAGE_ENCODING {
                         fail McapError.UnsupportedChannelEncoding { channel_id, encoding }
                     }
                     if !channels.contains(channel_id) {
@@ -1097,6 +1128,8 @@ pub fn scan_mcap(bytes: [u8]) -> McapScan fails { McapError } {
     }
     let event_channel_id: Option<u16> = .None
     let trigger_channel_id: Option<u16> = .None
+    let piezo_channel_id: Option<u16> = .None
+    let lvdt_channel_id: Option<u16> = .None
     for pair in channels.into_entries() {
         let entry = pair.1
         let schema_role: SchemaRole = match schemas.get_cloned(entry.schema_id) {
@@ -1120,6 +1153,18 @@ pub fn scan_mcap(bytes: [u8]) -> McapScan fails { McapError } {
                 match trigger_channel_id {
                     .Some(_) => fail McapError.DuplicateChannel { role: ChannelRole.Trigger }
                     .None => trigger_channel_id = .Some(entry.id)
+                }
+            }
+            .Piezo => {
+                match piezo_channel_id {
+                    .Some(_) => fail McapError.DuplicateChannel { role: ChannelRole.Piezo }
+                    .None => piezo_channel_id = .Some(entry.id)
+                }
+            }
+            .Lvdt => {
+                match lvdt_channel_id {
+                    .Some(_) => fail McapError.DuplicateChannel { role: ChannelRole.Lvdt }
+                    .None => lvdt_channel_id = .Some(entry.id)
                 }
             }
             .Other => ()
@@ -1180,6 +1225,8 @@ pub fn scan_mcap(bytes: [u8]) -> McapScan fails { McapError } {
         declared_trigger_count: run_stats.triggers_total
         schema_count
         channel_count
+        piezo_channel_id
+        lvdt_channel_id
     }
 }
 
@@ -1248,6 +1295,26 @@ priv fn contains_channel_id(ids: [u16], channel_id: u16) -> bool {
     false
 }
 
+priv fn needle_channel_for_id(scan: McapScan, channel_id: u16) -> Option<NeedleMcapChannel> {
+    match scan.piezo_channel_id {
+        .Some(piezo_id) => {
+            if channel_id == piezo_id {
+                return .Some(NeedleMcapChannel.Piezo)
+            }
+        }
+        .None => ()
+    }
+    match scan.lvdt_channel_id {
+        .Some(lvdt_id) => {
+            if channel_id == lvdt_id {
+                return .Some(NeedleMcapChannel.Lvdt)
+            }
+        }
+        .None => ()
+    }
+    .None
+}
+
 pub fn decode_chunk(bytes: [u8], scan: McapScan, chunk: McapChunk) -> DecodedChunk fails { McapError } {
     let start = chunk.compressed_offset
     let size = chunk.compressed_size
@@ -1291,6 +1358,8 @@ pub fn decode_chunk(bytes: [u8], scan: McapScan, chunk: McapChunk) -> DecodedChu
 priv fn decode_chunk_records(data: [u8], chunk: McapChunk, scan: McapScan) -> DecodedChunk fails { McapError } {
     let sensor_messages: Vec<SensorMessage> = Vec.new()
     let activity: Vec<ActivityBucket> = Vec.new()
+    let needle_messages: Vec<NeedleMcapMessage> = Vec.new()
+    let needle_payload_bytes = 0u64
     let reader = std.bytes.Reader.new(data)
     let message_count = 0u64
     let event_count = 0u64
@@ -1321,7 +1390,7 @@ priv fn decode_chunk_records(data: [u8], chunk: McapChunk, scan: McapScan) -> De
             .Message => {
                 let message_reader = std.bytes.Reader.new(payload)
                 let channel_id = read_u16(mut message_reader)?
-                let _sequence = read_u32(mut message_reader)?
+                let sequence = read_u32(mut message_reader)?
                 let log_time = read_u64(mut message_reader)?
                 let _publish_time = read_u64(mut message_reader)?
                 let payload_len = message_reader.remaining()
@@ -1345,6 +1414,24 @@ priv fn decode_chunk_records(data: [u8], chunk: McapChunk, scan: McapScan) -> De
                         }
                     }
                     .None => log_end = .Some(log_time)
+                }
+                match needle_channel_for_id(scan, channel_id) {
+                    .Some(kind) => {
+                        if needle_messages.len() >= MCAP_MAX_NEEDLE_MESSAGES_PER_CHUNK {
+                            fail McapError.NeedleMessageLimit { chunk_ordinal: chunk.ordinal, limit: MCAP_MAX_NEEDLE_MESSAGES_PER_CHUNK }
+                        }
+                        let payload_copy: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+                        payload_copy.push_bytes(message_data)
+                        needle_payload_bytes = needle_payload_bytes.saturating_add(payload_copy.len())
+                        needle_messages.push(NeedleMcapMessage {
+                            channel: kind
+                            channel_id: channel_id
+                            sequence: sequence
+                            log_time: log_time
+                            payload: payload_copy
+                        })
+                    }
+                    .None => ()
                 }
                 if channel_id == scan.event_channel_id {
                     let summary = try {
@@ -1431,7 +1518,10 @@ priv fn decode_chunk_records(data: [u8], chunk: McapChunk, scan: McapScan) -> De
     if observed_start != chunk.message_start_time || observed_end != chunk.message_end_time {
         fail McapError.ChunkLogBoundsMismatch { ordinal: chunk.ordinal, observed_start, observed_end, header_start: chunk.message_start_time, header_end: chunk.message_end_time }
     }
-    let retained_bytes = sensor_messages.cap().saturating_mul(std.mem.size_of<SensorMessage>()).saturating_add(activity.cap().saturating_mul(std.mem.size_of<ActivityBucket>()))
+    let retained_bytes = sensor_messages.cap().saturating_mul(std.mem.size_of<SensorMessage>())
+        .saturating_add(activity.cap().saturating_mul(std.mem.size_of<ActivityBucket>()))
+        .saturating_add(needle_messages.cap().saturating_mul(std.mem.size_of<NeedleMcapMessage>()))
+        .saturating_add(needle_payload_bytes)
     DecodedChunk {
         message_count
         event_count
@@ -1440,5 +1530,7 @@ priv fn decode_chunk_records(data: [u8], chunk: McapChunk, scan: McapScan) -> De
         retained_bytes
         sensor_messages
         activity
+        needle_messages
+        needle_payload_bytes
     }
 }

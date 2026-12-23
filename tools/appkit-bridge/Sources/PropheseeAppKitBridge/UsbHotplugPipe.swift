@@ -84,7 +84,7 @@ final class UsbHotplugPipe: Sendable {
                     guard let base = buffer.baseAddress else {
                         return -1
                     }
-                    return Darwin.write(writeDescriptor, base, buffer.count)
+                    return Int32(clamping: Darwin.write(writeDescriptor, base, buffer.count))
                 }
                 if result == 1 {
                     return

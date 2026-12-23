@@ -5,6 +5,6 @@ enum BridgeCString {
         guard let pointer else {
             return nil
         }
-        return String(validatingUTF8: pointer)
+        return String(validatingCString: pointer)
     }
 }

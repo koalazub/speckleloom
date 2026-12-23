@@ -65,6 +65,10 @@ enum SystemAppearance: Equatable, Sendable {
     }
 }
 
+struct SystemPreferencesCallbacks: Sendable {
+    let callback: @convention(c) (UInt32) -> Void
+}
+
 struct SystemPreferencesSnapshot: Equatable, Sendable {
     let increaseContrast: Bool
     let reduceMotion: Bool
@@ -113,8 +117,8 @@ final class SystemPreferencesObserver {
     private var observations: [Observation] = []
     private var lifecycle: Lifecycle = .active
 
-    init(callback: @escaping @convention(c) (UInt32) -> Void) {
-        self.callback = callback
+    init(callbacks: SystemPreferencesCallbacks) {
+        self.callback = callbacks.callback
         self.observations = []
         let themeToken = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"),

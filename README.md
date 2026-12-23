@@ -66,10 +66,10 @@ The window is organized into three panes: a left rail for source, setup, and ben
 
 ## Running and further documentation
 
-The repository uses a Nix flake for reproducible tooling and `just` as its stable task entry point so commands stay discoverable even as workflows evolve. Enter the environment (`nix develop` or `direnv allow`) and run `just --list` to see current build, test, package, and install tasks. Live EVK4 and physical shaker rig validation remain a separate lab acceptance gate from software and offline replay verification.
+The repository uses a Nix flake for reproducible tooling and `just` as its stable task entry point so commands stay discoverable even as workflows evolve. Enter the environment (`nix develop` or `direnv allow`) and run `just --list` to see current build, test, package, and install tasks. Live EVK4 and physical shaker rig validation remain a separate lab acceptance gate from software and offline replay verification; current synthetic/replay benchmarks and the locally generated poster source are documented in `docs/benchmarks.md`.
 
 ![Reproducible Nix environment, just task surface, and separate verification gates](docs/diagrams/07-dev-workflow.svg)
 
-- [docs/benchmarks.md](docs/benchmarks.md) — Three-cohort benchmark methodology, metrics, and refresh contract.
+- [docs/benchmarks.md](docs/benchmarks.md) — Three-cohort benchmark methodology, Pure Blood results, caveats, poster provenance, and rerun commands.
 - [docs/blood-ui-audit.md](docs/blood-ui-audit.md) — Active UI, host, and physical shaker safety audit findings.
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Upstream versions, licenses, and attribution.

@@ -336,7 +336,7 @@ test "surface navigation opens each secondary pane and returns to capture" {
     assert st.recording_phase is .Idle
 }
 
-test "device controls and settings keep unknown values and bridge-required controls" {
+test "device controls and settings fail closed with unknown values and accessible disabled reasons" {
     let st = AppState {}
     st.surface = ShellSurface.DeviceControls
     let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
@@ -347,9 +347,14 @@ test "device controls and settings keep unknown values and bridge-required contr
     let pane = body.child("device-controls-surface")
     let pane_before = w.rect_of(pane)
     let left_before = w.rect_of(body.child("left-rail"))
-
-    w.input_with(mut st, ui.Input.Activate { id: pane.child("device-controls-header").child("device-controls-actions").child("device-apply") }, draw, on)
+    let apply = pane.child("device-controls-header").child("device-controls-actions").child("device-apply")
+    let .Some(apply_sem) = w.a11y.node(apply) else { assert false; return }
+    assert (apply_sem.flags & ui.DISABLED) != 0u8
+    assert apply_sem.value_len > 0u32
+    assert w.a11y.speak(apply).contains("native supervisor adapter is not wired")
+    st.on(Msg.Interactive(InteractiveMsg.Hardware(InteractiveHardwareMsg.Request(InteractiveHardwareRequest.ApplyCameraSettings))))
     assert st.show_notice
+    assert st.notice.contains("native supervisor adapter is not wired")
     assert st.surface is .DeviceControls
     assert st.camera_state is .Unknown
     assert st.piezo_state is .Unknown
@@ -358,6 +363,8 @@ test "device controls and settings keep unknown values and bridge-required contr
     assert st.scope_state is .Unknown
     assert st.bridge_state is .Unavailable
     assert st.recording_phase is .Idle
+    assert st.interactive.hardware.action is .Blocked { reason: .SupervisorUnavailable }
+    w.invalidate()
     let _ = w.step_with(st, mut sh, text, draw)
     assert w.rect_of(pane) == pane_before
     assert w.rect_of(body.child("left-rail")) == left_before
@@ -374,6 +381,7 @@ test "device controls and settings keep unknown values and bridge-required contr
     assert w.rect_of(settings) is .Some(_)
     w.input_with(mut st, ui.Input.Activate { id: settings.child("settings-scroll").child("settings-startup").child("settings-apply-startup") }, draw, on)
     assert st.show_notice
+    assert st.notice.contains("no unsaved setting changes to apply")
     assert st.surface is .Settings
     assert st.camera_state is .Unknown
     assert st.piezo_state is .Unknown
@@ -396,6 +404,11 @@ test "replay pane navigates controls, timeline, needle and piezo without fabrica
     let content = replay.child("replay-content")
     assert w.rect_of(replay) is .Some(_)
     assert w.rect_of(content.child("replay-controls-pane")) is .Some(_)
+    assert w.rect_of(content.child("replay-ui")) is .Some(_)
+    let primary = content.child("replay-ui").child("replay-transport-pane").child("replay-controls-actions").child("replay-primary")
+    let .Some(primary_sem) = w.a11y.node(primary) else { assert false; return }
+    assert (primary_sem.flags & ui.DISABLED) != 0u8
+    assert primary_sem.value_len > 0u32
 
     w.input_with(mut st, ui.Input.Activate { id: tabs.child("replay-tab-timeline") }, draw, on)
     assert st.replay_section is .Timeline && !st.show_notice
@@ -416,8 +429,7 @@ test "replay pane navigates controls, timeline, needle and piezo without fabrica
     w.input_with(mut st, ui.Input.Activate { id: tabs.child("replay-tab-controls") }, draw, on)
     assert st.replay_section is .Controls
     let _ = w.step_with(st, mut sh, text, draw)
-    w.input_with(mut st, ui.Input.Activate { id: content.child("replay-controls-pane").child("replay-controls-actions").child("replay-play") }, draw, on)
-    assert st.show_notice
+    assert st.interactive.replay.transport is .Unloaded
     assert st.replay_section is .Controls
     assert st.replay_controls_state is .Unavailable
     assert st.replay_timeline_state is .Unavailable
@@ -425,6 +437,7 @@ test "replay pane navigates controls, timeline, needle and piezo without fabrica
     assert st.replay_piezo_state is .Unavailable
     assert st.camera_state is .Unknown
     assert st.piezo_state is .Unknown
+    assert st.replay_ui.phase is .Unavailable
 }
 
 test "recording context, provenance and about panes expose typed sections" {
@@ -761,3 +774,380 @@ test "trackpad fields survive and nested scroll containment stops wheel propagat
     w.input_with(mut st, ui.Input.Wheel { x: 220.0, y: 40.0, dy: 120.0 }, nested_scroll_draw, on)
     assert w.scroll_of(outer) > 0.0
 }
+
+test "shutdown cleanup stages are transactional and fail closed" {
+    let idle = AppState {}
+    for stage in prophesee_capture.app_loop.ShutdownStage.sequence() {
+        assert cleanup_shutdown(mut idle, stage) == prophesee_capture.app_loop.ShutdownStageOutcome.Confirmed
+    }
+    assert !idle.show_notice
+
+    let recording = AppState {}
+    recording.recording_phase = RecordingPhase.Recording
+    assert cleanup_shutdown(mut recording, prophesee_capture.app_loop.ShutdownStage.FlushRecording) == prophesee_capture.app_loop.ShutdownStageOutcome.Failed {
+        fault: prophesee_capture.app_loop.ShutdownFault.RecordingFlushFailed
+    }
+    assert recording.show_notice
+    assert recording.notice.contains("recording flush failed")
+
+    let runtime_active = AppState {}
+    runtime_active.runtime.recording = RecordingLifecycle.Recording { declaration: RecordingDeclaration {}, generation: 1u64 }
+    assert cleanup_shutdown(mut runtime_active, prophesee_capture.app_loop.ShutdownStage.FlushRecording) == prophesee_capture.app_loop.ShutdownStageOutcome.Failed {
+        fault: prophesee_capture.app_loop.ShutdownFault.RecordingFlushFailed
+    }
+
+    let armed = AppState {}
+    armed.report_wavegen_output(WavegenDisplayState.ConfirmedOn)
+    assert cleanup_shutdown(mut armed, prophesee_capture.app_loop.ShutdownStage.DisarmWavegen) == prophesee_capture.app_loop.ShutdownStageOutcome.Failed {
+        fault: prophesee_capture.app_loop.ShutdownFault.WavegenDisarmFailed
+    }
+    assert armed.wavegen_output is WavegenDisplayState.Faulted
+    assert armed.show_notice
+    assert armed.notice.contains("power amplifier")
+    assert !armed.wavegen_output.label().contains("OFF")
+
+    let pending = AppState {}
+    pending.request_disarm()
+    assert cleanup_shutdown(mut pending, prophesee_capture.app_loop.ShutdownStage.DisarmWavegen) == prophesee_capture.app_loop.ShutdownStageOutcome.Failed {
+        fault: prophesee_capture.app_loop.ShutdownFault.WavegenDisarmFailed
+    }
+    assert pending.wavegen_output is WavegenDisplayState.Faulted
+
+    let faulted = AppState {}
+    faulted.report_wavegen_output(WavegenDisplayState.Faulted)
+    assert cleanup_shutdown(mut faulted, prophesee_capture.app_loop.ShutdownStage.DisarmWavegen) == prophesee_capture.app_loop.ShutdownStageOutcome.Failed {
+        fault: prophesee_capture.app_loop.ShutdownFault.WavegenDisarmFailed
+    }
+
+    let confirmed_off = AppState {}
+    confirmed_off.report_wavegen_output(WavegenDisplayState.ConfirmedOff)
+    assert cleanup_shutdown(mut confirmed_off, prophesee_capture.app_loop.ShutdownStage.DisarmWavegen) == prophesee_capture.app_loop.ShutdownStageOutcome.Confirmed
+
+    let unknown_link = AppState {}
+    unknown_link.wavegen_state = HardwareState.Ready
+    assert cleanup_shutdown(mut unknown_link, prophesee_capture.app_loop.ShutdownStage.DisarmWavegen) == prophesee_capture.app_loop.ShutdownStageOutcome.Failed {
+        fault: prophesee_capture.app_loop.ShutdownFault.WavegenDisarmFailed
+    }
+    assert unknown_link.wavegen_output is WavegenDisplayState.Faulted
+
+    let display_restore = AppState {}
+    display_restore.setup_bench.bench.display_restore = DisplayRestoreState.Restorable
+    assert cleanup_shutdown(mut display_restore, prophesee_capture.app_loop.ShutdownStage.RestoreDisplays) == prophesee_capture.app_loop.ShutdownStageOutcome.Failed {
+        fault: prophesee_capture.app_loop.ShutdownFault.DisplayRestoreFailed
+    }
+    assert display_restore.show_notice
+    assert display_restore.notice.contains("DSO-X 2024A")
+
+    let reap = AppState {}
+    assert cleanup_shutdown(mut reap, prophesee_capture.app_loop.ShutdownStage.ReapWorkers) == prophesee_capture.app_loop.ShutdownStageOutcome.Confirmed
+}
+
+test "app loop intercepts quit close events and runs shell shutdown cleanup" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(1100.0, 800.0, "shell-app-loop-test", ui.tokens.Theme.Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        assert sh.post_event(ui.engine.EV_QUIT, ui.QUIT_APP, 0, 0)
+        let w = ui.Scene.new<Msg>(1100.0, 800.0)
+        w.prefer(.Instant)
+        let st = AppState {}
+        let rc = prophesee_capture.app_loop.drive_window(mut sh, mut w, mut st, Msg.RequestQuit, Msg.RequestClose, draw, on, cleanup_shutdown)
+        assert rc == 0u8
+        assert !sh.is_open()
+        assert st.camera_state is .Unknown
+        assert st.wavegen_output is .Unknown
+        assert st.recording_phase is .Idle
+    }
+}
+
+test "shell draw uses viewport snapshots, responds to resize and honors accessibility preferences" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    w.input_with(mut st, ui.Input.Resize { width: 900.0, height: 700.0 }, draw, on)
+    assert w.step_with(st, mut sh, text, draw) is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport }
+    let stacked = resolve_shell_layout(900.0, 700.0, RAIL_DEFAULT_WIDTH_REM, false, RAIL_DEFAULT_WIDTH_REM, false)
+    assert stacked.mode is ShellMode.Stacked
+    let preview_path = ui.key("capture-root").child("capture-shell").child("capture-body").child("preview-pane")
+    assert w.rect_of(preview_path) is .Some(_)
+
+    let prefs = AppState {}
+    prefs.on(Msg.SetReduceMotion(true))
+    prefs.on(Msg.SetIncreaseContrast(true))
+    assert prefs.reduce_motion && prefs.increase_contrast
+    let contrast_theme = shell_theme(prefs.theme_light, prefs.increase_contrast)
+    assert palette_kind(contrast_theme) is .ContrastDark
+    assert shell_transition(prefs.reduce_motion) is .Snap
+    prefs.on(Msg.SetReduceMotion(false))
+    prefs.on(Msg.SetIncreaseContrast(false))
+    assert !prefs.reduce_motion && !prefs.increase_contrast
+}
+
+test "setup and bench rail tabs render wired panes and fail closed without hardware" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 1200.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+    let left = body.child("left-rail")
+    w.input_with(mut st, ui.Input.Activate { id: left.child("rail-tabs").child("rail-tab-setup") }, draw, on)
+    assert st.bench_tab is BenchTab.Setup
+    let _ = w.step_with(st, mut sh, text, draw)
+    let setup = left.child("setup-rail-pane")
+    assert w.rect_of(setup) is .Some(_)
+    let open_context = setup.child("setup-content").child("setup-context-section").child("setup-context-actions").child("setup-open-context")
+    assert w.rect_of(open_context) is .Some(_)
+    w.input_with(mut st, ui.Input.Activate { id: open_context }, draw, on)
+    assert st.surface is ShellSurface.RecordingContext
+    assert st.bench_tab is BenchTab.Setup
+    let _ = w.step_with(st, mut sh, text, draw)
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-primary").child("nav-capture") }, draw, on)
+    assert st.surface is ShellSurface.Capture
+    let _ = w.step_with(st, mut sh, text, draw)
+    w.input_with(mut st, ui.Input.Activate { id: left.child("rail-tabs").child("rail-tab-bench") }, draw, on)
+    assert st.bench_tab is BenchTab.Bench
+    let _ = w.step_with(st, mut sh, text, draw)
+    let bench = left.child("bench-rail-pane")
+    assert w.rect_of(bench) is .Some(_)
+    let disarm = bench.child("bench-safety").child("bench-disarm-shaker")
+    let .Some(disarm_rect) = w.rect_of(disarm) else { assert false; return }
+    assert disarm_rect.h >= 24.0
+    assert w.a11y.speak(disarm).contains("Disarm Shaker (OUTPut OFF)")
+    w.input_with(mut st, ui.Input.Activate { id: disarm }, draw, on)
+    assert st.show_notice
+    assert st.notice.contains("power amplifier")
+    assert st.wavegen_output is WavegenDisplayState.Unknown
+    assert st.camera_state is HardwareState.Unknown
+    assert st.setup_bench.setup.camera is DeviceCheck.Unknown
+    assert st.setup_bench.bench.wavegen is DeviceCheck.Unknown
+}
+
+test "setup and bench panes stay inside stacked capture scroll at compact sizes" {
+    for pair in [(640.0f32, 480.0f32), (900.0f32, 700.0f32)] {
+        let (width, height) = pair
+        let st = AppState {}
+        st.bench_tab = BenchTab.Bench
+        let w = ui.Scene.open<Msg>(128u64, width, height)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText { advance: 8.5 }
+        let _ = w.step_with(st, mut sh, text, draw)
+        let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+        let bench = body.child("left-rail").child("bench-rail-pane")
+        let .Some(rect) = w.rect_of(bench) else { assert false; return }
+        assert rect.w > 0.0 && rect.h > 0.0
+        assert rect.x >= -1.0 && rect.x + rect.w <= width + 1.0
+        let .Some(disarm) = w.rect_of(bench.child("bench-safety").child("bench-disarm-shaker")) else { assert false; return }
+        assert disarm.h >= 24.0
+        assert disarm.x >= -1.0 && disarm.x + disarm.w <= width + 1.0
+
+        let setup_state = AppState {}
+        setup_state.bench_tab = BenchTab.Setup
+        let sw = ui.Scene.open<Msg>(128u64, width, height)
+        let sh2 = ui.FakeShell {}
+        let _ = sw.step_with(setup_state, mut sh2, text, draw)
+        let setup_pane = ui.key("capture-root").child("capture-shell").child("capture-body").child("left-rail").child("setup-rail-pane")
+        let .Some(setup_rect) = sw.rect_of(setup_pane) else { assert false; return }
+        assert setup_rect.w > 0.0 && setup_rect.h > 0.0
+        assert setup_rect.x >= -1.0 && setup_rect.x + setup_rect.w <= width + 1.0
+    }
+}
+
+test "interactive settings context and provenance update state truthfully" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+    let left = body.child("left-rail")
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-primary").child("nav-settings") }, draw, on)
+    let _ = w.step_with(st, mut sh, text, draw)
+    let settings = body.child("settings-surface")
+    let source_options = settings.child("settings-scroll").child("settings-startup").child("settings-startup-source-options")
+    w.input_with(mut st, ui.Input.Activate { id: source_options.child("settings-source-synthetic") }, draw, on)
+    assert st.interactive.settings.draft.startup_source is InteractiveStartupSource.Synthetic
+    assert st.interactive.settings.status is InteractiveSettingsStatus.Dirty
+    assert !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    w.input_with(mut st, ui.Input.Activate { id: settings.child("settings-scroll").child("settings-startup").child("settings-apply-startup") }, draw, on)
+    assert st.interactive.settings.status is InteractiveSettingsStatus.Failed { reason: InteractiveSettingsReason.StoreNotWired }
+    assert st.show_notice
+    assert st.notice.contains("settings store adapter")
+    assert st.camera_state is HardwareState.Unknown
+    st.on(Msg.DismissNotification)
+    assert !st.show_notice
+
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-device").child("nav-recording-context") }, draw, on)
+    let _ = w.step_with(st, mut sh, text, draw)
+    let context = body.child("recording-context-surface")
+    let declarations = context.child("recording-context-scroll").child("context-declarations")
+    w.input_with(mut st, ui.Input.Activate { id: declarations.child("context-intent-options").child("context-intent-research") }, draw, on)
+    assert st.interactive.recording_context.draft.intent is RecordingIntent.ResearchDeclared
+    assert st.interactive.recording_context.status is InteractiveContextStatus.Dirty
+    w.input_with(mut st, ui.Input.Activate { id: declarations.child("context-calibration-options").child("context-calibration-declared") }, draw, on)
+    assert st.interactive.recording_context.draft.calibration is RecordingCalibrationStatus.OperatorDeclaredCalibrated
+    w.input_with(mut st, ui.Input.Activate { id: context.child("recording-context-header").child("recording-context-actions").child("context-save") }, draw, on)
+    assert st.interactive.recording_context.status is InteractiveContextStatus.Confirmed
+    match st.runtime.recording {
+        RecordingLifecycle.Idle { declaration } => {
+            assert declaration.intent is RecordingLockIntent.ResearchDeclared
+            assert declaration.calibration is RecordingCalibration.OperatorDeclaredCalibrated
+        }
+        _ => assert false,
+    }
+
+    w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-inspect").child("nav-provenance") }, draw, on)
+    let _ = w.step_with(st, mut sh, text, draw)
+    let provenance = body.child("provenance-surface")
+    assert w.rect_of(provenance.child("provenance-scroll").child("provenance-file")) is .Some(_)
+    assert st.interactive.provenance.status is InteractiveProvenanceStatus.Unavailable { reason: InteractiveProvenanceReason.NoRecordingSelected }
+    assert st.interactive.provenance.summary.declared_events.label("events") == "Unknown"
+    w.input_with(mut st, ui.Input.Activate { id: provenance.child("provenance-header").child("provenance-actions").child("provenance-inspect") }, draw, on)
+    assert st.show_notice
+    assert st.interactive.provenance.status is InteractiveProvenanceStatus.Unavailable { reason: InteractiveProvenanceReason.NoRecordingSelected }
+    assert st.interactive.provenance.summary.path == ""
+    assert st.camera_state is HardwareState.Unknown
+}
+
+test "command palette focus view and disarm shortcut stay wired and non-layout-shifting" {
+    let st = AppState {}
+    st.recording_phase = RecordingPhase.Recording
+    let w = ui.Scene.open<Msg>(256u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let shell = ui.key("capture-root").child("capture-shell")
+    let shell_before = w.rect_of(shell)
+    let preview_before = w.rect_of(shell.child("capture-body").child("preview-pane"))
+    w.input_with(mut st, ui.Input.Key { key: .Char { ch: 107u32 }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert st.commands.overlay is prophesee_capture.commands.CommandOverlay.Palette
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.focused() == command_palette_search_id()
+    let palette_layer = ui.key("capture-root").child("command-palette-scope").child("command-palette-layer")
+    assert w.rect_of(palette_layer) is .Some(_)
+    assert w.rect_of(shell) == shell_before
+    assert w.rect_of(shell.child("capture-body").child("preview-pane")) == preview_before
+    w.input_with(mut st, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, on)
+    assert st.commands.overlay is prophesee_capture.commands.CommandOverlay.None
+    let _ = w.step_with(st, mut sh, text, draw)
+
+    w.input_with(mut st, ui.Input.Key { key: .Char { ch: 107u32 }, mods: ui.Mods { ctrl: true } }, draw, on)
+    assert st.commands.overlay is prophesee_capture.commands.CommandOverlay.Palette
+    st.on(Msg.Command(prophesee_capture.commands.CommandMessage.PaletteQueryChanged { query: "disarm shaker" }))
+    w.invalidate()
+    let _ = w.step_with(st, mut sh, text, draw)
+    let row0 = palette_layer.child("command-palette-panel").child("command-palette-list").child("command-palette-row-0")
+    assert w.rect_of(row0) is .Some(_)
+    assert w.a11y.speak(row0).contains("Disarm Shaker")
+    w.input_with(mut st, ui.Input.Activate { id: row0 }, draw, on)
+    assert st.commands.overlay is prophesee_capture.commands.CommandOverlay.None
+    assert st.wavegen_output is WavegenDisplayState.DisarmPending
+    assert st.disarm_generation == 1u64
+    assert st.commands.safety is prophesee_capture.commands.ShakerSafetyState.DisarmPending
+    assert st.commands.safety_generation == 1u64
+    assert !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+
+    w.input_with(mut st, ui.Input.Key { key: .Char { ch: FOCUS_VIEW_SHORTCUT_CHAR }, mods: focus_view_mods() }, draw, on)
+    assert st.focus_view
+    assert st.commands.focus is prophesee_capture.commands.FocusViewMode.Focus
+    let _ = w.step_with(st, mut sh, text, draw)
+    let focus_disarm = disarm_shaker_id(true)
+    assert w.rect_of(focus_disarm) is .Some(_)
+    assert w.rect_of(shell.child("capture-body").child("preview-pane")) is .Some(_)
+    w.input_with(mut st, ui.Input.Activate { id: focus_disarm }, draw, on)
+    assert st.wavegen_output is WavegenDisplayState.DisarmPending
+    assert st.disarm_generation == 2u64
+    let _ = w.step_with(st, mut sh, text, draw)
+    w.input_with(mut st, ui.Input.Key { key: .Char { ch: FOCUS_VIEW_SHORTCUT_CHAR }, mods: focus_view_mods() }, draw, on)
+    assert !st.focus_view
+    assert st.commands.focus is prophesee_capture.commands.FocusViewMode.Standard
+}
+
+test "replay transport updates replay_ui model and supervisor state with confirmation" {
+    let model = ReplayUiModel {}
+    match replay_ui_load_started(mut model, "trial.mcap") {
+        .Ok(()) => {}
+        .Err(_) => { assert false; return }
+    }
+    match replay_ui_load_succeeded(
+        mut model,
+        ReplayUiBounds { start_us: 0u64, end_us_inclusive: 2_000_000u64 },
+        Option.Some(ReplayUiRate.Normal),
+        false,
+    ) {
+        .Ok(()) => {}
+        .Err(_) => { assert false; return }
+    }
+    let st = AppState {}
+    st.surface = ShellSurface.Replay
+    st.replay_ui = model
+    st.runtime.replay = ReplayTransportLifecycle.Ready { generation: 1u64 }
+    st.runtime.replay_selection = ReplaySelection.Loaded {
+        generation: 1u64
+        looping: ReplayLoop.Off
+        range: ReplayRangeSelection.None
+    }
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+    let transport = body.child("replay-surface").child("replay-content").child("replay-ui").child("replay-transport-pane")
+    let primary = transport.child("replay-controls-actions").child("replay-primary")
+    let .Some(primary_rect) = w.rect_of(primary) else { assert false; return }
+    assert primary_rect.h >= 24.0
+    w.input_with(mut st, ui.Input.Activate { id: primary }, draw, on)
+    assert st.replay_ui.phase is ReplayUiPhase.Playing
+    assert st.runtime.replay is ReplayTransportLifecycle.Playing { generation: 1u64 }
+    assert !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    let half = transport.child("replay-rate-choices").child("replay-rate-half")
+    assert w.rect_of(half) is .Some(_)
+    w.input_with(mut st, ui.Input.Activate { id: half }, draw, on)
+    assert st.replay_ui.rate == Option.Some(ReplayUiRate.Half)
+    assert !st.show_notice
+}
+
+test "shell right rail exposes truthful plot contract metadata" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let body = ui.key("capture-root").child("capture-shell").child("capture-body")
+    let plot = body.child("right-rail").child("plot-contract-summary")
+    assert w.rect_of(plot) is .Some(_)
+    assert w.a11y.speak(plot.child("plot-title")).contains("Event rate")
+    let axes = w.a11y.speak(plot.child("plot-axes"))
+    assert axes.contains("ms") && axes.contains("Hz")
+    assert w.a11y.speak(plot.child("plot-legend-row").child("plot-legend")).contains("Event rate")
+    assert w.a11y.speak(plot.child("plot-legend-row").child("plot-provenance")).contains("UNKNOWN SOURCE")
+    assert w.a11y.speak(plot.child("plot-state")).contains("not measured")
+}
+
+test "wavegen display states map one-to-one with safety and shaker states" {
+    for state in [
+        WavegenDisplayState.Unknown,
+        WavegenDisplayState.ConfirmedOff,
+        WavegenDisplayState.ConfirmedOn,
+        WavegenDisplayState.DisarmPending,
+        WavegenDisplayState.Faulted,
+    ] {
+        let safety_state = state.to_safety()
+        assert wavegen_display_from_safety(safety_state) == state
+        assert wavegen_display_from_shaker(shaker_safety_from_display(state)) == state
+    }
+    let st = AppState {}
+    st.report_wavegen_output(WavegenDisplayState.ConfirmedOn)
+    assert st.commands.safety is prophesee_capture.commands.ShakerSafetyState.ConfirmedOn
+    assert st.interactive.wavegen_output is prophesee_capture.safety.WavegenOutputState.ConfirmedOn
+    assert st.wavegen_output.amplifier_caption().contains("SHAKER LIVE")
+    st.report_wavegen_output(WavegenDisplayState.Unknown)
+    assert st.wavegen_output is WavegenDisplayState.Faulted
+    assert st.show_notice
+    assert st.notice.contains("link lost")
+}
+

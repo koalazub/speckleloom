@@ -38,8 +38,12 @@ blood-check:
 blood-test:
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- test
 
+blood-test-update:
+    cd blood; nix run 'path:{{justfile_directory()}}#blood' -- test --update
+
 blood-build:
-    ^/bin/mkdir -p target; cd blood; nix run 'path:{{justfile_directory()}}#blood' -- build prophesee_capture.main -o ../target/prophesee-capture
+    if not ("target" | path exists) { mkdir target }
+    cd blood; nix run 'path:{{justfile_directory()}}#blood' -- build prophesee_capture.main -o ../target/prophesee-capture
 
 blood-run args="":
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- run prophesee_capture.main -- {{args}}
@@ -75,17 +79,30 @@ check-fast: nix-parse nix-format-check blood-check blood-test swift-test
 check: check-fast blood-build package package-check
 
 bench-replay input output seeks="100":
-    ^target/prophesee-capture --bench-replay $env.input $env.output $env.seeks
+    ./target/prophesee-capture --bench-replay $env.input $env.output $env.seeks
+
+bench-replay-series input output_dir="target/bench-evidence" runs="15" seeks="64":
+    if not ($env.output_dir | path exists) { mkdir $env.output_dir }
+    ./target/prophesee-capture --bench-replay-series $env.input $env.output_dir $env.runs $env.seeks
+
+bench-live bundle output label revision home trials="5" settle="2" window="4":
+    if not ($env.home | path exists) { mkdir $env.home }
+    nu --no-config-file tools/system-exec.nu -- /usr/bin/xcrun swift tools/measure_launch.swift $env.bundle $env.output $env.label $env.revision $env.home $env.trials $env.settle $env.window
 
 bench-event-render output_json screenshot_png frames="60":
-    ^target/prophesee-capture --bench-event-render $env.output_json $env.screenshot_png $env.frames
+    ./target/prophesee-capture --bench-event-render $env.output_json $env.screenshot_png $env.frames
 
 benchmark-report input output_dir="target/bench-evidence" seeks="100" frames="60":
-    ^/bin/mkdir -p $env.output_dir
-    let replay = ($env.output_dir | path join "replay.json"); ^target/prophesee-capture --bench-replay $env.input $replay $env.seeks
-    let event = ($env.output_dir | path join "event-render.json"); let shot = ($env.output_dir | path join "event-render.png"); ^target/prophesee-capture --bench-event-render $event $shot $env.frames
-    let replay = ($env.output_dir | path join "replay.json"); print $"Replay report: ($replay)"
-    let event = ($env.output_dir | path join "event-render.json"); let shot = ($env.output_dir | path join "event-render.png"); print $"Event render report: ($event)"; print $"Event render screenshot: ($shot)"
+    if not ($env.output_dir | path exists) { mkdir $env.output_dir }
+    ./target/prophesee-capture --bench-replay $env.input ($env.output_dir | path join "replay.json") $env.seeks
+    ./target/prophesee-capture --bench-event-render ($env.output_dir | path join "event-render.json") ($env.output_dir | path join "event-render.png") $env.frames
+
+benchmark-comparison reference output_json output_svg output_png:
+    ./target/prophesee-capture --benchmark-report $env.reference $env.output_json $env.output_svg
+    ./target/prophesee-capture --benchmark-poster $env.reference $env.output_png
+
+needle-approximation input output:
+    ./target/prophesee-capture --needle-approximation $env.input $env.output
 
 toolchain-versions:
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- --version

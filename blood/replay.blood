@@ -643,6 +643,10 @@ pub fn run_replay_benchmark(source: str, bytes: Vec<u8>, seek_samples: u64) -> R
 }
 
 pub fn bench_report_json(report: ReplayBenchReport) -> str {
+    bench_report_json_with_runs(report, Option<u64>.None)
+}
+
+pub fn bench_report_json_with_runs(report: ReplayBenchReport, runs: Option<u64>) -> str {
     let out: str = "{\n"
     out.push("  \"source\": ${json_string_literal(report.source)},\n")
     out.push("  \"fixture\": ${report.fixture},\n")
@@ -674,7 +678,223 @@ pub fn bench_report_json(report: ReplayBenchReport) -> str {
     out.push("  \"peak_reader_retained_bytes\": ${report.peak_reader_retained_bytes},\n")
     out.push("  \"peak_batch_retained_bytes\": ${report.peak_batch_retained_bytes},\n")
     out.push("  \"seek_strategy\": ${json_string_literal(report.seek_strategy.label())},\n")
-    out.push("  \"max_events_per_batch\": ${report.max_events_per_batch}\n")
+    out.push("  \"max_events_per_batch\": ${report.max_events_per_batch}")
+    match runs {
+        .Some(count) => out.push(",\n  \"_runs\": ${count}\n")
+        .None => out.push("\n")
+    }
     out.push("}\n")
     out
+}
+
+pub const REPLAY_SERIES_DEFAULT_RUNS: u64 = 15u64
+pub const REPLAY_SERIES_DEFAULT_SEEKS: u64 = 64u64
+
+pub enum ReplaySeriesError {
+    Replay { source: ReplayError }
+    Io { source: std.sys.IoError }
+    Empty
+}
+
+pub fn ReplaySeriesError.message(error: ReplaySeriesError) -> str {
+    match error {
+        ReplaySeriesError.Replay { source } => source.message()
+        ReplaySeriesError.Io { source } => "replay series I/O failed at ${source.path}: ${source.kind.message()}"
+        ReplaySeriesError.Empty => "replay series requires at least one run"
+    }
+}
+
+priv fn replay_u64_median(values: Vec<u64>) -> u64 {
+    let sorted = values.clone()
+    sorted.sort()
+    let count = sorted.len()
+    if count == 0u64 { return 0u64 }
+    let mid = count / 2u64
+    if (count & 1u64) == 1u64 {
+        match sorted.get_cloned(mid) {
+            .Some(value) => value
+            .None => 0u64
+        }
+    } else {
+        let left = match sorted.get_cloned(mid - 1u64) {
+            .Some(value) => value
+            .None => 0u64
+        }
+        let right = match sorted.get_cloned(mid) {
+            .Some(value) => value
+            .None => 0u64
+        }
+        left / 2u64 + right / 2u64 + (if ((left & 1u64) + (right & 1u64)) == 2u64 { 1u64 } else { 0u64 })
+    }
+}
+
+priv fn replay_f64_median(values: Vec<f64>) -> f64 {
+    let sorted = values.clone()
+    sorted.sort()
+    let count = sorted.len()
+    if count == 0u64 { return 0.0f64 }
+    let mid = count / 2u64
+    if (count & 1u64) == 1u64 {
+        match sorted.get_cloned(mid) {
+            .Some(value) => value
+            .None => 0.0f64
+        }
+    } else {
+        let left = match sorted.get_cloned(mid - 1u64) {
+            .Some(value) => value
+            .None => 0.0f64
+        }
+        let right = match sorted.get_cloned(mid) {
+            .Some(value) => value
+            .None => 0.0f64
+        }
+        (left + right) * 0.5f64
+    }
+}
+
+priv fn replay_u64_series(reports: Vec<ReplayBenchReport>, field: u64) -> Vec<u64> {
+    let values: Vec<u64> = Vec.with_capacity<u64>(reports.len())
+    for report in reports {
+        let value: u64 = match field {
+            0u64 => report.source_bytes
+            1u64 => report.event_count
+            2u64 => report.trigger_count
+            3u64 => report.declared_event_count
+            4u64 => report.declared_trigger_count
+            5u64 => report.declared_message_count
+            6u64 => report.chunk_count
+            7u64 => report.index_bytes
+            8u64 => report.open_chunks_decoded
+            9u64 => report.open_bytes_decompressed
+            10u64 => report.indexed_event_count
+            11u64 => report.indexed_trigger_count
+            12u64 => report.activity_bins
+            13u64 => report.batches
+            14u64 => report.seek_count
+            15u64 => report.peak_retained_bytes
+            16u64 => report.peak_reader_retained_bytes
+            17u64 => report.peak_batch_retained_bytes
+            _ => report.max_events_per_batch
+        }
+        values.push(value)
+    }
+    values
+}
+
+priv fn replay_f64_series(reports: Vec<ReplayBenchReport>, field: u64) -> Vec<f64> {
+    let values: Vec<f64> = Vec.with_capacity<f64>(reports.len())
+    for report in reports {
+        let value: f64 = match field {
+            0u64 => report.open_ms
+            1u64 => report.summary_load_ms
+            2u64 => report.index_wait_ms
+            3u64 => report.first_batch_latency_ms
+            4u64 => report.sequential_elapsed_ms
+            5u64 => report.sequential_events_per_s
+            6u64 => report.seek_first_batch_p50_ms
+            _ => report.seek_first_batch_p95_ms
+        }
+        values.push(value)
+    }
+    values
+}
+
+priv fn replay_u64_median_field(reports: Vec<ReplayBenchReport>, field: u64) -> u64 {
+    replay_u64_median(replay_u64_series(reports, field))
+}
+
+priv fn replay_f64_median_field(reports: Vec<ReplayBenchReport>, field: u64) -> f64 {
+    replay_f64_median(replay_f64_series(reports, field))
+}
+
+pub fn median_replay_reports(reports: Vec<ReplayBenchReport>) -> ReplayBenchReport fails { ReplaySeriesError } {
+    if reports.len() == 0u64 { fail ReplaySeriesError.Empty }
+    let first = match reports.get_cloned(0u64) {
+        .Some(value) => value
+        .None => fail ReplaySeriesError.Empty
+    }
+    ReplayBenchReport {
+        source: first.source.clone()
+        fixture: first.fixture
+        source_bytes: replay_u64_median_field(reports, 0u64)
+        event_count: replay_u64_median_field(reports, 1u64)
+        trigger_count: replay_u64_median_field(reports, 2u64)
+        declared_event_count: replay_u64_median_field(reports, 3u64)
+        declared_trigger_count: replay_u64_median_field(reports, 4u64)
+        declared_message_count: replay_u64_median_field(reports, 5u64)
+        chunk_count: replay_u64_median_field(reports, 6u64)
+        index_bytes: replay_u64_median_field(reports, 7u64)
+        open_ms: replay_f64_median_field(reports, 0u64)
+        summary_load_ms: replay_f64_median_field(reports, 1u64)
+        open_chunks_decoded: replay_u64_median_field(reports, 8u64)
+        open_bytes_decompressed: replay_u64_median_field(reports, 9u64)
+        index_phase_at_first_batch: first.index_phase_at_first_batch
+        index_wait_ms: replay_f64_median_field(reports, 2u64)
+        indexed_event_count: replay_u64_median_field(reports, 10u64)
+        indexed_trigger_count: replay_u64_median_field(reports, 11u64)
+        activity_bins: replay_u64_median_field(reports, 12u64)
+        first_batch_latency_ms: replay_f64_median_field(reports, 3u64)
+        batches: replay_u64_median_field(reports, 13u64)
+        sequential_elapsed_ms: replay_f64_median_field(reports, 4u64)
+        sequential_events_per_s: replay_f64_median_field(reports, 5u64)
+        seek_count: replay_u64_median_field(reports, 14u64)
+        seek_first_batch_p50_ms: replay_f64_median_field(reports, 6u64)
+        seek_first_batch_p95_ms: replay_f64_median_field(reports, 7u64)
+        peak_retained_bytes: replay_u64_median_field(reports, 15u64)
+        peak_reader_retained_bytes: replay_u64_median_field(reports, 16u64)
+        peak_batch_retained_bytes: replay_u64_median_field(reports, 17u64)
+        seek_strategy: first.seek_strategy
+        max_events_per_batch: replay_u64_median_field(reports, 18u64)
+    }
+}
+
+pub fn run_replay_bench_series(input: str, output_dir: str, runs: u64, seek_samples: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if runs == 0u64 {
+        std.sys.Stdio.eprintln("bench-replay-series requires at least one run")
+        return 2u8
+    }
+    let reports: Vec<ReplayBenchReport> = Vec.with_capacity<ReplayBenchReport>(runs)
+    let index = 1u64
+    while index <= runs {
+        let report = try {
+            run_replay_bench_file(input, seek_samples)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("bench-replay-series failed: ${err.message()}")
+                return 1u8
+            }
+        }
+        let raw_path = std.path.join(output_dir, "replay-blood-run-${index}.json")
+        let wrote = try {
+            std.sys.write_text(raw_path, bench_report_json(report))?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("bench-replay-series failed to write ${raw_path}: ${err.kind.message()} (${err.path})")
+                false
+            }
+        }
+        if !wrote { return 1u8 }
+        reports.push(report)
+        index += 1u64
+    }
+    let median = try {
+        median_replay_reports(reports)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bench-replay-series failed: ${err.message()}")
+            return 1u8
+        }
+    }
+    let median_path = std.path.join(output_dir, "replay-blood-median.json")
+    let wrote_median = try {
+        std.sys.write_text(median_path, bench_report_json_with_runs(median, Option.Some(runs)))?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bench-replay-series failed to write ${median_path}: ${err.kind.message()} (${err.path})")
+            false
+        }
+    }
+    if wrote_median { 0u8 } else { 1u8 }
 }

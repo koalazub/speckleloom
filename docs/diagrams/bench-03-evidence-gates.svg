@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-labelledby="tb3 db3">
+  <title id="tb3">Evidence Pipeline, Continuous Regeneration &amp; Qualification Boundaries</title>
+  <desc id="db3">Shows how checked-in evidence JSONs and manifest.json feed the Blood benchmark reporter to continuously regenerate target/bench-report.svg and snapshots/00-benchmark-comparison.png, and separates software benchmark proof from live EVK4 and shaker lab qualification.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace; }
+    </style>
+    <filter id="shadow" x="-5%" y="-6%" width="110%" height="116%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#2563EB"/>
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="524" rx="18" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <text x="44" y="44" class="sans" font-size="11" font-weight="700" fill="#2563EB" letter-spacing="1.6">CONTINUOUS REGENERATION &amp; BOUNDARIES</text>
+  <text x="44" y="74" class="sans" font-size="24" font-weight="700" fill="#0F172A">Evidence Pipeline &amp; What Benchmarks Do (and Do Not) Prove</text>
+  <text x="44" y="96" class="sans" font-size="13.5" fill="#475569">Charts regenerate automatically from hashed JSON evidence so documentation never drifts out of sync.</text>
+  <line x1="44" y1="114" x2="1156" y2="114" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <g filter="url(#shadow)">
+    <rect x="44" y="146" width="320" height="162" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  </g>
+  <rect x="64" y="164" width="144" height="22" rx="11" fill="#F1F5F9"/>
+  <text x="136" y="179" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#334155">SOURCE OF TRUTH</text>
+  <text x="64" y="210" class="sans" font-size="15.5" font-weight="700" fill="#0F172A">Verified Evidence Ledger</text>
+  <text x="64" y="234" class="mono" font-size="11.5" fill="#2563EB">benchmarks/evidence/</text>
+  <text x="64" y="256" class="sans" font-size="12" fill="#475569">manifest.json + raw trial JSONs</text>
+  <text x="64" y="274" class="sans" font-size="12" fill="#475569">SHA-256 hashes, host &amp; pin metadata</text>
+  <text x="64" y="292" class="sans" font-size="11.5" fill="#64748B">Superseded hybrid archived separately</text>
+
+  <line x1="364" y1="227" x2="424" y2="227" stroke="#2563EB" stroke-width="2.8" marker-end="url(#arrBlue)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="434" y="146" width="310" height="162" rx="14" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+  </g>
+  <rect x="454" y="164" width="150" height="22" rx="11" fill="#2563EB"/>
+  <text x="529" y="179" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#FFFFFF">BLOOD GENERATOR</text>
+  <text x="454" y="210" class="sans" font-size="15.5" font-weight="700" fill="#1E3A8A">Reproducible Reporter</text>
+  <text x="454" y="234" class="mono" font-size="11.5" font-weight="700" fill="#1D4ED8">just benchmark-comparison</text>
+  <text x="454" y="258" class="sans" font-size="12" fill="#1E40AF">Validates hashes, recomputes medians</text>
+  <text x="454" y="276" class="sans" font-size="12" fill="#1E40AF">&amp; ranges, checks truth flags, and</text>
+  <text x="454" y="294" class="sans" font-size="12" fill="#1E40AF">renders charts natively in Blood.</text>
+
+  <path d="M 744 198 C 776 198, 776 176, 808 176" fill="none" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arrBlue)"/>
+  <path d="M 744 256 C 776 256, 776 274, 808 274" fill="none" stroke="#2563EB" stroke-width="2.4" marker-end="url(#arrBlue)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="818" y="138" width="338" height="78" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.6"/>
+  </g>
+  <text x="838" y="166" class="sans" font-size="14.5" font-weight="700" fill="#0F172A">Live Vector Report</text>
+  <text x="838" y="187" class="mono" font-size="11.5" font-weight="600" fill="#2563EB">target/bench-report.svg + .json</text>
+  <text x="838" y="204" class="sans" font-size="11.5" fill="#475569">Continuously regenerated from manifest</text>
+
+  <g filter="url(#shadow)">
+    <rect x="818" y="232" width="338" height="78" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  </g>
+  <text x="838" y="260" class="sans" font-size="14.5" font-weight="700" fill="#0F172A">Local Comparison Poster</text>
+  <text x="838" y="281" class="mono" font-size="11.5" fill="#334155">snapshots/00-benchmark-comparison.png</text>
+  <text x="838" y="298" class="sans" font-size="11.5" fill="#475569">Ignored local raster copy (not hosted)</text>
+
+  <rect x="44" y="346" width="540" height="154" rx="14" fill="#F0FDFA" stroke="#0F766E" stroke-width="1.6"/>
+  <rect x="64" y="364" width="166" height="22" rx="11" fill="#CCFBF1"/>
+  <text x="147" y="379" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#115E59">WHAT THIS PROVES</text>
+  <text x="64" y="410" class="sans" font-size="14.5" font-weight="700" fill="#0F172A">Software &amp; Synthetic Performance Trends</text>
+  <text x="64" y="434" class="sans" font-size="12.5" fill="#115E59">• Relative startup, idle CPU, RSS &amp; binary footprint</text>
+  <text x="64" y="456" class="sans" font-size="12.5" fill="#115E59">• Deterministic MCAP decode &amp; indexed seek speed</text>
+  <text x="64" y="478" class="sans" font-size="12.5" fill="#115E59">• End-to-end UI loop timing &amp; 12-event pixel/palette truth</text>
+
+  <rect x="616" y="346" width="540" height="154" rx="14" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.6"/>
+  <rect x="636" y="364" width="212" height="22" rx="11" fill="#FFEDD5"/>
+  <text x="742" y="379" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#9A3412">SEPARATE LAB ACCEPTANCE</text>
+  <text x="636" y="410" class="sans" font-size="14.5" font-weight="700" fill="#7C2D12">What Benchmarks Never Substitute For</text>
+  <text x="636" y="434" class="sans" font-size="12.5" fill="#9A3412">• Live EVK4 camera cadence, backlog &amp; USB hotplug</text>
+  <text x="636" y="456" class="sans" font-size="12.5" fill="#9A3412">• Physical Keysight 33521A shaker &amp; LVDT safety tests</text>
+  <text x="636" y="478" class="sans" font-size="12.5" fill="#9A3412">• Calibrated tactile force or illuminated trial validation</text>
+</svg>

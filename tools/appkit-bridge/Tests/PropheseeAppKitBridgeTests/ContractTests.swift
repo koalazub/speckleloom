@@ -173,6 +173,7 @@ func systemPreferencesObserverInstallAndRemoveAreIdempotent() {
     #expect(prophesee_appkit_remove_system_preferences_observer() == PROPHESEE_APPKIT_PREFERENCES_OBSERVER_NO_OBSERVER)
 }
 
+@MainActor
 @Test
 func keepAwakeReasonValidationRejectsEmptyAndControlInput() {
     #expect(KeepAwakeReason.validated("Bench capture in progress") == "Bench capture in progress")

@@ -1,0 +1,2535 @@
+namespace prophesee_capture
+
+pub const NEEDLE_DEFAULT_CALIBRATION_SEPARATION_MM: f64 = 1.0
+pub const NEEDLE_MIN_CALIBRATION_SEPARATION_MM: f64 = 0.05
+pub const NEEDLE_TARGET_NUDGE_STEP_MM: f64 = 0.05
+pub const NEEDLE_SCOPE_VERTICAL_DIVISIONS: f64 = 8.0
+pub const NEEDLE_LVDT_HISTORY_CAPACITY: u64 = 256u64
+pub const NEEDLE_STALE_READING_MS: u64 = 5_000u64
+pub const NEEDLE_LIMIT_APPROACH_MARGIN_FRACTION: f64 = 0.2
+pub const NEEDLE_ESTIMATE_AMPLITUDE_MIN_FRACTION: f64 = 0.25
+pub const NEEDLE_ESTIMATE_AMPLITUDE_MAX_FRACTION: f64 = 0.8
+pub const NEEDLE_ESTIMATE_REFERENCE_VPP: f64 = 1.0
+pub const NEEDLE_DEFAULT_PREVIEW_WINDOW_S: f64 = 4.0
+pub const NEEDLE_MIN_PREVIEW_WINDOW_S: f64 = 0.5
+pub const NEEDLE_MAX_PREVIEW_WINDOW_S: f64 = 8.0
+pub const NEEDLE_DEFAULT_TRACE_CAPACITY: u64 = 256u64
+pub const NEEDLE_MAX_TRACE_CAPACITY: u64 = 4_096u64
+pub const NEEDLE_MAX_PAYLOAD_SAMPLES: u64 = 65_536u64
+pub const NEEDLE_PIEZO_HEADER_BYTES: u64 = 24u64
+pub const NEEDLE_PIEZO_LEGACY_RECORD_BYTES: u64 = 10u64
+pub const NEEDLE_PIEZO_CURRENT_RECORD_BYTES: u64 = 12u64
+pub const NEEDLE_LVDT_HEADER_BYTES: u64 = 12u64
+pub const NEEDLE_LVDT_RECORD_BYTES: u64 = 16u64
+
+@derive(Copy, Eq)
+pub enum CalibrationPointLabel {
+    A
+    B
+}
+
+pub fn CalibrationPointLabel.label(point: CalibrationPointLabel) -> str {
+    match point {
+        .A => "A"
+        .B => "B"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleCalibrationError {
+    SoftLimitsNotFinite
+    SoftLimitsMustBracketZero
+    SoftLimitsMinimumNotLessThanMaximum
+    SeparationNotFinite
+    SeparationEmpty
+    SeparationNotNumber
+    CalibrationZeroNotFinite
+    CalibrationSlopeInvalid
+    CalibrationTimestampRequired
+    CalibrationProvenanceRequired
+    CalibrationProvenanceTooLong { bytes: u64, limit: u64 }
+    CalibrationProvenanceControl
+    CalibrationMissing
+    LvdtVoltageNotFinite
+    LvdtDisplacementNotFinite
+    LvdtPeakToPeakVoltageInvalid
+    VoltagePositionNotFinite
+    CalibrationVoltageNotFinite
+    PointVoltageNotFinite { point: CalibrationPointLabel }
+    PointPositionNotFinite { point: CalibrationPointLabel }
+    PointsNotDistinct
+}
+
+pub fn NeedleCalibrationError.message(error: NeedleCalibrationError) -> str {
+    match error {
+        .SoftLimitsNotFinite => "Needle soft limits must be finite numbers."
+        .SoftLimitsMustBracketZero => "Needle soft limits must bracket zero displacement."
+        .SoftLimitsMinimumNotLessThanMaximum => "Needle soft limit minimum must be less than the maximum."
+        .SeparationNotFinite => "Known separation must be a finite number greater than 0 mm."
+        .SeparationNotNumber => "Known separation must be a number in mm."
+        .SeparationEmpty => "Enter the known separation in mm."
+        .CalibrationZeroNotFinite => "Calibration zero voltage must be finite."
+        .CalibrationSlopeInvalid => "Calibration slope must be finite and nonzero."
+        .CalibrationTimestampRequired => "Calibration timestamp is required."
+        .CalibrationProvenanceRequired => "Calibration provenance is required."
+        .CalibrationProvenanceTooLong { bytes, limit } => "Calibration provenance has ${bytes} bytes; limit is ${limit}."
+        .CalibrationProvenanceControl => "Calibration provenance must not contain control characters."
+        .CalibrationMissing => "Operator calibration is required for calibrated mapping."
+        .LvdtVoltageNotFinite => "LVDT voltage must be finite."
+        .LvdtDisplacementNotFinite => "LVDT displacement is not finite."
+        .LvdtPeakToPeakVoltageInvalid => "LVDT peak-to-peak voltage must be finite and nonnegative."
+        .VoltagePositionNotFinite => "Needle position must be finite."
+        .CalibrationVoltageNotFinite => "Calibrated voltage is not finite."
+        .PointVoltageNotFinite { point } => "Point ${point.label()} voltage must be finite."
+        .PointPositionNotFinite { point } => "Point ${point.label()} position must be finite."
+        .PointsNotDistinct => "Calibration points need distinct positions."
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CalibrationPoint {
+    pub position_mm: f64
+    pub voltage_v: f64
+    pub captured_unix_ms: u64
+}
+
+@derive(Copy, Eq)
+pub struct CapturedVoltage {
+    pub mean_voltage_v: f64
+    pub measured_unix_ms: u64
+}
+
+@derive(Copy, Eq)
+pub enum CalibrationDirection {
+    AToBExtends
+    AToBRetracts
+}
+
+pub fn CalibrationDirection.label(direction: CalibrationDirection) -> str {
+    match direction {
+        .AToBExtends => "A->B extends (+)"
+        .AToBRetracts => "A->B retracts (-)"
+    }
+}
+
+pub fn CalibrationDirection.description(direction: CalibrationDirection) -> str {
+    match direction {
+        .AToBExtends => "Point A negative, point B positive."
+        .AToBRetracts => "Point A positive, point B negative."
+    }
+}
+
+pub fn CalibrationDirection.positions_mm(direction: CalibrationDirection, separation_mm: f64) -> (f64, f64) fails { NeedleCalibrationError } {
+    validate_calibration_separation_mm(separation_mm)?
+    let half = separation_mm / 2.0
+    match direction {
+        .AToBExtends => (-half, half)
+        .AToBRetracts => (half, -half)
+    }
+}
+
+pub fn validate_calibration_separation_mm(separation_mm: f64) fails { NeedleCalibrationError } {
+    if !std.f64.is_finite(separation_mm) || separation_mm <= 0.0 {
+        fail NeedleCalibrationError.SeparationNotFinite
+    }
+}
+
+pub fn parse_calibration_separation_mm(text: str) -> f64 fails { NeedleCalibrationError } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        fail NeedleCalibrationError.SeparationEmpty
+    }
+    let value: f64 = try {
+        std.num.parse_f64(trimmed)?
+    } catch {
+        _ => fail NeedleCalibrationError.SeparationNotNumber
+    }
+    validate_calibration_separation_mm(value)?
+    value
+}
+
+pub fn calibration_direction_for_positions(point_a_mm: f64, point_b_mm: f64) -> CalibrationDirection {
+    if point_b_mm >= point_a_mm {
+        CalibrationDirection.AToBExtends
+    } else {
+        CalibrationDirection.AToBRetracts
+    }
+}
+
+pub fn default_calibration_direction() -> CalibrationDirection {
+    CalibrationDirection.AToBExtends
+}
+
+priv fn needle_motion_text_has_control(text: str) -> bool {
+    for code in text.chars() {
+        if code < 32u32 || code == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn needle_motion_calibration_problem(calibration: NeedleCalibration) -> Option<NeedleCalibrationError> {
+    if !std.f64.is_finite(calibration.zero_voltage_v) {
+        return .Some(NeedleCalibrationError.CalibrationZeroNotFinite)
+    }
+    if !std.f64.is_finite(calibration.volts_per_mm) || calibration.volts_per_mm == 0.0 {
+        return .Some(NeedleCalibrationError.CalibrationSlopeInvalid)
+    }
+    if calibration.calibrated_unix_ms == 0u64 {
+        return .Some(NeedleCalibrationError.CalibrationTimestampRequired)
+    }
+    if calibration.provenance.trim().len() == 0u64 {
+        return .Some(NeedleCalibrationError.CalibrationProvenanceRequired)
+    }
+    if calibration.provenance.len() > MAX_NEEDLE_PROVENANCE_BYTES {
+        return .Some(NeedleCalibrationError.CalibrationProvenanceTooLong {
+            bytes: calibration.provenance.len()
+            limit: MAX_NEEDLE_PROVENANCE_BYTES
+        })
+    }
+    if needle_motion_text_has_control(calibration.provenance) {
+        return .Some(NeedleCalibrationError.CalibrationProvenanceControl)
+    }
+    return .None
+}
+
+priv fn needle_motion_calibration_valid(calibration: NeedleCalibration) -> bool {
+    match needle_motion_calibration_problem(calibration) {
+        .Some(_) => false
+        .None => true
+    }
+}
+
+pub fn NeedleCalibration.validate_for_motion(calibration: NeedleCalibration) fails { NeedleCalibrationError } {
+    match needle_motion_calibration_problem(calibration) {
+        .Some(problem) => fail problem
+        .None => ()
+    }
+}
+
+pub fn NeedleCalibration.displacement_mm(calibration: NeedleCalibration, mean_voltage_v: f64) -> f64 fails { NeedleCalibrationError } {
+    NeedleCalibration.validate_for_motion(calibration)?
+    if !std.f64.is_finite(mean_voltage_v) {
+        fail NeedleCalibrationError.LvdtVoltageNotFinite
+    }
+    let displacement_mm = (mean_voltage_v - calibration.zero_voltage_v) / calibration.volts_per_mm
+    if !std.f64.is_finite(displacement_mm) {
+        fail NeedleCalibrationError.LvdtDisplacementNotFinite
+    }
+    displacement_mm
+}
+
+pub fn NeedleCalibration.peak_to_peak_mm(calibration: NeedleCalibration, peak_to_peak_voltage_v: f64) -> f64 fails { NeedleCalibrationError } {
+    NeedleCalibration.validate_for_motion(calibration)?
+    if !std.f64.is_finite(peak_to_peak_voltage_v) || peak_to_peak_voltage_v < 0.0 {
+        fail NeedleCalibrationError.LvdtPeakToPeakVoltageInvalid
+    }
+    let peak_to_peak_mm = peak_to_peak_voltage_v / std.f64.abs(calibration.volts_per_mm)
+    if !std.f64.is_finite(peak_to_peak_mm) {
+        fail NeedleCalibrationError.LvdtDisplacementNotFinite
+    }
+    peak_to_peak_mm
+}
+
+pub fn NeedleCalibration.voltage_for_mm(calibration: NeedleCalibration, position_mm: f64) -> f64 fails { NeedleCalibrationError } {
+    NeedleCalibration.validate_for_motion(calibration)?
+    if !std.f64.is_finite(position_mm) {
+        fail NeedleCalibrationError.VoltagePositionNotFinite
+    }
+    let voltage_v = calibration.zero_voltage_v + calibration.volts_per_mm * position_mm
+    if !std.f64.is_finite(voltage_v) {
+        fail NeedleCalibrationError.CalibrationVoltageNotFinite
+    }
+    voltage_v
+}
+
+pub fn fit_calibration_from_points(
+    point_a: CalibrationPoint,
+    point_b: CalibrationPoint,
+    calibrated_unix_ms: u64,
+    provenance: str,
+) -> NeedleCalibration fails { NeedleCalibrationError } {
+    if !std.f64.is_finite(point_a.voltage_v) {
+        fail NeedleCalibrationError.PointVoltageNotFinite { point: CalibrationPointLabel.A }
+    }
+    if !std.f64.is_finite(point_b.voltage_v) {
+        fail NeedleCalibrationError.PointVoltageNotFinite { point: CalibrationPointLabel.B }
+    }
+    if !std.f64.is_finite(point_a.position_mm) {
+        fail NeedleCalibrationError.PointPositionNotFinite { point: CalibrationPointLabel.A }
+    }
+    if !std.f64.is_finite(point_b.position_mm) {
+        fail NeedleCalibrationError.PointPositionNotFinite { point: CalibrationPointLabel.B }
+    }
+    let delta_mm = point_b.position_mm - point_a.position_mm
+    if !std.f64.is_finite(delta_mm) || delta_mm == 0.0 {
+        fail NeedleCalibrationError.PointsNotDistinct
+    }
+    let volts_per_mm = (point_b.voltage_v - point_a.voltage_v) / delta_mm
+    if !std.f64.is_finite(volts_per_mm) || volts_per_mm == 0.0 {
+        fail NeedleCalibrationError.CalibrationSlopeInvalid
+    }
+    let zero_voltage_v = point_a.voltage_v - volts_per_mm * point_a.position_mm
+    if !std.f64.is_finite(zero_voltage_v) {
+        fail NeedleCalibrationError.CalibrationZeroNotFinite
+    }
+    let calibration = NeedleCalibration.new(
+        zero_voltage_v,
+        volts_per_mm,
+        calibrated_unix_ms,
+        provenance,
+    )
+    NeedleCalibration.validate_for_motion(calibration)?
+    calibration
+}
+
+pub fn calibration_from_points(
+    point_a: CalibrationPoint,
+    point_b: CalibrationPoint,
+    calibrated_unix_ms: u64,
+) -> NeedleCalibration fails { NeedleCalibrationError } {
+    let provenance: str = "Two-point LVDT calibration at "
+    provenance.push_u64(calibrated_unix_ms)
+    provenance.push(" ms; A ")
+    provenance.push(std.text.fmt_f64_fixed(point_a.voltage_v, 6u64))
+    provenance.push(" V at ")
+    provenance.push(std.text.fmt_f64_fixed(point_a.position_mm, 3u64))
+    provenance.push(" mm; B ")
+    provenance.push(std.text.fmt_f64_fixed(point_b.voltage_v, 6u64))
+    provenance.push(" V at ")
+    provenance.push(std.text.fmt_f64_fixed(point_b.position_mm, 3u64))
+    provenance.push(" mm.")
+    fit_calibration_from_points(point_a, point_b, calibrated_unix_ms, provenance)?
+}
+
+pub fn calibration_provenance(
+    channel: ScopeChannel,
+    point_a: CalibrationPoint,
+    point_b: CalibrationPoint,
+    separation_mm: f64,
+) -> str {
+    let out: str = "Two-point "
+    out.push(channel.label())
+    out.push(" LVDT calibration; A ")
+    out.push(std.text.fmt_f64_fixed(point_a.voltage_v, 6u64))
+    out.push(" V at ")
+    out.push(std.text.fmt_f64_fixed(point_a.position_mm, 3u64))
+    out.push(" mm; B ")
+    out.push(std.text.fmt_f64_fixed(point_b.voltage_v, 6u64))
+    out.push(" V at ")
+    out.push(std.text.fmt_f64_fixed(point_b.position_mm, 3u64))
+    out.push(" mm; separation ")
+    out.push(std.text.fmt_f64_fixed(separation_mm, 3u64))
+    out.push(" mm.")
+    out
+}
+
+pub fn build_calibration(
+    channel: ScopeChannel,
+    direction: CalibrationDirection,
+    separation_mm: f64,
+    point_a: CapturedVoltage,
+    point_b: CapturedVoltage,
+    calibrated_unix_ms: u64,
+) -> NeedleCalibration fails { NeedleCalibrationError } {
+    let positions = CalibrationDirection.positions_mm(direction, separation_mm)?
+    let a_position_mm = positions.0
+    let b_position_mm = positions.1
+    let calibration_point_a = CalibrationPoint {
+        position_mm: a_position_mm
+        voltage_v: point_a.mean_voltage_v
+        captured_unix_ms: point_a.measured_unix_ms
+    }
+    let calibration_point_b = CalibrationPoint {
+        position_mm: b_position_mm
+        voltage_v: point_b.mean_voltage_v
+        captured_unix_ms: point_b.measured_unix_ms
+    }
+    let provenance = calibration_provenance(channel, calibration_point_a, calibration_point_b, std.f64.abs(separation_mm))
+    fit_calibration_from_points(calibration_point_a, calibration_point_b, calibrated_unix_ms, provenance)?
+}
+
+priv fn needle_motion_limits_valid(limits: NeedleSoftLimits) -> bool {
+    if !std.f64.is_finite(limits.min_mm) || !std.f64.is_finite(limits.max_mm) {
+        return false
+    }
+    if limits.min_mm >= 0.0 || limits.max_mm <= 0.0 {
+        return false
+    }
+    limits.min_mm < limits.max_mm
+}
+
+pub fn NeedleSoftLimits.span_mm(limits: NeedleSoftLimits) -> f64 {
+    limits.max_mm - limits.min_mm
+}
+
+@derive(Copy, Eq)
+pub enum LimitProximity {
+    Unknown
+    Safe
+    Approaching
+    Exceeded
+}
+
+pub fn LimitProximity.more_severe(proximity: LimitProximity, other: LimitProximity) -> LimitProximity {
+    match (proximity, other) {
+        (.Exceeded, _) | (_, .Exceeded) => LimitProximity.Exceeded
+        (.Approaching, _) | (_, .Approaching) => LimitProximity.Approaching
+        (.Unknown, .Safe) | (.Safe, .Unknown) | (.Unknown, .Unknown) => LimitProximity.Unknown
+        _ => LimitProximity.Safe
+    }
+}
+
+pub fn LimitProximity.label(proximity: LimitProximity) -> str {
+    match proximity {
+        .Unknown => "Uncalibrated"
+        .Safe => "Within soft limits"
+        .Approaching => "Approaching soft limit"
+        .Exceeded => "Soft limit exceeded"
+    }
+}
+
+pub fn limit_proximity(position_mm: f64, limits: NeedleSoftLimits) -> LimitProximity {
+    if !needle_motion_limits_valid(limits) || !std.f64.is_finite(position_mm) {
+        return LimitProximity.Unknown
+    }
+    let span = limits.span_mm()
+    let lower_margin = position_mm - limits.min_mm
+    let upper_margin = limits.max_mm - position_mm
+    let margin = if lower_margin < upper_margin { lower_margin } else { upper_margin }
+    if margin <= 0.0 {
+        LimitProximity.Exceeded
+    } else if margin <= span * NEEDLE_LIMIT_APPROACH_MARGIN_FRACTION {
+        LimitProximity.Approaching
+    } else {
+        LimitProximity.Safe
+    }
+}
+
+@derive(Copy, Eq)
+pub struct StrokeRange {
+    extension_mm: f64
+    retraction_mm: f64
+}
+
+pub fn StrokeRange.new(extension_mm: f64, retraction_mm: f64) -> Option<StrokeRange> {
+    if std.f64.is_finite(extension_mm) && std.f64.is_finite(retraction_mm) && extension_mm >= retraction_mm {
+        .Some(StrokeRange { extension_mm: extension_mm, retraction_mm: retraction_mm })
+    } else {
+        .None
+    }
+}
+
+pub fn StrokeRange.peak_extension_mm(range: StrokeRange) -> f64 {
+    range.extension_mm
+}
+
+pub fn StrokeRange.peak_retraction_mm(range: StrokeRange) -> f64 {
+    range.retraction_mm
+}
+
+pub fn StrokeRange.span_mm(range: StrokeRange) -> f64 {
+    range.extension_mm - range.retraction_mm
+}
+
+@derive(Copy, Eq)
+pub struct StrokeEnvelope {
+    range: Option<StrokeRange>
+}
+
+pub fn StrokeEnvelope.empty() -> StrokeEnvelope {
+    StrokeEnvelope { range: Option<StrokeRange>.None }
+}
+
+pub fn StrokeEnvelope.observe(mut envelope: StrokeEnvelope, center_mm: f64, peak_to_peak_mm: Option<f64>) {
+    if !std.f64.is_finite(center_mm) {
+        return
+    }
+    let half = match peak_to_peak_mm {
+        .Some(value) => if std.f64.is_finite(value) { std.f64.abs(value) / 2.0 } else { 0.0 }
+        .None => 0.0
+    }
+    let extension = center_mm + half
+    let retraction = center_mm - half
+    let next_extension = match envelope.range {
+        .Some(range) => if range.peak_extension_mm() > extension { range.peak_extension_mm() } else { extension }
+        .None => extension
+    }
+    let next_retraction = match envelope.range {
+        .Some(range) => if range.peak_retraction_mm() < retraction { range.peak_retraction_mm() } else { retraction }
+        .None => retraction
+    }
+    match StrokeRange.new(next_extension, next_retraction) {
+        .Some(range) => envelope.range = Option<StrokeRange>.Some(range)
+        .None => ()
+    }
+}
+
+pub fn StrokeEnvelope.reset(mut envelope: StrokeEnvelope) {
+    envelope.range = Option<StrokeRange>.None
+}
+
+pub fn StrokeEnvelope.peak_extension_mm(envelope: StrokeEnvelope) -> Option<f64> {
+    match envelope.range {
+        .Some(range) => .Some(range.peak_extension_mm())
+        .None => .None
+    }
+}
+
+pub fn StrokeEnvelope.peak_retraction_mm(envelope: StrokeEnvelope) -> Option<f64> {
+    match envelope.range {
+        .Some(range) => .Some(range.peak_retraction_mm())
+        .None => .None
+    }
+}
+
+pub fn StrokeEnvelope.peak_to_peak_mm(envelope: StrokeEnvelope) -> Option<f64> {
+    match envelope.range {
+        .Some(range) => .Some(range.span_mm())
+        .None => .None
+    }
+}
+
+pub fn StrokeEnvelope.proximity(envelope: StrokeEnvelope, limits: NeedleSoftLimits) -> LimitProximity {
+    match envelope.range {
+        .Some(range) => {
+            let extension = limit_proximity(range.peak_extension_mm(), limits)
+            let retraction = limit_proximity(range.peak_retraction_mm(), limits)
+            extension.more_severe(retraction)
+        }
+        .None => LimitProximity.Unknown
+    }
+}
+
+pub struct NeedleTravelRange {
+    pub soft_limits: NeedleSoftLimits
+    pub min_mm: f64
+    pub max_mm: f64
+    pub calibrated: bool
+    pub scope_limited: bool
+    pub scope_half_travel_mm: Option<f64>
+}
+
+pub fn NeedleTravelRange.derive(
+    calibration: Option<NeedleCalibration>,
+    scope_half_travel_mm: Option<f64>,
+    soft_limits: NeedleSoftLimits,
+) -> NeedleTravelRange {
+    let soft = if needle_motion_limits_valid(soft_limits) {
+        NeedleSoftLimits { min_mm: soft_limits.min_mm, max_mm: soft_limits.max_mm }
+    } else {
+        NeedleSoftLimits.new()
+    }
+    let calibrated = match calibration {
+        .Some(calibration_value) => needle_motion_calibration_valid(calibration_value)
+        .None => false
+    }
+    if !calibrated {
+        return NeedleTravelRange {
+            soft_limits: NeedleSoftLimits { min_mm: soft.min_mm, max_mm: soft.max_mm }
+            min_mm: soft.min_mm
+            max_mm: soft.max_mm
+            calibrated: false
+            scope_limited: false
+            scope_half_travel_mm: Option<f64>.None
+        }
+    }
+    let scope_half = match scope_half_travel_mm {
+        .Some(half) => if std.f64.is_finite(half) && half > 0.0 { Option<f64>.Some(half) } else { Option<f64>.None }
+        .None => Option<f64>.None
+    }
+    let low = match scope_half {
+        .Some(half) => if soft.min_mm > -half { soft.min_mm } else { -half }
+        .None => soft.min_mm
+    }
+    let high = match scope_half {
+        .Some(half) => if soft.max_mm < half { soft.max_mm } else { half }
+        .None => soft.max_mm
+    }
+    let use_limited = low < high
+    let min_mm = if use_limited { low } else { soft.min_mm }
+    let max_mm = if use_limited { high } else { soft.max_mm }
+    let scope_limited = use_limited && (min_mm > soft.min_mm + 1e-9 || max_mm < soft.max_mm - 1e-9)
+    NeedleTravelRange {
+        soft_limits: soft
+        min_mm: min_mm
+        max_mm: max_mm
+        calibrated: true
+        scope_limited: scope_limited
+        scope_half_travel_mm: scope_half
+    }
+}
+
+pub fn needle_scope_half_travel_mm(calibration: NeedleCalibration, scale_v_per_div: f64) -> Option<f64> {
+    if !needle_motion_calibration_valid(calibration) {
+        return .None
+    }
+    if !std.f64.is_finite(scale_v_per_div) || scale_v_per_div <= 0.0 {
+        return .None
+    }
+    let half_voltage_v = scale_v_per_div * NEEDLE_SCOPE_VERTICAL_DIVISIONS / 2.0
+    let half_mm = half_voltage_v / std.f64.abs(calibration.volts_per_mm)
+    if std.f64.is_finite(half_mm) && half_mm > 0.0 {
+        .Some(half_mm)
+    } else {
+        .None
+    }
+}
+
+pub fn NeedleTravelRange.clamp_mm(range: NeedleTravelRange, mm: f64) -> f64 {
+    if !std.f64.is_finite(mm) {
+        return 0.0
+    }
+    if mm < range.min_mm {
+        range.min_mm
+    } else if mm > range.max_mm {
+        range.max_mm
+    } else {
+        mm
+    }
+}
+
+pub fn NeedleTravelRange.axis_fraction_for_mm(range: NeedleTravelRange, mm: f64) -> f64 {
+    let clamped = range.clamp_mm(mm)
+    if clamped >= 0.0 {
+        let high = if range.max_mm > 1e-9 { range.max_mm } else { 1e-9 }
+        clamped / high
+    } else {
+        let low = if -range.min_mm > 1e-9 { -range.min_mm } else { 1e-9 }
+        clamped / low
+    }
+}
+
+pub fn NeedleTravelRange.target_from_axis_fraction(range: NeedleTravelRange, fraction: f64) -> Option<f64> {
+    if !range.calibrated || !std.f64.is_finite(fraction) {
+        return .None
+    }
+    let clamped = if fraction < -1.0 { -1.0 } else if fraction > 1.0 { 1.0 } else { fraction }
+    let raw = if clamped >= 0.0 { clamped * range.max_mm } else { clamped * (-range.min_mm) }
+    return .Some(range.clamp_mm(raw))
+}
+
+pub fn NeedleTravelRange.clamp_point_mm(range: NeedleTravelRange, mm: f64, other_mm: Option<f64>) -> f64 {
+    let clamped = range.clamp_mm(mm)
+    let other = match other_mm {
+        .Some(value) => if std.f64.is_finite(value) { Option<f64>.Some(value) } else { Option<f64>.None }
+        .None => Option<f64>.None
+    }
+    match other {
+        .None => clamped
+        .Some(other_value) => {
+            let delta = clamped - other_value
+            if std.f64.abs(delta) >= NEEDLE_MIN_CALIBRATION_SEPARATION_MM {
+                return clamped
+            }
+            let direction = if delta >= 0.0 { 1.0 } else { -1.0 }
+            let candidate = range.clamp_mm(other_value + direction * NEEDLE_MIN_CALIBRATION_SEPARATION_MM)
+            if std.f64.abs(candidate - other_value) >= NEEDLE_MIN_CALIBRATION_SEPARATION_MM - 1e-12 {
+                candidate
+            } else {
+                range.clamp_mm(other_value - direction * NEEDLE_MIN_CALIBRATION_SEPARATION_MM)
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReadingFreshness {
+    Live
+    Stale
+    Archived
+    Unknown
+}
+
+pub fn ReadingFreshness.label(freshness: ReadingFreshness) -> str {
+    match freshness {
+        .Live => "Live"
+        .Stale => "Stale"
+        .Archived => "Archived replay"
+        .Unknown => "Unknown"
+    }
+}
+
+pub fn ReadingFreshness.is_live(freshness: ReadingFreshness) -> bool {
+    freshness is .Live
+}
+
+pub fn ReadingFreshness.is_stale(freshness: ReadingFreshness) -> bool {
+    freshness is .Stale
+}
+
+@derive(Copy, Eq)
+pub enum NeedleRawReading {
+    Unavailable
+    Failed
+    Measured {
+        freshness: ReadingFreshness
+        mean_voltage_v: f64
+        peak_to_peak_voltage_v: Option<f64>
+        measured_unix_ms: u64
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleReading {
+    Unavailable
+    Failed
+    Measured {
+        mean_voltage_v: f64
+        peak_to_peak_voltage_v: Option<f64>
+        measured_unix_ms: u64
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleMotionSource {
+    Uncalibrated
+    MeasuredLvdt
+    ReplayMeasuredLvdt
+    AppliedWaveformEstimate
+    RelativePiezoApproximation
+    Failed
+    Unavailable
+}
+
+pub fn NeedleMotionSource.label(source: NeedleMotionSource) -> str {
+    match source {
+        .Uncalibrated => "Uncalibrated LVDT"
+        .MeasuredLvdt => "Measured LVDT"
+        .ReplayMeasuredLvdt => "Replay measured LVDT"
+        .AppliedWaveformEstimate => "Applied waveform estimate"
+        .RelativePiezoApproximation => "Relative piezo approximation"
+        .Failed => "Failed"
+        .Unavailable => "Unavailable"
+    }
+}
+
+pub fn NeedleMotionSource.is_measured_channel(source: NeedleMotionSource) -> bool {
+    match source {
+        .MeasuredLvdt | .ReplayMeasuredLvdt => true
+        _ => false
+    }
+}
+
+pub fn NeedleMotionSource.is_approximate(source: NeedleMotionSource) -> bool {
+    match source {
+        .AppliedWaveformEstimate | .RelativePiezoApproximation => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleSampleValue {
+    MeasuredMillimeters {
+        position_mm: f64
+    }
+    AppliedWaveformEstimate {
+        center_mm: f64
+        estimate_mm: f64
+    }
+    LvdtVoltage {
+        voltage_v: f64
+    }
+    RelativePiezo {
+        normalized: f64
+        counts: f64
+    }
+    Unknown
+}
+
+pub fn NeedleSampleValue.measured_mm(value: NeedleSampleValue) -> Option<f64> {
+    match value {
+        .MeasuredMillimeters { position_mm } => .Some(position_mm)
+        _ => .None
+    }
+}
+
+pub fn NeedleSampleValue.displacement_mm_estimate(value: NeedleSampleValue) -> Option<f64> {
+    match value {
+        .MeasuredMillimeters { position_mm } => .Some(position_mm)
+        .AppliedWaveformEstimate { estimate_mm, .. } => .Some(estimate_mm)
+        _ => .None
+    }
+}
+
+pub fn NeedleSampleValue.lvdt_voltage_v(value: NeedleSampleValue) -> Option<f64> {
+    match value {
+        .LvdtVoltage { voltage_v } => .Some(voltage_v)
+        _ => .None
+    }
+}
+
+pub fn NeedleSampleValue.relative_normalized(value: NeedleSampleValue) -> Option<f64> {
+    match value {
+        .RelativePiezo { normalized, .. } => .Some(normalized)
+        _ => .None
+    }
+}
+
+pub fn NeedleSampleValue.relative_counts(value: NeedleSampleValue) -> Option<f64> {
+    match value {
+        .RelativePiezo { counts, .. } => .Some(counts)
+        _ => .None
+    }
+}
+
+pub fn NeedleSampleValue.is_calibrated_mm(value: NeedleSampleValue) -> bool {
+    match value {
+        .MeasuredMillimeters { .. } => true
+        _ => false
+    }
+}
+
+pub fn NeedleSampleValue.is_finite(value: NeedleSampleValue) -> bool {
+    match value {
+        .MeasuredMillimeters { position_mm } => std.f64.is_finite(position_mm)
+        .AppliedWaveformEstimate { center_mm, estimate_mm } => std.f64.is_finite(center_mm) && std.f64.is_finite(estimate_mm)
+        .LvdtVoltage { voltage_v } => std.f64.is_finite(voltage_v)
+        .RelativePiezo { normalized, counts } => std.f64.is_finite(normalized) && std.f64.is_finite(counts)
+        .Unknown => true
+    }
+}
+
+@derive(Copy, Eq)
+pub struct NeedleTraceSample {
+    pub timestamp_us: u64
+    pub source: NeedleMotionSource
+    pub value: NeedleSampleValue
+    pub freshness: ReadingFreshness
+}
+
+pub fn NeedleTraceSample.measured_mm(sample: NeedleTraceSample) -> Option<f64> {
+    sample.value.measured_mm()
+}
+
+pub fn NeedleTraceSample.displacement_mm_estimate(sample: NeedleTraceSample) -> Option<f64> {
+    sample.value.displacement_mm_estimate()
+}
+
+pub fn NeedleTraceSample.is_calibrated_mm(sample: NeedleTraceSample) -> bool {
+    sample.value.is_calibrated_mm()
+}
+
+priv fn needle_motion_copy_trace_sample(sample: view NeedleTraceSample) -> NeedleTraceSample {
+    NeedleTraceSample {
+        timestamp_us: sample.timestamp_us
+        source: sample.source
+        value: sample.value
+        freshness: sample.freshness
+    }
+}
+
+priv fn needle_motion_snapshot_trace(trace: std.VecDeque<NeedleTraceSample>) -> Vec<NeedleTraceSample> {
+    let out: Vec<NeedleTraceSample> = Vec.with_capacity<NeedleTraceSample>(trace.len())
+    let index = 0u64
+    let count = trace.len()
+    while index < count {
+        match trace.get(index) {
+            .Some(sample) => out.push(needle_motion_copy_trace_sample(sample))
+            .None => ()
+        }
+        index += 1u64
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum AppliedWaveformSource {
+    OperatorDeclared
+    ScpiReadback
+}
+
+@derive(Copy, Eq)
+pub struct AppliedWaveform {
+    pub function: WaveformFunction
+    pub frequency_hz: f64
+    pub amplitude_vpp: f64
+    pub offset_v: f64
+    pub phase_deg: f64
+    pub output_on: Option<bool>
+    pub sync_on: Option<bool>
+    pub source: AppliedWaveformSource
+    pub readback_present: bool
+    pub readback_complete: bool
+}
+
+pub fn AppliedWaveform.default() -> AppliedWaveform {
+    AppliedWaveform {
+        function: WaveformFunction.Sine
+        frequency_hz: 1_000.0
+        amplitude_vpp: 1.0
+        offset_v: 0.0
+        phase_deg: 0.0
+        output_on: Option<bool>.None
+        sync_on: Option<bool>.None
+        source: AppliedWaveformSource.OperatorDeclared
+        readback_present: true
+        readback_complete: true
+    }
+}
+
+pub fn AppliedWaveform.new(
+    function: WaveformFunction,
+    frequency_hz: f64,
+    amplitude_vpp: f64,
+    offset_v: f64,
+    phase_deg: f64,
+) -> AppliedWaveform {
+    AppliedWaveform {
+        function: function
+        frequency_hz: frequency_hz
+        amplitude_vpp: amplitude_vpp
+        offset_v: offset_v
+        phase_deg: phase_deg
+        output_on: Option<bool>.None
+        sync_on: Option<bool>.None
+        source: AppliedWaveformSource.OperatorDeclared
+        readback_present: false
+        readback_complete: false
+    }
+}
+
+pub fn AppliedWaveform.from_preset(preset: WavegenPreset) -> AppliedWaveform {
+    AppliedWaveform {
+        function: preset.waveform
+        frequency_hz: preset.frequency_hz
+        amplitude_vpp: preset.amplitude_vpp
+        offset_v: preset.offset_v
+        phase_deg: preset.phase_deg
+        output_on: Option<bool>.None
+        sync_on: .Some(preset.sync)
+        source: AppliedWaveformSource.OperatorDeclared
+        readback_present: false
+        readback_complete: false
+    }
+}
+
+pub fn AppliedWaveform.sanitized(waveform: AppliedWaveform) -> AppliedWaveform {
+    let frequency_hz = if std.f64.is_finite(waveform.frequency_hz) && waveform.frequency_hz > 0.0 { waveform.frequency_hz } else { 1_000.0 }
+    let amplitude_vpp = if std.f64.is_finite(waveform.amplitude_vpp) && waveform.amplitude_vpp >= 0.0 { waveform.amplitude_vpp } else { 0.0 }
+    let offset_v = if std.f64.is_finite(waveform.offset_v) { waveform.offset_v } else { 0.0 }
+    let phase_deg = if std.f64.is_finite(waveform.phase_deg) { waveform.phase_deg } else { 0.0 }
+    AppliedWaveform {
+        function: waveform.function
+        frequency_hz: frequency_hz
+        amplitude_vpp: amplitude_vpp
+        offset_v: offset_v
+        phase_deg: phase_deg
+        output_on: waveform.output_on
+        sync_on: waveform.sync_on
+        source: waveform.source
+        readback_present: waveform.readback_present
+        readback_complete: waveform.readback_complete
+    }
+}
+
+pub fn AppliedWaveform.phase_fraction(waveform: AppliedWaveform) -> f64 {
+    if std.f64.is_finite(waveform.phase_deg) {
+        waveform.phase_deg / 360.0
+    } else {
+        0.0
+    }
+}
+
+pub fn AppliedWaveform.unit_at_progress(waveform: AppliedWaveform, progress_cycles: f64) -> f64 {
+    normalized_waveform(waveform.function, progress_cycles + waveform.phase_fraction())
+}
+
+pub fn AppliedWaveform.value_at_progress(waveform: AppliedWaveform, progress_cycles: f64) -> f64 {
+    let sanitized = waveform.sanitized()
+    if !std.f64.is_finite(progress_cycles) {
+        return sanitized.offset_v
+    }
+    sanitized.offset_v + 0.5 * sanitized.amplitude_vpp * sanitized.unit_at_progress(progress_cycles)
+}
+
+pub fn AppliedWaveform.value_at_time_v(waveform: AppliedWaveform, time_s: f64) -> f64 {
+    let sanitized = waveform.sanitized()
+    if !std.f64.is_finite(time_s) {
+        return sanitized.offset_v
+    }
+    sanitized.value_at_progress(time_s * sanitized.frequency_hz)
+}
+
+pub fn AppliedWaveform.plot_bounds(waveform: AppliedWaveform) -> (f64, f64) {
+    let sanitized = waveform.sanitized()
+    let half_amplitude = std.f64.abs(sanitized.amplitude_vpp) / 2.0
+    let minimum = sanitized.offset_v - half_amplitude
+    let maximum = sanitized.offset_v + half_amplitude
+    if std.f64.abs(maximum - minimum) < 1e-9 {
+        minimum -= 0.5
+        maximum += 0.5
+    }
+    let pad = (maximum - minimum) * 0.12
+    (minimum - pad, maximum + pad)
+}
+
+priv fn needle_motion_noise_unit(cycle_fraction: f64) -> f64 {
+    let scaled = std.f64.floor(cycle_fraction * 64.0)
+    let index = if std.f64.is_finite(scaled) && scaled >= 0.0 { scaled.to_u64() } else { 0u64 }
+    let mixed = index.wrapping_mul(6_364_136_223_846_793_005u64).wrapping_add(1_442_695_040_888_963_407u64)
+    let normalized = (mixed >> 11u64).to_f64() / 9_007_199_254_740_992.0
+    normalized * 2.0 - 1.0
+}
+
+pub fn normalized_waveform(function: WaveformFunction, cycle_fraction: f64) -> f64 {
+    if !std.f64.is_finite(cycle_fraction) {
+        return 0.0
+    }
+    let fraction = std.f64.rem_euclid(cycle_fraction, 1.0)
+    match function {
+        .Sine => std.f64.sin(std.f64.TAU * fraction)
+        .Square => if fraction < 0.5 { 1.0 } else { -1.0 }
+        .Ramp => 2.0 * fraction - 1.0
+        .Pulse => if fraction < 0.25 { 1.0 } else { -1.0 }
+        .Noise => needle_motion_noise_unit(fraction)
+        .Dc => 0.0
+    }
+}
+
+pub fn plot_window_seconds(waveform: AppliedWaveform, timebase_s_per_div: Option<f64>) -> f64 {
+    let sanitized = waveform.sanitized()
+    match timebase_s_per_div {
+        .Some(timebase) => {
+            if std.f64.is_finite(timebase) && timebase > 0.0 {
+                let window_s = timebase * 10.0
+                if window_s < NEEDLE_MIN_PREVIEW_WINDOW_S {
+                    NEEDLE_MIN_PREVIEW_WINDOW_S
+                } else if window_s > NEEDLE_MAX_PREVIEW_WINDOW_S {
+                    NEEDLE_MAX_PREVIEW_WINDOW_S
+                } else {
+                    window_s
+                }
+            } else {
+                let window_s = 2.0 / sanitized.frequency_hz
+                if window_s < NEEDLE_MIN_PREVIEW_WINDOW_S {
+                    NEEDLE_MIN_PREVIEW_WINDOW_S
+                } else if window_s > NEEDLE_MAX_PREVIEW_WINDOW_S {
+                    NEEDLE_MAX_PREVIEW_WINDOW_S
+                } else {
+                    window_s
+                }
+            }
+        }
+        .None => {
+            let window_s = 2.0 / sanitized.frequency_hz
+            if window_s < NEEDLE_MIN_PREVIEW_WINDOW_S {
+                NEEDLE_MIN_PREVIEW_WINDOW_S
+            } else if window_s > NEEDLE_MAX_PREVIEW_WINDOW_S {
+                NEEDLE_MAX_PREVIEW_WINDOW_S
+            } else {
+                window_s
+            }
+        }
+    }
+}
+
+pub fn estimate_needle_waveform_amplitude_mm(limits: NeedleSoftLimits, waveform: AppliedWaveform) -> f64 {
+    if !needle_motion_limits_valid(limits) {
+        return 0.0
+    }
+    let half_span = std.f64.abs(limits.span_mm()) / 2.0
+    let sanitized = waveform.sanitized()
+    let raw_fraction = sanitized.amplitude_vpp / NEEDLE_ESTIMATE_REFERENCE_VPP
+    let drive_fraction = if raw_fraction < NEEDLE_ESTIMATE_AMPLITUDE_MIN_FRACTION {
+        NEEDLE_ESTIMATE_AMPLITUDE_MIN_FRACTION
+    } else if raw_fraction > NEEDLE_ESTIMATE_AMPLITUDE_MAX_FRACTION {
+        NEEDLE_ESTIMATE_AMPLITUDE_MAX_FRACTION
+    } else {
+        raw_fraction
+    }
+    half_span * drive_fraction
+}
+
+@derive(Copy, Eq)
+pub enum NeedleMotion {
+    Uncalibrated {
+        reading: NeedleRawReading
+    }
+    MeasuredLvdt {
+        center_mm: f64
+        amplitude_mm: f64
+        freshness: ReadingFreshness
+        raw_mean_voltage_v: f64
+        peak_to_peak_voltage_v: Option<f64>
+    }
+    ReplayMeasuredLvdt {
+        position_mm: f64
+        raw_mean_voltage_v: f64
+        freshness: ReadingFreshness
+    }
+    AppliedWaveformEstimate {
+        amplitude_mm: f64
+    }
+    RelativePiezoApproximation {
+        baseline_raw: f64
+        peak_to_peak_raw: f64
+        normalized: f64
+        counts: f64
+    }
+    Failed
+    Unavailable
+}
+
+pub fn NeedleMotion.source(motion: NeedleMotion) -> NeedleMotionSource {
+    match motion {
+        .Uncalibrated { .. } => NeedleMotionSource.Uncalibrated
+        .MeasuredLvdt { .. } => NeedleMotionSource.MeasuredLvdt
+        .ReplayMeasuredLvdt { .. } => NeedleMotionSource.ReplayMeasuredLvdt
+        .AppliedWaveformEstimate { .. } => NeedleMotionSource.AppliedWaveformEstimate
+        .RelativePiezoApproximation { .. } => NeedleMotionSource.RelativePiezoApproximation
+        .Failed => NeedleMotionSource.Failed
+        .Unavailable => NeedleMotionSource.Unavailable
+    }
+}
+
+pub fn NeedleMotion.has_mm_travel(motion: NeedleMotion) -> bool {
+    match motion {
+        .MeasuredLvdt { .. } | .ReplayMeasuredLvdt { .. } | .AppliedWaveformEstimate { .. } => true
+        _ => false
+    }
+}
+
+pub fn NeedleMotion.is_measured_mm(motion: NeedleMotion) -> bool {
+    match motion {
+        .MeasuredLvdt { .. } | .ReplayMeasuredLvdt { .. } => true
+        _ => false
+    }
+}
+
+pub fn NeedleMotion.is_approximate(motion: NeedleMotion) -> bool {
+    match motion {
+        .AppliedWaveformEstimate { .. } | .RelativePiezoApproximation { .. } => true
+        _ => false
+    }
+}
+
+pub fn NeedleMotion.center_mm(motion: NeedleMotion) -> f64 {
+    match motion {
+        .MeasuredLvdt { center_mm, .. } => center_mm
+        .ReplayMeasuredLvdt { position_mm, .. } => position_mm
+        .Uncalibrated { .. } | .AppliedWaveformEstimate { .. } | .RelativePiezoApproximation { .. } | .Failed | .Unavailable => 0.0
+    }
+}
+
+pub fn NeedleMotion.amplitude_mm(motion: NeedleMotion) -> f64 {
+    match motion {
+        .MeasuredLvdt { amplitude_mm, .. } => amplitude_mm
+        .AppliedWaveformEstimate { amplitude_mm } => amplitude_mm
+        _ => 0.0
+    }
+}
+
+pub fn NeedleMotion.raw_mean_voltage_v(motion: NeedleMotion) -> Option<f64> {
+    match motion {
+        .Uncalibrated { reading } => match reading {
+            .Measured { mean_voltage_v, .. } => .Some(mean_voltage_v)
+            .Unavailable | .Failed => .None
+        }
+        .MeasuredLvdt { raw_mean_voltage_v, .. } => .Some(raw_mean_voltage_v)
+        .ReplayMeasuredLvdt { raw_mean_voltage_v, .. } => .Some(raw_mean_voltage_v)
+        .AppliedWaveformEstimate { .. } | .RelativePiezoApproximation { .. } | .Failed | .Unavailable => .None
+    }
+}
+
+pub fn NeedleMotion.freshness(motion: NeedleMotion) -> Option<ReadingFreshness> {
+    match motion {
+        .MeasuredLvdt { freshness, .. } => .Some(freshness)
+        .ReplayMeasuredLvdt { freshness, .. } => .Some(freshness)
+        .Uncalibrated { reading } => match reading {
+            .Measured { freshness, .. } => .Some(freshness)
+            .Unavailable | .Failed => Option<ReadingFreshness>.None
+        }
+        .AppliedWaveformEstimate { .. } | .RelativePiezoApproximation { .. } | .Failed | .Unavailable => Option<ReadingFreshness>.None
+    }
+}
+
+pub fn NeedleMotion.live(motion: NeedleMotion) -> bool {
+    match motion.freshness() {
+        .Some(freshness) => freshness.is_live()
+        .None => false
+    }
+}
+
+pub fn NeedleMotion.stale(motion: NeedleMotion) -> bool {
+    match motion.freshness() {
+        .Some(freshness) => freshness.is_stale()
+        .None => false
+    }
+}
+
+pub fn NeedleMotion.measured(motion: NeedleMotion) -> bool {
+    motion.is_measured_mm()
+}
+
+pub fn resolve_needle_motion(
+    reading: NeedleReading,
+    calibration: Option<NeedleCalibration>,
+    limits: NeedleSoftLimits,
+    waveform: AppliedWaveform,
+    now_unix_ms: u64,
+) -> NeedleMotion {
+    let calibration_valid = match calibration {
+        .Some(calibration_value) => needle_motion_calibration_valid(calibration_value)
+        .None => false
+    }
+    if !calibration_valid {
+        let raw_reading = match reading {
+            .Unavailable => NeedleRawReading.Unavailable
+            .Failed => NeedleRawReading.Failed
+            .Measured { mean_voltage_v, peak_to_peak_voltage_v, measured_unix_ms } => {
+                let stale = now_unix_ms.saturating_sub(measured_unix_ms) > NEEDLE_STALE_READING_MS
+                let peak_to_peak_voltage_v = match peak_to_peak_voltage_v {
+                    .Some(value) => if std.f64.is_finite(value) && value >= 0.0 { Option<f64>.Some(value) } else { Option<f64>.None }
+                    .None => Option<f64>.None
+                }
+                NeedleRawReading.Measured {
+                    freshness: if stale { ReadingFreshness.Stale } else { ReadingFreshness.Live }
+                    mean_voltage_v: mean_voltage_v
+                    peak_to_peak_voltage_v: peak_to_peak_voltage_v
+                    measured_unix_ms: measured_unix_ms
+                }
+            }
+        }
+        return NeedleMotion.Uncalibrated { reading: raw_reading }
+    }
+    match reading {
+        .Measured { mean_voltage_v, peak_to_peak_voltage_v, measured_unix_ms } => {
+            let center_mm = match calibration {
+                .Some(calibration_value) => try {
+                    NeedleCalibration.displacement_mm(calibration_value, mean_voltage_v)?
+                } catch {
+                    _ => return NeedleMotion.Failed
+                }
+                .None => return NeedleMotion.Failed
+            }
+            let peak_to_peak_mm = match peak_to_peak_voltage_v {
+                .None => 0.0
+                .Some(value) => match calibration {
+                    .Some(calibration_value) => try {
+                        NeedleCalibration.peak_to_peak_mm(calibration_value, value)?
+                    } catch {
+                        _ => return NeedleMotion.Failed
+                    }
+                    .None => return NeedleMotion.Failed
+                }
+            }
+            let stale = now_unix_ms.saturating_sub(measured_unix_ms) > NEEDLE_STALE_READING_MS
+            let amplitude_mm = if stale { 0.0 } else { peak_to_peak_mm / 2.0 }
+            NeedleMotion.MeasuredLvdt {
+                center_mm: center_mm
+                amplitude_mm: amplitude_mm
+                freshness: if stale { ReadingFreshness.Stale } else { ReadingFreshness.Live }
+                raw_mean_voltage_v: mean_voltage_v
+                peak_to_peak_voltage_v: peak_to_peak_voltage_v
+            }
+        }
+        .Failed => NeedleMotion.Failed
+        .Unavailable => NeedleMotion.AppliedWaveformEstimate {
+            amplitude_mm: estimate_needle_waveform_amplitude_mm(limits, waveform)
+        }
+    }
+}
+
+pub fn needle_position_mm(motion: NeedleMotion, waveform: AppliedWaveform, progress_cycles: f64) -> f64 {
+    match motion {
+        .ReplayMeasuredLvdt { position_mm, .. } => return position_mm
+        _ => ()
+    }
+    if !std.f64.is_finite(progress_cycles) || !motion.has_mm_travel() || motion.amplitude_mm() <= 0.0 {
+        return motion.center_mm()
+    }
+    let shape = waveform.unit_at_progress(progress_cycles)
+    motion.center_mm() + motion.amplitude_mm() * shape
+}
+
+pub fn motion_limit_proximity(
+    motion: NeedleMotion,
+    envelope: StrokeEnvelope,
+    limits: NeedleSoftLimits,
+    current_mm: f64,
+) -> LimitProximity {
+    if !motion.has_mm_travel() {
+        return LimitProximity.Unknown
+    }
+    let current = limit_proximity(current_mm, limits)
+    let center = if motion.measured() {
+        limit_proximity(motion.center_mm(), limits)
+    } else {
+        LimitProximity.Unknown
+    }
+    current.more_severe(center).more_severe(envelope.proximity(limits))
+}
+
+pub fn trace_sample_from_motion(timestamp_us: u64, motion: NeedleMotion) -> NeedleTraceSample {
+    match motion {
+        .Uncalibrated { reading } => match reading {
+            .Measured { freshness, mean_voltage_v, .. } => NeedleTraceSample {
+                timestamp_us: timestamp_us
+                source: NeedleMotionSource.Uncalibrated
+                value: NeedleSampleValue.LvdtVoltage { voltage_v: mean_voltage_v }
+                freshness: freshness
+            }
+            .Unavailable => NeedleTraceSample {
+                timestamp_us: timestamp_us
+                source: NeedleMotionSource.Uncalibrated
+                value: NeedleSampleValue.Unknown
+                freshness: ReadingFreshness.Unknown
+            }
+            .Failed => NeedleTraceSample {
+                timestamp_us: timestamp_us
+                source: NeedleMotionSource.Failed
+                value: NeedleSampleValue.Unknown
+                freshness: ReadingFreshness.Unknown
+            }
+        }
+        .MeasuredLvdt { center_mm, freshness, .. } => NeedleTraceSample {
+            timestamp_us: timestamp_us
+            source: NeedleMotionSource.MeasuredLvdt
+            value: NeedleSampleValue.MeasuredMillimeters { position_mm: center_mm }
+            freshness: freshness
+        }
+        .ReplayMeasuredLvdt { position_mm, freshness, .. } => NeedleTraceSample {
+            timestamp_us: timestamp_us
+            source: NeedleMotionSource.ReplayMeasuredLvdt
+            value: NeedleSampleValue.MeasuredMillimeters { position_mm: position_mm }
+            freshness: freshness
+        }
+        .AppliedWaveformEstimate { amplitude_mm } => NeedleTraceSample {
+            timestamp_us: timestamp_us
+            source: NeedleMotionSource.AppliedWaveformEstimate
+            value: NeedleSampleValue.AppliedWaveformEstimate { center_mm: 0.0, estimate_mm: amplitude_mm }
+            freshness: ReadingFreshness.Unknown
+        }
+        .RelativePiezoApproximation { normalized, counts, .. } => NeedleTraceSample {
+            timestamp_us: timestamp_us
+            source: NeedleMotionSource.RelativePiezoApproximation
+            value: NeedleSampleValue.RelativePiezo { normalized: normalized, counts: counts }
+            freshness: ReadingFreshness.Archived
+        }
+        .Failed => NeedleTraceSample {
+            timestamp_us: timestamp_us
+            source: NeedleMotionSource.Failed
+            value: NeedleSampleValue.Unknown
+            freshness: ReadingFreshness.Unknown
+        }
+        .Unavailable => NeedleTraceSample {
+            timestamp_us: timestamp_us
+            source: NeedleMotionSource.Unavailable
+            value: NeedleSampleValue.Unknown
+            freshness: ReadingFreshness.Unknown
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedlePayloadKind {
+    Piezo
+    Lvdt
+}
+
+pub fn NeedlePayloadKind.label(kind: NeedlePayloadKind) -> str {
+    match kind {
+        .Piezo => "PZO1"
+        .Lvdt => "LVD1"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedlePayloadLayout {
+    PiezoLegacy
+    PiezoCurrent
+    Lvdt
+}
+
+pub fn NeedlePayloadLayout.label(layout: NeedlePayloadLayout) -> str {
+    match layout {
+        .PiezoLegacy => "legacy piezo with host_dt_us"
+        .PiezoCurrent => "current piezo with pad"
+        .Lvdt => "lvdt"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NeedlePayloadError {
+    HeaderTooShort { kind: NeedlePayloadKind, actual: u64, minimum: u64 }
+    BadHeader { kind: NeedlePayloadKind }
+    Truncated { kind: NeedlePayloadKind, layout: NeedlePayloadLayout, offset: u64 }
+    LengthMismatch { kind: NeedlePayloadKind, layout: NeedlePayloadLayout, count: u64, required: u64, actual: u64 }
+    CountLimitExceeded { kind: NeedlePayloadKind, count: u64, limit: u64 }
+    NonZeroPadding { kind: NeedlePayloadKind, ordinal: u64, value: u16 }
+    NonZeroReserved { offset: u64, value: u8 }
+    TimestampOverflow { kind: NeedlePayloadKind, ordinal: u64, base_us: u64, delta_us: u64 }
+    NonFiniteVoltage { ordinal: u64 }
+}
+
+pub fn NeedlePayloadError.message(error: NeedlePayloadError) -> str {
+    match error {
+        .HeaderTooShort { kind, actual, minimum } => "${kind.label()} payload has ${actual} bytes; need at least ${minimum}"
+        .BadHeader { kind } => "invalid ${kind.label()} payload header"
+        .Truncated { kind, layout, offset } => "${kind.label()} ${layout.label()} payload is truncated at byte ${offset}"
+        .LengthMismatch { kind, layout, count, required, actual } => "${kind.label()} ${layout.label()} payload count ${count} requires ${required} bytes, found ${actual}"
+        .CountLimitExceeded { kind, count, limit } => "${kind.label()} payload has ${count} records; limit is ${limit}"
+        .NonZeroPadding { kind, ordinal, value } => "${kind.label()} record ${ordinal} has nonzero padding ${value}"
+        .NonZeroReserved { offset, value } => "LVD1 header reserved byte at offset ${offset} is ${value}, not zero"
+        .TimestampOverflow { kind, ordinal, base_us, delta_us } => "${kind.label()} record ${ordinal} timestamp overflows from base ${base_us} plus ${delta_us}"
+        .NonFiniteVoltage { ordinal } => "LVD1 record ${ordinal} voltage is not finite"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PiezoSample {
+    pub dt_us: u32
+    pub raw: u16
+    pub host_dt_us: u32
+    pub device_time_us: u64
+    pub host_time_mono_ns: u64
+}
+
+pub struct PiezoPayload {
+    pub layout: NeedlePayloadLayout
+    pub t_start_device_us: u64
+    pub host_start_mono_ns: u64
+    pub samples: Vec<PiezoSample>
+}
+
+@derive(Copy, Eq)
+pub struct LvdtSample {
+    pub host_mono_ns: u64
+    pub voltage_v: f64
+}
+
+pub fn LvdtSample.timestamp_us(sample: LvdtSample) -> u64 {
+    sample.host_mono_ns / 1_000u64
+}
+
+pub struct LvdtPayload {
+    pub channel: u8
+    pub samples: Vec<LvdtSample>
+}
+
+priv fn needle_motion_read_u32_at(data: [u8], offset: u64, kind: NeedlePayloadKind, layout: NeedlePayloadLayout) -> u32 fails { NeedlePayloadError } {
+    let reader = std.bytes.Reader.new(data)
+    match reader.seek(offset) {
+        .None => fail NeedlePayloadError.Truncated { kind: kind, layout: layout, offset: offset }
+        .Some(_) => ()
+    }
+    match reader.u32_le() {
+        .Some(value) => value
+        .None => fail NeedlePayloadError.Truncated { kind: kind, layout: layout, offset: offset }
+    }
+}
+
+priv fn needle_motion_read_u64_at(data: [u8], offset: u64, kind: NeedlePayloadKind, layout: NeedlePayloadLayout) -> u64 fails { NeedlePayloadError } {
+    let reader = std.bytes.Reader.new(data)
+    match reader.seek(offset) {
+        .None => fail NeedlePayloadError.Truncated { kind: kind, layout: layout, offset: offset }
+        .Some(_) => ()
+    }
+    match reader.u64_le() {
+        .Some(value) => value
+        .None => fail NeedlePayloadError.Truncated { kind: kind, layout: layout, offset: offset }
+    }
+}
+
+priv fn needle_motion_current_piezo_pads_zero(data: [u8], count: u64) -> bool {
+    let ordinal = 0u64
+    while ordinal < count {
+        let offset = NEEDLE_PIEZO_HEADER_BYTES + ordinal * NEEDLE_PIEZO_CURRENT_RECORD_BYTES + 6u64
+        if offset + 2u64 > data.len() {
+            return false
+        }
+        let pad = std.bytes.load_u16_le(data, offset)
+        if pad != 0u16 {
+            return false
+        }
+        ordinal += 1u64
+    }
+    true
+}
+
+pub fn decode_piezo_payload(data: [u8]) -> PiezoPayload fails { NeedlePayloadError } {
+    let actual = data.len()
+    if actual < NEEDLE_PIEZO_HEADER_BYTES {
+        fail NeedlePayloadError.HeaderTooShort { kind: NeedlePayloadKind.Piezo, actual: actual, minimum: NEEDLE_PIEZO_HEADER_BYTES }
+    }
+    if !std.bytes.starts_with(data, b"PZO1") {
+        fail NeedlePayloadError.BadHeader { kind: NeedlePayloadKind.Piezo }
+    }
+    let legacy_count = needle_motion_read_u32_at(data, 20u64, NeedlePayloadKind.Piezo, NeedlePayloadLayout.PiezoLegacy)?.to_u64()
+    let current_count = needle_motion_read_u32_at(data, 4u64, NeedlePayloadKind.Piezo, NeedlePayloadLayout.PiezoCurrent)?.to_u64()
+    let legacy_required = NEEDLE_PIEZO_HEADER_BYTES.saturating_add(legacy_count.saturating_mul(NEEDLE_PIEZO_LEGACY_RECORD_BYTES))
+    let current_required = NEEDLE_PIEZO_HEADER_BYTES.saturating_add(current_count.saturating_mul(NEEDLE_PIEZO_CURRENT_RECORD_BYTES))
+    let legacy_within_limit = legacy_count <= NEEDLE_MAX_PAYLOAD_SAMPLES
+    let current_within_limit = current_count <= NEEDLE_MAX_PAYLOAD_SAMPLES
+    let legacy_exact = legacy_within_limit && actual == legacy_required
+    let current_exact = current_within_limit && actual == current_required
+    let legacy_over_limit = !legacy_within_limit && actual == legacy_required
+    let current_over_limit = !current_within_limit && actual == current_required
+    if legacy_over_limit && !current_exact {
+        fail NeedlePayloadError.CountLimitExceeded { kind: NeedlePayloadKind.Piezo, count: legacy_count, limit: NEEDLE_MAX_PAYLOAD_SAMPLES }
+    }
+    if current_over_limit && !legacy_exact {
+        fail NeedlePayloadError.CountLimitExceeded { kind: NeedlePayloadKind.Piezo, count: current_count, limit: NEEDLE_MAX_PAYLOAD_SAMPLES }
+    }
+    let layout: NeedlePayloadLayout = if legacy_exact && current_exact {
+        if needle_motion_current_piezo_pads_zero(data, current_count) {
+            NeedlePayloadLayout.PiezoCurrent
+        } else {
+            NeedlePayloadLayout.PiezoLegacy
+        }
+    } else if legacy_exact {
+        NeedlePayloadLayout.PiezoLegacy
+    } else if current_exact {
+        NeedlePayloadLayout.PiezoCurrent
+    } else if legacy_over_limit {
+        fail NeedlePayloadError.CountLimitExceeded { kind: NeedlePayloadKind.Piezo, count: legacy_count, limit: NEEDLE_MAX_PAYLOAD_SAMPLES }
+    } else if current_over_limit {
+        fail NeedlePayloadError.CountLimitExceeded { kind: NeedlePayloadKind.Piezo, count: current_count, limit: NEEDLE_MAX_PAYLOAD_SAMPLES }
+    } else if legacy_within_limit && !current_within_limit {
+        NeedlePayloadLayout.PiezoLegacy
+    } else if current_within_limit && !legacy_within_limit {
+        NeedlePayloadLayout.PiezoCurrent
+    } else if legacy_within_limit && current_within_limit {
+        let legacy_gap = if actual > legacy_required { actual - legacy_required } else { legacy_required - actual }
+        let current_gap = if actual > current_required { actual - current_required } else { current_required - actual }
+        if legacy_gap < current_gap {
+            NeedlePayloadLayout.PiezoLegacy
+        } else {
+            NeedlePayloadLayout.PiezoCurrent
+        }
+    } else {
+        let smaller_count = if legacy_count < current_count { legacy_count } else { current_count }
+        fail NeedlePayloadError.CountLimitExceeded { kind: NeedlePayloadKind.Piezo, count: smaller_count, limit: NEEDLE_MAX_PAYLOAD_SAMPLES }
+    }
+    let (count, required, t_start_device_us, host_start_mono_ns) = match layout {
+        .PiezoLegacy => (
+            legacy_count,
+            legacy_required,
+            needle_motion_read_u64_at(data, 4u64, NeedlePayloadKind.Piezo, NeedlePayloadLayout.PiezoLegacy)?,
+            needle_motion_read_u64_at(data, 12u64, NeedlePayloadKind.Piezo, NeedlePayloadLayout.PiezoLegacy)?,
+        )
+        .PiezoCurrent => (
+            current_count,
+            current_required,
+            needle_motion_read_u64_at(data, 8u64, NeedlePayloadKind.Piezo, NeedlePayloadLayout.PiezoCurrent)?,
+            needle_motion_read_u64_at(data, 16u64, NeedlePayloadKind.Piezo, NeedlePayloadLayout.PiezoCurrent)?,
+        )
+        .Lvdt => (0u64, 0u64, 0u64, 0u64)
+    }
+    if count > NEEDLE_MAX_PAYLOAD_SAMPLES {
+        fail NeedlePayloadError.CountLimitExceeded { kind: NeedlePayloadKind.Piezo, count: count, limit: NEEDLE_MAX_PAYLOAD_SAMPLES }
+    }
+    if actual < required {
+        fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Piezo, layout: layout, offset: actual }
+    }
+    if actual > required {
+        fail NeedlePayloadError.LengthMismatch { kind: NeedlePayloadKind.Piezo, layout: layout, count: count, required: required, actual: actual }
+    }
+    let samples: Vec<PiezoSample> = Vec.with_capacity<PiezoSample>(count)
+    let reader = std.bytes.Reader.new(data)
+    match reader.seek(NEEDLE_PIEZO_HEADER_BYTES) {
+        .Some(_) => ()
+        .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Piezo, layout: layout, offset: NEEDLE_PIEZO_HEADER_BYTES }
+    }
+    let ordinal = 0u64
+    while ordinal < count {
+        let dt_us = match reader.u32_le() {
+            .Some(value) => value
+            .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Piezo, layout: layout, offset: reader.pos() }
+        }
+        let raw = match reader.u16_le() {
+            .Some(value) => value
+            .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Piezo, layout: layout, offset: reader.pos() }
+        }
+        match layout {
+            .PiezoLegacy => ()
+            .PiezoCurrent => {
+                let pad = match reader.u16_le() {
+                    .Some(value) => value
+                    .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Piezo, layout: layout, offset: reader.pos() }
+                }
+                if pad != 0u16 {
+                    fail NeedlePayloadError.NonZeroPadding { kind: NeedlePayloadKind.Piezo, ordinal: ordinal, value: pad }
+                }
+            }
+            .Lvdt => ()
+        }
+        let host_dt_us = match reader.u32_le() {
+            .Some(value) => value
+            .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Piezo, layout: layout, offset: reader.pos() }
+        }
+        let dt_u64 = dt_us.to_u64()
+        if dt_u64 > std.u64.MAX - t_start_device_us {
+            fail NeedlePayloadError.TimestampOverflow { kind: NeedlePayloadKind.Piezo, ordinal: ordinal, base_us: t_start_device_us, delta_us: dt_u64 }
+        }
+        let device_time_us = t_start_device_us + dt_u64
+        let host_delta_ns = host_dt_us.to_u64().saturating_mul(1_000u64)
+        if host_delta_ns > std.u64.MAX - host_start_mono_ns {
+            fail NeedlePayloadError.TimestampOverflow { kind: NeedlePayloadKind.Piezo, ordinal: ordinal, base_us: host_start_mono_ns, delta_us: host_delta_ns }
+        }
+        let host_time_mono_ns = host_start_mono_ns + host_delta_ns
+        samples.push(PiezoSample {
+            dt_us: dt_us
+            raw: raw
+            host_dt_us: host_dt_us
+            device_time_us: device_time_us
+            host_time_mono_ns: host_time_mono_ns
+        })
+        ordinal += 1u64
+    }
+    PiezoPayload {
+        layout: layout
+        t_start_device_us: t_start_device_us
+        host_start_mono_ns: host_start_mono_ns
+        samples: samples
+    }
+}
+
+pub fn decode_lvdt_payload(data: [u8]) -> LvdtPayload fails { NeedlePayloadError } {
+    let actual = data.len()
+    if actual < NEEDLE_LVDT_HEADER_BYTES {
+        fail NeedlePayloadError.HeaderTooShort { kind: NeedlePayloadKind.Lvdt, actual: actual, minimum: NEEDLE_LVDT_HEADER_BYTES }
+    }
+    if !std.bytes.starts_with(data, b"LVD1") {
+        fail NeedlePayloadError.BadHeader { kind: NeedlePayloadKind.Lvdt }
+    }
+    let header_reader = std.bytes.Reader.new(data)
+    match header_reader.seek(4u64) {
+        .Some(_) => ()
+        .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, offset: 4u64 }
+    }
+    let channel = match header_reader.u8() {
+        .Some(value) => value
+        .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, offset: 4u64 }
+    }
+    let reserved_index = 0u64
+    while reserved_index < 3u64 {
+        let offset = 5u64 + reserved_index
+        let value = match header_reader.u8() {
+            .Some(byte) => byte
+            .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, offset: offset }
+        }
+        if value != 0u8 {
+            fail NeedlePayloadError.NonZeroReserved { offset: offset, value: value }
+        }
+        reserved_index += 1u64
+    }
+    let count_u32 = match header_reader.u32_le() {
+        .Some(value) => value
+        .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, offset: 8u64 }
+    }
+    let count = count_u32.to_u64()
+    if count > NEEDLE_MAX_PAYLOAD_SAMPLES {
+        fail NeedlePayloadError.CountLimitExceeded { kind: NeedlePayloadKind.Lvdt, count: count, limit: NEEDLE_MAX_PAYLOAD_SAMPLES }
+    }
+    let required = NEEDLE_LVDT_HEADER_BYTES.saturating_add(count.saturating_mul(NEEDLE_LVDT_RECORD_BYTES))
+    if actual < required {
+        fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, offset: actual }
+    }
+    if actual > required {
+        fail NeedlePayloadError.LengthMismatch { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, count: count, required: required, actual: actual }
+    }
+    let samples: Vec<LvdtSample> = Vec.with_capacity<LvdtSample>(count)
+    let reader = std.bytes.Reader.new(data)
+    match reader.seek(NEEDLE_LVDT_HEADER_BYTES) {
+        .Some(_) => ()
+        .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, offset: NEEDLE_LVDT_HEADER_BYTES }
+    }
+    let ordinal = 0u64
+    while ordinal < count {
+        let host_mono_ns = match reader.u64_le() {
+            .Some(value) => value
+            .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, offset: reader.pos() }
+        }
+        let voltage_bits = match reader.u64_le() {
+            .Some(value) => value
+            .None => fail NeedlePayloadError.Truncated { kind: NeedlePayloadKind.Lvdt, layout: NeedlePayloadLayout.Lvdt, offset: reader.pos() }
+        }
+        let voltage_v = std.f64.from_bits(voltage_bits)
+        if !std.f64.is_finite(voltage_v) {
+            fail NeedlePayloadError.NonFiniteVoltage { ordinal: ordinal }
+        }
+        samples.push(LvdtSample { host_mono_ns: host_mono_ns, voltage_v: voltage_v })
+        ordinal += 1u64
+    }
+    LvdtPayload { channel: channel, samples: samples }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleReplayProvenance {
+    MeasuredLvdtCalibrated
+    MeasuredLvdtUncalibrated
+    RelativePiezoApproximation
+    AppliedWaveformEstimateOnly
+    Unavailable
+}
+
+pub fn NeedleReplayProvenance.label(provenance: NeedleReplayProvenance) -> str {
+    match provenance {
+        .MeasuredLvdtCalibrated => "Replay measured LVDT (calibrated)"
+        .MeasuredLvdtUncalibrated => "Replay measured LVDT (uncalibrated voltage)"
+        .RelativePiezoApproximation => "Piezo relative approximation"
+        .AppliedWaveformEstimateOnly => "Applied waveform envelope estimate"
+        .Unavailable => "Unavailable"
+    }
+}
+
+pub fn NeedleReplayProvenance.key(provenance: NeedleReplayProvenance) -> str {
+    match provenance {
+        .MeasuredLvdtCalibrated => "measured_lvdt_calibrated"
+        .MeasuredLvdtUncalibrated => "measured_lvdt_uncalibrated"
+        .RelativePiezoApproximation => "relative_piezo_approximation"
+        .AppliedWaveformEstimateOnly => "applied_waveform_estimate_only"
+        .Unavailable => "unavailable"
+    }
+}
+
+pub fn NeedleReplayProvenance.caveat(provenance: NeedleReplayProvenance) -> str {
+    match provenance {
+        .MeasuredLvdtCalibrated => "LVDT voltage mapped through an operator-declared calibration; replay data, not live EVK4 qualification."
+        .MeasuredLvdtUncalibrated => "LVDT voltage recorded without a valid calibration; millimetres are unavailable."
+        .RelativePiezoApproximation => "Relative piezo waveform approximation only; baseline removed and normalised to -1..1; not calibrated millimetres."
+        .AppliedWaveformEstimateOnly => "Envelope estimate from applied waveform and declared soft limits; not a measurement."
+        .Unavailable => "No LVDT samples, piezo samples, or usable applied waveform envelope were available."
+    }
+}
+
+pub fn NeedleReplayProvenance.is_approximate(provenance: NeedleReplayProvenance) -> bool {
+    match provenance {
+        .RelativePiezoApproximation | .AppliedWaveformEstimateOnly => true
+        _ => false
+    }
+}
+
+pub fn NeedleReplayProvenance.has_measured_mm(provenance: NeedleReplayProvenance) -> bool {
+    provenance is .MeasuredLvdtCalibrated
+}
+
+@derive(Copy, Eq)
+pub enum NeedleTimeBase {
+    SensorDeviceUs
+    HostMonotonicUs
+    Unavailable
+}
+
+pub fn NeedleTimeBase.key(base: NeedleTimeBase) -> str {
+    match base {
+        .SensorDeviceUs => "sensor_device_us"
+        .HostMonotonicUs => "host_monotonic_us"
+        .Unavailable => "unavailable"
+    }
+}
+
+pub fn NeedleTimeBase.label(base: NeedleTimeBase) -> str {
+    match base {
+        .SensorDeviceUs => "Sensor device microseconds"
+        .HostMonotonicUs => "Host monotonic microseconds"
+        .Unavailable => "Unavailable"
+    }
+}
+
+pub struct NeedleReplayMapping {
+    pub provenance: NeedleReplayProvenance
+    pub time_base: NeedleTimeBase
+    pub has_lvdt_channel: bool
+    pub has_piezo_channel: bool
+    pub lvdt_sample_count: u64
+    pub piezo_sample_count: u64
+    pub retained_samples: u64
+    pub dropped_samples: u64
+    pub trace: Vec<NeedleTraceSample>
+    pub baseline_raw: Option<f64>
+    pub peak_to_peak_raw: Option<f64>
+    pub relative_amplitude_raw: Option<f64>
+    pub dominant_period_us: Option<f64>
+    pub dominant_frequency_hz: Option<f64>
+    pub raw_voltage_min_v: Option<f64>
+    pub raw_voltage_max_v: Option<f64>
+    pub raw_voltage_peak_to_peak_v: Option<f64>
+    pub center_mm: Option<f64>
+    pub amplitude_mm: Option<f64>
+    pub peak_to_peak_mm: Option<f64>
+    pub envelope: StrokeEnvelope
+    pub proximity: LimitProximity
+}
+
+pub fn NeedleReplayMapping.label(mapping: NeedleReplayMapping) -> str {
+    mapping.provenance.label()
+}
+
+pub fn NeedleReplayMapping.caveat(mapping: NeedleReplayMapping) -> str {
+    mapping.provenance.caveat()
+}
+
+pub fn NeedleReplayMapping.has_measured_mm(mapping: NeedleReplayMapping) -> bool {
+    mapping.provenance.has_measured_mm()
+}
+
+pub fn NeedleReplayMapping.is_approximate(mapping: NeedleReplayMapping) -> bool {
+    mapping.provenance.is_approximate()
+}
+
+pub fn NeedleReplayMapping.sample_count(mapping: NeedleReplayMapping) -> u64 {
+    mapping.trace.len()
+}
+
+pub enum NeedleMotionError {
+    Mcap { source: McapError }
+    Payload { source: NeedlePayloadError }
+    Calibration { source: NeedleCalibrationError }
+    InvalidTraceCapacity { requested: u64, limit: u64 }
+    TimestampRegression { previous_us: u64, timestamp_us: u64 }
+    DuplicateTimestamp { timestamp_us: u64 }
+    NonFiniteSample { source: NeedleMotionSource }
+    ChunkUnavailable { index: u64 }
+}
+
+pub fn NeedleMotionError.message(error: NeedleMotionError) -> str {
+    match error {
+        .Mcap { source } => source.message()
+        .Payload { source } => source.message()
+        .Calibration { source } => source.message()
+        .InvalidTraceCapacity { requested, limit } => "Needle trace capacity ${requested} is outside 1..=${limit}"
+        .TimestampRegression { previous_us, timestamp_us } => "Needle sample timestamp ${timestamp_us} regresses from ${previous_us}"
+        .DuplicateTimestamp { timestamp_us } => "Needle sample timestamp ${timestamp_us} is duplicated"
+        .NonFiniteSample { source } => "Needle sample for ${source.label()} contains a non-finite value"
+        .ChunkUnavailable { index } => "MCAP chunk index ${index} is unavailable"
+    }
+}
+
+pub struct NeedleMotionTrack {
+    priv trace_capacity: u64
+    priv samples: std.VecDeque<NeedleTraceSample>
+    priv envelope: StrokeEnvelope
+    priv last_timestamp_us: Option<u64>
+    priv dropped_samples: u64
+}
+
+pub fn NeedleMotionTrack.new(capacity: u64) -> NeedleMotionTrack fails { NeedleMotionError } {
+    if capacity == 0u64 || capacity > NEEDLE_MAX_TRACE_CAPACITY {
+        fail NeedleMotionError.InvalidTraceCapacity { requested: capacity, limit: NEEDLE_MAX_TRACE_CAPACITY }
+    }
+    NeedleMotionTrack {
+        trace_capacity: capacity
+        samples: std.VecDeque.with_capacity<NeedleTraceSample>(capacity)
+        envelope: StrokeEnvelope.empty()
+        last_timestamp_us: Option<u64>.None
+        dropped_samples: 0u64
+    }
+}
+
+pub fn NeedleMotionTrack.new_default() -> NeedleMotionTrack fails { NeedleMotionError } {
+    let track = NeedleMotionTrack.new(NEEDLE_DEFAULT_TRACE_CAPACITY)?
+    track
+}
+
+pub fn NeedleMotionTrack.len(track: NeedleMotionTrack) -> u64 {
+    track.samples.len()
+}
+
+pub fn NeedleMotionTrack.is_empty(track: NeedleMotionTrack) -> bool {
+    track.samples.len() == 0u64
+}
+
+pub fn NeedleMotionTrack.capacity(track: NeedleMotionTrack) -> u64 {
+    track.trace_capacity
+}
+
+pub fn NeedleMotionTrack.dropped_samples(track: NeedleMotionTrack) -> u64 {
+    track.dropped_samples
+}
+
+pub fn NeedleMotionTrack.sample_at(track: NeedleMotionTrack, index: u64) -> Option<NeedleTraceSample> {
+    match track.samples.get(index) {
+        .Some(sample) => .Some(needle_motion_copy_trace_sample(sample))
+        .None => .None
+    }
+}
+
+pub fn NeedleMotionTrack.latest(track: NeedleMotionTrack) -> Option<NeedleTraceSample> {
+    match track.samples.back() {
+        .Some(sample) => .Some(needle_motion_copy_trace_sample(sample))
+        .None => .None
+    }
+}
+
+pub fn NeedleMotionTrack.trace_snapshot(track: NeedleMotionTrack) -> Vec<NeedleTraceSample> {
+    needle_motion_snapshot_trace(track.samples)
+}
+
+pub fn NeedleMotionTrack.push_sample(mut track: NeedleMotionTrack, sample: NeedleTraceSample) -> () fails { NeedleMotionError } {
+    if !sample.value.is_finite() {
+        fail NeedleMotionError.NonFiniteSample { source: sample.source }
+    }
+    match track.last_timestamp_us {
+        .Some(previous_us) => {
+            if sample.timestamp_us < previous_us {
+                fail NeedleMotionError.TimestampRegression { previous_us: previous_us, timestamp_us: sample.timestamp_us }
+            }
+            if sample.timestamp_us == previous_us {
+                fail NeedleMotionError.DuplicateTimestamp { timestamp_us: sample.timestamp_us }
+            }
+        }
+        .None => ()
+    }
+    if track.samples.len() >= track.trace_capacity {
+        match track.samples.pop_front() {
+            .Some(_) => ()
+            .None => ()
+        }
+        track.dropped_samples = track.dropped_samples.saturating_add(1u64)
+    }
+    match sample.value {
+        .MeasuredMillimeters { position_mm } => StrokeEnvelope.observe(mut track.envelope, position_mm, Option<f64>.None)
+        _ => ()
+    }
+    track.samples.push_back(sample)
+    track.last_timestamp_us = Option<u64>.Some(sample.timestamp_us)
+}
+
+pub fn NeedleMotionTrack.record_motion(mut track: NeedleMotionTrack, timestamp_us: u64, motion: NeedleMotion) -> () fails { NeedleMotionError } {
+    let sample = trace_sample_from_motion(timestamp_us, motion)
+    track.push_sample(sample)?
+}
+
+pub fn NeedleMotionTrack.observe(
+    mut track: NeedleMotionTrack,
+    timestamp_us: u64,
+    reading: NeedleReading,
+    calibration: Option<NeedleCalibration>,
+    limits: NeedleSoftLimits,
+    waveform: AppliedWaveform,
+    now_unix_ms: u64,
+) -> NeedleMotion fails { NeedleMotionError } {
+    let motion = resolve_needle_motion(reading, calibration, limits, waveform, now_unix_ms)
+    track.record_motion(timestamp_us, motion)?
+    motion
+}
+
+pub fn NeedleMotionTrack.clear(mut track: NeedleMotionTrack) {
+    track.samples.clear()
+    StrokeEnvelope.reset(mut track.envelope)
+    track.last_timestamp_us = Option<u64>.None
+    track.dropped_samples = 0u64
+}
+
+pub fn NeedleMotionTrack.peak_extension_mm(track: NeedleMotionTrack) -> Option<f64> {
+    track.envelope.peak_extension_mm()
+}
+
+pub fn NeedleMotionTrack.peak_retraction_mm(track: NeedleMotionTrack) -> Option<f64> {
+    track.envelope.peak_retraction_mm()
+}
+
+pub fn NeedleMotionTrack.peak_to_peak_mm(track: NeedleMotionTrack) -> Option<f64> {
+    track.envelope.peak_to_peak_mm()
+}
+
+pub fn NeedleMotionTrack.proximity(track: NeedleMotionTrack, limits: NeedleSoftLimits) -> LimitProximity {
+    track.envelope.proximity(limits)
+}
+
+@derive(Copy, Eq)
+priv struct NeedlePiezoRawPoint {
+    timestamp_us: u64
+    counts: f64
+}
+
+priv struct NeedleLvdtAccum {
+    sample_count: u64
+    calibrated: bool
+    trace: std.VecDeque<NeedleTraceSample>
+    has_voltage: bool
+    min_voltage_v: f64
+    max_voltage_v: f64
+    has_mm: bool
+    min_mm: f64
+    max_mm: f64
+}
+
+priv struct NeedlePiezoAccum {
+    sample_count: u64
+    has_samples: bool
+    baseline_raw: f64
+    peak_to_peak_raw: f64
+    relative_amplitude_raw: f64
+    dominant_period_us: Option<f64>
+    dominant_frequency_hz: Option<f64>
+    trace: Vec<NeedleTraceSample>
+    dropped_samples: u64
+}
+
+priv fn needle_motion_push_bounded_trace(mut trace: std.VecDeque<NeedleTraceSample>, capacity: u64, sample: NeedleTraceSample) {
+    if trace.len() >= capacity {
+        match trace.pop_front() {
+            .Some(_) => ()
+            .None => ()
+        }
+    }
+    trace.push_back(sample)
+}
+
+priv fn needle_motion_push_raw_piezo(mut points: std.VecDeque<NeedlePiezoRawPoint>, capacity: u64, point: NeedlePiezoRawPoint) {
+    if points.len() >= capacity {
+        match points.pop_front() {
+            .Some(_) => ()
+            .None => ()
+        }
+    }
+    points.push_back(point)
+}
+
+priv fn needle_motion_collect_lvdt(
+    bytes: [u8],
+    scan: McapScan,
+    calibration: Option<NeedleCalibration>,
+    max_trace_samples: u64,
+) -> NeedleLvdtAccum fails { NeedleMotionError } {
+    let calibrated = match calibration {
+        .Some(calibration_value) => needle_motion_calibration_valid(calibration_value)
+        .None => false
+    }
+    let trace: std.VecDeque<NeedleTraceSample> = std.VecDeque.with_capacity<NeedleTraceSample>(max_trace_samples)
+    let accum = NeedleLvdtAccum {
+        sample_count: 0u64
+        calibrated: calibrated
+        trace: trace
+        has_voltage: false
+        min_voltage_v: 0.0
+        max_voltage_v: 0.0
+        has_mm: false
+        min_mm: 0.0
+        max_mm: 0.0
+    }
+    let chunk_count = scan.chunks.len()
+    let chunk_index = 0u64
+    while chunk_index < chunk_count {
+        let chunk = match scan.chunks.get_cloned(chunk_index) {
+            .Some(value) => value
+            .None => fail NeedleMotionError.ChunkUnavailable { index: chunk_index }
+        }
+        let decoded = try {
+            decode_chunk(bytes, scan, chunk)?
+        } catch {
+            err => fail NeedleMotionError.Mcap { source: err }
+        }
+        for message in decoded.needle_messages {
+            match message.channel {
+                .Lvdt => {
+                    let payload = try {
+                        decode_lvdt_payload(message.payload.view_of())?
+                    } catch {
+                        err => fail NeedleMotionError.Payload { source: err }
+                    }
+                    for sample in payload.samples {
+                        let timestamp_us = sample.timestamp_us()
+                        if !accum.has_voltage {
+                            accum.has_voltage = true
+                            accum.min_voltage_v = sample.voltage_v
+                            accum.max_voltage_v = sample.voltage_v
+                        } else {
+                            if sample.voltage_v < accum.min_voltage_v {
+                                accum.min_voltage_v = sample.voltage_v
+                            }
+                            if sample.voltage_v > accum.max_voltage_v {
+                                accum.max_voltage_v = sample.voltage_v
+                            }
+                        }
+                        if accum.calibrated {
+                            let position_mm = match calibration {
+                                .Some(calibration_value) => try {
+                                    NeedleCalibration.displacement_mm(calibration_value, sample.voltage_v)?
+                                } catch {
+                                    err => fail NeedleMotionError.Calibration { source: err }
+                                }
+                                .None => fail NeedleMotionError.Calibration { source: NeedleCalibrationError.CalibrationMissing }
+                            }
+                            if !accum.has_mm {
+                                accum.has_mm = true
+                                accum.min_mm = position_mm
+                                accum.max_mm = position_mm
+                            } else {
+                                if position_mm < accum.min_mm {
+                                    accum.min_mm = position_mm
+                                }
+                                if position_mm > accum.max_mm {
+                                    accum.max_mm = position_mm
+                                }
+                            }
+                            let sample_value = NeedleTraceSample {
+                                timestamp_us: timestamp_us
+                                source: NeedleMotionSource.ReplayMeasuredLvdt
+                                value: NeedleSampleValue.MeasuredMillimeters { position_mm: position_mm }
+                                freshness: ReadingFreshness.Archived
+                            }
+                            needle_motion_push_bounded_trace(mut accum.trace, max_trace_samples, sample_value)
+                        } else {
+                            let sample_value = NeedleTraceSample {
+                                timestamp_us: timestamp_us
+                                source: NeedleMotionSource.ReplayMeasuredLvdt
+                                value: NeedleSampleValue.LvdtVoltage { voltage_v: sample.voltage_v }
+                                freshness: ReadingFreshness.Archived
+                            }
+                            needle_motion_push_bounded_trace(mut accum.trace, max_trace_samples, sample_value)
+                        }
+                        accum.sample_count += 1u64
+                    }
+                }
+                .Piezo => ()
+            }
+        }
+        chunk_index += 1u64
+    }
+    accum
+}
+
+priv fn needle_motion_estimate_piezo_period(
+    points: std.VecDeque<NeedlePiezoRawPoint>,
+    baseline_raw: f64,
+    max_deviation_raw: f64,
+) -> (Option<f64>, Option<f64>) {
+    if max_deviation_raw <= 0.0 || points.len() < 3u64 {
+        return (Option<f64>.None, Option<f64>.None)
+    }
+    let has_previous = false
+    let previous_normalized: f64 = 0.0f64
+    let previous_timestamp_us = 0u64
+    let first_crossing_us: Option<u64> = .None
+    let last_crossing_us: Option<u64> = .None
+    let crossing_count = 0u64
+    let point_count = points.len()
+    let point_index = 0u64
+    while point_index < point_count {
+        match points.get(point_index) {
+            .Some(point) => {
+                let normalized = (point.counts - baseline_raw) / max_deviation_raw
+                if has_previous && previous_normalized <= 0.0 && normalized > 0.0 {
+                    match first_crossing_us {
+                        .None => first_crossing_us = Option<u64>.Some(previous_timestamp_us)
+                        .Some(_) => ()
+                    }
+                    last_crossing_us = Option<u64>.Some(previous_timestamp_us)
+                    crossing_count += 1u64
+                }
+                has_previous = true
+                previous_normalized = normalized
+                previous_timestamp_us = point.timestamp_us
+            }
+            .None => ()
+        }
+        point_index += 1u64
+    }
+    if crossing_count < 2u64 {
+        return (Option<f64>.None, Option<f64>.None)
+    }
+    let first = match first_crossing_us {
+        .Some(value) => value
+        .None => return (Option<f64>.None, Option<f64>.None)
+    }
+    let last = match last_crossing_us {
+        .Some(value) => value
+        .None => return (Option<f64>.None, Option<f64>.None)
+    }
+    if last <= first {
+        return (Option<f64>.None, Option<f64>.None)
+    }
+    let period_us = (last - first).to_f64() / (crossing_count - 1u64).to_f64()
+    if !std.f64.is_finite(period_us) || period_us <= 0.0 {
+        return (Option<f64>.None, Option<f64>.None)
+    }
+    let frequency_hz = 1_000_000.0 / period_us
+    if !std.f64.is_finite(frequency_hz) {
+        return (Option<f64>.None, Option<f64>.None)
+    }
+    (Option<f64>.Some(period_us), Option<f64>.Some(frequency_hz))
+}
+
+priv fn needle_motion_collect_piezo(
+    bytes: [u8],
+    scan: McapScan,
+    max_trace_samples: u64,
+) -> NeedlePiezoAccum fails { NeedleMotionError } {
+    let raw_points: std.VecDeque<NeedlePiezoRawPoint> = std.VecDeque.with_capacity<NeedlePiezoRawPoint>(max_trace_samples)
+    let sample_count = 0u64
+    let sum_counts = 0.0
+    let has_raw = false
+    let min_counts = 0.0
+    let max_counts = 0.0
+    let chunk_count = scan.chunks.len()
+    let chunk_index = 0u64
+    while chunk_index < chunk_count {
+        let chunk = match scan.chunks.get_cloned(chunk_index) {
+            .Some(value) => value
+            .None => fail NeedleMotionError.ChunkUnavailable { index: chunk_index }
+        }
+        let decoded = try {
+            decode_chunk(bytes, scan, chunk)?
+        } catch {
+            err => fail NeedleMotionError.Mcap { source: err }
+        }
+        for message in decoded.needle_messages {
+            match message.channel {
+                .Piezo => {
+                    let payload = try {
+                        decode_piezo_payload(message.payload.view_of())?
+                    } catch {
+                        err => fail NeedleMotionError.Payload { source: err }
+                    }
+                    for sample in payload.samples {
+                        let counts = sample.raw.to_f64()
+                        sample_count += 1u64
+                        sum_counts += counts
+                        if !has_raw {
+                            has_raw = true
+                            min_counts = counts
+                            max_counts = counts
+                        } else {
+                            if counts < min_counts {
+                                min_counts = counts
+                            }
+                            if counts > max_counts {
+                                max_counts = counts
+                            }
+                        }
+                        let point = NeedlePiezoRawPoint { timestamp_us: sample.device_time_us, counts: counts }
+                        needle_motion_push_raw_piezo(mut raw_points, max_trace_samples, point)
+                    }
+                }
+                .Lvdt => ()
+            }
+        }
+        chunk_index += 1u64
+    }
+    if sample_count == 0u64 || !has_raw {
+        return NeedlePiezoAccum {
+            sample_count: sample_count
+            has_samples: false
+            baseline_raw: 0.0
+            peak_to_peak_raw: 0.0
+            relative_amplitude_raw: 0.0
+            dominant_period_us: Option<f64>.None
+            dominant_frequency_hz: Option<f64>.None
+            trace: Vec.with_capacity<NeedleTraceSample>(max_trace_samples)
+            dropped_samples: 0u64
+        }
+    }
+    let baseline_raw = sum_counts / sample_count.to_f64()
+    let peak_to_peak_raw = max_counts - min_counts
+    let relative_amplitude_raw = peak_to_peak_raw / 2.0
+    let max_deviation_raw = std.f64.max(std.f64.abs(max_counts - baseline_raw), std.f64.abs(min_counts - baseline_raw))
+    let periods = needle_motion_estimate_piezo_period(raw_points, baseline_raw, max_deviation_raw)
+    let trace: Vec<NeedleTraceSample> = Vec.with_capacity<NeedleTraceSample>(max_trace_samples)
+    let point_count = raw_points.len()
+    let point_index = 0u64
+    while point_index < point_count {
+        match raw_points.get(point_index) {
+            .Some(point) => {
+                let normalized = if max_deviation_raw > 0.0 {
+                    let raw_normalized = (point.counts - baseline_raw) / max_deviation_raw
+                    if raw_normalized < -1.0 { -1.0 } else if raw_normalized > 1.0 { 1.0 } else { raw_normalized }
+                } else {
+                    0.0
+                }
+                trace.push(NeedleTraceSample {
+                    timestamp_us: point.timestamp_us
+                    source: NeedleMotionSource.RelativePiezoApproximation
+                    value: NeedleSampleValue.RelativePiezo { normalized: normalized, counts: point.counts }
+                    freshness: ReadingFreshness.Archived
+                })
+            }
+            .None => ()
+        }
+        point_index += 1u64
+    }
+    let retained = trace.len()
+    let dropped = if sample_count > retained { sample_count - retained } else { 0u64 }
+    NeedlePiezoAccum {
+        sample_count: sample_count
+        has_samples: true
+        baseline_raw: baseline_raw
+        peak_to_peak_raw: peak_to_peak_raw
+        relative_amplitude_raw: relative_amplitude_raw
+        dominant_period_us: periods.0
+        dominant_frequency_hz: periods.1
+        trace: trace
+        dropped_samples: dropped
+    }
+}
+
+pub fn map_needle_motion_from_mcap(
+    bytes: [u8],
+    calibration: Option<NeedleCalibration>,
+    limits: NeedleSoftLimits,
+    waveform: Option<AppliedWaveform>,
+    max_trace_samples: u64,
+) -> NeedleReplayMapping fails { NeedleMotionError } {
+    if max_trace_samples == 0u64 || max_trace_samples > NEEDLE_MAX_TRACE_CAPACITY {
+        fail NeedleMotionError.InvalidTraceCapacity { requested: max_trace_samples, limit: NEEDLE_MAX_TRACE_CAPACITY }
+    }
+    match calibration {
+        .Some(calibration_value) => {
+            try {
+                NeedleCalibration.validate_for_motion(calibration_value)?
+            } catch {
+                err => fail NeedleMotionError.Calibration { source: err }
+            }
+        }
+        .None => ()
+    }
+    let scan = try {
+        scan_mcap(bytes)?
+    } catch {
+        err => fail NeedleMotionError.Mcap { source: err }
+    }
+    let has_lvdt = match scan.lvdt_channel_id {
+        .Some(_) => true
+        .None => false
+    }
+    let has_piezo = match scan.piezo_channel_id {
+        .Some(_) => true
+        .None => false
+    }
+    if has_lvdt {
+        let lvdt = needle_motion_collect_lvdt(bytes, scan, calibration, max_trace_samples)?
+        if lvdt.sample_count > 0u64 {
+            let lvdt_sample_count = lvdt.sample_count
+            let calibrated = lvdt.calibrated
+            let trace_len = lvdt.trace.len()
+            let dropped = if lvdt_sample_count > trace_len { lvdt_sample_count - trace_len } else { 0u64 }
+            let has_voltage = lvdt.has_voltage
+            let min_voltage_v = lvdt.min_voltage_v
+            let max_voltage_v = lvdt.max_voltage_v
+            let has_mm = lvdt.has_mm
+            let min_mm = lvdt.min_mm
+            let max_mm = lvdt.max_mm
+            let trace = needle_motion_snapshot_trace(lvdt.trace)
+            let envelope = StrokeEnvelope.empty()
+            if has_mm {
+                let center = (min_mm + max_mm) / 2.0
+                let span = max_mm - min_mm
+                StrokeEnvelope.observe(mut envelope, center, .Some(span))
+            }
+            let raw_span = if has_voltage { max_voltage_v - min_voltage_v } else { 0.0 }
+            return NeedleReplayMapping {
+                provenance: if calibrated { NeedleReplayProvenance.MeasuredLvdtCalibrated } else { NeedleReplayProvenance.MeasuredLvdtUncalibrated }
+                time_base: NeedleTimeBase.HostMonotonicUs
+                has_lvdt_channel: has_lvdt
+                has_piezo_channel: has_piezo
+                lvdt_sample_count: lvdt_sample_count
+                piezo_sample_count: 0u64
+                retained_samples: trace_len
+                dropped_samples: dropped
+                trace: trace
+                baseline_raw: Option<f64>.None
+                peak_to_peak_raw: Option<f64>.None
+                relative_amplitude_raw: Option<f64>.None
+                dominant_period_us: Option<f64>.None
+                dominant_frequency_hz: Option<f64>.None
+                raw_voltage_min_v: if has_voltage { .Some(min_voltage_v) } else { .None }
+                raw_voltage_max_v: if has_voltage { .Some(max_voltage_v) } else { .None }
+                raw_voltage_peak_to_peak_v: if has_voltage { .Some(raw_span) } else { .None }
+                center_mm: if has_mm { .Some((min_mm + max_mm) / 2.0) } else { .None }
+                amplitude_mm: if has_mm { .Some((max_mm - min_mm) / 2.0) } else { .None }
+                peak_to_peak_mm: if has_mm { .Some(max_mm - min_mm) } else { .None }
+                envelope: envelope
+                proximity: if has_mm { envelope.proximity(limits) } else { LimitProximity.Unknown }
+            }
+        }
+    }
+    if has_piezo {
+        let piezo = needle_motion_collect_piezo(bytes, scan, max_trace_samples)?
+        if piezo.has_samples {
+            let piezo_sample_count = piezo.sample_count
+            let baseline_raw = piezo.baseline_raw
+            let peak_to_peak_raw = piezo.peak_to_peak_raw
+            let relative_amplitude_raw = piezo.relative_amplitude_raw
+            let dominant_period_us = piezo.dominant_period_us
+            let dominant_frequency_hz = piezo.dominant_frequency_hz
+            let retained_samples = piezo.trace.len()
+            let dropped_samples = piezo.dropped_samples
+            let trace = move piezo.trace
+            return NeedleReplayMapping {
+                provenance: NeedleReplayProvenance.RelativePiezoApproximation
+                time_base: NeedleTimeBase.SensorDeviceUs
+                has_lvdt_channel: has_lvdt
+                has_piezo_channel: has_piezo
+                lvdt_sample_count: 0u64
+                piezo_sample_count: piezo_sample_count
+                retained_samples: retained_samples
+                dropped_samples: dropped_samples
+                trace: trace
+                baseline_raw: .Some(baseline_raw)
+                peak_to_peak_raw: .Some(peak_to_peak_raw)
+                relative_amplitude_raw: .Some(relative_amplitude_raw)
+                dominant_period_us: dominant_period_us
+                dominant_frequency_hz: dominant_frequency_hz
+                raw_voltage_min_v: Option<f64>.None
+                raw_voltage_max_v: Option<f64>.None
+                raw_voltage_peak_to_peak_v: Option<f64>.None
+                center_mm: Option<f64>.None
+                amplitude_mm: Option<f64>.None
+                peak_to_peak_mm: Option<f64>.None
+                envelope: StrokeEnvelope.empty()
+                proximity: LimitProximity.Unknown
+            }
+        }
+    }
+    match waveform {
+        .Some(waveform_value) => {
+            if needle_motion_limits_valid(limits) {
+                let estimate = estimate_needle_waveform_amplitude_mm(limits, waveform_value)
+                return NeedleReplayMapping {
+                    provenance: NeedleReplayProvenance.AppliedWaveformEstimateOnly
+                    time_base: NeedleTimeBase.Unavailable
+                    has_lvdt_channel: has_lvdt
+                    has_piezo_channel: has_piezo
+                    lvdt_sample_count: 0u64
+                    piezo_sample_count: 0u64
+                    retained_samples: 0u64
+                    dropped_samples: 0u64
+                    trace: Vec.new<NeedleTraceSample>()
+                    baseline_raw: Option<f64>.None
+                    peak_to_peak_raw: Option<f64>.None
+                    relative_amplitude_raw: Option<f64>.None
+                    dominant_period_us: Option<f64>.None
+                    dominant_frequency_hz: Option<f64>.None
+                    raw_voltage_min_v: Option<f64>.None
+                    raw_voltage_max_v: Option<f64>.None
+                    raw_voltage_peak_to_peak_v: Option<f64>.None
+                    center_mm: .Some(0.0)
+                    amplitude_mm: .Some(estimate)
+                    peak_to_peak_mm: .Some(estimate * 2.0)
+                    envelope: StrokeEnvelope.empty()
+                    proximity: LimitProximity.Unknown
+                }
+            }
+        }
+        .None => ()
+    }
+    NeedleReplayMapping {
+        provenance: NeedleReplayProvenance.Unavailable
+        time_base: NeedleTimeBase.Unavailable
+        has_lvdt_channel: has_lvdt
+        has_piezo_channel: has_piezo
+        lvdt_sample_count: 0u64
+        piezo_sample_count: 0u64
+        retained_samples: 0u64
+        dropped_samples: 0u64
+        trace: Vec.new<NeedleTraceSample>()
+        baseline_raw: Option<f64>.None
+        peak_to_peak_raw: Option<f64>.None
+        relative_amplitude_raw: Option<f64>.None
+        dominant_period_us: Option<f64>.None
+        dominant_frequency_hz: Option<f64>.None
+        raw_voltage_min_v: Option<f64>.None
+        raw_voltage_max_v: Option<f64>.None
+        raw_voltage_peak_to_peak_v: Option<f64>.None
+        center_mm: Option<f64>.None
+        amplitude_mm: Option<f64>.None
+        peak_to_peak_mm: Option<f64>.None
+        envelope: StrokeEnvelope.empty()
+        proximity: LimitProximity.Unknown
+    }
+}
+
+pub fn map_needle_motion_from_mcap_default(
+    bytes: [u8],
+    calibration: Option<NeedleCalibration>,
+    limits: NeedleSoftLimits,
+    waveform: Option<AppliedWaveform>,
+) -> NeedleReplayMapping fails { NeedleMotionError } {
+    map_needle_motion_from_mcap(bytes, calibration, limits, waveform, NEEDLE_DEFAULT_TRACE_CAPACITY)?
+}
+
+priv fn needle_motion_source_key(source: NeedleMotionSource) -> str {
+    match source {
+        .Uncalibrated => "uncalibrated"
+        .MeasuredLvdt => "measured_lvdt"
+        .ReplayMeasuredLvdt => "replay_measured_lvdt"
+        .AppliedWaveformEstimate => "applied_waveform_estimate"
+        .RelativePiezoApproximation => "relative_piezo_approximation"
+        .Failed => "failed"
+        .Unavailable => "unavailable"
+    }
+}
+
+priv fn needle_motion_optional_f64_json(value: Option<f64>, decimals: u64) -> str {
+    match value {
+        .Some(number) => std.text.fmt_f64_fixed(number, decimals)
+        .None => "null"
+    }
+}
+
+priv fn needle_motion_push_trace_json(mut out: str, sample: NeedleTraceSample) {
+    out.push("{\"timestamp_us\": ${sample.timestamp_us}, \"source\": ")
+    out.push(json_string_literal(needle_motion_source_key(sample.source)))
+    match sample.value {
+        .MeasuredMillimeters { position_mm } => {
+            out.push(", \"position_mm\": ")
+            out.push(std.text.fmt_f64_fixed(position_mm, 6u64))
+        }
+        .AppliedWaveformEstimate { center_mm, estimate_mm } => {
+            out.push(", \"center_mm\": ")
+            out.push(std.text.fmt_f64_fixed(center_mm, 6u64))
+            out.push(", \"estimate_mm\": ")
+            out.push(std.text.fmt_f64_fixed(estimate_mm, 6u64))
+        }
+        .LvdtVoltage { voltage_v } => {
+            out.push(", \"voltage_v\": ")
+            out.push(std.text.fmt_f64_fixed(voltage_v, 6u64))
+        }
+        .RelativePiezo { normalized, counts } => {
+            out.push(", \"normalized\": ")
+            out.push(std.text.fmt_f64_fixed(normalized, 6u64))
+            out.push(", \"counts\": ")
+            out.push(std.text.fmt_f64_fixed(counts, 3u64))
+        }
+        .Unknown => ()
+    }
+    out.push("}")
+}
+
+pub fn needle_replay_mapping_json(input_path: str, mapping: NeedleReplayMapping) -> str {
+    let out: str = "{\n"
+    out.push("  \"schema\": \"prophesee-needle-approximation-v1\",\n")
+    out.push("  \"input\": ${json_string_literal(input_path)},\n")
+    out.push("  \"provenance\": ${json_string_literal(mapping.provenance.key())},\n")
+    out.push("  \"label\": ${json_string_literal(mapping.label())},\n")
+    out.push("  \"caveat\": ${json_string_literal(mapping.caveat())},\n")
+    out.push("  \"is_approximate\": ${mapping.is_approximate()},\n")
+    out.push("  \"has_measured_mm\": ${mapping.has_measured_mm()},\n")
+    out.push("  \"time_base\": ${json_string_literal(mapping.time_base.key())},\n")
+    out.push("  \"has_lvdt_channel\": ${mapping.has_lvdt_channel},\n")
+    out.push("  \"has_piezo_channel\": ${mapping.has_piezo_channel},\n")
+    out.push("  \"lvdt_sample_count\": ${mapping.lvdt_sample_count},\n")
+    out.push("  \"piezo_sample_count\": ${mapping.piezo_sample_count},\n")
+    out.push("  \"retained_samples\": ${mapping.retained_samples},\n")
+    out.push("  \"dropped_samples\": ${mapping.dropped_samples},\n")
+    out.push("  \"baseline_raw\": ${needle_motion_optional_f64_json(mapping.baseline_raw, 3u64)},\n")
+    out.push("  \"peak_to_peak_raw\": ${needle_motion_optional_f64_json(mapping.peak_to_peak_raw, 3u64)},\n")
+    out.push("  \"relative_amplitude_raw\": ${needle_motion_optional_f64_json(mapping.relative_amplitude_raw, 3u64)},\n")
+    out.push("  \"dominant_period_us\": ${needle_motion_optional_f64_json(mapping.dominant_period_us, 3u64)},\n")
+    out.push("  \"dominant_frequency_hz\": ${needle_motion_optional_f64_json(mapping.dominant_frequency_hz, 6u64)},\n")
+    out.push("  \"raw_voltage_min_v\": ${needle_motion_optional_f64_json(mapping.raw_voltage_min_v, 6u64)},\n")
+    out.push("  \"raw_voltage_max_v\": ${needle_motion_optional_f64_json(mapping.raw_voltage_max_v, 6u64)},\n")
+    out.push("  \"raw_voltage_peak_to_peak_v\": ${needle_motion_optional_f64_json(mapping.raw_voltage_peak_to_peak_v, 6u64)},\n")
+    out.push("  \"center_mm\": ${needle_motion_optional_f64_json(mapping.center_mm, 6u64)},\n")
+    out.push("  \"amplitude_mm\": ${needle_motion_optional_f64_json(mapping.amplitude_mm, 6u64)},\n")
+    out.push("  \"peak_to_peak_mm\": ${needle_motion_optional_f64_json(mapping.peak_to_peak_mm, 6u64)},\n")
+    out.push("  \"proximity\": ${json_string_literal(mapping.proximity.label())},\n")
+    out.push("  \"trace\": [\n")
+    let index = 0u64
+    let count = mapping.trace.len()
+    for sample in mapping.trace {
+        out.push("    ")
+        needle_motion_push_trace_json(mut out, sample)
+        if index + 1u64 < count { out.push(",") }
+        out.push("\n")
+        index += 1u64
+    }
+    out.push("  ]\n")
+    out.push("}\n")
+    out
+}

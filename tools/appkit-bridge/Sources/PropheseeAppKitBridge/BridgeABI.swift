@@ -32,14 +32,14 @@ import Foundation
     guard let descriptor else {
         return UsbHotplugStatus.invalidArgument.code
     }
-    return MainActor.assumeIsolated {
-        let result = installedBridges.usbHotplugDescriptor()
-        guard result.status == .ok, let fileDescriptor = result.descriptor else {
-            return result.status.code
-        }
-        descriptor.pointee = fileDescriptor
+    let result = MainActor.assumeIsolated {
+        installedBridges.usbHotplugDescriptor()
+    }
+    guard result.status == .ok, let fileDescriptor = result.descriptor else {
         return result.status.code
     }
+    descriptor.pointee = fileDescriptor
+    return result.status.code
 }
 
 @c public func prophesee_appkit_usb_hotplug_drain(
@@ -51,14 +51,14 @@ import Foundation
     guard let drained else {
         return UsbHotplugStatus.invalidArgument.code
     }
-    return MainActor.assumeIsolated {
-        let result = installedBridges.drainUsbHotplug()
-        guard result.status == .ok else {
-            return result.status.code
-        }
-        drained.pointee = result.drained
+    let result = MainActor.assumeIsolated {
+        installedBridges.drainUsbHotplug()
+    }
+    guard result.status == .ok else {
         return result.status.code
     }
+    drained.pointee = result.drained
+    return result.status.code
 }
 
 @c public func prophesee_appkit_main_display_max_fps() -> UInt32 {
@@ -203,8 +203,9 @@ import Foundation
     guard Thread.isMainThread else {
         return SystemPreferencesInstallStatus.notMainThread.code
     }
+    let callbacks = SystemPreferencesCallbacks(callback: callback)
     return MainActor.assumeIsolated {
-        installedBridges.installSystemPreferencesObserver(callback: callback).code
+        installedBridges.installSystemPreferencesObserver(callbacks: callbacks).code
     }
 }
 
@@ -309,8 +310,9 @@ import Foundation
     guard Thread.isMainThread else {
         return MenuStatus.notMainThread.code
     }
+    let callbacks = MenuCallbacks(callback: callback)
     return MainActor.assumeIsolated {
-        installedBridges.menuController.begin(callback: callback).code
+        installedBridges.menuController.begin(callbacks: callbacks).code
     }
 }
 
@@ -325,13 +327,13 @@ import Foundation
           let parsedTitle = BridgeCString.string(title) else {
         return MenuStatus.invalidArgument.code
     }
-    return MainActor.assumeIsolated {
-        let result = installedBridges.menuController.addRoot(title: parsedTitle)
-        if result.status == .ok, let index = result.index {
-            rootIndex.pointee = Int32(clamping: index)
-        }
-        return result.status.code
+    let result = MainActor.assumeIsolated {
+        installedBridges.menuController.addRoot(title: parsedTitle)
     }
+    if result.status == .ok, let index = result.index {
+        rootIndex.pointee = Int32(clamping: index)
+    }
+    return result.status.code
 }
 
 @c public func prophesee_appkit_menu_add_item(
