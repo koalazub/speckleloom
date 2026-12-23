@@ -173,7 +173,13 @@ test "token descriptions cover every semantic token uniquely" {
         PaletteToken.FocusRing,
     ]
     for token in required {
-        assert tokens.contains(token)
+        let present: bool = false
+        for candidate in tokens {
+            if candidate == token {
+                present = true
+            }
+        }
+        assert present
     }
     assert describe_token(PaletteToken.Accent).role == TokenRole.Semantic
     assert describe_token(PaletteToken.FocusRing).role == TokenRole.Focus
@@ -252,10 +258,12 @@ test "state mappings keep hardware truth synthetic provenance and hazards distin
     assert tone_for_hardware(HardwareState.Unknown) == StateTone.Status
     assert tone_for_hardware(HardwareState.Ready) == StateTone.Success
     assert tone_for_hardware(HardwareState.Unavailable) == StateTone.Neutral
-    assert tone_for_output(WavegenOutputState.Unknown) == StateTone.Status
-    assert tone_for_output(WavegenOutputState.ConfirmedOn) == StateTone.Hazard
-    assert tone_for_output(WavegenOutputState.ConfirmedOff) == StateTone.Success
-    assert tone_for_output(WavegenOutputState.ConfirmedOn) != StateTone.Success
+    assert tone_for_output(prophesee_capture.safety.WavegenOutputState.Unknown) == StateTone.Status
+    assert tone_for_output(prophesee_capture.safety.WavegenOutputState.ConfirmedOn) == StateTone.Hazard
+    assert tone_for_output(prophesee_capture.safety.WavegenOutputState.ConfirmedOff) == StateTone.Success
+    assert tone_for_output(prophesee_capture.safety.WavegenOutputState.DisarmPending { generation: 1u64, trigger: prophesee_capture.safety.DisarmTrigger.ManualDisarm }) == StateTone.Warning
+    assert tone_for_output(prophesee_capture.safety.WavegenOutputState.Faulted { cause: prophesee_capture.safety.DisarmFault.LinkUnavailable }) == StateTone.Danger
+    assert tone_for_output(prophesee_capture.safety.WavegenOutputState.ConfirmedOn) != StateTone.Success
     assert tone_for_source(Source.Camera) == StateTone.Success
     assert tone_for_source(Source.Synthetic) == StateTone.Warning
     assert tone_for_source(Source.Replay) == StateTone.Status
@@ -268,10 +276,12 @@ test "state mappings keep hardware truth synthetic provenance and hazards distin
         assert palette.hardware_colors(HardwareState.Unknown).background == palette.status
         assert palette.hardware_colors(HardwareState.Ready).background == palette.success
         assert palette.hardware_colors(HardwareState.Unavailable).background == palette.surface
-        assert palette.output_colors(WavegenOutputState.ConfirmedOn).background == palette.hazard_energized
-        assert palette.output_colors(WavegenOutputState.ConfirmedOn).background != palette.success
-        assert palette.output_colors(WavegenOutputState.ConfirmedOff).background == palette.success
-        assert palette.output_colors(WavegenOutputState.Unknown).background == palette.status
+        assert palette.output_colors(prophesee_capture.safety.WavegenOutputState.ConfirmedOn).background == palette.hazard_energized
+        assert palette.output_colors(prophesee_capture.safety.WavegenOutputState.ConfirmedOn).background != palette.success
+        assert palette.output_colors(prophesee_capture.safety.WavegenOutputState.ConfirmedOff).background == palette.success
+        assert palette.output_colors(prophesee_capture.safety.WavegenOutputState.Unknown).background == palette.status
+        assert palette.output_colors(prophesee_capture.safety.WavegenOutputState.DisarmPending { generation: 1u64, trigger: prophesee_capture.safety.DisarmTrigger.ManualDisarm }).background == palette.warning
+        assert palette.output_colors(prophesee_capture.safety.WavegenOutputState.Faulted { cause: prophesee_capture.safety.DisarmFault.LinkUnavailable }).background == palette.danger
         assert palette.source_colors(Source.Camera).background == palette.success
         assert palette.source_colors(Source.Synthetic).background == palette.warning
         assert palette.source_colors(Source.Replay).background == palette.status

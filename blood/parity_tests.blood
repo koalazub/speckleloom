@@ -437,7 +437,7 @@ test "provenance derives typed summary from MCAP scan and rejects stale data tru
         }
         chunks
         channel_ids
-        geometry: SensorGeometry { width: 1280u32, height: 720u32 }
+        geometry: McapSensorGeometry { width: 1280u32, height: 720u32 }
         event_channel_id: 1u16
         trigger_channel_id: 2u16
         declared_event_count: .Some(42u64)
@@ -748,14 +748,20 @@ test "context provenance about and pane geometry render truthful unknown metadat
     assert context_section.h > 0.0f32
     assert context_section.w > 0.0f32
 
-    let wavegen_unknown = interactive_wavegen_output_caption(WavegenOutputState.Unknown)
+    let wavegen_unknown = interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.Unknown)
     assert wavegen_unknown.contains("Unknown")
     assert wavegen_unknown.contains("verify amplifier physically")
     assert !wavegen_unknown.contains("OFF")
-    let wavegen_on = interactive_wavegen_output_caption(WavegenOutputState.ConfirmedOn)
+    let wavegen_on = interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.ConfirmedOn)
     assert wavegen_on.contains("ON")
     assert wavegen_on.contains("energized")
-    assert interactive_wavegen_output_caption(WavegenOutputState.ConfirmedOff) == "Wavegen output: OFF"
+    assert interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.ConfirmedOff) == "Wavegen output: OFF"
+    let wavegen_pending = interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.DisarmPending { generation: 2u64, trigger: prophesee_capture.safety.DisarmTrigger.RecordingStop })
+    assert wavegen_pending.contains("Disarm pending")
+    assert !wavegen_pending.contains("Wavegen output: OFF")
+    let wavegen_fault = interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.Faulted { cause: prophesee_capture.safety.DisarmFault.LinkUnavailable })
+    assert wavegen_fault.contains("Fault")
+    assert wavegen_fault.contains("verify amplifier physically")
     std.test.expect(interactive_state_summary(app), "settings=Clean context=Clean provenance=Unavailable replay=Unloaded")
 }
 

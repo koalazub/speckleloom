@@ -623,7 +623,7 @@ pub fn parse_wavegen_voltage_limit_high(raw: str) -> f64 fails { InstrumentError
 }
 
 pub fn parse_wavegen_voltage_limit_state(raw: str) -> bool fails { InstrumentError } {
-    parse_wavegen_switch(raw)
+    parse_wavegen_switch(raw)?
 }
 
 pub fn parse_wavegen_limit_readbacks(

@@ -752,11 +752,13 @@ pub fn tone_for_hardware(state: HardwareState) -> StateTone {
     }
 }
 
-pub fn tone_for_output(state: WavegenOutputState) -> StateTone {
+pub fn tone_for_output(state: prophesee_capture.safety.WavegenOutputState) -> StateTone {
     match state {
-        WavegenOutputState.Unknown => StateTone.Status
-        WavegenOutputState.ConfirmedOn => StateTone.Hazard
-        WavegenOutputState.ConfirmedOff => StateTone.Success
+        prophesee_capture.safety.WavegenOutputState.Unknown => StateTone.Status
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => StateTone.Hazard
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => StateTone.Success
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => StateTone.Warning
+        prophesee_capture.safety.WavegenOutputState.Faulted { .. } => StateTone.Danger
     }
 }
 
@@ -815,7 +817,7 @@ pub fn Palette.hardware_colors(palette: Palette, state: HardwareState) -> ToneCo
     palette.tone_colors(tone_for_hardware(state))
 }
 
-pub fn Palette.output_colors(palette: Palette, state: WavegenOutputState) -> ToneColors {
+pub fn Palette.output_colors(palette: Palette, state: prophesee_capture.safety.WavegenOutputState) -> ToneColors {
     palette.tone_colors(tone_for_output(state))
 }
 

@@ -2425,7 +2425,7 @@ pub struct InteractiveState {
     pub piezo_state: HardwareState = HardwareState.Unknown
     pub wavegen_state: HardwareState = HardwareState.Unknown
     pub scope_state: HardwareState = HardwareState.Unknown
-    pub wavegen_output: WavegenOutputState = WavegenOutputState.Unknown
+    pub wavegen_output: prophesee_capture.safety.WavegenOutputState = prophesee_capture.safety.WavegenOutputState.Unknown
     pub recording_phase: RecordingPhase = RecordingPhase.Idle
     pub version: InteractiveTruth = InteractiveTruth.Unknown
     pub platform: InteractiveTruth = InteractiveTruth.Unknown
@@ -2456,19 +2456,23 @@ pub fn interactive_state_summary(s: InteractiveState) -> str {
     "settings=${s.settings.status.label()} context=${s.recording_context.status.label()} provenance=${s.provenance.status.label()} replay=${interactive_replay_transport_label(s.replay.transport)}"
 }
 
-pub fn interactive_wavegen_output_caption(state: WavegenOutputState) -> str {
+pub fn interactive_wavegen_output_caption(state: prophesee_capture.safety.WavegenOutputState) -> str {
     match state {
-        WavegenOutputState.Unknown => "Wavegen output: Unknown (link unavailable — verify amplifier physically)"
-        WavegenOutputState.ConfirmedOn => "Wavegen output: ON — shaker energized"
-        WavegenOutputState.ConfirmedOff => "Wavegen output: OFF"
+        prophesee_capture.safety.WavegenOutputState.Unknown => "Wavegen output: Unknown (link unavailable — verify amplifier physically)"
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => "Wavegen output: ON — shaker energized"
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => "Wavegen output: OFF"
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => "Wavegen output: Disarm pending — OUTPut OFF unconfirmed"
+        prophesee_capture.safety.WavegenOutputState.Faulted { .. } => "Wavegen output: Fault (verify amplifier physically)"
     }
 }
 
-pub fn interactive_wavegen_output_tone(state: WavegenOutputState) -> InteractiveTone {
+pub fn interactive_wavegen_output_tone(state: prophesee_capture.safety.WavegenOutputState) -> InteractiveTone {
     match state {
-        WavegenOutputState.Unknown => InteractiveTone.Warning
-        WavegenOutputState.ConfirmedOn => InteractiveTone.Danger
-        WavegenOutputState.ConfirmedOff => InteractiveTone.Ok
+        prophesee_capture.safety.WavegenOutputState.Unknown => InteractiveTone.Warning
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => InteractiveTone.Danger
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => InteractiveTone.Ok
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => InteractiveTone.Warning
+        prophesee_capture.safety.WavegenOutputState.Faulted { .. } => InteractiveTone.Danger
     }
 }
 
@@ -2935,7 +2939,7 @@ pub fn draw_provenance_interactive<Msg>(
             |mut v| {
                 v.row("provenance-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
                     let open_msg = to_msg(InteractiveMsg.Provenance(InteractiveProvenanceMsg.OpenRecordingRequest))
-                    interactive_button(mut v, "provenance-open", "Open Recording", theme, rem, move open_msg)
+                    interactive_button(mut v, "provenance-open", "Choose Recording File", theme, rem, move open_msg)
                     let inspect_msg = to_msg(InteractiveMsg.Provenance(InteractiveProvenanceMsg.InspectFileRequest))
                     interactive_button(mut v, "provenance-inspect", "Inspect Recording File", theme, rem, move inspect_msg)
                     let clear_enabled = match provenance_status {
@@ -3225,7 +3229,7 @@ priv fn draw_replay_timeline_interactive<Msg>(
             interactive_value_row(mut v, "replay-timeline-bins", "Activity bins", "Unknown", theme, rem)
             interactive_value_row(mut v, "replay-timeline-selection", "Selection", interactive_replay_selection_range_label(s.replay.selection), theme, rem)
             let open_msg = to_msg(InteractiveMsg.Replay(InteractiveReplayMsg.RequestOpen))
-            interactive_button(mut v, "replay-timeline-open", "Open Recording", theme, rem, move open_msg)
+            interactive_button(mut v, "replay-timeline-open", "Choose Replay File", theme, rem, move open_msg)
             if interactive_replay_transport_active(s.replay.transport) && interactive_replay_selection_loaded(s.replay.selection) {
                 let cursor_time = match s.replay.cursor {
                     InteractiveReplayTime.At { sensor_time_us } => sensor_time_us

@@ -710,10 +710,11 @@ pub fn annotation_snapshot(annotation: A11yAnnotation) -> str {
 pub fn annotation_application_snapshot(annotation: A11yAnnotation) -> str {
     let application = annotation_application(annotation)
     let switch_text = if application.use_describe_switch { "yes" } else { "no" }
+    let checked_text = if application.switch_checked { "yes" } else { "no" }
     let dialog_text = if application.use_describe_dialog { "yes" } else { "no" }
     let parent_text = if application.parent_role_integration { "yes" } else { "no" }
     let role_text = annotation.role.label()
-    "role=${role_text};flags=${application.flags};switch=${switch_text};checked=${application.switch_checked};dialog=${dialog_text};parent=${parent_text}"
+    "role=${role_text};flags=${application.flags};switch=${switch_text};checked=${checked_text};dialog=${dialog_text};parent=${parent_text}"
 }
 
 pub fn semantic_tree_snapshot(nodes: Vec<A11yAnnotation>) -> str {
@@ -774,14 +775,15 @@ pub fn hit_target_status(width_pts: f32, height_pts: f32) -> HitTargetStatus {
         return HitTargetStatus.BelowMinimum
     }
     let smallest = if width_pts < height_pts { width_pts } else { height_pts }
+    let largest = if width_pts > height_pts { width_pts } else { height_pts }
     if smallest < A11Y_MIN_HIT_TARGET_PTS {
         HitTargetStatus.BelowMinimum
     } else if smallest < A11Y_PREFERRED_HIT_TARGET_MIN_PTS {
         HitTargetStatus.Minimum
-    } else if smallest <= A11Y_PREFERRED_HIT_TARGET_MAX_PTS {
-        HitTargetStatus.Preferred
-    } else {
+    } else if largest > A11Y_PREFERRED_HIT_TARGET_MAX_PTS {
         HitTargetStatus.AbovePreferred
+    } else {
+        HitTargetStatus.Preferred
     }
 }
 
@@ -2152,15 +2154,13 @@ pub fn LiveAnnouncementQueue.activate_next(mut queue: LiveAnnouncementQueue) -> 
     }
     let assertive_index = Option<u64>.None
     for i in 0..queue.pending.len() {
-        if assertive_index is .None {
-            match queue.pending.get_view(i) {
-                .Some(entry) => {
-                    if entry.priority is .Assertive {
-                        assertive_index = .Some(i)
-                    }
+        match queue.pending.get_view(i) {
+            .Some(entry) => {
+                if entry.priority is .Assertive {
+                    assertive_index = .Some(i)
                 }
-                .None => {}
             }
+            .None => {}
         }
     }
     let chosen_index = match assertive_index {
