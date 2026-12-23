@@ -1,6 +1,6 @@
 namespace prophesee_capture
 
-priv struct McapScan {
+priv struct RecordingTestMcapScan {
     headers: u64 = 0u64
     schemas: u64 = 0u64
     channels: u64 = 0u64
@@ -66,10 +66,10 @@ priv fn require_skip(mut r: std.bytes.Reader, count: u64) fails { std.NotFound }
     }
 }
 
-priv fn scan_mcap(data: [u8]) -> McapScan fails { std.NotFound } {
+priv fn recording_test_scan_mcap(data: [u8]) -> RecordingTestMcapScan fails { std.NotFound } {
     let r = std.bytes.Reader.new(data)
     require_skip(mut r, 8u64)?
-    let scan = McapScan {}
+    let scan = RecordingTestMcapScan {}
     let done: bool = false
     while !done {
         if r.remaining() <= 8u64 {
@@ -489,7 +489,7 @@ test "recording MCAP writer emits valid records and summary statistics counts" {
     assert std.bytes.rfind(data, b"/events") is .Some(_)
     assert std.bytes.rfind(data, b"/triggers") is .Some(_)
     assert std.bytes.rfind(data, b"speckle-bin-v1") is .Some(_)
-    let scan = scan_mcap(data)?
+    let scan = recording_test_scan_mcap(data)?
     assert scan.trailing_bytes == 8u64
     assert scan.headers == 1u64
     assert scan.schemas == 4u64

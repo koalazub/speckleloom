@@ -1572,7 +1572,7 @@ pub fn load_settings(path: str) -> SettingsLoadOutcome needs { std.sys.Fs } fail
 
 pub fn save_recording_context(
     path: str,
-    context: RecordingContext,
+    context: WireRecordingContext,
 ) -> () needs { std.sys.Fs } fails { SettingsStoreError } {
     let bytes = try {
         encode_recording_context_bytes(context)?
@@ -1589,7 +1589,7 @@ pub fn save_recording_context(
     }
 }
 
-pub fn load_recording_context(path: str) -> Option<RecordingContext> needs { std.sys.Fs } fails { SettingsStoreError } {
+pub fn load_recording_context(path: str) -> Option<WireRecordingContext> needs { std.sys.Fs } fails { SettingsStoreError } {
     let exists = try {
         std.sys.Fs.exists(path)?
     } catch {
@@ -1680,7 +1680,7 @@ pub struct RecordingProvenanceSummary {
     pub configuration_state: ProvenanceSnapshot
     pub device_capabilities: ProvenanceSnapshot
     pub acknowledged_application: ProvenanceStatus
-    pub context: RecordingContext
+    pub context: WireRecordingContext
 }
 
 pub fn RecordingProvenanceSummary.validate(summary: RecordingProvenanceSummary) -> () fails { SettingsError } {

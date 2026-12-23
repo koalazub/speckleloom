@@ -1,8 +1,8 @@
 namespace prophesee_capture
 
 pub const PREVIEW_TIME_BUCKETS: u64 = 10u64
-pub const MAX_ACCUMULATION_MS: u32 = 10_000u32
-pub const MAX_PREVIEW_EDGE_PX: u32 = 65_536u32
+pub const PREVIEW_MAX_ACCUMULATION_MS: u32 = 10_000u32
+pub const PREVIEW_MAX_EDGE_PX: u32 = 65_536u32
 pub const MAX_PREVIEW_PIXELS: u64 = 64_000_000u64
 pub const MAX_PREVIEW_BATCH_EVENTS: u64 = 200_000u64
 pub const MAX_PREVIEW_MEMORY_BYTES: u64 = 201_326_592u64
@@ -52,7 +52,7 @@ pub struct PreviewStats {
 }
 
 @derive(Copy, Eq)
-priv enum BatchState {
+priv enum PreviewBatchState {
     Empty
     ActiveWithoutEvent { last_sensor_clock_us: u64, last_bucket: u64 }
     ActiveWithEvent { last_sensor_clock_us: u64, last_bucket: u64, last_event_t_us: u64 }
@@ -67,7 +67,7 @@ pub struct Preview {
     priv cells: u64
     priv positive: Vec<u32>
     priv negative: Vec<u32>
-    priv state: BatchState
+    priv state: PreviewBatchState
     priv sequence: u64
     priv events_processed: u64
     priv frames_built: u64
@@ -160,13 +160,13 @@ priv fn synthetic_events(
 }
 
 pub fn Preview.new(width: u32, height: u32, accumulation_ms: u32) -> Preview fails { PreviewError } {
-    if accumulation_ms == 0u32 || accumulation_ms > MAX_ACCUMULATION_MS {
+    if accumulation_ms == 0u32 || accumulation_ms > PREVIEW_MAX_ACCUMULATION_MS {
         fail .AccumulationOutOfRange { accumulation_ms }
     }
     if width == 0u32 || height == 0u32 {
         fail .DimensionsNotPositive { width, height }
     }
-    if width > MAX_PREVIEW_EDGE_PX || height > MAX_PREVIEW_EDGE_PX {
+    if width > PREVIEW_MAX_EDGE_PX || height > PREVIEW_MAX_EDGE_PX {
         fail .DimensionsOutOfRange { width, height }
     }
     let cells: u64 = width.to_u64() * height.to_u64()
@@ -198,7 +198,7 @@ pub fn Preview.new(width: u32, height: u32, accumulation_ms: u32) -> Preview fai
         cells
         positive
         negative
-        state: BatchState.Empty
+        state: PreviewBatchState.Empty
         sequence: 0u64
         events_processed: 0u64
         frames_built: 0u64
@@ -223,15 +223,15 @@ pub fn Preview.accumulate_batch(mut p: Preview, sensor_clock_us: u64, events: [P
         fail .EventsPerFrameExceedsBatchLimit
     }
     let previous_clock: Option<u64> = match p.state {
-        BatchState.Empty => .None,
-        BatchState.ActiveWithoutEvent { last_sensor_clock_us, .. } => .Some(last_sensor_clock_us),
-        BatchState.ActiveWithEvent { last_sensor_clock_us, .. } => .Some(last_sensor_clock_us),
+        PreviewBatchState.Empty => .None,
+        PreviewBatchState.ActiveWithoutEvent { last_sensor_clock_us, .. } => .Some(last_sensor_clock_us),
+        PreviewBatchState.ActiveWithEvent { last_sensor_clock_us, .. } => .Some(last_sensor_clock_us),
     }
     if previous_clock is .Some(previous) && sensor_clock_us < previous {
         fail .SensorClockRegressed
     }
     let previous_event_t_us: Option<u64> = match p.state {
-        BatchState.ActiveWithEvent { last_event_t_us, .. } => .Some(last_event_t_us),
+        PreviewBatchState.ActiveWithEvent { last_event_t_us, .. } => .Some(last_event_t_us),
         _ => .None,
     }
     let i: u64 = 0u64
@@ -253,9 +253,9 @@ pub fn Preview.accumulate_batch(mut p: Preview, sensor_clock_us: u64, events: [P
     let oldest_bucket: u64 = std.u64.saturating_sub(current_bucket, p.bucket_count - 1u64)
     let window_start_us: u64 = std.u64.saturating_mul(oldest_bucket, p.bucket_us)
     let last_bucket: Option<u64> = match p.state {
-        BatchState.Empty => .None,
-        BatchState.ActiveWithoutEvent { last_bucket, .. } => .Some(last_bucket),
-        BatchState.ActiveWithEvent { last_bucket, .. } => .Some(last_bucket),
+        PreviewBatchState.Empty => .None,
+        PreviewBatchState.ActiveWithoutEvent { last_bucket, .. } => .Some(last_bucket),
+        PreviewBatchState.ActiveWithEvent { last_bucket, .. } => .Some(last_bucket),
     }
     let advance: u64 = 0u64
     if last_bucket is .Some(last) {
@@ -320,12 +320,12 @@ pub fn Preview.accumulate_batch(mut p: Preview, sensor_clock_us: u64, events: [P
         .None => current_bucket,
     }
     p.state = match previous_event_t_us {
-        .Some(last_event) => BatchState.ActiveWithEvent {
+        .Some(last_event) => PreviewBatchState.ActiveWithEvent {
             last_sensor_clock_us: sensor_clock_us
             last_bucket: next_last_bucket
             last_event_t_us: last_event
         },
-        .None => BatchState.ActiveWithoutEvent {
+        .None => PreviewBatchState.ActiveWithoutEvent {
             last_sensor_clock_us: sensor_clock_us
             last_bucket: next_last_bucket
         },
@@ -335,7 +335,7 @@ pub fn Preview.accumulate_batch(mut p: Preview, sensor_clock_us: u64, events: [P
 
 pub fn Preview.render_rgba(mut p: Preview, mut out_rgba: [u8]) -> u64 fails { PreviewError } {
     match p.state {
-        BatchState.Empty => fail .NoBatch,
+        PreviewBatchState.Empty => fail .NoBatch,
         _ => ()
     }
     let required_bytes: u64 = p.cells * 4u64

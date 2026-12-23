@@ -36,7 +36,7 @@ priv fn protocol_test_decode_control_error(bytes: [u8]) -> Option<ProtocolError>
     }
 }
 
-priv fn protocol_test_context_error(context: RecordingContext) -> Option<ProtocolError> {
+priv fn protocol_test_context_error(context: WireRecordingContext) -> Option<ProtocolError> {
     try {
         let _ = encode_recording_context_bytes(context)?;
         .None
@@ -109,9 +109,9 @@ priv fn protocol_test_sha() -> str {
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 }
 
-priv fn protocol_test_research_context() -> RecordingContext {
-    let context = RecordingContext.new()
-    context.intent = RecordingIntent.ResearchDeclared
+priv fn protocol_test_research_context() -> WireRecordingContext {
+    let context = WireRecordingContext.new()
+    context.intent = WireRecordingIntent.ResearchDeclared
     context.loading_mode = LoadingMode.Shear
     context.skin_sample = ContextText.Known("silicone fixture")
     context.drift_rate = QuantityValue.Unknown
@@ -234,7 +234,7 @@ test "protocol recording context roundtrip preserves units and unknowns" {
     let encoded = encode_recording_context_bytes(context)?
     let decoded = decode_recording_context_bytes(encoded.view_of())?
     assert decoded.schema_version == CONTEXT_SCHEMA_VERSION
-    assert decoded.intent is RecordingIntent.ResearchDeclared
+    assert decoded.intent is WireRecordingIntent.ResearchDeclared
     assert decoded.loading_mode is LoadingMode.Shear
     assert decoded.skin_sample.state() is ContextValueState.Known
     assert ContextText.value_text(decoded.skin_sample) == "silicone fixture"
@@ -324,7 +324,7 @@ test "protocol command frame configuration replay and batch messages roundtrip" 
             assert decoded.accumulation_ms == 50u32
             assert decoded.baseline_generation == 0u64
             let .Some(decoded_context) = decoded.recording_context else { assert false; return }
-            assert decoded_context.intent is RecordingIntent.ResearchDeclared
+            assert decoded_context.intent is WireRecordingIntent.ResearchDeclared
             assert ContextText.value_text(decoded_context.skin_sample) == "silicone fixture"
         }
         _ => assert false
@@ -412,7 +412,7 @@ test "protocol command frame configuration replay and batch messages roundtrip" 
     })
 
     let configuration = ConfigurationPacket.new()
-    configuration.model = DeviceModel.PropheseeEvk4
+    configuration.model = WireDeviceModel.PropheseeEvk4
     configuration.session_generation = 5u64
     configuration.request_id = 6u64
     configuration.apply_status = ApplyStatus.AppliedUnverified
@@ -428,7 +428,7 @@ test "protocol command frame configuration replay and batch messages roundtrip" 
     let decoded_config = decode_control_packet(encoded_config.view_of())?
     match decoded_config.message {
         ControlMessage.Configuration(decoded) => {
-            assert decoded.model is DeviceModel.PropheseeEvk4
+            assert decoded.model is WireDeviceModel.PropheseeEvk4
             assert decoded.configuration_schema_version == CONFIGURATION_SCHEMA_VERSION
             assert decoded.session_generation == 5u64
             assert decoded.request_id == 6u64
@@ -553,7 +553,7 @@ test "protocol command frame configuration replay and batch messages roundtrip" 
         _ => assert false
     }
     let attachment = DeviceAttachmentPacket {
-        source: Source.Replay
+        source: WireSource.Replay
         device: DeviceDescriptor {
             name: "Prophesee EVK4"
             serial: "000124"
@@ -567,7 +567,7 @@ test "protocol command frame configuration replay and batch messages roundtrip" 
     let decoded_attachment = decode_control_packet(encoded_attachment.view_of())?
     match decoded_attachment.message {
         ControlMessage.DeviceAttachment(decoded) => {
-            assert decoded.source is Source.Replay
+            assert decoded.source is WireSource.Replay
             assert decoded.sensor_clock_us == 123_456u64
             assert decoded.device.serial == "000124"
         }
@@ -681,12 +681,12 @@ test "protocol sequence tracker enforces strictly increasing sequences" {
 }
 
 test "protocol enum parsing covers every typed variant" {
-    for source in [Source.Camera, Source.Synthetic, Source.Replay] {
-        assert Source.parse(source.as_str()) == .Some(source)
-        assert Source.from_wire(source.wire_code()) == .Some(source)
+    for source in [WireSource.Camera, WireSource.Synthetic, WireSource.Replay] {
+        assert WireSource.parse(source.as_str()) == .Some(source)
+        assert WireSource.from_wire(source.wire_code()) == .Some(source)
         assert source.label().len() > 0u64
     }
-    assert Source.parse("CAMERA") == .None
+    assert WireSource.parse("CAMERA") == .None
     for kind in [
         CommandKind.StartRecording,
         CommandKind.StopRecording,
@@ -703,9 +703,9 @@ test "protocol enum parsing covers every typed variant" {
         assert kind.label().len() > 0u64
     }
     assert CommandKind.from_wire(255u8) == .None
-    for intent in [RecordingIntent.Bench, RecordingIntent.ResearchDeclared] {
-        assert RecordingIntent.parse(intent.as_str()) == .Some(intent)
-        assert RecordingIntent.from_wire(intent.wire_code()) == .Some(intent)
+    for intent in [WireRecordingIntent.Bench, WireRecordingIntent.ResearchDeclared] {
+        assert WireRecordingIntent.parse(intent.as_str()) == .Some(intent)
+        assert WireRecordingIntent.from_wire(intent.wire_code()) == .Some(intent)
     }
     for mode in [
         LoadingMode.Unknown,
@@ -782,9 +782,9 @@ test "protocol enum parsing covers every typed variant" {
         assert DisplayPreset.parse(preset.as_str()) == .Some(preset)
         assert DisplayPreset.from_wire(preset.wire_code()) == .Some(preset)
     }
-    for model in [DeviceModel.Unknown, DeviceModel.PropheseeEvk4, DeviceModel.PropheseeEvk3Hd] {
-        assert DeviceModel.parse(model.as_str()) == .Some(model)
-        assert DeviceModel.from_wire(model.wire_code()) == .Some(model)
+    for model in [WireDeviceModel.Unknown, WireDeviceModel.PropheseeEvk4, WireDeviceModel.PropheseeEvk3Hd] {
+        assert WireDeviceModel.parse(model.as_str()) == .Some(model)
+        assert WireDeviceModel.from_wire(model.wire_code()) == .Some(model)
     }
     for status in [
         ApplyStatus.NotRequested,

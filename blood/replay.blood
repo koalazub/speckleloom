@@ -86,7 +86,7 @@ priv struct SeekEntry {
     count: u64
 }
 
-priv struct BatchState {
+priv struct ReplayBatchState {
     active: bool
     start_us: u64
     last_us: u64
@@ -357,14 +357,14 @@ pub fn run_replay_benchmark(source: str, bytes: Vec<u8>, seek_samples: u64) -> R
     let first_batch_latency_ns: Option<u64> = .None
     let index_phase_at_first_batch: ReplayIndexPhase = .Pending
     let batches = 0u64
-    let batch: BatchState = BatchState {
+    let batch: ReplayBatchState = ReplayBatchState {
         active: false
         start_us: 0u64
         last_us: 0u64
         events: 0u64
         triggers: 0u64
     }
-    let peak_batch_bytes = std.mem.size_of<BatchState>()
+    let peak_batch_bytes = std.mem.size_of<ReplayBatchState>()
     let peak_reader_bytes = bytes_capacity.saturating_add(partial_index_retained_bytes(scan, event_entries, trigger_entries, activity_buckets))
     let chunk_total = scan.chunks.len()
     let chunk_ordinal = 0u64

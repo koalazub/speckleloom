@@ -1,8 +1,8 @@
 namespace prophesee_capture
 
-priv fn settings_test_context() -> RecordingContext {
-    let context = RecordingContext.new()
-    context.intent = RecordingIntent.ResearchDeclared
+priv fn settings_test_context() -> WireRecordingContext {
+    let context = WireRecordingContext.new()
+    context.intent = WireRecordingIntent.ResearchDeclared
     context.loading_mode = LoadingMode.Shear
     context.skin_sample = ContextText.Known("silicone sample")
     context.drift_rate = QuantityValue.Unknown
@@ -463,7 +463,7 @@ test "settings recording context persistence and provenance summary stay explici
         let loaded_context = load_recording_context("/context.bin")?
         match loaded_context {
             .Some(decoded) => {
-                assert decoded.intent is RecordingIntent.ResearchDeclared
+                assert decoded.intent is WireRecordingIntent.ResearchDeclared
                 assert decoded.loading_mode is LoadingMode.Shear
                 assert ContextText.value_text(decoded.skin_sample) == "silicone sample"
                 assert decoded.drift_rate.state() is ContextValueState.Unknown

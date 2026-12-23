@@ -30,46 +30,46 @@ pub const CONTEXT_SCHEMA_VERSION: u16 = 1u16
 pub const CONFIGURATION_SCHEMA_VERSION: u16 = 1u16
 
 @derive(Copy, Eq, Show)
-pub enum Source { Camera, Synthetic, Replay }
+pub enum WireSource { Camera, Synthetic, Replay }
 
-pub fn Source.parse(value: str) -> Option<Source> {
+pub fn WireSource.parse(value: str) -> Option<WireSource> {
     match value {
-        "camera" => .Some(Source.Camera),
-        "synthetic" => .Some(Source.Synthetic),
-        "replay" => .Some(Source.Replay),
+        "camera" => .Some(WireSource.Camera),
+        "synthetic" => .Some(WireSource.Synthetic),
+        "replay" => .Some(WireSource.Replay),
         _ => .None,
     }
 }
 
-pub fn Source.as_str(source: Source) -> str {
+pub fn WireSource.as_str(source: WireSource) -> str {
     match source {
-        Source.Camera => "camera",
-        Source.Synthetic => "synthetic",
-        Source.Replay => "replay",
+        WireSource.Camera => "camera",
+        WireSource.Synthetic => "synthetic",
+        WireSource.Replay => "replay",
     }
 }
 
-pub fn Source.label(source: Source) -> str {
+pub fn WireSource.label(source: WireSource) -> str {
     match source {
-        Source.Camera => "Camera",
-        Source.Synthetic => "Synthetic demo",
-        Source.Replay => "Replay",
+        WireSource.Camera => "Camera",
+        WireSource.Synthetic => "Synthetic demo",
+        WireSource.Replay => "Replay",
     }
 }
 
-pub fn Source.wire_code(source: Source) -> u8 {
+pub fn WireSource.wire_code(source: WireSource) -> u8 {
     match source {
-        Source.Camera => 0u8,
-        Source.Synthetic => 1u8,
-        Source.Replay => 2u8,
+        WireSource.Camera => 0u8,
+        WireSource.Synthetic => 1u8,
+        WireSource.Replay => 2u8,
     }
 }
 
-pub fn Source.from_wire(code: u8) -> Option<Source> {
+pub fn WireSource.from_wire(code: u8) -> Option<WireSource> {
     match code {
-        0u8 => .Some(Source.Camera),
-        1u8 => .Some(Source.Synthetic),
-        2u8 => .Some(Source.Replay),
+        0u8 => .Some(WireSource.Camera),
+        1u8 => .Some(WireSource.Synthetic),
+        2u8 => .Some(WireSource.Replay),
         _ => .None,
     }
 }
@@ -231,34 +231,34 @@ pub fn CommandKind.from_wire(code: u8) -> Option<CommandKind> {
 }
 
 @derive(Copy, Eq, Show)
-pub enum RecordingIntent { Bench, ResearchDeclared }
+pub enum WireRecordingIntent { Bench, ResearchDeclared }
 
-pub fn RecordingIntent.as_str(intent: RecordingIntent) -> str {
+pub fn WireRecordingIntent.as_str(intent: WireRecordingIntent) -> str {
     match intent {
-        RecordingIntent.Bench => "bench",
-        RecordingIntent.ResearchDeclared => "research_declared",
+        WireRecordingIntent.Bench => "bench",
+        WireRecordingIntent.ResearchDeclared => "research_declared",
     }
 }
 
-pub fn RecordingIntent.parse(value: str) -> Option<RecordingIntent> {
+pub fn WireRecordingIntent.parse(value: str) -> Option<WireRecordingIntent> {
     match value {
-        "bench" => .Some(RecordingIntent.Bench),
-        "research_declared" => .Some(RecordingIntent.ResearchDeclared),
+        "bench" => .Some(WireRecordingIntent.Bench),
+        "research_declared" => .Some(WireRecordingIntent.ResearchDeclared),
         _ => .None,
     }
 }
 
-pub fn RecordingIntent.wire_code(intent: RecordingIntent) -> u8 {
+pub fn WireRecordingIntent.wire_code(intent: WireRecordingIntent) -> u8 {
     match intent {
-        RecordingIntent.Bench => 0u8,
-        RecordingIntent.ResearchDeclared => 1u8,
+        WireRecordingIntent.Bench => 0u8,
+        WireRecordingIntent.ResearchDeclared => 1u8,
     }
 }
 
-pub fn RecordingIntent.from_wire(code: u8) -> Option<RecordingIntent> {
+pub fn WireRecordingIntent.from_wire(code: u8) -> Option<WireRecordingIntent> {
     match code {
-        0u8 => .Some(RecordingIntent.Bench),
-        1u8 => .Some(RecordingIntent.ResearchDeclared),
+        0u8 => .Some(WireRecordingIntent.Bench),
+        1u8 => .Some(WireRecordingIntent.ResearchDeclared),
         _ => .None,
     }
 }
@@ -739,38 +739,38 @@ pub fn DisplayPreset.from_wire(code: u8) -> Option<DisplayPreset> {
 }
 
 @derive(Copy, Eq, Show)
-pub enum DeviceModel { Unknown, PropheseeEvk4, PropheseeEvk3Hd }
+pub enum WireDeviceModel { Unknown, PropheseeEvk4, PropheseeEvk3Hd }
 
-pub fn DeviceModel.as_str(model: DeviceModel) -> str {
+pub fn WireDeviceModel.as_str(model: WireDeviceModel) -> str {
     match model {
-        DeviceModel.Unknown => "unknown",
-        DeviceModel.PropheseeEvk4 => "prophesee_evk4",
-        DeviceModel.PropheseeEvk3Hd => "prophesee_evk3_hd",
+        WireDeviceModel.Unknown => "unknown",
+        WireDeviceModel.PropheseeEvk4 => "prophesee_evk4",
+        WireDeviceModel.PropheseeEvk3Hd => "prophesee_evk3_hd",
     }
 }
 
-pub fn DeviceModel.parse(value: str) -> Option<DeviceModel> {
+pub fn WireDeviceModel.parse(value: str) -> Option<WireDeviceModel> {
     match value {
-        "unknown" => .Some(DeviceModel.Unknown),
-        "prophesee_evk4" => .Some(DeviceModel.PropheseeEvk4),
-        "prophesee_evk3_hd" => .Some(DeviceModel.PropheseeEvk3Hd),
+        "unknown" => .Some(WireDeviceModel.Unknown),
+        "prophesee_evk4" => .Some(WireDeviceModel.PropheseeEvk4),
+        "prophesee_evk3_hd" => .Some(WireDeviceModel.PropheseeEvk3Hd),
         _ => .None,
     }
 }
 
-pub fn DeviceModel.wire_code(model: DeviceModel) -> u8 {
+pub fn WireDeviceModel.wire_code(model: WireDeviceModel) -> u8 {
     match model {
-        DeviceModel.Unknown => 0u8,
-        DeviceModel.PropheseeEvk4 => 1u8,
-        DeviceModel.PropheseeEvk3Hd => 2u8,
+        WireDeviceModel.Unknown => 0u8,
+        WireDeviceModel.PropheseeEvk4 => 1u8,
+        WireDeviceModel.PropheseeEvk3Hd => 2u8,
     }
 }
 
-pub fn DeviceModel.from_wire(code: u8) -> Option<DeviceModel> {
+pub fn WireDeviceModel.from_wire(code: u8) -> Option<WireDeviceModel> {
     match code {
-        0u8 => .Some(DeviceModel.Unknown),
-        1u8 => .Some(DeviceModel.PropheseeEvk4),
-        2u8 => .Some(DeviceModel.PropheseeEvk3Hd),
+        0u8 => .Some(WireDeviceModel.Unknown),
+        1u8 => .Some(WireDeviceModel.PropheseeEvk4),
+        2u8 => .Some(WireDeviceModel.PropheseeEvk3Hd),
         _ => .None,
     }
 }
@@ -1091,9 +1091,9 @@ pub fn QuantityValue.value_quantity(value: QuantityValue) -> Option<ContextQuant
     }
 }
 
-pub struct RecordingContext {
+pub struct WireRecordingContext {
     pub schema_version: u16
-    pub intent: RecordingIntent
+    pub intent: WireRecordingIntent
     pub loading_mode: LoadingMode
     pub skin_sample: ContextText
     pub drift_rate: QuantityValue
@@ -1108,10 +1108,10 @@ pub struct RecordingContext {
     pub notes: ContextText
 }
 
-pub fn RecordingContext.new() -> RecordingContext {
-    RecordingContext {
+pub fn WireRecordingContext.new() -> WireRecordingContext {
+    WireRecordingContext {
         schema_version: 1u16
-        intent: RecordingIntent.Bench
+        intent: WireRecordingIntent.Bench
         loading_mode: LoadingMode.Unknown
         skin_sample: ContextText.Unknown
         drift_rate: QuantityValue.Unknown
@@ -1154,7 +1154,7 @@ pub struct DeviceListPacket {
 }
 
 pub struct DeviceAttachmentPacket {
-    pub source: Source
+    pub source: WireSource
     pub device: DeviceDescriptor
     pub sensor_clock_us: u64
 }
@@ -1170,7 +1170,7 @@ pub struct CommandPacket {
     pub kind: CommandKind
     pub path: str
     pub accumulation_ms: u32
-    pub recording_context: Option<RecordingContext>
+    pub recording_context: Option<WireRecordingContext>
     pub baseline_generation: u64
 }
 
@@ -1184,7 +1184,7 @@ pub struct VisualizationSettings {
 }
 
 pub struct ConfigurationPacket {
-    pub model: DeviceModel
+    pub model: WireDeviceModel
     pub configuration_schema_version: u16
     pub session_generation: u64
     pub request_id: u64
@@ -1197,7 +1197,7 @@ pub struct ConfigurationPacket {
 
 pub fn ConfigurationPacket.new() -> ConfigurationPacket {
     ConfigurationPacket {
-        model: DeviceModel.Unknown
+        model: WireDeviceModel.Unknown
         configuration_schema_version: 1u16
         session_generation: 0u64
         request_id: 0u64
@@ -1365,7 +1365,7 @@ pub fn FrameGeometry.validate(geometry: FrameGeometry) -> () fails { ProtocolErr
     }
 }
 
-pub fn RecordingContext.validate(context: RecordingContext) -> () fails { ProtocolError } {
+pub fn WireRecordingContext.validate(context: WireRecordingContext) -> () fails { ProtocolError } {
     if context.schema_version != CONTEXT_SCHEMA_VERSION {
         fail ProtocolError.UnsupportedContextSchema { version: context.schema_version }
     }
@@ -1386,11 +1386,11 @@ pub fn RecordingContext.validate(context: RecordingContext) -> () fails { Protoc
     }
 }
 
-pub fn RecordingContext.is_complete(context: RecordingContext) -> bool {
+pub fn WireRecordingContext.is_complete(context: WireRecordingContext) -> bool {
     context.missing_research_fields().is_empty()
 }
 
-pub fn RecordingContext.missing_research_fields(context: RecordingContext) -> Vec<str> {
+pub fn WireRecordingContext.missing_research_fields(context: WireRecordingContext) -> Vec<str> {
     let missing: Vec<str> = []
     if context.loading_mode is LoadingMode.Unknown {
         missing.push("loading_mode")
@@ -1580,13 +1580,13 @@ pub fn validate_sequence(previous: u64, received: u64) -> u64 fails { ProtocolEr
     received
 }
 
-pub fn encode_recording_context_bytes(context: RecordingContext) -> Vec<u8> fails { ProtocolError } {
+pub fn encode_recording_context_bytes(context: WireRecordingContext) -> Vec<u8> fails { ProtocolError } {
     let out = std.bytes.Writer.with_capacity(256u64)
     write_recording_context(mut out, context)?
     out.into_vec()
 }
 
-pub fn decode_recording_context_bytes(bytes: [u8]) -> RecordingContext fails { ProtocolError } {
+pub fn decode_recording_context_bytes(bytes: [u8]) -> WireRecordingContext fails { ProtocolError } {
     let reader = std.bytes.Reader.new(bytes)
     let context = read_recording_context(mut reader)?
     if !reader.is_empty() {
@@ -2011,7 +2011,7 @@ priv fn read_optional_text(mut reader: std.bytes.Reader, field: OptionalField, l
     }
 }
 
-priv fn write_recording_context(mut out: std.bytes.Writer, context: RecordingContext) fails { ProtocolError } {
+priv fn write_recording_context(mut out: std.bytes.Writer, context: WireRecordingContext) fails { ProtocolError } {
     context.validate()?
     out.push_u16_le(context.schema_version)
     out.push_u8(context.intent.wire_code())
@@ -2029,13 +2029,13 @@ priv fn write_recording_context(mut out: std.bytes.Writer, context: RecordingCon
     write_context_text(mut out, context.notes)
 }
 
-priv fn read_recording_context(mut reader: std.bytes.Reader) -> RecordingContext fails { ProtocolError } {
+priv fn read_recording_context(mut reader: std.bytes.Reader) -> WireRecordingContext fails { ProtocolError } {
     let schema_version = required_u16(mut reader)?
     if schema_version != CONTEXT_SCHEMA_VERSION {
         fail ProtocolError.UnsupportedContextSchema { version: schema_version }
     }
     let intent_code = required_u8(mut reader)?
-    let .Some(intent) = RecordingIntent.from_wire(intent_code) else {
+    let .Some(intent) = WireRecordingIntent.from_wire(intent_code) else {
         fail ProtocolError.InvalidEnumDiscriminant { enum_name: "RecordingIntent", value: intent_code }
     }
     let loading_code = required_u8(mut reader)?
@@ -2059,7 +2059,7 @@ priv fn read_recording_context(mut reader: std.bytes.Reader) -> RecordingContext
     let profile_identity = read_context_text(mut reader, TextField.ProfileIdentity)?
     let profile_sha256 = read_context_text(mut reader, TextField.ProfileSha256)?
     let notes = read_context_text(mut reader, TextField.Notes)?
-    let context = RecordingContext {
+    let context = WireRecordingContext {
         schema_version: schema_version
         intent: intent
         loading_mode: loading_mode
@@ -2213,7 +2213,7 @@ priv fn write_device_attachment(mut out: std.bytes.Writer, packet: DeviceAttachm
 
 priv fn read_device_attachment(mut reader: std.bytes.Reader) -> DeviceAttachmentPacket fails { ProtocolError } {
     let source_code = required_u8(mut reader)?
-    let .Some(source) = Source.from_wire(source_code) else {
+    let .Some(source) = WireSource.from_wire(source_code) else {
         fail ProtocolError.InvalidEnumDiscriminant { enum_name: "Source", value: source_code }
     }
     let device = read_device_descriptor(mut reader)?
@@ -2301,7 +2301,7 @@ priv fn read_command_packet(mut reader: std.bytes.Reader) -> CommandPacket fails
     let path = required_text(mut reader, MAX_RECORDING_PATH_BYTES)?
     let accumulation_ms = required_u32(mut reader)?
     let context_flag = required_u8(mut reader)?
-    let recording_context: Option<RecordingContext> = match context_flag {
+    let recording_context: Option<WireRecordingContext> = match context_flag {
         0u8 => .None,
         1u8 => .Some(read_recording_context(mut reader)?),
         _ => fail ProtocolError.InvalidOptionalFlag {
@@ -2374,7 +2374,7 @@ priv fn write_configuration_packet(mut out: std.bytes.Writer, packet: Configurat
 
 priv fn read_configuration_packet(mut reader: std.bytes.Reader) -> ConfigurationPacket fails { ProtocolError } {
     let model_code = required_u8(mut reader)?
-    let .Some(model) = DeviceModel.from_wire(model_code) else {
+    let .Some(model) = WireDeviceModel.from_wire(model_code) else {
         fail ProtocolError.InvalidEnumDiscriminant { enum_name: "DeviceModel", value: model_code }
     }
     let schema_version = required_u16(mut reader)?

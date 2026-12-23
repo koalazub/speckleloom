@@ -116,7 +116,7 @@ priv fn test_mcap(compression: str) -> Vec<u8> {
     let uncompressed_size = inner.len()
     let chunk_data: Vec<u8> = if compression == "zstd" { std.compress.zstd.compress(inner.view_of()) } else { inner.clone() }
     let out: Vec<u8> = []
-    out.push_bytes(MCAP_MAGIC)
+    out.push_bytes(MCAP_FILE_MAGIC)
     let header: Vec<u8> = []
     test_push_string(mut header, "")
     test_push_string(mut header, "blood-test")
@@ -145,12 +145,12 @@ priv fn test_mcap(compression: str) -> Vec<u8> {
     footer.push_u64_le(0u64)
     footer.push_u32_le(0u32)
     test_record(mut out, 2u8, footer)
-    out.push_bytes(MCAP_MAGIC)
+    out.push_bytes(MCAP_FILE_MAGIC)
     out
 }
 
 test "EVB1 and TRG1 payloads decode with typed validation" {
-    let geometry = SensorGeometry { width: 16u32, height: 16u32 }
+    let geometry = McapSensorGeometry { width: 16u32, height: 16u32 }
     let events = test_event_payload()
     let summary = decode_event_payload(events.view_of(), geometry)?
     assert summary.count == 2u64
@@ -338,7 +338,7 @@ test "MCAP rejects unsupported compression, bad magic and truncation with typed 
     let bad_payload = test_event_payload()
     bad_payload.put_u16_le(20u64, 40u16)
     let decoded_error = try {
-        let geometry = SensorGeometry { width: 16u32, height: 16u32 }
+        let geometry = McapSensorGeometry { width: 16u32, height: 16u32 }
         let _ = decode_event_payload(bad_payload.view_of(), geometry)?
         false
     } catch {

@@ -1,6 +1,6 @@
 namespace prophesee_capture
 
-pub const MCAP_MAGIC: [u8; 8] = b"\x89MCAP0\r\n"
+pub const MCAP_FILE_MAGIC: [u8; 8] = b"\x89MCAP0\r\n"
 pub const MCAP_EVENT_MAGIC: [u8; 4] = b"EVB1"
 pub const MCAP_TRIGGER_MAGIC: [u8; 4] = b"TRG1"
 pub const MCAP_EVENT_TOPIC: str = "/events"
@@ -81,7 +81,7 @@ pub enum McapOpcode {
 }
 
 @derive(Copy, Eq)
-pub struct SensorGeometry {
+pub struct McapSensorGeometry {
     pub width: u32
     pub height: u32
 }
@@ -156,7 +156,7 @@ pub struct McapScan {
     pub summary_stats: SummaryStats
     pub chunks: Vec<McapChunk>
     pub channel_ids: Vec<u16>
-    pub geometry: SensorGeometry
+    pub geometry: McapSensorGeometry
     pub event_channel_id: u16
     pub trigger_channel_id: u16
     pub declared_event_count: Option<u64>
@@ -505,10 +505,10 @@ priv fn parse_footer(bytes: [u8]) -> FooterInfo fails { McapError } {
     if length < 45u64 {
         fail McapError.TooShort { actual: length, minimum: 45u64 }
     }
-    if !std.bytes.starts_with(bytes, MCAP_MAGIC) {
+    if !std.bytes.starts_with(bytes, MCAP_FILE_MAGIC) {
         fail McapError.BadMagic { at_end: false }
     }
-    if !std.bytes.ends_with(bytes, MCAP_MAGIC) {
+    if !std.bytes.ends_with(bytes, MCAP_FILE_MAGIC) {
         fail McapError.BadMagic { at_end: true }
     }
     let footer_start = length - 8u64 - MCAP_FOOTER_RECORD_BYTES
@@ -713,7 +713,7 @@ priv fn merge_activity_bucket(mut buckets: Vec<ActivityBucket>, bucket_index: u6
     }
 }
 
-pub fn decode_event_payload(data: [u8], geometry: SensorGeometry) -> EventPayloadSummary fails { PayloadError } {
+pub fn decode_event_payload(data: [u8], geometry: McapSensorGeometry) -> EventPayloadSummary fails { PayloadError } {
     let actual = data.len()
     if actual < 16u64 {
         fail PayloadError.HeaderTooShort { kind: PayloadKind.Event, actual, minimum: 16u64 }
@@ -1166,7 +1166,7 @@ pub fn scan_mcap(bytes: [u8]) -> McapScan fails { McapError } {
     if chunks.is_empty() {
         fail McapError.NoChunks
     }
-    let geometry = SensorGeometry { width: width_u64.to_u32(), height: height_u64.to_u32() }
+    let geometry = McapSensorGeometry { width: width_u64.to_u32(), height: height_u64.to_u32() }
     McapScan {
         source_bytes: bytes.len()
         summary_start: footer.summary_start
