@@ -26,6 +26,16 @@ priv fn pane_selected_button(mut v: ui.View<Msg>, key: str, label: str, selected
     interactive_selected_button(mut v, key, label, selected, theme, rem, move msg)
 }
 
+priv fn pane_wavegen_tone(state: WavegenDisplayState) -> InteractiveTone {
+    match state {
+        WavegenDisplayState.Unknown => InteractiveTone.Warning
+        WavegenDisplayState.ConfirmedOn => InteractiveTone.Danger
+        WavegenDisplayState.ConfirmedOff => InteractiveTone.Ok
+        WavegenDisplayState.DisarmPending => InteractiveTone.Warning
+        WavegenDisplayState.Faulted => InteractiveTone.Danger
+    }
+}
+
 pub fn draw_surface_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
     let width: f32 = v.width()
     let height: f32 = v.height()
@@ -149,10 +159,10 @@ priv fn draw_device_controls_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Th
                     mut v,
                     "device-wavegen-output",
                     "Wavegen output",
-                    interactive_wavegen_output_caption(s.wavegen_output),
+                    s.wavegen_output.amplifier_caption(),
                     theme,
                     rem,
-                    interactive_wavegen_output_tone(s.wavegen_output),
+                    pane_wavegen_tone(s.wavegen_output),
                 )
                 value_row(mut v, "device-darken", "Display darkening", unknown(), theme, rem)
                 value_row(mut v, "device-preview-state", "Preview display state", unknown(), theme, rem)
@@ -226,7 +236,7 @@ priv fn draw_provenance_pane(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, 
             rem,
             |mut v| {
                 v.row("provenance-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                    pane_action_button(mut v, "provenance-open", "Open Recording", theme, rem, .BridgeRequired)
+                    pane_action_button(mut v, "provenance-open", "Choose Recording File", theme, rem, .BridgeRequired)
                     pane_action_button(mut v, "provenance-inspect", "Inspect Recording File", theme, rem, .BridgeRequired)
                 })
             },
@@ -376,7 +386,7 @@ priv fn draw_replay_timeline_section(mut v: ui.View<Msg>, s: AppState, theme: ui
             value_row(mut v, "replay-timeline-cursor", "Cursor", unknown(), theme, rem)
             value_row(mut v, "replay-timeline-bins", "Activity bins", unknown(), theme, rem)
             value_row(mut v, "replay-timeline-selection", "Selection", unknown(), theme, rem)
-            pane_action_button(mut v, "replay-timeline-open", "Open Recording", theme, rem, .BridgeRequired)
+            pane_action_button(mut v, "replay-timeline-open", "Choose Replay File", theme, rem, .BridgeRequired)
         },
     )
 }

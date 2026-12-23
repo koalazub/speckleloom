@@ -405,27 +405,6 @@ pub fn BenchNumberField.key(field: BenchNumberField) -> str {
     }
 }
 
-@derive(Copy, Eq)
-pub enum WavegenFunction {
-    Sine
-    Square
-    Ramp
-    Pulse
-    Noise
-    Dc
-}
-
-pub fn WavegenFunction.label(function: WavegenFunction) -> str {
-    match function {
-        WavegenFunction.Sine => "Sine"
-        WavegenFunction.Square => "Square"
-        WavegenFunction.Ramp => "Ramp"
-        WavegenFunction.Pulse => "Pulse"
-        WavegenFunction.Noise => "Noise"
-        WavegenFunction.Dc => "DC"
-    }
-}
-
 pub fn WavegenFunction.key(function: WavegenFunction) -> str {
     match function {
         WavegenFunction.Sine => "bench-fn-sine"
@@ -540,11 +519,13 @@ pub enum ShakerOutput {
     Faulted
 }
 
-pub fn ShakerOutput.from_wavegen_output(state: WavegenOutputState) -> ShakerOutput {
+pub fn ShakerOutput.from_wavegen_output(state: prophesee_capture.safety.WavegenOutputState) -> ShakerOutput {
     match state {
-        WavegenOutputState.Unknown => ShakerOutput.Unknown
-        WavegenOutputState.ConfirmedOn => ShakerOutput.ConfirmedOn
-        WavegenOutputState.ConfirmedOff => ShakerOutput.ConfirmedOff
+        prophesee_capture.safety.WavegenOutputState.Unknown => ShakerOutput.Unknown
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => ShakerOutput.ConfirmedOn
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => ShakerOutput.ConfirmedOff
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => ShakerOutput.DisarmPending
+        prophesee_capture.safety.WavegenOutputState.Faulted { .. } => ShakerOutput.Faulted
     }
 }
 
@@ -620,23 +601,6 @@ pub struct WavegenDraft {
     pub frequency_text: str = ""
     pub load: Option<WavegenLoad> = Option.None
     pub sync: SyncChoice = SyncChoice.Unset
-}
-
-@derive(Copy, Eq)
-pub enum ScopeChannel {
-    One
-    Two
-    Three
-    Four
-}
-
-pub fn ScopeChannel.label(channel: ScopeChannel) -> str {
-    match channel {
-        ScopeChannel.One => "CH1"
-        ScopeChannel.Two => "CH2"
-        ScopeChannel.Three => "CH3"
-        ScopeChannel.Four => "CH4"
-    }
 }
 
 pub fn ScopeChannel.key(channel: ScopeChannel) -> str {

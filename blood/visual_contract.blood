@@ -242,59 +242,31 @@ pub fn preview_badge_label(source: PreviewSourceKind, has_frame: bool) -> str {
     }
 }
 
-@derive(Eq, Copy, Show)
-pub enum PlotKind { NeedlePosition, LvdtVoltage, PiezoContact, ShakerWaveform, EventRate }
-
 pub fn PlotKind.slug(kind: PlotKind) -> str {
     match kind {
-        PlotKind.NeedlePosition => "needle_position"
-        PlotKind.LvdtVoltage => "lvdt_voltage"
+        PlotKind.NeedleDisplacement => "needle_displacement"
+        PlotKind.NeedleLvdtVoltage => "needle_lvdt_voltage"
+        PlotKind.NeedleDriveWaveform => "needle_drive_waveform"
         PlotKind.PiezoContact => "piezo_contact"
-        PlotKind.ShakerWaveform => "shaker_waveform"
+        PlotKind.PiezoQuantile => "piezo_quantile"
+        PlotKind.PiezoOnset => "piezo_onset"
+        PlotKind.ScopeSignal => "scope_signal"
         PlotKind.EventRate => "event_rate"
+        PlotKind.ActivityTimeline => "activity_timeline"
+        PlotKind.Sparkline => "sparkline"
     }
 }
 
 pub fn PlotKind.unit_label(kind: PlotKind) -> str {
-    match kind {
-        PlotKind.NeedlePosition => "µm"
-        PlotKind.LvdtVoltage => "V"
-        PlotKind.PiezoContact => "mV"
-        PlotKind.ShakerWaveform => "Vpp"
-        PlotKind.EventRate => "Mev/s"
-    }
+    kind.y_unit().symbol()
 }
 
 pub fn PlotKind.axis_label(kind: PlotKind) -> str {
-    match kind {
-        PlotKind.NeedlePosition => "Time (ms) / Needle position (µm)"
-        PlotKind.LvdtVoltage => "Time (ms) / LVDT voltage (V)"
-        PlotKind.PiezoContact => "Time (ms) / Piezo signal (mV)"
-        PlotKind.ShakerWaveform => "Time (ms) / Wavegen drive (Vpp)"
-        PlotKind.EventRate => "Time (ms) / Event rate (Mev/s)"
-    }
+    "${kind.x_label()} (${kind.x_unit().symbol()}) / ${kind.y_label()} (${kind.y_unit().symbol()})"
 }
 
 pub fn PlotKind.legend_label(kind: PlotKind) -> str {
-    match kind {
-        PlotKind.NeedlePosition => "Needle position"
-        PlotKind.LvdtVoltage => "LVDT voltage"
-        PlotKind.PiezoContact => "Piezo contact"
-        PlotKind.ShakerWaveform => "Shaker command"
-        PlotKind.EventRate => "Event rate"
-    }
-}
-
-@derive(Eq, Copy, Show)
-pub enum PlotProvenance { Live, Synthetic, Replay, Unknown }
-
-pub fn PlotProvenance.badge(provenance: PlotProvenance) -> str {
-    match provenance {
-        PlotProvenance.Live => "Live"
-        PlotProvenance.Synthetic => "Synthetic"
-        PlotProvenance.Replay => "Replay"
-        PlotProvenance.Unknown => "Unknown"
-    }
+    kind.y_label()
 }
 
 @derive(Eq, Copy, Show)
@@ -326,14 +298,25 @@ pub fn PlotContract.complete(contract: PlotContract) -> bool {
         && contract.kind.axis_label().len() > 0u64
         && contract.kind.unit_label().len() > 0u64
         && contract.kind.legend_label().len() > 0u64
-        && contract.provenance.badge().len() > 0u64
+        && contract.provenance.badge().label.len() > 0u64
 }
 
 pub fn plot_contract_summary() -> str {
     let out: str = ""
-    for kind in [PlotKind.NeedlePosition, PlotKind.LvdtVoltage, PlotKind.PiezoContact, PlotKind.ShakerWaveform, PlotKind.EventRate] {
+    for kind in [
+        PlotKind.NeedleDisplacement,
+        PlotKind.NeedleLvdtVoltage,
+        PlotKind.NeedleDriveWaveform,
+        PlotKind.PiezoContact,
+        PlotKind.PiezoQuantile,
+        PlotKind.PiezoOnset,
+        PlotKind.ScopeSignal,
+        PlotKind.EventRate,
+        PlotKind.ActivityTimeline,
+        PlotKind.Sparkline,
+    ] {
         let contract = PlotContract.required(kind, PlotProvenance.Live)
-        out.push("${kind.slug()}|axes=${kind.axis_label()}|unit=${kind.unit_label()}|legend=${kind.legend_label()}|badge=${contract.provenance.badge()}|ok=${contract.complete()}\n")
+        out.push("${kind.slug()}|axes=${kind.axis_label()}|unit=${kind.unit_label()}|legend=${kind.legend_label()}|badge=${contract.provenance.badge().label}|ok=${contract.complete()}\n")
     }
     out
 }

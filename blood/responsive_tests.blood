@@ -57,17 +57,17 @@ test "responsive supported viewport model snapshots stay pinned" {
     let short_wide = responsive_layout_plan(1440.0, 480.0)
     std.test.expect(
         responsive_test_plan_snapshot(short_wide),
-        "mode=Rails;rem=16.0;rows=1;toolbar_h=56.0;preview=526.2x296.0;scroll_extent=0.0;recording=Stack;recording_h=84.0;fits=yes",
+        "mode=Rails;rem=16.0;rows=1;toolbar_h=56.0;preview=526.2x296.0;scroll_extent=0.0;recording=Stack;recording_h=86.0;fits=yes",
     )
     let default_window = responsive_layout_plan(1100.0, 800.0)
     std.test.expect(
         responsive_test_plan_snapshot(default_window),
-        "mode=Rails;rem=14.7;rows=1;toolbar_h=51.3;preview=520.7x292.9;scroll_extent=0.0;recording=Stack;recording_h=77.0;fits=yes",
+        "mode=Rails;rem=14.7;rows=1;toolbar_h=51.3;preview=520.7x292.9;scroll_extent=0.0;recording=Stack;recording_h=78.8;fits=yes",
     )
     let wide_window = responsive_layout_plan(1440.0, 900.0)
     std.test.expect(
         responsive_test_plan_snapshot(wide_window),
-        "mode=Rails;rem=16.0;rows=1;toolbar_h=56.0;preview=808.0x454.5;scroll_extent=0.0;recording=Stack;recording_h=84.0;fits=yes",
+        "mode=Rails;rem=16.0;rows=1;toolbar_h=56.0;preview=808.0x454.5;scroll_extent=0.0;recording=Stack;recording_h=86.0;fits=yes",
     )
 }
 

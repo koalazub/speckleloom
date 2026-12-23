@@ -66,13 +66,25 @@ pub fn value_style(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId
 }
 
 pub fn heading_text(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) {
+    heading_text_inset(mut v, key, text, style, 0.0)
+}
+
+priv fn heading_text_inset(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId, inset_left_pts: f32) {
     let heights: Vec<i64> = [ui.engine.units(1.0)]
     let heads: Vec<bool> = [true]
     let list = ui.VList.from(1u64, 0u64, heights, heads, 1.0, 0.0)
     let at = list.shown()
-    v.list(key, ui.Box { w: .Fill, h: .Hug }, at, |mut v| {
+    v.list(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: inset_left_pts, top: 0.0, right: 0.0, bottom: 0.0 }
+    }, at, |mut v| {
         v.text("text", text, style)
     })
+}
+
+priv fn titlebar_heading_text(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId, rem: f32) {
+    heading_text_inset(mut v, key, text, style, titlebar_inset_pt(rem))
 }
 
 pub fn nav_button(mut v: ui.View<Msg>, key: str, label: str, selected: bool, theme: ui.Theme, rem: f32, move msg: Msg) {
@@ -228,7 +240,7 @@ priv fn draw_toolbar(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32
     if wraps {
         v.col("capture-toolbar", ui.Box { w: .Fill, h: .Hug, style: bar_style, gap: rem * TOOLBAR_GAP_REM }, |mut v| {
             v.row("toolbar-heading", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Baseline }, |mut v| {
-                heading_text(mut v, "capture-title", "Prophesee Capture", title_style)
+                titlebar_heading_text(mut v, "capture-title", "Prophesee Capture", title_style, rem)
                 v.text_box("capture-mode", "Source: ${s.source_label()} · Recording: ${s.recording_label()}", .Fill, .Hug, mode_style)
             })
             v.row("toolbar-droplets", ui.Box { w: .Fill, h: .Hug, gap: rem * TOOLBAR_DROPLET_GAP_REM, align: .Center }, |mut v| {
@@ -246,7 +258,7 @@ priv fn draw_toolbar(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32
         })
     } else {
         v.row("capture-toolbar", ui.Box { w: .Fill, h: .Hug, style: bar_style, gap: rem * TOOLBAR_GAP_REM, align: .Center }, |mut v| {
-            heading_text(mut v, "capture-title", "Prophesee Capture", title_style)
+            titlebar_heading_text(mut v, "capture-title", "Prophesee Capture", title_style, rem)
             v.text("capture-mode", "Source: ${s.source_label()} · Recording: ${s.recording_label()}", mode_style)
             v.space()
             draw_droplet(mut v, "droplet-camera", "EVK4", s.camera_state, theme, rem)
@@ -273,7 +285,7 @@ priv fn draw_focus_bar(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f
     })
     v.col("focus-safety-bar", ui.Box { w: .Fill, h: .Hug, style: bar_style, gap: rem * TOOLBAR_GAP_REM }, |mut v| {
         v.row("focus-heading", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
-            heading_text(mut v, "focus-title", "Prophesee Capture", heading_style(mut v, theme, rem))
+            titlebar_heading_text(mut v, "focus-title", "Prophesee Capture", heading_style(mut v, theme, rem), rem)
             v.space()
             pane_button(mut v, "focus-exit", "Exit Focus View", theme, rem, .ToggleFocusView)
         })

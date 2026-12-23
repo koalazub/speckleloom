@@ -747,7 +747,9 @@ test "render does not mutate hardware snapshots or create notices" {
     assert ShakerOutput.ConfirmedOn.caption().contains("SHAKER LIVE · OUTPut ON")
     assert ShakerOutput.DisarmPending.caption().contains("Disarm pending")
     assert ShakerOutput.Faulted.caption().contains("verify amplifier physically")
-    assert ShakerOutput.from_wavegen_output(WavegenOutputState.Unknown) is ShakerOutput.Unknown
-    assert ShakerOutput.from_wavegen_output(WavegenOutputState.ConfirmedOn) is ShakerOutput.ConfirmedOn
-    assert ShakerOutput.from_wavegen_output(WavegenOutputState.ConfirmedOff) is ShakerOutput.ConfirmedOff
+    assert ShakerOutput.from_wavegen_output(prophesee_capture.safety.WavegenOutputState.Unknown) is ShakerOutput.Unknown
+    assert ShakerOutput.from_wavegen_output(prophesee_capture.safety.WavegenOutputState.ConfirmedOn) is ShakerOutput.ConfirmedOn
+    assert ShakerOutput.from_wavegen_output(prophesee_capture.safety.WavegenOutputState.ConfirmedOff) is ShakerOutput.ConfirmedOff
+    assert ShakerOutput.from_wavegen_output(prophesee_capture.safety.WavegenOutputState.DisarmPending { generation: 1u64, trigger: prophesee_capture.safety.DisarmTrigger.RecordingStop }) is ShakerOutput.DisarmPending
+    assert ShakerOutput.from_wavegen_output(prophesee_capture.safety.WavegenOutputState.Faulted { cause: prophesee_capture.safety.DisarmFault.LinkUnavailable }) is ShakerOutput.Faulted
 }

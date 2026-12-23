@@ -341,7 +341,18 @@ test "visual contract models cover WCAG contrast sRGB capture titlebar clearance
     assert preview_badge_label(.Replay, true) == "Replay"
     assert preview_badge_label(.Synthetic, false) == "No preview frame yet"
 
-    for kind in [PlotKind.NeedlePosition, PlotKind.LvdtVoltage, PlotKind.PiezoContact, PlotKind.ShakerWaveform, PlotKind.EventRate] {
+    for kind in [
+        PlotKind.NeedleDisplacement,
+        PlotKind.NeedleLvdtVoltage,
+        PlotKind.NeedleDriveWaveform,
+        PlotKind.PiezoContact,
+        PlotKind.PiezoQuantile,
+        PlotKind.PiezoOnset,
+        PlotKind.ScopeSignal,
+        PlotKind.EventRate,
+        PlotKind.ActivityTimeline,
+        PlotKind.Sparkline,
+    ] {
         let c = PlotContract.required(kind, PlotProvenance.Live)
         assert c.complete()
         assert kind.axis_label().len() > 0u64
@@ -357,8 +368,8 @@ test "visual contract models cover WCAG contrast sRGB capture titlebar clearance
         assert !no_badge.complete()
         let synthetic = PlotContract.required(kind, PlotProvenance.Synthetic)
         assert synthetic.complete()
-        assert synthetic.provenance.badge() == "Synthetic"
-        assert synthetic.provenance.badge() != PlotProvenance.Live.badge()
+        assert synthetic.provenance.badge().label == "SYNTHETIC"
+        assert synthetic.provenance.badge().label != PlotProvenance.Live.badge().label
     }
 
     assert diagnostic_row_labeled("Requested values", "Unknown")
@@ -389,7 +400,7 @@ test "visual contract models cover WCAG contrast sRGB capture titlebar clearance
     )
     std.test.expect(
         plot_contract_summary(),
-        "needle_position|axes=Time (ms) / Needle position (µm)|unit=µm|legend=Needle position|badge=Live|ok=true\nlvdt_voltage|axes=Time (ms) / LVDT voltage (V)|unit=V|legend=LVDT voltage|badge=Live|ok=true\npiezo_contact|axes=Time (ms) / Piezo signal (mV)|unit=mV|legend=Piezo contact|badge=Live|ok=true\nshaker_waveform|axes=Time (ms) / Wavegen drive (Vpp)|unit=Vpp|legend=Shaker command|badge=Live|ok=true\nevent_rate|axes=Time (ms) / Event rate (Mev/s)|unit=Mev/s|legend=Event rate|badge=Live|ok=true\n",
+        "needle_displacement|axes=Time (ms) / Needle displacement (mm)|unit=mm|legend=Needle displacement|badge=LIVE|ok=true\nneedle_lvdt_voltage|axes=Time (ms) / LVDT voltage (V)|unit=V|legend=LVDT voltage|badge=LIVE|ok=true\nneedle_drive_waveform|axes=Time (ms) / Drive voltage (V)|unit=V|legend=Drive voltage|badge=LIVE|ok=true\npiezo_contact|axes=Time (ms) / Contact signal (count)|unit=count|legend=Contact signal|badge=LIVE|ok=true\npiezo_quantile|axes=Time (ms) / Contact quantile (count)|unit=count|legend=Contact quantile|badge=LIVE|ok=true\npiezo_onset|axes=Time (ms) / Onset marker (count)|unit=count|legend=Onset marker|badge=LIVE|ok=true\nscope_signal|axes=Time (ms) / Voltage (V)|unit=V|legend=Voltage|badge=LIVE|ok=true\nevent_rate|axes=Time (ms) / Event rate (Hz)|unit=Hz|legend=Event rate|badge=LIVE|ok=true\nactivity_timeline|axes=Time (ms) / Event count (count)|unit=count|legend=Event count|badge=LIVE|ok=true\nsparkline|axes=Window (ms) / Activity (count)|unit=count|legend=Activity|badge=LIVE|ok=true\n",
     )
 }
 
