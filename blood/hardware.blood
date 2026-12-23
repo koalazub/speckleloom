@@ -28,10 +28,10 @@ pub fn HardwareDomain.label(domain: HardwareDomain) -> str {
 pub fn HardwareDomain.all() -> Vec<HardwareDomain> {
     let domains: Vec<HardwareDomain> = [
         HardwareDomain.Camera,
-        HardwareDomain.Piezo,
-        HardwareDomain.Oscilloscope,
-        HardwareDomain.WaveformGenerator,
         HardwareDomain.Display,
+        HardwareDomain.WaveformGenerator,
+        HardwareDomain.Oscilloscope,
+        HardwareDomain.Piezo,
     ]
     domains
 }

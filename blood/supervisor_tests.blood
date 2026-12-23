@@ -216,9 +216,12 @@ test "acquisition and preview transitions are legal and transactional" {
         PreviewLifecycle.Failed { failure } => assert failure is .Frame
         _ => assert false
     }
-    let failed_preview = camera
+    assert camera.retry_preview().is_ok()
+    assert camera.preview is .Running
+    let retried_preview = camera
     assert supervisor_tests_invalid_preview(camera.retry_preview())
-    assert camera == failed_preview
+    assert camera == retried_preview
+    assert camera.fail_preview(PreviewFault.Frame).is_ok()
     assert camera.reset_preview().is_ok()
     assert camera.preview is .Stopped
     assert camera.start_preview().is_ok()
@@ -329,8 +332,15 @@ test "recording lifecycle enforces legality, contexts, and stale generations" {
     }
     assert runtime.start_recording(declaration, 3u64).is_ok()
     assert runtime.confirm_recording_started(3u64).is_ok()
-    assert runtime.start_recording(declaration, 3u64).is_ok()
-    assert runtime.confirm_recording_started(3u64).is_ok()
+    let active_recording = runtime
+    assert supervisor_tests_invalid_recording(
+        runtime.start_recording(declaration, 3u64)
+    )
+    assert runtime == active_recording
+    assert supervisor_tests_invalid_recording(
+        runtime.confirm_recording_started(3u64)
+    )
+    assert runtime == active_recording
     assert runtime.fail_recording(3u64, RecordingFault.WorkerExited).is_ok()
     assert runtime.recording is .Failed { .. }
     assert runtime.start_recording(declaration, 5u64).is_ok()
@@ -688,7 +698,10 @@ test "replay transport and selection states remain typed and transactional" {
         .Ok(_) => assert false
     }
     assert runtime == seeking
-    assert runtime.set_replay_range(10u64, 20u64).is_ok()
+    assert supervisor_tests_invalid_replay(
+        runtime.set_replay_range(10u64, 20u64)
+    )
+    assert runtime == seeking
     assert runtime.complete_replay_seek().is_ok()
     assert runtime.replay is .Playing { generation: 1u64 }
     let outside = runtime
@@ -722,7 +735,13 @@ test "replay transport and selection states remain typed and transactional" {
     assert runtime.unload_replay().is_ok()
     assert runtime.replay is .Unloaded
     assert supervisor_tests_invalid_replay(runtime.unload_replay())
-    assert supervisor_tests_invalid_replay(runtime.set_replay_looping(ReplayLoop.On))
+    match runtime.set_replay_looping(ReplayLoop.On) {
+        .Err(error) => match error {
+            RuntimeError.ReplaySelectionUnavailable => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
 
     assert runtime.load_replay(2u64).is_ok()
     assert runtime.replay_ready(2u64).is_ok()
@@ -895,6 +914,7 @@ test "hardware reconciliation fails closed on missing required devices" {
 
     let display_missing = HardwareObservation {
         camera: HardwarePresence.Available
+        waveform_generator: HardwarePresence.Absent
         display: HardwarePresence.Absent
     }
     let display_plan = reconcile(
