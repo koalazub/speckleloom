@@ -1,0 +1,461 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="3620" viewBox="0 0 1600 3620" role="img" aria-labelledby="benchmark-title benchmark-desc" xml:lang="en">
+<title id="benchmark-title">Prophesee Capture — three-way benchmark</title>
+<desc id="benchmark-desc">Three-cohort benchmark card on synthetic fixtures only, not live EVK4. Cohorts: 1 GPUI baseline 24ed3a8f; 2 Rune before Blood 3fadaf10 + Rune pin 8d5f857; 3 Pure Blood v0.0.19 (native Blood CPU histogram backend, superseding the archived hybrid). Live launch: 5 independent trials per cohort. Replay: 1,000,000-event synthetic MCAP. Event preview: synthetic EVK4-shaped 1280x720 10 ms fixture, 60 frames, 3,000,000 events; truth scope is a 12-event sparse fixture. All values and caveats are detailed in the report JSON.</desc>
+<rect x="0.0" y="0.0" width="1600.0" height="3620.0" rx="0.0" fill="#F4F0E8"/>
+<rect x="72.0" y="42.0" width="58.0" height="9.0" rx="4.5" fill="#9E3E28"/>
+<rect x="140.0" y="42.0" width="58.0" height="9.0" rx="4.5" fill="#0B5F58"/>
+<rect x="208.0" y="42.0" width="58.0" height="9.0" rx="4.5" fill="#3F37C9"/>
+<text x="72.0" y="100.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="50.0" font-weight="700" fill="#101820" text-anchor="start">Prophesee Capture — three-way benchmark</text>
+<text x="72.0" y="146.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="22.0" font-weight="600" fill="#3F4B55" text-anchor="start">1 · GPUI    ›    2 · Rune before Blood    ›    3 · Pure Blood</text>
+<text x="72.0" y="180.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.5" font-weight="400" fill="#3F4B55" text-anchor="start">Same host and fixtures where applicable; deltas are computed vs GPUI and vs Rune before Blood. Signed percent plus wording carries direction; color is supplementary.</text>
+<rect x="1204.9" y="42.0" width="323.1" height="31.5" rx="15.8" fill="#FBF0D7" stroke="#E6C98E" stroke-width="1.2"/>
+<text x="1218.9" y="63.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#7A4F08" text-anchor="start">SYNTHETIC FIXTURES · NOT LIVE EVK4</text>
+<text x="1528.0" y="132.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">App 0.1.0 · Blood v0.0.19 · ui 0.1.0 @ v0.0.19 · 2026-12-23</text>
+<text x="1528.0" y="158.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#7A4F08" text-anchor="end">Live EVK4 acceptance gated until 2026-01-05</text>
+<rect x="73.0" y="219.0" width="466.7" height="228.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="72.0" y="214.0" width="466.7" height="228.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<rect x="72.0" y="234.0" width="8.0" height="188.0" rx="4.0" fill="#9E3E28"/>
+<text x="96.0" y="244.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.0" font-weight="700" fill="#9E3E28" text-anchor="start">COHORT 01</text>
+<rect x="372.2" y="230.0" width="144.5" height="29.0" rx="14.5" fill="#F5D8CE" stroke="#9E3E28" stroke-width="1.2"/>
+<text x="386.2" y="248.9" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="700" fill="#9E3E28" text-anchor="start">FROZEN REFERENCE</text>
+<text x="96.0" y="284.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="31.0" font-weight="700" fill="#101820" text-anchor="start">GPUI baseline</text>
+<text x="96.0" y="312.0" font-family="Menlo, SFMono-Regular, monospace" font-size="14.5" font-weight="600" fill="#101820" text-anchor="start">1 GPUI baseline 24ed3a8f</text>
+<text x="96.0" y="372.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">Frozen reference snapshot: five independent live</text>
+<text x="96.0" y="390.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">trials; replay baseline is one frozen debug run</text>
+<text x="96.0" y="408.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">(n=1).</text>
+<rect x="567.7" y="219.0" width="466.7" height="228.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="566.7" y="214.0" width="466.7" height="228.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<rect x="566.7" y="234.0" width="8.0" height="188.0" rx="4.0" fill="#0B5F58"/>
+<text x="590.7" y="244.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.0" font-weight="700" fill="#0B5F58" text-anchor="start">COHORT 02</text>
+<rect x="925.1" y="230.0" width="86.2" height="29.0" rx="14.5" fill="#CFE8E2" stroke="#0B5F58" stroke-width="1.2"/>
+<text x="939.1" y="248.9" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="700" fill="#0B5F58" text-anchor="start">MEASURED</text>
+<text x="590.7" y="284.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="31.0" font-weight="700" fill="#101820" text-anchor="start">Rune before Blood</text>
+<text x="590.7" y="312.0" font-family="Menlo, SFMono-Regular, monospace" font-size="14.5" font-weight="600" fill="#101820" text-anchor="start">2 Rune before Blood 3fadaf10 + Rune pin</text>
+<text x="590.7" y="331.0" font-family="Menlo, SFMono-Regular, monospace" font-size="14.5" font-weight="600" fill="#101820" text-anchor="start">8d5f857</text>
+<text x="590.7" y="372.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">Rust Rune rewrite before Blood: five independent</text>
+<text x="590.7" y="390.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">live trials; replay median of 15 clean debug</text>
+<text x="590.7" y="408.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">runs verified from raw runs.</text>
+<rect x="1062.3" y="219.0" width="466.7" height="228.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="1061.3" y="214.0" width="466.7" height="228.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<rect x="1061.3" y="234.0" width="8.0" height="188.0" rx="4.0" fill="#3F37C9"/>
+<text x="1085.3" y="244.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.0" font-weight="700" fill="#3F37C9" text-anchor="start">COHORT 03</text>
+<rect x="1317.8" y="230.0" width="188.2" height="29.0" rx="14.5" fill="#E3E1FB" stroke="#3F37C9" stroke-width="1.2"/>
+<text x="1331.8" y="248.9" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="700" fill="#3F37C9" text-anchor="start">PURE BLOOD · REFRESHED</text>
+<text x="1085.3" y="284.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="31.0" font-weight="700" fill="#101820" text-anchor="start">Pure Blood</text>
+<text x="1085.3" y="312.0" font-family="Menlo, SFMono-Regular, monospace" font-size="14.5" font-weight="600" fill="#101820" text-anchor="start">3 Pure Blood v0.0.19</text>
+<text x="1085.3" y="372.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">Pure Blood rebuild: five independent live</text>
+<text x="1085.3" y="390.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">trials; replay median of 15 runs verified from</text>
+<text x="1085.3" y="408.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">raw runs; native CPU histogram preview;</text>
+<text x="1085.3" y="426.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">superseded hybrid evidence archived under</text>
+<text x="1085.3" y="444.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">superseded-hybrid.</text>
+<rect x="72.0" y="476.0" width="40.0" height="40.0" rx="10.0" fill="#101820"/>
+<text x="92.0" y="503.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="21.0" font-weight="700" fill="#FFFFFF" text-anchor="middle">A</text>
+<text x="130.0" y="498.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="29.0" font-weight="700" fill="#101820" text-anchor="start">Live desktop profile</text>
+<text x="130.0" y="521.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="400" fill="#3F4B55" text-anchor="start">5 independent trials per cohort · isolated HOME · not paired or sandboxed · medians + ranges · 2 s settle + 4 s CPU window</text>
+<rect x="1258.1" y="478.0" width="269.9" height="29.5" rx="14.8" fill="#FBF0D7" stroke="#E6C98E" stroke-width="1.2"/>
+<text x="1272.1" y="497.3" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#7A4F08" text-anchor="start">MEDIAN OF 5 · INDEPENDENT TRIALS</text>
+<rect x="73.0" y="541.0" width="466.7" height="438.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="72.0" y="536.0" width="466.7" height="438.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<text x="96.0" y="570.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="24.0" font-weight="700" fill="#9E3E28" text-anchor="start">GPUI</text>
+<text x="514.7" y="570.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="end">5 independent trials · median</text>
+<line x1="96.0" y1="584.0" x2="514.7" y2="584.0" stroke="#E2DACC" stroke-width="1.2"/>
+<text x="96.0" y="607.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Launch to first window</text>
+<text x="514.7" y="609.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">363.2 ms</text>
+<rect x="96.0" y="619.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="619.0" width="418.7" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="644.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="665.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Idle CPU</text>
+<text x="514.7" y="667.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">153.3% core</text>
+<rect x="96.0" y="677.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="677.0" width="418.7" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="702.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="723.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Settled RSS</text>
+<text x="514.7" y="725.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">94.4 MiB</text>
+<rect x="96.0" y="735.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="735.0" width="418.7" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="760.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="781.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Main executable</text>
+<text x="514.7" y="783.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">22.98 MiB</text>
+<rect x="96.0" y="793.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="793.0" width="160.4" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="818.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="839.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">App bundle / launch wrapper</text>
+<text x="514.7" y="841.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">292.53 MiB</text>
+<rect x="96.0" y="851.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="851.0" width="370.1" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="876.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="908.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">Window: 990x750 pt · range 350.5–430.8 ms</text>
+<text x="96.0" y="930.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">Packaged bundle · 4 helpers + embedded Rerun.app</text>
+<text x="96.0" y="952.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#4A5560" text-anchor="start">Independent trials, not paired or sandboxed</text>
+<rect x="567.7" y="541.0" width="466.7" height="438.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="566.7" y="536.0" width="466.7" height="438.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<text x="590.7" y="570.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="24.0" font-weight="700" fill="#0B5F58" text-anchor="start">Rune before Blood</text>
+<text x="1009.3" y="570.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="end">5 independent trials · median</text>
+<line x1="590.7" y1="584.0" x2="1009.3" y2="584.0" stroke="#E2DACC" stroke-width="1.2"/>
+<text x="590.7" y="607.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Launch to first window</text>
+<text x="1009.3" y="609.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">319.7 ms</text>
+<rect x="590.7" y="619.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="619.0" width="368.6" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="644.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -12.0%</text>
+<text x="590.7" y="665.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Idle CPU</text>
+<text x="1009.3" y="667.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">111.2% core</text>
+<rect x="590.7" y="677.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="677.0" width="303.9" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="702.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -27.4%</text>
+<text x="590.7" y="723.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Settled RSS</text>
+<text x="1009.3" y="725.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">90.3 MiB</text>
+<rect x="590.7" y="735.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="735.0" width="400.4" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="760.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -4.4%</text>
+<text x="590.7" y="781.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Main executable</text>
+<text x="1009.3" y="783.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">59.99 MiB</text>
+<rect x="590.7" y="793.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="793.0" width="418.7" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="818.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#9E2F20" text-anchor="end">vs GPUI +161.0%</text>
+<text x="590.7" y="839.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">App bundle / launch wrapper</text>
+<text x="1009.3" y="841.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">330.94 MiB</text>
+<rect x="590.7" y="851.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="851.0" width="418.7" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="876.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#9E2F20" text-anchor="end">vs GPUI +13.1%</text>
+<text x="590.7" y="908.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">Window: 990x720 pt · range 255.9–327.5 ms</text>
+<text x="590.7" y="930.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">Packaged bundle · 4 helpers + embedded Rerun.app</text>
+<text x="590.7" y="952.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#4A5560" text-anchor="start">Independent trials, not paired or sandboxed</text>
+<rect x="1062.3" y="541.0" width="466.7" height="438.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="1061.3" y="536.0" width="466.7" height="438.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<text x="1085.3" y="570.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="24.0" font-weight="700" fill="#3F37C9" text-anchor="start">Pure Blood</text>
+<text x="1504.0" y="570.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="end">5 independent trials · median</text>
+<line x1="1085.3" y1="584.0" x2="1504.0" y2="584.0" stroke="#E2DACC" stroke-width="1.2"/>
+<text x="1085.3" y="607.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Launch to first window</text>
+<text x="1504.0" y="609.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">246.3 ms</text>
+<rect x="1085.3" y="619.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="619.0" width="283.9" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="644.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -32.2% · vs Rune -23.0%</text>
+<text x="1085.3" y="665.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Idle CPU</text>
+<text x="1504.0" y="667.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">0.0% core</text>
+<rect x="1085.3" y="677.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<text x="1504.0" y="702.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -100.0% · vs Rune -100.0%</text>
+<text x="1085.3" y="723.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Settled RSS</text>
+<text x="1504.0" y="725.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">81.1 MiB</text>
+<rect x="1085.3" y="735.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="735.0" width="359.4" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="760.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -14.2% · vs Rune -10.3%</text>
+<text x="1085.3" y="781.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Main executable</text>
+<text x="1504.0" y="783.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">2.62 MiB</text>
+<rect x="1085.3" y="793.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="793.0" width="18.3" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="818.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -88.6% · vs Rune -95.6%</text>
+<text x="1085.3" y="839.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">App bundle / launch wrapper</text>
+<text x="1504.0" y="841.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">235.70 MiB</text>
+<rect x="1085.3" y="851.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="851.0" width="298.2" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="876.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -19.4% · vs Rune -28.8%</text>
+<text x="1085.3" y="908.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">Window: 990x720 pt · range 244.2–1902.6 ms</text>
+<text x="1085.3" y="930.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">Packaged bundle · native executable + Rerun.app</text>
+<text x="1085.3" y="952.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#4A5560" text-anchor="start">Independent trials, not paired or sandboxed</text>
+<text x="72.0" y="998.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">Viewport bounds differ across cohorts (not viewport-matched); all three cohorts are Nix packaged bundles with embedded Rerun.app; independent trials are not</text>
+<text x="72.0" y="1016.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">paired or sandboxed.</text>
+<rect x="72.0" y="1060.0" width="40.0" height="40.0" rx="10.0" fill="#101820"/>
+<text x="92.0" y="1087.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="21.0" font-weight="700" fill="#FFFFFF" text-anchor="middle">B</text>
+<text x="130.0" y="1082.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="29.0" font-weight="700" fill="#101820" text-anchor="start">Replay fixture</text>
+<text x="130.0" y="1105.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="400" fill="#3F4B55" text-anchor="start">Shared synthetic 1,000,000-event MCAP · 2,018,471 B · 10 triggers · 64 seeks · GPUI n=1 · Rune n=15 verified · Pure Blood n=15 verified</text>
+<rect x="1348.8" y="1062.0" width="179.2" height="29.5" rx="14.8" fill="#FBF0D7" stroke="#E6C98E" stroke-width="1.2"/>
+<text x="1362.8" y="1081.3" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#7A4F08" text-anchor="start">SAME MCAP · 64 SEEKS</text>
+<rect x="73.0" y="1125.0" width="466.7" height="530.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="72.0" y="1120.0" width="466.7" height="530.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<text x="96.0" y="1154.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="24.0" font-weight="700" fill="#9E3E28" text-anchor="start">GPUI</text>
+<text x="514.7" y="1154.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="end">n=1 frozen run</text>
+<line x1="96.0" y1="1168.0" x2="514.7" y2="1168.0" stroke="#E2DACC" stroke-width="1.2"/>
+<text x="96.0" y="1191.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Open fixture</text>
+<text x="514.7" y="1193.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">18.9 ms</text>
+<rect x="96.0" y="1203.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="1203.0" width="418.7" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="1222.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="1243.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">First batch</text>
+<text x="514.7" y="1245.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">9.7 ms</text>
+<rect x="96.0" y="1255.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="1255.0" width="292.3" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="1274.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="1295.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Sequential read</text>
+<text x="514.7" y="1297.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">92.3 ms</text>
+<rect x="96.0" y="1307.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="1307.0" width="311.3" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="1326.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="1347.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Sequential throughput</text>
+<text x="514.7" y="1349.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">10.83 M ev/s</text>
+<rect x="96.0" y="1359.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="1359.0" width="371.2" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="1378.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="1399.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Seek first batch p50</text>
+<text x="514.7" y="1401.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">48.3 ms</text>
+<rect x="96.0" y="1411.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="1411.0" width="418.7" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="1430.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="1451.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Seek first batch p95</text>
+<text x="514.7" y="1453.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">94.1 ms</text>
+<rect x="96.0" y="1463.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="1463.0" width="418.7" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="1482.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="1503.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Peak retained</text>
+<text x="514.7" y="1505.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">2.04 MiB</text>
+<rect x="96.0" y="1515.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="96.0" y="1515.0" width="216.1" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="514.7" y="1534.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">reference snapshot</text>
+<text x="96.0" y="1558.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">n=1 frozen debug run from 2026-12-19; no dispersion</text>
+<text x="96.0" y="1575.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">is available.</text>
+<text x="96.0" y="1594.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">open_ms includes 3 decoded chunks / 1,482,137 B; not</text>
+<text x="96.0" y="1611.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">release profile.</text>
+<rect x="567.7" y="1125.0" width="466.7" height="530.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="566.7" y="1120.0" width="466.7" height="530.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<text x="590.7" y="1154.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="24.0" font-weight="700" fill="#0B5F58" text-anchor="start">Rune before Blood</text>
+<text x="1009.3" y="1154.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="end">n=15 verified median</text>
+<line x1="590.7" y1="1168.0" x2="1009.3" y2="1168.0" stroke="#E2DACC" stroke-width="1.2"/>
+<text x="590.7" y="1191.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Open fixture</text>
+<text x="1009.3" y="1193.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">13.4 ms</text>
+<rect x="590.7" y="1203.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="1203.0" width="296.1" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="1222.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -29.3%</text>
+<text x="590.7" y="1243.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">First batch</text>
+<text x="1009.3" y="1245.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">14.0 ms</text>
+<rect x="590.7" y="1255.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="1255.0" width="418.7" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="1274.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#9E2F20" text-anchor="end">vs GPUI +43.2%</text>
+<text x="590.7" y="1295.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Sequential read</text>
+<text x="1009.3" y="1297.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">124.2 ms</text>
+<rect x="590.7" y="1307.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="1307.0" width="418.7" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="1326.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#9E2F20" text-anchor="end">vs GPUI +34.5%</text>
+<text x="590.7" y="1347.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Sequential throughput</text>
+<text x="1009.3" y="1349.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">8.05 M ev/s</text>
+<rect x="590.7" y="1359.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="1359.0" width="276.0" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="1378.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#9E2F20" text-anchor="end">vs GPUI -25.7%</text>
+<text x="590.7" y="1399.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Seek first batch p50</text>
+<text x="1009.3" y="1401.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">42.8 ms</text>
+<rect x="590.7" y="1411.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="1411.0" width="370.8" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="1430.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -11.4%</text>
+<text x="590.7" y="1451.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Seek first batch p95</text>
+<text x="1009.3" y="1453.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">59.0 ms</text>
+<rect x="590.7" y="1463.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="1463.0" width="262.4" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="1482.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -37.3%</text>
+<text x="590.7" y="1503.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Peak retained</text>
+<text x="1009.3" y="1505.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">2.04 MiB</text>
+<rect x="590.7" y="1515.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="1515.0" width="216.1" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="1009.3" y="1534.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">vs GPUI +0.0%</text>
+<text x="590.7" y="1558.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">n=15 clean debug runs on 2026-12-20; median</text>
+<text x="590.7" y="1575.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">recomputed and matched from raw runs; ranges</text>
+<text x="590.7" y="1592.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">recorded.</text>
+<text x="590.7" y="1611.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">Ranges: open 7.1–18.8 ms · seq 82.3–158.6 ms ·</text>
+<text x="590.7" y="1628.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">seek p50 36.9–47.7 ms.</text>
+<rect x="1062.3" y="1125.0" width="466.7" height="530.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="1061.3" y="1120.0" width="466.7" height="530.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<text x="1085.3" y="1154.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="24.0" font-weight="700" fill="#3F37C9" text-anchor="start">Pure Blood</text>
+<text x="1504.0" y="1154.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="end">n=15 verified median</text>
+<line x1="1085.3" y1="1168.0" x2="1504.0" y2="1168.0" stroke="#E2DACC" stroke-width="1.2"/>
+<text x="1085.3" y="1191.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Open fixture</text>
+<text x="1504.0" y="1193.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">0.04 ms</text>
+<rect x="1085.3" y="1203.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="1203.0" width="8.0" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="1222.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -99.8% · vs Rune -99.7%</text>
+<text x="1085.3" y="1243.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">First batch</text>
+<text x="1504.0" y="1245.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">10.6 ms</text>
+<rect x="1085.3" y="1255.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="1255.0" width="319.3" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="1274.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#3F4B55" text-anchor="end">vs GPUI +9.2% · vs Rune -23.7%</text>
+<text x="1085.3" y="1295.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Sequential read</text>
+<text x="1504.0" y="1297.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">81.9 ms</text>
+<rect x="1085.3" y="1307.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="1307.0" width="276.0" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="1326.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -11.3% · vs Rune -34.1%</text>
+<text x="1085.3" y="1347.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Sequential throughput</text>
+<text x="1504.0" y="1349.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">12.22 M ev/s</text>
+<rect x="1085.3" y="1359.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="1359.0" width="418.7" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="1378.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI +12.8% · vs Rune +51.7%</text>
+<text x="1085.3" y="1399.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Seek first batch p50</text>
+<text x="1504.0" y="1401.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">9.5 ms</text>
+<rect x="1085.3" y="1411.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="1411.0" width="82.6" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="1430.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -80.3% · vs Rune -77.7%</text>
+<text x="1085.3" y="1451.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Seek first batch p95</text>
+<text x="1504.0" y="1453.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">10.4 ms</text>
+<rect x="1085.3" y="1463.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="1463.0" width="46.4" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="1482.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#0F5B3E" text-anchor="end">vs GPUI -88.9% · vs Rune -82.3%</text>
+<text x="1085.3" y="1503.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="500" fill="#3F4B55" text-anchor="start">Peak retained</text>
+<text x="1504.0" y="1505.0" font-family="Menlo, SFMono-Regular, monospace" font-size="23.0" font-weight="700" fill="#101820" text-anchor="end">3.94 MiB</text>
+<rect x="1085.3" y="1515.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="1085.3" y="1515.0" width="418.7" height="10.0" rx="5.0" fill="#3F37C9"/>
+<text x="1504.0" y="1534.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="600" fill="#9E2F20" text-anchor="end">vs GPUI +93.7% · vs Rune +93.7%</text>
+<text x="1085.3" y="1558.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">n=15 pure Blood runs; median recomputed and matched</text>
+<text x="1085.3" y="1575.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">from raw runs; dispersion recorded.</text>
+<text x="1085.3" y="1594.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">Ranges: open 0.0–0.5 ms · seq 52.8–94.0 ms ·</text>
+<text x="1085.3" y="1611.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">seek p50 6.0–9.6 ms.</text>
+<text x="72.0" y="1674.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">Replay values are benchmark-harness measurements, not release-app performance; dispersion is shown where raw runs exist; open_ms scopes differ across cohorts.</text>
+<rect x="72.0" y="1744.0" width="40.0" height="40.0" rx="10.0" fill="#101820"/>
+<text x="92.0" y="1771.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="21.0" font-weight="700" fill="#FFFFFF" text-anchor="middle">C</text>
+<text x="130.0" y="1766.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="29.0" font-weight="700" fill="#101820" text-anchor="start">Event preview pipeline — truth &amp; throughput</text>
+<text x="130.0" y="1789.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="400" fill="#3F4B55" text-anchor="start">Synthetic EVK4-shaped 1280x720 · 10 ms · 60 frames · 50,000 ev/frame · NOT live EVK4 · truth scope 12 events, perf scope 3M events</text>
+<rect x="1311.0" y="1746.0" width="217.0" height="29.5" rx="14.8" fill="#FBF0D7" stroke="#E6C98E" stroke-width="1.2"/>
+<text x="1325.0" y="1765.3" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#7A4F08" text-anchor="start">NOT LIVE EVK4 · SYNTHETIC</text>
+<rect x="73.0" y="1809.0" width="466.7" height="680.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="72.0" y="1804.0" width="466.7" height="680.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<rect x="96.0" y="1824.0" width="126.3" height="29.5" rx="14.8" fill="#F5D8CE" stroke="#9E3E28" stroke-width="1.2"/>
+<text x="110.0" y="1843.3" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#9E3E28" text-anchor="start">GPUI BASELINE</text>
+<text x="305.3" y="1946.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="46.0" font-weight="700" fill="#4A5560" text-anchor="middle">N/A</text>
+<text x="305.3" y="2000.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="23.0" font-weight="700" fill="#101820" text-anchor="middle">No GPUI event-preview harness</text>
+<text x="102.0" y="2048.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="17.0" font-weight="400" fill="#3F4B55" text-anchor="start">This cohort is measured on live desktop</text>
+<text x="102.0" y="2072.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="17.0" font-weight="400" fill="#3F4B55" text-anchor="start">launch and the frozen replay fixture only.</text>
+<text x="102.0" y="2096.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="17.0" font-weight="400" fill="#3F4B55" text-anchor="start">No event-preview benchmark exists for</text>
+<text x="102.0" y="2120.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="17.0" font-weight="400" fill="#3F4B55" text-anchor="start">GPUI, so no event-render number is</text>
+<text x="102.0" y="2144.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="17.0" font-weight="400" fill="#3F4B55" text-anchor="start">inferred, estimated or fabricated.</text>
+<text x="96.0" y="2428.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#7A4F08" text-anchor="start">NOT MEASURED · NO EVENT-PREVIEW HARNESS</text>
+<text x="96.0" y="2454.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Synthetic/replay evidence never qualifies live EVK4.</text>
+<rect x="567.7" y="1809.0" width="466.7" height="680.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="566.7" y="1804.0" width="466.7" height="680.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<rect x="590.7" y="1824.0" width="171.6" height="29.5" rx="14.8" fill="#CFE8E2" stroke="#0B5F58" stroke-width="1.2"/>
+<text x="604.7" y="1843.3" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0B5F58" text-anchor="start">RUNE NATIVE PREVIEW</text>
+<text x="590.7" y="1886.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="24.0" font-weight="700" fill="#101820" text-anchor="start">Accumulator + simulated queue</text>
+<text x="590.7" y="1912.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.0" font-weight="400" fill="#3F4B55" text-anchor="start">Synthetic 1280x720 · 10 ms window · 60 frames</text>
+<text x="590.7" y="1931.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.0" font-weight="400" fill="#3F4B55" text-anchor="start">· 50,000 ev/frame · 3,000,000 events</text>
+<text x="590.7" y="1956.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.0" font-weight="600" fill="#101820" text-anchor="start">Truth scope: 12-event fixture — 0 coordinate,</text>
+<text x="590.7" y="1975.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.0" font-weight="600" fill="#101820" text-anchor="start">0 polarity, 0 CPU/Metal pixel, 0 palette</text>
+<text x="590.7" y="1994.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.0" font-weight="600" fill="#101820" text-anchor="start">mismatches</text>
+<text x="590.7" y="2039.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#9E3E28" text-anchor="start">CPU histogram · average</text>
+<text x="1009.3" y="2039.0" font-family="Menlo, SFMono-Regular, monospace" font-size="17.0" font-weight="700" fill="#101820" text-anchor="end">1.42 M ev/s</text>
+<rect x="590.7" y="2047.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="2047.0" width="121.9" height="10.0" rx="5.0" fill="#9E3E28"/>
+<text x="590.7" y="2085.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#0B5F58" text-anchor="start">Metal histogram · average</text>
+<text x="1009.3" y="2085.0" font-family="Menlo, SFMono-Regular, monospace" font-size="17.0" font-weight="700" fill="#101820" text-anchor="end">4.89 M ev/s · 3.43x</text>
+<rect x="590.7" y="2093.0" width="418.7" height="10.0" rx="5.0" fill="#E2DACC"/>
+<rect x="590.7" y="2093.0" width="418.7" height="10.0" rx="5.0" fill="#0B5F58"/>
+<text x="590.7" y="2131.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">CPU frame p50 / p95</text>
+<text x="1009.3" y="2131.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">40.80 / 43.79 ms</text>
+<text x="590.7" y="2163.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Metal frame p50 / p95</text>
+<text x="1009.3" y="2163.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">10.92 / 11.55 ms</text>
+<text x="590.7" y="2195.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Prepare p50 / p95</text>
+<text x="1009.3" y="2195.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">4.67 / 5.68 ms</text>
+<text x="590.7" y="2227.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Frames accepted / rejected</text>
+<text x="1009.3" y="2227.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">60 / 0</text>
+<text x="590.7" y="2259.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Positive / negative pixels</text>
+<text x="1009.3" y="2259.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">14,940 / 14,939</text>
+<text x="590.7" y="2291.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Truth mismatches (xy/pol/pal/px)</text>
+<text x="1009.3" y="2291.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">0 / 0 / 0 / 0</text>
+<text x="590.7" y="2327.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">Wall-clock accumulator+queue only; 3M events</text>
+<text x="590.7" y="2344.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">pre-generated outside timing; no</text>
+<text x="590.7" y="2361.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">upload/UI/present.</text>
+<text x="590.7" y="2382.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#3F4B55" text-anchor="start">Measured on Rune pin 080b6271 (historical hybrid</text>
+<text x="590.7" y="2399.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#3F4B55" text-anchor="start">pin, not 8d5f857).</text>
+<text x="590.7" y="2422.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="700" fill="#7A4F08" text-anchor="start">Synthetic fixture only — not live EVK4.</text>
+<rect x="1062.3" y="1809.0" width="466.7" height="680.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="1061.3" y="1804.0" width="466.7" height="680.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<rect x="1085.3" y="1824.0" width="186.8" height="29.5" rx="14.8" fill="#E3E1FB" stroke="#C7C3EE" stroke-width="1.2"/>
+<text x="1099.3" y="1843.3" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#3F37C9" text-anchor="start">COHORT 3 · PURE BLOOD</text>
+<text x="1085.3" y="1886.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="22.0" font-weight="700" fill="#101820" text-anchor="start">CPU histogram · end-to-end UI loop</text>
+<text x="1085.3" y="1908.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">Synthetic 1280x720 · 10 ms · 60 frames · 50,000</text>
+<text x="1085.3" y="1926.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">ev/frame · 3,000,000 events</text>
+<rect x="1085.3" y="1952.0" width="418.7" height="68.0" rx="12.0" fill="#E3E1FB" stroke="#C7C3EE" stroke-width="1.0"/>
+<text x="1101.3" y="1976.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="700" fill="#3F37C9" text-anchor="start">MEASURED END-TO-END UI LOOP</text>
+<text x="1101.3" y="2006.0" font-family="Menlo, SFMono-Regular, monospace" font-size="26.0" font-weight="700" fill="#101820" text-anchor="start">0.54 M ev/s</text>
+<text x="1488.0" y="1988.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="500" fill="#3F4B55" text-anchor="end">measured wall clock</text>
+<text x="1488.0" y="2008.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="500" fill="#3F4B55" text-anchor="end">3M events / 60 frames</text>
+<text x="1085.3" y="2036.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#4A5560" text-anchor="start">Derived backend-p50 estimate: 0.61 M ev/s</text>
+<text x="1085.3" y="2053.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#4A5560" text-anchor="start">(derived, not measured throughput)</text>
+<text x="1085.3" y="2084.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Backend step p50 / p95</text>
+<text x="1504.0" y="2084.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">81.82 / 94.49 ms</text>
+<text x="1085.3" y="2113.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Texture upload p50 / p95</text>
+<text x="1504.0" y="2113.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">2.80 / 3.19 ms</text>
+<text x="1085.3" y="2142.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">UI step p50 / p95</text>
+<text x="1504.0" y="2142.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">1.01 / 1.10 ms</text>
+<text x="1085.3" y="2171.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Present p50 / p95</text>
+<text x="1504.0" y="2171.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">6.96 / 8.51 ms</text>
+<text x="1085.3" y="2200.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Total frame p50 / p95</text>
+<text x="1504.0" y="2200.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">93.43 / 106.53 ms</text>
+<text x="1085.3" y="2229.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Backend events / frames</text>
+<text x="1504.0" y="2229.0" font-family="Menlo, SFMono-Regular, monospace" font-size="15.0" font-weight="700" fill="#101820" text-anchor="end">3,000,000 / 60</text>
+<rect x="1085.3" y="2262.0" width="115.4" height="29.0" rx="14.5" fill="#DFF0E7" stroke="#0F5B3E" stroke-width="1.2"/>
+<text x="1099.3" y="2280.9" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="700" fill="#0F5B3E" text-anchor="start">CPU truth OK</text>
+<rect x="1208.7" y="2262.0" width="144.5" height="29.0" rx="14.5" fill="#DFF0E7" stroke="#0F5B3E" stroke-width="1.2"/>
+<text x="1222.7" y="2280.9" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="700" fill="#0F5B3E" text-anchor="start">UI + readback OK</text>
+<rect x="1361.2" y="2262.0" width="115.4" height="29.0" rx="14.5" fill="#DFF0E7" stroke="#0F5B3E" stroke-width="1.2"/>
+<text x="1375.2" y="2280.9" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="700" fill="#0F5B3E" text-anchor="start">0 mismatches</text>
+<text x="1085.3" y="2298.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#101820" text-anchor="start">Truth scope: 12-event sparse fixture (3+/3-</text>
+<text x="1085.3" y="2315.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#101820" text-anchor="start">pixels) · 921,600 pixels read back · 0</text>
+<text x="1085.3" y="2332.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#101820" text-anchor="start">mismatches · screenshot: yes</text>
+<text x="1085.3" y="2357.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">Generation/allocation timed inside backend step;</text>
+<text x="1085.3" y="2374.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#3F4B55" text-anchor="start">upload/UI/present end-to-end.</text>
+<text x="1085.3" y="2395.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#3F37C9" text-anchor="start">Pure Blood CPU histogram; no Rust/FFI/Metal</text>
+<text x="1085.3" y="2412.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#3F37C9" text-anchor="start">backend.</text>
+<text x="1085.3" y="2464.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#7A4F08" text-anchor="start">Synthetic fixture only — not live EVK4.</text>
+<text x="72.0" y="2508.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">Truth checks use the 12-event sparse fixture and 921,600-pixel readback; the 3M-event run measures throughput only. Derived backend-p50 rate is labeled and</text>
+<text x="72.0" y="2526.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="start">never mixed with measured throughput; Rune accumulator+queue and pure Blood end-to-end UI loop stage scopes differ.</text>
+<rect x="72.0" y="2580.0" width="40.0" height="40.0" rx="10.0" fill="#101820"/>
+<text x="92.0" y="2607.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="21.0" font-weight="700" fill="#FFFFFF" text-anchor="middle">D</text>
+<text x="130.0" y="2602.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="29.0" font-weight="700" fill="#101820" text-anchor="start">Audit findings &amp; caveats</text>
+<text x="130.0" y="2625.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="16.0" font-weight="400" fill="#3F4B55" text-anchor="start">Typed validation: schema, equal workloads, truth flags, hashes, raw-run medians, cohort labels; full findings in report JSON.</text>
+<rect x="1371.5" y="2582.0" width="156.5" height="29.5" rx="14.8" fill="#FBF0D7" stroke="#E6C98E" stroke-width="1.2"/>
+<text x="1385.5" y="2601.3" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#7A4F08" text-anchor="start">PASS WITH CAVEATS</text>
+<rect x="73.0" y="2645.0" width="1456.0" height="590.0" rx="18.0" fill="#E7E0D4"/>
+<rect x="72.0" y="2640.0" width="1456.0" height="590.0" rx="18.0" fill="#FFFDF8" stroke="#D8D0C2" stroke-width="1.2"/>
+<text x="96.0" y="2674.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- GPUI replay baseline is one frozen debug-profile run from 2026-12-19</text>
+<text x="96.0" y="2694.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">(n=1), not a median; no dispersion is available.</text>
+<text x="96.0" y="2719.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Pure Blood replay raw fixture field is false although source bytes,</text>
+<text x="96.0" y="2739.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">event/trigger counts, batches and seeks match the shared synthetic</text>
+<text x="96.0" y="2759.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">replay fixture; fixture identity comes from manifest and workload match.</text>
+<text x="96.0" y="2784.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Replay open_ms scope differs: GPUI/Rune include chunk decode</text>
+<text x="96.0" y="2804.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">(open_chunks_decoded=3, 1,482,137 decompressed bytes); pure Blood</text>
+<text x="96.0" y="2824.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">replay.blood excludes chunk decode (open_chunks_decoded=0,</text>
+<text x="96.0" y="2844.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">open_bytes_decompressed=0) and reports index_wait_ms separately, so</text>
+<text x="96.0" y="2864.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">open_ms is not like-for-like.</text>
+<text x="96.0" y="2889.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Live window bounds differ: GPUI 990x750, Rune before Blood 990x720,</text>
+<text x="96.0" y="2909.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">pure Blood 990x720; launch/CPU/RSS are not viewport-matched.</text>
+<text x="96.0" y="2934.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Live campaigns span 2026-12-20 (GPUI, Rune) and 2026-12-23 (pure</text>
+<text x="96.0" y="2954.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Blood); pure Blood launch range 244.2-1902.6 ms; samples are not paired.</text>
+<text x="96.0" y="2979.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- All three cohorts are Nix packaged bundles with embedded Rerun.app;</text>
+<text x="96.0" y="2999.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">GPUI/Rune bundles carry 4 helper binaries each while the pure Blood</text>
+<text x="96.0" y="3019.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">bundle has 1 main executable and 0 helper binaries; bundle sizes are not</text>
+<text x="96.0" y="3039.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">directly comparable across native toolchains.</text>
+<text x="96.0" y="3064.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- No GPUI event-preview harness exists; GPUI has no event-render cell</text>
+<text x="96.0" y="3084.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">and no value is inferred or fabricated.</text>
+<text x="812.0" y="2674.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Rune native event-preview evidence was measured on Rune pin 080b6271</text>
+<text x="812.0" y="2694.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">(the historical hybrid cohort 3 pin) rather than cohort 2 pin 8d5f857.</text>
+<text x="812.0" y="2719.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Event-preview harness scopes differ: Rune pre-generates 3M events</text>
+<text x="812.0" y="2739.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">outside timing and measures accumulator plus simulated queue with no</text>
+<text x="812.0" y="2759.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">upload/UI/present; pure Blood measures the end-to-end UI loop with</text>
+<text x="812.0" y="2779.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">50k-event generation/allocation inside the timed backend step and a</text>
+<text x="812.0" y="2799.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">Blood CPU histogram accumulator.</text>
+<text x="812.0" y="2824.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Measured throughput is not mixed with derived rate: Rune CPU/Metal</text>
+<text x="812.0" y="2844.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">averages are 1.42/4.89 M ev/s (accumulator+queue wall clock), pure Blood</text>
+<text x="812.0" y="2864.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">CPU histogram measured UI loop is 0.54 M ev/s, and the pure Blood</text>
+<text x="812.0" y="2884.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">derived backend-p50 estimate 0.61 M ev/s is labeled derived and not</text>
+<text x="812.0" y="2904.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">presented as measured throughput.</text>
+<text x="812.0" y="2929.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Synthetic EVK4-shaped 1280x720 event-render fixture and replay MCAP</text>
+<text x="812.0" y="2949.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">are not live EVK4 hardware; live EVK4 acceptance remains gated until</text>
+<text x="812.0" y="2969.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">2026-01-05.</text>
+<text x="812.0" y="2994.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Replay measurements are replay-benchmark harness measurements, not</text>
+<text x="812.0" y="3014.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">release-app performance; GPUI baseline is frozen n=1.</text>
+<text x="812.0" y="3039.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Only live JSON files embed measurement timestamps and GPUI frozen</text>
+<text x="812.0" y="3059.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">replay provenance embeds 2026-12-19; replay raw/median, event-render and</text>
+<text x="812.0" y="3079.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">bundle JSON have no embedded timestamp and file mtimes are not used;</text>
+<text x="812.0" y="3099.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">manifest captured_at records collection dates.</text>
+<text x="812.0" y="3124.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">- Launch-to-first-window measures the first on-screen CGWindow proxy,</text>
+<text x="812.0" y="3144.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">not first painted pixels; 2 s settle and 4 s CPU window precede</text>
+<text x="812.0" y="3164.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="500" fill="#3F4B55" text-anchor="start">sampling.</text>
+<line x1="72.0" y1="3250.0" x2="1528.0" y2="3250.0" stroke="#D8D0C2" stroke-width="1.2"/>
+<text x="72.0" y="3272.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="19.0" font-weight="700" fill="#101820" text-anchor="start">Method · provenance · gates</text>
+<text x="1528.0" y="3272.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#3F4B55" text-anchor="end">Host: macOS 27.4 (26D5036g) arm64 · Apple M3 Pro · generated 2026-12-23</text>
+<text x="72.0" y="3300.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">Method — Live: measure_launch harness, 5 independent trials per cohort (isolated HOME; not paired, blocked or sandboxed; not EVK4 hardware), 2 s settle + 4 s</text>
+<text x="72.0" y="3322.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">CPU window, medians with min/max/range. Window bounds: GPUI 990x750, Rune before Blood 990x720, pure Blood 990x720 (not viewport-matched). Replay: shared</text>
+<text x="72.0" y="3344.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">synthetic 1,000,000-event MCAP fixture (2,018,471 B, SHA-256 8f3de3f6…13da16fc, 10 triggers, 64 seeks); GPUI frozen single debug run (n=1, 2026-12-19); Rune</text>
+<text x="72.0" y="3366.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">median of 15 clean debug runs verified from raw runs with ranges; pure Blood median of 15 runs verified from raw runs with ranges. Event preview: synthetic</text>
+<text x="72.0" y="3388.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">EVK4-shaped 1280x720 10 ms fixture (NOT live EVK4); 60 frames x 50,000 events = 3,000,000 events; truth checks use 12-event sparse fixture and 921,600-pixel</text>
+<text x="72.0" y="3410.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">readback, distinct from 3M throughput scope; Rune pin 080b6271 accumulator+queue averages with pre-generated events; pure Blood CPU histogram end-to-end UI loop</text>
+<text x="72.0" y="3432.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">measured 0.54 M ev/s with derived backend-p50 estimate 0.61 M ev/s kept separate; legacy hybrid evidence archived and not used. App version 0.1.0 is distinct</text>
+<text x="72.0" y="3454.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="400" fill="#3F4B55" text-anchor="start">from Blood toolchain v0.0.19 (ui package lock 0.1.0 at tag v0.0.19).</text>
+<text x="72.0" y="3484.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#4A5560" text-anchor="start">Evidence: benchmarks/evidence/manifest.json · live-gpui.json · live-rune.json · live-blood.json · replay-gpui-frozen.json · replay-rune-clean-1..15.json ·</text>
+<text x="72.0" y="3505.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#4A5560" text-anchor="start">replay-rune-median.json · replay-blood-run-1..15.json · replay-blood-median.json · event-render-rune.json · event-render-blood.json · artifact-sizes.json</text>
+<text x="72.0" y="3526.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#4A5560" text-anchor="start">· bundle-blood.json. Synthetic/replay benchmarks never qualify live EVK4 acceptance, which remains gated until 2026-01-05. Full SHA-256 hashes, commands,</text>
+<text x="72.0" y="3547.0" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif" font-size="14.0" font-weight="500" fill="#4A5560" text-anchor="start">timestamps and dispersion are in report JSON and manifest.</text>
+</svg>
