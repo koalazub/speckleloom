@@ -10,12 +10,18 @@ final class UsbNotificationContext: Sendable {
 
     private let event: UsbWatcherEvent
     private let callback: @convention(c) (Int32) -> Void
+    private let hotplugPipe: UsbHotplugPipe?
     private let lifecycle = Mutex<Lifecycle>(.active)
     private let deliveryPending = Mutex<Bool>(false)
 
-    init(event: UsbWatcherEvent, callback: @escaping @convention(c) (Int32) -> Void) {
+    init(
+        event: UsbWatcherEvent,
+        callback: @escaping @convention(c) (Int32) -> Void,
+        hotplugPipe: UsbHotplugPipe? = nil
+    ) {
         self.event = event
         self.callback = callback
+        self.hotplugPipe = hotplugPipe
     }
 
     func stop() {
@@ -24,12 +30,18 @@ final class UsbNotificationContext: Sendable {
 
     func receive(_ iterator: io_iterator_t) {
         _ = drainUsbNotificationIterator(iterator)
+        if isActive {
+            hotplugPipe?.signal()
+        }
         deliver()
     }
 
     func announceExistingDevices(count: Int) {
         guard count > 0 else {
             return
+        }
+        if isActive {
+            hotplugPipe?.signal()
         }
         deliver()
     }

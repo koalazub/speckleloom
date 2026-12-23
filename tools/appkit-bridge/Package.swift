@@ -12,7 +12,10 @@ let package = Package(
         .target(
             name: "PropheseeAppKitBridge",
             dependencies: ["PropheseeAppKitContract"],
-            linkerSettings: [.linkedFramework("IOKit")]
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("IOKit")
+            ]
         ),
         .testTarget(
             name: "PropheseeAppKitBridgeTests",

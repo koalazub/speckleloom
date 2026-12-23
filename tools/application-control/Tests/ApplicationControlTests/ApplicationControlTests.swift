@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 
@@ -47,12 +48,51 @@ func missingRegistrationIsAnExplicitFailure() throws {
 }
 
 @Test
+func processLivenessClassificationHandlesEpermAndEsrch() {
+    #expect(ProcessExitPolicy.classify(killResult: 0, errorCode: 0) == .running)
+    #expect(ProcessExitPolicy.classify(killResult: -1, errorCode: ESRCH) == .exited)
+    #expect(ProcessExitPolicy.classify(killResult: -1, errorCode: EPERM) == .permissionDenied)
+    #expect(ProcessExitPolicy.classify(killResult: -1, errorCode: EINVAL) == .inspectionFailed(code: EINVAL))
+}
+
+@Test
+func timeoutCalculationIsBoundedAndRejectsNonPositiveValues() throws {
+    #expect(throws: ApplicationControlError.invalidTimeout) {
+        try ProcessExitPolicy.timeoutNanoseconds(0)
+    }
+    #expect(throws: ApplicationControlError.invalidTimeout) {
+        try ProcessExitPolicy.timeoutNanoseconds(-1)
+    }
+    #expect(throws: ApplicationControlError.invalidTimeout) {
+        try ProcessExitPolicy.timeoutNanoseconds(.nan)
+    }
+    #expect(throws: ApplicationControlError.invalidTimeout) {
+        try ProcessExitPolicy.timeoutNanoseconds(.infinity)
+    }
+    let millisecond = try ProcessExitPolicy.timeoutNanoseconds(0.001)
+    #expect(millisecond == 1_000_000)
+    let tiny = try ProcessExitPolicy.timeoutNanoseconds(1e-12)
+    #expect(tiny == 1)
+    let huge = try ProcessExitPolicy.timeoutNanoseconds(1e300)
+    #expect(huge == UInt64.max)
+    #expect(ProcessExitPolicy.deadline(nowNanoseconds: UInt64.max, timeoutNanoseconds: 1) == UInt64.max)
+    #expect(ProcessExitPolicy.deadline(nowNanoseconds: 10, timeoutNanoseconds: 20) == 30)
+}
+
+@Test
 func waitForProcessExitsReturnsImmediatelyForExitedPid() throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
     try process.run()
     process.waitUntilExit()
-    #expect(ApplicationWorkspace.waitForProcessExits(pids: [process.processIdentifier]) == 1)
+    let count = try ApplicationWorkspace.waitForProcessExits(pids: [process.processIdentifier])
+    #expect(count == 1)
+}
+
+@Test
+func waitForProcessExitsReturnsZeroForEmptyInput() throws {
+    let count = try ApplicationWorkspace.waitForProcessExits(pids: [])
+    #expect(count == 0)
 }
 
 @Test
@@ -63,13 +103,42 @@ func waitForProcessExitsBlocksUntilLivePidExits() throws {
     try process.run()
     let pid = process.processIdentifier
     DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
-        process.terminate()
+        _ = Darwin.kill(pid, SIGTERM)
     }
-    #expect(ApplicationWorkspace.waitForProcessExits(pids: [pid]) == 1)
+    let count = try ApplicationWorkspace.waitForProcessExits(pids: [pid])
+    process.waitUntilExit()
+    #expect(count == 1)
+}
+
+@Test
+func waitForProcessExitsTimesOutWithTypedError() throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    process.arguments = ["30"]
+    try process.run()
+    let pid = process.processIdentifier
+    #expect(throws: ApplicationControlError.processWaitTimedOut(pids: [pid])) {
+        try ApplicationWorkspace.waitForProcessExits(pids: [pid], timeoutSeconds: 0.05)
+    }
+    process.terminate()
+    process.waitUntilExit()
+}
+
+@Test
+func waitForProcessExitsRejectsInvalidPid() {
+    #expect(throws: ApplicationControlError.invalidProcessIdentifier(0)) {
+        try ApplicationWorkspace.waitForProcessExits(pids: [0])
+    }
+    #expect(throws: ApplicationControlError.invalidTimeout) {
+        try ApplicationWorkspace.waitForProcessExits(pids: [1], timeoutSeconds: 0)
+    }
 }
 
 @Test @MainActor
 func terminatingAbsentApplicationReturnsZeroImmediately() throws {
     let identifier = try BundleIdentifier(validating: "invalid." + UUID().uuidString)
     #expect(try ApplicationWorkspace.terminateRunningApplications(identifier: identifier, timeoutSeconds: 0.2) == 0)
+    #expect(throws: ApplicationControlError.invalidTimeout) {
+        try ApplicationWorkspace.terminateRunningApplications(identifier: identifier, timeoutSeconds: 0)
+    }
 }

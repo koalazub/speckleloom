@@ -2,7 +2,7 @@ import Foundation
 import IOKit
 import PropheseeAppKitContract
 
-enum UsbWatcherEvent: Equatable {
+enum UsbWatcherEvent: Equatable, Sendable {
     case attached
     case detached
 
@@ -16,9 +16,15 @@ enum UsbWatcherEvent: Equatable {
     }
 }
 
-enum UsbWatcherInstallationError: Error, Equatable {
+enum UsbDeviceClass: String, CaseIterable, Sendable {
+    case host = "IOUSBHostDevice"
+    case legacy = "IOUSBDevice"
+}
+
+enum UsbWatcherInstallationError: Error, Equatable, Sendable {
     case notificationPort
     case notification
+    case hotplugPipe
 }
 
 struct UsbWatcherCallbacks: Sendable {
@@ -32,49 +38,63 @@ final class UsbWatcher {
         case stopped
     }
 
-    private static let deviceClassNames = ["IOUSBHostDevice", "IOUSBDevice"]
     private static let attachNotification = kIOFirstMatchNotification
     private static let detachNotification = kIOTerminatedNotification
 
     private let notificationPort: IONotificationPortRef
     private let queue: DispatchQueue
     private let contexts: [UsbNotificationContext]
+    private let hotplugPipe: UsbHotplugPipe
     private var lifecycle: Lifecycle = .running
-    private var attachIterator: io_iterator_t = 0
-    private var detachIterator: io_iterator_t = 0
+    private var attachIterators: [io_iterator_t] = []
+    private var detachIterators: [io_iterator_t] = []
 
     init(callbacks: UsbWatcherCallbacks) throws(UsbWatcherInstallationError) {
+        let pipe: UsbHotplugPipe
+        do {
+            pipe = try UsbHotplugPipe()
+        } catch {
+            throw UsbWatcherInstallationError.hotplugPipe
+        }
         guard let port = IONotificationPortCreate(kIOMainPortDefault) else {
+            pipe.close()
             throw UsbWatcherInstallationError.notificationPort
         }
         notificationPort = port
+        hotplugPipe = pipe
         queue = DispatchQueue(
             label: "dev.prophesee.capture.usb-notifications",
             qos: .utility
         )
-        let attachContext = UsbNotificationContext(event: .attached, callback: callbacks.event)
-        let detachContext = UsbNotificationContext(event: .detached, callback: callbacks.event)
+        let attachContext = UsbNotificationContext(
+            event: .attached,
+            callback: callbacks.event,
+            hotplugPipe: pipe
+        )
+        let detachContext = UsbNotificationContext(
+            event: .detached,
+            callback: callbacks.event,
+            hotplugPipe: pipe
+        )
         contexts = [attachContext, detachContext]
         IONotificationPortSetDispatchQueue(port, queue)
-        guard install(
+        guard let attachedExisting = installNotifications(
             notification: Self.attachNotification,
             context: attachContext,
-            iterator: &attachIterator
+            iterators: &attachIterators
         ) else {
             transitionToStopped()
             throw UsbWatcherInstallationError.notification
         }
-        let existingAttached = drainUsbNotificationIterator(attachIterator)
-        guard install(
+        guard installNotifications(
             notification: Self.detachNotification,
             context: detachContext,
-            iterator: &detachIterator
-        ) else {
+            iterators: &detachIterators
+        ) != nil else {
             transitionToStopped()
             throw UsbWatcherInstallationError.notification
         }
-        _ = drainUsbNotificationIterator(detachIterator)
-        attachContext.announceExistingDevices(count: existingAttached)
+        attachContext.announceExistingDevices(count: attachedExisting)
     }
 
     isolated deinit {
@@ -85,6 +105,24 @@ final class UsbWatcher {
         transitionToStopped()
     }
 
+    func hotplugDescriptor() -> (status: UsbHotplugStatus, descriptor: Int32?) {
+        switch hotplugPipe.descriptor() {
+        case .success(let descriptor):
+            return (.ok, descriptor)
+        case .failure:
+            return (.pipeFailure, nil)
+        }
+    }
+
+    func drainHotplug() -> (status: UsbHotplugStatus, drained: UInt32) {
+        switch hotplugPipe.drain() {
+        case .success(let drained):
+            return (.ok, drained)
+        case .failure:
+            return (.pipeFailure, 0)
+        }
+    }
+
     private func transitionToStopped() {
         guard lifecycle == .running else {
             return
@@ -93,44 +131,48 @@ final class UsbWatcher {
         contexts.forEach { $0.stop() }
         IONotificationPortSetDispatchQueue(notificationPort, nil)
         queue.sync {}
-        if attachIterator != 0 {
-            _ = IOObjectRelease(attachIterator)
-            attachIterator = 0
-        }
-        if detachIterator != 0 {
-            _ = IOObjectRelease(detachIterator)
-            detachIterator = 0
-        }
+        releaseIterators(&attachIterators)
+        releaseIterators(&detachIterators)
+        hotplugPipe.close()
         IONotificationPortDestroy(notificationPort)
     }
 
-    private func install(
+    private func releaseIterators(_ iterators: inout [io_iterator_t]) {
+        for iterator in iterators where iterator != 0 {
+            _ = IOObjectRelease(iterator)
+        }
+        iterators.removeAll()
+    }
+
+    private func installNotifications(
         notification: String,
         context: UsbNotificationContext,
-        iterator: inout io_iterator_t
-    ) -> Bool {
+        iterators: inout [io_iterator_t]
+    ) -> Int? {
         let refcon = Unmanaged.passUnretained(context).toOpaque()
-        for className in Self.deviceClassNames {
-            guard let matching = IOServiceMatching(className) else {
-                continue
+        var existingCount = 0
+        for deviceClass in UsbDeviceClass.allCases {
+            guard let matching = IOServiceMatching(deviceClass.rawValue) else {
+                return nil
             }
-            var candidate: io_iterator_t = 0
+            var iterator: io_iterator_t = 0
             let result = IOServiceAddMatchingNotification(
                 notificationPort,
                 notification,
                 matching,
                 usbNotificationCallback,
                 refcon,
-                &candidate
+                &iterator
             )
-            if result == KERN_SUCCESS {
-                iterator = candidate
-                return true
+            guard result == KERN_SUCCESS, iterator != 0 else {
+                if iterator != 0 {
+                    _ = IOObjectRelease(iterator)
+                }
+                return nil
             }
-            if candidate != 0 {
-                _ = IOObjectRelease(candidate)
-            }
+            iterators.append(iterator)
+            existingCount += drainUsbNotificationIterator(iterator)
         }
-        return false
+        return existingCount
     }
 }

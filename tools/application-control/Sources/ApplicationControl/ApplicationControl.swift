@@ -13,7 +13,7 @@ struct ApplicationControl {
             case .quit(let identifier):
                 print(try ApplicationWorkspace.terminateRunningApplications(identifier: identifier))
             case .waitExit(let pids):
-                print(ApplicationWorkspace.waitForProcessExits(pids: pids))
+                print(try ApplicationWorkspace.waitForProcessExits(pids: pids))
             }
         } catch {
             FileHandle.standardError.write(Data("application-control: \(error)\n".utf8))
