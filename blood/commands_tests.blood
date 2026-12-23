@@ -1,0 +1,964 @@
+namespace prophesee_capture.commands
+
+priv fn commands_test_id_snapshot(commands: Vec<CommandId>) -> str {
+    let out = ""
+    let first = true
+    for command in commands {
+        if !first {
+            out.push(",")
+        }
+        out.push(command.key_name())
+        first = false
+    }
+    out
+}
+
+priv fn commands_test_reason_snapshot(reason: DisabledReason) -> str {
+    match reason {
+        DisabledReason.MissingHardware(capability) => "missing_hardware:${capability.label()}"
+        DisabledReason.HardwareUnknown(capability) => "hardware_unknown:${capability.label()}"
+        DisabledReason.RecordingAlreadyActive => "recording_already_active"
+        DisabledReason.RecordingNotActive => "recording_not_active"
+        DisabledReason.RecordingAlreadyStopping => "recording_already_stopping"
+        DisabledReason.PreviewUnavailable => "preview_unavailable"
+        DisabledReason.PreviewNotRunning => "preview_not_running"
+        DisabledReason.PreviewAlreadyPaused => "preview_already_paused"
+        DisabledReason.PreviewAlreadyRunning => "preview_already_running"
+        DisabledReason.ReplayUnavailable => "replay_unavailable"
+        DisabledReason.ReplayEmpty => "replay_empty"
+        DisabledReason.SupervisorUnavailable => "supervisor_unavailable"
+        DisabledReason.SafetyFaulted => "safety_faulted"
+    }
+}
+
+priv fn commands_test_availability_snapshot(availability: CommandAvailability) -> str {
+    match availability {
+        CommandAvailability.Enabled => "enabled"
+        CommandAvailability.Disabled(reason) => "disabled:${commands_test_reason_snapshot(reason)}"
+    }
+}
+
+priv fn commands_test_shortcut_error_snapshot(error: prophesee_capture.ShortcutError) -> str {
+    match error {
+        prophesee_capture.ShortcutError.EmptyBinding => "empty"
+        prophesee_capture.ShortcutError.InvalidKeystroke { binding } => "invalid_keystroke:${binding}"
+        prophesee_capture.ShortcutError.ModifierOnly => "modifier_only"
+        prophesee_capture.ShortcutError.UnsupportedKey { key } => "unsupported_key:${key}"
+        prophesee_capture.ShortcutError.ActionMissingBinding { action } => "action_missing_binding:${action.config_key()}"
+        prophesee_capture.ShortcutError.DuplicateBinding { binding } => "duplicate_binding:${binding}"
+        prophesee_capture.ShortcutError.ConfigurationInvalid => "configuration_invalid"
+    }
+}
+
+priv fn commands_test_error_snapshot(error: ShortcutBindingError) -> str {
+    match error {
+        ShortcutBindingError.Settings { source } => "settings:${commands_test_shortcut_error_snapshot(source)}"
+        ShortcutBindingError.InvalidKey { key } => "invalid_key:${key}"
+        ShortcutBindingError.UnsupportedUiKey { key } => "unsupported_ui_key:${key}"
+        ShortcutBindingError.MissingBinding { action } => "missing_binding:${action.config_key()}"
+        ShortcutBindingError.Conflict { binding, existing, incoming } => "conflict:${binding}:${existing.config_key()}:${incoming.config_key()}"
+    }
+}
+
+priv fn commands_test_binding_error_snapshot(value: str) -> str {
+    try {
+        let _ = parse_shortcut_binding(value)?
+        "none"
+    } catch {
+        error => commands_test_error_snapshot(error)
+    }
+}
+
+priv fn commands_test_set_binding_error(config: ShortcutConfiguration, action: ShortcutAction, bindings: Vec<str>) -> Option<ShortcutBindingError> {
+    let candidate = config.clone()
+    try {
+        candidate.set_binding(action, bindings)?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+}
+
+priv fn commands_test_focus_name(mode: FocusViewMode) -> str {
+    match mode {
+        FocusViewMode.Standard => "standard"
+        FocusViewMode.Focus => "focus"
+    }
+}
+
+priv fn commands_test_outcome_kind(outcome: CommandOutcome) -> str {
+    match outcome {
+        CommandOutcome.Noop => "noop"
+        CommandOutcome.PaletteOpened => "palette_opened"
+        CommandOutcome.PaletteClosed => "palette_closed"
+        CommandOutcome.PaletteQueryUpdated { result_count } => "palette_query_updated:${result_count}"
+        CommandOutcome.PaletteQueryRejected { reason } => "palette_query_rejected:${reason.key_name()}"
+        CommandOutcome.SelectionMoved { selected, scroll_top, result_count } => "selection_moved:${selected}:${scroll_top}:${result_count}"
+        CommandOutcome.NoMatches => "no_matches"
+        CommandOutcome.ShortcutMenuOpened => "shortcut_menu_opened"
+        CommandOutcome.ShortcutMenuClosed => "shortcut_menu_closed"
+        CommandOutcome.FocusEntered { source } => "focus_entered:${source.key_name()}"
+        CommandOutcome.FocusExited { source } => "focus_exited:${source.key_name()}"
+        CommandOutcome.FocusTransitionRejected { transition, current } => "focus_rejected:${transition.key_name()}:${commands_test_focus_name(current)}"
+        CommandOutcome.CommandDisabled { command, reason } => "command_disabled:${command.key_name()}:${commands_test_reason_snapshot(reason)}"
+        CommandOutcome.CommandDispatched { command, .. } => "command_dispatched:${command.key_name()}"
+        CommandOutcome.ShortcutRejected { error } => "shortcut_rejected:${commands_test_error_snapshot(error)}"
+        CommandOutcome.SafetyDisarmRequested { generation, source } => "safety_disarm_requested:${generation}:${source.key_name()}"
+        CommandOutcome.SafetyDisarmConfirmed { generation } => "safety_disarm_confirmed:${generation}"
+        CommandOutcome.SafetyDisarmFailed { generation } => "safety_disarm_failed:${generation}"
+        CommandOutcome.SafetyCompletionRejected { generation } => "safety_completion_rejected:${generation}"
+        CommandOutcome.SafetyLinkLost { previous, current } => "safety_link_lost:${previous.name()}:${current.name()}"
+    }
+}
+
+priv fn commands_test_focus_snapshot(state: CommandsState) -> str {
+    "mode=${commands_test_focus_name(state.focus)};safety=${state.safety.name()};gen=${state.safety_generation}"
+}
+
+priv fn commands_test_region_snapshot(mode: FocusViewMode) -> str {
+    let toolbar = if shell_region_visible(mode, ShellRegion.Toolbar) { "yes" } else { "no" }
+    let left = if shell_region_visible(mode, ShellRegion.LeftRail) { "yes" } else { "no" }
+    let right = if shell_region_visible(mode, ShellRegion.RightRail) { "yes" } else { "no" }
+    let timeline = if shell_region_visible(mode, ShellRegion.Timeline) { "yes" } else { "no" }
+    let content = if shell_region_visible(mode, ShellRegion.FocusContent) { "yes" } else { "no" }
+    let safety = if shell_region_visible(mode, ShellRegion.SafetyControls) { "yes" } else { "no" }
+    "toolbar=${toolbar};left_rail=${left};right_rail=${right};timeline=${timeline};focus_content=${content};safety_controls=${safety}"
+}
+
+priv fn commands_test_safety_snapshot(state: ShakerSafetyState) -> str {
+    let (bg, ink, border) = safety_banner_tokens(state.tone())
+    let bg_name = bg.name()
+    let ink_name = ink.name()
+    let border_name = border.name()
+    "state=${state.name()};tone=${state.tone().name()};bg=${bg_name};ink=${ink_name};border=${border_name};banner=${state.banner_text()}"
+}
+
+priv fn commands_test_palette_snapshot(state: CommandsState, result_count: u64) -> str {
+    let (start, end) = palette_visible_range(state.palette, result_count)
+    "selected=${state.palette.selected};scroll=${state.palette.scroll_top};start=${start};end=${end};count=${result_count}"
+}
+
+priv fn commands_test_menu_row_snapshot(rows: Vec<ShortcutMenuRow>, action: ShortcutAction) -> str {
+    for index in 0..rows.len() {
+        match rows.get_cloned(index) {
+            .Some(row) => {
+                if row.action == action {
+                    return "${action.config_key()}|${row.section.label()}|${row.label}|${row.bindings}|${commands_test_availability_snapshot(row.availability)}"
+                }
+            }
+            .None => ()
+        }
+    }
+    "missing"
+}
+
+priv struct CommandsTestApp {
+    state: CommandsState
+    context: CommandContext
+    settings: prophesee_capture.Settings
+    shortcuts: CommandShortcuts
+    bindings: Vec<ShortcutKeyBinding>
+    last_outcome: CommandOutcome
+}
+
+priv fn commands_test_app_for(
+    settings: prophesee_capture.Settings,
+    shortcuts: CommandShortcuts,
+    state: CommandsState,
+    context: CommandContext,
+) -> CommandsTestApp fails { ShortcutBindingError } {
+    let bindings = configured_key_bindings(settings, shortcuts)?
+    CommandsTestApp {
+        state: state.clone()
+        context
+        settings: settings.clone()
+        shortcuts: shortcuts.clone()
+        bindings
+        last_outcome: CommandOutcome.Noop
+    }
+}
+
+priv fn commands_test_text_style(
+    mut v: ui.View<CommandMessage>,
+    palette: prophesee_capture.Palette,
+    rem: f32,
+    token: prophesee_capture.PaletteToken,
+    face: u8,
+    font_rem: f32,
+) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(palette.ui_color(token))
+        font: ui.Font.sized(rem * font_rem, face)
+    })
+}
+
+priv fn commands_test_draw_standard(mut v: ui.View<CommandMessage>, palette: prophesee_capture.Palette, rem: f32) {
+    let body_style = commands_test_text_style(mut v, palette, rem, prophesee_capture.PaletteToken.Muted, ui.FACE_REGULAR, prophesee_capture.BODY_FONT_REM)
+    let heading = commands_test_text_style(mut v, palette, rem, prophesee_capture.PaletteToken.Text, ui.FACE_SEMIBOLD, prophesee_capture.HEADING_FONT_REM)
+    v.col("standard-shell", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: rem * prophesee_capture.PANE_GAP_REM
+        pad: ui.Insets.all(rem * prophesee_capture.VIEWPORT_INSET_REM)
+    }, |mut v| {
+        v.col("capture-toolbar", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: rem * 2.5 }
+        }, |mut v| {
+            v.text("capture-toolbar-title", "Toolbar", heading)
+        })
+        v.row("standard-body", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: rem * prophesee_capture.PANE_GAP_REM
+        }, |mut v| {
+            v.col("left-rail", ui.Box { w: .Fixed { pt: rem * 10.0 }, h: .Fill }, |mut v| {
+                v.text("left-rail-title", "Source", body_style)
+            })
+            v.col("workspace-content", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                v.text("workspace-title", "Workspace", body_style)
+            })
+            v.col("right-rail", ui.Box { w: .Fixed { pt: rem * 10.0 }, h: .Fill }, |mut v| {
+                v.text("right-rail-title", "Recording", body_style)
+            })
+        })
+        v.col("replay-timeline", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: rem * 3.0 }
+        }, |mut v| {
+            v.text("replay-timeline-title", "Timeline", body_style)
+        })
+    })
+}
+
+priv fn commands_test_draw(app: CommandsTestApp, mut v: ui.View<CommandMessage>) {
+    let palette = prophesee_capture.Palette.dark()
+    let rem = 14.0
+    let root_style = v.style(ui.Style { bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Bg)) })
+    v.stack("commands-test-root", ui.Box { w: .Fill, h: .Fill, style: root_style }, |mut v| {
+        for binding in app.bindings {
+            v.key(binding.key, binding.mods, CommandMessage.ShortcutChord { chord: binding.chord })
+        }
+        if app.state.focus is FocusViewMode.Focus {
+            draw_focus_view(mut v, app.state, palette, rem)
+        } else {
+            commands_test_draw_standard(mut v, palette, rem)
+        }
+        if app.state.overlay is CommandOverlay.Palette {
+            draw_command_palette(mut v, app.state, app.context, palette, rem)
+        } else if app.state.overlay is CommandOverlay.ShortcutMenu {
+            draw_shortcut_menu(mut v, app.state, app.settings, app.shortcuts, app.context, palette, rem)
+        }
+    })
+}
+
+priv fn commands_test_on(mut app: CommandsTestApp, move msg: CommandMessage, move cmds: ui.Cmds<CommandMessage>) -> ui.Cmds<CommandMessage> {
+    let context = app.context
+    let settings = app.settings.clone()
+    let shortcuts = app.shortcuts.clone()
+    let outcome = apply_command_message(mut app.state, move msg, context, settings, shortcuts)
+    app.last_outcome = outcome
+    cmds
+}
+
+test "command registry covers categories providers and truthful metadata" {
+    assert COMMAND_IDS.len() == 38u64
+    let category_count = 0u64
+    for category in COMMAND_CATEGORIES {
+        let commands = category_commands(category)
+        assert commands.len() > 0u64
+        category_count += 1u64
+        let provider = category.provider()
+        assert provider.category() == category
+        assert provider.label().len() > 0u64
+        assert provider_commands(provider).len() == commands.len()
+        for command in commands {
+            assert command.category() == category
+            assert command.provider() == provider
+        }
+    }
+    assert category_count == 8u64
+    assert COMMAND_PROVIDERS.len() == 8u64
+    let table = palette_command_table()
+    assert table.len() == COMMAND_IDS.len()
+    for command in COMMAND_IDS {
+        assert command.title().len() > 0u64
+        assert command.detail().len() > 0u64
+        assert command.keywords().len() > 0u64
+        assert !command.title().contains("Rust")
+        assert !command.title().contains("Rune")
+        assert !command.detail().contains("Rust")
+        assert !command.detail().contains("Rune")
+        assert !command.keywords().contains("Rust")
+        assert !command.keywords().contains("Rune")
+    }
+    assert CommandId.SafetyDisarmShaker.title() == DISARM_SHAKER_LABEL
+    assert menu_command_for(CommandId.SafetyDisarmShaker) == .Some(prophesee_capture.platform.MenuCommand.DisarmShaker)
+    assert command_for_menu_command(prophesee_capture.platform.MenuCommand.DisarmShaker) == .Some(CommandId.SafetyDisarmShaker)
+    assert menu_command_for(CommandId.SettingsOpen) == .Some(prophesee_capture.platform.MenuCommand.Settings)
+    assert command_for_menu_command(prophesee_capture.platform.MenuCommand.Settings) == .Some(CommandId.SettingsOpen)
+    for menu in prophesee_capture.platform.default_menu_commands() {
+        match command_for_menu_command(menu) {
+            .Some(command) => assert menu_command_for(command) == .Some(menu),
+            .None => ()
+        }
+    }
+    assert command_availability(CommandId.SafetyDisarmShaker, CommandContext {}).is_enabled()
+    assert command_availability(CommandId.SafetyOpenStatus, CommandContext {}).is_enabled()
+    assert command_availability(CommandId.SourceCamera, CommandContext {}).reason() == .Some(DisabledReason.HardwareUnknown(HardwareCapability.Camera))
+    assert CommandSource.parse("synthetic") == .Some(CommandSource.Synthetic)
+    assert CommandSource.parse("bogus") is .None
+    assert CommandSource.Replay.as_str() == "replay"
+}
+
+test "command palette search filters and ranks deterministically" {
+    let context = CommandContext {}
+    let all = palette_results("", context)
+    assert all.len() == 38u64
+    std.test.expect(
+        commands_test_id_snapshot(all),
+        "source_camera,source_synthetic,source_replay,source_open_recording,recording_start,recording_stop,preview_pause,preview_resume,preview_fit,replay_play_pause,replay_seek_backward,replay_seek_forward,replay_seek_backward_long,replay_seek_forward_long,replay_step_backward,replay_step_forward,replay_jump_start,replay_jump_end,replay_speed_down,replay_speed_up,replay_toggle_loop,replay_set_in_point,replay_set_out_point,replay_clear_range,settings_open,settings_toggle_theme,settings_edit_shortcuts,settings_open_shortcut_menu,settings_open_command_palette,settings_toggle_focus_view,settings_open_about,bench_reconnect_all,bench_restore_displays,bench_apply_preset,safety_disarm_shaker,safety_open_status,diagnostics_copy,diagnostics_open",
+    )
+    std.test.expect(commands_test_id_snapshot(palette_results("disarm", context)), "safety_disarm_shaker")
+    std.test.expect(commands_test_id_snapshot(palette_results("  DISARM  ", context)), "safety_disarm_shaker")
+    std.test.expect(commands_test_id_snapshot(palette_results("shaker", context)), "safety_open_status,safety_disarm_shaker,settings_toggle_focus_view")
+    std.test.expect(commands_test_id_snapshot(palette_results("theme", context)), "settings_toggle_theme")
+    std.test.expect(commands_test_id_snapshot(palette_results("zzzzmissing", context)), "")
+}
+
+test "command palette navigation keeps full list scroll and selection bounded" {
+    let state = CommandsState {}
+    state.overlay = CommandOverlay.Palette
+    state.palette.visible_rows = 5u64
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext {}
+    let count = palette_results(state.palette.query, context).len()
+    assert count == 38u64
+    for _ in 0u64..6u64 {
+        let outcome = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.Down }, context, settings, shortcuts)
+        assert outcome is .SelectionMoved { result_count: 38u64, .. }
+    }
+    std.test.expect(commands_test_palette_snapshot(state, count), "selected=6;scroll=2;start=2;end=7;count=38")
+    let end_outcome = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.End }, context, settings, shortcuts)
+    std.test.expect(commands_test_outcome_kind(end_outcome), "selection_moved:37:33:38")
+    std.test.expect(commands_test_palette_snapshot(state, count), "selected=37;scroll=33;start=33;end=38;count=38")
+    let up_outcome = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.Up }, context, settings, shortcuts)
+    std.test.expect(commands_test_outcome_kind(up_outcome), "selection_moved:36:33:38")
+    let wrap_outcome = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.Down }, context, settings, shortcuts)
+    assert wrap_outcome is .SelectionMoved { selected: 37u64, scroll_top: 33u64, result_count: 38u64 }
+    let home_outcome = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.Home }, context, settings, shortcuts)
+    assert home_outcome is .SelectionMoved { selected: 0u64, scroll_top: 0u64, result_count: 38u64 }
+    let down_outcome = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.Down }, context, settings, shortcuts)
+    assert down_outcome is .SelectionMoved { selected: 1u64, scroll_top: 0u64, result_count: 38u64 }
+    let wrap_top = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.Home }, context, settings, shortcuts)
+    assert wrap_top is .SelectionMoved { selected: 0u64, scroll_top: 0u64, result_count: 38u64 }
+    let wrap_up = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.Up }, context, settings, shortcuts)
+    assert wrap_up is .SelectionMoved { selected: 37u64, scroll_top: 33u64, result_count: 38u64 }
+    let page_outcome = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.Home }, context, settings, shortcuts)
+    assert page_outcome is .SelectionMoved { selected: 0u64, scroll_top: 0u64, result_count: 38u64 }
+    let page_down = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.PageDown }, context, settings, shortcuts)
+    assert page_down is .SelectionMoved { selected: 5u64, scroll_top: 1u64, result_count: 38u64 }
+    let query_outcome = apply_command_message(mut state, CommandMessage.PaletteQueryChanged { query: "shaker" }, context, settings, shortcuts)
+    std.test.expect(commands_test_outcome_kind(query_outcome), "palette_query_updated:3")
+    std.test.expect(commands_test_palette_snapshot(state, 3u64), "selected=0;scroll=0;start=0;end=3;count=3")
+    let before_reject = commands_test_palette_snapshot(state, 3u64)
+    let long_query = std.text.with_capacity(257u64)
+    for _ in 0u64..257u64 {
+        long_query.push("a")
+    }
+    let rejected = apply_command_message(mut state, CommandMessage.PaletteQueryChanged { query: long_query }, context, settings, shortcuts)
+    std.test.expect(commands_test_outcome_kind(rejected), "palette_query_rejected:query_too_long")
+    std.test.expect(commands_test_palette_snapshot(state, 3u64), before_reject)
+    let control_rejected = apply_command_message(mut state, CommandMessage.PaletteQueryChanged { query: "shaker\n" }, context, settings, shortcuts)
+    std.test.expect(commands_test_outcome_kind(control_rejected), "palette_query_rejected:query_contains_control")
+    std.test.expect(commands_test_palette_snapshot(state, 3u64), before_reject)
+}
+
+test "command availability exposes disabled reasons and required capabilities" {
+    let context = CommandContext {}
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.SourceCamera, context)), "disabled:hardware_unknown:camera")
+    context.hardware.camera = CapabilityAvailability.Available
+    context.hardware.wavegen = CapabilityAvailability.Unavailable
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.RecordingStart, context)), "disabled:missing_hardware:wavegen")
+    context.hardware.wavegen = CapabilityAvailability.Available
+    context.recording_phase = prophesee_capture.RecordingPhase.Recording
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.RecordingStart, context)), "disabled:recording_already_active")
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.RecordingStop, context)), "enabled")
+    context.recording_phase = prophesee_capture.RecordingPhase.Flushing
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.RecordingStop, context)), "disabled:recording_already_stopping")
+    context.recording_phase = prophesee_capture.RecordingPhase.Idle
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.RecordingStop, context)), "disabled:recording_not_active")
+    context.preview = PreviewStatus.Unavailable
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.PreviewPause, context)), "disabled:preview_unavailable")
+    context.preview = PreviewStatus.Stopped
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.PreviewPause, context)), "disabled:preview_not_running")
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.PreviewResume, context)), "disabled:preview_not_running")
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.PreviewFit, context)), "enabled")
+    context.preview = PreviewStatus.Running
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.PreviewPause, context)), "enabled")
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.PreviewResume, context)), "disabled:preview_already_running")
+    context.preview = PreviewStatus.Paused
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.PreviewPause, context)), "disabled:preview_already_paused")
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.PreviewResume, context)), "enabled")
+    context.replay = ReplayStatus.Unavailable
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.ReplayPlayPause, context)), "disabled:replay_unavailable")
+    context.replay = ReplayStatus.Empty
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.ReplayPlayPause, context)), "disabled:replay_empty")
+    context.replay = ReplayStatus.Ready
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.ReplayPlayPause, context)), "enabled")
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.BenchReconnectAll, context)), "disabled:supervisor_unavailable")
+    context.supervisor_online = true
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.BenchReconnectAll, context)), "enabled")
+    context.hardware.bench_displays = CapabilityAvailability.Available
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.BenchRestoreDisplays, context)), "enabled")
+    context.hardware.bench_displays = CapabilityAvailability.Unavailable
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.BenchRestoreDisplays, context)), "disabled:missing_hardware:bench_displays")
+    context.hardware.bench_displays = CapabilityAvailability.Unknown
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.BenchRestoreDisplays, context)), "disabled:hardware_unknown:bench_displays")
+    context.hardware.bench_displays = CapabilityAvailability.Available
+    context.hardware.scope = CapabilityAvailability.Available
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.BenchApplyPreset, context)), "enabled")
+    context.hardware.scope = CapabilityAvailability.Unknown
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.BenchApplyPreset, context)), "disabled:hardware_unknown:scope")
+    context.hardware.scope = CapabilityAvailability.Available
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.DiagnosticsOpen, context)), "enabled")
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.DiagnosticsCopy, context)), "enabled")
+    context.safety = ShakerSafetyState.Faulted
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.RecordingStart, context)), "disabled:safety_faulted")
+    context.hardware = HardwareAvailability {}
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.SafetyDisarmShaker, context)), "enabled")
+    std.test.expect(commands_test_availability_snapshot(command_availability(CommandId.SafetyOpenStatus, context)), "enabled")
+    assert command_dispatch(CommandId.SafetyDisarmShaker, context) == CommandDecision.Allowed(CommandEffect.RequestDisarm)
+    assert command_effect(CommandId.ReplayToggleLoop) == CommandEffect.Playback(prophesee_capture.PlaybackAction.ToggleLoop)
+    assert command_required_capabilities(CommandId.RecordingStart).len() == 2u64
+}
+
+test "palette activation emits typed commands and respects disabled reasons" {
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext {}
+    let state = CommandsState {}
+    state.overlay = CommandOverlay.Palette
+    state.palette.query = "use camera source"
+    let blocked = apply_command_message(mut state, CommandMessage.PaletteActivate, context, settings, shortcuts)
+    std.test.expect(commands_test_outcome_kind(blocked), "command_disabled:source_camera:hardware_unknown:camera")
+    assert state.overlay is CommandOverlay.Palette
+    assert state.palette.query == "use camera source"
+    assert state.palette.selected == 0u64
+    context.hardware.camera = CapabilityAvailability.Available
+    let dispatched = apply_command_message(mut state, CommandMessage.PaletteActivate, context, settings, shortcuts)
+    assert dispatched is .CommandDispatched { command: CommandId.SourceCamera, effect: .SelectSource(.Camera) }
+    std.test.expect(commands_test_outcome_kind(dispatched), "command_dispatched:source_camera")
+    assert state.overlay is CommandOverlay.None
+    assert state.palette.query == ""
+    state.overlay = CommandOverlay.Palette
+    state.palette.query = "disarm"
+    let disarm = apply_command_message(mut state, CommandMessage.PaletteActivate, context, settings, shortcuts)
+    assert disarm is .SafetyDisarmRequested { generation: 1u64, source: .CommandPalette }
+    assert state.safety is ShakerSafetyState.DisarmPending
+    assert state.overlay is CommandOverlay.None
+    assert state.safety_generation == 1u64
+    let no_match = apply_command_message(mut state, CommandMessage.PaletteActivate, context, settings, shortcuts)
+    assert no_match is .Noop
+    state.overlay = CommandOverlay.Palette
+    state.palette.query = "zzzzmissing"
+    let empty = apply_command_message(mut state, CommandMessage.PaletteMove { key: PaletteKey.Enter }, context, settings, shortcuts)
+    assert empty is .NoMatches
+}
+
+test "focus view transitions are transactional and escape never disarms" {
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext {
+        recording_phase: prophesee_capture.RecordingPhase.Recording
+        safety: ShakerSafetyState.ConfirmedOn
+    }
+    let state = CommandsState {}
+    std.test.expect(commands_test_focus_snapshot(state), "mode=standard;safety=unknown;gen=0")
+    state.focus = FocusViewMode.Focus
+    state.safety = ShakerSafetyState.ConfirmedOn
+    state.safety_generation = 7u64
+    std.test.expect(commands_test_focus_snapshot(state), "mode=focus;safety=confirmed_on;gen=7")
+    let escape = apply_command_message(mut state, CommandMessage.Escape, context, settings, shortcuts)
+    assert escape is .FocusExited { source: .Escape }
+    std.test.expect(commands_test_outcome_kind(escape), "focus_exited:escape")
+    assert state.focus is FocusViewMode.Standard
+    assert state.safety is ShakerSafetyState.ConfirmedOn
+    assert state.safety_generation == 7u64
+    std.test.expect(commands_test_focus_snapshot(state), "mode=standard;safety=confirmed_on;gen=7")
+    let before = commands_test_focus_snapshot(state)
+    let rejected_exit = apply_command_message(mut state, CommandMessage.ExitFocusView { source: .Button }, context, settings, shortcuts)
+    assert rejected_exit is .FocusTransitionRejected { transition: .Exit, current: .Standard }
+    std.test.expect(commands_test_outcome_kind(rejected_exit), "focus_rejected:exit:standard")
+    std.test.expect(commands_test_focus_snapshot(state), before)
+    let entered = apply_command_message(mut state, CommandMessage.EnterFocusView { source: .Button }, context, settings, shortcuts)
+    assert entered is .FocusEntered { source: .Button }
+    assert state.focus is FocusViewMode.Focus
+    assert state.safety is ShakerSafetyState.ConfirmedOn
+    assert state.safety_generation == 7u64
+    let rejected_enter = apply_command_message(mut state, CommandMessage.EnterFocusView { source: .Button }, context, settings, shortcuts)
+    assert rejected_enter is .FocusTransitionRejected { transition: .Enter, current: .Focus }
+    std.test.expect(commands_test_outcome_kind(rejected_enter), "focus_rejected:enter:focus")
+    let opened = apply_command_message(mut state, CommandMessage.OpenPalette, context, settings, shortcuts)
+    assert opened is .PaletteOpened
+    assert state.focus is FocusViewMode.Focus
+    let close_overlay = apply_command_message(mut state, CommandMessage.Escape, context, settings, shortcuts)
+    assert close_overlay is .PaletteClosed
+    assert state.focus is FocusViewMode.Focus
+    assert state.safety is ShakerSafetyState.ConfirmedOn
+    let exit_focus = apply_command_message(mut state, CommandMessage.Escape, context, settings, shortcuts)
+    assert exit_focus is .FocusExited { source: .Escape }
+    assert state.focus is FocusViewMode.Standard
+    assert state.safety is ShakerSafetyState.ConfirmedOn
+    assert state.safety_generation == 7u64
+    std.test.expect(commands_test_region_snapshot(FocusViewMode.Standard), "toolbar=yes;left_rail=yes;right_rail=yes;timeline=yes;focus_content=yes;safety_controls=yes")
+    std.test.expect(commands_test_region_snapshot(FocusViewMode.Focus), "toolbar=no;left_rail=no;right_rail=no;timeline=no;focus_content=yes;safety_controls=yes")
+    let entered_menu = apply_command_message(mut state, CommandMessage.ToggleFocusView { source: .Menu }, context, settings, shortcuts)
+    assert entered_menu is .FocusEntered { source: .Menu }
+    let exited_button = apply_command_message(mut state, CommandMessage.ExitFocusView { source: .Button }, context, settings, shortcuts)
+    assert exited_button is .FocusExited { source: .Button }
+    assert state.safety is ShakerSafetyState.ConfirmedOn
+    assert state.safety_generation == 7u64
+    let toggled = apply_command_message(mut state, CommandMessage.ToggleFocusView { source: .Shortcut }, context, settings, shortcuts)
+    assert toggled is .FocusEntered { source: .Shortcut }
+    let toggled_back = apply_command_message(mut state, CommandMessage.ToggleFocusView { source: .Shortcut }, context, settings, shortcuts)
+    assert toggled_back is .FocusExited { source: .Shortcut }
+    assert state.safety is ShakerSafetyState.ConfirmedOn
+    assert state.safety_generation == 7u64
+}
+
+test "shaker safety banner is truthful and generation fenced" {
+    std.test.expect(
+        commands_test_safety_snapshot(ShakerSafetyState.Unknown),
+        "state=unknown;tone=unknown;bg=warning;ink=warning_ink;border=warning;banner=Wavegen output: Unknown (link unavailable — verify amplifier physically)",
+    )
+    std.test.expect(
+        commands_test_safety_snapshot(ShakerSafetyState.ConfirmedOff),
+        "state=confirmed_off;tone=neutral;bg=surface;ink=text;border=border;banner=Wavegen output: OFF (OUTPut OFF confirmed)",
+    )
+    std.test.expect(
+        commands_test_safety_snapshot(ShakerSafetyState.ConfirmedOn),
+        "state=confirmed_on;tone=energized_hazard;bg=hazard_energized;ink=hazard_ink;border=hazard_energized;banner=SHAKER LIVE · OUTPut ON",
+    )
+    std.test.expect(
+        commands_test_safety_snapshot(ShakerSafetyState.DisarmPending),
+        "state=disarm_pending;tone=pending;bg=warning;ink=warning_ink;border=warning;banner=Disarm pending — confirming OUTPut OFF",
+    )
+    std.test.expect(
+        commands_test_safety_snapshot(ShakerSafetyState.Faulted),
+        "state=faulted;tone=faulted;bg=danger;ink=danger_ink;border=danger;banner=Disarm faulted — turn off the amplifier physically",
+    )
+    let (hazard_bg, hazard_ink, hazard_border) = safety_banner_tokens(SafetyBannerTone.EnergizedHazard)
+    assert hazard_bg.name() == "hazard_energized"
+    assert hazard_ink.name() == "hazard_ink"
+    assert hazard_border.name() == "hazard_energized"
+    assert ShakerSafetyState.ConfirmedOn.is_energized()
+    assert !ShakerSafetyState.ConfirmedOn.is_truthfully_off()
+    assert ShakerSafetyState.ConfirmedOff.is_truthfully_off()
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext {
+        recording_phase: prophesee_capture.RecordingPhase.Recording
+        safety: ShakerSafetyState.ConfirmedOn
+    }
+    let state = CommandsState {}
+    state.focus = FocusViewMode.Focus
+    state.safety = ShakerSafetyState.ConfirmedOn
+    state.safety_generation = 7u64
+    let chord = parse_shortcut_binding("cmd-shift-d")?
+    let requested = apply_shortcut_chord(mut state, settings, shortcuts, context, chord)?
+    assert requested is .SafetyDisarmRequested { generation: 8u64, source: .Shortcut }
+    std.test.expect(commands_test_outcome_kind(requested), "safety_disarm_requested:8:shortcut")
+    assert state.focus is FocusViewMode.Focus
+    assert state.safety is ShakerSafetyState.DisarmPending
+    assert state.safety_generation == 8u64
+    let stale = apply_command_message(mut state, CommandMessage.SafetyConfirmed { generation: 7u64 }, context, settings, shortcuts)
+    assert stale is .SafetyCompletionRejected { generation: 7u64 }
+    assert state.safety is ShakerSafetyState.DisarmPending
+    let confirmed = apply_command_message(mut state, CommandMessage.SafetyConfirmed { generation: 8u64 }, context, settings, shortcuts)
+    assert confirmed is .SafetyDisarmConfirmed { generation: 8u64 }
+    assert state.safety is ShakerSafetyState.ConfirmedOff
+    let requested_button = apply_command_message(mut state, CommandMessage.DisarmShaker { source: .FocusButton }, context, settings, shortcuts)
+    assert requested_button is .SafetyDisarmRequested { generation: 9u64, source: .FocusButton }
+    let failed = apply_command_message(mut state, CommandMessage.SafetyFailed { generation: 9u64 }, context, settings, shortcuts)
+    assert failed is .SafetyDisarmFailed { generation: 9u64 }
+    assert state.safety is ShakerSafetyState.Faulted
+    let stale_failed = apply_command_message(mut state, CommandMessage.SafetyFailed { generation: 8u64 }, context, settings, shortcuts)
+    assert stale_failed is .SafetyCompletionRejected { generation: 8u64 }
+    assert state.safety is ShakerSafetyState.Faulted
+    state.safety = ShakerSafetyState.ConfirmedOn
+    let lost_live = apply_command_message(mut state, CommandMessage.LinkUnavailable, context, settings, shortcuts)
+    assert lost_live is .SafetyLinkLost { previous: .ConfirmedOn, current: .Faulted }
+    assert state.safety is ShakerSafetyState.Faulted
+    state.safety = ShakerSafetyState.ConfirmedOff
+    let lost_off = apply_command_message(mut state, CommandMessage.LinkUnavailable, context, settings, shortcuts)
+    assert lost_off is .SafetyLinkLost { previous: .ConfirmedOff, current: .Unknown }
+    assert state.safety is ShakerSafetyState.Unknown
+    assert !state.safety.is_truthfully_off()
+    state.safety = ShakerSafetyState.DisarmPending
+    state.safety_generation = 12u64
+    let lost_pending = mark_link_unavailable(mut state)
+    assert lost_pending is .SafetyLinkLost { previous: .DisarmPending, current: .Faulted }
+    assert state.safety_generation == 13u64
+    let stale_after_link = apply_command_message(mut state, CommandMessage.SafetyConfirmed { generation: 12u64 }, context, settings, shortcuts)
+    assert stale_after_link is .SafetyCompletionRejected { generation: 12u64 }
+}
+
+test "shortcut bindings parse normalize and reject malformed input" {
+    let chord = parse_shortcut_binding(" CMD-Shift-D ")?
+    assert chord.normalized() == "shift-cmd-d"
+    assert chord.cmd && chord.shift && !chord.ctrl && !chord.alt && !chord.function
+    assert chord.key == ShortcutKey.Char { ch: 100u32 }
+    std.test.expect(normalize_shortcut(" CMD-Shift-D ")?, "shift-cmd-d")
+    std.test.expect(normalize_shortcut("Alt-Shift-Left")?, "alt-shift-left")
+    std.test.expect(normalize_shortcut("K")?, "shift-k")
+    std.test.expect(normalize_shortcut("Ctrl-Alt-Shift-Cmd-F5")?, "ctrl-alt-shift-cmd-f5")
+    assert parse_shortcut_binding("Up")?.normalized() == "up"
+    assert parse_shortcut_binding("f5")?.key == ShortcutKey.Function { n: 5u8 }
+    let ui_pair = parse_shortcut_binding("cmd-shift-d")?.to_ui_key()
+    let (ui_key, ui_mods) = match ui_pair {
+        .Some(pair) => pair,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert ui_key == ui.KeyIn.Char { ch: 100u32 }
+    assert ui_mods == ui.Mods { cmd: true, shift: true }
+    assert KeyChord.from_ui_key(ui_key, ui_mods) == .Some(parse_shortcut_binding("cmd-shift-d")?)
+    assert parse_shortcut_binding("fn-a")?.to_ui_key() is .None
+    std.test.expect(commands_test_binding_error_snapshot(""), "settings:empty")
+    std.test.expect(commands_test_binding_error_snapshot("   "), "settings:empty")
+    std.test.expect(commands_test_binding_error_snapshot("shift"), "settings:modifier_only")
+    std.test.expect(commands_test_binding_error_snapshot("ctrl-a-b"), "settings:invalid_keystroke:ctrl-a-b")
+    std.test.expect(commands_test_binding_error_snapshot("ctrl-notakey"), "settings:unsupported_key:notakey")
+    std.test.expect(commands_test_binding_error_snapshot("f99"), "invalid_key:f99")
+}
+
+test "shortcut configuration customizes dispatch through settings and rejects conflicts" {
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext { replay: ReplayStatus.Ready }
+    let state = CommandsState {}
+    let space_chord = parse_shortcut_binding("space")?
+    let default_outcome = apply_shortcut_chord(mut state, settings, shortcuts, context, space_chord)?
+    assert default_outcome is .CommandDispatched { command: CommandId.ReplayPlayPause, effect: .Playback(.TogglePlayback) }
+    std.test.expect(commands_test_outcome_kind(default_outcome), "command_dispatched:replay_play_pause")
+    let config = ShortcutConfiguration.from_settings(settings, shortcuts)
+    let conflict_bindings: Vec<str> = ["space"]
+    let conflict = commands_test_set_binding_error(config, ShortcutAction.DisarmShaker, conflict_bindings)
+    let conflict_error = match conflict {
+        .Some(error) => error,
+        .None => {
+            assert false
+            return
+        }
+    }
+    std.test.expect(commands_test_error_snapshot(conflict_error), "conflict:space:disarm_shaker:playback.toggle_playback")
+    assert config.bindings(ShortcutAction.DisarmShaker).get_cloned(0) == .Some("shift-cmd-d")
+    let playback_bindings: Vec<str> = ["left"]
+    let playback_conflict = commands_test_set_binding_error(config, ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback), playback_bindings)
+    let playback_error = match playback_conflict {
+        .Some(error) => error,
+        .None => {
+            assert false
+            return
+        }
+    }
+    std.test.expect(commands_test_error_snapshot(playback_error), "conflict:left:playback.toggle_playback:playback.seek_backward")
+    let missing_bindings: Vec<str> = []
+    let missing = commands_test_set_binding_error(config, ShortcutAction.DisarmShaker, missing_bindings)
+    let missing_error = match missing {
+        .Some(error) => error,
+        .None => {
+            assert false
+            return
+        }
+    }
+    std.test.expect(commands_test_error_snapshot(missing_error), "missing_binding:disarm_shaker")
+    let customized = config.clone()
+    let shift_space: Vec<str> = ["shift-space"]
+    customized.set_binding(ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback), shift_space)?
+    let disarm_keys: Vec<str> = ["cmd-alt-d"]
+    customized.set_binding(ShortcutAction.DisarmShaker, disarm_keys)?
+    customized.validate()?
+    assert customized.bindings(ShortcutAction.DisarmShaker).get_cloned(0) == .Some("alt-cmd-d")
+    assert customized.bindings(ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback)).get_cloned(0) == .Some("shift-space")
+    let updated_settings = customized.apply_to_settings(settings)?
+    assert updated_settings.playback_shortcuts.bindings(prophesee_capture.PlaybackAction.TogglePlayback).get_cloned(0) == .Some("shift-space")
+    let old_outcome = apply_shortcut_chord(mut state, updated_settings, customized.commands, context, space_chord)?
+    std.test.expect(commands_test_outcome_kind(old_outcome), "noop")
+    let shift_space_chord = parse_shortcut_binding("shift-space")?
+    let new_outcome = apply_shortcut_chord(mut state, updated_settings, customized.commands, context, shift_space_chord)?
+    assert new_outcome is .CommandDispatched { command: CommandId.ReplayPlayPause, effect: .Playback(.TogglePlayback) }
+    let bindings = configured_key_bindings(updated_settings, customized.commands)?
+    let found_space = false
+    let found_disarm = false
+    for binding in bindings {
+        if binding.chord.normalized() == "shift-space" {
+            found_space = true
+            assert binding.key is ui.KeyIn.Space
+            assert binding.mods == ui.Mods { shift: true }
+        }
+        if binding.chord.normalized() == "alt-cmd-d" {
+            found_disarm = true
+            assert binding.key == ui.KeyIn.Char { ch: 100u32 }
+            assert binding.mods == ui.Mods { cmd: true, opt: true }
+        }
+    }
+    assert found_space && found_disarm
+    let rows = shortcut_menu_rows(updated_settings, customized.commands, context)?
+    std.test.expect(
+        commands_test_menu_row_snapshot(rows, ShortcutAction.DisarmShaker),
+        "disarm_shaker|Safety|Disarm Shaker (OUTPut OFF)|alt-cmd-d|enabled",
+    )
+    std.test.expect(
+        commands_test_menu_row_snapshot(rows, ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback)),
+        "playback.toggle_playback|Playback|Play / pause|shift-space|enabled",
+    )
+}
+
+test "shortcut menu lists configured bindings and keeps safety action active" {
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext {
+        recording_phase: prophesee_capture.RecordingPhase.Recording
+        replay: ReplayStatus.Ready
+        safety: ShakerSafetyState.ConfirmedOn
+    }
+    let rows = shortcut_menu_rows(settings, shortcuts, context)?
+    assert rows.len() == 19u64
+    std.test.expect(
+        commands_test_menu_row_snapshot(rows, ShortcutAction.DisarmShaker),
+        "disarm_shaker|Safety|Disarm Shaker (OUTPut OFF)|shift-cmd-d|enabled",
+    )
+    std.test.expect(
+        commands_test_menu_row_snapshot(rows, ShortcutAction.ToggleCommandPalette),
+        "toggle_command_palette|Global|Toggle Command Palette|cmd-k|enabled",
+    )
+    std.test.expect(
+        commands_test_menu_row_snapshot(rows, ShortcutAction.ToggleFocusView),
+        "toggle_focus_view|Global|Toggle Focus View|shift-cmd-f|enabled",
+    )
+    std.test.expect(
+        commands_test_menu_row_snapshot(rows, ShortcutAction.OpenShortcutMenu),
+        "open_shortcut_menu|Global|Open Shortcut Menu|shift-cmd-k|enabled",
+    )
+    std.test.expect(
+        commands_test_menu_row_snapshot(rows, ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback)),
+        "playback.toggle_playback|Playback|Play / pause|space or k|enabled",
+    )
+    for index in 0..rows.len() {
+        match rows.get_cloned(index) {
+            .Some(row) => {
+                assert !row.label.contains("Rust") && !row.label.contains("Rune")
+                assert !row.bindings.contains("Rust") && !row.bindings.contains("Rune")
+            }
+            .None => ()
+        }
+    }
+}
+
+test "command palette real input filters navigates scrolls and dispatches safety" {
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext {
+        hardware: HardwareAvailability {
+            camera: CapabilityAvailability.Available
+            wavegen: CapabilityAvailability.Available
+        }
+        replay: ReplayStatus.Ready
+        supervisor_online: true
+    }
+    let app = commands_test_app_for(settings, shortcuts, CommandsState {}, context)?
+    let w = ui.Scene.open<CommandMessage>(256u64, 1100.0, 800.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(
+        mut app,
+        ui.Input.Key { key: ui.KeyIn.Char { ch: 107u32 }, mods: ui.Mods { cmd: true } },
+        commands_test_draw,
+        commands_test_on,
+    )
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    assert app.state.overlay is CommandOverlay.Palette
+    let root = ui.key("commands-test-root")
+    let panel_path = root.child("command-palette-layer").child("command-palette-panel")
+    let field_id = panel_path.child("command-palette-search")
+    let list_path = panel_path.child("command-palette-list")
+    assert w.rect_of(field_id) is .Some(_)
+    assert w.rect_of(list_path.child("command-palette-row-0")) is .Some(_)
+    assert w.rect_of(list_path.child("command-palette-row-37")) is .Some(_)
+    w.input_with(mut app, ui.Input.Focus { id: field_id }, commands_test_draw, commands_test_on)
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.End }, commands_test_draw, commands_test_on)
+    assert app.state.palette.selected == 37u64
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Home }, commands_test_draw, commands_test_on)
+    assert app.state.palette.selected == 0u64
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Down }, commands_test_draw, commands_test_on)
+    assert app.state.palette.selected == 1u64
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Up }, commands_test_draw, commands_test_on)
+    assert app.state.palette.selected == 0u64
+    let query_text = "disarm"
+    for code in query_text.chars() {
+        w.input_with(
+            mut app,
+            ui.Input.Key { key: ui.KeyIn.Char { ch: code } },
+            commands_test_draw,
+            commands_test_on,
+        )
+    }
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    assert app.state.palette.query == "disarm"
+    assert app.state.palette.selected == 0u64
+    assert palette_results(app.state.palette.query, context).len() == 1u64
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, commands_test_draw, commands_test_on)
+    assert app.state.overlay is CommandOverlay.None
+    assert app.state.safety is ShakerSafetyState.DisarmPending
+    assert app.state.safety_generation == 1u64
+    std.test.expect(commands_test_outcome_kind(app.last_outcome), "safety_disarm_requested:1:command_palette")
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(
+        mut app,
+        ui.Input.Key { key: ui.KeyIn.Char { ch: 107u32 }, mods: ui.Mods { cmd: true } },
+        commands_test_draw,
+        commands_test_on,
+    )
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    assert app.state.overlay is CommandOverlay.Palette
+    w.input_with(mut app, ui.Input.Focus { id: field_id }, commands_test_draw, commands_test_on)
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, commands_test_draw, commands_test_on)
+    assert app.state.overlay is CommandOverlay.None
+    assert app.state.safety is ShakerSafetyState.DisarmPending
+    assert app.state.safety_generation == 1u64
+    std.test.expect(commands_test_outcome_kind(app.last_outcome), "palette_closed")
+}
+
+test "focus view keeps safety controls mounted hides chrome and forwards disarm shortcut" {
+    let settings = prophesee_capture.Settings.default()
+    let default_shortcuts = CommandShortcuts.new()
+    let configuration = ShortcutConfiguration.from_settings(settings, default_shortcuts)
+    let disarm_keys: Vec<str> = ["cmd-d"]
+    configuration.set_binding(ShortcutAction.DisarmShaker, disarm_keys)?
+    let shortcuts = configuration.commands.clone()
+    let context = CommandContext {
+        recording_phase: prophesee_capture.RecordingPhase.Recording
+        safety: ShakerSafetyState.ConfirmedOn
+    }
+    let state = CommandsState {}
+    state.focus = FocusViewMode.Focus
+    state.safety = ShakerSafetyState.ConfirmedOn
+    state.safety_generation = 3u64
+    let app = commands_test_app_for(settings, shortcuts, state, context)?
+    let w = ui.Scene.open<CommandMessage>(256u64, 1100.0, 800.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    let root = ui.key("commands-test-root")
+    let focus_root = root.child("focus-view-root")
+    let safety_bar = focus_root.child("focus-safety-bar")
+    let actions_path = safety_bar.child("focus-safety-actions")
+    let banner_path = safety_bar.child("safety-status-banner")
+    let disarm_path = actions_path.child("disarm-shaker")
+    let exit_path = actions_path.child("exit-focus-view")
+    assert w.rect_of(focus_root) is .Some(_)
+    assert w.rect_of(focus_root.child("focus-content-pane")) is .Some(_)
+    assert w.rect_of(banner_path) is .Some(_)
+    assert w.rect_of(disarm_path) is .Some(_)
+    assert w.rect_of(exit_path) is .Some(_)
+    let .Some(disarm_rect) = w.rect_of(disarm_path) else { assert false; return }
+    let .Some(exit_rect) = w.rect_of(exit_path) else { assert false; return }
+    assert disarm_rect.h >= 24.0 && exit_rect.h >= 24.0
+    assert w.rect_of(root.child("standard-shell")) is .None
+    assert w.rect_of(root.child("standard-shell").child("capture-toolbar")) is .None
+    assert w.rect_of(root.child("standard-shell").child("left-rail")) is .None
+    assert w.rect_of(root.child("standard-shell").child("right-rail")) is .None
+    assert w.rect_of(root.child("standard-shell").child("replay-timeline")) is .None
+    assert w.rect_of(focus_root.child("capture-toolbar")) is .None
+    let content_before = w.rect_of(focus_root.child("focus-content-pane"))
+    let bar_before = w.rect_of(safety_bar)
+    w.input_with(
+        mut app,
+        ui.Input.Key { key: ui.KeyIn.Char { ch: 107u32 }, mods: ui.Mods { cmd: true } },
+        commands_test_draw,
+        commands_test_on,
+    )
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    assert app.state.overlay is CommandOverlay.Palette
+    assert app.state.focus is FocusViewMode.Focus
+    assert w.rect_of(focus_root.child("focus-content-pane")) == content_before
+    assert w.rect_of(safety_bar) == bar_before
+    assert w.rect_of(root.child("command-palette-layer").child("command-palette-panel")) is .Some(_)
+    let field_id = root.child("command-palette-layer").child("command-palette-panel").child("command-palette-search")
+    w.input_with(mut app, ui.Input.Focus { id: field_id }, commands_test_draw, commands_test_on)
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, commands_test_draw, commands_test_on)
+    assert app.state.overlay is CommandOverlay.None
+    assert app.state.focus is FocusViewMode.Focus
+    assert app.state.safety is ShakerSafetyState.ConfirmedOn
+    assert app.state.safety_generation == 3u64
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, commands_test_draw, commands_test_on)
+    assert app.state.focus is FocusViewMode.Standard
+    assert app.state.safety is ShakerSafetyState.ConfirmedOn
+    assert app.state.safety_generation == 3u64
+    std.test.expect(commands_test_outcome_kind(app.last_outcome), "focus_exited:escape")
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    assert w.rect_of(root.child("standard-shell").child("capture-toolbar")) is .Some(_)
+    app.state.focus = FocusViewMode.Focus
+    app.state.safety = ShakerSafetyState.ConfirmedOn
+    app.state.safety_generation = 3u64
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(
+        mut app,
+        ui.Input.Key { key: ui.KeyIn.Char { ch: 100u32 }, mods: ui.Mods { cmd: true } },
+        commands_test_draw,
+        commands_test_on,
+    )
+    assert app.state.focus is FocusViewMode.Focus
+    assert app.state.safety is ShakerSafetyState.DisarmPending
+    assert app.state.safety_generation == 4u64
+    std.test.expect(commands_test_outcome_kind(app.last_outcome), "safety_disarm_requested:4:shortcut")
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(mut app, ui.Input.Activate { id: disarm_path }, commands_test_draw, commands_test_on)
+    assert app.state.focus is FocusViewMode.Focus
+    assert app.state.safety is ShakerSafetyState.DisarmPending
+    assert app.state.safety_generation == 5u64
+    std.test.expect(commands_test_outcome_kind(app.last_outcome), "safety_disarm_requested:5:focus_button")
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(mut app, ui.Input.Activate { id: exit_path }, commands_test_draw, commands_test_on)
+    assert app.state.focus is FocusViewMode.Standard
+    assert app.state.safety is ShakerSafetyState.DisarmPending
+    assert app.state.safety_generation == 5u64
+    std.test.expect(commands_test_outcome_kind(app.last_outcome), "focus_exited:button")
+}
+
+test "shortcut menu renders full configured list as overlay without layout shift" {
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext { replay: ReplayStatus.Ready }
+    let app = commands_test_app_for(settings, shortcuts, CommandsState {}, context)?
+    let w = ui.Scene.open<CommandMessage>(256u64, 1100.0, 800.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    let root = ui.key("commands-test-root")
+    let workspace_path = root.child("standard-shell").child("standard-body").child("workspace-content")
+    let workspace_before = w.rect_of(workspace_path)
+    assert workspace_before is .Some(_)
+    app.state.overlay = CommandOverlay.ShortcutMenu
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    let panel_path = root.child("shortcut-menu-layer").child("shortcut-menu-panel")
+    let list_path = panel_path.child("shortcut-menu-list")
+    assert w.rect_of(panel_path) is .Some(_)
+    assert w.rect_of(list_path.child("shortcut-menu-row-0")) is .Some(_)
+    assert w.rect_of(list_path.child("shortcut-menu-row-18")) is .Some(_)
+    assert w.rect_of(panel_path.child("shortcut-menu-close")) is .Some(_)
+    assert w.rect_of(workspace_path) == workspace_before
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, commands_test_draw, commands_test_on)
+    assert app.state.overlay is CommandOverlay.None
+    std.test.expect(commands_test_outcome_kind(app.last_outcome), "shortcut_menu_closed")
+}

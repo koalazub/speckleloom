@@ -1,0 +1,2596 @@
+namespace prophesee_capture.commands
+
+pub const DISARM_SHAKER_LABEL: str = "Disarm Shaker (OUTPut OFF)"
+pub const EXIT_FOCUS_LABEL: str = "Exit Focus View"
+pub const COMMAND_PALETTE_MAX_QUERY_BYTES: u64 = 256u64
+pub const COMMAND_PALETTE_VISIBLE_ROWS: u64 = 8u64
+pub const COMMAND_PALETTE_WIDTH_REM: f32 = 34.0
+pub const COMMAND_PALETTE_LIST_HEIGHT_REM: f32 = 18.0
+pub const COMMAND_PALETTE_ROW_HEIGHT_REM: f32 = 2.5
+pub const COMMAND_PALETTE_FIELD_HEIGHT_REM: f32 = 2.5
+pub const COMMAND_PALETTE_FOOTER_HEIGHT_REM: f32 = 1.5
+pub const COMMAND_SHORTCUT_PANEL_WIDTH_REM: f32 = 32.0
+pub const COMMAND_SHORTCUT_LIST_HEIGHT_REM: f32 = 18.0
+pub const COMMAND_SHORTCUT_ROW_HEIGHT_REM: f32 = 2.0
+pub const COMMAND_CONTROL_PAD_X_REM: f32 = 0.5
+pub const COMMAND_CONTROL_PAD_Y_REM: f32 = 0.625
+
+@derive(Copy, Eq, Show)
+pub enum HardwareCapability {
+    Camera
+    Piezo
+    Wavegen
+    Scope
+    BenchDisplays
+}
+
+pub fn HardwareCapability.label(capability: HardwareCapability) -> str {
+    match capability {
+        HardwareCapability.Camera => "camera"
+        HardwareCapability.Piezo => "piezo"
+        HardwareCapability.Wavegen => "wavegen"
+        HardwareCapability.Scope => "scope"
+        HardwareCapability.BenchDisplays => "bench_displays"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CapabilityAvailability {
+    Available
+    Unknown
+    Unavailable
+}
+
+pub fn CapabilityAvailability.label(availability: CapabilityAvailability) -> str {
+    match availability {
+        CapabilityAvailability.Available => "available"
+        CapabilityAvailability.Unknown => "unknown"
+        CapabilityAvailability.Unavailable => "unavailable"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HardwareAvailability {
+    pub camera: CapabilityAvailability = CapabilityAvailability.Unknown
+    pub piezo: CapabilityAvailability = CapabilityAvailability.Unknown
+    pub wavegen: CapabilityAvailability = CapabilityAvailability.Unknown
+    pub scope: CapabilityAvailability = CapabilityAvailability.Unknown
+    pub bench_displays: CapabilityAvailability = CapabilityAvailability.Unknown
+}
+
+pub fn HardwareAvailability.status(availability: HardwareAvailability, capability: HardwareCapability) -> CapabilityAvailability {
+    match capability {
+        HardwareCapability.Camera => availability.camera
+        HardwareCapability.Piezo => availability.piezo
+        HardwareCapability.Wavegen => availability.wavegen
+        HardwareCapability.Scope => availability.scope
+        HardwareCapability.BenchDisplays => availability.bench_displays
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewStatus {
+    Unavailable
+    Stopped
+    Running
+    Paused
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayStatus {
+    Unavailable
+    Empty
+    Ready
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandSource {
+    Camera
+    Synthetic
+    Replay
+}
+
+pub fn CommandSource.label(source: CommandSource) -> str {
+    match source {
+        CommandSource.Camera => "Camera"
+        CommandSource.Synthetic => "Synthetic"
+        CommandSource.Replay => "Replay"
+    }
+}
+
+pub fn CommandSource.as_str(source: CommandSource) -> str {
+    match source {
+        CommandSource.Camera => "camera"
+        CommandSource.Synthetic => "synthetic"
+        CommandSource.Replay => "replay"
+    }
+}
+
+pub fn CommandSource.parse(value: str) -> Option<CommandSource> {
+    if value == "camera" { return .Some(CommandSource.Camera) }
+    if value == "synthetic" { return .Some(CommandSource.Synthetic) }
+    if value == "replay" { return .Some(CommandSource.Replay) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandCategory {
+    Source
+    Recording
+    Preview
+    Replay
+    Settings
+    Bench
+    Safety
+    Diagnostics
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandProvider {
+    SourceProvider
+    RecordingProvider
+    PreviewProvider
+    ReplayProvider
+    SettingsProvider
+    BenchProvider
+    SafetyProvider
+    DiagnosticsProvider
+}
+
+pub fn CommandCategory.label(category: CommandCategory) -> str {
+    match category {
+        CommandCategory.Source => "Source"
+        CommandCategory.Recording => "Recording"
+        CommandCategory.Preview => "Preview"
+        CommandCategory.Replay => "Replay"
+        CommandCategory.Settings => "Settings"
+        CommandCategory.Bench => "Bench"
+        CommandCategory.Safety => "Safety"
+        CommandCategory.Diagnostics => "Diagnostics"
+    }
+}
+
+pub fn CommandCategory.provider(category: CommandCategory) -> CommandProvider {
+    match category {
+        CommandCategory.Source => CommandProvider.SourceProvider
+        CommandCategory.Recording => CommandProvider.RecordingProvider
+        CommandCategory.Preview => CommandProvider.PreviewProvider
+        CommandCategory.Replay => CommandProvider.ReplayProvider
+        CommandCategory.Settings => CommandProvider.SettingsProvider
+        CommandCategory.Bench => CommandProvider.BenchProvider
+        CommandCategory.Safety => CommandProvider.SafetyProvider
+        CommandCategory.Diagnostics => CommandProvider.DiagnosticsProvider
+    }
+}
+
+pub fn CommandProvider.category(provider: CommandProvider) -> CommandCategory {
+    match provider {
+        CommandProvider.SourceProvider => CommandCategory.Source
+        CommandProvider.RecordingProvider => CommandCategory.Recording
+        CommandProvider.PreviewProvider => CommandCategory.Preview
+        CommandProvider.ReplayProvider => CommandCategory.Replay
+        CommandProvider.SettingsProvider => CommandCategory.Settings
+        CommandProvider.BenchProvider => CommandCategory.Bench
+        CommandProvider.SafetyProvider => CommandCategory.Safety
+        CommandProvider.DiagnosticsProvider => CommandCategory.Diagnostics
+    }
+}
+
+pub fn CommandProvider.label(provider: CommandProvider) -> str {
+    match provider {
+        CommandProvider.SourceProvider => "Source provider"
+        CommandProvider.RecordingProvider => "Recording provider"
+        CommandProvider.PreviewProvider => "Preview provider"
+        CommandProvider.ReplayProvider => "Replay provider"
+        CommandProvider.SettingsProvider => "Settings provider"
+        CommandProvider.BenchProvider => "Bench provider"
+        CommandProvider.SafetyProvider => "Safety provider"
+        CommandProvider.DiagnosticsProvider => "Diagnostics provider"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandId {
+    SourceCamera
+    SourceSynthetic
+    SourceReplay
+    SourceOpenRecording
+    RecordingStart
+    RecordingStop
+    PreviewPause
+    PreviewResume
+    PreviewFit
+    ReplayPlayPause
+    ReplaySeekBackward
+    ReplaySeekForward
+    ReplaySeekBackwardLong
+    ReplaySeekForwardLong
+    ReplayStepBackward
+    ReplayStepForward
+    ReplayJumpStart
+    ReplayJumpEnd
+    ReplaySpeedDown
+    ReplaySpeedUp
+    ReplayToggleLoop
+    ReplaySetInPoint
+    ReplaySetOutPoint
+    ReplayClearRange
+    SettingsOpen
+    SettingsToggleTheme
+    SettingsEditShortcuts
+    SettingsOpenShortcutMenu
+    SettingsOpenCommandPalette
+    SettingsToggleFocusView
+    SettingsOpenAbout
+    BenchReconnectAll
+    BenchRestoreDisplays
+    BenchApplyPreset
+    SafetyDisarmShaker
+    SafetyOpenStatus
+    DiagnosticsCopy
+    DiagnosticsOpen
+}
+
+pub const COMMAND_IDS: [CommandId; 38] = [
+    CommandId.SourceCamera,
+    CommandId.SourceSynthetic,
+    CommandId.SourceReplay,
+    CommandId.SourceOpenRecording,
+    CommandId.RecordingStart,
+    CommandId.RecordingStop,
+    CommandId.PreviewPause,
+    CommandId.PreviewResume,
+    CommandId.PreviewFit,
+    CommandId.ReplayPlayPause,
+    CommandId.ReplaySeekBackward,
+    CommandId.ReplaySeekForward,
+    CommandId.ReplaySeekBackwardLong,
+    CommandId.ReplaySeekForwardLong,
+    CommandId.ReplayStepBackward,
+    CommandId.ReplayStepForward,
+    CommandId.ReplayJumpStart,
+    CommandId.ReplayJumpEnd,
+    CommandId.ReplaySpeedDown,
+    CommandId.ReplaySpeedUp,
+    CommandId.ReplayToggleLoop,
+    CommandId.ReplaySetInPoint,
+    CommandId.ReplaySetOutPoint,
+    CommandId.ReplayClearRange,
+    CommandId.SettingsOpen,
+    CommandId.SettingsToggleTheme,
+    CommandId.SettingsEditShortcuts,
+    CommandId.SettingsOpenShortcutMenu,
+    CommandId.SettingsOpenCommandPalette,
+    CommandId.SettingsToggleFocusView,
+    CommandId.SettingsOpenAbout,
+    CommandId.BenchReconnectAll,
+    CommandId.BenchRestoreDisplays,
+    CommandId.BenchApplyPreset,
+    CommandId.SafetyDisarmShaker,
+    CommandId.SafetyOpenStatus,
+    CommandId.DiagnosticsCopy,
+    CommandId.DiagnosticsOpen,
+]
+
+pub const COMMAND_CATEGORIES: [CommandCategory; 8] = [
+    CommandCategory.Source,
+    CommandCategory.Recording,
+    CommandCategory.Preview,
+    CommandCategory.Replay,
+    CommandCategory.Settings,
+    CommandCategory.Bench,
+    CommandCategory.Safety,
+    CommandCategory.Diagnostics,
+]
+
+pub const COMMAND_PROVIDERS: [CommandProvider; 8] = [
+    CommandProvider.SourceProvider,
+    CommandProvider.RecordingProvider,
+    CommandProvider.PreviewProvider,
+    CommandProvider.ReplayProvider,
+    CommandProvider.SettingsProvider,
+    CommandProvider.BenchProvider,
+    CommandProvider.SafetyProvider,
+    CommandProvider.DiagnosticsProvider,
+]
+
+pub fn CommandId.category(command: CommandId) -> CommandCategory {
+    match command {
+        CommandId.SourceCamera | CommandId.SourceSynthetic | CommandId.SourceReplay | CommandId.SourceOpenRecording => CommandCategory.Source
+        CommandId.RecordingStart | CommandId.RecordingStop => CommandCategory.Recording
+        CommandId.PreviewPause | CommandId.PreviewResume | CommandId.PreviewFit => CommandCategory.Preview
+        CommandId.ReplayPlayPause
+        | CommandId.ReplaySeekBackward
+        | CommandId.ReplaySeekForward
+        | CommandId.ReplaySeekBackwardLong
+        | CommandId.ReplaySeekForwardLong
+        | CommandId.ReplayStepBackward
+        | CommandId.ReplayStepForward
+        | CommandId.ReplayJumpStart
+        | CommandId.ReplayJumpEnd
+        | CommandId.ReplaySpeedDown
+        | CommandId.ReplaySpeedUp
+        | CommandId.ReplayToggleLoop
+        | CommandId.ReplaySetInPoint
+        | CommandId.ReplaySetOutPoint
+        | CommandId.ReplayClearRange => CommandCategory.Replay
+        CommandId.SettingsOpen
+        | CommandId.SettingsToggleTheme
+        | CommandId.SettingsEditShortcuts
+        | CommandId.SettingsOpenShortcutMenu
+        | CommandId.SettingsOpenCommandPalette
+        | CommandId.SettingsToggleFocusView
+        | CommandId.SettingsOpenAbout => CommandCategory.Settings
+        CommandId.BenchReconnectAll | CommandId.BenchRestoreDisplays | CommandId.BenchApplyPreset => CommandCategory.Bench
+        CommandId.SafetyDisarmShaker | CommandId.SafetyOpenStatus => CommandCategory.Safety
+        CommandId.DiagnosticsCopy | CommandId.DiagnosticsOpen => CommandCategory.Diagnostics
+    }
+}
+
+pub fn CommandId.provider(command: CommandId) -> CommandProvider {
+    command.category().provider()
+}
+
+pub fn CommandId.title(command: CommandId) -> str {
+    match command {
+        CommandId.SourceCamera => "Use Camera Source"
+        CommandId.SourceSynthetic => "Use Synthetic Source"
+        CommandId.SourceReplay => "Use Replay Source"
+        CommandId.SourceOpenRecording => "Open Recording..."
+        CommandId.RecordingStart => "Start Recording"
+        CommandId.RecordingStop => "Stop Recording"
+        CommandId.PreviewPause => "Pause Preview"
+        CommandId.PreviewResume => "Resume Preview"
+        CommandId.PreviewFit => "Fit Preview"
+        CommandId.ReplayPlayPause => "Replay Play / Pause"
+        CommandId.ReplaySeekBackward => "Replay Seek Back 5 s"
+        CommandId.ReplaySeekForward => "Replay Seek Forward 5 s"
+        CommandId.ReplaySeekBackwardLong => "Replay Seek Back 10 s"
+        CommandId.ReplaySeekForwardLong => "Replay Seek Forward 10 s"
+        CommandId.ReplayStepBackward => "Replay Step Back"
+        CommandId.ReplayStepForward => "Replay Step Forward"
+        CommandId.ReplayJumpStart => "Replay Jump to Start"
+        CommandId.ReplayJumpEnd => "Replay Jump to End"
+        CommandId.ReplaySpeedDown => "Replay Slower"
+        CommandId.ReplaySpeedUp => "Replay Faster"
+        CommandId.ReplayToggleLoop => "Replay Toggle Loop"
+        CommandId.ReplaySetInPoint => "Replay Set Loop In"
+        CommandId.ReplaySetOutPoint => "Replay Set Loop Out"
+        CommandId.ReplayClearRange => "Replay Clear Loop Range"
+        CommandId.SettingsOpen => "Open Settings"
+        CommandId.SettingsToggleTheme => "Toggle Window Theme"
+        CommandId.SettingsEditShortcuts => "Edit Playback Shortcuts"
+        CommandId.SettingsOpenShortcutMenu => "Open Shortcut Menu"
+        CommandId.SettingsOpenCommandPalette => "Open Command Palette"
+        CommandId.SettingsToggleFocusView => "Toggle Focus View"
+        CommandId.SettingsOpenAbout => "Open About"
+        CommandId.BenchReconnectAll => "Reconnect All Instruments"
+        CommandId.BenchRestoreDisplays => "Restore Bench Displays"
+        CommandId.BenchApplyPreset => "Apply Bench Preset"
+        CommandId.SafetyDisarmShaker => DISARM_SHAKER_LABEL
+        CommandId.SafetyOpenStatus => "Show Shaker Safety Status"
+        CommandId.DiagnosticsCopy => "Copy Diagnostics"
+        CommandId.DiagnosticsOpen => "Open Diagnostics"
+    }
+}
+
+pub fn CommandId.detail(command: CommandId) -> str {
+    match command {
+        CommandId.SourceCamera => "Select the live EVK4 camera source."
+        CommandId.SourceSynthetic => "Select the synthetic event generator source."
+        CommandId.SourceReplay => "Select recorded events as the preview source."
+        CommandId.SourceOpenRecording => "Open an MCAP recording for replay and provenance inspection."
+        CommandId.RecordingStart => "Arm the bench and begin writing the raw event recording."
+        CommandId.RecordingStop => "Flush, finalize and close the recording; preview keeps running."
+        CommandId.PreviewPause => "Pause preview rendering without stopping recording."
+        CommandId.PreviewResume => "Resume preview rendering without changing recording."
+        CommandId.PreviewFit => "Fit the event preview inside the viewport."
+        CommandId.ReplayPlayPause => "Toggle replay transport playback."
+        CommandId.ReplaySeekBackward => "Seek replay backward by five seconds."
+        CommandId.ReplaySeekForward => "Seek replay forward by five seconds."
+        CommandId.ReplaySeekBackwardLong => "Seek replay backward by ten seconds."
+        CommandId.ReplaySeekForwardLong => "Seek replay forward by ten seconds."
+        CommandId.ReplayStepBackward => "Step replay backward by one event."
+        CommandId.ReplayStepForward => "Step replay forward by one event."
+        CommandId.ReplayJumpStart => "Jump replay transport to the start."
+        CommandId.ReplayJumpEnd => "Jump replay transport to the end."
+        CommandId.ReplaySpeedDown => "Reduce replay playback speed."
+        CommandId.ReplaySpeedUp => "Increase replay playback speed."
+        CommandId.ReplayToggleLoop => "Toggle loop playback for the replay range."
+        CommandId.ReplaySetInPoint => "Set the replay loop In point."
+        CommandId.ReplaySetOutPoint => "Set the replay loop Out point."
+        CommandId.ReplayClearRange => "Clear the replay loop range."
+        CommandId.SettingsOpen => "Open application settings and preferences."
+        CommandId.SettingsToggleTheme => "Switch between dark and light window themes."
+        CommandId.SettingsEditShortcuts => "Edit playback keyboard bindings in Settings."
+        CommandId.SettingsOpenShortcutMenu => "Show configured keyboard shortcuts and their bindings."
+        CommandId.SettingsOpenCommandPalette => "Search and run available commands."
+        CommandId.SettingsToggleFocusView => "Hide toolbar, rails and timeline while keeping shaker safety controls."
+        CommandId.SettingsOpenAbout => "Show application version, platform and attribution."
+        CommandId.BenchReconnectAll => "Reconnect camera, piezo, waveform generator and oscilloscope."
+        CommandId.BenchRestoreDisplays => "Restore darkened instrument front-panel displays."
+        CommandId.BenchApplyPreset => "Apply the configured waveform generator and oscilloscope preset."
+        CommandId.SafetyDisarmShaker => "Command OUTPut OFF for the waveform generator shaker drive."
+        CommandId.SafetyOpenStatus => "Show truthful waveform generator output and interlock status."
+        CommandId.DiagnosticsCopy => "Copy the current grouped diagnostics report."
+        CommandId.DiagnosticsOpen => "Open the grouped diagnostics panel."
+    }
+}
+
+pub fn CommandId.keywords(command: CommandId) -> str {
+    match command {
+        CommandId.SourceCamera => "camera evk4 live source input"
+        CommandId.SourceSynthetic => "synthetic generator test source input"
+        CommandId.SourceReplay => "replay recorded mcap source input"
+        CommandId.SourceOpenRecording => "open file recording mcap replay provenance"
+        CommandId.RecordingStart => "start record mcap acquire trial"
+        CommandId.RecordingStop => "stop record mcap finalize flush"
+        CommandId.PreviewPause => "pause preview freeze stop view"
+        CommandId.PreviewResume => "resume preview continue start view"
+        CommandId.PreviewFit => "fit preview zoom window view"
+        CommandId.ReplayPlayPause => "replay play pause transport"
+        CommandId.ReplaySeekBackward => "replay seek backward back transport"
+        CommandId.ReplaySeekForward => "replay seek forward transport"
+        CommandId.ReplaySeekBackwardLong => "replay seek backward back long transport"
+        CommandId.ReplaySeekForwardLong => "replay seek forward long transport"
+        CommandId.ReplayStepBackward => "replay step backward back event transport"
+        CommandId.ReplayStepForward => "replay step forward event transport"
+        CommandId.ReplayJumpStart => "replay jump start beginning transport"
+        CommandId.ReplayJumpEnd => "replay jump end finish transport"
+        CommandId.ReplaySpeedDown => "replay speed slower slow transport"
+        CommandId.ReplaySpeedUp => "replay speed faster fast transport"
+        CommandId.ReplayToggleLoop => "replay loop toggle repeat transport"
+        CommandId.ReplaySetInPoint => "replay loop in point range"
+        CommandId.ReplaySetOutPoint => "replay loop out point range"
+        CommandId.ReplayClearRange => "replay loop clear range"
+        CommandId.SettingsOpen => "settings preferences configuration options"
+        CommandId.SettingsToggleTheme => "theme dark light appearance"
+        CommandId.SettingsEditShortcuts => "shortcuts keybindings bindings keyboard playback settings"
+        CommandId.SettingsOpenShortcutMenu => "shortcut menu keyboard bindings help"
+        CommandId.SettingsOpenCommandPalette => "command palette search actions"
+        CommandId.SettingsToggleFocusView => "focus view hide chrome workspace safety"
+        CommandId.SettingsOpenAbout => "about version platform credits attribution"
+        CommandId.BenchReconnectAll => "reconnect instruments camera piezo wavegen scope bench"
+        CommandId.BenchRestoreDisplays => "restore bench displays scope wavegen front panel"
+        CommandId.BenchApplyPreset => "bench preset wavegen scope waveform"
+        CommandId.SafetyDisarmShaker => "disarm shaker output off wavegen safety stop"
+        CommandId.SafetyOpenStatus => "safety status shaker output wavegen interlock"
+        CommandId.DiagnosticsCopy => "diagnostics copy report logs"
+        CommandId.DiagnosticsOpen => "diagnostics panel logs devices health"
+    }
+}
+
+pub fn CommandId.key_name(command: CommandId) -> str {
+    match command {
+        CommandId.SourceCamera => "source_camera"
+        CommandId.SourceSynthetic => "source_synthetic"
+        CommandId.SourceReplay => "source_replay"
+        CommandId.SourceOpenRecording => "source_open_recording"
+        CommandId.RecordingStart => "recording_start"
+        CommandId.RecordingStop => "recording_stop"
+        CommandId.PreviewPause => "preview_pause"
+        CommandId.PreviewResume => "preview_resume"
+        CommandId.PreviewFit => "preview_fit"
+        CommandId.ReplayPlayPause => "replay_play_pause"
+        CommandId.ReplaySeekBackward => "replay_seek_backward"
+        CommandId.ReplaySeekForward => "replay_seek_forward"
+        CommandId.ReplaySeekBackwardLong => "replay_seek_backward_long"
+        CommandId.ReplaySeekForwardLong => "replay_seek_forward_long"
+        CommandId.ReplayStepBackward => "replay_step_backward"
+        CommandId.ReplayStepForward => "replay_step_forward"
+        CommandId.ReplayJumpStart => "replay_jump_start"
+        CommandId.ReplayJumpEnd => "replay_jump_end"
+        CommandId.ReplaySpeedDown => "replay_speed_down"
+        CommandId.ReplaySpeedUp => "replay_speed_up"
+        CommandId.ReplayToggleLoop => "replay_toggle_loop"
+        CommandId.ReplaySetInPoint => "replay_set_in_point"
+        CommandId.ReplaySetOutPoint => "replay_set_out_point"
+        CommandId.ReplayClearRange => "replay_clear_range"
+        CommandId.SettingsOpen => "settings_open"
+        CommandId.SettingsToggleTheme => "settings_toggle_theme"
+        CommandId.SettingsEditShortcuts => "settings_edit_shortcuts"
+        CommandId.SettingsOpenShortcutMenu => "settings_open_shortcut_menu"
+        CommandId.SettingsOpenCommandPalette => "settings_open_command_palette"
+        CommandId.SettingsToggleFocusView => "settings_toggle_focus_view"
+        CommandId.SettingsOpenAbout => "settings_open_about"
+        CommandId.BenchReconnectAll => "bench_reconnect_all"
+        CommandId.BenchRestoreDisplays => "bench_restore_displays"
+        CommandId.BenchApplyPreset => "bench_apply_preset"
+        CommandId.SafetyDisarmShaker => "safety_disarm_shaker"
+        CommandId.SafetyOpenStatus => "safety_open_status"
+        CommandId.DiagnosticsCopy => "diagnostics_copy"
+        CommandId.DiagnosticsOpen => "diagnostics_open"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisabledReason {
+    MissingHardware(HardwareCapability)
+    HardwareUnknown(HardwareCapability)
+    RecordingAlreadyActive
+    RecordingNotActive
+    RecordingAlreadyStopping
+    PreviewUnavailable
+    PreviewNotRunning
+    PreviewAlreadyPaused
+    PreviewAlreadyRunning
+    ReplayUnavailable
+    ReplayEmpty
+    SupervisorUnavailable
+    SafetyFaulted
+}
+
+pub fn DisabledReason.label(reason: DisabledReason) -> str {
+    match reason {
+        DisabledReason.MissingHardware(capability) => "requires ${capability.label()}"
+        DisabledReason.HardwareUnknown(capability) => "hardware unknown: ${capability.label()}"
+        DisabledReason.RecordingAlreadyActive => "recording is already active"
+        DisabledReason.RecordingNotActive => "no recording is active"
+        DisabledReason.RecordingAlreadyStopping => "recording is already stopping"
+        DisabledReason.PreviewUnavailable => "preview is unavailable"
+        DisabledReason.PreviewNotRunning => "preview is not running"
+        DisabledReason.PreviewAlreadyPaused => "preview is already paused"
+        DisabledReason.PreviewAlreadyRunning => "preview is already running"
+        DisabledReason.ReplayUnavailable => "replay is unavailable"
+        DisabledReason.ReplayEmpty => "replay recording is empty"
+        DisabledReason.SupervisorUnavailable => "supervisor is unavailable"
+        DisabledReason.SafetyFaulted => "shaker safety interlock is faulted"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandAvailability {
+    Enabled
+    Disabled(DisabledReason)
+}
+
+pub fn CommandAvailability.is_enabled(availability: CommandAvailability) -> bool {
+    availability is CommandAvailability.Enabled
+}
+
+pub fn CommandAvailability.reason(availability: CommandAvailability) -> Option<DisabledReason> {
+    match availability {
+        CommandAvailability.Enabled => .None
+        CommandAvailability.Disabled(reason) => .Some(reason)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandEffect {
+    SelectSource(CommandSource)
+    OpenRecording
+    StartRecording
+    StopRecording
+    PausePreview
+    ResumePreview
+    FitPreview
+    Playback(prophesee_capture.PlaybackAction)
+    OpenSettings
+    ToggleTheme
+    EditShortcuts
+    OpenShortcutMenu
+    OpenCommandPalette
+    ToggleFocusView
+    OpenAbout
+    ReconnectAll
+    RestoreBenchDisplays
+    ApplyBenchPreset
+    RequestDisarm
+    ShowSafetyStatus
+    CopyDiagnostics
+    OpenDiagnostics
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandDecision {
+    Disabled(DisabledReason)
+    Allowed(CommandEffect)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShakerSafetyState {
+    Unknown
+    ConfirmedOff
+    ConfirmedOn
+    DisarmPending
+    Faulted
+}
+
+@derive(Copy, Eq, Show)
+pub struct CommandContext {
+    pub hardware: HardwareAvailability = HardwareAvailability {}
+    pub recording_phase: prophesee_capture.RecordingPhase = prophesee_capture.RecordingPhase.Idle
+    pub preview: PreviewStatus = PreviewStatus.Unavailable
+    pub replay: ReplayStatus = ReplayStatus.Unavailable
+    pub supervisor_online: bool = false
+    pub safety: ShakerSafetyState = ShakerSafetyState.Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub enum SafetyBannerTone {
+    Neutral
+    Unknown
+    EnergizedHazard
+    Pending
+    Faulted
+}
+
+pub fn SafetyBannerTone.name(tone: SafetyBannerTone) -> str {
+    match tone {
+        SafetyBannerTone.Neutral => "neutral"
+        SafetyBannerTone.Unknown => "unknown"
+        SafetyBannerTone.EnergizedHazard => "energized_hazard"
+        SafetyBannerTone.Pending => "pending"
+        SafetyBannerTone.Faulted => "faulted"
+    }
+}
+
+pub fn ShakerSafetyState.label(state: ShakerSafetyState) -> str {
+    match state {
+        ShakerSafetyState.Unknown => "Unknown"
+        ShakerSafetyState.ConfirmedOff => "Confirmed OFF"
+        ShakerSafetyState.ConfirmedOn => "Confirmed ON"
+        ShakerSafetyState.DisarmPending => "Disarm pending"
+        ShakerSafetyState.Faulted => "Faulted"
+    }
+}
+
+pub fn ShakerSafetyState.name(state: ShakerSafetyState) -> str {
+    match state {
+        ShakerSafetyState.Unknown => "unknown"
+        ShakerSafetyState.ConfirmedOff => "confirmed_off"
+        ShakerSafetyState.ConfirmedOn => "confirmed_on"
+        ShakerSafetyState.DisarmPending => "disarm_pending"
+        ShakerSafetyState.Faulted => "faulted"
+    }
+}
+
+pub fn ShakerSafetyState.banner_text(state: ShakerSafetyState) -> str {
+    match state {
+        ShakerSafetyState.Unknown => "Wavegen output: Unknown (link unavailable — verify amplifier physically)"
+        ShakerSafetyState.ConfirmedOff => "Wavegen output: OFF (OUTPut OFF confirmed)"
+        ShakerSafetyState.ConfirmedOn => "SHAKER LIVE · OUTPut ON"
+        ShakerSafetyState.DisarmPending => "Disarm pending — confirming OUTPut OFF"
+        ShakerSafetyState.Faulted => "Disarm faulted — turn off the amplifier physically"
+    }
+}
+
+pub fn ShakerSafetyState.tone(state: ShakerSafetyState) -> SafetyBannerTone {
+    match state {
+        ShakerSafetyState.Unknown => SafetyBannerTone.Unknown
+        ShakerSafetyState.ConfirmedOff => SafetyBannerTone.Neutral
+        ShakerSafetyState.ConfirmedOn => SafetyBannerTone.EnergizedHazard
+        ShakerSafetyState.DisarmPending => SafetyBannerTone.Pending
+        ShakerSafetyState.Faulted => SafetyBannerTone.Faulted
+    }
+}
+
+pub fn ShakerSafetyState.is_energized(state: ShakerSafetyState) -> bool {
+    state is ShakerSafetyState.ConfirmedOn
+}
+
+pub fn ShakerSafetyState.is_truthfully_off(state: ShakerSafetyState) -> bool {
+    state is ShakerSafetyState.ConfirmedOff
+}
+
+pub fn safety_banner_tokens(tone: SafetyBannerTone) -> (prophesee_capture.PaletteToken, prophesee_capture.PaletteToken, prophesee_capture.PaletteToken) {
+    match tone {
+        SafetyBannerTone.Neutral => (prophesee_capture.PaletteToken.Surface, prophesee_capture.PaletteToken.Text, prophesee_capture.PaletteToken.Border)
+        SafetyBannerTone.Unknown => (prophesee_capture.PaletteToken.Warning, prophesee_capture.PaletteToken.WarningInk, prophesee_capture.PaletteToken.Warning)
+        SafetyBannerTone.EnergizedHazard => (prophesee_capture.PaletteToken.HazardEnergized, prophesee_capture.PaletteToken.HazardInk, prophesee_capture.PaletteToken.HazardEnergized)
+        SafetyBannerTone.Pending => (prophesee_capture.PaletteToken.Warning, prophesee_capture.PaletteToken.WarningInk, prophesee_capture.PaletteToken.Warning)
+        SafetyBannerTone.Faulted => (prophesee_capture.PaletteToken.Danger, prophesee_capture.PaletteToken.DangerInk, prophesee_capture.PaletteToken.Danger)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusViewMode {
+    Standard
+    Focus
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusControlSource {
+    Button
+    Menu
+    Shortcut
+    CommandPalette
+    Escape
+}
+
+pub fn FocusControlSource.key_name(source: FocusControlSource) -> str {
+    match source {
+        FocusControlSource.Button => "button"
+        FocusControlSource.Menu => "menu"
+        FocusControlSource.Shortcut => "shortcut"
+        FocusControlSource.CommandPalette => "command_palette"
+        FocusControlSource.Escape => "escape"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisarmRequestSource {
+    FocusButton
+    Shortcut
+    CommandPalette
+    Menu
+    Voice
+}
+
+pub fn DisarmRequestSource.key_name(source: DisarmRequestSource) -> str {
+    match source {
+        DisarmRequestSource.FocusButton => "focus_button"
+        DisarmRequestSource.Shortcut => "shortcut"
+        DisarmRequestSource.CommandPalette => "command_palette"
+        DisarmRequestSource.Menu => "menu"
+        DisarmRequestSource.Voice => "voice"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FocusTransition {
+    Enter
+    Exit
+    Toggle
+}
+
+pub fn FocusTransition.key_name(transition: FocusTransition) -> str {
+    match transition {
+        FocusTransition.Enter => "enter"
+        FocusTransition.Exit => "exit"
+        FocusTransition.Toggle => "toggle"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellRegion {
+    Toolbar
+    LeftRail
+    RightRail
+    Timeline
+    FocusContent
+    SafetyControls
+}
+
+pub fn ShellRegion.key_name(shell_region: ShellRegion) -> str {
+    match shell_region {
+        ShellRegion.Toolbar => "toolbar"
+        ShellRegion.LeftRail => "left_rail"
+        ShellRegion.RightRail => "right_rail"
+        ShellRegion.Timeline => "timeline"
+        ShellRegion.FocusContent => "focus_content"
+        ShellRegion.SafetyControls => "safety_controls"
+    }
+}
+
+pub fn shell_region_visible(focus: FocusViewMode, shell_region: ShellRegion) -> bool {
+    match focus {
+        FocusViewMode.Standard => true
+        FocusViewMode.Focus => match shell_region {
+            ShellRegion.FocusContent | ShellRegion.SafetyControls => true
+            ShellRegion.Toolbar | ShellRegion.LeftRail | ShellRegion.RightRail | ShellRegion.Timeline => false
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandOverlay {
+    None
+    Palette
+    ShortcutMenu
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaletteKey {
+    Up
+    Down
+    Home
+    End
+    PageUp
+    PageDown
+    Enter
+    Escape
+}
+
+pub fn PaletteKey.key_name(key: PaletteKey) -> str {
+    match key {
+        PaletteKey.Up => "up"
+        PaletteKey.Down => "down"
+        PaletteKey.Home => "home"
+        PaletteKey.End => "end"
+        PaletteKey.PageUp => "page_up"
+        PaletteKey.PageDown => "page_down"
+        PaletteKey.Enter => "enter"
+        PaletteKey.Escape => "escape"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueryRejectReason {
+    TooLong
+    ContainsControl
+}
+
+pub fn QueryRejectReason.key_name(reason: QueryRejectReason) -> str {
+    match reason {
+        QueryRejectReason.TooLong => "query_too_long"
+        QueryRejectReason.ContainsControl => "query_contains_control"
+    }
+}
+
+@derive(Eq, Show)
+pub struct PaletteState {
+    pub query: str = ""
+    pub selected: u64 = 0u64
+    pub scroll_top: u64 = 0u64
+    pub visible_rows: u64 = COMMAND_PALETTE_VISIBLE_ROWS
+}
+
+@derive(Eq, Show)
+pub struct CommandsState {
+    pub focus: FocusViewMode = FocusViewMode.Standard
+    pub overlay: CommandOverlay = CommandOverlay.None
+    pub palette: PaletteState = PaletteState {}
+    pub safety: ShakerSafetyState = ShakerSafetyState.Unknown
+    pub safety_generation: u64 = 0u64
+}
+
+pub fn PaletteState.navigate(mut palette: PaletteState, key: PaletteKey, result_count: u64) {
+    if result_count == 0u64 {
+        palette.selected = 0u64
+        palette.scroll_top = 0u64
+        return
+    }
+    let last = result_count - 1u64
+    if palette.selected > last {
+        palette.selected = last
+    }
+    let visible = if palette.visible_rows == 0u64 { 1u64 } else { palette.visible_rows }
+    match key {
+        PaletteKey.Up => {
+            if palette.selected == 0u64 { palette.selected = last } else { palette.selected -= 1u64 }
+        }
+        PaletteKey.Down => {
+            if palette.selected >= last { palette.selected = 0u64 } else { palette.selected += 1u64 }
+        }
+        PaletteKey.Home => palette.selected = 0u64
+        PaletteKey.End => palette.selected = last
+        PaletteKey.PageUp => {
+            if palette.selected > visible { palette.selected -= visible } else { palette.selected = 0u64 }
+        }
+        PaletteKey.PageDown => {
+            let candidate = palette.selected + visible
+            if candidate > last { palette.selected = last } else { palette.selected = candidate }
+        }
+        PaletteKey.Enter | PaletteKey.Escape => ()
+    }
+    if palette.selected < palette.scroll_top {
+        palette.scroll_top = palette.selected
+    } else if palette.selected >= palette.scroll_top + visible {
+        palette.scroll_top = palette.selected - visible + 1u64
+    }
+    let max_top = if result_count > visible { result_count - visible } else { 0u64 }
+    if palette.scroll_top > max_top {
+        palette.scroll_top = max_top
+    }
+}
+
+pub fn palette_visible_range(palette: PaletteState, result_count: u64) -> (u64, u64) {
+    let visible = if palette.visible_rows == 0u64 { 1u64 } else { palette.visible_rows }
+    if result_count == 0u64 {
+        return (0u64, 0u64)
+    }
+    let start = if palette.scroll_top < result_count { palette.scroll_top } else { 0u64 }
+    let end_raw = start + visible
+    let end = if end_raw > result_count { result_count } else { end_raw }
+    (start, end)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutKey {
+    Char { ch: u32 }
+    Space
+    Tab
+    Enter
+    Escape
+    Backspace
+    Delete
+    Home
+    End
+    PageUp
+    PageDown
+    Up
+    Down
+    Left
+    Right
+    Function { n: u8 }
+}
+
+pub fn ShortcutKey.token(key: ShortcutKey) -> str {
+    match key {
+        ShortcutKey.Char { ch } => std.text.from_scalar(ch)
+        ShortcutKey.Space => "space"
+        ShortcutKey.Tab => "tab"
+        ShortcutKey.Enter => "enter"
+        ShortcutKey.Escape => "escape"
+        ShortcutKey.Backspace => "backspace"
+        ShortcutKey.Delete => "delete"
+        ShortcutKey.Home => "home"
+        ShortcutKey.End => "end"
+        ShortcutKey.PageUp => "pageup"
+        ShortcutKey.PageDown => "pagedown"
+        ShortcutKey.Up => "up"
+        ShortcutKey.Down => "down"
+        ShortcutKey.Left => "left"
+        ShortcutKey.Right => "right"
+        ShortcutKey.Function { n } => {
+            let out = "f"
+            out.push_u64(n.to_u64())
+            out
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyChord {
+    pub ctrl: bool
+    pub alt: bool
+    pub shift: bool
+    pub cmd: bool
+    pub function: bool
+    pub key: ShortcutKey
+}
+
+pub fn KeyChord.normalized(chord: KeyChord) -> str {
+    let out = ""
+    if chord.ctrl { out.push("ctrl-") }
+    if chord.alt { out.push("alt-") }
+    if chord.shift { out.push("shift-") }
+    if chord.cmd { out.push("cmd-") }
+    if chord.function { out.push("fn-") }
+    out.push(chord.key.token())
+    out
+}
+
+pub fn KeyChord.to_ui_key(chord: KeyChord) -> Option<(ui.KeyIn, ui.Mods)> {
+    if chord.function {
+        return .None
+    }
+    let key: ui.KeyIn = match chord.key {
+        ShortcutKey.Char { ch } => ui.KeyIn.Char { ch }
+        ShortcutKey.Space => ui.KeyIn.Space
+        ShortcutKey.Tab => ui.KeyIn.Tab
+        ShortcutKey.Enter => ui.KeyIn.Enter
+        ShortcutKey.Escape => ui.KeyIn.Escape
+        ShortcutKey.Backspace => ui.KeyIn.Backspace
+        ShortcutKey.Delete => ui.KeyIn.Delete
+        ShortcutKey.Home => ui.KeyIn.Home
+        ShortcutKey.End => ui.KeyIn.End
+        ShortcutKey.PageUp => ui.KeyIn.PageUp
+        ShortcutKey.PageDown => ui.KeyIn.PageDown
+        ShortcutKey.Up => ui.KeyIn.Up
+        ShortcutKey.Down => ui.KeyIn.Down
+        ShortcutKey.Left => ui.KeyIn.Left
+        ShortcutKey.Right => ui.KeyIn.Right
+        ShortcutKey.Function { n } => ui.KeyIn.F { n }
+    }
+    let mods = ui.Mods { cmd: chord.cmd, shift: chord.shift, opt: chord.alt, ctrl: chord.ctrl }
+    .Some((key, mods))
+}
+
+pub fn KeyChord.from_ui_key(key: ui.KeyIn, mods: ui.Mods) -> Option<KeyChord> {
+    let mapped: Option<ShortcutKey> = match key {
+        ui.KeyIn.Tab => .Some(ShortcutKey.Tab)
+        ui.KeyIn.Enter => .Some(ShortcutKey.Enter)
+        ui.KeyIn.Escape => .Some(ShortcutKey.Escape)
+        ui.KeyIn.Backspace => .Some(ShortcutKey.Backspace)
+        ui.KeyIn.Space => .Some(ShortcutKey.Space)
+        ui.KeyIn.Delete => .Some(ShortcutKey.Delete)
+        ui.KeyIn.Home => .Some(ShortcutKey.Home)
+        ui.KeyIn.End => .Some(ShortcutKey.End)
+        ui.KeyIn.PageUp => .Some(ShortcutKey.PageUp)
+        ui.KeyIn.PageDown => .Some(ShortcutKey.PageDown)
+        ui.KeyIn.Left => .Some(ShortcutKey.Left)
+        ui.KeyIn.Right => .Some(ShortcutKey.Right)
+        ui.KeyIn.Up => .Some(ShortcutKey.Up)
+        ui.KeyIn.Down => .Some(ShortcutKey.Down)
+        ui.KeyIn.F { n } => .Some(ShortcutKey.Function { n })
+        ui.KeyIn.Char { ch } => .Some(ShortcutKey.Char { ch })
+        ui.KeyIn.Hotkey { .. } => .None
+    }
+    match mapped {
+        .Some(chord_key) => .Some(KeyChord {
+            ctrl: mods.ctrl
+            alt: mods.opt
+            shift: mods.shift
+            cmd: mods.cmd
+            function: false
+            key: chord_key
+        })
+        .None => .None
+    }
+}
+
+priv fn strip_shortcut_prefix(text: str, prefix: str) -> Option<str> {
+    try {
+        .Some(text.strip_prefix(prefix)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn parse_shortcut_key(token: str) -> Option<ShortcutKey> {
+    if std.text.char_count(token) == 1u64 {
+        if token.len() == 1u64 {
+            return .Some(ShortcutKey.Char { ch: token.byte(0u64).to_u32() })
+        }
+        return .None
+    }
+    if token == "space" { return .Some(ShortcutKey.Space) }
+    if token == "tab" { return .Some(ShortcutKey.Tab) }
+    if token == "enter" { return .Some(ShortcutKey.Enter) }
+    if token == "escape" { return .Some(ShortcutKey.Escape) }
+    if token == "backspace" { return .Some(ShortcutKey.Backspace) }
+    if token == "delete" { return .Some(ShortcutKey.Delete) }
+    if token == "home" { return .Some(ShortcutKey.Home) }
+    if token == "end" { return .Some(ShortcutKey.End) }
+    if token == "pageup" { return .Some(ShortcutKey.PageUp) }
+    if token == "pagedown" { return .Some(ShortcutKey.PageDown) }
+    if token == "up" { return .Some(ShortcutKey.Up) }
+    if token == "down" { return .Some(ShortcutKey.Down) }
+    if token == "left" { return .Some(ShortcutKey.Left) }
+    if token == "right" { return .Some(ShortcutKey.Right) }
+    if token.starts_with("f") && token.len() >= 2u64 && token.len() <= 3u64 {
+        let digits = try { token.strip_prefix("f")? } catch {
+            std.NotFound { .. } => ""
+        }
+        let parsed = try { std.num.parse_u64(digits)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None
+        }
+        if parsed >= 1u64 && parsed <= 12u64 {
+            return .Some(ShortcutKey.Function { n: parsed.to_u8() })
+        }
+    }
+    .None
+}
+
+priv fn parse_normalized_shortcut(normalized: str) -> Option<KeyChord> {
+    let ctrl = false
+    let alt = false
+    let shift = false
+    let cmd = false
+    let function = false
+    let rest = normalized.clone()
+    match strip_shortcut_prefix(rest, "ctrl-") {
+        .Some(trimmed) => {
+            ctrl = true
+            rest = trimmed
+        }
+        .None => ()
+    }
+    match strip_shortcut_prefix(rest, "alt-") {
+        .Some(trimmed) => {
+            alt = true
+            rest = trimmed
+        }
+        .None => ()
+    }
+    match strip_shortcut_prefix(rest, "shift-") {
+        .Some(trimmed) => {
+            shift = true
+            rest = trimmed
+        }
+        .None => ()
+    }
+    match strip_shortcut_prefix(rest, "cmd-") {
+        .Some(trimmed) => {
+            cmd = true
+            rest = trimmed
+        }
+        .None => ()
+    }
+    match strip_shortcut_prefix(rest, "fn-") {
+        .Some(trimmed) => {
+            function = true
+            rest = trimmed
+        }
+        .None => ()
+    }
+    match parse_shortcut_key(rest) {
+        .Some(chord_key) => .Some(KeyChord {
+            ctrl
+            alt
+            shift
+            cmd
+            function
+            key: chord_key
+        })
+        .None => .None
+    }
+}
+
+pub fn parse_shortcut_binding(value: str) -> KeyChord fails { ShortcutBindingError } {
+    let normalized = try { prophesee_capture.normalize_binding(value)? } catch {
+        source => fail ShortcutBindingError.Settings { source }
+    }
+    match parse_normalized_shortcut(normalized) {
+        .Some(chord) => chord
+        .None => fail ShortcutBindingError.InvalidKey { key: normalized.clone() }
+    }
+}
+
+pub fn normalize_shortcut(value: str) -> str fails { ShortcutBindingError } {
+    let chord = parse_shortcut_binding(value)?
+    chord.normalized()
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutAction {
+    ToggleCommandPalette
+    ToggleFocusView
+    OpenShortcutMenu
+    DisarmShaker
+    Playback(prophesee_capture.PlaybackAction)
+}
+
+pub fn ShortcutAction.config_key(action: ShortcutAction) -> str {
+    match action {
+        ShortcutAction.ToggleCommandPalette => "toggle_command_palette"
+        ShortcutAction.ToggleFocusView => "toggle_focus_view"
+        ShortcutAction.OpenShortcutMenu => "open_shortcut_menu"
+        ShortcutAction.DisarmShaker => "disarm_shaker"
+        ShortcutAction.Playback(playback) => {
+            let out = "playback."
+            out.push(playback.config_key())
+            out
+        }
+    }
+}
+
+pub fn ShortcutAction.label(action: ShortcutAction) -> str {
+    match action {
+        ShortcutAction.ToggleCommandPalette => "Toggle Command Palette"
+        ShortcutAction.ToggleFocusView => "Toggle Focus View"
+        ShortcutAction.OpenShortcutMenu => "Open Shortcut Menu"
+        ShortcutAction.DisarmShaker => DISARM_SHAKER_LABEL
+        ShortcutAction.Playback(playback) => playback.label()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutSection {
+    Safety
+    Global
+    Playback
+}
+
+pub fn ShortcutSection.label(section: ShortcutSection) -> str {
+    match section {
+        ShortcutSection.Safety => "Safety"
+        ShortcutSection.Global => "Global"
+        ShortcutSection.Playback => "Playback"
+    }
+}
+
+pub fn ShortcutAction.section(action: ShortcutAction) -> ShortcutSection {
+    match action {
+        ShortcutAction.DisarmShaker => ShortcutSection.Safety
+        ShortcutAction.ToggleCommandPalette | ShortcutAction.ToggleFocusView | ShortcutAction.OpenShortcutMenu => ShortcutSection.Global
+        ShortcutAction.Playback(_) => ShortcutSection.Playback
+    }
+}
+
+pub const COMMAND_SHORTCUT_ACTIONS: [ShortcutAction; 4] = [
+    ShortcutAction.ToggleCommandPalette,
+    ShortcutAction.ToggleFocusView,
+    ShortcutAction.OpenShortcutMenu,
+    ShortcutAction.DisarmShaker,
+]
+
+@derive(Eq, Show)
+pub struct CommandShortcuts {
+    pub toggle_palette: Vec<str>
+    pub toggle_focus_view: Vec<str>
+    pub open_shortcut_menu: Vec<str>
+    pub disarm_shaker: Vec<str>
+}
+
+pub fn CommandShortcuts.new() -> CommandShortcuts {
+    CommandShortcuts {
+        toggle_palette: ["cmd-k"]
+        toggle_focus_view: ["shift-cmd-f"]
+        open_shortcut_menu: ["shift-cmd-k"]
+        disarm_shaker: ["shift-cmd-d"]
+    }
+}
+
+@derive(Eq, Show)
+pub enum ShortcutBindingError {
+    Settings { source: prophesee_capture.ShortcutError }
+    InvalidKey { key: str }
+    UnsupportedUiKey { key: str }
+    MissingBinding { action: ShortcutAction }
+    Conflict { binding: str, existing: ShortcutAction, incoming: ShortcutAction }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutResolution {
+    Unbound
+    Bound(ShortcutAction)
+}
+
+pub struct ShortcutConfiguration {
+    pub commands: CommandShortcuts
+    pub playback: prophesee_capture.PlaybackShortcuts
+}
+
+pub fn ShortcutConfiguration.from_settings(settings: prophesee_capture.Settings, commands: CommandShortcuts) -> ShortcutConfiguration {
+    ShortcutConfiguration {
+        commands: commands.clone()
+        playback: settings.playback_shortcuts.clone()
+    }
+}
+
+pub fn ShortcutConfiguration.bindings(config: ShortcutConfiguration, action: ShortcutAction) -> Vec<str> {
+    match action {
+        ShortcutAction.ToggleCommandPalette => config.commands.toggle_palette.clone()
+        ShortcutAction.ToggleFocusView => config.commands.toggle_focus_view.clone()
+        ShortcutAction.OpenShortcutMenu => config.commands.open_shortcut_menu.clone()
+        ShortcutAction.DisarmShaker => config.commands.disarm_shaker.clone()
+        ShortcutAction.Playback(playback) => config.playback.bindings(playback)
+    }
+}
+
+priv fn command_shortcut_actions_all() -> Vec<ShortcutAction> {
+    let actions: Vec<ShortcutAction> = []
+    for action in COMMAND_SHORTCUT_ACTIONS {
+        actions.push(action)
+    }
+    for playback in prophesee_capture.PLAYBACK_ACTIONS {
+        actions.push(ShortcutAction.Playback(playback))
+    }
+    actions
+}
+
+@derive(Copy, Eq, Show)
+priv struct SeenShortcut {
+    action: ShortcutAction
+    chord: KeyChord
+}
+
+pub fn ShortcutConfiguration.validate(config: ShortcutConfiguration) -> () fails { ShortcutBindingError } {
+    let actions = command_shortcut_actions_all()
+    let seen: Vec<SeenShortcut> = []
+    for action in actions {
+        let bindings = config.bindings(action)
+        if bindings.len() == 0u64 {
+            fail ShortcutBindingError.MissingBinding { action }
+        }
+        for binding in bindings {
+            let chord = parse_shortcut_binding(binding)?
+            let duplicate: Option<SeenShortcut> = .None
+            let i = 0u64
+            while i < seen.len() {
+                match seen.get_cloned(i) {
+                    .Some(previous) => {
+                        if previous.chord == chord {
+                            duplicate = .Some(previous)
+                            break
+                        }
+                    }
+                    .None => ()
+                }
+                i += 1u64
+            }
+            match duplicate {
+                .Some(previous) => fail ShortcutBindingError.Conflict {
+                    binding: chord.normalized()
+                    existing: previous.action
+                    incoming: action
+                },
+                .None => seen.push(SeenShortcut { action, chord })
+            }
+        }
+    }
+}
+
+pub fn ShortcutConfiguration.resolve(config: ShortcutConfiguration, chord: KeyChord) -> ShortcutResolution fails { ShortcutBindingError } {
+    config.validate()?
+    let actions = command_shortcut_actions_all()
+    for action in actions {
+        let bindings = config.bindings(action)
+        for binding in bindings {
+            let configured = parse_shortcut_binding(binding)?
+            if configured == chord {
+                return ShortcutResolution.Bound(action)
+            }
+        }
+    }
+    ShortcutResolution.Unbound
+}
+
+pub fn ShortcutConfiguration.set_binding(mut config: ShortcutConfiguration, action: ShortcutAction, bindings: Vec<str>) -> () fails { ShortcutBindingError } {
+    let candidate = config.clone()
+    let normalized: Vec<str> = []
+    for binding in bindings {
+        let chord = parse_shortcut_binding(binding)?
+        normalized.push(chord.normalized())
+    }
+    match action {
+        ShortcutAction.ToggleCommandPalette => candidate.commands.toggle_palette = normalized,
+        ShortcutAction.ToggleFocusView => candidate.commands.toggle_focus_view = normalized,
+        ShortcutAction.OpenShortcutMenu => candidate.commands.open_shortcut_menu = normalized,
+        ShortcutAction.DisarmShaker => candidate.commands.disarm_shaker = normalized,
+        ShortcutAction.Playback(playback) => {
+            try { candidate.playback.set_bindings_for_load(playback, normalized)? } catch {
+                source => fail ShortcutBindingError.Settings { source }
+            }
+        }
+    }
+    candidate.validate()?
+    config = candidate
+}
+
+pub fn ShortcutConfiguration.apply_to_settings(config: ShortcutConfiguration, settings: prophesee_capture.Settings) -> prophesee_capture.Settings fails { prophesee_capture.SettingsError } {
+    settings.apply(prophesee_capture.SettingsEdit.SetPlaybackShortcuts(config.playback.clone()))?
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShortcutKeyBinding {
+    pub key: ui.KeyIn
+    pub mods: ui.Mods
+    pub chord: KeyChord
+}
+
+pub fn configured_key_bindings(settings: prophesee_capture.Settings, shortcuts: CommandShortcuts) -> Vec<ShortcutKeyBinding> fails { ShortcutBindingError } {
+    let config = ShortcutConfiguration.from_settings(settings, shortcuts)
+    config.validate()?
+    let bindings: Vec<ShortcutKeyBinding> = []
+    for action in command_shortcut_actions_all() {
+        for binding in config.bindings(action) {
+            let chord = parse_shortcut_binding(binding)?
+            match chord.to_ui_key() {
+                .Some(pair) => {
+                    let (key, mods) = pair
+                    bindings.push(ShortcutKeyBinding { key, mods, chord })
+                }
+                .None => fail ShortcutBindingError.UnsupportedUiKey { key: chord.normalized() }
+            }
+        }
+    }
+    bindings
+}
+
+pub fn resolve_shortcut(settings: prophesee_capture.Settings, shortcuts: CommandShortcuts, chord: KeyChord) -> ShortcutResolution fails { ShortcutBindingError } {
+    let config = ShortcutConfiguration.from_settings(settings, shortcuts)
+    let resolution = config.resolve(chord)?
+    resolution
+}
+
+@derive(Eq, Show)
+pub struct ShortcutMenuRow {
+    pub action: ShortcutAction
+    pub section: ShortcutSection
+    pub label: str
+    pub bindings: str
+    pub availability: CommandAvailability
+}
+
+pub fn shortcut_menu_rows(settings: prophesee_capture.Settings, shortcuts: CommandShortcuts, context: CommandContext) -> Vec<ShortcutMenuRow> fails { ShortcutBindingError } {
+    let config = ShortcutConfiguration.from_settings(settings, shortcuts)
+    config.validate()?
+    let actions: Vec<ShortcutAction> = []
+    actions.push(ShortcutAction.DisarmShaker)
+    for action in COMMAND_SHORTCUT_ACTIONS {
+        if !(action is ShortcutAction.DisarmShaker) {
+            actions.push(action)
+        }
+    }
+    for playback in prophesee_capture.PLAYBACK_ACTIONS {
+        actions.push(ShortcutAction.Playback(playback))
+    }
+    let rows: Vec<ShortcutMenuRow> = []
+    for action in actions {
+        let bindings = config.bindings(action)
+        let joined = std.text.join(bindings, " or ")
+        let text = if joined.len() == 0u64 { "(unbound)" } else { joined }
+        let availability = shortcut_action_availability(action, context)
+        rows.push(ShortcutMenuRow {
+            action
+            section: action.section()
+            label: action.label()
+            bindings: text
+            availability
+        })
+    }
+    rows
+}
+
+pub fn ShortcutAction.availability(action: ShortcutAction, context: CommandContext) -> CommandAvailability {
+    match action {
+        ShortcutAction.DisarmShaker => CommandAvailability.Enabled
+        ShortcutAction.ToggleCommandPalette | ShortcutAction.ToggleFocusView | ShortcutAction.OpenShortcutMenu => CommandAvailability.Enabled
+        ShortcutAction.Playback(playback) => command_availability(playback_command_id(playback), context)
+    }
+}
+
+priv fn shortcut_action_availability(action: ShortcutAction, context: CommandContext) -> CommandAvailability {
+    action.availability(context)
+}
+
+pub fn playback_command_id(action: prophesee_capture.PlaybackAction) -> CommandId {
+    match action {
+        prophesee_capture.PlaybackAction.TogglePlayback => CommandId.ReplayPlayPause
+        prophesee_capture.PlaybackAction.SeekBackward => CommandId.ReplaySeekBackward
+        prophesee_capture.PlaybackAction.SeekForward => CommandId.ReplaySeekForward
+        prophesee_capture.PlaybackAction.SeekBackwardLong => CommandId.ReplaySeekBackwardLong
+        prophesee_capture.PlaybackAction.SeekForwardLong => CommandId.ReplaySeekForwardLong
+        prophesee_capture.PlaybackAction.StepBackward => CommandId.ReplayStepBackward
+        prophesee_capture.PlaybackAction.StepForward => CommandId.ReplayStepForward
+        prophesee_capture.PlaybackAction.JumpStart => CommandId.ReplayJumpStart
+        prophesee_capture.PlaybackAction.JumpEnd => CommandId.ReplayJumpEnd
+        prophesee_capture.PlaybackAction.SpeedDown => CommandId.ReplaySpeedDown
+        prophesee_capture.PlaybackAction.SpeedUp => CommandId.ReplaySpeedUp
+        prophesee_capture.PlaybackAction.ToggleLoop => CommandId.ReplayToggleLoop
+        prophesee_capture.PlaybackAction.SetInPoint => CommandId.ReplaySetInPoint
+        prophesee_capture.PlaybackAction.SetOutPoint => CommandId.ReplaySetOutPoint
+        prophesee_capture.PlaybackAction.ClearRange => CommandId.ReplayClearRange
+    }
+}
+
+pub fn command_required_capabilities(command: CommandId) -> Vec<HardwareCapability> {
+    let capabilities: Vec<HardwareCapability> = []
+    match command {
+        CommandId.SourceCamera => capabilities.push(HardwareCapability.Camera),
+        CommandId.RecordingStart => {
+            capabilities.push(HardwareCapability.Camera)
+            capabilities.push(HardwareCapability.Wavegen)
+        }
+        CommandId.BenchRestoreDisplays => capabilities.push(HardwareCapability.BenchDisplays),
+        CommandId.BenchApplyPreset => {
+            capabilities.push(HardwareCapability.Wavegen)
+            capabilities.push(HardwareCapability.Scope)
+        }
+        _ => ()
+    }
+    capabilities
+}
+
+pub fn command_effect(command: CommandId) -> CommandEffect {
+    match command {
+        CommandId.SourceCamera => CommandEffect.SelectSource(CommandSource.Camera)
+        CommandId.SourceSynthetic => CommandEffect.SelectSource(CommandSource.Synthetic)
+        CommandId.SourceReplay => CommandEffect.SelectSource(CommandSource.Replay)
+        CommandId.SourceOpenRecording => CommandEffect.OpenRecording
+        CommandId.RecordingStart => CommandEffect.StartRecording
+        CommandId.RecordingStop => CommandEffect.StopRecording
+        CommandId.PreviewPause => CommandEffect.PausePreview
+        CommandId.PreviewResume => CommandEffect.ResumePreview
+        CommandId.PreviewFit => CommandEffect.FitPreview
+        CommandId.ReplayPlayPause => CommandEffect.Playback(prophesee_capture.PlaybackAction.TogglePlayback)
+        CommandId.ReplaySeekBackward => CommandEffect.Playback(prophesee_capture.PlaybackAction.SeekBackward)
+        CommandId.ReplaySeekForward => CommandEffect.Playback(prophesee_capture.PlaybackAction.SeekForward)
+        CommandId.ReplaySeekBackwardLong => CommandEffect.Playback(prophesee_capture.PlaybackAction.SeekBackwardLong)
+        CommandId.ReplaySeekForwardLong => CommandEffect.Playback(prophesee_capture.PlaybackAction.SeekForwardLong)
+        CommandId.ReplayStepBackward => CommandEffect.Playback(prophesee_capture.PlaybackAction.StepBackward)
+        CommandId.ReplayStepForward => CommandEffect.Playback(prophesee_capture.PlaybackAction.StepForward)
+        CommandId.ReplayJumpStart => CommandEffect.Playback(prophesee_capture.PlaybackAction.JumpStart)
+        CommandId.ReplayJumpEnd => CommandEffect.Playback(prophesee_capture.PlaybackAction.JumpEnd)
+        CommandId.ReplaySpeedDown => CommandEffect.Playback(prophesee_capture.PlaybackAction.SpeedDown)
+        CommandId.ReplaySpeedUp => CommandEffect.Playback(prophesee_capture.PlaybackAction.SpeedUp)
+        CommandId.ReplayToggleLoop => CommandEffect.Playback(prophesee_capture.PlaybackAction.ToggleLoop)
+        CommandId.ReplaySetInPoint => CommandEffect.Playback(prophesee_capture.PlaybackAction.SetInPoint)
+        CommandId.ReplaySetOutPoint => CommandEffect.Playback(prophesee_capture.PlaybackAction.SetOutPoint)
+        CommandId.ReplayClearRange => CommandEffect.Playback(prophesee_capture.PlaybackAction.ClearRange)
+        CommandId.SettingsOpen => CommandEffect.OpenSettings
+        CommandId.SettingsToggleTheme => CommandEffect.ToggleTheme
+        CommandId.SettingsEditShortcuts => CommandEffect.EditShortcuts
+        CommandId.SettingsOpenShortcutMenu => CommandEffect.OpenShortcutMenu
+        CommandId.SettingsOpenCommandPalette => CommandEffect.OpenCommandPalette
+        CommandId.SettingsToggleFocusView => CommandEffect.ToggleFocusView
+        CommandId.SettingsOpenAbout => CommandEffect.OpenAbout
+        CommandId.BenchReconnectAll => CommandEffect.ReconnectAll
+        CommandId.BenchRestoreDisplays => CommandEffect.RestoreBenchDisplays
+        CommandId.BenchApplyPreset => CommandEffect.ApplyBenchPreset
+        CommandId.SafetyDisarmShaker => CommandEffect.RequestDisarm
+        CommandId.SafetyOpenStatus => CommandEffect.ShowSafetyStatus
+        CommandId.DiagnosticsCopy => CommandEffect.CopyDiagnostics
+        CommandId.DiagnosticsOpen => CommandEffect.OpenDiagnostics
+    }
+}
+
+pub fn command_availability(command: CommandId, context: CommandContext) -> CommandAvailability {
+    if command == CommandId.SafetyDisarmShaker || command == CommandId.SafetyOpenStatus {
+        return CommandAvailability.Enabled
+    }
+    for capability in command_required_capabilities(command) {
+        match context.hardware.status(capability) {
+            CapabilityAvailability.Available => ()
+            CapabilityAvailability.Unavailable => return CommandAvailability.Disabled(DisabledReason.MissingHardware(capability))
+            CapabilityAvailability.Unknown => return CommandAvailability.Disabled(DisabledReason.HardwareUnknown(capability))
+        }
+    }
+    match command {
+        CommandId.SafetyDisarmShaker | CommandId.SafetyOpenStatus => CommandAvailability.Enabled
+        CommandId.RecordingStart => {
+            match context.recording_phase {
+                prophesee_capture.RecordingPhase.Idle | prophesee_capture.RecordingPhase.Completed | prophesee_capture.RecordingPhase.Failed => ()
+                prophesee_capture.RecordingPhase.Starting | prophesee_capture.RecordingPhase.Recording | prophesee_capture.RecordingPhase.Flushing => return CommandAvailability.Disabled(DisabledReason.RecordingAlreadyActive)
+            }
+            if context.safety is ShakerSafetyState.Faulted {
+                return CommandAvailability.Disabled(DisabledReason.SafetyFaulted)
+            }
+            CommandAvailability.Enabled
+        }
+        CommandId.RecordingStop => match context.recording_phase {
+            prophesee_capture.RecordingPhase.Starting | prophesee_capture.RecordingPhase.Recording => CommandAvailability.Enabled
+            prophesee_capture.RecordingPhase.Flushing => CommandAvailability.Disabled(DisabledReason.RecordingAlreadyStopping)
+            prophesee_capture.RecordingPhase.Idle | prophesee_capture.RecordingPhase.Completed | prophesee_capture.RecordingPhase.Failed => CommandAvailability.Disabled(DisabledReason.RecordingNotActive)
+        }
+        CommandId.PreviewPause => match context.preview {
+            PreviewStatus.Running => CommandAvailability.Enabled
+            PreviewStatus.Unavailable => CommandAvailability.Disabled(DisabledReason.PreviewUnavailable)
+            PreviewStatus.Stopped => CommandAvailability.Disabled(DisabledReason.PreviewNotRunning)
+            PreviewStatus.Paused => CommandAvailability.Disabled(DisabledReason.PreviewAlreadyPaused)
+        }
+        CommandId.PreviewResume => match context.preview {
+            PreviewStatus.Paused => CommandAvailability.Enabled
+            PreviewStatus.Unavailable => CommandAvailability.Disabled(DisabledReason.PreviewUnavailable)
+            PreviewStatus.Stopped => CommandAvailability.Disabled(DisabledReason.PreviewNotRunning)
+            PreviewStatus.Running => CommandAvailability.Disabled(DisabledReason.PreviewAlreadyRunning)
+        }
+        CommandId.PreviewFit => match context.preview {
+            PreviewStatus.Unavailable => CommandAvailability.Disabled(DisabledReason.PreviewUnavailable)
+            PreviewStatus.Stopped | PreviewStatus.Running | PreviewStatus.Paused => CommandAvailability.Enabled
+        }
+        CommandId.ReplayPlayPause
+        | CommandId.ReplaySeekBackward
+        | CommandId.ReplaySeekForward
+        | CommandId.ReplaySeekBackwardLong
+        | CommandId.ReplaySeekForwardLong
+        | CommandId.ReplayStepBackward
+        | CommandId.ReplayStepForward
+        | CommandId.ReplayJumpStart
+        | CommandId.ReplayJumpEnd
+        | CommandId.ReplaySpeedDown
+        | CommandId.ReplaySpeedUp
+        | CommandId.ReplayToggleLoop
+        | CommandId.ReplaySetInPoint
+        | CommandId.ReplaySetOutPoint
+        | CommandId.ReplayClearRange => match context.replay {
+            ReplayStatus.Ready => CommandAvailability.Enabled
+            ReplayStatus.Empty => CommandAvailability.Disabled(DisabledReason.ReplayEmpty)
+            ReplayStatus.Unavailable => CommandAvailability.Disabled(DisabledReason.ReplayUnavailable)
+        }
+        CommandId.BenchReconnectAll | CommandId.BenchRestoreDisplays | CommandId.BenchApplyPreset => {
+            if context.supervisor_online { CommandAvailability.Enabled } else { CommandAvailability.Disabled(DisabledReason.SupervisorUnavailable) }
+        }
+        CommandId.DiagnosticsOpen => {
+            if context.supervisor_online { CommandAvailability.Enabled } else { CommandAvailability.Disabled(DisabledReason.SupervisorUnavailable) }
+        }
+        CommandId.SourceCamera | CommandId.SourceSynthetic | CommandId.SourceReplay | CommandId.SourceOpenRecording => CommandAvailability.Enabled
+        CommandId.SettingsOpen
+        | CommandId.SettingsToggleTheme
+        | CommandId.SettingsEditShortcuts
+        | CommandId.SettingsOpenShortcutMenu
+        | CommandId.SettingsOpenCommandPalette
+        | CommandId.SettingsToggleFocusView
+        | CommandId.SettingsOpenAbout => CommandAvailability.Enabled
+        CommandId.DiagnosticsCopy => CommandAvailability.Enabled
+    }
+}
+
+pub fn command_dispatch(command: CommandId, context: CommandContext) -> CommandDecision {
+    match command_availability(command, context) {
+        CommandAvailability.Enabled => CommandDecision.Allowed(command_effect(command))
+        CommandAvailability.Disabled(reason) => CommandDecision.Disabled(reason)
+    }
+}
+
+pub fn category_commands(category: CommandCategory) -> Vec<CommandId> {
+    let out: Vec<CommandId> = []
+    for command in COMMAND_IDS {
+        if command.category() == category {
+            out.push(command)
+        }
+    }
+    out
+}
+
+pub fn provider_commands(provider: CommandProvider) -> Vec<CommandId> {
+    let out: Vec<CommandId> = []
+    for command in COMMAND_IDS {
+        if command.provider() == provider {
+            out.push(command)
+        }
+    }
+    out
+}
+
+pub fn palette_command_table() -> [CommandId; 38] {
+    COMMAND_IDS
+}
+
+pub fn menu_command_for(command: CommandId) -> Option<prophesee_capture.platform.MenuCommand> {
+    match command {
+        CommandId.SourceOpenRecording => .Some(prophesee_capture.platform.MenuCommand.OpenRecording)
+        CommandId.RecordingStop => .Some(prophesee_capture.platform.MenuCommand.StopRecording)
+        CommandId.SettingsOpen => .Some(prophesee_capture.platform.MenuCommand.Settings)
+        CommandId.SettingsToggleFocusView => .Some(prophesee_capture.platform.MenuCommand.ToggleFocus)
+        CommandId.SettingsOpenAbout => .Some(prophesee_capture.platform.MenuCommand.About)
+        CommandId.BenchReconnectAll => .Some(prophesee_capture.platform.MenuCommand.ReconnectAll)
+        CommandId.SafetyDisarmShaker => .Some(prophesee_capture.platform.MenuCommand.DisarmShaker)
+        _ => .None
+    }
+}
+
+pub fn command_for_menu_command(command: prophesee_capture.platform.MenuCommand) -> Option<CommandId> {
+    match command {
+        prophesee_capture.platform.MenuCommand.About => .Some(CommandId.SettingsOpenAbout)
+        prophesee_capture.platform.MenuCommand.Settings => .Some(CommandId.SettingsOpen)
+        prophesee_capture.platform.MenuCommand.OpenRecording => .Some(CommandId.SourceOpenRecording)
+        prophesee_capture.platform.MenuCommand.StopRecording => .Some(CommandId.RecordingStop)
+        prophesee_capture.platform.MenuCommand.ToggleFocus => .Some(CommandId.SettingsToggleFocusView)
+        prophesee_capture.platform.MenuCommand.DisarmShaker => .Some(CommandId.SafetyDisarmShaker)
+        prophesee_capture.platform.MenuCommand.ReconnectAll => .Some(CommandId.BenchReconnectAll)
+        prophesee_capture.platform.MenuCommand.Quit => .None
+        prophesee_capture.platform.MenuCommand.CloseWindow => .None
+        prophesee_capture.platform.MenuCommand.EnterFullScreen => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct RankedCommand {
+    id: CommandId
+    tier: u64
+    title_len: u64
+    order: u64
+}
+
+priv fn command_all_terms_in(haystack: str, terms: Vec<str>) -> bool {
+    for term in terms {
+        if !haystack.contains(term) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn command_rank(command: CommandId, lower_query: str, terms: Vec<str>, order: u64) -> Option<RankedCommand> {
+    let title_lower = std.text.ascii_lower_str(command.title())
+    let detail_lower = std.text.ascii_lower_str(command.detail())
+    let category_lower = std.text.ascii_lower_str(command.category().label())
+    let provider_lower = std.text.ascii_lower_str(command.provider().label())
+    let title_detail = "${title_lower} ${detail_lower}"
+    let haystack = "${title_detail} ${command.keywords()} ${category_lower} ${provider_lower}"
+    for term in terms {
+        if !haystack.contains(term) {
+            return .None
+        }
+    }
+    let tier: u64 = if terms.len() == 0u64 {
+        0u64
+    } else if title_lower == lower_query {
+        1000u64
+    } else if title_lower.starts_with(lower_query) {
+        700u64
+    } else if title_lower.contains(lower_query) {
+        500u64
+    } else if command_all_terms_in(title_lower, terms) {
+        400u64
+    } else if command_all_terms_in(command.keywords(), terms) {
+        300u64
+    } else if command_all_terms_in(title_detail, terms) {
+        200u64
+    } else {
+        100u64
+    }
+    .Some(RankedCommand {
+        id: command
+        tier
+        title_len: if terms.len() == 0u64 { 0u64 } else { title_lower.len() }
+        order
+    })
+}
+
+priv fn ranked_before(a: RankedCommand, b: RankedCommand) -> bool {
+    if a.tier != b.tier {
+        return a.tier > b.tier
+    }
+    if a.title_len != b.title_len {
+        return a.title_len < b.title_len
+    }
+    a.order < b.order
+}
+
+pub fn palette_results(query: str, _context: CommandContext) -> Vec<CommandId> {
+    let trimmed = query.trim()
+    let lower_query = std.text.ascii_lower_str(trimmed)
+    let terms: Vec<str> = []
+    for part in lower_query.split(" ") {
+        let term = part.trim()
+        if term.len() > 0u64 {
+            terms.push(term)
+        }
+    }
+    let ranked: Vec<RankedCommand> = []
+    let order = 0u64
+    for command in COMMAND_IDS {
+        match command_rank(command, lower_query, terms, order) {
+            .Some(entry) => ranked.push(entry),
+            .None => ()
+        }
+        order += 1u64
+    }
+    let chosen: Vec<CommandId> = []
+    let ordered: Vec<CommandId> = []
+    while ordered.len() < ranked.len() {
+        let best: Option<RankedCommand> = .None
+        let i = 0u64
+        while i < ranked.len() {
+            match ranked.get_cloned(i) {
+                .Some(candidate) => {
+                    if !chosen.contains(candidate.id) {
+                        let take = match best {
+                            .Some(current) => ranked_before(candidate, current),
+                            .None => true
+                        }
+                        if take {
+                            best = .Some(candidate)
+                        }
+                    }
+                }
+                .None => ()
+            }
+            i += 1u64
+        }
+        match best {
+            .Some(best_item) => {
+                chosen.push(best_item.id)
+                ordered.push(best_item.id)
+            }
+            .None => break
+        }
+    }
+    ordered
+}
+
+priv fn bump_safety_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1u64)
+    if next == 0u64 { 1u64 } else { next }
+}
+
+pub fn request_shaker_disarm(mut state: CommandsState, source: DisarmRequestSource) -> CommandOutcome {
+    let generation = bump_safety_generation(state.safety_generation)
+    state.safety_generation = generation
+    state.safety = ShakerSafetyState.DisarmPending
+    CommandOutcome.SafetyDisarmRequested { generation, source }
+}
+
+pub fn apply_safety_confirmation(mut state: CommandsState, generation: u64) -> CommandOutcome {
+    match state.safety {
+        ShakerSafetyState.DisarmPending => {
+            if generation == state.safety_generation {
+                state.safety = ShakerSafetyState.ConfirmedOff
+                return CommandOutcome.SafetyDisarmConfirmed { generation }
+            }
+        }
+        _ => ()
+    }
+    CommandOutcome.SafetyCompletionRejected { generation }
+}
+
+pub fn apply_safety_failure(mut state: CommandsState, generation: u64) -> CommandOutcome {
+    match state.safety {
+        ShakerSafetyState.DisarmPending => {
+            if generation == state.safety_generation {
+                state.safety = ShakerSafetyState.Faulted
+                return CommandOutcome.SafetyDisarmFailed { generation }
+            }
+        }
+        _ => ()
+    }
+    CommandOutcome.SafetyCompletionRejected { generation }
+}
+
+pub fn mark_link_unavailable(mut state: CommandsState) -> CommandOutcome {
+    let previous = state.safety
+    let current: ShakerSafetyState = match previous {
+        ShakerSafetyState.ConfirmedOn | ShakerSafetyState.DisarmPending | ShakerSafetyState.Faulted => ShakerSafetyState.Faulted
+        ShakerSafetyState.Unknown | ShakerSafetyState.ConfirmedOff => ShakerSafetyState.Unknown
+    }
+    if previous is ShakerSafetyState.DisarmPending {
+        state.safety_generation = bump_safety_generation(state.safety_generation)
+    }
+    state.safety = current
+    CommandOutcome.SafetyLinkLost { previous, current }
+}
+
+pub fn apply_focus_transition(mut state: CommandsState, transition: FocusTransition, source: FocusControlSource) -> CommandOutcome {
+    match transition {
+        FocusTransition.Enter => match state.focus {
+            FocusViewMode.Standard => {
+                state.focus = FocusViewMode.Focus
+                CommandOutcome.FocusEntered { source }
+            }
+            FocusViewMode.Focus => CommandOutcome.FocusTransitionRejected { transition, current: state.focus }
+        }
+        FocusTransition.Exit => match state.focus {
+            FocusViewMode.Focus => {
+                state.focus = FocusViewMode.Standard
+                CommandOutcome.FocusExited { source }
+            }
+            FocusViewMode.Standard => CommandOutcome.FocusTransitionRejected { transition, current: state.focus }
+        }
+        FocusTransition.Toggle => match state.focus {
+            FocusViewMode.Standard => {
+                state.focus = FocusViewMode.Focus
+                CommandOutcome.FocusEntered { source }
+            }
+            FocusViewMode.Focus => {
+                state.focus = FocusViewMode.Standard
+                CommandOutcome.FocusExited { source }
+            }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum CommandMessage {
+    OpenPalette
+    ClosePalette
+    TogglePalette
+    PaletteQueryChanged { query: str }
+    PaletteMove { key: PaletteKey }
+    PaletteActivate
+    OpenShortcutMenu
+    CloseShortcutMenu
+    ToggleShortcutMenu
+    EnterFocusView { source: FocusControlSource }
+    ExitFocusView { source: FocusControlSource }
+    ToggleFocusView { source: FocusControlSource }
+    Escape
+    ActivateCommand { command: CommandId }
+    DisarmShaker { source: DisarmRequestSource }
+    SafetyConfirmed { generation: u64 }
+    SafetyFailed { generation: u64 }
+    LinkUnavailable
+    ShortcutChord { chord: KeyChord }
+}
+
+@derive(Eq, Show)
+pub enum CommandOutcome {
+    Noop
+    PaletteOpened
+    PaletteClosed
+    PaletteQueryUpdated { result_count: u64 }
+    PaletteQueryRejected { reason: QueryRejectReason }
+    SelectionMoved { selected: u64, scroll_top: u64, result_count: u64 }
+    NoMatches
+    ShortcutMenuOpened
+    ShortcutMenuClosed
+    FocusEntered { source: FocusControlSource }
+    FocusExited { source: FocusControlSource }
+    FocusTransitionRejected { transition: FocusTransition, current: FocusViewMode }
+    CommandDisabled { command: CommandId, reason: DisabledReason }
+    CommandDispatched { command: CommandId, effect: CommandEffect }
+    ShortcutRejected { error: ShortcutBindingError }
+    SafetyDisarmRequested { generation: u64, source: DisarmRequestSource }
+    SafetyDisarmConfirmed { generation: u64 }
+    SafetyDisarmFailed { generation: u64 }
+    SafetyCompletionRejected { generation: u64 }
+    SafetyLinkLost { previous: ShakerSafetyState, current: ShakerSafetyState }
+}
+
+priv fn close_palette_state(mut state: CommandsState) {
+    if state.overlay is CommandOverlay.Palette {
+        state.overlay = CommandOverlay.None
+    }
+    state.palette = PaletteState {}
+}
+
+priv fn open_palette_state(mut state: CommandsState) {
+    state.overlay = CommandOverlay.Palette
+    state.palette = PaletteState {}
+}
+
+priv fn query_rejection(query: str) -> Option<QueryRejectReason> {
+    if query.len() > COMMAND_PALETTE_MAX_QUERY_BYTES {
+        return .Some(QueryRejectReason.TooLong)
+    }
+    for code in query.chars() {
+        if code < 32u32 || code == 127u32 {
+            return .Some(QueryRejectReason.ContainsControl)
+        }
+    }
+    .None
+}
+
+priv fn palette_activate(mut state: CommandsState, context: CommandContext) -> CommandOutcome {
+    let results = palette_results(state.palette.query, context)
+    if results.len() == 0u64 {
+        return CommandOutcome.NoMatches
+    }
+    let selected = state.palette.selected
+    if selected >= results.len() {
+        return CommandOutcome.NoMatches
+    }
+    match results.get_cloned(selected) {
+        .Some(command) => match command_dispatch(command, context) {
+            CommandDecision.Disabled(reason) => CommandOutcome.CommandDisabled { command, reason }
+            CommandDecision.Allowed(effect) => if effect is CommandEffect.RequestDisarm {
+                close_palette_state(mut state)
+                request_shaker_disarm(mut state, DisarmRequestSource.CommandPalette)
+            } else {
+                close_palette_state(mut state)
+                CommandOutcome.CommandDispatched { command, effect }
+            }
+        },
+        .None => CommandOutcome.NoMatches
+    }
+}
+
+priv fn apply_shortcut_action(mut state: CommandsState, action: ShortcutAction, context: CommandContext) -> CommandOutcome {
+    match action {
+        ShortcutAction.ToggleCommandPalette => if state.overlay is CommandOverlay.Palette {
+            close_palette_state(mut state)
+            CommandOutcome.PaletteClosed
+        } else {
+            open_palette_state(mut state)
+            CommandOutcome.PaletteOpened
+        }
+        ShortcutAction.ToggleFocusView => apply_focus_transition(mut state, FocusTransition.Toggle, FocusControlSource.Shortcut)
+        ShortcutAction.OpenShortcutMenu => if state.overlay is CommandOverlay.ShortcutMenu {
+            state.overlay = CommandOverlay.None
+            CommandOutcome.ShortcutMenuClosed
+        } else {
+            state.overlay = CommandOverlay.ShortcutMenu
+            state.palette = PaletteState {}
+            CommandOutcome.ShortcutMenuOpened
+        }
+        ShortcutAction.DisarmShaker => request_shaker_disarm(mut state, DisarmRequestSource.Shortcut)
+        ShortcutAction.Playback(playback) => {
+            let command = playback_command_id(playback)
+            match command_dispatch(command, context) {
+                CommandDecision.Disabled(reason) => CommandOutcome.CommandDisabled { command, reason }
+                CommandDecision.Allowed(effect) => CommandOutcome.CommandDispatched { command, effect }
+            }
+        }
+    }
+}
+
+pub fn apply_shortcut_chord(mut state: CommandsState, settings: prophesee_capture.Settings, shortcuts: CommandShortcuts, context: CommandContext, chord: KeyChord) -> CommandOutcome fails { ShortcutBindingError } {
+    let config = ShortcutConfiguration.from_settings(settings, shortcuts)
+    match config.resolve(chord)? {
+        ShortcutResolution.Unbound => CommandOutcome.Noop
+        ShortcutResolution.Bound(action) => apply_shortcut_action(mut state, action, context)
+    }
+}
+
+pub fn apply_command_message(
+    mut state: CommandsState,
+    move message: CommandMessage,
+    context: CommandContext,
+    settings: prophesee_capture.Settings,
+    shortcuts: CommandShortcuts,
+) -> CommandOutcome {
+    match message {
+        CommandMessage.OpenPalette => {
+            if !(state.overlay is CommandOverlay.Palette) {
+                open_palette_state(mut state)
+            }
+            CommandOutcome.PaletteOpened
+        }
+        CommandMessage.ClosePalette => {
+            if state.overlay is CommandOverlay.Palette {
+                close_palette_state(mut state)
+                CommandOutcome.PaletteClosed
+            } else {
+                CommandOutcome.Noop
+            }
+        }
+        CommandMessage.TogglePalette => {
+            if state.overlay is CommandOverlay.Palette {
+                close_palette_state(mut state)
+                CommandOutcome.PaletteClosed
+            } else {
+                open_palette_state(mut state)
+                CommandOutcome.PaletteOpened
+            }
+        }
+        CommandMessage.PaletteQueryChanged { query } => {
+            if !(state.overlay is CommandOverlay.Palette) {
+                return CommandOutcome.Noop
+            }
+            match query_rejection(query) {
+                .Some(reason) => CommandOutcome.PaletteQueryRejected { reason }
+                .None => {
+                    let candidate = state.clone()
+                    candidate.palette.query = query
+                    candidate.palette.selected = 0u64
+                    candidate.palette.scroll_top = 0u64
+                    state = candidate
+                    let result_count = palette_results(state.palette.query, context).len()
+                    CommandOutcome.PaletteQueryUpdated { result_count }
+                }
+            }
+        }
+        CommandMessage.PaletteMove { key } => {
+            if !(state.overlay is CommandOverlay.Palette) {
+                return CommandOutcome.Noop
+            }
+            match key {
+                PaletteKey.Enter => palette_activate(mut state, context)
+                PaletteKey.Escape => {
+                    close_palette_state(mut state)
+                    CommandOutcome.PaletteClosed
+                }
+                PaletteKey.Up | PaletteKey.Down | PaletteKey.Home | PaletteKey.End | PaletteKey.PageUp | PaletteKey.PageDown => {
+                    let result_count = palette_results(state.palette.query, context).len()
+                    let candidate = state.clone()
+                    candidate.palette.navigate(key, result_count)
+                    state = candidate
+                    CommandOutcome.SelectionMoved {
+                        selected: state.palette.selected
+                        scroll_top: state.palette.scroll_top
+                        result_count
+                    }
+                }
+            }
+        }
+        CommandMessage.PaletteActivate => {
+            if state.overlay is CommandOverlay.Palette {
+                palette_activate(mut state, context)
+            } else {
+                CommandOutcome.Noop
+            }
+        }
+        CommandMessage.OpenShortcutMenu => {
+            if !(state.overlay is CommandOverlay.ShortcutMenu) {
+                state.overlay = CommandOverlay.ShortcutMenu
+                state.palette = PaletteState {}
+            }
+            CommandOutcome.ShortcutMenuOpened
+        }
+        CommandMessage.CloseShortcutMenu => {
+            if state.overlay is CommandOverlay.ShortcutMenu {
+                state.overlay = CommandOverlay.None
+                CommandOutcome.ShortcutMenuClosed
+            } else {
+                CommandOutcome.Noop
+            }
+        }
+        CommandMessage.ToggleShortcutMenu => {
+            if state.overlay is CommandOverlay.ShortcutMenu {
+                state.overlay = CommandOverlay.None
+                CommandOutcome.ShortcutMenuClosed
+            } else {
+                state.overlay = CommandOverlay.ShortcutMenu
+                state.palette = PaletteState {}
+                CommandOutcome.ShortcutMenuOpened
+            }
+        }
+        CommandMessage.EnterFocusView { source } => apply_focus_transition(mut state, FocusTransition.Enter, source)
+        CommandMessage.ExitFocusView { source } => apply_focus_transition(mut state, FocusTransition.Exit, source)
+        CommandMessage.ToggleFocusView { source } => apply_focus_transition(mut state, FocusTransition.Toggle, source)
+        CommandMessage.Escape => {
+            if state.overlay is CommandOverlay.Palette {
+                close_palette_state(mut state)
+                CommandOutcome.PaletteClosed
+            } else if state.overlay is CommandOverlay.ShortcutMenu {
+                state.overlay = CommandOverlay.None
+                CommandOutcome.ShortcutMenuClosed
+            } else if state.focus is FocusViewMode.Focus {
+                apply_focus_transition(mut state, FocusTransition.Exit, FocusControlSource.Escape)
+            } else {
+                CommandOutcome.Noop
+            }
+        }
+        CommandMessage.ActivateCommand { command } => match command_dispatch(command, context) {
+            CommandDecision.Disabled(reason) => CommandOutcome.CommandDisabled { command, reason }
+            CommandDecision.Allowed(effect) => if effect is CommandEffect.RequestDisarm {
+                let source = if state.overlay is CommandOverlay.Palette { DisarmRequestSource.CommandPalette } else { DisarmRequestSource.Menu }
+                close_palette_state(mut state)
+                request_shaker_disarm(mut state, source)
+            } else {
+                close_palette_state(mut state)
+                CommandOutcome.CommandDispatched { command, effect }
+            }
+        },
+        CommandMessage.DisarmShaker { source } => request_shaker_disarm(mut state, source)
+        CommandMessage.SafetyConfirmed { generation } => apply_safety_confirmation(mut state, generation)
+        CommandMessage.SafetyFailed { generation } => apply_safety_failure(mut state, generation)
+        CommandMessage.LinkUnavailable => mark_link_unavailable(mut state)
+        CommandMessage.ShortcutChord { chord } => {
+            let resolved: Result<CommandOutcome, ShortcutBindingError> = try {
+                .Ok(apply_shortcut_chord(mut state, settings, shortcuts, context, chord)?)
+            } catch {
+                error => .Err(error)
+            }
+            match resolved {
+                .Ok(outcome) => outcome
+                .Err(error) => CommandOutcome.ShortcutRejected { error }
+            }
+        }
+    }
+}
+
+priv fn commands_heading_style(mut v: ui.View<CommandMessage>, palette: prophesee_capture.Palette, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(palette.ui_color(prophesee_capture.PaletteToken.Text))
+        font: ui.Font.sized(rem * prophesee_capture.HEADING_FONT_REM, ui.FACE_SEMIBOLD)
+    })
+}
+
+priv fn commands_body_style(mut v: ui.View<CommandMessage>, palette: prophesee_capture.Palette, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(palette.ui_color(prophesee_capture.PaletteToken.Muted))
+        font: ui.Font.sized(rem * prophesee_capture.BODY_FONT_REM, ui.FACE_REGULAR)
+    })
+}
+
+priv fn commands_small_style(mut v: ui.View<CommandMessage>, palette: prophesee_capture.Palette, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(palette.ui_color(prophesee_capture.PaletteToken.Muted))
+        font: ui.Font.sized(rem * prophesee_capture.SMALL_FONT_REM, ui.FACE_REGULAR)
+    })
+}
+
+priv fn commands_value_style(mut v: ui.View<CommandMessage>, palette: prophesee_capture.Palette, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(palette.ui_color(prophesee_capture.PaletteToken.Text))
+        font: ui.Font.sized(rem * prophesee_capture.BODY_FONT_REM, ui.FACE_MONO)
+    })
+}
+
+priv fn commands_pane_style(mut v: ui.View<CommandMessage>, palette: prophesee_capture.Palette, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Surface))
+        border_w: rem * prophesee_capture.BORDER_WIDTH_REM
+        border: .Some(palette.ui_color(prophesee_capture.PaletteToken.Border))
+        radius: rem * prophesee_capture.PANE_RADIUS_REM
+        clip_children: true
+        pad: ui.Insets.all(rem * prophesee_capture.PANE_PAD_REM)
+    })
+}
+
+priv fn commands_overlay_layer_style(mut v: ui.View<CommandMessage>, palette: prophesee_capture.Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Bg).with_alpha(0.72))
+    })
+}
+
+priv fn commands_overlay_panel_style(mut v: ui.View<CommandMessage>, palette: prophesee_capture.Palette, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Surface))
+        border_w: rem * prophesee_capture.BORDER_WIDTH_REM
+        border: .Some(palette.ui_color(prophesee_capture.PaletteToken.Border))
+        radius: rem * prophesee_capture.PANE_RADIUS_REM
+        clip_children: true
+        pad: ui.Insets.all(rem * prophesee_capture.PANE_PAD_REM)
+    })
+}
+
+priv fn commands_push_button(
+    mut v: ui.View<CommandMessage>,
+    key: str,
+    label: str,
+    palette: prophesee_capture.Palette,
+    rem: f32,
+    bg: prophesee_capture.PaletteToken,
+    hover: prophesee_capture.PaletteToken,
+    pressed: prophesee_capture.PaletteToken,
+    border: prophesee_capture.PaletteToken,
+    ink: prophesee_capture.PaletteToken,
+    move message: CommandMessage,
+) {
+    let owner = v.scope_id().child(key)
+    let style = v.style(ui.Style {
+        bg: .Some(palette.ui_color(bg))
+        hover_bg: .Some(palette.ui_color(hover))
+        pressed_bg: .Some(palette.ui_color(pressed))
+        border_w: rem * prophesee_capture.BORDER_WIDTH_REM
+        border: .Some(palette.ui_color(border))
+        hover_border: .Some(palette.ui_color(border))
+        pressed_border: .Some(palette.ui_color(border))
+        radius: rem * prophesee_capture.CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * COMMAND_CONTROL_PAD_X_REM, rem * COMMAND_CONTROL_PAD_Y_REM)
+        font: ui.Font.sized(rem * prophesee_capture.BODY_FONT_REM, ui.FACE_MEDIUM)
+        color: .Some(palette.ui_color(ink))
+        hover_color: .Some(palette.ui_color(ink))
+        pressed_color: .Some(palette.ui_color(ink))
+        focus_for: owner
+    })
+    v.button_styled(key, label, style, move message)
+}
+
+pub fn draw_focus_view(mut v: ui.View<CommandMessage>, state: CommandsState, palette: prophesee_capture.Palette, rem: f32) {
+    let root_style = v.style(ui.Style { bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Bg)) })
+    let pane_style = commands_pane_style(mut v, palette, rem)
+    let content_bg = v.style(ui.Style { bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Bg)) })
+    let heading = commands_heading_style(mut v, palette, rem)
+    let body = commands_body_style(mut v, palette, rem)
+    v.col("focus-view-root", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: root_style
+        gap: rem * prophesee_capture.PANE_GAP_REM
+        pad: ui.Insets.all(rem * prophesee_capture.VIEWPORT_INSET_REM)
+        align: .Start
+    }, |mut v| {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, CommandMessage.Escape)
+        draw_focus_safety_bar(mut v, state, palette, rem)
+        v.col("focus-content-pane", ui.Box { w: .Fill, h: .Fill, style: pane_style, gap: rem * prophesee_capture.SECTION_GAP_REM }, |mut v| {
+            v.text("focus-title", "Focus View", heading)
+            v.text("focus-hint", "Toolbar, rails and timeline are hidden. Escape exits Focus View without changing shaker output.", body)
+            v.col("focus-workspace", ui.Box { w: .Fill, h: .Fill, style: content_bg }, |mut _v| {})
+        })
+    })
+}
+
+priv fn draw_focus_safety_bar(mut v: ui.View<CommandMessage>, state: CommandsState, palette: prophesee_capture.Palette, rem: f32) {
+    let (bg_token, ink_token, border_token) = safety_banner_tokens(state.safety.tone())
+    let bar_style = v.style(ui.Style {
+        bg: .Some(palette.ui_color(bg_token))
+        border_w: rem * prophesee_capture.BORDER_WIDTH_REM
+        border: .Some(palette.ui_color(border_token))
+        radius: rem * prophesee_capture.PANE_RADIUS_REM
+        pad: ui.Insets.all(rem * prophesee_capture.PANE_PAD_REM)
+    })
+    let banner_style = v.style(ui.Style {
+        color: .Some(palette.ui_color(ink_token))
+        font: ui.Font.sized(rem * prophesee_capture.SECTION_FONT_REM, ui.FACE_SEMIBOLD)
+    })
+    v.col("focus-safety-bar", ui.Box { w: .Fill, h: .Hug, style: bar_style, gap: rem * prophesee_capture.SECTION_GAP_REM }, |mut v| {
+        v.text("safety-status-banner", state.safety.banner_text(), banner_style)
+        v.row("focus-safety-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * prophesee_capture.CONTROL_GAP_REM, align: .Center }, |mut v| {
+            commands_push_button(
+                mut v,
+                "disarm-shaker",
+                DISARM_SHAKER_LABEL,
+                palette,
+                rem,
+                prophesee_capture.PaletteToken.Danger,
+                prophesee_capture.PaletteToken.Danger,
+                prophesee_capture.PaletteToken.Danger,
+                prophesee_capture.PaletteToken.Danger,
+                prophesee_capture.PaletteToken.DangerInk,
+                CommandMessage.DisarmShaker { source: DisarmRequestSource.FocusButton },
+            )
+            v.space()
+            commands_push_button(
+                mut v,
+                "exit-focus-view",
+                EXIT_FOCUS_LABEL,
+                palette,
+                rem,
+                prophesee_capture.PaletteToken.ControlBg,
+                prophesee_capture.PaletteToken.ControlHoverBg,
+                prophesee_capture.PaletteToken.ControlPressedBg,
+                prophesee_capture.PaletteToken.ControlBorder,
+                prophesee_capture.PaletteToken.ControlText,
+                CommandMessage.ExitFocusView { source: FocusControlSource.Button },
+            )
+        })
+    })
+}
+
+priv fn palette_row_style(
+    mut v: ui.View<CommandMessage>,
+    owner: ui.Id,
+    selected: bool,
+    enabled: bool,
+    palette: prophesee_capture.Palette,
+    rem: f32,
+) -> ui.StyleId {
+    let bg = if !enabled {
+        prophesee_capture.PaletteToken.DisabledBg
+    } else if selected {
+        prophesee_capture.PaletteToken.SelectionBg
+    } else {
+        prophesee_capture.PaletteToken.ControlBg
+    }
+    let hover = if !enabled {
+        prophesee_capture.PaletteToken.DisabledBg
+    } else if selected {
+        prophesee_capture.PaletteToken.SelectionBg
+    } else {
+        prophesee_capture.PaletteToken.ControlHoverBg
+    }
+    let pressed = if !enabled {
+        prophesee_capture.PaletteToken.DisabledBg
+    } else if selected {
+        prophesee_capture.PaletteToken.SelectionBg
+    } else {
+        prophesee_capture.PaletteToken.ControlPressedBg
+    }
+    let border = if !enabled {
+        prophesee_capture.PaletteToken.DisabledBorder
+    } else if selected {
+        prophesee_capture.PaletteToken.SelectionBorder
+    } else {
+        prophesee_capture.PaletteToken.ControlBorder
+    }
+    let ink = if !enabled {
+        prophesee_capture.PaletteToken.DisabledText
+    } else if selected {
+        prophesee_capture.PaletteToken.SelectionInk
+    } else {
+        prophesee_capture.PaletteToken.ControlText
+    }
+    v.style(ui.Style {
+        bg: .Some(palette.ui_color(bg))
+        hover_bg: .Some(palette.ui_color(hover))
+        pressed_bg: .Some(palette.ui_color(pressed))
+        border_w: rem * prophesee_capture.BORDER_WIDTH_REM
+        border: .Some(palette.ui_color(border))
+        hover_border: .Some(palette.ui_color(border))
+        pressed_border: .Some(palette.ui_color(border))
+        radius: rem * prophesee_capture.CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * COMMAND_CONTROL_PAD_X_REM, rem * COMMAND_CONTROL_PAD_Y_REM)
+        font: ui.Font.aligned(rem * prophesee_capture.BODY_FONT_REM, ui.FACE_MEDIUM, .Left)
+        color: .Some(palette.ui_color(ink))
+        hover_color: .Some(palette.ui_color(ink))
+        pressed_color: .Some(palette.ui_color(ink))
+        focus_for: owner
+    })
+}
+
+priv fn draw_palette_row(
+    mut v: ui.View<CommandMessage>,
+    index: u64,
+    command: CommandId,
+    selected: bool,
+    context: CommandContext,
+    palette: prophesee_capture.Palette,
+    rem: f32,
+) {
+    let key = "command-palette-row-${index}"
+    let owner = v.scope_id().child(key)
+    let availability = command_availability(command, context)
+    let base_label = "${command.category().label()} · ${command.title()}"
+    match availability {
+        CommandAvailability.Enabled => {
+            let style = palette_row_style(mut v, owner, selected, true, palette, rem)
+            v.button_box(
+                key,
+                base_label,
+                ui.Sizing.Fill,
+                ui.Sizing.Fixed { pt: rem * COMMAND_PALETTE_ROW_HEIGHT_REM },
+                style,
+                CommandMessage.ActivateCommand { command },
+            )
+            let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+            v.describe(flags, command.detail())
+        }
+        CommandAvailability.Disabled(reason) => {
+            let label = "${base_label} — ${reason.label()}"
+            let style = palette_row_style(mut v, owner, selected, false, palette, rem)
+            v.button_box(
+                key,
+                label,
+                ui.Sizing.Fill,
+                ui.Sizing.Fixed { pt: rem * COMMAND_PALETTE_ROW_HEIGHT_REM },
+                style,
+                CommandMessage.ActivateCommand { command },
+            )
+            v.describe(ui.DISABLED, reason.label())
+        }
+    }
+}
+
+pub fn draw_command_palette(mut v: ui.View<CommandMessage>, state: CommandsState, context: CommandContext, palette: prophesee_capture.Palette, rem: f32) {
+    if !(state.overlay is CommandOverlay.Palette) {
+        return
+    }
+    let results = palette_results(state.palette.query, context)
+    let layer_style = commands_overlay_layer_style(mut v, palette)
+    let panel_style = commands_overlay_panel_style(mut v, palette, rem)
+    let heading = commands_heading_style(mut v, palette, rem)
+    let body = commands_body_style(mut v, palette, rem)
+    let list_style = v.style(ui.Style {
+        bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Bg))
+        radius: rem * prophesee_capture.CONTROL_RADIUS_REM
+        pad: ui.Insets.all(rem * prophesee_capture.CONTROL_GAP_REM)
+    })
+    let footer_style = v.style(ui.Style {
+        color: .Some(palette.ui_color(prophesee_capture.PaletteToken.Muted))
+        font: ui.Font.sized(rem * prophesee_capture.SMALL_FONT_REM, ui.FACE_REGULAR)
+    })
+    v.col("command-palette-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_style
+        justify: .Center
+        align: .Center
+        pad: ui.Insets.all(rem * prophesee_capture.VIEWPORT_INSET_REM)
+    }, |mut v| {
+        v.col("command-palette-panel", ui.Box {
+            w: .Fixed { pt: rem * COMMAND_PALETTE_WIDTH_REM }
+            h: .Hug
+            style: panel_style
+            gap: rem * prophesee_capture.SECTION_GAP_REM
+        }, |mut v| {
+            v.text("command-palette-title", "Command Palette", heading)
+            let field_owner = v.scope_id().child("command-palette-search")
+            let field_style = v.style(ui.Style {
+                bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Bg))
+                border_w: rem * prophesee_capture.BORDER_WIDTH_REM
+                border: .Some(palette.ui_color(prophesee_capture.PaletteToken.ControlBorder))
+                radius: rem * prophesee_capture.CONTROL_RADIUS_REM
+                pad: ui.Insets.xy(rem * COMMAND_CONTROL_PAD_X_REM, rem * COMMAND_CONTROL_PAD_Y_REM)
+                font: ui.Font.sized(rem * prophesee_capture.BODY_FONT_REM, ui.FACE_REGULAR)
+                color: .Some(palette.ui_color(prophesee_capture.PaletteToken.Text))
+                focus_for: field_owner
+            })
+            v.field(
+                "command-palette-search",
+                "Search commands",
+                state.palette.query,
+                ui.FieldSpec {
+                    w: ui.Sizing.Fill
+                    h: ui.Sizing.Fixed { pt: rem * COMMAND_PALETTE_FIELD_HEIGHT_REM }
+                    style: field_style
+                },
+                |move query| CommandMessage.PaletteQueryChanged { query }
+            )
+            v.on_key(ui.KeyIn.Up, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.Up })
+            v.on_key(ui.KeyIn.Down, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.Down })
+            v.on_key(ui.KeyIn.Home, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.Home })
+            v.on_key(ui.KeyIn.End, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.End })
+            v.on_key(ui.KeyIn.PageUp, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.PageUp })
+            v.on_key(ui.KeyIn.PageDown, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.PageDown })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.Enter })
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.Escape })
+            v.key(ui.KeyIn.Up, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.Up })
+            v.key(ui.KeyIn.Down, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.Down })
+            v.key(ui.KeyIn.Home, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.Home })
+            v.key(ui.KeyIn.End, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.End })
+            v.key(ui.KeyIn.PageUp, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.PageUp })
+            v.key(ui.KeyIn.PageDown, ui.Mods {}, CommandMessage.PaletteMove { key: PaletteKey.PageDown })
+            v.key(ui.KeyIn.Escape, ui.Mods {}, CommandMessage.Escape)
+            v.scroll("command-palette-list", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: rem * COMMAND_PALETTE_LIST_HEIGHT_REM }
+                style: list_style
+                gap: rem * prophesee_capture.CONTROL_GAP_REM
+            }, |mut v| {
+                if results.len() == 0u64 {
+                    v.text("command-palette-empty", "No commands match this search.", body)
+                } else {
+                    for index in 0..results.len() {
+                        match results.get_cloned(index) {
+                            .Some(command) => draw_palette_row(mut v, index, command, state.palette.selected == index, context, palette, rem),
+                            .None => ()
+                        }
+                    }
+                }
+            })
+            let footer = "Navigate: Up/Down/Home/End · Run: Enter · Close: Escape · ${results.len()} commands"
+            v.text_box(
+                "command-palette-footer",
+                footer,
+                ui.Sizing.Fill,
+                ui.Sizing.Fixed { pt: rem * COMMAND_PALETTE_FOOTER_HEIGHT_REM },
+                footer_style,
+            )
+        })
+    })
+}
+
+priv fn draw_shortcut_menu_row(
+    mut v: ui.View<CommandMessage>,
+    index: u64,
+    row: ShortcutMenuRow,
+    palette: prophesee_capture.Palette,
+    rem: f32,
+) {
+    let body = commands_body_style(mut v, palette, rem)
+    let value = commands_value_style(mut v, palette, rem)
+    let section_style = commands_small_style(mut v, palette, rem)
+    let label = match row.availability {
+        CommandAvailability.Enabled => row.label.clone(),
+        CommandAvailability.Disabled(reason) => "${row.label} — ${reason.label()}"
+    }
+    let key = "shortcut-menu-row-${index}"
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: rem * COMMAND_SHORTCUT_ROW_HEIGHT_REM }
+        gap: rem * prophesee_capture.CONTROL_GAP_REM
+        align: .Center
+    }, |mut v| {
+        v.text("section", row.section.label(), section_style)
+        v.text("label", label, body)
+        v.space()
+        v.text("bindings", row.bindings, value)
+    })
+}
+
+pub fn draw_shortcut_menu(
+    mut v: ui.View<CommandMessage>,
+    state: CommandsState,
+    settings: prophesee_capture.Settings,
+    shortcuts: CommandShortcuts,
+    context: CommandContext,
+    palette: prophesee_capture.Palette,
+    rem: f32,
+) {
+    if !(state.overlay is CommandOverlay.ShortcutMenu) {
+        return
+    }
+    let rows: Vec<ShortcutMenuRow> = []
+    let defect: Option<ShortcutBindingError> = try {
+        let loaded = shortcut_menu_rows(settings, shortcuts, context)?
+        for row in move loaded {
+            rows.push(row)
+        }
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    let layer_style = commands_overlay_layer_style(mut v, palette)
+    let panel_style = commands_overlay_panel_style(mut v, palette, rem)
+    let heading = commands_heading_style(mut v, palette, rem)
+    let body = commands_body_style(mut v, palette, rem)
+    let list_style = v.style(ui.Style {
+        bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Bg))
+        radius: rem * prophesee_capture.CONTROL_RADIUS_REM
+        pad: ui.Insets.all(rem * prophesee_capture.CONTROL_GAP_REM)
+    })
+    v.col("shortcut-menu-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_style
+        justify: .Center
+        align: .Center
+        pad: ui.Insets.all(rem * prophesee_capture.VIEWPORT_INSET_REM)
+    }, |mut v| {
+        v.col("shortcut-menu-panel", ui.Box {
+            w: .Fixed { pt: rem * COMMAND_SHORTCUT_PANEL_WIDTH_REM }
+            h: .Hug
+            style: panel_style
+            gap: rem * prophesee_capture.SECTION_GAP_REM
+        }, |mut v| {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, CommandMessage.CloseShortcutMenu)
+            v.text("shortcut-menu-title", "Keyboard Shortcuts", heading)
+            match defect {
+                .Some(error) => {
+                    v.text("shortcut-menu-error", "Shortcut configuration error: ${std.text.show(error)}", body)
+                }
+                .None => {
+                    v.scroll("shortcut-menu-list", ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: rem * COMMAND_SHORTCUT_LIST_HEIGHT_REM }
+                        style: list_style
+                        gap: rem * prophesee_capture.CONTROL_GAP_REM
+                    }, |mut v| {
+                        for index in 0..rows.len() {
+                            match rows.get_cloned(index) {
+                                .Some(row) => draw_shortcut_menu_row(mut v, index, row, palette, rem),
+                                .None => ()
+                            }
+                        }
+                    })
+                }
+            }
+            commands_push_button(
+                mut v,
+                "shortcut-menu-close",
+                "Close",
+                palette,
+                rem,
+                prophesee_capture.PaletteToken.ControlBg,
+                prophesee_capture.PaletteToken.ControlHoverBg,
+                prophesee_capture.PaletteToken.ControlPressedBg,
+                prophesee_capture.PaletteToken.ControlBorder,
+                prophesee_capture.PaletteToken.ControlText,
+                CommandMessage.CloseShortcutMenu,
+            )
+        })
+    })
+}
