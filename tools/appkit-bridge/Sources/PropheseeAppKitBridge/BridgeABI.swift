@@ -61,6 +61,74 @@ import Foundation
     return result.status.code
 }
 
+@c public func prophesee_appkit_main_display_max_fps_status(
+    _ maximumFramesPerSecond: UnsafeMutablePointer<UInt32>?
+) -> Int32 {
+    guard Thread.isMainThread else {
+        return DisplayQueryStatus.notMainThread.code
+    }
+    guard let maximumFramesPerSecond else {
+        return DisplayQueryStatus.invalidArgument.code
+    }
+    let result = MainActor.assumeIsolated {
+        DisplayQuery.primaryCapabilities()
+    }
+    switch result {
+    case .success(let capabilities):
+        maximumFramesPerSecond.pointee = capabilities.maximumFramesPerSecond
+        return DisplayQueryStatus.ok.code
+    case .failure(let error):
+        return DisplayQueryStatus(displayError: error).code
+    }
+}
+
+@c public func prophesee_appkit_primary_display_refresh_target(
+    _ requestedHz: UInt32,
+    _ effectiveHz: UnsafeMutablePointer<UInt32>?
+) -> Int32 {
+    guard Thread.isMainThread else {
+        return DisplayQueryStatus.notMainThread.code
+    }
+    let result = MainActor.assumeIsolated {
+        DisplayQuery.primaryRefreshTarget(requestedHz: requestedHz)
+    }
+    return reportRefreshTarget(result, effectiveHz: effectiveHz)
+}
+
+@c public func prophesee_appkit_screen_display_refresh_target(
+    _ displayIdentifier: UInt32,
+    _ requestedHz: UInt32,
+    _ effectiveHz: UnsafeMutablePointer<UInt32>?
+) -> Int32 {
+    guard Thread.isMainThread else {
+        return DisplayQueryStatus.notMainThread.code
+    }
+    let result = MainActor.assumeIsolated {
+        DisplayQuery.refreshTarget(
+            forDisplayIdentifier: displayIdentifier,
+            requestedHz: requestedHz
+        )
+    }
+    return reportRefreshTarget(result, effectiveHz: effectiveHz)
+}
+
+@c public func prophesee_appkit_window_display_refresh_target(
+    _ windowNumber: Int64,
+    _ requestedHz: UInt32,
+    _ effectiveHz: UnsafeMutablePointer<UInt32>?
+) -> Int32 {
+    guard Thread.isMainThread else {
+        return DisplayQueryStatus.notMainThread.code
+    }
+    let result = MainActor.assumeIsolated {
+        DisplayQuery.refreshTarget(
+            forWindowNumber: windowNumber,
+            requestedHz: requestedHz
+        )
+    }
+    return reportRefreshTarget(result, effectiveHz: effectiveHz)
+}
+
 @c public func prophesee_appkit_main_display_max_fps() -> UInt32 {
     guard Thread.isMainThread else {
         return 0
@@ -400,11 +468,30 @@ private func reportLegacyDisplaySize(
     width: UnsafeMutablePointer<UInt32>?,
     height: UnsafeMutablePointer<UInt32>?
 ) -> Int32 {
+    guard let width, let height else {
+        return DisplayQueryStatus.invalidArgument.code
+    }
     switch result {
     case .success(let capabilities):
         let size = visiblePoints ? capabilities.visiblePoints : capabilities.nativeSize
-        width?.pointee = size.width
-        height?.pointee = size.height
+        width.pointee = size.width
+        height.pointee = size.height
+        return DisplayQueryStatus.ok.code
+    case .failure(let error):
+        return DisplayQueryStatus(displayError: error).code
+    }
+}
+
+private func reportRefreshTarget(
+    _ result: Result<UInt32, DisplayQueryError>,
+    effectiveHz: UnsafeMutablePointer<UInt32>?
+) -> Int32 {
+    guard let effectiveHz else {
+        return DisplayQueryStatus.invalidArgument.code
+    }
+    switch result {
+    case .success(let hz):
+        effectiveHz.pointee = hz
         return DisplayQueryStatus.ok.code
     case .failure(let error):
         return DisplayQueryStatus(displayError: error).code

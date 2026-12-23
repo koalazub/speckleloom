@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" role="img" aria-labelledby="t5 d5">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" preserveAspectRatio="xMidYMid meet" style="max-width:100%;height:auto;display:block" role="img" aria-labelledby="t5 d5">
   <title id="t5">Physical Shaker Safety &amp; Truthful Output State Machine</title>
   <desc id="d5">State machine for Keysight 33521A waveform generator and shaker output: Unknown, Confirmed OFF, Confirmed ON (Shaker Live), Disarm Pending, and Faulted, with an always-reachable Disarm Shaker override.</desc>
   <defs>

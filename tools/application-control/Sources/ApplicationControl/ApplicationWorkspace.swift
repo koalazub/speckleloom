@@ -134,7 +134,7 @@ enum ApplicationWorkspace {
             case .processWaitTimedOut:
                 throw .terminationTimedOut(identifier: identifier.value)
             default:
-                throw error
+                throw .terminationFailed(identifier: identifier.value, cause: error)
             }
         }
         return running.count

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" width="1200" height="600" role="img" aria-labelledby="t1 d1">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" width="1200" height="600" preserveAspectRatio="xMidYMid meet" style="max-width:100%;height:auto;display:block" role="img" aria-labelledby="t1 d1">
   <title id="t1">Prophesee Capture — End-to-End Tactile Capture Pipeline</title>
   <desc id="d1">Shows how physical laser-speckle tactile bench experiments flow through Prophesee Capture on macOS into live preview, lossless raw and MCAP recordings, and offline replay analysis.</desc>
   <defs>

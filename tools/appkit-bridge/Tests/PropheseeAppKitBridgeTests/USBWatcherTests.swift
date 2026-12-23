@@ -68,6 +68,18 @@ private let usbCoalesceCallback: @convention(c) (Int32) -> Void = { code in
 
 @MainActor
 @Test
+func usbWatcherInstallsBothDeviceClassesForAttachAndDetachAndStopsCleanly() throws {
+    #expect(UsbDeviceClass.allCases.map(\.rawValue) == ["IOUSBHostDevice", "IOUSBDevice"])
+    let watcher = try UsbWatcher(callbacks: UsbWatcherCallbacks(event: { _ in }))
+    #expect(watcher.installedSubscriptionCount == 4)
+    watcher.stop()
+    #expect(watcher.installedSubscriptionCount == 0)
+    watcher.stop()
+    #expect(watcher.installedSubscriptionCount == 0)
+}
+
+@MainActor
+@Test
 func usbNotificationBurstsCoalesceIntoOnePendingDelivery() async {
     let context = UsbNotificationContext(event: .attached, callback: usbCoalesceCallback)
     context.announceExistingDevices(count: 1)

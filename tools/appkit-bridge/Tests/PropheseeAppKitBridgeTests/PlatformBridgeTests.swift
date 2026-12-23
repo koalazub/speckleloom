@@ -17,9 +17,12 @@ func usbHotplugPipeCoalescesWakeSignalsAndDrains() throws {
     pipe.signal()
     pipe.signal()
     let drained = try pipe.drain().get()
-    #expect(drained == 2)
+    #expect(drained == 1)
     #expect(try pipe.drain().get() == 0)
+    pipe.signal()
+    #expect(try pipe.drain().get() == 1)
     pipe.close()
+    pipe.signal()
     #expect(throws: UsbHotplugPipeError.closed) {
         try pipe.descriptor().get()
     }
@@ -58,6 +61,20 @@ func usbHotplugBridgeReportsMissingWatcherAndInvalidArguments() {
     #expect(prophesee_appkit_usb_hotplug_drain(&drained) == PROPHESEE_APPKIT_USB_HOTPLUG_NO_WATCHER)
     #expect(drained == 17)
     #expect(prophesee_appkit_usb_hotplug_drain(nil) == PROPHESEE_APPKIT_USB_HOTPLUG_INVALID_ARGUMENT)
+}
+
+@MainActor
+@Test
+func usbHotplugBridgeExposesReadDescriptorWhileInstalled() {
+    _ = prophesee_appkit_remove_usb_watcher()
+    let callback: @convention(c) (Int32) -> Void = { _ in }
+    #expect(prophesee_appkit_install_usb_watcher(callback) == PROPHESEE_APPKIT_USB_INSTALL_INSTALLED)
+    var descriptor: Int32 = -1
+    #expect(prophesee_appkit_usb_hotplug_descriptor(&descriptor) == PROPHESEE_APPKIT_USB_HOTPLUG_OK)
+    #expect(descriptor >= 0)
+    var drained: UInt32 = 0
+    #expect(prophesee_appkit_usb_hotplug_drain(&drained) == PROPHESEE_APPKIT_USB_HOTPLUG_OK)
+    #expect(prophesee_appkit_remove_usb_watcher() == PROPHESEE_APPKIT_USB_REMOVE_REMOVED)
 }
 
 @Test

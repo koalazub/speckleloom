@@ -719,11 +719,12 @@ pub fn main() -> u8 {
             .BenchReplay { input, output, seek_samples } => run_bench_replay(input, output, seek_samples)
             .BenchReplaySeries { input, output_dir, runs, seek_samples } => run_replay_bench_series(input, output_dir, runs, seek_samples)
             .BenchEventRender { output_json, screenshot_png, frames } => run_bench_event_render(output_json, screenshot_png, frames)
-            .BenchmarkReport { reference, output_json, output_svg } => run_benchmark_report(reference, output_json, output_svg)
-            .BenchmarkPoster { reference, output_png } => run_benchmark_poster(reference, output_png)
+            .RealBenchReplay { input, output } => run_real_bench_replay(input, output)
+            .RealBenchPreview { input, output, screenshot, max_frames } => run_real_bench_preview(input, output, screenshot, max_frames)
+            .RealBenchSuite { recordings_dir, output_dir, report_json, report_svg } => run_real_bench_suite(recordings_dir, output_dir, report_json, report_svg)
             .NeedleApproximation { input, output } => run_needle_approximation(input, output)
             .InvalidUsage => {
-                std.sys.Stdio.eprintln("usage: prophesee_capture [--headless-render <png> --frames <n>] | --bench-replay <input.mcap> <output.json> [seek_samples] | --bench-replay-series <input.mcap> <output_dir> [runs] [seek_samples] | --bench-event-render <output.json> <screenshot.png> [frames] | --benchmark-report <evidence> <output.json> <output.svg> | --benchmark-poster <evidence> <output.png> | --needle-approximation <input.mcap> <output.json>")
+                std.sys.Stdio.eprintln("usage: prophesee_capture [--headless-render <png> --frames <n>] | --bench-replay <input.mcap> <output.json> [seek_samples] | --bench-replay-series <input.mcap> <output_dir> [runs] [seek_samples] | --bench-event-render <output.json> <screenshot.png> [frames] | --bench-real-suite <recordings_dir> <output_dir> <report.json> <report.svg> | --bench-real-replay <input.mcap> <output.json> | --bench-real-preview <input.mcap> <output.json> <screenshot.png> [max_frames] | --needle-approximation <input.mcap> <output.json>")
                 2u8
             }
         }

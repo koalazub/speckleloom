@@ -142,3 +142,42 @@ func terminatingAbsentApplicationReturnsZeroImmediately() throws {
         try ApplicationWorkspace.terminateRunningApplications(identifier: identifier, timeoutSeconds: 0)
     }
 }
+
+@Test
+func waitForProcessExitsHandlesProcessesExitingImmediately() throws {
+    for _ in 0..<8 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try process.run()
+        let pid = process.processIdentifier
+        let count = try ApplicationWorkspace.waitForProcessExits(
+            pids: [pid],
+            timeoutSeconds: 2.0
+        )
+        #expect(count == 1)
+        process.waitUntilExit()
+    }
+}
+
+@Test
+func waitForProcessExitsReportsPermissionDeniedForProtectedProcess() throws {
+    let probe = kill(1, 0)
+    let probeError = errno
+    #expect(probe == -1 && probeError == EPERM)
+    guard probe == -1, probeError == EPERM else {
+        return
+    }
+    #expect(throws: ApplicationControlError.processPermissionDenied(pid: 1)) {
+        try ApplicationWorkspace.waitForProcessExits(pids: [1], timeoutSeconds: 0.2)
+    }
+}
+
+@Test
+func terminationFailurePreservesIdentifierAndCause() {
+    let error = ApplicationControlError.terminationFailed(
+        identifier: "example.sensor-capture",
+        cause: .processPermissionDenied(pid: 1)
+    )
+    #expect(error.description.contains("example.sensor-capture"))
+    #expect(error.description.contains("Insufficient permission"))
+}

@@ -92,17 +92,18 @@ bench-live bundle output label revision home trials="5" settle="2" window="4":
 bench-event-render output_json screenshot_png frames="60":
     ./target/prophesee-capture --bench-event-render $env.output_json $env.screenshot_png $env.frames
 
-benchmark-report input output_dir="target/bench-evidence" seeks="100" frames="60":
+benchmark-comparison recordings output_dir report_json report_svg:
     if not ($env.output_dir | path exists) { mkdir $env.output_dir }
-    ./target/prophesee-capture --bench-replay $env.input ($env.output_dir | path join "replay.json") $env.seeks
-    ./target/prophesee-capture --bench-event-render ($env.output_dir | path join "event-render.json") ($env.output_dir | path join "event-render.png") $env.frames
-
-benchmark-comparison reference output_json output_svg output_png:
-    ./target/prophesee-capture --benchmark-report $env.reference $env.output_json $env.output_svg
-    ./target/prophesee-capture --benchmark-poster $env.reference $env.output_png
+    ./target/prophesee-capture --bench-real-suite $env.recordings $env.output_dir $env.report_json $env.report_svg
 
 needle-approximation input output:
     ./target/prophesee-capture --needle-approximation $env.input $env.output
+
+bench-real-replay input output:
+    ./target/prophesee-capture --bench-real-replay $env.input $env.output
+
+bench-real-preview input output screenshot frames="240":
+    ./target/prophesee-capture --bench-real-preview $env.input $env.output $env.screenshot $env.frames
 
 toolchain-versions:
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- --version

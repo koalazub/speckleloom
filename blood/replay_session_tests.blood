@@ -1,0 +1,796 @@
+namespace prophesee_capture
+
+priv fn rs_push_string(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn rs_push_record(mut out: Vec<u8>, opcode: u8, body: Vec<u8>) {
+    out.push_byte(opcode)
+    out.push_u64_le(body.len())
+    out.push_bytes(body.view_of())
+}
+
+priv fn rs_schema_record(mut out: Vec<u8>, id: u16, name: str, schema: str) {
+    let body: Vec<u8> = []
+    body.push_u16_le(id)
+    rs_push_string(mut body, name)
+    rs_push_string(mut body, MCAP_MESSAGE_ENCODING)
+    body.push_u32_le(schema.len().to_u32())
+    body.push_str(schema)
+    rs_push_record(mut out, 3u8, body)
+}
+
+priv fn rs_channel_record(mut out: Vec<u8>, id: u16, schema_id: u16, topic: str) {
+    let body: Vec<u8> = []
+    body.push_u16_le(id)
+    body.push_u16_le(schema_id)
+    rs_push_string(mut body, topic)
+    rs_push_string(mut body, MCAP_MESSAGE_ENCODING)
+    body.push_u32_le(0u32)
+    rs_push_record(mut out, 4u8, body)
+}
+
+priv fn rs_run_stats_record(mut out: Vec<u8>, width: u64, height: u64, events_total: u64, triggers_total: u64) {
+    let map: Vec<u8> = []
+    rs_push_string(mut map, "sensor_width")
+    rs_push_string(mut map, "${width}")
+    rs_push_string(mut map, "sensor_height")
+    rs_push_string(mut map, "${height}")
+    rs_push_string(mut map, "events_total")
+    rs_push_string(mut map, "${events_total}")
+    rs_push_string(mut map, "triggers_total")
+    rs_push_string(mut map, "${triggers_total}")
+    let body: Vec<u8> = []
+    rs_push_string(mut body, "run_stats")
+    body.push_u32_le(map.len().to_u32())
+    body.push_bytes(map.view_of())
+    rs_push_record(mut out, 12u8, body)
+}
+
+priv fn rs_push_message(mut inner: Vec<u8>, channel_id: u16, sequence: u32, log_time: u64, payload: [u8]) {
+    let body: Vec<u8> = []
+    body.push_u16_le(channel_id)
+    body.push_u32_le(sequence)
+    body.push_u64_le(log_time)
+    body.push_u64_le(log_time)
+    body.push_bytes(payload)
+    rs_push_record(mut inner, 5u8, body)
+}
+
+priv fn rs_chunk_record(mut out: Vec<u8>, inner: Vec<u8>, log_start: u64, log_end: u64) {
+    let body: Vec<u8> = []
+    body.push_u64_le(log_start)
+    body.push_u64_le(log_end)
+    body.push_u64_le(inner.len())
+    body.push_u32_le(0u32)
+    rs_push_string(mut body, "")
+    body.push_u64_le(inner.len())
+    body.push_bytes(inner.view_of())
+    rs_push_record(mut out, 6u8, body)
+}
+
+priv fn rs_chunk_record_zstd(mut out: Vec<u8>, inner: Vec<u8>, log_start: u64, log_end: u64) {
+    let compressed: Vec<u8> = std.compress.zstd.compress(inner.view_of())
+    let body: Vec<u8> = []
+    body.push_u64_le(log_start)
+    body.push_u64_le(log_end)
+    body.push_u64_le(inner.len())
+    body.push_u32_le(0u32)
+    rs_push_string(mut body, "zstd")
+    body.push_u64_le(compressed.len())
+    body.push_bytes(compressed.view_of())
+    rs_push_record(mut out, 6u8, body)
+}
+
+priv fn rs_mcap_prefix(
+    mut out: Vec<u8>,
+    width: u64,
+    height: u64,
+    declared_events: u64,
+    declared_triggers: u64,
+    include_piezo: bool,
+    include_lvdt: bool,
+) {
+    out.push_bytes(MCAP_FILE_MAGIC)
+    let header: Vec<u8> = []
+    rs_push_string(mut header, "")
+    rs_push_string(mut header, "replay-session-test")
+    rs_push_record(mut out, 1u8, header)
+    rs_schema_record(mut out, RECORDING_EVENT_SCHEMA_ID, MCAP_EVENT_SCHEMA_NAME, "EVB1:dt_us:u32,x:u16,y:u16,polarity:u8,pad:u8;t_start_us:u64")
+    rs_schema_record(mut out, RECORDING_TRIGGER_SCHEMA_ID, MCAP_TRIGGER_SCHEMA_NAME, "TRG1:t_us:u64,id:u8,rising:u8")
+    if include_piezo {
+        rs_schema_record(mut out, 3u16, "speckle.piezo.v1", RecordingTopic.Piezo.schema_text())
+    }
+    if include_lvdt {
+        rs_schema_record(mut out, 4u16, "speckle.lvdt.v1", RecordingTopic.Lvdt.schema_text())
+    }
+    rs_channel_record(mut out, RECORDING_EVENT_CHANNEL_ID, RECORDING_EVENT_SCHEMA_ID, MCAP_EVENT_TOPIC)
+    rs_channel_record(mut out, RECORDING_TRIGGER_CHANNEL_ID, RECORDING_TRIGGER_SCHEMA_ID, MCAP_TRIGGER_TOPIC)
+    if include_piezo {
+        rs_channel_record(mut out, 3u16, 3u16, MCAP_PIEZO_TOPIC)
+    }
+    if include_lvdt {
+        rs_channel_record(mut out, 4u16, 4u16, MCAP_LVDT_TOPIC)
+    }
+    rs_run_stats_record(mut out, width, height, declared_events, declared_triggers)
+}
+
+priv fn rs_mcap_suffix(mut out: Vec<u8>) {
+    let data_end: Vec<u8> = []
+    data_end.push_u32_le(0u32)
+    rs_push_record(mut out, 15u8, data_end)
+    let footer: Vec<u8> = []
+    footer.push_u64_le(0u64)
+    footer.push_u64_le(0u64)
+    footer.push_u32_le(0u32)
+    rs_push_record(mut out, 2u8, footer)
+    out.push_bytes(MCAP_FILE_MAGIC)
+}
+
+priv fn rs_build_mcap(
+    width: u64,
+    height: u64,
+    declared_events: u64,
+    declared_triggers: u64,
+    include_piezo: bool,
+    include_lvdt: bool,
+    inner: Vec<u8>,
+    log_start: u64,
+    log_end: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    rs_mcap_prefix(mut out, width, height, declared_events, declared_triggers, include_piezo, include_lvdt)
+    rs_chunk_record(mut out, inner, log_start, log_end)
+    rs_mcap_suffix(mut out)
+    out
+}
+
+priv fn rs_base_inner() -> Vec<u8> fails { RecordingError } {
+    let geometry = RecordingGeometry { width: 8u32, height: 8u32 }
+    let events: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 100u64, x: 1u16, y: 2u16, on: true },
+        RecordingEvent { t_us: 105u64, x: 3u16, y: 4u16, on: false },
+        RecordingEvent { t_us: 205u64, x: 1u16, y: 2u16, on: false },
+        RecordingEvent { t_us: 20_000u64, x: 5u16, y: 6u16, on: true },
+    ]
+    let triggers: Vec<RecordingTrigger> = [
+        RecordingTrigger { t_us: 104u64, id: 7u8, rising: true },
+    ]
+    let event_payload = encode_recording_events(events.view_of(), geometry)?
+    let trigger_payload = encode_recording_triggers(triggers.view_of())?
+    let inner: Vec<u8> = []
+    rs_push_message(mut inner, RECORDING_EVENT_CHANNEL_ID, 0u32, 1_000u64, event_payload.view_of())
+    rs_push_message(mut inner, RECORDING_TRIGGER_CHANNEL_ID, 0u32, 2_000u64, trigger_payload.view_of())
+    inner
+}
+
+priv fn rs_base_mcap() -> Vec<u8> fails { RecordingError } {
+    let inner = rs_base_inner()?
+    rs_build_mcap(8u64, 8u64, 4u64, 1u64, false, false, inner, 1_000u64, 2_000u64)
+}
+
+priv fn rs_bad_payload_mcap() -> Vec<u8> {
+    let bad: Vec<u8> = []
+    bad.push_bytes(b"NOPE")
+    bad.push_u32_le(1u32)
+    bad.push_u64_le(100u64)
+    bad.push_u32_le(0u32)
+    bad.push_u16_le(1u16)
+    bad.push_u16_le(2u16)
+    bad.push_byte(1u8)
+    bad.push_byte(0u8)
+    let inner: Vec<u8> = []
+    rs_push_message(mut inner, RECORDING_EVENT_CHANNEL_ID, 0u32, 1_000u64, bad.view_of())
+    rs_build_mcap(8u64, 8u64, 1u64, 0u64, false, false, inner, 1_000u64, 1_000u64)
+}
+
+priv fn rs_two_chunk_mcap() -> Vec<u8> fails { RecordingError } {
+    let geometry = RecordingGeometry { width: 8u32, height: 8u32 }
+    let out: Vec<u8> = []
+    rs_mcap_prefix(mut out, 8u64, 8u64, 2u64, 0u64, false, false)
+    let events0: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 1_000u64, x: 0u16, y: 0u16, on: true },
+    ]
+    let payload0 = encode_recording_events(events0.view_of(), geometry)?
+    let inner0: Vec<u8> = []
+    rs_push_message(mut inner0, RECORDING_EVENT_CHANNEL_ID, 0u32, 1_000u64, payload0.view_of())
+    rs_chunk_record(mut out, inner0, 1_000u64, 1_000u64)
+    let events1: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 5_000u64, x: 1u16, y: 1u16, on: false },
+    ]
+    let payload1 = encode_recording_events(events1.view_of(), geometry)?
+    let inner1: Vec<u8> = []
+    rs_push_message(mut inner1, RECORDING_EVENT_CHANNEL_ID, 0u32, 5_000u64, payload1.view_of())
+    rs_chunk_record(mut out, inner1, 5_000u64, 5_000u64)
+    rs_mcap_suffix(mut out)
+    out
+}
+
+priv fn rs_piezo_fixture() -> Vec<u8> fails { RecordingError } {
+    let geometry = RecordingGeometry { width: 8u32, height: 8u32 }
+    let events: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 100u64, x: 1u16, y: 2u16, on: true },
+    ]
+    let event_payload = encode_recording_events(events.view_of(), geometry)?
+    let piezo: Vec<u8> = []
+    piezo.push_bytes(b"PZO1")
+    piezo.push_u64_le(5_000_000u64)
+    piezo.push_u64_le(7_000_000_000u64)
+    piezo.push_u32_le(2u32)
+    piezo.push_u32_le(0u32)
+    piezo.push_u16_le(1_000u16)
+    piezo.push_u32_le(0u32)
+    piezo.push_u32_le(1_000u32)
+    piezo.push_u16_le(1_100u16)
+    piezo.push_u32_le(1_000u32)
+    let inner: Vec<u8> = []
+    rs_push_message(mut inner, RECORDING_EVENT_CHANNEL_ID, 0u32, 1_000u64, event_payload.view_of())
+    rs_push_message(mut inner, 3u16, 0u32, 2_000_000u64, piezo.view_of())
+    rs_build_mcap(8u64, 8u64, 1u64, 0u64, true, false, inner, 1_000u64, 2_000_000u64)
+}
+
+priv fn rs_pixel_is(pixels: [u8], width: u64, x: u64, y: u64, rgba: [u8; 4]) -> bool {
+    let at: u64 = (y * width + x) * 4u64
+    pixels[at] == rgba[0]
+        && pixels[at + 1u64] == rgba[1]
+        && pixels[at + 2u64] == rgba[2]
+        && pixels[at + 3u64] == rgba[3]
+}
+
+priv fn rs_bucket_at(session: ReplaySession, index: u64) -> ActivityBucket fails { std.NotFound } {
+    match session.metadata.activity_bins.get_cloned(index) {
+        .Some(value) => value
+        .None => fail std.NotFound {}
+    }
+}
+
+priv fn rs_mcap_payload_bad_header(source: McapError) -> bool {
+    let payload: PayloadError = match source {
+        .Payload { source } => source
+        _ => return false
+    }
+    match payload {
+        .BadHeader { kind } => kind is .Event
+        _ => false
+    }
+}
+
+priv fn rs_bad_payload_error(error: ReplaySessionError) -> bool {
+    let source: McapError = match error {
+        .Chunk { ordinal, source } => {
+            if ordinal != 0u64 {
+                return false
+            }
+            source
+        }
+        _ => return false
+    }
+    rs_mcap_payload_bad_header(source)
+}
+
+priv fn rs_short_mcap_error(error: ReplaySessionError) -> bool {
+    let source: McapError = match error {
+        .Mcap { source } => source
+        _ => return false
+    }
+    match source {
+        .TooShort { actual, minimum } => actual == 0u64 && minimum == 45u64
+        _ => false
+    }
+}
+
+test "replay session opens metadata and bounded activity bins" {
+    let bytes = rs_base_mcap()?
+    let session = ReplaySession.from_bytes("/fixtures/replay-session.mcap", bytes.view_of())?
+    assert session.state is .Loaded
+    assert session.is_loaded()
+    assert !session.is_empty() && !session.is_failed() && !session.is_unloaded()
+    assert session.metadata.source_path == "/fixtures/replay-session.mcap"
+    assert session.metadata.source_bytes == bytes.len()
+    assert session.metadata.width == 8u32 && session.metadata.height == 8u32
+    assert session.metadata.event_count == 4u64
+    assert session.metadata.trigger_count == 1u64
+    assert session.metadata.declared_event_count == .Some(4u64)
+    assert session.metadata.declared_trigger_count == .Some(1u64)
+    assert session.metadata.chunk_count == 1u64
+    assert session.metadata.first_timestamp_us == .Some(100u64)
+    assert session.metadata.last_timestamp_us == .Some(20_000u64)
+    assert session.metadata.duration_us == 19_900u64
+    assert session.duration_us() == 19_900u64
+    assert session.chunk_count() == 1u64
+    assert session.cursor_us == 100u64
+    assert !session.metadata.has_piezo_channel && !session.metadata.has_lvdt_channel
+    assert session.metadata.activity_bins.len() == REPLAY_SESSION_ACTIVITY_BIN_COUNT
+    let first_bin = rs_bucket_at(session, 0u64)?
+    assert first_bin.bucket_index == 0u64
+    assert first_bin.on_count == 1u64 && first_bin.off_count == 2u64
+    let last_bin = rs_bucket_at(session, REPLAY_SESSION_ACTIVITY_BIN_COUNT - 1u64)?
+    assert last_bin.bucket_index == 255u64
+    assert last_bin.on_count == 1u64 && last_bin.off_count == 0u64
+    let total_on = 0u64
+    let total_off = 0u64
+    let bin_index = 0u64
+    while bin_index < REPLAY_SESSION_ACTIVITY_BIN_COUNT {
+        let bucket = rs_bucket_at(session, bin_index)?
+        total_on += bucket.on_count
+        total_off += bucket.off_count
+        bin_index += 1u64
+    }
+    assert total_on == 2u64 && total_off == 2u64
+    assert session.retained_bytes() > 0u64
+    let summary = match session.chunk_summary(0u64) {
+        .Some(value) => value
+        .None => fail std.NotFound {}
+    }
+    assert summary.ordinal == 0u64
+    assert summary.first_us == .Some(100u64)
+    assert summary.last_us == .Some(20_000u64)
+    assert summary.event_count == 4u64
+    assert summary.trigger_count == 1u64
+    assert session.chunk_summary(1u64) is .None
+}
+
+test "replay session seek step reset and bounded window decoding preserve boundaries" {
+    let bytes = rs_base_mcap()?
+    let session = ReplaySession.from_bytes("/fixtures/base.mcap", bytes.view_of())?
+    assert session.seek_exact(205u64)? == 205u64
+    assert session.cursor_us == 205u64
+    let below = try {
+        let _ = session.seek_exact(99u64)?
+        false
+    } catch {
+        ReplaySessionError.SeekOutOfRange { target_us, first_us, last_us } => target_us == 99u64 && first_us == 100u64 && last_us == 20_000u64
+        _ => false
+    }
+    assert below
+    let above = try {
+        let _ = session.seek_exact(20_001u64)?
+        false
+    } catch {
+        ReplaySessionError.SeekOutOfRange { target_us, first_us, last_us } => target_us == 20_001u64 && first_us == 100u64 && last_us == 20_000u64
+        _ => false
+    }
+    assert above
+    assert session.seek(0u64)? == 100u64
+    assert session.cursor_us == 100u64
+    assert session.seek(100_000u64)? == 20_000u64
+    assert session.seek(205u64)? == 205u64
+    assert session.step_forward(1_000u64)? == 1_205u64
+    assert session.step_backward(1_000u64)? == 205u64
+    assert session.seek(100u64)? == 100u64
+    assert session.step_backward(1_000u64)? == 100u64
+    assert session.step_forward(1_000_000u64)? == 20_000u64
+    assert session.step_forward(1_000u64)? == 20_000u64
+    assert session.reset()? == 100u64
+    assert session.cursor_us == 100u64
+    let zero_window = try {
+        let _ = session.decode_window(0u64)?
+        false
+    } catch {
+        ReplaySessionError.InvalidWindow { window_us, minimum_us, maximum_us } => window_us == 0u64 && minimum_us == 1u64 && maximum_us == REPLAY_SESSION_MAX_WINDOW_US
+        _ => false
+    }
+    assert zero_window
+    let oversized_window = try {
+        let _ = session.step_forward(REPLAY_SESSION_MAX_WINDOW_US + 1u64)?
+        false
+    } catch {
+        ReplaySessionError.InvalidWindow { window_us, .. } => window_us == REPLAY_SESSION_MAX_WINDOW_US + 1u64
+        _ => false
+    }
+    assert oversized_window
+    let batch = session.decode_window(10u64)?
+    assert batch.start_us == 100u64 && batch.end_us_inclusive == 109u64
+    assert batch.event_count == 2u64 && batch.events.len() == 2u64
+    assert batch.on_count == 1u64 && batch.off_count == 1u64
+    assert batch.trigger_count == 1u64 && batch.triggers.len() == 1u64
+    assert !batch.truncated
+    let first_event = match batch.events.get_cloned(0u64) {
+        .Some(value) => value
+        .None => fail std.NotFound {}
+    }
+    let second_event = match batch.events.get_cloned(1u64) {
+        .Some(value) => value
+        .None => fail std.NotFound {}
+    }
+    let trigger = match batch.triggers.get_cloned(0u64) {
+        .Some(value) => value
+        .None => fail std.NotFound {}
+    }
+    assert first_event.t_us == 100u64 && first_event.on
+    assert first_event.x == 1u16 && first_event.y == 2u16
+    assert second_event.t_us == 105u64 && !second_event.on
+    assert trigger.t_us == 104u64 && trigger.id == 7u8 && trigger.rising
+    assert session.seek_exact(200u64)? == 200u64
+    let second_batch = session.decode_window(10u64)?
+    assert second_batch.start_us == 200u64 && second_batch.end_us_inclusive == 209u64
+    assert second_batch.events.len() == 1u64
+    assert second_batch.on_count == 0u64 && second_batch.off_count == 1u64
+    assert second_batch.triggers.len() == 0u64 && second_batch.trigger_count == 0u64
+    let _ = session.seek_exact(20_000u64)?
+    let clamped_batch = session.decode_window(10u64)?
+    assert clamped_batch.start_us == 20_000u64 && clamped_batch.end_us_inclusive == 20_000u64
+    assert clamped_batch.events.len() == 1u64
+    assert clamped_batch.on_count == 1u64 && clamped_batch.off_count == 0u64
+    let invalid_range = try {
+        let _ = session.decode_window_range(300u64, 200u64)?
+        false
+    } catch {
+        ReplaySessionError.InvalidRange { start_us, end_us_inclusive } => start_us == 300u64 && end_us_inclusive == 200u64
+        _ => false
+    }
+    assert invalid_range
+    let outside_range = try {
+        let _ = session.decode_window_range(99u64, 200u64)?
+        false
+    } catch {
+        ReplaySessionError.InvalidRange { start_us, end_us_inclusive } => start_us == 99u64 && end_us_inclusive == 200u64
+        _ => false
+    }
+    assert outside_range
+}
+
+test "replay session preview renders palette pixels and clears history across seeks" {
+    let bytes = rs_base_mcap()?
+    let session = ReplaySession.from_bytes("/fixtures/base.mcap", bytes.view_of())?
+    let frame = session.preview_frame(10u64)?
+    assert frame.width == 8u32 && frame.height == 8u32
+    assert frame.sequence == 1u64
+    assert frame.window_start_us == 100u64 && frame.timestamp_us == 109u64
+    assert frame.on_count == 1u64 && frame.off_count == 1u64 && frame.event_count == 2u64
+    assert frame.pixels.len() == 8u64 * 8u64 * 4u64
+    let pixels: [u8] = frame.pixels.view_of()
+    assert rs_pixel_is(pixels, 8u64, 1u64, 2u64, PREVIEW_POSITIVE_RGBA)
+    assert rs_pixel_is(pixels, 8u64, 3u64, 4u64, PREVIEW_NEGATIVE_RGBA)
+    assert rs_pixel_is(pixels, 8u64, 0u64, 0u64, PREVIEW_BACKGROUND_RGBA)
+    let retained_after_first = session.retained_bytes()
+    assert retained_after_first > bytes.len()
+    let frame2 = session.preview_frame(10u64)?
+    assert frame2.sequence == 2u64
+    assert frame2.on_count == 1u64 && frame2.off_count == 1u64
+    let pixels2: [u8] = frame2.pixels.view_of()
+    let pixel_index = 0u64
+    while pixel_index < frame.pixels.len() {
+        let left = frame.pixels.items.get(pixel_index)
+        let right = frame2.pixels.items.get(pixel_index)
+        assert left == right
+        pixel_index += 1u64
+    }
+    assert rs_pixel_is(pixels2, 8u64, 1u64, 2u64, PREVIEW_POSITIVE_RGBA)
+    assert session.retained_bytes() == retained_after_first
+    assert session.seek_exact(200u64)? == 200u64
+    let frame3 = session.preview_frame(10u64)?
+    assert frame3.sequence == 3u64
+    assert frame3.window_start_us == 200u64 && frame3.timestamp_us == 209u64
+    assert frame3.on_count == 0u64 && frame3.off_count == 1u64
+    let pixels3: [u8] = frame3.pixels.view_of()
+    assert rs_pixel_is(pixels3, 8u64, 1u64, 2u64, PREVIEW_NEGATIVE_RGBA)
+    assert rs_pixel_is(pixels3, 8u64, 3u64, 4u64, PREVIEW_BACKGROUND_RGBA)
+    assert session.retained_bytes() == retained_after_first
+    let out: Vec<u8> = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
+    let out_view: [u8] = out.view_of_mut()
+    let stats = session.preview_frame_into(10u64, mut out_view)?
+    assert stats.sequence == 4u64
+    assert stats.width == 8u32 && stats.height == 8u32
+    assert stats.timestamp_us == 209u64 && stats.window_start_us == 200u64
+    assert stats.on_count == 0u64 && stats.off_count == 1u64 && stats.event_count == 1u64
+    assert rs_pixel_is(out_view, 8u64, 1u64, 2u64, PREVIEW_NEGATIVE_RGBA)
+    let small: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    let small_view: [u8] = small.view_of_mut()
+    let small_failed = try {
+        let _ = session.preview_frame_into(10u64, mut small_view)?
+        false
+    } catch {
+        ReplaySessionError.Preview { source } => source is .OutputBufferTooSmall { .. }
+        _ => false
+    }
+    assert small_failed
+    let invalid_window = try {
+        let _ = session.preview_frame(0u64)?
+        false
+    } catch {
+        ReplaySessionError.InvalidWindow { window_us, .. } => window_us == 0u64
+        _ => false
+    }
+    assert invalid_window
+    assert session.seek_exact(100u64)? == 100u64
+    let wide = session.preview_frame(1_000u64)?
+    assert wide.sequence == 5u64
+    assert wide.window_start_us == 100u64 && wide.timestamp_us == 1_099u64
+    assert wide.on_count == 1u64 && wide.off_count == 2u64
+    let wide_pixels: [u8] = wide.pixels.view_of()
+    assert rs_pixel_is(wide_pixels, 8u64, 1u64, 2u64, PREVIEW_BACKGROUND_RGBA)
+    assert rs_pixel_is(wide_pixels, 8u64, 3u64, 4u64, PREVIEW_NEGATIVE_RGBA)
+    let retained_after_wide = session.retained_bytes()
+    assert session.seek_exact(3_100u64)? == 3_100u64
+    let empty_wide = session.preview_frame(1_000u64)?
+    assert empty_wide.sequence == 6u64
+    assert empty_wide.window_start_us == 3_100u64 && empty_wide.timestamp_us == 4_099u64
+    assert empty_wide.on_count == 0u64 && empty_wide.off_count == 0u64 && empty_wide.event_count == 0u64
+    let empty_pixels: [u8] = empty_wide.pixels.view_of()
+    assert rs_pixel_is(empty_pixels, 8u64, 1u64, 2u64, PREVIEW_BACKGROUND_RGBA)
+    assert rs_pixel_is(empty_pixels, 8u64, 3u64, 4u64, PREVIEW_BACKGROUND_RGBA)
+    assert session.retained_bytes() == retained_after_wide
+}
+
+test "replay session needle mapping exposes piezo provenance and unavailable channels" {
+    let limits = NeedleSoftLimits { min_mm: -2.0, max_mm: 2.0 }
+    let piezo_bytes = rs_piezo_fixture()?
+    let piezo_session = ReplaySession.from_bytes("/fixtures/piezo.mcap", piezo_bytes.view_of())?
+    assert piezo_session.state is .Loaded
+    assert piezo_session.metadata.has_piezo_channel && !piezo_session.metadata.has_lvdt_channel
+    let mapping = piezo_session.needle_mapping(
+        Option<NeedleCalibration>.None,
+        limits,
+        Option<AppliedWaveform>.None,
+    )?
+    assert mapping.provenance is .RelativePiezoApproximation
+    assert mapping.time_base is .SensorDeviceUs
+    assert mapping.has_piezo_channel && !mapping.has_lvdt_channel
+    assert mapping.piezo_sample_count == 2u64
+    assert mapping.lvdt_sample_count == 0u64
+    assert mapping.retained_samples == 2u64
+    assert mapping.center_mm is .None && mapping.amplitude_mm is .None && mapping.peak_to_peak_mm is .None
+    assert mapping.raw_voltage_min_v is .None
+    assert !mapping.has_measured_mm()
+    assert mapping.is_approximate()
+    assert mapping.caveat().contains("not calibrated millimetres")
+    let unavailable_bytes = rs_base_mcap()?
+    let unavailable_session = ReplaySession.from_bytes("/fixtures/base.mcap", unavailable_bytes.view_of())?
+    let unavailable = unavailable_session.needle_mapping(
+        Option<NeedleCalibration>.None,
+        limits,
+        Option<AppliedWaveform>.None,
+    )?
+    assert unavailable.provenance is .Unavailable
+    assert unavailable.time_base is .Unavailable
+    assert !unavailable.has_piezo_channel && !unavailable.has_lvdt_channel
+    assert unavailable.center_mm is .None && unavailable.amplitude_mm is .None
+    assert unavailable.trace.len() == 0u64
+    let waveform = AppliedWaveform.default()
+    let estimate = unavailable_session.needle_mapping(
+        Option<NeedleCalibration>.None,
+        limits,
+        .Some(waveform),
+    )?
+    assert estimate.provenance is .AppliedWaveformEstimateOnly
+    assert estimate.time_base is .Unavailable
+    assert !estimate.has_measured_mm()
+    assert estimate.is_approximate()
+    assert estimate.amplitude_mm is .Some(_)
+    let estimate_center = match estimate.center_mm {
+        .Some(value) => value
+        .None => fail std.NotFound {}
+    }
+    assert std.f64.abs(estimate_center) < 1e-9
+}
+
+test "replay session reports empty malformed declared mismatch and seek failures" {
+    let empty_payload: Vec<u8> = []
+    empty_payload.push_bytes(MCAP_EVENT_MAGIC)
+    empty_payload.push_u32_le(0u32)
+    empty_payload.push_u64_le(0u64)
+    let empty_inner: Vec<u8> = []
+    rs_push_message(mut empty_inner, RECORDING_EVENT_CHANNEL_ID, 0u32, 1_000u64, empty_payload.view_of())
+    let empty_bytes = rs_build_mcap(8u64, 8u64, 0u64, 0u64, false, false, empty_inner, 1_000u64, 1_000u64)
+    let empty = ReplaySession.from_bytes("/fixtures/empty.mcap", empty_bytes.view_of())?
+    assert empty.state is .Empty
+    assert empty.is_empty() && !empty.is_loaded() && !empty.is_failed()
+    assert empty.metadata.event_count == 0u64 && empty.metadata.trigger_count == 0u64
+    assert empty.metadata.chunk_count == 1u64
+    assert empty.metadata.first_timestamp_us is .None
+    assert empty.metadata.last_timestamp_us is .None
+    assert empty.metadata.duration_us == 0u64
+    assert empty.metadata.activity_bins.len() == REPLAY_SESSION_ACTIVITY_BIN_COUNT
+    let empty_bin_total = 0u64
+    let empty_bin_index = 0u64
+    while empty_bin_index < REPLAY_SESSION_ACTIVITY_BIN_COUNT {
+        let bucket = rs_bucket_at(empty, empty_bin_index)?
+        empty_bin_total += bucket.on_count + bucket.off_count
+        empty_bin_index += 1u64
+    }
+    assert empty_bin_total == 0u64
+    let empty_seek = try {
+        let _ = empty.seek_exact(100u64)?
+        false
+    } catch {
+        ReplaySessionError.Empty => true
+        _ => false
+    }
+    assert empty_seek
+    let empty_preview = try {
+        let _ = empty.preview_frame(10u64)?
+        false
+    } catch {
+        ReplaySessionError.Empty => true
+        _ => false
+    }
+    assert empty_preview
+    let empty_window = try {
+        let _ = empty.decode_window(10u64)?
+        false
+    } catch {
+        ReplaySessionError.Empty => true
+        _ => false
+    }
+    assert empty_window
+    let empty_reset = try {
+        let _ = empty.reset()?
+        false
+    } catch {
+        ReplaySessionError.Empty => true
+        _ => false
+    }
+    assert empty_reset
+    let limits = NeedleSoftLimits { min_mm: -2.0, max_mm: 2.0 }
+    let empty_needle = empty.needle_mapping(
+        Option<NeedleCalibration>.None,
+        limits,
+        Option<AppliedWaveform>.None,
+    )?
+    assert empty_needle.provenance is .Unavailable
+    let malformed: Vec<u8> = []
+    let malformed_failure = try {
+        let _ = ReplaySession.from_bytes("/fixtures/empty-bytes.mcap", malformed.view_of())?
+        false
+    } catch {
+        err => rs_short_mcap_error(err)
+    }
+    assert malformed_failure
+    let bad_bytes = rs_bad_payload_mcap()
+    let bad_failure = try {
+        let _ = ReplaySession.from_bytes("/fixtures/bad.mcap", bad_bytes.view_of())?
+        false
+    } catch {
+        err => rs_bad_payload_error(err)
+    }
+    assert bad_failure
+    let mismatch_inner = rs_base_inner()?
+    let mismatch_bytes = rs_build_mcap(8u64, 8u64, 3u64, 1u64, false, false, mismatch_inner, 1_000u64, 2_000u64)
+    let mismatch_failure = try {
+        let _ = ReplaySession.from_bytes("/fixtures/mismatch.mcap", mismatch_bytes.view_of())?
+        false
+    } catch {
+        ReplaySessionError.DeclaredEventMismatch { declared, decoded } => declared == 3u64 && decoded == 4u64
+        _ => false
+    }
+    assert mismatch_failure
+    let captured = ReplaySession.from_bytes_captured("/fixtures/captured-bad.mcap", malformed.view_of())
+    assert captured.state is .Failed && captured.is_failed()
+    assert captured.metadata.source_path == "/fixtures/captured-bad.mcap"
+    let captured_window = try {
+        let _ = captured.decode_window(10u64)?
+        false
+    } catch {
+        ReplaySessionError.Failed => true
+        _ => false
+    }
+    assert captured_window
+    let captured_seek = try {
+        let _ = captured.seek_exact(0u64)?
+        false
+    } catch {
+        ReplaySessionError.Failed => true
+        _ => false
+    }
+    assert captured_seek
+    let captured_needle = try {
+        let _ = captured.needle_mapping(
+            Option<NeedleCalibration>.None,
+            limits,
+            Option<AppliedWaveform>.None,
+        )?
+        false
+    } catch {
+        ReplaySessionError.Failed => true
+        _ => false
+    }
+    assert captured_needle
+    let unloaded = ReplaySession.unloaded()
+    assert unloaded.state is .Unloaded && unloaded.is_unloaded()
+    let unloaded_seek = try {
+        let _ = unloaded.seek(0u64)?
+        false
+    } catch {
+        ReplaySessionError.NotLoaded => true
+        _ => false
+    }
+    assert unloaded_seek
+}
+
+test "replay session caches at most one decoded chunk and retains bounded state" {
+    let bytes = rs_two_chunk_mcap()?
+    let session = ReplaySession.from_bytes("/fixtures/two-chunks.mcap", bytes.view_of())?
+    assert session.metadata.chunk_count == 2u64
+    assert session.metadata.event_count == 2u64
+    assert session.metadata.first_timestamp_us == .Some(1_000u64)
+    assert session.metadata.last_timestamp_us == .Some(5_000u64)
+    assert session.cached_chunk_ordinal() is .None
+    assert session.cached_event_count() == 0u64
+    assert session.cache_bytes() == 0u64
+    assert session.seek_exact(1_000u64)? == 1_000u64
+    let first_batch = session.decode_window(10u64)?
+    assert first_batch.events.len() == 1u64 && first_batch.on_count == 1u64
+    assert session.cached_chunk_ordinal() == .Some(0u64)
+    assert session.cached_event_count() == 1u64
+    let max_event_cache_bytes = REPLAY_SESSION_MAX_CACHED_EVENTS.saturating_mul(std.mem.size_of<RecordingEvent>())
+    let max_trigger_cache_bytes = REPLAY_SESSION_MAX_CACHED_TRIGGERS.saturating_mul(std.mem.size_of<RecordingTrigger>())
+    let max_cache_bytes = max_event_cache_bytes.saturating_add(max_trigger_cache_bytes)
+    let first_cache_bytes = session.cache_bytes()
+    assert first_cache_bytes > 0u64
+    assert first_cache_bytes <= max_cache_bytes
+    assert session.seek_exact(5_000u64)? == 5_000u64
+    let second_batch = session.decode_window(10u64)?
+    assert second_batch.events.len() == 1u64 && second_batch.off_count == 1u64
+    assert session.cached_chunk_ordinal() == .Some(1u64)
+    assert session.cached_event_count() == 1u64
+    assert session.cache_bytes() <= max_cache_bytes
+    let first_preview = session.preview_frame(10u64)?
+    assert first_preview.sequence == 1u64
+    assert first_preview.on_count == 0u64 && first_preview.off_count == 1u64
+    let retained_after_preview = session.retained_bytes()
+    let repeat = 0u64
+    while repeat < 4u64 {
+        let frame = session.preview_frame(10u64)?
+        assert frame.sequence == 2u64 + repeat
+        assert frame.on_count == 0u64 && frame.off_count == 1u64
+        assert session.retained_bytes() == retained_after_preview
+        repeat += 1u64
+    }
+    assert session.seek_exact(1_000u64)? == 1_000u64
+    let again = session.decode_window(10u64)?
+    assert again.events.len() == 1u64 && again.on_count == 1u64
+    assert session.cached_chunk_ordinal() == .Some(0u64)
+    assert session.cached_event_count() == 1u64
+    assert session.cached_trigger_count() == 0u64
+    assert session.cache_bytes() <= max_cache_bytes
+    assert session.retained_bytes() <= retained_after_preview
+}
+
+test "replay session decodes zstd chunks for windows and preview" {
+    let inner = rs_base_inner()?
+    let out: Vec<u8> = []
+    rs_mcap_prefix(mut out, 8u64, 8u64, 4u64, 1u64, false, false)
+    rs_chunk_record_zstd(mut out, inner, 1_000u64, 2_000u64)
+    rs_mcap_suffix(mut out)
+    let session = ReplaySession.from_bytes("/fixtures/zstd.mcap", out.view_of())?
+    assert session.state is .Loaded
+    assert session.metadata.event_count == 4u64
+    assert session.metadata.trigger_count == 1u64
+    let batch = session.decode_window(10u64)?
+    assert batch.events.len() == 2u64
+    assert batch.triggers.len() == 1u64
+    assert batch.on_count == 1u64 && batch.off_count == 1u64
+    let frame = session.preview_frame(10u64)?
+    assert frame.sequence == 1u64
+    assert frame.on_count == 1u64 && frame.off_count == 1u64
+    let pixels: [u8] = frame.pixels.view_of()
+    assert rs_pixel_is(pixels, 8u64, 1u64, 2u64, PREVIEW_POSITIVE_RGBA)
+    assert rs_pixel_is(pixels, 8u64, 3u64, 4u64, PREVIEW_NEGATIVE_RGBA)
+}
+
+test "replay session opens file paths through std.sys.Fs" {
+    let bytes = rs_base_mcap()?
+    let source_bytes = bytes.len()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/replay-session.mcap", bytes)?
+        let session = ReplaySession.open("/replay-session.mcap")?
+        assert session.state is .Loaded
+        assert session.metadata.source_path == "/replay-session.mcap"
+        assert session.metadata.source_bytes == source_bytes
+        assert session.metadata.event_count == 4u64
+        assert session.metadata.trigger_count == 1u64
+        let missing = try {
+            let _ = ReplaySession.open("/missing.mcap")?
+            false
+        } catch {
+            ReplaySessionError.Io { source } => source.path == "/missing.mcap"
+            _ => false
+        }
+        assert missing
+        let captured = ReplaySession.open_captured("/missing.mcap")
+        assert captured.state is .Failed
+        assert captured.metadata.source_path == "/missing.mcap"
+    }
+}

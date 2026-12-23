@@ -1,0 +1,130 @@
+namespace prophesee_capture
+
+priv fn real_report_test_replay() -> RealReplayMetrics {
+    RealReplayMetrics {
+        source_path: "/recordings/capture.mcap"
+        source_bytes: 1000u64
+        width: 1280u32
+        height: 720u32
+        event_count: 1000u64
+        trigger_count: 2u64
+        message_count: 3u64
+        declared_event_count: .Some(1000u64)
+        declared_trigger_count: .Some(2u64)
+        declared_message_count: .Some(3u64)
+        chunk_count: 1u64
+        scan_us: 10u64
+        decode_us: 1000u64
+        events_per_second: 1_000_000.0f64
+        first_timestamp_us: .Some(0u64)
+        last_timestamp_us: .Some(999u64)
+        peak_retained_bytes: 1024u64
+        event_count_delta: 0u64
+        trigger_count_delta: 0u64
+        message_count_delta: 0u64
+        timestamp_regressions: 0u64
+        truth_error_count: 0u64
+        truth_error_ppm: 0u64
+    }
+}
+
+priv fn real_report_test_preview() -> RealPreviewMetrics {
+    RealPreviewMetrics {
+        source_path: "/recordings/capture.mcap"
+        source_bytes: 1000u64
+        width: 1280u32
+        height: 720u32
+        accumulation_ms: 10u32
+        window_us: 10_000u64
+        frames: 1u64
+        first_timestamp_us: 0u64
+        last_timestamp_us: 999u64
+        covered_until_us: 999u64
+        decoded_events: 1000u64
+        accumulated_events: 1000u64
+        dropped_events: 0u64
+        event_count_mismatches: 0u64
+        cpu_decode_p50_us: 10u64
+        cpu_decode_p95_us: 20u64
+        cpu_accumulate_p50_us: 30u64
+        cpu_accumulate_p95_us: 40u64
+        cpu_render_p50_us: 50u64
+        cpu_render_p95_us: 60u64
+        cpu_total_us: 90u64
+        cpu_events_per_second: 11_111_111.0f64
+        gpu_upload_p50_us: 5u64
+        gpu_upload_p95_us: 6u64
+        gpu_ui_p50_us: 7u64
+        gpu_ui_p95_us: 8u64
+        gpu_present_p50_us: 9u64
+        gpu_present_p95_us: 10u64
+        gpu_readback_p50_us: 11u64
+        gpu_readback_p95_us: 12u64
+        gpu_total_us: 32u64
+        end_to_end_us: 122u64
+        end_to_end_events_per_second: 8_196_721.0f64
+        pixels_checked: 921_600u64
+        pixel_mismatches: 0u64
+        cpu_reference_mismatches: 0u64
+        truth_error_ppm: 0u64
+        screenshot_saved: false
+    }
+}
+
+priv fn real_report_test_suite() -> RealBenchSuite {
+    let replays: Vec<RealReplayMetrics> = Vec.with_capacity<RealReplayMetrics>(1u64)
+    replays.push(real_report_test_replay())
+    let preview = real_report_test_preview()
+    RealBenchSuite {
+        directory: "/recordings"
+        replays
+        preview
+        total_bytes: 1000u64
+        total_events: 1000u64
+        total_triggers: 2u64
+        total_chunks: 1u64
+        total_decode_us: 1000u64
+        aggregate_events_per_second: 1_000_000.0f64
+        truth_error_count: 0u64
+        truth_error_ppm: 0u64
+    }
+}
+
+test "real benchmark report is responsive real-data only and separates CPU and GPU" {
+    let suite = real_report_test_suite()
+    let svg = real_bench_report_svg(suite)
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+    assert svg.contains("width=\"900.0\"")
+    assert svg.contains("viewBox=\"0 0 900.0")
+    assert svg.contains("preserveAspectRatio=\"xMidYMin meet\"")
+    assert svg.contains("max-width:100%;height:auto;display:block")
+    assert svg.contains("Prophesee Capture — Real MCAP Benchmark")
+    assert svg.contains("MCAP decode throughput &amp; truth")
+    assert svg.contains("CPU · decode + accumulate + render")
+    assert svg.contains("GPU / display · upload + UI + present")
+    assert svg.contains("Pixels checked 921,600 · mismatches 0 · 0 ppm")
+    assert svg.contains("not measured on real MCAP")
+    assert svg.contains("Host: macOS 27.4 (26D5036g) · arm64 · Apple M3 Pro · Generated")
+    assert !svg.contains("synthetic")
+    assert !svg.contains("Synthetic")
+    assert !svg.contains("truth scope")
+    assert !svg.contains("foreignObject")
+    assert !svg.contains("<script")
+    assert svg.ends_with("</svg>\n")
+}
+
+test "real benchmark report json exposes real dataset truth and preview stages" {
+    let suite = real_report_test_suite()
+    let json = real_bench_report_json(suite)
+    assert json.contains("\"schema\": \"prophesee-real-benchmark-v1\"")
+    assert json.contains("\"recordings\": 1")
+    assert json.contains("\"truth_error_count\": 0")
+    assert json.contains("\"cpu_render_p50_us\": 50")
+    assert json.contains("\"gpu_present_p50_us\": 9")
+    assert json.contains("\"pixel_mismatches\": 0")
+    assert json.contains("\"status\": \"not_measured_on_real_mcap\"")
+    assert json.contains("\"status\": \"measured_on_real_mcap\"")
+    assert !json.contains("synthetic")
+    assert real_report_test_replay().truth_ok()
+    assert real_report_test_preview().truth_ok()
+}

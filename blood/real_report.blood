@@ -1,0 +1,426 @@
+namespace prophesee_capture
+
+pub const REAL_BENCH_RECORDINGS: [str; 6] = [
+    "capture-1797152448-241235000-57803-6.mcap",
+    "capture-1797155696-590913000-51927-9.mcap",
+    "piezo_pressure.mcap",
+    "piezo_shear.mcap",
+    "pressure_calibrated_with_cap.mcap",
+    "shear_clibrated_with_lens_cap.mcap",
+]
+pub const REAL_BENCH_PREVIEW_RECORDING_INDEX: u64 = 1u64
+pub const REAL_BENCH_PREVIEW_FRAMES: u64 = 60u64
+pub const REAL_BENCH_GENERATED_AT: str = "2026-12-24"
+pub const REAL_BENCH_HOST_OS: str = "macOS"
+pub const REAL_BENCH_HOST_VERSION: str = "27.4"
+pub const REAL_BENCH_HOST_BUILD: str = "26D5036g"
+pub const REAL_BENCH_HOST_ARCH: str = "arm64"
+pub const REAL_BENCH_HOST_CPU: str = "Apple M3 Pro"
+pub const REAL_BENCH_SVG_WIDTH: f64 = 900.0f64
+priv const REAL_BENCH_SVG_MARGIN: f64 = 40.0f64
+priv const REAL_BENCH_SVG_SANS: str = "Avenir Next, Helvetica Neue, Arial, sans-serif"
+priv const REAL_BENCH_SVG_MONO: str = "Menlo, SFMono-Regular, monospace"
+priv const REAL_BENCH_SVG_BG: str = "#F4F0E8"
+priv const REAL_BENCH_SVG_CARD: str = "#FFFDF8"
+priv const REAL_BENCH_SVG_EDGE: str = "#D8D0C2"
+priv const REAL_BENCH_SVG_GRID: str = "#E2DACC"
+priv const REAL_BENCH_SVG_INK: str = "#101820"
+priv const REAL_BENCH_SVG_MUTED: str = "#3F4B55"
+priv const REAL_BENCH_SVG_SUBTLE: str = "#4A5560"
+priv const REAL_BENCH_SVG_CPU: str = "#9E3E28"
+priv const REAL_BENCH_SVG_GPU: str = "#3F37C9"
+priv const REAL_BENCH_SVG_BLOOD: str = "#3F37C9"
+priv const REAL_BENCH_SVG_GOOD: str = "#0F5B3E"
+priv const REAL_BENCH_SVG_SOFT_CPU: str = "#F5D8CE"
+priv const REAL_BENCH_SVG_SOFT_GPU: str = "#E3E1FB"
+
+pub enum RealBenchSuiteError {
+    Io { source: std.sys.IoError }
+    Replay { source: RealBenchError }
+    Preview { source: RealBenchError }
+}
+
+pub fn RealBenchSuiteError.message(error: RealBenchSuiteError) -> str {
+    match error {
+        RealBenchSuiteError.Io { source } => "real benchmark suite I/O failed at ${source.path}: ${source.kind.message()}"
+        RealBenchSuiteError.Replay { source } => source.message()
+        RealBenchSuiteError.Preview { source } => source.message()
+    }
+}
+
+pub struct RealBenchSuite {
+    pub directory: str
+    pub replays: Vec<RealReplayMetrics>
+    pub preview: RealPreviewMetrics
+    pub total_bytes: u64
+    pub total_events: u64
+    pub total_triggers: u64
+    pub total_chunks: u64
+    pub total_decode_us: u64
+    pub aggregate_events_per_second: f64
+    pub truth_error_count: u64
+    pub truth_error_ppm: u64
+}
+
+struct RealSvgWriter {
+    body: str
+}
+
+priv fn real_svg_escape(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        let code: u32 = c
+        if code == 38u32 { out.push("&amp;") }
+        else if code == 60u32 { out.push("&lt;") }
+        else if code == 62u32 { out.push("&gt;") }
+        else if code == 34u32 { out.push("&quot;") }
+        else if code == 39u32 { out.push("&apos;") }
+        else { out.push_scalar(code) }
+    }
+    out
+}
+
+priv fn real_format_count(value: u64) -> str {
+    let raw = "${value}"
+    let length = raw.len
+    let out = ""
+    let index = 0u64
+    for c in raw.chars() {
+        if index > 0u64 && (length - index) % 3u64 == 0u64 { out.push(",") }
+        out.push_scalar(c)
+        index += 1u64
+    }
+    out
+}
+
+priv fn real_svg_num(value: f64) -> str {
+    std.text.fmt_f64_fixed(value, 1u64)
+}
+
+priv fn real_svg_rect(mut out: str, x: f64, y: f64, w: f64, h: f64, radius: f64, fill: str, stroke: str, stroke_w: f64) {
+    out.push("<rect x=\"${real_svg_num(x)}\" y=\"${real_svg_num(y)}\" width=\"${real_svg_num(w)}\" height=\"${real_svg_num(h)}\" rx=\"${real_svg_num(radius)}\" fill=\"${fill}\"")
+    if stroke_w > 0.0f64 {
+        out.push(" stroke=\"${stroke}\" stroke-width=\"${real_svg_num(stroke_w)}\"")
+    }
+    out.push("/>\n")
+}
+
+priv fn real_svg_line(mut out: str, x1: f64, y1: f64, x2: f64, y2: f64, stroke: str, width: f64) {
+    out.push("<line x1=\"${real_svg_num(x1)}\" y1=\"${real_svg_num(y1)}\" x2=\"${real_svg_num(x2)}\" y2=\"${real_svg_num(y2)}\" stroke=\"${stroke}\" stroke-width=\"${real_svg_num(width)}\"/>\n")
+}
+
+priv fn real_svg_text(mut out: str, x: f64, y: f64, text: str, size: f64, weight: str, fill: str, anchor: str, family: str) {
+    out.push("<text x=\"${real_svg_num(x)}\" y=\"${real_svg_num(y)}\" font-family=\"${family}\" font-size=\"${real_svg_num(size)}\" font-weight=\"${weight}\" fill=\"${fill}\" text-anchor=\"${anchor}\">${real_svg_escape(text)}</text>\n")
+}
+
+priv fn real_svg_bar(mut out: str, x: f64, y: f64, width: f64, value: f64, max_value: f64, color: str) {
+    real_svg_rect(mut out, x, y, width, 8.0f64, 4.0f64, REAL_BENCH_SVG_GRID, "", 0.0f64)
+    if max_value > 0.0f64 && value > 0.0f64 {
+        let raw = value / max_value * width
+        let fill = if raw < 6.0f64 { 6.0f64 } else { raw }
+        let clamped = if fill > width { width } else { fill }
+        real_svg_rect(mut out, x, y, clamped, 8.0f64, 4.0f64, color, "", 0.0f64)
+    }
+}
+
+priv fn real_svg_short_name(name: str, index: u64) -> str {
+    let prefix: str = match index {
+        0u64 => "Capture A"
+        1u64 => "Capture B"
+        2u64 => "Piezo pressure"
+        3u64 => "Piezo shear"
+        4u64 => "Pressure calibrated"
+        5u64 => "Shear calibrated"
+        _ => name.clone()
+    }
+    prefix
+}
+
+priv fn real_metrics_max_throughput(replays: Vec<RealReplayMetrics>) -> f64 {
+    let max = 0.0f64
+    for item in replays {
+        if item.events_per_second > max { max = item.events_per_second }
+    }
+    max
+}
+
+priv fn real_section_title(mut out: str, y: f64, letter: str, title: str, subtitle: str) -> f64 {
+    real_svg_rect(mut out, REAL_BENCH_SVG_MARGIN, y, 36.0f64, 36.0f64, 9.0f64, REAL_BENCH_SVG_INK, "", 0.0f64)
+    real_svg_text(mut out, REAL_BENCH_SVG_MARGIN + 18.0f64, y + 25.0f64, letter, 19.0f64, "700", "#FFFFFF", "middle", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut out, REAL_BENCH_SVG_MARGIN + 52.0f64, y + 18.0f64, title, 24.0f64, "700", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut out, REAL_BENCH_SVG_MARGIN + 52.0f64, y + 40.0f64, subtitle, 14.5f64, "400", REAL_BENCH_SVG_MUTED, "start", REAL_BENCH_SVG_SANS)
+    y + 62.0f64
+}
+
+priv fn real_append_replay_bars(mut out: str, x: f64, y: f64, width: f64, replays: Vec<RealReplayMetrics>, max_value: f64) -> f64 {
+    let cursor = y
+    let index = 0u64
+    while index < replays.len() {
+        let item = replays[index]
+        real_svg_text(mut out, x + 22.0f64, cursor + 15.0f64, real_svg_short_name(item.source_path, index), 15.5f64, "600", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+        let value_text = "${std.text.fmt_f64_fixed(item.events_per_second / 1_000_000.0f64, 2u64)} M ev/s"
+        real_svg_text(mut out, x + width - 22.0f64, cursor + 15.0f64, value_text, 16.0f64, "700", REAL_BENCH_SVG_INK, "end", REAL_BENCH_SVG_MONO)
+        real_svg_bar(mut out, x + 22.0f64, cursor + 24.0f64, width - 44.0f64, item.events_per_second, max_value, REAL_BENCH_SVG_GPU)
+        let truth_text = "${real_format_count(item.event_count)} events · truth errors ${item.truth_error_count} · ${item.truth_error_ppm} ppm"
+        real_svg_text(mut out, x + 22.0f64, cursor + 48.0f64, truth_text, 13.0f64, "500", REAL_BENCH_SVG_MUTED, "start", REAL_BENCH_SVG_SANS)
+        cursor += 64.0f64
+        index += 1u64
+    }
+    cursor
+}
+
+pub fn real_bench_report_json(suite: RealBenchSuite) -> str {
+    let out: str = "{\n"
+    out.push("  \"schema\": \"prophesee-real-benchmark-v1\",\n")
+    out.push("  \"generated_at\": ${json_string_literal(REAL_BENCH_GENERATED_AT)},\n")
+    out.push("  \"host\": {\n")
+    out.push("    \"os\": ${json_string_literal(REAL_BENCH_HOST_OS)},\n")
+    out.push("    \"version\": ${json_string_literal(REAL_BENCH_HOST_VERSION)},\n")
+    out.push("    \"build\": ${json_string_literal(REAL_BENCH_HOST_BUILD)},\n")
+    out.push("    \"arch\": ${json_string_literal(REAL_BENCH_HOST_ARCH)},\n")
+    out.push("    \"cpu\": ${json_string_literal(REAL_BENCH_HOST_CPU)}\n")
+    out.push("  },\n")
+    out.push("  \"dataset\": {\n")
+    out.push("    \"directory\": ${json_string_literal(suite.directory)},\n")
+    out.push("    \"recordings\": ${suite.replays.len()},\n")
+    out.push("    \"total_bytes\": ${suite.total_bytes},\n")
+    out.push("    \"total_events\": ${suite.total_events},\n")
+    out.push("    \"total_triggers\": ${suite.total_triggers},\n")
+    out.push("    \"total_chunks\": ${suite.total_chunks},\n")
+    out.push("    \"aggregate_events_per_second\": ${std.text.fmt_f64_fixed(suite.aggregate_events_per_second, 3u64)},\n")
+    out.push("    \"truth_error_count\": ${suite.truth_error_count},\n")
+    out.push("    \"truth_error_ppm\": ${suite.truth_error_ppm}\n")
+    out.push("  },\n")
+    out.push("  \"replays\": [\n")
+    let replay_index = 0u64
+    for item in suite.replays {
+        out.push("    ")
+        out.push(real_replay_json(item))
+        if replay_index + 1u64 < suite.replays.len() { out.push(",\n") } else { out.push("\n") }
+        replay_index += 1u64
+    }
+    out.push("  ],\n")
+    out.push("  \"preview\": ")
+    out.push(real_preview_json(suite.preview))
+    out.push("  ,\n")
+    out.push("  \"cohorts\": [\n")
+    out.push("    {\"id\": \"gpui\", \"label\": \"GPUI baseline 24ed3a8f\", \"status\": \"not_measured_on_real_mcap\"},\n")
+    out.push("    {\"id\": \"rune_before_blood\", \"label\": \"Rune before Blood 3fadaf10\", \"status\": \"not_measured_on_real_mcap\"},\n")
+    out.push("    {\"id\": \"rune_with_blood\", \"label\": \"Pure Blood v0.0.19\", \"status\": \"measured_on_real_mcap\"}\n")
+    out.push("  ]\n")
+    out.push("}\n")
+    out
+}
+
+pub fn real_bench_report_svg(suite: RealBenchSuite) -> str {
+    let body: str = ""
+    let y = 36.0f64
+    real_svg_rect(mut body, REAL_BENCH_SVG_MARGIN, y, 54.0f64, 8.0f64, 4.0f64, REAL_BENCH_SVG_CPU, "", 0.0f64)
+    real_svg_rect(mut body, REAL_BENCH_SVG_MARGIN + 64.0f64, y, 54.0f64, 8.0f64, 4.0f64, REAL_BENCH_SVG_GPU, "", 0.0f64)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN, y + 62.0f64, "Prophesee Capture — Real MCAP Benchmark", 30.0f64, "700", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN, y + 92.0f64, "Pure Blood v0.0.19 · real EVK4 recordings · CPU vs GPU/display pipeline", 16.0f64, "500", REAL_BENCH_SVG_MUTED, "start", REAL_BENCH_SVG_SANS)
+    let cursor = y + 126.0f64
+
+    cursor = real_section_title(mut body, cursor, "1", "MCAP decode throughput & truth", "All real .mcap recordings in ~/Movies/Prophesee Capture · events/s · declared-count and timestamp truth checks")
+    let dataset_max = real_metrics_max_throughput(suite.replays)
+    let dataset_card_y = cursor + 6.0f64
+    let dataset_card_h = suite.replays.len().to_f64() * 64.0f64 + 28.0f64
+    real_svg_rect(mut body, REAL_BENCH_SVG_MARGIN + 1.0f64, dataset_card_y + 4.0f64, REAL_BENCH_SVG_WIDTH - 2.0f64 * REAL_BENCH_SVG_MARGIN, dataset_card_h, 16.0f64, "#E7E0D4", "", 0.0f64)
+    real_svg_rect(mut body, REAL_BENCH_SVG_MARGIN, dataset_card_y, REAL_BENCH_SVG_WIDTH - 2.0f64 * REAL_BENCH_SVG_MARGIN, dataset_card_h, 16.0f64, REAL_BENCH_SVG_CARD, REAL_BENCH_SVG_EDGE, 1.2f64)
+    let dataset_end = real_append_replay_bars(mut body, REAL_BENCH_SVG_MARGIN, dataset_card_y + 14.0f64, REAL_BENCH_SVG_WIDTH - 2.0f64 * REAL_BENCH_SVG_MARGIN, suite.replays, dataset_max)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, dataset_end + 8.0f64, "Aggregate: ${real_format_count(suite.total_events)} events across ${suite.replays.len()} recordings · ${std.text.fmt_f64_fixed(suite.aggregate_events_per_second / 1_000_000.0f64, 2u64)} M ev/s · ${suite.truth_error_count} truth errors (${suite.truth_error_ppm} ppm)", 13.5f64, "600", REAL_BENCH_SVG_GOOD, "start", REAL_BENCH_SVG_SANS)
+    cursor = dataset_card_y + dataset_card_h + 34.0f64
+
+    cursor = real_section_title(mut body, cursor, "2", "Event preview pipeline · CPU vs GPU/display", "Real MCAP events through decode, CPU histogram accumulate/render, texture upload, UI frame, present and readback")
+    let preview = suite.preview
+    let cpu_max = std.f64.max(preview.cpu_decode_p50_us.to_f64(), std.f64.max(preview.cpu_accumulate_p50_us.to_f64(), preview.cpu_render_p50_us.to_f64()))
+    let cpu_card_h = 248.0f64
+    real_svg_rect(mut body, REAL_BENCH_SVG_MARGIN + 1.0f64, cursor + 4.0f64, 406.0f64, cpu_card_h, 16.0f64, "#E7E0D4", "", 0.0f64)
+    real_svg_rect(mut body, REAL_BENCH_SVG_MARGIN, cursor, 406.0f64, cpu_card_h, 16.0f64, REAL_BENCH_SVG_CARD, REAL_BENCH_SVG_EDGE, 1.2f64)
+    real_svg_rect(mut body, REAL_BENCH_SVG_MARGIN, cursor + 16.0f64, 6.0f64, cpu_card_h - 32.0f64, 3.0f64, REAL_BENCH_SVG_CPU, "", 0.0f64)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cursor + 34.0f64, "CPU · decode + accumulate + render", 18.0f64, "700", REAL_BENCH_SVG_CPU, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cursor + 58.0f64, "Pure Blood CPU histogram preview", 13.5f64, "500", REAL_BENCH_SVG_MUTED, "start", REAL_BENCH_SVG_SANS)
+    let cpu_rows_y = cursor + 78.0f64
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cpu_rows_y, "Decode p50", 14.5f64, "600", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 384.0f64, cpu_rows_y, "${preview.cpu_decode_p50_us} µs", 14.5f64, "700", REAL_BENCH_SVG_INK, "end", REAL_BENCH_SVG_MONO)
+    real_svg_bar(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cpu_rows_y + 8.0f64, 362.0f64, preview.cpu_decode_p50_us.to_f64(), cpu_max, REAL_BENCH_SVG_CPU)
+    let cpu_accum_y = cpu_rows_y + 48.0f64
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cpu_accum_y, "Accumulate p50", 14.5f64, "600", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 384.0f64, cpu_accum_y, "${preview.cpu_accumulate_p50_us} µs", 14.5f64, "700", REAL_BENCH_SVG_INK, "end", REAL_BENCH_SVG_MONO)
+    real_svg_bar(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cpu_accum_y + 8.0f64, 362.0f64, preview.cpu_accumulate_p50_us.to_f64(), cpu_max, REAL_BENCH_SVG_CPU)
+    let cpu_render_y = cpu_accum_y + 48.0f64
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cpu_render_y, "Render p50", 14.5f64, "600", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 384.0f64, cpu_render_y, "${preview.cpu_render_p50_us} µs", 14.5f64, "700", REAL_BENCH_SVG_INK, "end", REAL_BENCH_SVG_MONO)
+    real_svg_bar(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cpu_render_y + 8.0f64, 362.0f64, preview.cpu_render_p50_us.to_f64(), cpu_max, REAL_BENCH_SVG_CPU)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cpu_render_y + 46.0f64, "CPU throughput: ${std.text.fmt_f64_fixed(preview.cpu_events_per_second / 1_000_000.0f64, 2u64)} M ev/s · dropped ${preview.dropped_events} · reference mismatches ${preview.cpu_reference_mismatches}", 13.0f64, "600", REAL_BENCH_SVG_GOOD, "start", REAL_BENCH_SVG_SANS)
+
+    let gpu_x = REAL_BENCH_SVG_MARGIN + 414.0f64
+    let gpu_w = REAL_BENCH_SVG_WIDTH - REAL_BENCH_SVG_MARGIN - gpu_x
+    let gpu_max = std.f64.max(preview.gpu_upload_p50_us.to_f64(), std.f64.max(preview.gpu_ui_p50_us.to_f64(), std.f64.max(preview.gpu_present_p50_us.to_f64(), preview.gpu_readback_p50_us.to_f64())))
+    real_svg_rect(mut body, gpu_x + 1.0f64, cursor + 4.0f64, gpu_w, cpu_card_h, 16.0f64, "#E7E0D4", "", 0.0f64)
+    real_svg_rect(mut body, gpu_x, cursor, gpu_w, cpu_card_h, 16.0f64, REAL_BENCH_SVG_CARD, REAL_BENCH_SVG_EDGE, 1.2f64)
+    real_svg_rect(mut body, gpu_x, cursor + 16.0f64, 6.0f64, cpu_card_h - 32.0f64, 3.0f64, REAL_BENCH_SVG_GPU, "", 0.0f64)
+    real_svg_text(mut body, gpu_x + 22.0f64, cursor + 34.0f64, "GPU / display · upload + UI + present", 18.0f64, "700", REAL_BENCH_SVG_GPU, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, gpu_x + 22.0f64, cursor + 58.0f64, "Headless Metal window pipeline", 13.5f64, "500", REAL_BENCH_SVG_MUTED, "start", REAL_BENCH_SVG_SANS)
+    let gpu_lab_x = gpu_x + 22.0f64
+    let gpu_val_x = gpu_x + gpu_w - 22.0f64
+    let gpu_width = gpu_w - 44.0f64
+    let gpu_rows = cursor + 78.0f64
+    real_svg_text(mut body, gpu_lab_x, gpu_rows, "Texture upload p50", 14.0f64, "600", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, gpu_val_x, gpu_rows, "${preview.gpu_upload_p50_us} µs", 14.0f64, "700", REAL_BENCH_SVG_INK, "end", REAL_BENCH_SVG_MONO)
+    real_svg_bar(mut body, gpu_lab_x, gpu_rows + 8.0f64, gpu_width, preview.gpu_upload_p50_us.to_f64(), gpu_max, REAL_BENCH_SVG_GPU)
+    let gpu_ui_y = gpu_rows + 40.0f64
+    real_svg_text(mut body, gpu_lab_x, gpu_ui_y, "UI frame p50", 14.0f64, "600", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, gpu_val_x, gpu_ui_y, "${preview.gpu_ui_p50_us} µs", 14.0f64, "700", REAL_BENCH_SVG_INK, "end", REAL_BENCH_SVG_MONO)
+    real_svg_bar(mut body, gpu_lab_x, gpu_ui_y + 8.0f64, gpu_width, preview.gpu_ui_p50_us.to_f64(), gpu_max, REAL_BENCH_SVG_GPU)
+    let gpu_present_y = gpu_ui_y + 40.0f64
+    real_svg_text(mut body, gpu_lab_x, gpu_present_y, "Present p50", 14.0f64, "600", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, gpu_val_x, gpu_present_y, "${preview.gpu_present_p50_us} µs", 14.0f64, "700", REAL_BENCH_SVG_INK, "end", REAL_BENCH_SVG_MONO)
+    real_svg_bar(mut body, gpu_lab_x, gpu_present_y + 8.0f64, gpu_width, preview.gpu_present_p50_us.to_f64(), gpu_max, REAL_BENCH_SVG_GPU)
+    let gpu_readback_y = gpu_present_y + 40.0f64
+    real_svg_text(mut body, gpu_lab_x, gpu_readback_y, "Readback p50", 14.0f64, "600", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, gpu_val_x, gpu_readback_y, "${preview.gpu_readback_p50_us} µs", 14.0f64, "700", REAL_BENCH_SVG_INK, "end", REAL_BENCH_SVG_MONO)
+    real_svg_bar(mut body, gpu_lab_x, gpu_readback_y + 8.0f64, gpu_width, preview.gpu_readback_p50_us.to_f64(), gpu_max, REAL_BENCH_SVG_GPU)
+    real_svg_text(mut body, gpu_lab_x, gpu_readback_y + 44.0f64, "Pixels checked ${real_format_count(preview.pixels_checked)} · mismatches ${preview.pixel_mismatches} · ${preview.truth_error_ppm} ppm", 12.5f64, "600", REAL_BENCH_SVG_GOOD, "start", REAL_BENCH_SVG_SANS)
+    cursor += cpu_card_h + 26.0f64
+
+    real_svg_rect(mut body, REAL_BENCH_SVG_MARGIN, cursor, REAL_BENCH_SVG_WIDTH - 2.0f64 * REAL_BENCH_SVG_MARGIN, 76.0f64, 14.0f64, REAL_BENCH_SVG_CARD, REAL_BENCH_SVG_EDGE, 1.2f64)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cursor + 27.0f64, "End-to-end: ${real_format_count(preview.accumulated_events)} real events through ${preview.frames} frames from ${REAL_BENCH_RECORDINGS[REAL_BENCH_PREVIEW_RECORDING_INDEX]}", 14.5f64, "600", REAL_BENCH_SVG_INK, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, cursor + 52.0f64, "Measured ${std.text.fmt_f64_fixed(preview.end_to_end_events_per_second / 1_000_000.0f64, 2u64)} M ev/s end-to-end · CPU ${preview.cpu_total_us} µs · GPU/display ${preview.gpu_total_us} µs · truth errors ${preview.truth_error_ppm} ppm", 13.0f64, "600", REAL_BENCH_SVG_GOOD, "start", REAL_BENCH_SVG_SANS)
+    cursor += 104.0f64
+
+    cursor = real_section_title(mut body, cursor, "3", "Framework comparison status", "Real-MCAP measurements by cohort")
+    let status_h = 126.0f64
+    real_svg_rect(mut body, REAL_BENCH_SVG_MARGIN, cursor, REAL_BENCH_SVG_WIDTH - 2.0f64 * REAL_BENCH_SVG_MARGIN, status_h, 14.0f64, REAL_BENCH_SVG_CARD, REAL_BENCH_SVG_EDGE, 1.2f64)
+    let row1 = cursor + 28.0f64
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, row1, "GPUI baseline 24ed3a8f", 15.0f64, "600", REAL_BENCH_SVG_MUTED, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, REAL_BENCH_SVG_WIDTH - REAL_BENCH_SVG_MARGIN - 22.0f64, row1, "not measured on real MCAP", 14.0f64, "500", REAL_BENCH_SVG_SUBTLE, "end", REAL_BENCH_SVG_SANS)
+    let row2 = row1 + 32.0f64
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, row2, "Rune before Blood 3fadaf10", 15.0f64, "600", REAL_BENCH_SVG_MUTED, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, REAL_BENCH_SVG_WIDTH - REAL_BENCH_SVG_MARGIN - 22.0f64, row2, "not measured on real MCAP", 14.0f64, "500", REAL_BENCH_SVG_SUBTLE, "end", REAL_BENCH_SVG_SANS)
+    let row3 = row2 + 38.0f64
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, row3, "Pure Blood v0.0.19", 15.0f64, "700", REAL_BENCH_SVG_BLOOD, "start", REAL_BENCH_SVG_SANS)
+    real_svg_text(mut body, REAL_BENCH_SVG_WIDTH - REAL_BENCH_SVG_MARGIN - 22.0f64, row3, "${std.text.fmt_f64_fixed(suite.aggregate_events_per_second / 1_000_000.0f64, 2u64)} M ev/s decode · ${std.text.fmt_f64_fixed(preview.end_to_end_events_per_second / 1_000_000.0f64, 2u64)} M ev/s preview", 14.0f64, "700", REAL_BENCH_SVG_INK, "end", REAL_BENCH_SVG_MONO)
+    real_svg_bar(mut body, REAL_BENCH_SVG_MARGIN + 22.0f64, row3 + 10.0f64, REAL_BENCH_SVG_WIDTH - 2.0f64 * REAL_BENCH_SVG_MARGIN - 44.0f64, suite.aggregate_events_per_second, if dataset_max > 0.0f64 { dataset_max } else { suite.aggregate_events_per_second }, REAL_BENCH_SVG_BLOOD)
+    cursor += status_h + 34.0f64
+
+    real_svg_line(mut body, REAL_BENCH_SVG_MARGIN, cursor, REAL_BENCH_SVG_WIDTH - REAL_BENCH_SVG_MARGIN, cursor, REAL_BENCH_SVG_EDGE, 1.2f64)
+    cursor += 28.0f64
+    let host_line = "Host: ${REAL_BENCH_HOST_OS} ${REAL_BENCH_HOST_VERSION} (${REAL_BENCH_HOST_BUILD}) · ${REAL_BENCH_HOST_ARCH} · ${REAL_BENCH_HOST_CPU} · Generated ${REAL_BENCH_GENERATED_AT}"
+    real_svg_text(mut body, REAL_BENCH_SVG_MARGIN, cursor, host_line, 14.0f64, "500", REAL_BENCH_SVG_SUBTLE, "start", REAL_BENCH_SVG_SANS)
+    cursor += 18.0f64
+    let height = cursor + 24.0f64
+    let width_text = real_svg_num(REAL_BENCH_SVG_WIDTH)
+    let height_text = real_svg_num(height)
+    let out: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width_text}\" height=\"${height_text}\" viewBox=\"0 0 ${width_text} ${height_text}\" preserveAspectRatio=\"xMidYMin meet\" role=\"img\" aria-labelledby=\"real-bench-title real-bench-desc\" style=\"max-width:100%;height:auto;display:block\">\n"
+    out.push("<title id=\"real-bench-title\">Prophesee Capture — Real MCAP Pipeline Benchmark</title>\n")
+    out.push("<desc id=\"real-bench-desc\">Pure Blood benchmark on real MCAP recordings from ~/Movies/Prophesee Capture, covering MCAP decode throughput, event preview CPU and GPU/display stages, and truth error rates.</desc>\n")
+    real_svg_rect(mut out, 0.0f64, 0.0f64, REAL_BENCH_SVG_WIDTH, height, 0.0f64, REAL_BENCH_SVG_BG, "", 0.0f64)
+    out.push(body)
+    out.push("</svg>\n")
+    out
+}
+
+pub fn measure_real_bench_suite(recordings_dir: str) -> RealBenchSuite needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } fails { RealBenchSuiteError } {
+    let replays: Vec<RealReplayMetrics> = Vec.with_capacity<RealReplayMetrics>(REAL_BENCH_RECORDINGS.len())
+    let total_bytes = 0u64
+    let total_events = 0u64
+    let total_triggers = 0u64
+    let total_chunks = 0u64
+    let total_decode_us = 0u64
+    let truth_errors = 0u64
+    let index = 0u64
+    while index < REAL_BENCH_RECORDINGS.len() {
+        let path = std.path.join(recordings_dir, REAL_BENCH_RECORDINGS[index])
+        let metrics: RealReplayMetrics = try {
+            measure_real_replay(path)?
+        } catch {
+            err => fail RealBenchSuiteError.Replay { source: err }
+        }
+        total_bytes = std.u64.saturating_add(total_bytes, metrics.source_bytes)
+        total_events = std.u64.saturating_add(total_events, metrics.event_count)
+        total_triggers = std.u64.saturating_add(total_triggers, metrics.trigger_count)
+        total_chunks = std.u64.saturating_add(total_chunks, metrics.chunk_count)
+        total_decode_us = std.u64.saturating_add(total_decode_us, metrics.decode_us)
+        truth_errors = std.u64.saturating_add(truth_errors, metrics.truth_error_count)
+        replays.push(metrics)
+        index += 1u64
+    }
+    let preview_path = std.path.join(recordings_dir, REAL_BENCH_RECORDINGS[REAL_BENCH_PREVIEW_RECORDING_INDEX])
+    let preview: RealPreviewMetrics = try {
+        measure_real_preview(preview_path, "", REAL_BENCH_PREVIEW_FRAMES)?
+    } catch {
+        err => fail RealBenchSuiteError.Preview { source: err }
+    }
+    let aggregate_events_per_second = if total_decode_us > 0u64 { total_events.to_f64() * 1_000_000.0f64 / total_decode_us.to_f64() } else { 0.0f64 }
+    let error_count = std.u64.saturating_add(truth_errors, preview.dropped_events.saturating_add(preview.event_count_mismatches).saturating_add(preview.pixel_mismatches).saturating_add(preview.cpu_reference_mismatches))
+    let error_ppm = if total_events > 0u64 { std.u64.saturating_mul(error_count, 1_000_000u64) / total_events } else { 0u64 }
+    RealBenchSuite {
+        directory: recordings_dir.clone()
+        replays
+        preview
+        total_bytes
+        total_events
+        total_triggers
+        total_chunks
+        total_decode_us
+        aggregate_events_per_second
+        truth_error_count: error_count
+        truth_error_ppm: error_ppm
+    }
+}
+
+pub fn run_real_bench_suite(recordings_dir: str, output_dir: str, report_json_path: str, report_svg_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+    let suite: RealBenchSuite = try {
+        measure_real_bench_suite(recordings_dir)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("real benchmark suite failed: ${err.message()}")
+            return 1u8
+        }
+    }
+    let index = 0u64
+    while index < suite.replays.len() {
+        let metrics = suite.replays[index]
+        let evidence_path = if output_dir.len > 0u64 { std.path.join(output_dir, "real-replay-${index + 1u64}.json") } else { "real-replay-${index + 1u64}.json" }
+        let text = real_replay_json(metrics)
+        try {
+            std.sys.write_text(evidence_path, text)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("real benchmark suite failed to write ${evidence_path}: ${err.kind.message()}")
+                return 1u8
+            }
+        }
+        index += 1u64
+    }
+    let preview_evidence_path = if output_dir.len > 0u64 { std.path.join(output_dir, "real-preview.json") } else { "real-preview.json" }
+    let preview_text = real_preview_json(suite.preview)
+    try {
+        std.sys.write_text(preview_evidence_path, preview_text)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("real benchmark suite failed to write ${preview_evidence_path}: ${err.kind.message()}")
+            return 1u8
+        }
+    }
+    let json_text = real_bench_report_json(suite)
+    let svg_text = real_bench_report_svg(suite)
+    try {
+        std.sys.write_text(report_json_path, json_text)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("real benchmark suite failed to write ${report_json_path}: ${err.kind.message()}")
+            return 1u8
+        }
+    }
+    try {
+        std.sys.write_text(report_svg_path, svg_text)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("real benchmark suite failed to write ${report_svg_path}: ${err.kind.message()}")
+            return 1u8
+        }
+    }
+    0u8
+}

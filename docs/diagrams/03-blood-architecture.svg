@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-labelledby="t3 d3">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" preserveAspectRatio="xMidYMid meet" style="max-width:100%;height:auto;display:block" role="img" aria-labelledby="t3 d3">
   <title id="t3">Built in Blood — Native Apple Silicon Architecture</title>
   <desc id="d3">Layered software architecture showing Blood pkg/ui with Metal GPU, the five Pure Blood core modules, the Blood standard library, minimal Swift AppKit helpers, and the resulting single ARM64 macOS binary.</desc>
   <defs>

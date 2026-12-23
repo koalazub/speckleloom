@@ -16,6 +16,7 @@ final class UsbHotplugPipe: Sendable {
         var readDescriptor: Int32?
         var writeDescriptor: Int32?
         var failure: UsbHotplugPipeError?
+        var signalPending: Bool = false
     }
 
     private let state: Mutex<State>
@@ -73,9 +74,11 @@ final class UsbHotplugPipe: Sendable {
     func signal() {
         state.withLock { state in
             guard let writeDescriptor = state.writeDescriptor,
-                  state.failure == nil else {
+                  state.failure == nil,
+                  !state.signalPending else {
                 return
             }
+            state.signalPending = true
             var byte: UInt8 = 1
             var attempts = 0
             while attempts < 2 {
@@ -96,15 +99,18 @@ final class UsbHotplugPipe: Sendable {
                             continue
                         }
                         state.failure = .writeFailure(code: code)
+                        state.signalPending = false
                         return
                     }
                     if code == EAGAIN || code == EWOULDBLOCK {
                         return
                     }
                     state.failure = .writeFailure(code: code)
+                    state.signalPending = false
                     return
                 }
                 state.failure = .writeFailure(code: EIO)
+                state.signalPending = false
                 return
             }
         }
@@ -150,6 +156,7 @@ final class UsbHotplugPipe: Sendable {
                 state.failure = .readFailure(code: code)
                 return .failure(.readFailure(code: code))
             }
+            state.signalPending = false
             return .success(total)
         }
     }

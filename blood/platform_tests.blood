@@ -358,3 +358,556 @@ test "headless native window maps window close and completes after a bounded pen
         assert st.stage_mask == 15u64
     }
 }
+
+test "host ABI status codes match Swift helper constants in order" {
+    assert prophesee_capture.platform.PlatformStatus.Success.code() == 0i32
+    assert prophesee_capture.platform.PlatformStatus.Unavailable.code() == 1i32
+    assert prophesee_capture.platform.PlatformStatus.NotMainThread.code() == 2i32
+    assert prophesee_capture.platform.PlatformStatus.InvalidArgument.code() == 3i32
+    assert prophesee_capture.platform.PlatformStatus.Unsupported.code() == 4i32
+    assert prophesee_capture.platform.PlatformStatus.PermissionDenied.code() == 5i32
+    assert prophesee_capture.platform.PlatformStatus.TimedOut.code() == 6i32
+    assert prophesee_capture.platform.PlatformStatus.Failed.code() == 7i32
+
+    assert prophesee_capture.platform.UsbInstallStatus.Installed.code() == 0i32
+    assert prophesee_capture.platform.UsbInstallStatus.AlreadyInstalled.code() == 1i32
+    assert prophesee_capture.platform.UsbInstallStatus.NotMainThread.code() == 2i32
+    assert prophesee_capture.platform.UsbInstallStatus.NotificationPortFailure.code() == 3i32
+    assert prophesee_capture.platform.UsbInstallStatus.NotificationFailure.code() == 4i32
+    assert prophesee_capture.platform.UsbInstallStatus.HotplugPipeFailure.code() == 5i32
+    assert prophesee_capture.platform.UsbInstallStatus.from_code(0i32) == .Some(prophesee_capture.platform.UsbInstallStatus.Installed)
+    assert prophesee_capture.platform.UsbInstallStatus.from_code(5i32) == .Some(prophesee_capture.platform.UsbInstallStatus.HotplugPipeFailure)
+    assert prophesee_capture.platform.UsbInstallStatus.from_code(6i32) is .None
+
+    assert prophesee_capture.platform.UsbRemoveStatus.Removed.code() == 0i32
+    assert prophesee_capture.platform.UsbRemoveStatus.NoWatcher.code() == 1i32
+    assert prophesee_capture.platform.UsbRemoveStatus.NotMainThread.code() == 2i32
+    assert prophesee_capture.platform.UsbRemoveStatus.from_code(1i32) == .Some(prophesee_capture.platform.UsbRemoveStatus.NoWatcher)
+    assert prophesee_capture.platform.UsbRemoveStatus.from_code(3i32) is .None
+
+    assert prophesee_capture.platform.UsbHotplugStatus.Ok.code() == 0i32
+    assert prophesee_capture.platform.UsbHotplugStatus.NoWatcher.code() == 1i32
+    assert prophesee_capture.platform.UsbHotplugStatus.NotMainThread.code() == 2i32
+    assert prophesee_capture.platform.UsbHotplugStatus.InvalidArgument.code() == 3i32
+    assert prophesee_capture.platform.UsbHotplugStatus.PipeFailure.code() == 4i32
+    assert prophesee_capture.platform.UsbHotplugStatus.from_code(4i32) == .Some(prophesee_capture.platform.UsbHotplugStatus.PipeFailure)
+    assert prophesee_capture.platform.UsbHotplugStatus.from_code(5i32) is .None
+
+    assert prophesee_capture.platform.DisplayQueryStatus.Ok.code() == 0i32
+    assert prophesee_capture.platform.DisplayQueryStatus.Unavailable.code() == 1i32
+    assert prophesee_capture.platform.DisplayQueryStatus.NotMainThread.code() == 2i32
+    assert prophesee_capture.platform.DisplayQueryStatus.InvalidArgument.code() == 3i32
+    assert prophesee_capture.platform.DisplayQueryStatus.NoDisplayTarget.code() == 4i32
+    assert prophesee_capture.platform.DisplayQueryStatus.from_code(3i32) == .Some(prophesee_capture.platform.DisplayQueryStatus.InvalidArgument)
+    assert prophesee_capture.platform.DisplayQueryStatus.from_code(5i32) is .None
+    assert prophesee_capture.platform.DisplayQueryStatus.Ok.is_ok() && !prophesee_capture.platform.DisplayQueryStatus.Unavailable.is_ok()
+
+    assert prophesee_capture.platform.SystemPreferencesQueryStatus.Ok.code() == 0i32
+    assert prophesee_capture.platform.SystemPreferencesQueryStatus.Unavailable.code() == 1i32
+    assert prophesee_capture.platform.SystemPreferencesQueryStatus.NotMainThread.code() == 2i32
+    assert prophesee_capture.platform.SystemPreferencesQueryStatus.InvalidArgument.code() == 3i32
+    assert prophesee_capture.platform.SystemPreferencesQueryStatus.from_code(2i32) == .Some(prophesee_capture.platform.SystemPreferencesQueryStatus.NotMainThread)
+    assert prophesee_capture.platform.SystemPreferencesQueryStatus.from_code(4i32) is .None
+
+    assert prophesee_capture.platform.SystemPreferencesInstallStatus.Installed.code() == 0i32
+    assert prophesee_capture.platform.SystemPreferencesInstallStatus.AlreadyInstalled.code() == 1i32
+    assert prophesee_capture.platform.SystemPreferencesInstallStatus.NotMainThread.code() == 2i32
+    assert prophesee_capture.platform.SystemPreferencesInstallStatus.from_code(1i32) == .Some(prophesee_capture.platform.SystemPreferencesInstallStatus.AlreadyInstalled)
+    assert prophesee_capture.platform.SystemPreferencesInstallStatus.from_code(3i32) is .None
+
+    assert prophesee_capture.platform.SystemPreferencesRemoveStatus.Removed.code() == 0i32
+    assert prophesee_capture.platform.SystemPreferencesRemoveStatus.NoObserver.code() == 1i32
+    assert prophesee_capture.platform.SystemPreferencesRemoveStatus.NotMainThread.code() == 2i32
+    assert prophesee_capture.platform.SystemPreferencesRemoveStatus.from_code(2i32) == .Some(prophesee_capture.platform.SystemPreferencesRemoveStatus.NotMainThread)
+    assert prophesee_capture.platform.SystemPreferencesRemoveStatus.from_code(3i32) is .None
+
+    assert prophesee_capture.platform.KeepAwakeAcquireStatus.Acquired.code() == 0i32
+    assert prophesee_capture.platform.KeepAwakeAcquireStatus.AlreadyHeld.code() == 1i32
+    assert prophesee_capture.platform.KeepAwakeAcquireStatus.NotMainThread.code() == 2i32
+    assert prophesee_capture.platform.KeepAwakeAcquireStatus.InvalidReason.code() == 3i32
+    assert prophesee_capture.platform.KeepAwakeAcquireStatus.AssertionFailure.code() == 4i32
+    assert prophesee_capture.platform.KeepAwakeAcquireStatus.from_code(3i32) == .Some(prophesee_capture.platform.KeepAwakeAcquireStatus.InvalidReason)
+    assert prophesee_capture.platform.KeepAwakeAcquireStatus.from_code(5i32) is .None
+
+    assert prophesee_capture.platform.KeepAwakeReleaseStatus.Released.code() == 0i32
+    assert prophesee_capture.platform.KeepAwakeReleaseStatus.NotHeld.code() == 1i32
+    assert prophesee_capture.platform.KeepAwakeReleaseStatus.NotMainThread.code() == 2i32
+    assert prophesee_capture.platform.KeepAwakeReleaseStatus.ReleaseFailure.code() == 3i32
+    assert prophesee_capture.platform.KeepAwakeReleaseStatus.from_code(3i32) == .Some(prophesee_capture.platform.KeepAwakeReleaseStatus.ReleaseFailure)
+    assert prophesee_capture.platform.KeepAwakeReleaseStatus.from_code(4i32) is .None
+
+    assert prophesee_capture.platform.PanelPresentationStatus.Presented.code() == 0i32
+    assert prophesee_capture.platform.PanelPresentationStatus.NotMainThread.code() == 1i32
+    assert prophesee_capture.platform.PanelPresentationStatus.NoWindow.code() == 2i32
+    assert prophesee_capture.platform.PanelPresentationStatus.InvalidRequest.code() == 3i32
+    assert prophesee_capture.platform.PanelPresentationStatus.PresentationFailure.code() == 4i32
+    assert prophesee_capture.platform.PanelPresentationStatus.from_code(4i32) == .Some(prophesee_capture.platform.PanelPresentationStatus.PresentationFailure)
+    assert prophesee_capture.platform.PanelPresentationStatus.from_code(5i32) is .None
+
+    assert prophesee_capture.platform.PanelCompletionStatus.Selected.code() == 0i32
+    assert prophesee_capture.platform.PanelCompletionStatus.Cancelled.code() == 1i32
+    assert prophesee_capture.platform.PanelCompletionStatus.SelectionMissing.code() == 2i32
+    assert prophesee_capture.platform.PanelCompletionStatus.from_code(0i32) == .Some(prophesee_capture.platform.PanelCompletionStatus.Selected)
+    assert prophesee_capture.platform.PanelCompletionStatus.from_code(3i32) is .None
+
+    assert prophesee_capture.platform.MenuStatus.Ok.code() == 0i32
+    assert prophesee_capture.platform.MenuStatus.AlreadyActive.code() == 1i32
+    assert prophesee_capture.platform.MenuStatus.NotActive.code() == 2i32
+    assert prophesee_capture.platform.MenuStatus.NotMainThread.code() == 3i32
+    assert prophesee_capture.platform.MenuStatus.InvalidArgument.code() == 4i32
+    assert prophesee_capture.platform.MenuStatus.InvalidRoot.code() == 5i32
+    assert prophesee_capture.platform.MenuStatus.ActionFailure.code() == 6i32
+    assert prophesee_capture.platform.MenuStatus.from_code(5i32) == .Some(prophesee_capture.platform.MenuStatus.InvalidRoot)
+    assert prophesee_capture.platform.MenuStatus.from_code(7i32) is .None
+
+    assert prophesee_capture.platform.MENU_MODIFIER_COMMAND == 1u32
+    assert prophesee_capture.platform.MENU_MODIFIER_SHIFT == 2u32
+    assert prophesee_capture.platform.MENU_MODIFIER_OPTION == 4u32
+    assert prophesee_capture.platform.MENU_MODIFIER_CONTROL == 8u32
+    assert prophesee_capture.platform.menu_modifiers_valid(15u32)
+    assert !prophesee_capture.platform.menu_modifiers_valid(16u32)
+    assert prophesee_capture.platform.PREFERENCES_CHANGE_APPEARANCE == 1u32
+    assert prophesee_capture.platform.PREFERENCES_CHANGE_ACCESSIBILITY == 2u32
+}
+
+test "host appearance, preference change and snapshot ABI decode truthfully" {
+    assert prophesee_capture.platform.HostAppearance.Unknown.code() == 0i32
+    assert prophesee_capture.platform.HostAppearance.Light.code() == 1i32
+    assert prophesee_capture.platform.HostAppearance.Dark.code() == 2i32
+    assert prophesee_capture.platform.HostAppearance.HighContrastLight.code() == 3i32
+    assert prophesee_capture.platform.HostAppearance.HighContrastDark.code() == 4i32
+    assert prophesee_capture.platform.HostAppearance.from_code(3i32) == .Some(prophesee_capture.platform.HostAppearance.HighContrastLight)
+    assert prophesee_capture.platform.HostAppearance.from_code(5i32) is .None
+    assert prophesee_capture.platform.HostAppearance.Unknown.to_system_appearance() is .None
+    assert prophesee_capture.platform.HostAppearance.Unknown.resolve_theme(.System) is .None
+    assert prophesee_capture.platform.HostAppearance.Light.to_system_appearance() == .Some(prophesee_capture.platform.SystemAppearance.Light)
+    assert prophesee_capture.platform.HostAppearance.Dark.to_system_appearance() == .Some(prophesee_capture.platform.SystemAppearance.Dark)
+    assert prophesee_capture.platform.HostAppearance.HighContrastLight.resolve_theme(.System) == .Some(prophesee_capture.platform.EffectiveTheme.Light)
+    assert prophesee_capture.platform.HostAppearance.HighContrastDark.resolve_theme(.Light) == .Some(prophesee_capture.platform.EffectiveTheme.Light)
+    assert prophesee_capture.platform.HostAppearance.HighContrastDark.increases_contrast()
+    assert !prophesee_capture.platform.HostAppearance.Dark.increases_contrast()
+
+    let change = match prophesee_capture.platform.SystemPreferencesChange.from_code(3u32) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert change.appearance_changed && change.accessibility_changed
+    assert change.code() == 3u32
+    assert !change.is_empty()
+    let empty_change = match prophesee_capture.platform.SystemPreferencesChange.from_code(0u32) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert empty_change.is_empty() && empty_change.code() == 0u32
+    let bad_change = prophesee_capture.platform.SystemPreferencesChange.from_code(4u32)
+    match bad_change {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.InvalidPreferenceChange { raw: 4u32 }
+        .Ok(_) => assert false
+    }
+
+    let snapshot = match prophesee_capture.platform.HostSystemPreferencesSnapshot.from_abi(1u32, 1u32, 0u32, 2i32) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert snapshot.increase_contrast && snapshot.reduce_motion && !snapshot.reduce_transparency
+    assert snapshot.appearance is .Dark
+    let prefs = match snapshot.resolve() {
+        .Some(value) => value
+        .None => { assert false; return }
+    }
+    assert prefs.appearance is .Dark
+    assert prefs.increase_contrast && prefs.reduce_motion && !prefs.reduce_transparency
+    assert prophesee_capture.platform.resolve_motion(prefs) is .Reduced
+
+    let unknown_snapshot = match prophesee_capture.platform.HostSystemPreferencesSnapshot.from_abi(0u32, 0u32, 0u32, 0i32) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert unknown_snapshot.appearance is .Unknown
+    assert unknown_snapshot.resolve() is .None
+    let bad_bool = prophesee_capture.platform.HostSystemPreferencesSnapshot.from_abi(2u32, 0u32, 0u32, 1i32)
+    match bad_bool {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.InvalidBoolean { value: 2u32 }
+        .Ok(_) => assert false
+    }
+    let bad_appearance = prophesee_capture.platform.HostSystemPreferencesSnapshot.from_abi(0u32, 0u32, 0u32, 7i32)
+    match bad_appearance {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.UnknownAppearance { code: 7i32 }
+        .Ok(_) => assert false
+    }
+}
+
+test "file dialog completion ABI maps selected, cancelled, missing and failed outcomes" {
+    let selected = match prophesee_capture.platform.file_dialog_completion_from_abi(0i32, .Some("/tmp/recording.mcap")) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    match selected.clone() {
+        prophesee_capture.platform.FileDialogCompletion.Selected { path } => assert path == "/tmp/recording.mcap"
+        _ => assert false
+    }
+    assert selected.clone().outcome() is .Selected
+    assert selected.clone().is_selected()
+    let selected_path = selected.selected_path()
+    assert selected_path == .Some("/tmp/recording.mcap")
+
+    let cancelled = match prophesee_capture.platform.file_dialog_completion_from_abi(1i32, .None) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert cancelled.clone().outcome() is .Cancelled
+    assert !cancelled.clone().is_selected()
+
+    let missing = match prophesee_capture.platform.file_dialog_completion_from_abi(2i32, .Some("/tmp/ignored.mcap")) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    match missing.clone() {
+        prophesee_capture.platform.FileDialogCompletion.Failed { status } => assert status is .Failed
+        _ => assert false
+    }
+    assert missing.outcome() is .Failed { status: .Failed }
+
+    let missing_path = prophesee_capture.platform.file_dialog_completion_from_abi(0i32, .None)
+    match missing_path {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.MissingSelectedPath
+        .Ok(_) => assert false
+    }
+    let bad_status = prophesee_capture.platform.file_dialog_completion_from_abi(9i32, .None)
+    match bad_status {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.InvalidPanelCompletion { code: 9i32 }
+        .Ok(_) => assert false
+    }
+
+    assert prophesee_capture.platform.file_dialog_completion_from_presentation(.Presented) is .None
+    let not_main = match prophesee_capture.platform.file_dialog_completion_from_presentation(.NotMainThread) {
+        .Some(value) => value
+        .None => { assert false; return }
+    }
+    assert not_main.outcome() is .Failed { status: .NotMainThread }
+    let no_window = match prophesee_capture.platform.file_dialog_completion_from_presentation(.NoWindow) {
+        .Some(value) => value
+        .None => { assert false; return }
+    }
+    assert no_window.outcome() is .Failed { status: .Unavailable }
+    let invalid_request = match prophesee_capture.platform.file_dialog_completion_from_presentation(.InvalidRequest) {
+        .Some(value) => value
+        .None => { assert false; return }
+    }
+    assert invalid_request.outcome() is .Failed { status: .InvalidArgument }
+    let presentation_failure = match prophesee_capture.platform.file_dialog_completion_from_presentation(.PresentationFailure) {
+        .Some(value) => value
+        .None => { assert false; return }
+    }
+    assert presentation_failure.outcome() is .Failed { status: .Failed }
+}
+
+test "display capability and refresh targets clamp to 240 Hz and preserve selectors" {
+    let capabilities = match prophesee_capture.platform.display_capabilities_from_abi(300u32, 3456u32, 2234u32, 1728u32, 1055u32) {
+        .Ok(value) => value
+        .Err(_) => { assert false; return }
+    }
+    assert capabilities.maximum_frames_per_second == 240u32
+    assert capabilities.native_size.width == 3456u32 && capabilities.native_size.height == 2234u32
+    assert capabilities.visible_points.width == 1728u32 && capabilities.visible_points.height == 1055u32
+
+    let bad_refresh = prophesee_capture.platform.display_capabilities_from_abi(0u32, 100u32, 100u32, 100u32, 100u32)
+    match bad_refresh {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.InvalidDisplayRefresh { hz: 0u32 }
+        .Ok(_) => assert false
+    }
+    let bad_size = prophesee_capture.platform.display_capabilities_from_abi(60u32, 0u32, 100u32, 100u32, 100u32)
+    match bad_size {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.InvalidDisplayDimension { width: 0u32, height: 100u32 }
+        .Ok(_) => assert false
+    }
+
+    assert prophesee_capture.platform.DisplayTarget.Primary.is_valid()
+    let valid_screen = prophesee_capture.platform.DisplayTarget.Screen { display_identifier: 7u32 }
+    assert valid_screen.is_valid()
+    let zero_screen = prophesee_capture.platform.DisplayTarget.Screen { display_identifier: 0u32 }
+    assert !zero_screen.is_valid()
+    let valid_window = prophesee_capture.platform.DisplayTarget.Window { window_number: 42i64 }
+    assert valid_window.is_valid()
+    let zero_window = prophesee_capture.platform.DisplayTarget.Window { window_number: 0i64 }
+    assert !zero_window.is_valid()
+    let negative_window = prophesee_capture.platform.DisplayTarget.Window { window_number: -1i64 }
+    assert !negative_window.is_valid()
+
+    let window_target = prophesee_capture.platform.display_refresh_target(
+        valid_window,
+        240u32,
+        120u32,
+    )
+    assert window_target.target == valid_window
+    assert window_target.requested_hz == 240u32
+    assert window_target.panel_max_hz == 120u32
+    assert window_target.effective_hz == 120u32
+    assert prophesee_capture.platform.display_refresh_target(.Primary, 480u32, 360u32).effective_hz == 240u32
+    assert prophesee_capture.platform.display_refresh_target(.Primary, 0u32, 0u32).effective_hz == prophesee_capture.platform.DEFAULT_DISPLAY_REFRESH_HZ
+    assert prophesee_capture.platform.display_refresh_target(.Primary, 30u32, 120u32).effective_hz == 30u32
+    let derived = capabilities.refresh_target(valid_screen, 120u32)
+    assert derived.effective_hz == 120u32
+    assert derived.target == valid_screen
+}
+
+test "host USB reconciliation maps notifications and domains to hardware models" {
+    assert prophesee_capture.platform.usb_notification_from_code(1i32) == .Some(prophesee_capture.platform.UsbNotification.Attached)
+    assert prophesee_capture.platform.usb_notification_from_code(2i32) == .Some(prophesee_capture.platform.UsbNotification.Detached)
+    assert prophesee_capture.platform.usb_notification_from_code(0i32) is .None
+    assert prophesee_capture.platform.usb_notification_from_code(3i32) is .None
+    assert prophesee_capture.platform.usb_reconcile_trigger(.Attached) == prophesee_capture.ReconcileTrigger.HotplugAttach
+    assert prophesee_capture.platform.usb_reconcile_trigger(.Detached) == prophesee_capture.ReconcileTrigger.HotplugDetach
+
+    assert prophesee_capture.platform.Instrument.Camera.hardware_domain() == prophesee_capture.HardwareDomain.Camera
+    assert prophesee_capture.platform.Instrument.Piezo.hardware_domain() == prophesee_capture.HardwareDomain.Piezo
+    assert prophesee_capture.platform.Instrument.Wavegen.hardware_domain() == prophesee_capture.HardwareDomain.WaveformGenerator
+    assert prophesee_capture.platform.Instrument.Scope.hardware_domain() == prophesee_capture.HardwareDomain.Oscilloscope
+    assert prophesee_capture.platform.Instrument.from_hardware_domain(prophesee_capture.HardwareDomain.Camera) == .Some(prophesee_capture.platform.Instrument.Camera)
+    assert prophesee_capture.platform.Instrument.from_hardware_domain(prophesee_capture.HardwareDomain.WaveformGenerator) == .Some(prophesee_capture.platform.Instrument.Wavegen)
+    assert prophesee_capture.platform.Instrument.from_hardware_domain(prophesee_capture.HardwareDomain.Display) is .None
+
+    let requirements = prophesee_capture.platform.HardwareRequirements {
+        camera_enabled: true
+        piezo_enabled: false
+        wavegen_enabled: true
+        scope_enabled: false
+    }
+    let plan = prophesee_capture.platform.usb_reconcile_plan(requirements, .Detached)
+    let domains = prophesee_capture.platform.usb_reconcile_domains(plan)
+    assert domains.len() == 2u64
+    assert domains[0] == prophesee_capture.HardwareDomain.Camera
+    assert domains[1] == prophesee_capture.HardwareDomain.WaveformGenerator
+    let instruments = prophesee_capture.platform.usb_reconcile_instruments(plan)
+    assert instruments.len() == 2u64
+    assert instruments[0] is .Camera && instruments[1] is .Wavegen
+}
+
+test "menu action codes round-trip through default menu order" {
+    let commands = prophesee_capture.platform.default_menu_commands()
+    assert commands[0].action_code() == 1i32
+    assert commands[1].action_code() == 2i32
+    assert commands[2].action_code() == 3i32
+    assert commands[3].action_code() == 4i32
+    assert commands[4].action_code() == 5i32
+    assert commands[5].action_code() == 6i32
+    assert commands[6].action_code() == 7i32
+    assert commands[7].action_code() == 8i32
+    assert commands[8].action_code() == 9i32
+    assert commands[9].action_code() == 10i32
+    assert prophesee_capture.platform.MenuCommand.About.action_code() == 1i32
+    assert prophesee_capture.platform.MenuCommand.Settings.action_code() == 2i32
+    assert prophesee_capture.platform.MenuCommand.OpenRecording.action_code() == 3i32
+    assert prophesee_capture.platform.MenuCommand.StopRecording.action_code() == 4i32
+    assert prophesee_capture.platform.MenuCommand.ToggleFocus.action_code() == 5i32
+    assert prophesee_capture.platform.MenuCommand.EnterFullScreen.action_code() == 6i32
+    assert prophesee_capture.platform.MenuCommand.CloseWindow.action_code() == 7i32
+    assert prophesee_capture.platform.MenuCommand.DisarmShaker.action_code() == 8i32
+    assert prophesee_capture.platform.MenuCommand.ReconnectAll.action_code() == 9i32
+    assert prophesee_capture.platform.MenuCommand.Quit.action_code() == 10i32
+    assert prophesee_capture.platform.menu_command_from_action_code(0i32) is .None
+    assert prophesee_capture.platform.menu_command_from_action_code(1i32) == .Some(prophesee_capture.platform.MenuCommand.About)
+    assert prophesee_capture.platform.menu_command_from_action_code(8i32) == .Some(prophesee_capture.platform.MenuCommand.DisarmShaker)
+    assert prophesee_capture.platform.menu_command_from_action_code(10i32) == .Some(prophesee_capture.platform.MenuCommand.Quit)
+    assert prophesee_capture.platform.menu_command_from_action_code(11i32) is .None
+    assert prophesee_capture.platform.menu_command_from_action_code(-1i32) is .None
+}
+
+test "platform host events dispatch to existing blood domain models" {
+    let snapshot = prophesee_capture.platform.HostSystemPreferencesSnapshot {
+        increase_contrast: true
+        reduce_motion: true
+        reduce_transparency: false
+        appearance: prophesee_capture.platform.HostAppearance.Light
+    }
+    let change = prophesee_capture.platform.SystemPreferencesChange {
+        appearance_changed: true
+        accessibility_changed: false
+    }
+    let prefs_event = prophesee_capture.platform.system_preferences_changed_event(change, snapshot)
+    match prophesee_capture.platform.dispatch_host_event(prefs_event) {
+        prophesee_capture.platform.PlatformAction.SystemPreferencesUpdated {
+            change: dispatched_change
+            snapshot: dispatched_snapshot
+            preferences: resolved
+        } => {
+            assert dispatched_change.appearance_changed && !dispatched_change.accessibility_changed
+            assert dispatched_snapshot.appearance is .Light
+            let value = match resolved {
+                .Some(preferences) => preferences
+                .None => { assert false; return }
+            }
+            assert value.appearance is .Light
+            assert value.increase_contrast && value.reduce_motion && !value.reduce_transparency
+            assert prophesee_capture.platform.resolve_theme(.System, value.appearance) is .Light
+        }
+        _ => assert false
+    }
+
+    let unknown_snapshot = prophesee_capture.platform.HostSystemPreferencesSnapshot {
+        appearance: prophesee_capture.platform.HostAppearance.Unknown
+    }
+    let unknown_event = prophesee_capture.platform.system_preferences_changed_event(change, unknown_snapshot)
+    match prophesee_capture.platform.dispatch_host_event(unknown_event) {
+        prophesee_capture.platform.PlatformAction.SystemPreferencesUpdated { preferences: resolved, .. } => {
+            assert resolved is .None
+        }
+        _ => assert false
+    }
+
+    let theme_event = prophesee_capture.platform.theme_appearance_changed_event(
+        prophesee_capture.platform.ThemePreference.System,
+        prophesee_capture.platform.HostAppearance.HighContrastDark,
+    )
+    match prophesee_capture.platform.dispatch_host_event(theme_event) {
+        prophesee_capture.platform.PlatformAction.ThemeResolved { preference, appearance, theme } => {
+            assert preference is .System
+            assert appearance is .HighContrastDark
+            assert theme == .Some(prophesee_capture.platform.EffectiveTheme.Dark)
+        }
+        _ => assert false
+    }
+
+    let selected_completion = prophesee_capture.platform.FileDialogCompletion.Selected { path: "/tmp/out.mcap" }
+    let dialog_event = prophesee_capture.platform.file_dialog_completed_event(.SaveDerived, selected_completion)
+    match prophesee_capture.platform.dispatch_host_event(dialog_event) {
+        prophesee_capture.platform.PlatformAction.FileDialogCompleted { kind, completion, outcome } => {
+            assert kind is .SaveDerived
+            assert outcome is .Selected
+            match completion {
+                prophesee_capture.platform.FileDialogCompletion.Selected { path } => assert path == "/tmp/out.mcap"
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let abi_dialog_event = prophesee_capture.platform.file_dialog_completed_event_from_abi(.OpenRecording, 0i32, .Some("/tmp/in.mcap"))
+    let dialog_event_ok = match abi_dialog_event {
+        .Ok(event) => event
+        .Err(_) => { assert false; return }
+    }
+    match prophesee_capture.platform.dispatch_host_event(dialog_event_ok) {
+        prophesee_capture.platform.PlatformAction.FileDialogCompleted { outcome, completion, .. } => {
+            assert outcome is .Selected
+            assert completion.is_selected()
+        }
+        _ => assert false
+    }
+    let abi_dialog_bad = prophesee_capture.platform.file_dialog_completed_event_from_abi(.OpenRecording, 9i32, .None)
+    match abi_dialog_bad {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.InvalidPanelCompletion { code: 9i32 }
+        .Ok(_) => assert false
+    }
+
+    let requirements = prophesee_capture.platform.HardwareRequirements {
+        camera_enabled: true
+        wavegen_enabled: true
+    }
+    let usb_event = prophesee_capture.platform.usb_changed_event(.Attached, requirements)
+    match prophesee_capture.platform.dispatch_host_event(usb_event) {
+        prophesee_capture.platform.PlatformAction.UsbReconcile {
+            notification
+            requirements: dispatched_requirements
+            plan
+            trigger
+            domains
+        } => {
+            assert notification is .Attached
+            assert dispatched_requirements.camera_enabled && dispatched_requirements.wavegen_enabled
+            assert !dispatched_requirements.piezo_enabled && !dispatched_requirements.scope_enabled
+            assert plan.notification is .Attached && plan.target_count() == 2u64
+            assert trigger == prophesee_capture.ReconcileTrigger.HotplugAttach
+            assert domains.len() == 2u64
+            assert domains[0] == prophesee_capture.HardwareDomain.Camera
+            assert domains[1] == prophesee_capture.HardwareDomain.WaveformGenerator
+        }
+        _ => assert false
+    }
+    let abi_usb_bad = prophesee_capture.platform.usb_changed_event_from_abi(0i32, requirements)
+    match abi_usb_bad {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.UnknownStatus { code: 0i32 }
+        .Ok(_) => assert false
+    }
+
+    let menu_event = prophesee_capture.platform.menu_command_invoked_event(.DisarmShaker)
+    match prophesee_capture.platform.dispatch_host_event(menu_event) {
+        prophesee_capture.platform.PlatformAction.MenuCommandDispatched { command } => {
+            assert command is .DisarmShaker
+        }
+        _ => assert false
+    }
+    let abi_menu_event = match prophesee_capture.platform.menu_command_invoked_event_from_action_code(8i32) {
+        .Ok(event) => event
+        .Err(_) => { assert false; return }
+    }
+    match prophesee_capture.platform.dispatch_host_event(abi_menu_event) {
+        prophesee_capture.platform.PlatformAction.MenuCommandDispatched { command } => {
+            assert command is .DisarmShaker
+        }
+        _ => assert false
+    }
+    match prophesee_capture.platform.menu_command_invoked_event_from_action_code(0i32) {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.UnknownMenuAction { code: 0i32 }
+        .Ok(_) => assert false
+    }
+
+    let keep_awake_event = prophesee_capture.platform.keep_awake_changed_event(prophesee_capture.platform.KeepAwakeInputs { bench_arming: true })
+    match prophesee_capture.platform.dispatch_host_event(keep_awake_event) {
+        prophesee_capture.platform.PlatformAction.KeepAwakeUpdated { inputs, request } => {
+            assert inputs.bench_arming && !inputs.recording_active
+            assert request == prophesee_capture.platform.KeepAwakeRequest.Hold { reason: prophesee_capture.platform.KeepAwakeReason.BenchArming }
+        }
+        _ => assert false
+    }
+
+    let refresh_event = prophesee_capture.platform.display_refresh_requested_event(
+        prophesee_capture.platform.DisplayTarget.Screen { display_identifier: 42u32 },
+        240u32,
+        360u32,
+    )
+    match prophesee_capture.platform.dispatch_host_event(refresh_event) {
+        prophesee_capture.platform.PlatformAction.DisplayRefreshTargeted { target } => {
+            assert target.target == prophesee_capture.platform.DisplayTarget.Screen { display_identifier: 42u32 }
+            assert target.requested_hz == 240u32 && target.panel_max_hz == 360u32
+            assert target.effective_hz == 240u32
+        }
+        _ => assert false
+    }
+
+    let quit_event = prophesee_capture.platform.quit_requested_event(prophesee_capture.app_loop.ShutdownTrigger.AppQuit)
+    match prophesee_capture.platform.dispatch_host_event(quit_event) {
+        prophesee_capture.platform.PlatformAction.QuitRequested { trigger } => {
+            assert trigger is .AppQuit
+        }
+        _ => assert false
+    }
+    let close_event = prophesee_capture.platform.close_requested_event(prophesee_capture.app_loop.ShutdownTrigger.WindowClose)
+    match prophesee_capture.platform.dispatch_host_event(close_event) {
+        prophesee_capture.platform.PlatformAction.CloseRequested { trigger } => {
+            assert trigger is .WindowClose
+        }
+        _ => assert false
+    }
+
+    let abi_prefs_event = match prophesee_capture.platform.system_preferences_changed_event_from_abi(3u32, 1u32, 0u32, 0u32, 2i32) {
+        .Ok(event) => event
+        .Err(_) => { assert false; return }
+    }
+    match prophesee_capture.platform.dispatch_host_event(abi_prefs_event) {
+        prophesee_capture.platform.PlatformAction.SystemPreferencesUpdated { change: dispatched_change, snapshot: dispatched_snapshot, preferences } => {
+            assert dispatched_change.code() == 3u32
+            assert dispatched_snapshot.appearance is .Dark
+            let resolved = match preferences {
+                .Some(value) => value
+                .None => { assert false; return }
+            }
+            assert resolved.appearance is .Dark && resolved.increase_contrast
+        }
+        _ => assert false
+    }
+    match prophesee_capture.platform.system_preferences_changed_event_from_abi(4u32, 0u32, 0u32, 0u32, 1i32) {
+        .Err(error) => assert error == prophesee_capture.platform.PlatformAbiError.InvalidPreferenceChange { raw: 4u32 }
+        .Ok(_) => assert false
+    }
+}

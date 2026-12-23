@@ -123,6 +123,10 @@ final class UsbWatcher {
         }
     }
 
+    var installedSubscriptionCount: Int {
+        attachIterators.count + detachIterators.count
+    }
+
     private func transitionToStopped() {
         guard lifecycle == .running else {
             return

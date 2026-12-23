@@ -463,3 +463,993 @@ pub fn viewport_snapshot<Msg>(v: ui.View<Msg>) -> ViewportSnapshot {
         height_pts: ui.nonneg_f32(size.h)
     }
 }
+
+pub const MENU_MODIFIER_COMMAND: u32 = 1u32
+pub const MENU_MODIFIER_SHIFT: u32 = 2u32
+pub const MENU_MODIFIER_OPTION: u32 = 4u32
+pub const MENU_MODIFIER_CONTROL: u32 = 8u32
+pub const MENU_MODIFIER_MASK: u32 = 15u32
+pub const PREFERENCES_CHANGE_APPEARANCE: u32 = 1u32
+pub const PREFERENCES_CHANGE_ACCESSIBILITY: u32 = 2u32
+pub const PREFERENCES_CHANGE_MASK: u32 = 3u32
+
+@derive(Copy, Eq)
+pub enum PlatformAbiError {
+    UnknownStatus { code: i32 }
+    UnknownAppearance { code: i32 }
+    InvalidBoolean { value: u32 }
+    InvalidPreferenceChange { raw: u32 }
+    InvalidPanelCompletion { code: i32 }
+    MissingSelectedPath
+    UnknownMenuAction { code: i32 }
+    InvalidDisplayRefresh { hz: u32 }
+    InvalidDisplayDimension { width: u32, height: u32 }
+}
+
+pub fn PlatformAbiError.label(error: PlatformAbiError) -> str {
+    match error {
+        PlatformAbiError.UnknownStatus { code } => "unknown_status:${code}"
+        PlatformAbiError.UnknownAppearance { code } => "unknown_appearance:${code}"
+        PlatformAbiError.InvalidBoolean { value } => "invalid_boolean:${value}"
+        PlatformAbiError.InvalidPreferenceChange { raw } => "invalid_preference_change:${raw}"
+        PlatformAbiError.InvalidPanelCompletion { code } => "invalid_panel_completion:${code}"
+        PlatformAbiError.MissingSelectedPath => "missing_selected_path"
+        PlatformAbiError.UnknownMenuAction { code } => "unknown_menu_action:${code}"
+        PlatformAbiError.InvalidDisplayRefresh { hz } => "invalid_display_refresh:${hz}"
+        PlatformAbiError.InvalidDisplayDimension { width, height } => "invalid_display_dimension:${width}x${height}"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UsbInstallStatus {
+    Installed
+    AlreadyInstalled
+    NotMainThread
+    NotificationPortFailure
+    NotificationFailure
+    HotplugPipeFailure
+}
+
+pub fn UsbInstallStatus.code(status: UsbInstallStatus) -> i32 {
+    match status {
+        UsbInstallStatus.Installed => 0i32
+        UsbInstallStatus.AlreadyInstalled => 1i32
+        UsbInstallStatus.NotMainThread => 2i32
+        UsbInstallStatus.NotificationPortFailure => 3i32
+        UsbInstallStatus.NotificationFailure => 4i32
+        UsbInstallStatus.HotplugPipeFailure => 5i32
+    }
+}
+
+pub fn UsbInstallStatus.from_code(code: i32) -> Option<UsbInstallStatus> {
+    match code {
+        0i32 => .Some(UsbInstallStatus.Installed)
+        1i32 => .Some(UsbInstallStatus.AlreadyInstalled)
+        2i32 => .Some(UsbInstallStatus.NotMainThread)
+        3i32 => .Some(UsbInstallStatus.NotificationPortFailure)
+        4i32 => .Some(UsbInstallStatus.NotificationFailure)
+        5i32 => .Some(UsbInstallStatus.HotplugPipeFailure)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UsbRemoveStatus {
+    Removed
+    NoWatcher
+    NotMainThread
+}
+
+pub fn UsbRemoveStatus.code(status: UsbRemoveStatus) -> i32 {
+    match status {
+        UsbRemoveStatus.Removed => 0i32
+        UsbRemoveStatus.NoWatcher => 1i32
+        UsbRemoveStatus.NotMainThread => 2i32
+    }
+}
+
+pub fn UsbRemoveStatus.from_code(code: i32) -> Option<UsbRemoveStatus> {
+    match code {
+        0i32 => .Some(UsbRemoveStatus.Removed)
+        1i32 => .Some(UsbRemoveStatus.NoWatcher)
+        2i32 => .Some(UsbRemoveStatus.NotMainThread)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UsbHotplugStatus {
+    Ok
+    NoWatcher
+    NotMainThread
+    InvalidArgument
+    PipeFailure
+}
+
+pub fn UsbHotplugStatus.code(status: UsbHotplugStatus) -> i32 {
+    match status {
+        UsbHotplugStatus.Ok => 0i32
+        UsbHotplugStatus.NoWatcher => 1i32
+        UsbHotplugStatus.NotMainThread => 2i32
+        UsbHotplugStatus.InvalidArgument => 3i32
+        UsbHotplugStatus.PipeFailure => 4i32
+    }
+}
+
+pub fn UsbHotplugStatus.from_code(code: i32) -> Option<UsbHotplugStatus> {
+    match code {
+        0i32 => .Some(UsbHotplugStatus.Ok)
+        1i32 => .Some(UsbHotplugStatus.NoWatcher)
+        2i32 => .Some(UsbHotplugStatus.NotMainThread)
+        3i32 => .Some(UsbHotplugStatus.InvalidArgument)
+        4i32 => .Some(UsbHotplugStatus.PipeFailure)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisplayQueryStatus {
+    Ok
+    Unavailable
+    NotMainThread
+    InvalidArgument
+    NoDisplayTarget
+}
+
+pub fn DisplayQueryStatus.code(status: DisplayQueryStatus) -> i32 {
+    match status {
+        DisplayQueryStatus.Ok => 0i32
+        DisplayQueryStatus.Unavailable => 1i32
+        DisplayQueryStatus.NotMainThread => 2i32
+        DisplayQueryStatus.InvalidArgument => 3i32
+        DisplayQueryStatus.NoDisplayTarget => 4i32
+    }
+}
+
+pub fn DisplayQueryStatus.from_code(code: i32) -> Option<DisplayQueryStatus> {
+    match code {
+        0i32 => .Some(DisplayQueryStatus.Ok)
+        1i32 => .Some(DisplayQueryStatus.Unavailable)
+        2i32 => .Some(DisplayQueryStatus.NotMainThread)
+        3i32 => .Some(DisplayQueryStatus.InvalidArgument)
+        4i32 => .Some(DisplayQueryStatus.NoDisplayTarget)
+        _ => .None
+    }
+}
+
+pub fn DisplayQueryStatus.is_ok(status: DisplayQueryStatus) -> bool {
+    status is .Ok
+}
+
+@derive(Copy, Eq, Show)
+pub enum SystemPreferencesQueryStatus {
+    Ok
+    Unavailable
+    NotMainThread
+    InvalidArgument
+}
+
+pub fn SystemPreferencesQueryStatus.code(status: SystemPreferencesQueryStatus) -> i32 {
+    match status {
+        SystemPreferencesQueryStatus.Ok => 0i32
+        SystemPreferencesQueryStatus.Unavailable => 1i32
+        SystemPreferencesQueryStatus.NotMainThread => 2i32
+        SystemPreferencesQueryStatus.InvalidArgument => 3i32
+    }
+}
+
+pub fn SystemPreferencesQueryStatus.from_code(code: i32) -> Option<SystemPreferencesQueryStatus> {
+    match code {
+        0i32 => .Some(SystemPreferencesQueryStatus.Ok)
+        1i32 => .Some(SystemPreferencesQueryStatus.Unavailable)
+        2i32 => .Some(SystemPreferencesQueryStatus.NotMainThread)
+        3i32 => .Some(SystemPreferencesQueryStatus.InvalidArgument)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SystemPreferencesInstallStatus {
+    Installed
+    AlreadyInstalled
+    NotMainThread
+}
+
+pub fn SystemPreferencesInstallStatus.code(status: SystemPreferencesInstallStatus) -> i32 {
+    match status {
+        SystemPreferencesInstallStatus.Installed => 0i32
+        SystemPreferencesInstallStatus.AlreadyInstalled => 1i32
+        SystemPreferencesInstallStatus.NotMainThread => 2i32
+    }
+}
+
+pub fn SystemPreferencesInstallStatus.from_code(code: i32) -> Option<SystemPreferencesInstallStatus> {
+    match code {
+        0i32 => .Some(SystemPreferencesInstallStatus.Installed)
+        1i32 => .Some(SystemPreferencesInstallStatus.AlreadyInstalled)
+        2i32 => .Some(SystemPreferencesInstallStatus.NotMainThread)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SystemPreferencesRemoveStatus {
+    Removed
+    NoObserver
+    NotMainThread
+}
+
+pub fn SystemPreferencesRemoveStatus.code(status: SystemPreferencesRemoveStatus) -> i32 {
+    match status {
+        SystemPreferencesRemoveStatus.Removed => 0i32
+        SystemPreferencesRemoveStatus.NoObserver => 1i32
+        SystemPreferencesRemoveStatus.NotMainThread => 2i32
+    }
+}
+
+pub fn SystemPreferencesRemoveStatus.from_code(code: i32) -> Option<SystemPreferencesRemoveStatus> {
+    match code {
+        0i32 => .Some(SystemPreferencesRemoveStatus.Removed)
+        1i32 => .Some(SystemPreferencesRemoveStatus.NoObserver)
+        2i32 => .Some(SystemPreferencesRemoveStatus.NotMainThread)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeepAwakeAcquireStatus {
+    Acquired
+    AlreadyHeld
+    NotMainThread
+    InvalidReason
+    AssertionFailure
+}
+
+pub fn KeepAwakeAcquireStatus.code(status: KeepAwakeAcquireStatus) -> i32 {
+    match status {
+        KeepAwakeAcquireStatus.Acquired => 0i32
+        KeepAwakeAcquireStatus.AlreadyHeld => 1i32
+        KeepAwakeAcquireStatus.NotMainThread => 2i32
+        KeepAwakeAcquireStatus.InvalidReason => 3i32
+        KeepAwakeAcquireStatus.AssertionFailure => 4i32
+    }
+}
+
+pub fn KeepAwakeAcquireStatus.from_code(code: i32) -> Option<KeepAwakeAcquireStatus> {
+    match code {
+        0i32 => .Some(KeepAwakeAcquireStatus.Acquired)
+        1i32 => .Some(KeepAwakeAcquireStatus.AlreadyHeld)
+        2i32 => .Some(KeepAwakeAcquireStatus.NotMainThread)
+        3i32 => .Some(KeepAwakeAcquireStatus.InvalidReason)
+        4i32 => .Some(KeepAwakeAcquireStatus.AssertionFailure)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeepAwakeReleaseStatus {
+    Released
+    NotHeld
+    NotMainThread
+    ReleaseFailure
+}
+
+pub fn KeepAwakeReleaseStatus.code(status: KeepAwakeReleaseStatus) -> i32 {
+    match status {
+        KeepAwakeReleaseStatus.Released => 0i32
+        KeepAwakeReleaseStatus.NotHeld => 1i32
+        KeepAwakeReleaseStatus.NotMainThread => 2i32
+        KeepAwakeReleaseStatus.ReleaseFailure => 3i32
+    }
+}
+
+pub fn KeepAwakeReleaseStatus.from_code(code: i32) -> Option<KeepAwakeReleaseStatus> {
+    match code {
+        0i32 => .Some(KeepAwakeReleaseStatus.Released)
+        1i32 => .Some(KeepAwakeReleaseStatus.NotHeld)
+        2i32 => .Some(KeepAwakeReleaseStatus.NotMainThread)
+        3i32 => .Some(KeepAwakeReleaseStatus.ReleaseFailure)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanelPresentationStatus {
+    Presented
+    NotMainThread
+    NoWindow
+    InvalidRequest
+    PresentationFailure
+}
+
+pub fn PanelPresentationStatus.code(status: PanelPresentationStatus) -> i32 {
+    match status {
+        PanelPresentationStatus.Presented => 0i32
+        PanelPresentationStatus.NotMainThread => 1i32
+        PanelPresentationStatus.NoWindow => 2i32
+        PanelPresentationStatus.InvalidRequest => 3i32
+        PanelPresentationStatus.PresentationFailure => 4i32
+    }
+}
+
+pub fn PanelPresentationStatus.from_code(code: i32) -> Option<PanelPresentationStatus> {
+    match code {
+        0i32 => .Some(PanelPresentationStatus.Presented)
+        1i32 => .Some(PanelPresentationStatus.NotMainThread)
+        2i32 => .Some(PanelPresentationStatus.NoWindow)
+        3i32 => .Some(PanelPresentationStatus.InvalidRequest)
+        4i32 => .Some(PanelPresentationStatus.PresentationFailure)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanelCompletionStatus {
+    Selected
+    Cancelled
+    SelectionMissing
+}
+
+pub fn PanelCompletionStatus.code(status: PanelCompletionStatus) -> i32 {
+    match status {
+        PanelCompletionStatus.Selected => 0i32
+        PanelCompletionStatus.Cancelled => 1i32
+        PanelCompletionStatus.SelectionMissing => 2i32
+    }
+}
+
+pub fn PanelCompletionStatus.from_code(code: i32) -> Option<PanelCompletionStatus> {
+    match code {
+        0i32 => .Some(PanelCompletionStatus.Selected)
+        1i32 => .Some(PanelCompletionStatus.Cancelled)
+        2i32 => .Some(PanelCompletionStatus.SelectionMissing)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MenuStatus {
+    Ok
+    AlreadyActive
+    NotActive
+    NotMainThread
+    InvalidArgument
+    InvalidRoot
+    ActionFailure
+}
+
+pub fn MenuStatus.code(status: MenuStatus) -> i32 {
+    match status {
+        MenuStatus.Ok => 0i32
+        MenuStatus.AlreadyActive => 1i32
+        MenuStatus.NotActive => 2i32
+        MenuStatus.NotMainThread => 3i32
+        MenuStatus.InvalidArgument => 4i32
+        MenuStatus.InvalidRoot => 5i32
+        MenuStatus.ActionFailure => 6i32
+    }
+}
+
+pub fn MenuStatus.from_code(code: i32) -> Option<MenuStatus> {
+    match code {
+        0i32 => .Some(MenuStatus.Ok)
+        1i32 => .Some(MenuStatus.AlreadyActive)
+        2i32 => .Some(MenuStatus.NotActive)
+        3i32 => .Some(MenuStatus.NotMainThread)
+        4i32 => .Some(MenuStatus.InvalidArgument)
+        5i32 => .Some(MenuStatus.InvalidRoot)
+        6i32 => .Some(MenuStatus.ActionFailure)
+        _ => .None
+    }
+}
+
+pub fn menu_modifiers_valid(mask: u32) -> bool {
+    mask <= MENU_MODIFIER_MASK
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostAppearance {
+    Unknown
+    Light
+    Dark
+    HighContrastLight
+    HighContrastDark
+}
+
+pub fn HostAppearance.code(appearance: HostAppearance) -> i32 {
+    match appearance {
+        HostAppearance.Unknown => 0i32
+        HostAppearance.Light => 1i32
+        HostAppearance.Dark => 2i32
+        HostAppearance.HighContrastLight => 3i32
+        HostAppearance.HighContrastDark => 4i32
+    }
+}
+
+pub fn HostAppearance.from_code(code: i32) -> Option<HostAppearance> {
+    match code {
+        0i32 => .Some(HostAppearance.Unknown)
+        1i32 => .Some(HostAppearance.Light)
+        2i32 => .Some(HostAppearance.Dark)
+        3i32 => .Some(HostAppearance.HighContrastLight)
+        4i32 => .Some(HostAppearance.HighContrastDark)
+        _ => .None
+    }
+}
+
+pub fn HostAppearance.label(appearance: HostAppearance) -> str {
+    match appearance {
+        HostAppearance.Unknown => "Unknown"
+        HostAppearance.Light => "Light"
+        HostAppearance.Dark => "Dark"
+        HostAppearance.HighContrastLight => "High contrast light"
+        HostAppearance.HighContrastDark => "High contrast dark"
+    }
+}
+
+pub fn HostAppearance.increases_contrast(appearance: HostAppearance) -> bool {
+    match appearance {
+        HostAppearance.HighContrastLight | HostAppearance.HighContrastDark => true
+        HostAppearance.Unknown | HostAppearance.Light | HostAppearance.Dark => false
+    }
+}
+
+pub fn HostAppearance.to_system_appearance(appearance: HostAppearance) -> Option<SystemAppearance> {
+    match appearance {
+        HostAppearance.Light | HostAppearance.HighContrastLight => .Some(SystemAppearance.Light)
+        HostAppearance.Dark | HostAppearance.HighContrastDark => .Some(SystemAppearance.Dark)
+        HostAppearance.Unknown => .None
+    }
+}
+
+pub fn HostAppearance.resolve_theme(appearance: HostAppearance, preference: ThemePreference) -> Option<EffectiveTheme> {
+    match appearance.to_system_appearance() {
+        .Some(system_appearance) => .Some(match preference {
+            ThemePreference.System => match system_appearance {
+                SystemAppearance.Light => EffectiveTheme.Light,
+                SystemAppearance.Dark => EffectiveTheme.Dark,
+            },
+            ThemePreference.Light => EffectiveTheme.Light,
+            ThemePreference.Dark => EffectiveTheme.Dark,
+        }),
+        .None => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SystemPreferencesChange {
+    pub appearance_changed: bool = false
+    pub accessibility_changed: bool = false
+}
+
+pub fn SystemPreferencesChange.from_code(raw: u32) -> Result<SystemPreferencesChange, PlatformAbiError> {
+    if raw > PREFERENCES_CHANGE_MASK {
+        return .Err(PlatformAbiError.InvalidPreferenceChange { raw })
+    }
+    .Ok(SystemPreferencesChange {
+        appearance_changed: (raw & PREFERENCES_CHANGE_APPEARANCE) != 0u32
+        accessibility_changed: (raw & PREFERENCES_CHANGE_ACCESSIBILITY) != 0u32
+    })
+}
+
+pub fn SystemPreferencesChange.code(change: SystemPreferencesChange) -> u32 {
+    let code = 0u32
+    if change.appearance_changed { code = code | PREFERENCES_CHANGE_APPEARANCE }
+    if change.accessibility_changed { code = code | PREFERENCES_CHANGE_ACCESSIBILITY }
+    code
+}
+
+pub fn SystemPreferencesChange.is_empty(change: SystemPreferencesChange) -> bool {
+    !change.appearance_changed && !change.accessibility_changed
+}
+
+@derive(Copy, Eq, Show)
+pub struct HostSystemPreferencesSnapshot {
+    pub increase_contrast: bool = false
+    pub reduce_motion: bool = false
+    pub reduce_transparency: bool = false
+    pub appearance: HostAppearance = HostAppearance.Unknown
+}
+
+pub fn HostSystemPreferencesSnapshot.from_abi(
+    increase_contrast: u32,
+    reduce_motion: u32,
+    reduce_transparency: u32,
+    appearance_code: i32,
+) -> Result<HostSystemPreferencesSnapshot, PlatformAbiError> {
+    if increase_contrast > 1u32 {
+        return .Err(PlatformAbiError.InvalidBoolean { value: increase_contrast })
+    }
+    if reduce_motion > 1u32 {
+        return .Err(PlatformAbiError.InvalidBoolean { value: reduce_motion })
+    }
+    if reduce_transparency > 1u32 {
+        return .Err(PlatformAbiError.InvalidBoolean { value: reduce_transparency })
+    }
+    let appearance = match HostAppearance.from_code(appearance_code) {
+        .Some(value) => value
+        .None => return .Err(PlatformAbiError.UnknownAppearance { code: appearance_code })
+    }
+    .Ok(HostSystemPreferencesSnapshot {
+        increase_contrast: increase_contrast != 0u32
+        reduce_motion: reduce_motion != 0u32
+        reduce_transparency: reduce_transparency != 0u32
+        appearance
+    })
+}
+
+pub fn HostSystemPreferencesSnapshot.resolve(snapshot: HostSystemPreferencesSnapshot) -> Option<SystemPreferences> {
+    match snapshot.appearance.to_system_appearance() {
+        .Some(appearance) => .Some(SystemPreferences {
+            appearance
+            increase_contrast: snapshot.increase_contrast
+            reduce_motion: snapshot.reduce_motion
+            reduce_transparency: snapshot.reduce_transparency
+        })
+        .None => .None
+    }
+}
+
+@derive(Eq)
+pub enum FileDialogCompletion {
+    Selected { path: str }
+    Cancelled
+    Failed { status: PlatformStatus }
+}
+
+pub fn FileDialogCompletion.outcome(completion: FileDialogCompletion) -> FileDialogOutcome {
+    match completion {
+        FileDialogCompletion.Selected { .. } => FileDialogOutcome.Selected
+        FileDialogCompletion.Cancelled => FileDialogOutcome.Cancelled
+        FileDialogCompletion.Failed { status } => FileDialogOutcome.Failed { status }
+    }
+}
+
+pub fn FileDialogCompletion.selected_path(completion: FileDialogCompletion) -> Option<str> {
+    match completion {
+        FileDialogCompletion.Selected { path } => .Some(path.clone())
+        FileDialogCompletion.Cancelled | FileDialogCompletion.Failed { .. } => .None
+    }
+}
+
+pub fn FileDialogCompletion.is_selected(completion: FileDialogCompletion) -> bool {
+    completion is .Selected { .. }
+}
+
+pub fn file_dialog_completion_from_abi(
+    status_code: i32,
+    path: Option<str>,
+) -> Result<FileDialogCompletion, PlatformAbiError> {
+    let status = match PanelCompletionStatus.from_code(status_code) {
+        .Some(value) => value
+        .None => return .Err(PlatformAbiError.InvalidPanelCompletion { code: status_code })
+    }
+    match status {
+        PanelCompletionStatus.Selected => match path {
+            .Some(selected) if selected.len() > 0u64 => {
+                .Ok(FileDialogCompletion.Selected { path: selected.clone() })
+            }
+            .Some(_) | .None => .Err(PlatformAbiError.MissingSelectedPath)
+        }
+        PanelCompletionStatus.Cancelled => .Ok(FileDialogCompletion.Cancelled)
+        PanelCompletionStatus.SelectionMissing => {
+            .Ok(FileDialogCompletion.Failed { status: PlatformStatus.Failed })
+        }
+    }
+}
+
+pub fn file_dialog_completion_from_presentation(
+    status: PanelPresentationStatus,
+) -> Option<FileDialogCompletion> {
+    match status {
+        PanelPresentationStatus.Presented => .None
+        PanelPresentationStatus.NotMainThread => {
+            .Some(FileDialogCompletion.Failed { status: PlatformStatus.NotMainThread })
+        }
+        PanelPresentationStatus.NoWindow => {
+            .Some(FileDialogCompletion.Failed { status: PlatformStatus.Unavailable })
+        }
+        PanelPresentationStatus.InvalidRequest => {
+            .Some(FileDialogCompletion.Failed { status: PlatformStatus.InvalidArgument })
+        }
+        PanelPresentationStatus.PresentationFailure => {
+            .Some(FileDialogCompletion.Failed { status: PlatformStatus.Failed })
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DisplaySize {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct DisplayCapabilities {
+    pub maximum_frames_per_second: u32 = DEFAULT_DISPLAY_REFRESH_HZ
+    pub native_size: DisplaySize = DisplaySize {}
+    pub visible_points: DisplaySize = DisplaySize {}
+}
+
+@derive(Copy, Eq)
+pub enum DisplayTarget {
+    Primary
+    Screen { display_identifier: u32 }
+    Window { window_number: i64 }
+}
+
+pub fn DisplayTarget.is_valid(target: DisplayTarget) -> bool {
+    match target {
+        DisplayTarget.Primary => true
+        DisplayTarget.Screen { display_identifier } => display_identifier != 0u32
+        DisplayTarget.Window { window_number } => window_number > 0i64
+    }
+}
+
+@derive(Copy, Eq)
+pub struct DisplayRefreshTarget {
+    pub target: DisplayTarget = DisplayTarget.Primary
+    pub requested_hz: u32 = DEFAULT_DISPLAY_REFRESH_HZ
+    pub panel_max_hz: u32 = DEFAULT_DISPLAY_REFRESH_HZ
+    pub effective_hz: u32 = DEFAULT_DISPLAY_REFRESH_HZ
+}
+
+pub fn display_capabilities_from_abi(
+    maximum_frames_per_second: u32,
+    native_width: u32,
+    native_height: u32,
+    visible_width: u32,
+    visible_height: u32,
+) -> Result<DisplayCapabilities, PlatformAbiError> {
+    if maximum_frames_per_second == 0u32 {
+        return .Err(PlatformAbiError.InvalidDisplayRefresh { hz: maximum_frames_per_second })
+    }
+    if native_width == 0u32 || native_height == 0u32 {
+        return .Err(PlatformAbiError.InvalidDisplayDimension {
+            width: native_width
+            height: native_height
+        })
+    }
+    if visible_width == 0u32 || visible_height == 0u32 {
+        return .Err(PlatformAbiError.InvalidDisplayDimension {
+            width: visible_width
+            height: visible_height
+        })
+    }
+    let capped_fps = if maximum_frames_per_second > MAX_DISPLAY_REFRESH_HZ {
+        MAX_DISPLAY_REFRESH_HZ
+    } else {
+        maximum_frames_per_second
+    }
+    .Ok(DisplayCapabilities {
+        maximum_frames_per_second: capped_fps
+        native_size: DisplaySize { width: native_width, height: native_height }
+        visible_points: DisplaySize { width: visible_width, height: visible_height }
+    })
+}
+
+pub fn display_refresh_target(
+    target: DisplayTarget,
+    requested_hz: u32,
+    panel_max_hz: u32,
+) -> DisplayRefreshTarget {
+    DisplayRefreshTarget {
+        target
+        requested_hz
+        panel_max_hz
+        effective_hz: clamp_display_refresh_hz(requested_hz, panel_max_hz)
+    }
+}
+
+pub fn DisplayCapabilities.refresh_target(
+    capabilities: DisplayCapabilities,
+    target: DisplayTarget,
+    requested_hz: u32,
+) -> DisplayRefreshTarget {
+    display_refresh_target(target, requested_hz, capabilities.maximum_frames_per_second)
+}
+
+pub fn Instrument.hardware_domain(instrument: Instrument) -> prophesee_capture.HardwareDomain {
+    match instrument {
+        Instrument.Camera => prophesee_capture.HardwareDomain.Camera
+        Instrument.Piezo => prophesee_capture.HardwareDomain.Piezo
+        Instrument.Wavegen => prophesee_capture.HardwareDomain.WaveformGenerator
+        Instrument.Scope => prophesee_capture.HardwareDomain.Oscilloscope
+    }
+}
+
+pub fn Instrument.from_hardware_domain(domain: prophesee_capture.HardwareDomain) -> Option<Instrument> {
+    match domain {
+        prophesee_capture.HardwareDomain.Camera => .Some(Instrument.Camera)
+        prophesee_capture.HardwareDomain.Piezo => .Some(Instrument.Piezo)
+        prophesee_capture.HardwareDomain.WaveformGenerator => .Some(Instrument.Wavegen)
+        prophesee_capture.HardwareDomain.Oscilloscope => .Some(Instrument.Scope)
+        prophesee_capture.HardwareDomain.Display => .None
+    }
+}
+
+pub fn usb_reconcile_trigger(notification: UsbNotification) -> prophesee_capture.ReconcileTrigger {
+    match notification {
+        UsbNotification.Attached => prophesee_capture.ReconcileTrigger.HotplugAttach
+        UsbNotification.Detached => prophesee_capture.ReconcileTrigger.HotplugDetach
+    }
+}
+
+pub fn usb_reconcile_domains(plan: UsbReconcilePlan) -> Vec<prophesee_capture.HardwareDomain> {
+    let domains: Vec<prophesee_capture.HardwareDomain> = []
+    if plan.camera { domains.push(prophesee_capture.HardwareDomain.Camera) }
+    if plan.piezo { domains.push(prophesee_capture.HardwareDomain.Piezo) }
+    if plan.wavegen { domains.push(prophesee_capture.HardwareDomain.WaveformGenerator) }
+    if plan.scope { domains.push(prophesee_capture.HardwareDomain.Oscilloscope) }
+    domains
+}
+
+pub fn usb_reconcile_instruments(plan: UsbReconcilePlan) -> Vec<Instrument> {
+    let instruments: Vec<Instrument> = []
+    if plan.camera { instruments.push(Instrument.Camera) }
+    if plan.piezo { instruments.push(Instrument.Piezo) }
+    if plan.wavegen { instruments.push(Instrument.Wavegen) }
+    if plan.scope { instruments.push(Instrument.Scope) }
+    instruments
+}
+
+pub fn usb_notification_from_code(code: i32) -> Option<UsbNotification> {
+    match code {
+        1i32 => .Some(UsbNotification.Attached)
+        2i32 => .Some(UsbNotification.Detached)
+        _ => .None
+    }
+}
+
+pub fn MenuCommand.action_code(command: MenuCommand) -> i32 {
+    match command {
+        MenuCommand.About => 1i32
+        MenuCommand.Settings => 2i32
+        MenuCommand.OpenRecording => 3i32
+        MenuCommand.StopRecording => 4i32
+        MenuCommand.ToggleFocus => 5i32
+        MenuCommand.EnterFullScreen => 6i32
+        MenuCommand.CloseWindow => 7i32
+        MenuCommand.DisarmShaker => 8i32
+        MenuCommand.ReconnectAll => 9i32
+        MenuCommand.Quit => 10i32
+    }
+}
+
+pub fn menu_command_from_action_code(code: i32) -> Option<MenuCommand> {
+    match code {
+        1i32 => .Some(MenuCommand.About)
+        2i32 => .Some(MenuCommand.Settings)
+        3i32 => .Some(MenuCommand.OpenRecording)
+        4i32 => .Some(MenuCommand.StopRecording)
+        5i32 => .Some(MenuCommand.ToggleFocus)
+        6i32 => .Some(MenuCommand.EnterFullScreen)
+        7i32 => .Some(MenuCommand.CloseWindow)
+        8i32 => .Some(MenuCommand.DisarmShaker)
+        9i32 => .Some(MenuCommand.ReconnectAll)
+        10i32 => .Some(MenuCommand.Quit)
+        _ => .None
+    }
+}
+
+@derive(Eq)
+pub enum PlatformHostEvent {
+    FileDialogCompleted {
+        kind: FileDialogKind
+        completion: FileDialogCompletion
+    }
+    SystemPreferencesChanged {
+        change: SystemPreferencesChange
+        snapshot: HostSystemPreferencesSnapshot
+    }
+    ThemeAppearanceChanged {
+        preference: ThemePreference
+        appearance: HostAppearance
+    }
+    UsbChanged {
+        notification: UsbNotification
+        requirements: HardwareRequirements
+    }
+    MenuCommandInvoked {
+        command: MenuCommand
+    }
+    KeepAwakeChanged {
+        inputs: KeepAwakeInputs
+    }
+    DisplayRefreshRequested {
+        target: DisplayTarget
+        requested_hz: u32
+        panel_max_hz: u32
+    }
+    QuitRequested {
+        trigger: prophesee_capture.app_loop.ShutdownTrigger
+    }
+    CloseRequested {
+        trigger: prophesee_capture.app_loop.ShutdownTrigger
+    }
+}
+
+@derive(Eq)
+pub enum PlatformAction {
+    FileDialogCompleted {
+        kind: FileDialogKind
+        completion: FileDialogCompletion
+        outcome: FileDialogOutcome
+    }
+    SystemPreferencesUpdated {
+        change: SystemPreferencesChange
+        snapshot: HostSystemPreferencesSnapshot
+        preferences: Option<SystemPreferences>
+    }
+    ThemeResolved {
+        preference: ThemePreference
+        appearance: HostAppearance
+        theme: Option<EffectiveTheme>
+    }
+    UsbReconcile {
+        notification: UsbNotification
+        requirements: HardwareRequirements
+        plan: UsbReconcilePlan
+        trigger: prophesee_capture.ReconcileTrigger
+        domains: Vec<prophesee_capture.HardwareDomain>
+    }
+    MenuCommandDispatched {
+        command: MenuCommand
+    }
+    KeepAwakeUpdated {
+        inputs: KeepAwakeInputs
+        request: KeepAwakeRequest
+    }
+    DisplayRefreshTargeted {
+        target: DisplayRefreshTarget
+    }
+    QuitRequested {
+        trigger: prophesee_capture.app_loop.ShutdownTrigger
+    }
+    CloseRequested {
+        trigger: prophesee_capture.app_loop.ShutdownTrigger
+    }
+}
+
+pub fn file_dialog_completed_event(kind: FileDialogKind, completion: FileDialogCompletion) -> PlatformHostEvent {
+    PlatformHostEvent.FileDialogCompleted { kind, completion: completion.clone() }
+}
+
+pub fn file_dialog_completed_event_from_abi(
+    kind: FileDialogKind,
+    status_code: i32,
+    path: Option<str>,
+) -> Result<PlatformHostEvent, PlatformAbiError> {
+    match file_dialog_completion_from_abi(status_code, path) {
+        .Ok(completion) => .Ok(PlatformHostEvent.FileDialogCompleted { kind, completion })
+        .Err(error) => .Err(error)
+    }
+}
+
+pub fn system_preferences_changed_event(
+    change: SystemPreferencesChange,
+    snapshot: HostSystemPreferencesSnapshot,
+) -> PlatformHostEvent {
+    PlatformHostEvent.SystemPreferencesChanged { change, snapshot }
+}
+
+pub fn system_preferences_changed_event_from_abi(
+    change_code: u32,
+    increase_contrast: u32,
+    reduce_motion: u32,
+    reduce_transparency: u32,
+    appearance_code: i32,
+) -> Result<PlatformHostEvent, PlatformAbiError> {
+    let change = match SystemPreferencesChange.from_code(change_code) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let snapshot = match HostSystemPreferencesSnapshot.from_abi(
+        increase_contrast,
+        reduce_motion,
+        reduce_transparency,
+        appearance_code,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(PlatformHostEvent.SystemPreferencesChanged { change, snapshot })
+}
+
+pub fn theme_appearance_changed_event(
+    preference: ThemePreference,
+    appearance: HostAppearance,
+) -> PlatformHostEvent {
+    PlatformHostEvent.ThemeAppearanceChanged { preference, appearance }
+}
+
+pub fn usb_changed_event(
+    notification: UsbNotification,
+    requirements: HardwareRequirements,
+) -> PlatformHostEvent {
+    PlatformHostEvent.UsbChanged { notification, requirements }
+}
+
+pub fn usb_changed_event_from_abi(
+    event_code: i32,
+    requirements: HardwareRequirements,
+) -> Result<PlatformHostEvent, PlatformAbiError> {
+    match usb_notification_from_code(event_code) {
+        .Some(notification) => .Ok(PlatformHostEvent.UsbChanged { notification, requirements })
+        .None => .Err(PlatformAbiError.UnknownStatus { code: event_code })
+    }
+}
+
+pub fn menu_command_invoked_event(command: MenuCommand) -> PlatformHostEvent {
+    PlatformHostEvent.MenuCommandInvoked { command }
+}
+
+pub fn menu_command_invoked_event_from_action_code(
+    action_code: i32,
+) -> Result<PlatformHostEvent, PlatformAbiError> {
+    match menu_command_from_action_code(action_code) {
+        .Some(command) => .Ok(PlatformHostEvent.MenuCommandInvoked { command })
+        .None => .Err(PlatformAbiError.UnknownMenuAction { code: action_code })
+    }
+}
+
+pub fn keep_awake_changed_event(inputs: KeepAwakeInputs) -> PlatformHostEvent {
+    PlatformHostEvent.KeepAwakeChanged { inputs }
+}
+
+pub fn display_refresh_requested_event(
+    target: DisplayTarget,
+    requested_hz: u32,
+    panel_max_hz: u32,
+) -> PlatformHostEvent {
+    PlatformHostEvent.DisplayRefreshRequested { target, requested_hz, panel_max_hz }
+}
+
+pub fn quit_requested_event(trigger: prophesee_capture.app_loop.ShutdownTrigger) -> PlatformHostEvent {
+    PlatformHostEvent.QuitRequested { trigger }
+}
+
+pub fn close_requested_event(trigger: prophesee_capture.app_loop.ShutdownTrigger) -> PlatformHostEvent {
+    PlatformHostEvent.CloseRequested { trigger }
+}
+
+pub fn dispatch_host_event(event: PlatformHostEvent) -> PlatformAction {
+    match event {
+        PlatformHostEvent.FileDialogCompleted { kind, completion } => {
+            let copy = completion.clone()
+            let outcome = copy.outcome()
+            PlatformAction.FileDialogCompleted { kind, completion: completion.clone(), outcome }
+        }
+        PlatformHostEvent.SystemPreferencesChanged { change, snapshot } => {
+            let preferences = snapshot.resolve()
+            PlatformAction.SystemPreferencesUpdated { change, snapshot, preferences }
+        }
+        PlatformHostEvent.ThemeAppearanceChanged { preference, appearance } => {
+            let theme = appearance.resolve_theme(preference)
+            PlatformAction.ThemeResolved { preference, appearance, theme }
+        }
+        PlatformHostEvent.UsbChanged { notification, requirements } => {
+            let plan = usb_reconcile_plan(requirements, notification)
+            let trigger = usb_reconcile_trigger(notification)
+            let domains = usb_reconcile_domains(plan)
+            PlatformAction.UsbReconcile { notification, requirements, plan, trigger, domains }
+        }
+        PlatformHostEvent.MenuCommandInvoked { command } => {
+            PlatformAction.MenuCommandDispatched { command }
+        }
+        PlatformHostEvent.KeepAwakeChanged { inputs } => {
+            let request = keep_awake_request(inputs)
+            PlatformAction.KeepAwakeUpdated { inputs, request }
+        }
+        PlatformHostEvent.DisplayRefreshRequested { target, requested_hz, panel_max_hz } => {
+            let resolved = display_refresh_target(target, requested_hz, panel_max_hz)
+            PlatformAction.DisplayRefreshTargeted { target: resolved }
+        }
+        PlatformHostEvent.QuitRequested { trigger } => {
+            PlatformAction.QuitRequested { trigger }
+        }
+        PlatformHostEvent.CloseRequested { trigger } => {
+            PlatformAction.CloseRequested { trigger }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-labelledby="t6 d6">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" preserveAspectRatio="xMidYMid meet" style="max-width:100%;height:auto;display:block" role="img" aria-labelledby="t6 d6">
   <title id="t6">Three-Pane Workspace — Live Bench &amp; Read-Only Offline Replay</title>
   <desc id="d6">Shows Live Bench Mode and Read-Only Offline Replay Mode feeding the unified three-pane Prophesee Capture macOS workspace.</desc>
   <defs>

@@ -1,0 +1,753 @@
+namespace prophesee_capture
+
+pub const APP_SERVICES_SETTINGS_PATH_DEFAULT: str = "~/.config/prophesee-capture/settings.conf"
+pub const APP_SERVICES_RECORDING_CONTEXT_PATH_DEFAULT: str = "~/.config/prophesee-capture/recording_context.bin"
+pub const APP_SERVICES_RECORDINGS_DIRECTORY_DEFAULT: str = "~/Movies/Prophesee Capture"
+pub const APP_SERVICES_RECORDING_EXTENSION: str = "mcap"
+pub const APP_SERVICES_RECORDING_CONTEXT_METADATA_NAME: str = "recording_context"
+pub const APP_SERVICES_RECORDING_CONTEXT_METADATA_KEY: str = "context_hex"
+pub const APP_SERVICES_MAX_PATH_BYTES: u64 = MAX_RECORDING_PATH_BYTES
+pub const APP_SERVICES_MAX_RECORDING_SCAN_BYTES: u64 = 536_870_912u64
+pub const APP_SERVICES_MAX_DIRECTORY_ENTRIES: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+pub enum RecordingPathDefect {
+    Invalid { source: PathDefect }
+    HomeUnavailable
+    HomeNotAbsolute
+    NotMcap
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingMetadataDefect {
+    Truncated
+    Bounds
+    InvalidUtf8
+    DuplicateContext
+    MissingContextValue
+    InvalidContextHex
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClipboardUnavailableReason {
+    NativeClipboardUnavailable
+}
+
+pub enum ClipboardOutcome {
+    Unavailable { reason: ClipboardUnavailableReason }
+    StoredAtPath { path: str, bytes: u64 }
+}
+
+pub enum AppServicesError {
+    SettingsLoad { path: str, source: SettingsStoreError }
+    SettingsSave { path: str, source: SettingsStoreError }
+    SettingsRejected { path: str, source: SettingsError }
+    SettingsPermissionDenied { path: str, source: SettingsStoreError }
+    RecordingContextLoad { path: str, source: SettingsStoreError }
+    RecordingContextSave { path: str, source: SettingsStoreError }
+    RecordingContextInvalid { path: str, source: ProtocolError }
+    RecordingContextPermissionDenied { path: str, source: SettingsStoreError }
+    RecordingMissing { path: str, source: std.sys.IoError }
+    RecordingPermissionDenied { path: str, source: std.sys.IoError }
+    RecordingRead { path: str, source: std.sys.IoError }
+    RecordingNotRegular { path: str, kind: std.sys.FileKind }
+    RecordingTooLarge { path: str, bytes: u64, limit: u64 }
+    RecordingMalformed { path: str, source: McapError }
+    RecordingMetadataInvalid { path: str, defect: RecordingMetadataDefect }
+    ProvenanceSummaryInvalid { path: str, source: ProvenanceSummaryError }
+    DirectoryMissing { path: str, source: std.sys.IoError }
+    DirectoryPermissionDenied { path: str, source: std.sys.IoError }
+    DirectoryRead { path: str, source: std.sys.IoError }
+    DirectoryNotDirectory { path: str, kind: std.sys.FileKind }
+    PathInvalid { input: str, defect: RecordingPathDefect }
+    ClipboardWrite { path: str, source: std.sys.IoError }
+}
+
+priv enum AppServicesMetadataFailure {
+    Defect { defect: RecordingMetadataDefect }
+    Context { source: ProtocolError }
+}
+
+pub enum RecordingContextFileOutcome {
+    Missing { path: str }
+    Loaded { path: str, context: WireRecordingContext }
+}
+
+pub struct RecordingFileEntry {
+    pub name: str
+    pub path: str
+    pub size_bytes: u64
+}
+
+pub struct RecordingDirectoryListing {
+    pub directory: str
+    pub entries: Vec<RecordingFileEntry>
+    pub truncated: bool
+    pub skipped_unreadable: u64
+}
+
+pub enum RecordingPathOutcome {
+    Selected { path: str }
+    Cancelled
+    Failed { error: AppServicesError }
+}
+
+pub struct ProvenanceInspection {
+    pub path: str
+    pub summary: ProvenanceSummary
+    pub interactive_summary: InteractiveProvenanceSummary
+}
+
+priv fn app_services_has_control(text: str) -> bool {
+    for code in text.chars() {
+        if code < 32u32 || code == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn app_services_validate_path(path: str) -> () fails { AppServicesError } {
+    if path.len() == 0u64 {
+        fail AppServicesError.PathInvalid {
+            input: path.clone()
+            defect: RecordingPathDefect.Invalid { source: PathDefect.Empty }
+        }
+    }
+    if path.len() > APP_SERVICES_MAX_PATH_BYTES {
+        fail AppServicesError.PathInvalid {
+            input: path.clone()
+            defect: RecordingPathDefect.Invalid { source: PathDefect.TooLong }
+        }
+    }
+    if app_services_has_control(path) {
+        fail AppServicesError.PathInvalid {
+            input: path.clone()
+            defect: RecordingPathDefect.Invalid { source: PathDefect.ControlCharacter }
+        }
+    }
+}
+
+pub fn resolve_user_path(path: str) -> str needs { std.sys.Env } fails { AppServicesError } {
+    app_services_validate_path(path)?
+    if path == "~" || path.starts_with("~/") {
+        let home = match std.sys.Env.var("HOME") {
+            .Some(value) => value,
+            .None => fail AppServicesError.PathInvalid {
+                input: path.clone()
+                defect: RecordingPathDefect.HomeUnavailable
+            },
+        }
+        if home.len() == 0u64 {
+            fail AppServicesError.PathInvalid {
+                input: path.clone()
+                defect: RecordingPathDefect.HomeUnavailable
+            }
+        }
+        if !std.path.is_abs(home) {
+            fail AppServicesError.PathInvalid {
+                input: path.clone()
+                defect: RecordingPathDefect.HomeNotAbsolute
+            }
+        }
+        if path == "~" {
+            return std.path.normalize(home)
+        }
+        let rest = try { path.strip_prefix("~")? } catch {
+            std.NotFound { .. } => ""
+        }
+        return std.path.normalize(std.text.concat(home, rest))
+    }
+    std.path.normalize(path)
+}
+
+pub fn default_settings_path() -> str needs { std.sys.Env } fails { AppServicesError } {
+    resolve_user_path(APP_SERVICES_SETTINGS_PATH_DEFAULT)?
+}
+
+pub fn default_recording_context_path() -> str needs { std.sys.Env } fails { AppServicesError } {
+    resolve_user_path(APP_SERVICES_RECORDING_CONTEXT_PATH_DEFAULT)?
+}
+
+pub fn default_recordings_directory() -> str needs { std.sys.Env } fails { AppServicesError } {
+    resolve_user_path(APP_SERVICES_RECORDINGS_DIRECTORY_DEFAULT)?
+}
+
+priv fn app_services_settings_load_error(feature_path: str, error: SettingsStoreError) -> AppServicesError {
+    match error {
+        SettingsStoreError.Read { kind, path } => {
+            let source = SettingsStoreError.Read { path: path.clone(), kind: kind }
+            if kind is std.sys.IoKind.Denied {
+                AppServicesError.SettingsPermissionDenied { path: feature_path.clone(), source: source.clone() }
+            } else {
+                AppServicesError.SettingsLoad { path: feature_path.clone(), source: source.clone() }
+            }
+        }
+        SettingsStoreError.Write { kind, path } => {
+            let source = SettingsStoreError.Write { path: path.clone(), kind: kind }
+            if kind is std.sys.IoKind.Denied {
+                AppServicesError.SettingsPermissionDenied { path: feature_path.clone(), source: source.clone() }
+            } else {
+                AppServicesError.SettingsLoad { path: feature_path.clone(), source: source.clone() }
+            }
+        }
+        SettingsStoreError.Validation { source } => {
+            AppServicesError.SettingsRejected { path: feature_path.clone(), source: source.clone() }
+        }
+        SettingsStoreError.Context { source } => {
+            AppServicesError.SettingsLoad {
+                path: feature_path.clone()
+                source: SettingsStoreError.Context { source: source.clone() }
+            }
+        }
+    }
+}
+
+priv fn app_services_settings_save_error(feature_path: str, error: SettingsStoreError) -> AppServicesError {
+    match error {
+        SettingsStoreError.Read { kind, path } => {
+            let source = SettingsStoreError.Read { path: path.clone(), kind: kind }
+            if kind is std.sys.IoKind.Denied {
+                AppServicesError.SettingsPermissionDenied { path: feature_path.clone(), source: source.clone() }
+            } else {
+                AppServicesError.SettingsSave { path: feature_path.clone(), source: source.clone() }
+            }
+        }
+        SettingsStoreError.Write { kind, path } => {
+            let source = SettingsStoreError.Write { path: path.clone(), kind: kind }
+            if kind is std.sys.IoKind.Denied {
+                AppServicesError.SettingsPermissionDenied { path: feature_path.clone(), source: source.clone() }
+            } else {
+                AppServicesError.SettingsSave { path: feature_path.clone(), source: source.clone() }
+            }
+        }
+        SettingsStoreError.Validation { source } => {
+            AppServicesError.SettingsRejected { path: feature_path.clone(), source: source.clone() }
+        }
+        SettingsStoreError.Context { source } => {
+            AppServicesError.SettingsSave {
+                path: feature_path.clone()
+                source: SettingsStoreError.Context { source: source.clone() }
+            }
+        }
+    }
+}
+
+priv fn app_services_context_load_error(feature_path: str, error: SettingsStoreError) -> AppServicesError {
+    match error {
+        SettingsStoreError.Read { kind, path } => {
+            let source = SettingsStoreError.Read { path: path.clone(), kind: kind }
+            if kind is std.sys.IoKind.Denied {
+                AppServicesError.RecordingContextPermissionDenied { path: feature_path.clone(), source: source.clone() }
+            } else {
+                AppServicesError.RecordingContextLoad { path: feature_path.clone(), source: source.clone() }
+            }
+        }
+        SettingsStoreError.Write { kind, path } => {
+            let source = SettingsStoreError.Write { path: path.clone(), kind: kind }
+            if kind is std.sys.IoKind.Denied {
+                AppServicesError.RecordingContextPermissionDenied { path: feature_path.clone(), source: source.clone() }
+            } else {
+                AppServicesError.RecordingContextLoad { path: feature_path.clone(), source: source.clone() }
+            }
+        }
+        SettingsStoreError.Validation { source } => {
+            AppServicesError.RecordingContextLoad {
+                path: feature_path.clone()
+                source: SettingsStoreError.Validation { source: source.clone() }
+            }
+        }
+        SettingsStoreError.Context { source } => {
+            AppServicesError.RecordingContextInvalid { path: feature_path.clone(), source: source.clone() }
+        }
+    }
+}
+
+priv fn app_services_context_save_error(feature_path: str, error: SettingsStoreError) -> AppServicesError {
+    match error {
+        SettingsStoreError.Read { kind, path } => {
+            let source = SettingsStoreError.Read { path: path.clone(), kind: kind }
+            if kind is std.sys.IoKind.Denied {
+                AppServicesError.RecordingContextPermissionDenied { path: feature_path.clone(), source: source.clone() }
+            } else {
+                AppServicesError.RecordingContextSave { path: feature_path.clone(), source: source.clone() }
+            }
+        }
+        SettingsStoreError.Write { kind, path } => {
+            let source = SettingsStoreError.Write { path: path.clone(), kind: kind }
+            if kind is std.sys.IoKind.Denied {
+                AppServicesError.RecordingContextPermissionDenied { path: feature_path.clone(), source: source.clone() }
+            } else {
+                AppServicesError.RecordingContextSave { path: feature_path.clone(), source: source.clone() }
+            }
+        }
+        SettingsStoreError.Validation { source } => {
+            AppServicesError.RecordingContextSave {
+                path: feature_path.clone()
+                source: SettingsStoreError.Validation { source: source.clone() }
+            }
+        }
+        SettingsStoreError.Context { source } => {
+            AppServicesError.RecordingContextInvalid { path: feature_path.clone(), source: source.clone() }
+        }
+    }
+}
+
+pub fn load_settings_file(path: str) -> SettingsLoadOutcome needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    let resolved = resolve_user_path(path)?
+    try {
+        load_settings(resolved.clone())?
+    } catch {
+        error => fail app_services_settings_load_error(resolved, error)
+    }
+}
+
+pub fn save_settings_file(path: str, settings: Settings) -> () needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    let resolved = resolve_user_path(path)?
+    try {
+        save_settings(resolved.clone(), settings)?
+    } catch {
+        error => fail app_services_settings_save_error(resolved, error)
+    }
+}
+
+pub fn load_recording_context_file(path: str) -> RecordingContextFileOutcome needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    let resolved = resolve_user_path(path)?
+    let loaded = try {
+        load_recording_context(resolved.clone())?
+    } catch {
+        error => fail app_services_context_load_error(resolved, error)
+    }
+    match loaded {
+        .None => RecordingContextFileOutcome.Missing { path: resolved },
+        .Some(context) => RecordingContextFileOutcome.Loaded { path: resolved, context: context },
+    }
+}
+
+pub fn save_recording_context_file(path: str, context: WireRecordingContext) -> () needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    let resolved = resolve_user_path(path)?
+    try {
+        save_recording_context(resolved.clone(), context)?
+    } catch {
+        error => fail app_services_context_save_error(resolved, error)
+    }
+}
+
+priv fn app_services_recording_io_error(feature_path: str, error: std.sys.IoError) -> AppServicesError {
+    match error {
+        std.sys.IoError { kind, path } => {
+            let actual_path = if path.len() > 0u64 { path.clone() } else { feature_path.clone() }
+            let source = std.sys.IoError { kind: kind, path: path.clone() }
+            if kind is std.sys.IoKind.NotFound {
+                AppServicesError.RecordingMissing { path: actual_path, source: source.clone() }
+            } else if kind is std.sys.IoKind.Denied {
+                AppServicesError.RecordingPermissionDenied { path: actual_path, source: source.clone() }
+            } else {
+                AppServicesError.RecordingRead { path: actual_path, source: source.clone() }
+            }
+        }
+    }
+}
+
+priv fn app_services_directory_io_error(feature_path: str, error: std.sys.IoError) -> AppServicesError {
+    match error {
+        std.sys.IoError { kind, path } => {
+            let actual_path = if path.len() > 0u64 { path.clone() } else { feature_path.clone() }
+            let source = std.sys.IoError { kind: kind, path: path.clone() }
+            if kind is std.sys.IoKind.NotFound {
+                AppServicesError.DirectoryMissing { path: actual_path, source: source.clone() }
+            } else if kind is std.sys.IoKind.Denied {
+                AppServicesError.DirectoryPermissionDenied { path: actual_path, source: source.clone() }
+            } else {
+                AppServicesError.DirectoryRead { path: actual_path, source: source.clone() }
+            }
+        }
+    }
+}
+
+priv fn app_services_has_mcap_extension(path: str) -> bool {
+    let extension: Option<str> = try {
+        .Some(std.path.extension(path)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match extension {
+        .Some(value) => std.text.lower(value) == APP_SERVICES_RECORDING_EXTENSION,
+        .None => false,
+    }
+}
+
+pub fn resolve_recording_path(input: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    let expanded = resolve_user_path(input)?
+    if !app_services_has_mcap_extension(expanded) {
+        fail AppServicesError.PathInvalid {
+            input: input.clone()
+            defect: RecordingPathDefect.NotMcap
+        }
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(expanded.clone())?
+    } catch {
+        error => fail app_services_recording_io_error(expanded, error)
+    }
+    let metadata = try {
+        std.sys.Fs.stat(resolved.clone())?
+    } catch {
+        error => fail app_services_recording_io_error(resolved, error)
+    }
+    if !(metadata.kind is std.sys.FileKind.File) {
+        fail AppServicesError.RecordingNotRegular { path: resolved, kind: metadata.kind }
+    }
+    resolved
+}
+
+pub fn recording_path_outcome(input: Option<str>) -> RecordingPathOutcome needs { std.sys.Env, std.sys.Fs } {
+    let raw = match input {
+        .Some(value) => value,
+        .None => return RecordingPathOutcome.Cancelled,
+    }
+    let resolved = try {
+        resolve_recording_path(raw)?
+    } catch {
+        error => return RecordingPathOutcome.Failed { error: error }
+    }
+    RecordingPathOutcome.Selected { path: resolved }
+}
+
+pub fn list_recording_directory(directory: str) -> RecordingDirectoryListing needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    list_recording_directory_limited(directory, APP_SERVICES_MAX_DIRECTORY_ENTRIES)?
+}
+
+pub fn list_default_recordings() -> RecordingDirectoryListing needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    list_recording_directory(APP_SERVICES_RECORDINGS_DIRECTORY_DEFAULT)?
+}
+
+pub fn list_recording_directory_limited(directory: str, limit: u64) -> RecordingDirectoryListing needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    let expanded = resolve_user_path(directory)?
+    let resolved = try {
+        std.sys.Fs.resolve(expanded.clone())?
+    } catch {
+        error => fail app_services_directory_io_error(expanded, error)
+    }
+    let metadata = try {
+        std.sys.Fs.stat(resolved.clone())?
+    } catch {
+        error => fail app_services_directory_io_error(resolved, error)
+    }
+    if !(metadata.kind is std.sys.FileKind.Dir) {
+        fail AppServicesError.DirectoryNotDirectory { path: resolved, kind: metadata.kind }
+    }
+    let entries = try {
+        std.sys.Fs.list(resolved.clone())?
+    } catch {
+        error => fail app_services_directory_io_error(resolved, error)
+    }
+    let bounded_limit = if limit > APP_SERVICES_MAX_DIRECTORY_ENTRIES {
+        APP_SERVICES_MAX_DIRECTORY_ENTRIES
+    } else {
+        limit
+    }
+    let candidates: Vec<RecordingFileEntry> = []
+    let skipped_unreadable = 0u64
+    for entry in entries {
+        let name = entry.name.clone()
+        if !app_services_has_mcap_extension(name) {
+            continue
+        }
+        let entry_path = std.path.join(resolved.clone(), name.clone())
+        let metadata_option: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(entry_path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match metadata_option {
+            .Some(entry_metadata) => {
+                if entry_metadata.kind is std.sys.FileKind.File {
+                    candidates.push(RecordingFileEntry {
+                        name: name.clone()
+                        path: entry_path
+                        size_bytes: entry_metadata.len
+                    })
+                }
+            }
+            .None => skipped_unreadable += 1u64,
+        }
+    }
+    candidates.sort_by(|left: RecordingFileEntry, right: RecordingFileEntry| -> std.Ordering {
+        std.text.cmp(left.name, right.name)
+    })
+    let truncated = candidates.len() > bounded_limit
+    if truncated {
+        candidates.truncate(bounded_limit)
+    }
+    RecordingDirectoryListing {
+        directory: resolved
+        entries: candidates
+        truncated: truncated
+        skipped_unreadable: skipped_unreadable
+    }
+}
+
+priv fn app_services_hex_nibble(code: u32) -> Option<u8> {
+    if code >= 48u32 && code <= 57u32 {
+        .Some((code - 48u32).to_u8())
+    } else if code >= 97u32 && code <= 102u32 {
+        .Some((code - 97u32 + 10u32).to_u8())
+    } else if code >= 65u32 && code <= 70u32 {
+        .Some((code - 65u32 + 10u32).to_u8())
+    } else {
+        .None
+    }
+}
+
+priv fn app_services_hex_decode(value: str) -> Vec<u8> fails { RecordingMetadataDefect } {
+    let out: Vec<u8> = []
+    let high: Option<u8> = .None
+    for code in value.chars() {
+        let nibble = match app_services_hex_nibble(code) {
+            .Some(value) => value,
+            .None => fail RecordingMetadataDefect.InvalidContextHex,
+        }
+        match high {
+            .None => high = .Some(nibble),
+            .Some(top) => {
+                let byte = (top.to_u32() * 16u32 + nibble.to_u32()).to_u8()
+                out.push(byte)
+                high = .None
+            }
+        }
+    }
+    match high {
+        .Some(_) => fail RecordingMetadataDefect.InvalidContextHex,
+        .None => out,
+    }
+}
+
+priv fn app_services_metadata_string(mut reader: std.bytes.Reader) -> str fails { AppServicesMetadataFailure } {
+    let length = match reader.u32_le() {
+        .Some(value) => value.to_u64(),
+        .None => fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Truncated },
+    }
+    if length > reader.remaining() {
+        fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Bounds }
+    }
+    let raw: [u8] = match reader.take(length) {
+        .Some(value) => value,
+        .None => fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Bounds },
+    }
+    try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.InvalidUtf8 }
+    }
+}
+
+priv fn app_services_metadata_context_hex(payload: [u8]) -> Option<str> fails { AppServicesMetadataFailure } {
+    let reader = std.bytes.Reader.new(payload)
+    let name = app_services_metadata_string(mut reader)?
+    let map_length = match reader.u32_le() {
+        .Some(value) => value.to_u64(),
+        .None => fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Truncated },
+    }
+    if map_length > reader.remaining() {
+        fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Bounds }
+    }
+    let map_raw: [u8] = match reader.take(map_length) {
+        .Some(value) => value,
+        .None => fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Bounds },
+    }
+    let map_reader = std.bytes.Reader.new(map_raw)
+    let found: Option<str> = .None
+    while !map_reader.is_empty() {
+        let key = app_services_metadata_string(mut map_reader)?
+        let value = app_services_metadata_string(mut map_reader)?
+        if name == APP_SERVICES_RECORDING_CONTEXT_METADATA_NAME && key == APP_SERVICES_RECORDING_CONTEXT_METADATA_KEY {
+            found = .Some(value)
+        }
+    }
+    if name == APP_SERVICES_RECORDING_CONTEXT_METADATA_NAME {
+        match found {
+            .Some(value) => .Some(value),
+            .None => fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.MissingContextValue },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn app_services_read_context_metadata(bytes: [u8]) -> Option<WireRecordingContext> fails { AppServicesMetadataFailure } {
+    let reader = std.bytes.Reader.new(bytes)
+    match reader.seek(8u64) {
+        .Some(_) => ()
+        .None => fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Truncated }
+    }
+    let context: Option<WireRecordingContext> = .None
+    while !reader.is_empty() {
+        let opcode = match reader.u8() {
+            .Some(value) => value,
+            .None => fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Truncated },
+        }
+        let length = match reader.u64_le() {
+            .Some(value) => value,
+            .None => fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Truncated },
+        }
+        if length > reader.remaining() {
+            fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Bounds }
+        }
+        let payload: [u8] = match reader.take(length) {
+            .Some(value) => value,
+            .None => fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.Bounds },
+        }
+        if opcode == 15u8 {
+            break
+        }
+        if opcode == 12u8 {
+            let context_hex = app_services_metadata_context_hex(payload)?
+            match context_hex {
+                .Some(value) => {
+                    if context.is_some() {
+                        fail AppServicesMetadataFailure.Defect { defect: RecordingMetadataDefect.DuplicateContext }
+                    }
+                    let decoded = try {
+                        app_services_hex_decode(value)?
+                    } catch {
+                        defect => fail AppServicesMetadataFailure.Defect { defect: defect }
+                    }
+                    let parsed = try {
+                        decode_recording_context_bytes(decoded.view_of())?
+                    } catch {
+                        source => fail AppServicesMetadataFailure.Context { source: source.clone() }
+                    }
+                    context = .Some(parsed)
+                }
+                .None => ()
+            }
+        }
+    }
+    context
+}
+
+priv fn app_services_recording_context_from_wire(context: WireRecordingContext) -> RecordingContext {
+    let intent: RecordingIntent = match context.intent {
+        WireRecordingIntent.Bench => RecordingIntent.Bench,
+        WireRecordingIntent.ResearchDeclared => RecordingIntent.ResearchDeclared,
+    }
+    let loading: RecordingLoadingMode = match context.loading_mode {
+        LoadingMode.Unknown => RecordingLoadingMode.Unknown,
+        LoadingMode.NotApplicable => RecordingLoadingMode.NotApplicable,
+        LoadingMode.NoContact => RecordingLoadingMode.NoContact,
+        LoadingMode.Pressure => RecordingLoadingMode.Pressure,
+        LoadingMode.Shear => RecordingLoadingMode.Shear,
+        LoadingMode.Combined => RecordingLoadingMode.Combined,
+    }
+    let calibration: RecordingCalibrationStatus = match context.calibration_status {
+        CalibrationStatus.Unknown => RecordingCalibrationStatus.Unknown,
+        CalibrationStatus.NotApplicable => RecordingCalibrationStatus.NotApplicable,
+        CalibrationStatus.Uncalibrated => RecordingCalibrationStatus.Uncalibrated,
+        CalibrationStatus.OperatorDeclaredCalibrated => RecordingCalibrationStatus.OperatorDeclaredCalibrated,
+    }
+    let notes: RecordingContextText = match context.notes {
+        ContextText.Unknown => RecordingContextText.Unknown,
+        ContextText.NotApplicable => RecordingContextText.NotApplicable,
+        ContextText.Known(text) => RecordingContextText.Known(text.clone()),
+    }
+    RecordingContext {
+        intent: intent
+        loading: loading
+        calibration: calibration
+        notes: notes
+    }
+}
+
+pub fn inspect_recording_provenance(path: str) -> ProvenanceInspection needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    let expanded = resolve_user_path(path)?
+    let resolved = try {
+        std.sys.Fs.resolve(expanded.clone())?
+    } catch {
+        error => fail app_services_recording_io_error(expanded, error)
+    }
+    let metadata = try {
+        std.sys.Fs.stat(resolved.clone())?
+    } catch {
+        error => fail app_services_recording_io_error(resolved, error)
+    }
+    if !(metadata.kind is std.sys.FileKind.File) {
+        fail AppServicesError.RecordingNotRegular { path: resolved, kind: metadata.kind }
+    }
+    if metadata.len > APP_SERVICES_MAX_RECORDING_SCAN_BYTES {
+        fail AppServicesError.RecordingTooLarge {
+            path: resolved
+            bytes: metadata.len
+            limit: APP_SERVICES_MAX_RECORDING_SCAN_BYTES
+        }
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(resolved.clone(), APP_SERVICES_MAX_RECORDING_SCAN_BYTES)?
+    } catch {
+        error => fail app_services_recording_io_error(resolved, error)
+    }
+    let scan = try {
+        scan_mcap(bytes.view_of())?
+    } catch {
+        error => fail AppServicesError.RecordingMalformed { path: resolved, source: error }
+    }
+    let context: Option<WireRecordingContext> = try {
+        app_services_read_context_metadata(bytes.view_of())?
+    } catch {
+        error => match error {
+            AppServicesMetadataFailure.Defect { defect } => fail AppServicesError.RecordingMetadataInvalid {
+                path: resolved
+                defect: defect
+            },
+            AppServicesMetadataFailure.Context { source } => fail AppServicesError.RecordingContextInvalid {
+                path: resolved
+                source: source.clone()
+            },
+        }
+    }
+    let event_count = scan.declared_event_count
+    let trigger_count = scan.declared_trigger_count
+    let interactive_summary = interactive_provenance_summary_from_scan(resolved.clone(), scan)
+    let summary = ProvenanceSummary.unknown()
+    summary.path = ProvenanceTextValue.known(resolved.clone())
+    summary.format = ProvenanceTextValue.known("MCAP")
+    match context.clone() {
+        .Some(recorded) => {
+            summary.context = ProvenanceContextEvidence.Recorded(recorded.clone())
+            interactive_summary.context = app_services_recording_context_from_wire(recorded)
+        }
+        .None => summary.context = ProvenanceContextEvidence.Missing
+    }
+    summary.event_count = match event_count {
+        .Some(count) => ProvenanceCountValue.known(count),
+        .None => ProvenanceCountValue.unknown(),
+    }
+    summary.trigger_count = match trigger_count {
+        .Some(count) => ProvenanceCountValue.known(count),
+        .None => ProvenanceCountValue.unknown(),
+    }
+    try {
+        summary.validate()?
+    } catch {
+        error => fail AppServicesError.ProvenanceSummaryInvalid { path: resolved, source: error }
+    }
+    ProvenanceInspection {
+        path: resolved
+        summary: summary
+        interactive_summary: interactive_summary
+    }
+}
+
+pub fn clipboard_copy(_text: str) -> ClipboardOutcome {
+    ClipboardOutcome.Unavailable { reason: ClipboardUnavailableReason.NativeClipboardUnavailable }
+}
+
+pub fn clipboard_store_text(path: str, text: str) -> ClipboardOutcome needs { std.sys.Env, std.sys.Fs } fails { AppServicesError } {
+    let resolved = resolve_user_path(path)?
+    try {
+        std.sys.Fs.write_atomic(resolved.clone(), std.bytes.of_str(text))?
+    } catch {
+        error => fail AppServicesError.ClipboardWrite { path: resolved, source: error }
+    }
+    ClipboardOutcome.StoredAtPath { path: resolved, bytes: text.len() }
+}

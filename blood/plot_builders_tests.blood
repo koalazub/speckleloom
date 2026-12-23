@@ -1,0 +1,610 @@
+namespace prophesee_capture
+
+priv fn plot_test_mapping_unavailable() -> NeedleReplayMapping {
+    NeedleReplayMapping {
+        provenance: NeedleReplayProvenance.Unavailable
+        time_base: NeedleTimeBase.Unavailable
+        has_lvdt_channel: false
+        has_piezo_channel: false
+        lvdt_sample_count: 0u64
+        piezo_sample_count: 0u64
+        retained_samples: 0u64
+        dropped_samples: 0u64
+        trace: Vec.new<NeedleTraceSample>()
+        baseline_raw: Option<f64>.None
+        peak_to_peak_raw: Option<f64>.None
+        relative_amplitude_raw: Option<f64>.None
+        dominant_period_us: Option<f64>.None
+        dominant_frequency_hz: Option<f64>.None
+        raw_voltage_min_v: Option<f64>.None
+        raw_voltage_max_v: Option<f64>.None
+        raw_voltage_peak_to_peak_v: Option<f64>.None
+        center_mm: Option<f64>.None
+        amplitude_mm: Option<f64>.None
+        peak_to_peak_mm: Option<f64>.None
+        envelope: StrokeEnvelope.empty()
+        proximity: LimitProximity.Unknown
+    }
+}
+
+priv fn plot_test_mapping_estimate() -> NeedleReplayMapping {
+    NeedleReplayMapping {
+        provenance: NeedleReplayProvenance.AppliedWaveformEstimateOnly
+        time_base: NeedleTimeBase.Unavailable
+        has_lvdt_channel: false
+        has_piezo_channel: false
+        lvdt_sample_count: 0u64
+        piezo_sample_count: 0u64
+        retained_samples: 0u64
+        dropped_samples: 0u64
+        trace: Vec.new<NeedleTraceSample>()
+        baseline_raw: Option<f64>.None
+        peak_to_peak_raw: Option<f64>.None
+        relative_amplitude_raw: Option<f64>.None
+        dominant_period_us: Option<f64>.None
+        dominant_frequency_hz: Option<f64>.None
+        raw_voltage_min_v: Option<f64>.None
+        raw_voltage_max_v: Option<f64>.None
+        raw_voltage_peak_to_peak_v: Option<f64>.None
+        center_mm: Option<f64>.Some(0.0)
+        amplitude_mm: Option<f64>.Some(1.6)
+        peak_to_peak_mm: Option<f64>.Some(3.2)
+        envelope: StrokeEnvelope.empty()
+        proximity: LimitProximity.Unknown
+    }
+}
+
+priv fn plot_test_mapping_calibrated() -> NeedleReplayMapping {
+    let trace: Vec<NeedleTraceSample> = []
+    trace.push(NeedleTraceSample {
+        timestamp_us: 10_000u64
+        source: NeedleMotionSource.ReplayMeasuredLvdt
+        value: NeedleSampleValue.MeasuredMillimeters { position_mm: 0.0 }
+        freshness: ReadingFreshness.Archived
+    })
+    trace.push(NeedleTraceSample {
+        timestamp_us: 11_000u64
+        source: NeedleMotionSource.ReplayMeasuredLvdt
+        value: NeedleSampleValue.MeasuredMillimeters { position_mm: 0.5 }
+        freshness: ReadingFreshness.Archived
+    })
+    trace.push(NeedleTraceSample {
+        timestamp_us: 12_500u64
+        source: NeedleMotionSource.ReplayMeasuredLvdt
+        value: NeedleSampleValue.MeasuredMillimeters { position_mm: 1.0 }
+        freshness: ReadingFreshness.Archived
+    })
+    let envelope = StrokeEnvelope.empty()
+    StrokeEnvelope.observe(mut envelope, 0.5, Option<f64>.Some(1.0))
+    NeedleReplayMapping {
+        provenance: NeedleReplayProvenance.MeasuredLvdtCalibrated
+        time_base: NeedleTimeBase.HostMonotonicUs
+        has_lvdt_channel: true
+        has_piezo_channel: false
+        lvdt_sample_count: 3u64
+        piezo_sample_count: 0u64
+        retained_samples: 3u64
+        dropped_samples: 0u64
+        trace: trace
+        baseline_raw: Option<f64>.None
+        peak_to_peak_raw: Option<f64>.None
+        relative_amplitude_raw: Option<f64>.None
+        dominant_period_us: Option<f64>.None
+        dominant_frequency_hz: Option<f64>.None
+        raw_voltage_min_v: Option<f64>.Some(0.0)
+        raw_voltage_max_v: Option<f64>.Some(1.0)
+        raw_voltage_peak_to_peak_v: Option<f64>.Some(1.0)
+        center_mm: Option<f64>.Some(0.5)
+        amplitude_mm: Option<f64>.Some(0.5)
+        peak_to_peak_mm: Option<f64>.Some(1.0)
+        envelope: envelope
+        proximity: LimitProximity.Safe
+    }
+}
+
+priv fn plot_test_mapping_uncalibrated() -> NeedleReplayMapping {
+    let trace: Vec<NeedleTraceSample> = []
+    trace.push(NeedleTraceSample {
+        timestamp_us: 20_000u64
+        source: NeedleMotionSource.ReplayMeasuredLvdt
+        value: NeedleSampleValue.LvdtVoltage { voltage_v: 0.25 }
+        freshness: ReadingFreshness.Archived
+    })
+    trace.push(NeedleTraceSample {
+        timestamp_us: 21_000u64
+        source: NeedleMotionSource.ReplayMeasuredLvdt
+        value: NeedleSampleValue.LvdtVoltage { voltage_v: 0.5 }
+        freshness: ReadingFreshness.Archived
+    })
+    trace.push(NeedleTraceSample {
+        timestamp_us: 22_000u64
+        source: NeedleMotionSource.ReplayMeasuredLvdt
+        value: NeedleSampleValue.LvdtVoltage { voltage_v: -0.25 }
+        freshness: ReadingFreshness.Archived
+    })
+    NeedleReplayMapping {
+        provenance: NeedleReplayProvenance.MeasuredLvdtUncalibrated
+        time_base: NeedleTimeBase.HostMonotonicUs
+        has_lvdt_channel: true
+        has_piezo_channel: false
+        lvdt_sample_count: 3u64
+        piezo_sample_count: 0u64
+        retained_samples: 3u64
+        dropped_samples: 0u64
+        trace: trace
+        baseline_raw: Option<f64>.None
+        peak_to_peak_raw: Option<f64>.None
+        relative_amplitude_raw: Option<f64>.None
+        dominant_period_us: Option<f64>.None
+        dominant_frequency_hz: Option<f64>.None
+        raw_voltage_min_v: Option<f64>.Some(-0.25)
+        raw_voltage_max_v: Option<f64>.Some(0.5)
+        raw_voltage_peak_to_peak_v: Option<f64>.Some(0.75)
+        center_mm: Option<f64>.None
+        amplitude_mm: Option<f64>.None
+        peak_to_peak_mm: Option<f64>.None
+        envelope: StrokeEnvelope.empty()
+        proximity: LimitProximity.Unknown
+    }
+}
+
+priv fn plot_test_mapping_piezo(frequency_hz: Option<f64>) -> NeedleReplayMapping {
+    let trace: Vec<NeedleTraceSample> = []
+    trace.push(NeedleTraceSample {
+        timestamp_us: 1_000u64
+        source: NeedleMotionSource.RelativePiezoApproximation
+        value: NeedleSampleValue.RelativePiezo { normalized: 0.0, counts: 1_000.0 }
+        freshness: ReadingFreshness.Archived
+    })
+    trace.push(NeedleTraceSample {
+        timestamp_us: 2_000u64
+        source: NeedleMotionSource.RelativePiezoApproximation
+        value: NeedleSampleValue.RelativePiezo { normalized: 1.0, counts: 1_100.0 }
+        freshness: ReadingFreshness.Archived
+    })
+    trace.push(NeedleTraceSample {
+        timestamp_us: 3_000u64
+        source: NeedleMotionSource.RelativePiezoApproximation
+        value: NeedleSampleValue.RelativePiezo { normalized: -1.0, counts: 900.0 }
+        freshness: ReadingFreshness.Archived
+    })
+    NeedleReplayMapping {
+        provenance: NeedleReplayProvenance.RelativePiezoApproximation
+        time_base: NeedleTimeBase.SensorDeviceUs
+        has_lvdt_channel: false
+        has_piezo_channel: true
+        lvdt_sample_count: 0u64
+        piezo_sample_count: 3u64
+        retained_samples: 3u64
+        dropped_samples: 0u64
+        trace: trace
+        baseline_raw: Option<f64>.Some(1_000.0)
+        peak_to_peak_raw: Option<f64>.Some(200.0)
+        relative_amplitude_raw: Option<f64>.Some(100.0)
+        dominant_period_us: Option<f64>.Some(8_000.0)
+        dominant_frequency_hz: frequency_hz
+        raw_voltage_min_v: Option<f64>.None
+        raw_voltage_max_v: Option<f64>.None
+        raw_voltage_peak_to_peak_v: Option<f64>.None
+        center_mm: Option<f64>.None
+        amplitude_mm: Option<f64>.None
+        peak_to_peak_mm: Option<f64>.None
+        envelope: StrokeEnvelope.empty()
+        proximity: LimitProximity.Unknown
+    }
+}
+
+priv fn plot_test_has_legend(model: PlotModel, needle: str) -> bool {
+    for legend in model.legends {
+        if legend.label.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plot_test_decl_text(v: ui.View<u64>) -> str {
+    let out: str = ""
+    let decl = v.decl
+    let bytes = decl.bytes.view_of()
+    let node_count = decl.len()
+    let node_index = 0u64
+    while node_index < node_count {
+        let at = decl.text_at[node_index].to_u64()
+        let len = decl.text_len[node_index].to_u64()
+        if len > 0u64 && at + len <= bytes.len() {
+            out.push(std.text.from_utf8_slice(bytes[at..at + len]) ?? "")
+            out.push("|")
+        }
+        node_index += 1u64
+    }
+    for mark in decl.paint_texts {
+        let at = mark.byte_off.to_u64()
+        let len = mark.byte_len.to_u64()
+        if len > 0u64 && at + len <= bytes.len() {
+            out.push(std.text.from_utf8_slice(bytes[at..at + len]) ?? "")
+            out.push("|")
+        }
+    }
+    out
+}
+
+priv fn plot_test_render_view(model: PlotModel, theme: ui.Theme) -> ui.View<u64> {
+    let view = ui.View.new<u64>(256u64, 480.0, 360.0)
+    view.begin()
+    draw_plot_model(mut view, "plot-render", model, theme, 14.0)
+    view.finish_build()
+    view
+}
+
+test "plot builders emit measured calibrated displacement only when LVDT mm exist" {
+    let calibrated = needle_displacement_plot(plot_test_mapping_calibrated())
+    calibrated.validate()?
+    assert calibrated.kind is PlotKind.NeedleDisplacement
+    assert calibrated.state is PlotState.Ready
+    assert calibrated.provenance is PlotProvenance.Replay
+    assert calibrated.x_axis.unit is PlotUnit.Millisecond
+    assert calibrated.y_axis.unit is PlotUnit.Millimeter
+    assert calibrated.series.len() == 1u64
+    assert PlotModel.total_samples(calibrated) == 3u64
+    let .Some(series) = calibrated.series.get_view(0u64) else { assert false; return }
+    assert series.label.contains("Measured") && series.label.contains("LVDT")
+    assert series.raw_sample_count == 3u64
+    match series.samples.get_view(0u64) {
+        .Some(first) => assert first.x == 10.0 && first.y == 0.0,
+        .None => assert false
+    }
+    match series.samples.get_view(2u64) {
+        .Some(last) => assert last.x == 12.5 && last.y == 1.0,
+        .None => assert false
+    }
+    assert calibrated.markers.len() == 2u64
+    assert plot_test_has_legend(calibrated, "Measured LVDT (mm)")
+    assert plot_test_has_legend(calibrated, "Peak extension")
+
+    let uncalibrated = needle_displacement_plot(plot_test_mapping_uncalibrated())
+    uncalibrated.validate()?
+    assert uncalibrated.state is PlotState.Unavailable
+    assert uncalibrated.provenance is PlotProvenance.Replay
+    assert uncalibrated.y_axis.unit is PlotUnit.Millimeter
+    assert uncalibrated.series.len() == 0u64
+    assert PlotModel.total_samples(uncalibrated) == 0u64
+    assert plot_test_has_legend(uncalibrated, "No calibrated LVDT millimetres")
+
+    let piezo = needle_displacement_plot(plot_test_mapping_piezo(Option<f64>.Some(125.0)))
+    piezo.validate()?
+    assert piezo.state is PlotState.Unavailable
+    assert piezo.series.len() == 0u64
+    assert PlotModel.total_samples(piezo) == 0u64
+
+    let estimate = needle_displacement_plot(plot_test_mapping_estimate())
+    estimate.validate()?
+    assert estimate.state is PlotState.Unknown
+    assert estimate.series.len() == 0u64
+    assert PlotModel.total_samples(estimate) == 0u64
+
+    let missing = needle_displacement_plot(plot_test_mapping_unavailable())
+    missing.validate()?
+    assert missing.state is PlotState.Unavailable
+    assert missing.series.len() == 0u64
+    assert PlotModel.total_samples(missing) == 0u64
+}
+
+test "plot builders keep LVDT voltage in volts and never convert relative piezo" {
+    let voltage = needle_lvdt_voltage_plot(plot_test_mapping_uncalibrated())
+    voltage.validate()?
+    assert voltage.kind is PlotKind.NeedleLvdtVoltage
+    assert voltage.state is PlotState.Ready
+    assert voltage.provenance is PlotProvenance.Replay
+    assert voltage.y_axis.unit is PlotUnit.Volt
+    assert voltage.x_axis.unit is PlotUnit.Millisecond
+    assert voltage.series.len() == 1u64
+    assert !voltage.title.contains("mm")
+    for legend in voltage.legends {
+        assert !legend.label.contains("mm")
+    }
+    let .Some(series) = voltage.series.get_view(0u64) else { assert false; return }
+    match series.samples.get_view(0u64) {
+        .Some(first) => assert first.x == 20.0 && first.y == 0.25,
+        .None => assert false
+    }
+    match series.samples.get_view(2u64) {
+        .Some(last) => assert last.x == 22.0 && last.y == -0.25,
+        .None => assert false
+    }
+
+    let piezo = needle_lvdt_voltage_plot(plot_test_mapping_piezo(Option<f64>.Some(125.0)))
+    piezo.validate()?
+    assert piezo.state is PlotState.Unavailable
+    assert piezo.y_axis.unit is PlotUnit.Volt
+    assert piezo.series.len() == 0u64
+    assert PlotModel.total_samples(piezo) == 0u64
+
+    let calibrated = needle_lvdt_voltage_plot(plot_test_mapping_calibrated())
+    calibrated.validate()?
+    assert calibrated.state is PlotState.Unavailable
+    assert calibrated.y_axis.unit is PlotUnit.Volt
+    assert calibrated.series.len() == 0u64
+    assert PlotModel.total_samples(calibrated) == 0u64
+    assert plot_test_has_legend(calibrated, "Raw voltage not retained")
+}
+
+test "plot builders label piezo relative counts with frequency and no millimetres" {
+    let model = piezo_contact_plot(plot_test_mapping_piezo(Option<f64>.Some(125.0)))
+    model.validate()?
+    assert model.kind is PlotKind.PiezoContact
+    assert model.state is PlotState.Ready
+    assert model.provenance is PlotProvenance.Replay
+    assert model.y_axis.unit is PlotUnit.Count
+    assert model.title.contains("relative approximation")
+    assert !std.text.lower(model.title).contains("mm")
+    assert model.y_axis.title().contains("Relative")
+    assert !std.text.lower(model.y_axis.title()).contains("mm")
+    assert model.series.len() == 1u64
+    assert plot_test_has_legend(model, "Relative piezo counts (approx.)")
+    assert plot_test_has_legend(model, "Relative piezo approximation")
+    assert plot_test_has_legend(model, "125.0 Hz")
+    for legend in model.legends {
+        assert !std.text.lower(legend.label).contains("mm")
+    }
+    let .Some(series) = model.series.get_view(0u64) else { assert false; return }
+    match series.samples.get_view(0u64) {
+        .Some(first) => assert first.x == 1.0 && first.y == 1_000.0,
+        .None => assert false
+    }
+    match series.samples.get_view(1u64) {
+        .Some(second) => assert second.x == 2.0 && second.y == 1_100.0,
+        .None => assert false
+    }
+    match series.samples.get_view(2u64) {
+        .Some(third) => assert third.x == 3.0 && third.y == 900.0,
+        .None => assert false
+    }
+
+    let no_frequency = piezo_contact_plot(plot_test_mapping_piezo(Option<f64>.None))
+    no_frequency.validate()?
+    assert no_frequency.state is PlotState.Ready
+    let has_frequency_legend = false
+    for legend in no_frequency.legends {
+        if legend.label.contains("Hz") {
+            has_frequency_legend = true
+        }
+    }
+    assert !has_frequency_legend
+
+    let lvdt = piezo_contact_plot(plot_test_mapping_uncalibrated())
+    lvdt.validate()?
+    assert lvdt.state is PlotState.Unavailable
+    assert lvdt.y_axis.unit is PlotUnit.Count
+    assert lvdt.series.len() == 0u64
+    assert PlotModel.total_samples(lvdt) == 0u64
+}
+
+test "plot builders label drive waveform as estimate and bound samples" {
+    let waveform = AppliedWaveform.new(WaveformFunction.Sine, 2.0, 1.0, 0.5, 0.0)
+    let limits = NeedleSoftLimits { min_mm: -2.0, max_mm: 2.0 }
+    let model = needle_drive_waveform_plot(waveform, limits)
+    model.validate()?
+    assert model.kind is PlotKind.NeedleDriveWaveform
+    assert model.state is PlotState.Ready
+    assert model.provenance is PlotProvenance.Synthetic
+    assert model.x_axis.unit is PlotUnit.Millisecond
+    assert model.y_axis.unit is PlotUnit.Volt
+    assert std.text.lower(model.title).contains("estimate")
+    assert model.x_axis.range.min == 0.0 && model.x_axis.range.max == 1000.0
+    assert model.series.len() == 1u64
+    assert plot_test_has_legend(model, "Drive waveform estimate")
+    assert plot_test_has_legend(model, "Estimate - not measured displacement")
+    assert plot_test_has_legend(model, "Est. travel")
+    let .Some(series) = model.series.get_view(0u64) else { assert false; return }
+    assert series.samples.len() == PLOT_DRIVE_WAVEFORM_SAMPLES
+    assert PlotModel.total_samples(model) <= PLOT_MAX_SAMPLES
+    match series.samples.get_view(0u64) {
+        .Some(first) => assert first.x == 0.0 && std.f64.abs(first.y - 0.5) < 1e-9,
+        .None => assert false
+    }
+    match series.samples.get_view(PLOT_DRIVE_WAVEFORM_SAMPLES - 1u64) {
+        .Some(last) => assert last.x == 1000.0 && std.f64.abs(last.y - 0.5) < 1e-9,
+        .None => assert false
+    }
+    for sample in series.samples {
+        assert std.f64.is_finite(sample.x) && std.f64.is_finite(sample.y)
+    }
+
+    let invalid_limits = NeedleSoftLimits { min_mm: 1.0, max_mm: 2.0 }
+    let no_travel = needle_drive_waveform_plot(waveform, invalid_limits)
+    no_travel.validate()?
+    assert no_travel.state is PlotState.Ready
+    assert no_travel.y_axis.unit is PlotUnit.Volt
+    assert !plot_test_has_legend(no_travel, "Est. travel")
+}
+
+test "plot builders preserve activity bin provenance bounds and downsample limits" {
+    let bins: Vec<PlotActivityBin> = []
+    bins.push(PlotActivityBin { start_us: 0u64, count: 2u64 })
+    bins.push(PlotActivityBin { start_us: 1_000u64, count: 5u64 })
+    bins.push(PlotActivityBin { start_us: 2_500u64, count: 1u64 })
+    let series = PlotActivitySeries { bins: bins, provenance: PlotProvenance.Live }
+    assert series.bin_count() == 3u64
+    assert series.total_count() == 8u64
+    assert series.is_ordered()
+    let model = activity_timeline_plot(series)
+    model.validate()?
+    assert model.kind is PlotKind.ActivityTimeline
+    assert model.state is PlotState.Ready
+    assert model.provenance is PlotProvenance.Live
+    assert model.x_axis.unit is PlotUnit.Millisecond
+    assert model.y_axis.unit is PlotUnit.Count
+    assert model.title.contains("Activity")
+    assert plot_test_has_legend(model, "Events per bin")
+    assert model.series.len() == 1u64
+    let .Some(plot_series) = model.series.get_view(0u64) else { assert false; return }
+    assert plot_series.raw_sample_count == 3u64
+    match plot_series.samples.get_view(0u64) {
+        .Some(first) => assert first.x == 0.0 && first.y == 2.0,
+        .None => assert false
+    }
+    match plot_series.samples.get_view(1u64) {
+        .Some(second) => assert second.x == 1.0 && second.y == 5.0,
+        .None => assert false
+    }
+    match plot_series.samples.get_view(2u64) {
+        .Some(third) => assert third.x == 2.5 && third.y == 1.0,
+        .None => assert false
+    }
+
+    let empty_bins: Vec<PlotActivityBin> = []
+    let empty = activity_timeline_plot(PlotActivitySeries { bins: empty_bins, provenance: PlotProvenance.Replay })
+    empty.validate()?
+    assert empty.state is PlotState.Empty
+    assert empty.provenance is PlotProvenance.Replay
+    assert empty.series.len() == 0u64
+    assert PlotModel.total_samples(empty) == 0u64
+
+    let disordered: Vec<PlotActivityBin> = []
+    disordered.push(PlotActivityBin { start_us: 2_000u64, count: 1u64 })
+    disordered.push(PlotActivityBin { start_us: 1_000u64, count: 3u64 })
+    let invalid = activity_timeline_plot(PlotActivitySeries { bins: disordered, provenance: PlotProvenance.Synthetic })
+    invalid.validate()?
+    assert invalid.state is PlotState.Unknown
+    assert invalid.provenance is PlotProvenance.Synthetic
+    assert invalid.series.len() == 0u64
+    assert PlotModel.total_samples(invalid) == 0u64
+
+    let many: Vec<PlotActivityBin> = []
+    let index = 0u64
+    while index < 700u64 {
+        let count: u64 = if index == 500u64 { 999u64 } else { index % 5u64 }
+        many.push(PlotActivityBin { start_us: index * 1_000u64, count: count })
+        index += 1u64
+    }
+    let big = activity_timeline_plot(PlotActivitySeries { bins: many, provenance: PlotProvenance.Replay })
+    big.validate()?
+    assert big.state is PlotState.Ready
+    assert big.provenance is PlotProvenance.Replay
+    assert PlotModel.total_samples(big) <= PLOT_MAX_SAMPLES
+    let .Some(big_series) = big.series.get_view(0u64) else { assert false; return }
+    assert big_series.raw_sample_count == 700u64
+    assert big_series.raw_sample_count > big_series.samples.len()
+    let has_peak = false
+    for sample in big_series.samples {
+        if sample.y == 999.0 {
+            has_peak = true
+        }
+    }
+    assert has_peak
+}
+
+test "plot model status lines report badges states and messages truthfully" {
+    let calibrated = plot_model_status_line(needle_displacement_plot(plot_test_mapping_calibrated()))
+    assert calibrated.contains("Needle displacement")
+    assert calibrated.contains("REPLAY")
+    assert calibrated.contains("Ready")
+
+    let empty_bins: Vec<PlotActivityBin> = []
+    let empty = plot_model_status_line(activity_timeline_plot(PlotActivitySeries { bins: empty_bins, provenance: PlotProvenance.Replay }))
+    assert empty.contains("EMPTY")
+    assert empty.contains("Empty: no samples")
+    assert empty.contains("REPLAY")
+
+    let unknown = plot_model_status_line(needle_displacement_plot(plot_test_mapping_estimate()))
+    assert unknown.contains("UNKNOWN")
+    assert unknown.contains("Unknown: not measured")
+
+    let unavailable = plot_model_status_line(needle_displacement_plot(plot_test_mapping_uncalibrated()))
+    assert unavailable.contains("UNAVAILABLE")
+    assert unavailable.contains("Unavailable")
+
+    let stale = PlotModel.for_kind(
+        PlotKind.NeedleDisplacement,
+        PlotState.Stale { age_ms: 450u64, stale_after_ms: 250u64 },
+        PlotProvenance.Live,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    let stale_line = plot_model_status_line(stale)
+    assert stale_line.contains("STALE")
+    assert stale_line.contains("Stale: 450 ms old")
+    assert plot_model_badge_summary(stale).contains("LIVE")
+    assert plot_model_axis_summary(stale).contains("Time (ms)")
+}
+
+test "plot renderer paints labels axes legends strokes and truthful state messages" {
+    let displacement = needle_displacement_plot(plot_test_mapping_calibrated())
+    let dark_view = plot_test_render_view(displacement, ui.Theme.dark())
+    let dark_text = plot_test_decl_text(dark_view)
+    assert dark_text.contains("Needle displacement")
+    assert dark_text.contains("REPLAY")
+    assert dark_text.contains("Ready")
+    assert dark_text.contains("Time (ms)")
+    assert dark_text.contains("Needle displacement (mm)")
+    assert dark_text.contains("Measured LVDT (mm)")
+    assert dark_text.contains("Peak extension")
+    assert dark_view.decl.canvases.len() >= 1u64
+    assert dark_view.decl.strokes.len() > 0u64
+    assert dark_view.decl.paints.len() > 0u64
+    assert dark_view.decl.paint_texts.len() > 0u64
+
+    let light_view = plot_test_render_view(displacement, ui.Theme.light())
+    let light_text = plot_test_decl_text(light_view)
+    assert light_text.contains("Needle displacement")
+    assert light_text.contains("Measured LVDT (mm)")
+    assert light_view.decl.strokes.len() > 0u64
+
+    let piezo = piezo_contact_plot(plot_test_mapping_piezo(Option<f64>.Some(125.0)))
+    let piezo_view = plot_test_render_view(piezo, ui.Theme.dark())
+    let piezo_text = plot_test_decl_text(piezo_view)
+    assert piezo_text.contains("Piezo contact (relative approximation)")
+    assert piezo_text.contains("Relative piezo counts")
+    assert piezo_text.contains("125.0 Hz")
+    assert piezo_text.contains("REPLAY")
+    assert piezo_view.decl.strokes.len() > 0u64
+    assert !std.text.lower(piezo_text).contains("mm")
+
+    let limits = NeedleSoftLimits { min_mm: -2.0, max_mm: 2.0 }
+    let drive = needle_drive_waveform_plot(AppliedWaveform.default(), limits)
+    let drive_view = plot_test_render_view(drive, ui.Theme.dark())
+    let drive_text = plot_test_decl_text(drive_view)
+    assert drive_text.contains("Drive waveform estimate")
+    assert drive_text.contains("SYNTHETIC")
+    assert drive_text.contains("Estimate - not measured displacement")
+    assert drive_view.decl.strokes.len() > 0u64
+
+    let empty_bins: Vec<PlotActivityBin> = []
+    let empty = activity_timeline_plot(PlotActivitySeries { bins: empty_bins, provenance: PlotProvenance.Replay })
+    let empty_view = plot_test_render_view(empty, ui.Theme.dark())
+    let empty_text = plot_test_decl_text(empty_view)
+    assert empty_text.contains("Activity timeline")
+    assert empty_text.contains("EMPTY")
+    assert empty_text.contains("Empty: no samples")
+    assert empty_view.decl.canvases.len() >= 1u64
+    assert empty_view.decl.strokes.len() == 0u64
+    assert empty_view.decl.paints.len() > 0u64
+
+    let unknown = needle_displacement_plot(plot_test_mapping_estimate())
+    let unknown_view = plot_test_render_view(unknown, ui.Theme.dark())
+    let unknown_text = plot_test_decl_text(unknown_view)
+    assert unknown_text.contains("UNKNOWN")
+    assert unknown_text.contains("Unknown: not measured")
+    assert unknown_view.decl.strokes.len() == 0u64
+
+    let unavailable = needle_lvdt_voltage_plot(plot_test_mapping_piezo(Option<f64>.Some(125.0)))
+    let unavailable_view = plot_test_render_view(unavailable, ui.Theme.dark())
+    let unavailable_text = plot_test_decl_text(unavailable_view)
+    assert unavailable_text.contains("UNAVAILABLE")
+    assert unavailable_text.contains("Unavailable")
+    assert unavailable_view.decl.strokes.len() == 0u64
+
+    let invalid = PlotModel.for_kind(
+        PlotKind.NeedleDisplacement,
+        PlotState.Ready,
+        PlotProvenance.Replay,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: -1.0, max: 1.0 },
+    )
+    let invalid_view = plot_test_render_view(invalid, ui.Theme.dark())
+    let invalid_text = plot_test_decl_text(invalid_view)
+    assert invalid_text.contains("Plot unavailable: invalid model")
+    assert invalid_view.decl.canvases.len() >= 1u64
+    assert invalid_view.decl.strokes.len() == 0u64
+}

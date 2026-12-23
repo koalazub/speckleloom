@@ -1,0 +1,1358 @@
+namespace prophesee_capture
+
+pub const REPLAY_SESSION_ACTIVITY_BIN_COUNT: u64 = 256u64
+pub const REPLAY_SESSION_DEFAULT_WINDOW_US: u64 = 10_000u64
+pub const REPLAY_SESSION_MIN_WINDOW_US: u64 = 1u64
+pub const REPLAY_SESSION_MAX_WINDOW_US: u64 = 9_000_000u64
+pub const REPLAY_SESSION_MAX_WINDOW_EVENTS: u64 = REPLAY_MAX_EVENTS_PER_BATCH
+pub const REPLAY_SESSION_MAX_WINDOW_TRIGGERS: u64 = REPLAY_MAX_TRIGGERS_PER_BATCH
+pub const REPLAY_SESSION_PREVIEW_BATCH_EVENTS: u64 = 65_536u64
+pub const REPLAY_SESSION_MAX_CACHED_EVENTS: u64 = 1_048_576u64
+pub const REPLAY_SESSION_MAX_CACHED_TRIGGERS: u64 = 1_048_576u64
+
+@derive(Copy, Eq)
+pub enum ReplaySessionState {
+    Unloaded
+    Loaded
+    Empty
+    Failed
+}
+
+pub fn ReplaySessionState.label(state: ReplaySessionState) -> str {
+    match state {
+        .Unloaded => "Unloaded"
+        .Loaded => "Loaded"
+        .Empty => "Empty"
+        .Failed => "Failed"
+    }
+}
+
+pub fn ReplaySessionState.is_loaded(state: ReplaySessionState) -> bool {
+    state is .Loaded
+}
+
+pub fn ReplaySessionState.is_empty(state: ReplaySessionState) -> bool {
+    state is .Empty
+}
+
+pub fn ReplaySessionState.is_failed(state: ReplaySessionState) -> bool {
+    state is .Failed
+}
+
+pub fn ReplaySessionState.is_unloaded(state: ReplaySessionState) -> bool {
+    state is .Unloaded
+}
+
+@derive(Copy, Eq)
+pub enum ReplaySessionCacheKind {
+    Events
+    Triggers
+}
+
+pub fn ReplaySessionCacheKind.label(kind: ReplaySessionCacheKind) -> str {
+    match kind {
+        .Events => "event"
+        .Triggers => "trigger"
+    }
+}
+
+pub enum ReplaySessionError {
+    Io { source: std.sys.IoError }
+    Mcap { source: McapError }
+    Chunk { ordinal: u64, source: McapError }
+    Payload { chunk_ordinal: u64, source: PayloadError }
+    Decode { chunk_ordinal: u64, stream: SensorKind, source: RecordingError }
+    Preview { source: PreviewError }
+    Needle { source: NeedleMotionError }
+    Arithmetic { operation: ReplayArithmetic }
+    NotLoaded
+    Empty
+    Failed
+    SeekOutOfRange { target_us: u64, first_us: u64, last_us: u64 }
+    InvalidWindow { window_us: u64, minimum_us: u64, maximum_us: u64 }
+    InvalidRange { start_us: u64, end_us_inclusive: u64 }
+    TimestampRegression { stream: SensorKind, chunk_ordinal: u64, previous_us: u64, first_us: u64 }
+    DeclaredEventMismatch { declared: u64, decoded: u64 }
+    DeclaredTriggerMismatch { declared: u64, decoded: u64 }
+    SummaryMessageCountMismatch { declared: u64, decoded: u64 }
+    ChunkOutOfRange { ordinal: u64 }
+    ChunkEntryMissing { ordinal: u64, index: u64 }
+    CacheLimitExceeded { kind: ReplaySessionCacheKind, count: u64, limit: u64 }
+}
+
+pub fn ReplaySessionError.message(error: ReplaySessionError) -> str {
+    match error {
+        .Io { source } => "replay session I/O failed at ${source.path}: ${source.kind.message()}"
+        .Mcap { source } => source.message()
+        .Chunk { ordinal, source } => "replay session MCAP chunk ${ordinal} failed: ${source.message()}"
+        .Payload { chunk_ordinal, source } => "replay session chunk ${chunk_ordinal} payload failed: ${source.message()}"
+        .Decode { chunk_ordinal, stream, source } => "replay session chunk ${chunk_ordinal} ${stream.label()} payload failed: ${replay_session_recording_error_message(source)}"
+        .Preview { source } => "replay session preview failed: ${replay_session_preview_error_message(source)}"
+        .Needle { source } => "replay session needle mapping failed: ${source.message()}"
+        .Arithmetic { operation } => "replay session ${operation.label()} failed"
+        .NotLoaded => "replay session is not loaded"
+        .Empty => "replay session has no sensor messages"
+        .Failed => "replay session failed to load"
+        .SeekOutOfRange { target_us, first_us, last_us } => "seek target ${target_us} is outside ${first_us}..=${last_us}"
+        .InvalidWindow { window_us, minimum_us, maximum_us } => "window ${window_us} us is outside ${minimum_us}..=${maximum_us} us"
+        .InvalidRange { start_us, end_us_inclusive } => "window range ${start_us}..=${end_us_inclusive} is invalid for this session"
+        .TimestampRegression { stream, chunk_ordinal, previous_us, first_us } => "chunk ${chunk_ordinal} ${stream.label()} timestamps regress from ${previous_us} to ${first_us}"
+        .DeclaredEventMismatch { declared, decoded } => "decoded event count ${decoded} disagrees with run_stats ${declared}"
+        .DeclaredTriggerMismatch { declared, decoded } => "decoded trigger count ${decoded} disagrees with run_stats ${declared}"
+        .SummaryMessageCountMismatch { declared, decoded } => "decoded message count ${decoded} disagrees with summary ${declared}"
+        .ChunkOutOfRange { ordinal } => "chunk ${ordinal} is outside the session chunk index"
+        .ChunkEntryMissing { ordinal, index } => "chunk ${ordinal} entry ${index} is unavailable"
+        .CacheLimitExceeded { kind, count, limit } => "replay session ${kind.label()} cache would hold ${count} entries; limit is ${limit}"
+    }
+}
+
+priv fn replay_session_recording_error_message(error: RecordingError) -> str {
+    match error {
+        .EmptyBatch => "recording payload has no records"
+        .BatchTooLarge { count } => "recording payload has ${count} records"
+        .InvalidRecordCount { count } => "recording payload has invalid record count ${count}"
+        .InvalidGeometry { width, height } => "recording geometry ${width}x${height} is invalid"
+        .GeometryEdgeExceeded { width, height } => "recording geometry ${width}x${height} exceeds edge limits"
+        .GeometryPixelsExceeded { width, height } => "recording geometry ${width}x${height} exceeds pixel limits"
+        .EventCoordinateOutsideGeometry { x, y } => "event coordinate (${x}, ${y}) is outside geometry"
+        .EventTimestampsRegress => "event timestamps regress"
+        .EventDeltaOutOfRange { delta_us } => "event delta ${delta_us} us exceeds uint32"
+        .BaseDeltaNotZero { delta_us } => "first event delta is ${delta_us} us instead of zero"
+        .TriggerTimestampsRegress => "trigger timestamps regress"
+        .InvalidMagic => "recording payload magic is invalid"
+        .InvalidPolarity { value } => "event polarity ${value} is invalid"
+        .InvalidPadding { value } => "event padding ${value} is nonzero"
+        .InvalidRising { value } => "trigger rising flag ${value} is invalid"
+        .PayloadLengthMismatch { expected, actual } => "recording payload has ${actual} bytes; expected ${expected}"
+        .TruncatedPayload => "recording payload is truncated"
+        .TimestampOverflow => "recording timestamp overflows uint64"
+        .MessageSequenceOverflow => "recording message sequence overflows uint32"
+    }
+}
+
+priv fn replay_session_preview_error_message(error: PreviewError) -> str {
+    match error {
+        .AccumulationOutOfRange { accumulation_ms } => "preview accumulation ${accumulation_ms} ms is out of range"
+        .DimensionsNotPositive { width, height } => "preview geometry ${width}x${height} is not positive"
+        .DimensionsOutOfRange { width, height } => "preview geometry ${width}x${height} exceeds edge limits"
+        .PixelLimitExceeded { pixels } => "preview requires ${pixels} pixels"
+        .MemoryLimitExceeded { required_bytes } => "preview requires ${required_bytes} bytes"
+        .OutputBufferTooSmall { required, available } => "preview buffer has ${available} bytes; requires ${required}"
+        .EventsPerFrameZero => "preview batch has no events"
+        .EventsPerFrameExceedsBatchLimit => "preview batch exceeds the event limit"
+        .FrameIntervalZero => "preview frame interval is zero"
+        .SensorClockRegressed => "preview sensor clock regressed"
+        .EventTimestampRegressed => "preview event timestamp regressed"
+        .EventTimestampExceedsBatchClock => "preview event timestamp exceeds the batch clock"
+        .EventCoordinateOutOfRange => "preview event coordinate is outside geometry"
+        .NoBatch => "preview has no accumulated batch"
+        .FrameSequenceExhausted => "preview frame sequence is exhausted"
+        .ArithmeticOverflow => "preview arithmetic overflowed"
+    }
+}
+
+pub struct ReplaySessionMetadata {
+    pub source_path: str
+    pub source_bytes: u64
+    pub width: u32
+    pub height: u32
+    pub event_count: u64
+    pub trigger_count: u64
+    pub declared_event_count: Option<u64>
+    pub declared_trigger_count: Option<u64>
+    pub chunk_count: u64
+    pub first_timestamp_us: Option<u64>
+    pub last_timestamp_us: Option<u64>
+    pub duration_us: u64
+    pub activity_bins: Vec<ActivityBucket>
+    pub has_piezo_channel: bool
+    pub has_lvdt_channel: bool
+}
+
+@derive(Copy, Eq)
+pub struct ReplaySessionChunkSummary {
+    pub ordinal: u64
+    pub first_us: Option<u64>
+    pub last_us: Option<u64>
+    pub event_count: u64
+    pub trigger_count: u64
+}
+
+pub struct ReplaySessionEventBatch {
+    pub start_us: u64
+    pub end_us_inclusive: u64
+    pub events: Vec<RecordingEvent>
+    pub triggers: Vec<RecordingTrigger>
+    pub event_count: u64
+    pub trigger_count: u64
+    pub on_count: u64
+    pub off_count: u64
+    pub truncated: bool
+}
+
+@derive(Copy, Eq)
+pub struct ReplaySessionFrameStats {
+    pub width: u32
+    pub height: u32
+    pub sequence: u64
+    pub timestamp_us: u64
+    pub window_start_us: u64
+    pub on_count: u64
+    pub off_count: u64
+    pub event_count: u64
+}
+
+pub struct ReplaySessionFrame {
+    pub width: u32
+    pub height: u32
+    pub sequence: u64
+    pub timestamp_us: u64
+    pub window_start_us: u64
+    pub on_count: u64
+    pub off_count: u64
+    pub event_count: u64
+    pub pixels: Vec<u8>
+}
+
+pub struct ReplaySession {
+    pub metadata: ReplaySessionMetadata
+    pub state: ReplaySessionState
+    pub cursor_us: u64
+    priv scan: McapScan
+    priv bytes: Vec<u8>
+    priv chunk_index: Vec<ReplaySessionChunkSummary>
+    priv cached_chunk_ordinal: Option<u64>
+    priv cached_events: Vec<RecordingEvent>
+    priv cached_triggers: Vec<RecordingTrigger>
+    priv preview_cache: Option<Preview>
+    priv preview_accumulation_ms: u32
+    priv preview_clock_us: u64
+    priv preview_window_start_us: u64
+    priv preview_window_end_us: u64
+    priv preview_has_frame: bool
+    priv preview_on_count: u64
+    priv preview_off_count: u64
+    priv preview_event_count: u64
+    priv preview_retained_bytes: u64
+    priv preview_scratch: Vec<PreviewEvent>
+    priv frame_sequence: u64
+}
+
+priv struct ReplaySessionChunk {
+    events: Vec<RecordingEvent>
+    triggers: Vec<RecordingTrigger>
+    retained_bytes: u64
+}
+
+priv fn replay_session_read_u8(mut r: std.bytes.Reader) -> u8 fails { ReplaySessionError } {
+    let offset = r.pos()
+    match r.u8() {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Mcap { source: McapError.FieldTruncated { offset, need: 1u64 } }
+    }
+}
+
+priv fn replay_session_read_u16(mut r: std.bytes.Reader) -> u16 fails { ReplaySessionError } {
+    let offset = r.pos()
+    match r.u16_le() {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Mcap { source: McapError.FieldTruncated { offset, need: 2u64 } }
+    }
+}
+
+priv fn replay_session_read_u32(mut r: std.bytes.Reader) -> u32 fails { ReplaySessionError } {
+    let offset = r.pos()
+    match r.u32_le() {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Mcap { source: McapError.FieldTruncated { offset, need: 4u64 } }
+    }
+}
+
+priv fn replay_session_read_u64(mut r: std.bytes.Reader) -> u64 fails { ReplaySessionError } {
+    let offset = r.pos()
+    match r.u64_le() {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Mcap { source: McapError.FieldTruncated { offset, need: 8u64 } }
+    }
+}
+
+priv fn replay_session_merge_activity_bucket(mut buckets: Vec<ActivityBucket>, bucket_index: u64, on_count: u64, off_count: u64) {
+    let length = buckets.len()
+    if length == 0u64 {
+        buckets.push(ActivityBucket { bucket_index, on_count, off_count })
+    } else {
+        let last_index = length - 1u64
+        let last = buckets.items.get(last_index)
+        if last.bucket_index == bucket_index {
+            buckets.items.set(last_index, ActivityBucket {
+                bucket_index
+                on_count: last.on_count.saturating_add(on_count)
+                off_count: last.off_count.saturating_add(off_count)
+            })
+        } else {
+            buckets.push(ActivityBucket { bucket_index, on_count, off_count })
+        }
+    }
+}
+
+priv fn replay_session_activity_bin(offset_us: u64, span_us: u64) -> u64 fails { ReplaySessionError } {
+    let wide = std.u64.mul_wide(offset_us, REPLAY_SESSION_ACTIVITY_BIN_COUNT)
+    let pair = try {
+        std.u64.div_rem_wide(wide, span_us)?
+    } catch {
+        std.DivByZero { .. } => fail ReplaySessionError.Arithmetic { operation: ReplayArithmetic.ActivityBin }
+        std.Overflow {} => fail ReplaySessionError.Arithmetic { operation: ReplayArithmetic.ActivityBin }
+    }
+    pair.0
+}
+
+priv fn replay_session_contains_channel_id(ids: [u16], channel_id: u16) -> bool {
+    for id in ids {
+        if id == channel_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn replay_session_recording_geometry(scan: McapScan) -> RecordingGeometry {
+    RecordingGeometry { width: scan.geometry.width, height: scan.geometry.height }
+}
+
+priv fn replay_session_event_header_count(payload: [u8]) -> u32 fails { PayloadError } {
+    if payload.len() < 16u64 {
+        fail PayloadError.HeaderTooShort { kind: PayloadKind.Event, actual: payload.len(), minimum: 16u64 }
+    }
+    if !std.bytes.starts_with(payload, MCAP_EVENT_MAGIC) {
+        fail PayloadError.BadHeader { kind: PayloadKind.Event }
+    }
+    std.bytes.load_u32_le(payload, 4u64)
+}
+
+priv fn replay_session_trigger_header_count(payload: [u8]) -> u32 fails { PayloadError } {
+    if payload.len() < 8u64 {
+        fail PayloadError.HeaderTooShort { kind: PayloadKind.Trigger, actual: payload.len(), minimum: 8u64 }
+    }
+    if !std.bytes.starts_with(payload, MCAP_TRIGGER_MAGIC) {
+        fail PayloadError.BadHeader { kind: PayloadKind.Trigger }
+    }
+    std.bytes.load_u32_le(payload, 4u64)
+}
+
+priv fn replay_session_parse_chunk_records(data: [u8], chunk: McapChunk, scan: McapScan) -> ReplaySessionChunk fails { ReplaySessionError } {
+    let events: Vec<RecordingEvent> = Vec.new<RecordingEvent>()
+    let triggers: Vec<RecordingTrigger> = Vec.new<RecordingTrigger>()
+    let reader = std.bytes.Reader.new(data)
+    while !reader.is_empty() {
+        let record_offset = reader.pos()
+        let opcode = replay_session_read_u8(mut reader)?
+        let length = replay_session_read_u64(mut reader)?
+        let available = reader.remaining()
+        if length > available {
+            fail ReplaySessionError.Mcap { source: McapError.RecordBounds { offset: record_offset, length, limit: data.len() } }
+        }
+        let payload: [u8] = match reader.take(length) {
+            .Some(value) => value
+            .None => fail ReplaySessionError.Mcap { source: McapError.RecordBounds { offset: record_offset, length, limit: data.len() } }
+        }
+        if opcode == 3u8 || opcode == 4u8 {
+        } else if opcode == 5u8 {
+            let message_reader = std.bytes.Reader.new(payload)
+            let channel_id = replay_session_read_u16(mut message_reader)?
+            let _sequence = replay_session_read_u32(mut message_reader)?
+            let _log_time = replay_session_read_u64(mut message_reader)?
+            let _publish_time = replay_session_read_u64(mut message_reader)?
+            let payload_len = message_reader.remaining()
+            let message_data: [u8] = match message_reader.take(payload_len) {
+                .Some(value) => value
+                .None => fail ReplaySessionError.Mcap { source: McapError.FieldTruncated { offset: message_reader.pos(), need: payload_len } }
+            }
+            if channel_id == scan.event_channel_id {
+                let count = try {
+                    replay_session_event_header_count(message_data)?
+                } catch {
+                    err => fail ReplaySessionError.Payload { chunk_ordinal: chunk.ordinal, source: err }
+                }
+                if count > 0u32 {
+                    let decoded = try {
+                        decode_recording_events(message_data, replay_session_recording_geometry(scan))?
+                    } catch {
+                        err => fail ReplaySessionError.Decode { chunk_ordinal: chunk.ordinal, stream: SensorKind.Event, source: err }
+                    }
+                    let next_count = events.len().saturating_add(decoded.len())
+                    if next_count > REPLAY_SESSION_MAX_CACHED_EVENTS {
+                        fail ReplaySessionError.CacheLimitExceeded { kind: ReplaySessionCacheKind.Events, count: next_count, limit: REPLAY_SESSION_MAX_CACHED_EVENTS }
+                    }
+                    for event in decoded {
+                        events.push(event)
+                    }
+                }
+            } else if channel_id == scan.trigger_channel_id {
+                let count = try {
+                    replay_session_trigger_header_count(message_data)?
+                } catch {
+                    err => fail ReplaySessionError.Payload { chunk_ordinal: chunk.ordinal, source: err }
+                }
+                if count > 0u32 {
+                    let decoded = try {
+                        decode_recording_triggers(message_data)?
+                    } catch {
+                        err => fail ReplaySessionError.Decode { chunk_ordinal: chunk.ordinal, stream: SensorKind.Trigger, source: err }
+                    }
+                    let next_count = triggers.len().saturating_add(decoded.len())
+                    if next_count > REPLAY_SESSION_MAX_CACHED_TRIGGERS {
+                        fail ReplaySessionError.CacheLimitExceeded { kind: ReplaySessionCacheKind.Triggers, count: next_count, limit: REPLAY_SESSION_MAX_CACHED_TRIGGERS }
+                    }
+                    for trigger in decoded {
+                        triggers.push(trigger)
+                    }
+                }
+            } else if !replay_session_contains_channel_id(scan.channel_ids.view_of(), channel_id) {
+                fail ReplaySessionError.Mcap { source: McapError.UnknownChannel { channel_id, chunk_ordinal: chunk.ordinal } }
+            }
+        } else {
+            fail ReplaySessionError.Mcap { source: McapError.UnsupportedRecord { opcode, chunk_ordinal: chunk.ordinal } }
+        }
+    }
+    let event_bytes = events.cap().saturating_mul(std.mem.size_of<RecordingEvent>())
+    let trigger_bytes = triggers.cap().saturating_mul(std.mem.size_of<RecordingTrigger>())
+    let retained_bytes = event_bytes.saturating_add(trigger_bytes)
+    ReplaySessionChunk { events: move events, triggers: move triggers, retained_bytes: retained_bytes }
+}
+
+priv fn replay_session_decode_chunk_events(bytes: [u8], scan: McapScan, chunk: McapChunk) -> ReplaySessionChunk fails { ReplaySessionError } {
+    let start = chunk.compressed_offset
+    let size = chunk.compressed_size
+    let length = bytes.len()
+    if start > length || size > length - start {
+        fail ReplaySessionError.Mcap { source: McapError.ChunkPayloadBounds { ordinal: chunk.ordinal, compressed_size: size, available: length.saturating_sub(start) } }
+    }
+    let file_reader = std.bytes.Reader.new(bytes)
+    match file_reader.seek(start) {
+        .Some(_) => ()
+        .None => fail ReplaySessionError.Mcap { source: McapError.ChunkPayloadBounds { ordinal: chunk.ordinal, compressed_size: size, available: length.saturating_sub(start) } }
+    }
+    let compressed: [u8] = match file_reader.take(size) {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Mcap { source: McapError.ChunkPayloadBounds { ordinal: chunk.ordinal, compressed_size: size, available: length.saturating_sub(start) } }
+    }
+    match chunk.compression {
+        .None => {
+            if size != chunk.uncompressed_size {
+                fail ReplaySessionError.Mcap { source: McapError.ChunkSizeMismatch { ordinal: chunk.ordinal, expected: chunk.uncompressed_size, actual: size } }
+            }
+            replay_session_parse_chunk_records(compressed, chunk, scan)?
+        }
+        .Zstd => {
+            let decompressed: Vec<u8> = try {
+                std.compress.zstd.decompress(compressed, chunk.uncompressed_size)?
+            } catch {
+                err => fail ReplaySessionError.Mcap { source: McapError.DecompressFailed { ordinal: chunk.ordinal, source: err } }
+            }
+            let actual = decompressed.len()
+            if actual != chunk.uncompressed_size {
+                fail ReplaySessionError.Mcap { source: McapError.ChunkSizeMismatch { ordinal: chunk.ordinal, expected: chunk.uncompressed_size, actual } }
+            }
+            replay_session_parse_chunk_records(decompressed.view_of(), chunk, scan)?
+        }
+    }
+}
+
+priv fn replay_session_placeholder(source: str, source_bytes: u64, state: ReplaySessionState) -> ReplaySession {
+    let metadata = ReplaySessionMetadata {
+        source_path: source.clone()
+        source_bytes: source_bytes
+        width: 0u32
+        height: 0u32
+        event_count: 0u64
+        trigger_count: 0u64
+        declared_event_count: .None
+        declared_trigger_count: .None
+        chunk_count: 0u64
+        first_timestamp_us: .None
+        last_timestamp_us: .None
+        duration_us: 0u64
+        activity_bins: Vec.new<ActivityBucket>()
+        has_piezo_channel: false
+        has_lvdt_channel: false
+    }
+    let summary_stats = SummaryStats {
+        present: false
+        message_count: 0u64
+        schema_count: 0u64
+        channel_count: 0u64
+        chunk_count: 0u64
+    }
+    let scan = McapScan {
+        source_bytes: source_bytes
+        summary_start: 0u64
+        summary_stats: summary_stats
+        chunks: Vec.new<McapChunk>()
+        channel_ids: Vec.new<u16>()
+        geometry: McapSensorGeometry { width: 0u32, height: 0u32 }
+        event_channel_id: 0u16
+        trigger_channel_id: 0u16
+        declared_event_count: .None
+        declared_trigger_count: .None
+        schema_count: 0u64
+        channel_count: 0u64
+        piezo_channel_id: .None
+        lvdt_channel_id: .None
+    }
+    ReplaySession {
+        metadata: move metadata
+        state: state
+        cursor_us: 0u64
+        scan: move scan
+        bytes: Vec.new<u8>()
+        chunk_index: Vec.new<ReplaySessionChunkSummary>()
+        cached_chunk_ordinal: .None
+        cached_events: Vec.new<RecordingEvent>()
+        cached_triggers: Vec.new<RecordingTrigger>()
+        preview_cache: .None
+        preview_accumulation_ms: 0u32
+        preview_clock_us: 0u64
+        preview_window_start_us: 0u64
+        preview_window_end_us: 0u64
+        preview_has_frame: false
+        preview_on_count: 0u64
+        preview_off_count: 0u64
+        preview_event_count: 0u64
+        preview_retained_bytes: 0u64
+        preview_scratch: Vec.new<PreviewEvent>()
+        frame_sequence: 0u64
+    }
+}
+
+priv fn replay_session_from_owned(source: str, move bytes: Vec<u8>) -> ReplaySession fails { ReplaySessionError } {
+    let source_bytes = bytes.len()
+    let scan = try {
+        scan_mcap(bytes.view_of())?
+    } catch {
+        err => fail ReplaySessionError.Mcap { source: err }
+    }
+    let chunk_index: Vec<ReplaySessionChunkSummary> = Vec.with_capacity<ReplaySessionChunkSummary>(scan.chunks.len())
+    let raw_activity: Vec<ActivityBucket> = Vec.new<ActivityBucket>()
+    let message_count = 0u64
+    let event_count = 0u64
+    let trigger_count = 0u64
+    let last_event_us: Option<u64> = .None
+    let last_trigger_us: Option<u64> = .None
+    let sensor_first_us: Option<u64> = .None
+    let sensor_last_us: Option<u64> = .None
+    let chunk_total = scan.chunks.len()
+    let chunk_ordinal = 0u64
+    while chunk_ordinal < chunk_total {
+        let chunk = match scan.chunks.get_cloned(chunk_ordinal) {
+            .Some(value) => value
+            .None => fail ReplaySessionError.ChunkOutOfRange { ordinal: chunk_ordinal }
+        }
+        let decoded = try {
+            decode_chunk(bytes.view_of(), scan, chunk)?
+        } catch {
+            err => fail ReplaySessionError.Chunk { ordinal: chunk_ordinal, source: err }
+        }
+        let decoded_message_count = decoded.message_count
+        let decoded_event_count = decoded.event_count
+        let decoded_trigger_count = decoded.trigger_count
+        message_count = message_count.saturating_add(decoded_message_count)
+        event_count = event_count.saturating_add(decoded_event_count)
+        trigger_count = trigger_count.saturating_add(decoded_trigger_count)
+        for bucket in decoded.activity {
+            replay_session_merge_activity_bucket(mut raw_activity, bucket.bucket_index, bucket.on_count, bucket.off_count)
+        }
+        let chunk_first_us: Option<u64> = .None
+        let chunk_last_us: Option<u64> = .None
+        for msg in decoded.sensor_messages {
+            let first_us = msg.first_us
+            let last_us = msg.last_us
+            match msg.kind {
+                .Event => {
+                    match last_event_us {
+                        .Some(previous) => {
+                            if first_us < previous {
+                                fail ReplaySessionError.TimestampRegression { stream: SensorKind.Event, chunk_ordinal, previous_us: previous, first_us }
+                            }
+                        }
+                        .None => ()
+                    }
+                    last_event_us = .Some(last_us)
+                }
+                .Trigger => {
+                    match last_trigger_us {
+                        .Some(previous) => {
+                            if first_us < previous {
+                                fail ReplaySessionError.TimestampRegression { stream: SensorKind.Trigger, chunk_ordinal, previous_us: previous, first_us }
+                            }
+                        }
+                        .None => ()
+                    }
+                    last_trigger_us = .Some(last_us)
+                }
+            }
+            match sensor_first_us {
+                .Some(current) => {
+                    if first_us < current {
+                        sensor_first_us = .Some(first_us)
+                    }
+                }
+                .None => sensor_first_us = .Some(first_us)
+            }
+            match sensor_last_us {
+                .Some(current) => {
+                    if last_us > current {
+                        sensor_last_us = .Some(last_us)
+                    }
+                }
+                .None => sensor_last_us = .Some(last_us)
+            }
+            match chunk_first_us {
+                .Some(current) => {
+                    if first_us < current {
+                        chunk_first_us = .Some(first_us)
+                    }
+                }
+                .None => chunk_first_us = .Some(first_us)
+            }
+            match chunk_last_us {
+                .Some(current) => {
+                    if last_us > current {
+                        chunk_last_us = .Some(last_us)
+                    }
+                }
+                .None => chunk_last_us = .Some(last_us)
+            }
+        }
+        chunk_index.push(ReplaySessionChunkSummary {
+            ordinal: chunk_ordinal
+            first_us: chunk_first_us
+            last_us: chunk_last_us
+            event_count: decoded_event_count
+            trigger_count: decoded_trigger_count
+        })
+        chunk_ordinal += 1u64
+    }
+    match scan.declared_event_count {
+        .Some(declared) => {
+            if declared != event_count {
+                fail ReplaySessionError.DeclaredEventMismatch { declared, decoded: event_count }
+            }
+        }
+        .None => ()
+    }
+    match scan.declared_trigger_count {
+        .Some(declared) => {
+            if declared != trigger_count {
+                fail ReplaySessionError.DeclaredTriggerMismatch { declared, decoded: trigger_count }
+            }
+        }
+        .None => ()
+    }
+    if scan.summary_stats.present && scan.summary_stats.message_count != message_count {
+        fail ReplaySessionError.SummaryMessageCountMismatch { declared: scan.summary_stats.message_count, decoded: message_count }
+    }
+    let activity_bins: Vec<ActivityBucket> = Vec.with_capacity<ActivityBucket>(REPLAY_SESSION_ACTIVITY_BIN_COUNT)
+    match (sensor_first_us, sensor_last_us) {
+        (.Some(first_us), .Some(last_us)) => {
+            let activity_on: Vec<u64> = Vec.filled<u64>(REPLAY_SESSION_ACTIVITY_BIN_COUNT, 0u64)
+            let activity_off: Vec<u64> = Vec.filled<u64>(REPLAY_SESSION_ACTIVITY_BIN_COUNT, 0u64)
+            let span_us = last_us.saturating_sub(first_us).saturating_add(1u64)
+            for bucket in raw_activity {
+                let bucket_time = bucket.bucket_index.saturating_mul(MCAP_ACTIVITY_BUCKET_US)
+                let offset_us = bucket_time.saturating_sub(first_us)
+                let bin = replay_session_activity_bin(offset_us, span_us)?
+                let slot = if bin >= REPLAY_SESSION_ACTIVITY_BIN_COUNT { REPLAY_SESSION_ACTIVITY_BIN_COUNT - 1u64 } else { bin }
+                let current_on = activity_on.items.get(slot)
+                activity_on.items.set(slot, current_on.saturating_add(bucket.on_count))
+                let current_off = activity_off.items.get(slot)
+                activity_off.items.set(slot, current_off.saturating_add(bucket.off_count))
+            }
+            let bin_index = 0u64
+            while bin_index < REPLAY_SESSION_ACTIVITY_BIN_COUNT {
+                activity_bins.push(ActivityBucket {
+                    bucket_index: bin_index
+                    on_count: activity_on.items.get(bin_index)
+                    off_count: activity_off.items.get(bin_index)
+                })
+                bin_index += 1u64
+            }
+        }
+        _ => {
+            let bin_index = 0u64
+            while bin_index < REPLAY_SESSION_ACTIVITY_BIN_COUNT {
+                activity_bins.push(ActivityBucket { bucket_index: bin_index, on_count: 0u64, off_count: 0u64 })
+                bin_index += 1u64
+            }
+        }
+    }
+    let duration_us = match (sensor_first_us, sensor_last_us) {
+        (.Some(first_us), .Some(last_us)) => last_us.saturating_sub(first_us)
+        _ => 0u64
+    }
+    let empty = event_count == 0u64 && trigger_count == 0u64
+    let state = if empty { ReplaySessionState.Empty } else { ReplaySessionState.Loaded }
+    let cursor_us = match sensor_first_us {
+        .Some(first_us) => first_us
+        .None => 0u64
+    }
+    let metadata = ReplaySessionMetadata {
+        source_path: source.clone()
+        source_bytes: source_bytes
+        width: scan.geometry.width
+        height: scan.geometry.height
+        event_count: event_count
+        trigger_count: trigger_count
+        declared_event_count: scan.declared_event_count
+        declared_trigger_count: scan.declared_trigger_count
+        chunk_count: chunk_total
+        first_timestamp_us: sensor_first_us
+        last_timestamp_us: sensor_last_us
+        duration_us: duration_us
+        activity_bins: move activity_bins
+        has_piezo_channel: scan.piezo_channel_id is .Some(_)
+        has_lvdt_channel: scan.lvdt_channel_id is .Some(_)
+    }
+    ReplaySession {
+        metadata: move metadata
+        state: state
+        cursor_us: cursor_us
+        scan: move scan
+        bytes: move bytes
+        chunk_index: move chunk_index
+        cached_chunk_ordinal: .None
+        cached_events: Vec.new<RecordingEvent>()
+        cached_triggers: Vec.new<RecordingTrigger>()
+        preview_cache: .None
+        preview_accumulation_ms: 0u32
+        preview_clock_us: 0u64
+        preview_window_start_us: 0u64
+        preview_window_end_us: 0u64
+        preview_has_frame: false
+        preview_on_count: 0u64
+        preview_off_count: 0u64
+        preview_event_count: 0u64
+        preview_retained_bytes: 0u64
+        preview_scratch: Vec.new<PreviewEvent>()
+        frame_sequence: 0u64
+    }
+}
+
+pub fn ReplaySession.from_bytes(source: str, data: [u8]) -> ReplaySession fails { ReplaySessionError } {
+    let bytes: Vec<u8> = std.slice.to_vec(data)
+    replay_session_from_owned(source, move bytes)?
+}
+
+pub fn ReplaySession.from_bytes_captured(source: str, data: [u8]) -> ReplaySession {
+    try {
+        ReplaySession.from_bytes(source, data)?
+    } catch {
+        _ => replay_session_placeholder(source, data.len(), ReplaySessionState.Failed)
+    }
+}
+
+pub fn ReplaySession.open(path: str) -> ReplaySession needs { std.sys.Fs } fails { ReplaySessionError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail ReplaySessionError.Io { source: err }
+    }
+    replay_session_from_owned(path, move bytes)?
+}
+
+pub fn ReplaySession.open_captured(path: str) -> ReplaySession needs { std.sys.Fs } {
+    try {
+        ReplaySession.open(path)?
+    } catch {
+        _ => replay_session_placeholder(path, 0u64, ReplaySessionState.Failed)
+    }
+}
+
+pub fn ReplaySession.unloaded() -> ReplaySession {
+    replay_session_placeholder("", 0u64, ReplaySessionState.Unloaded)
+}
+
+pub fn ReplaySession.is_loaded(s: ReplaySession) -> bool {
+    s.state.is_loaded()
+}
+
+pub fn ReplaySession.is_empty(s: ReplaySession) -> bool {
+    s.state.is_empty()
+}
+
+pub fn ReplaySession.is_failed(s: ReplaySession) -> bool {
+    s.state.is_failed()
+}
+
+pub fn ReplaySession.is_unloaded(s: ReplaySession) -> bool {
+    s.state.is_unloaded()
+}
+
+pub fn ReplaySession.duration_us(s: ReplaySession) -> u64 {
+    s.metadata.duration_us
+}
+
+pub fn ReplaySession.chunk_count(s: ReplaySession) -> u64 {
+    s.metadata.chunk_count
+}
+
+pub fn ReplaySession.chunk_summary(s: ReplaySession, index: u64) -> Option<ReplaySessionChunkSummary> {
+    s.chunk_index.get_cloned(index)
+}
+
+pub fn ReplaySession.cached_chunk_ordinal(s: ReplaySession) -> Option<u64> {
+    s.cached_chunk_ordinal
+}
+
+pub fn ReplaySession.cached_event_count(s: ReplaySession) -> u64 {
+    s.cached_events.len()
+}
+
+pub fn ReplaySession.cached_trigger_count(s: ReplaySession) -> u64 {
+    s.cached_triggers.len()
+}
+
+pub fn ReplaySession.cache_bytes(s: ReplaySession) -> u64 {
+    let event_bytes = s.cached_events.cap().saturating_mul(std.mem.size_of<RecordingEvent>())
+    let trigger_bytes = s.cached_triggers.cap().saturating_mul(std.mem.size_of<RecordingTrigger>())
+    event_bytes.saturating_add(trigger_bytes)
+}
+
+pub fn ReplaySession.retained_bytes(s: ReplaySession) -> u64 {
+    let total = s.bytes.cap()
+    let total = total.saturating_add(s.metadata.source_path.len())
+    let total = total.saturating_add(s.scan.chunks.cap().saturating_mul(std.mem.size_of<McapChunk>()))
+    let total = total.saturating_add(s.scan.channel_ids.cap().saturating_mul(std.mem.size_of<u16>()))
+    let total = total.saturating_add(s.chunk_index.cap().saturating_mul(std.mem.size_of<ReplaySessionChunkSummary>()))
+    let total = total.saturating_add(s.metadata.activity_bins.cap().saturating_mul(std.mem.size_of<ActivityBucket>()))
+    let total = total.saturating_add(s.cached_events.cap().saturating_mul(std.mem.size_of<RecordingEvent>()))
+    let total = total.saturating_add(s.cached_triggers.cap().saturating_mul(std.mem.size_of<RecordingTrigger>()))
+    let total = total.saturating_add(s.preview_scratch.cap().saturating_mul(std.mem.size_of<PreviewEvent>()))
+    let total = total.saturating_add(s.preview_retained_bytes)
+    let total = total.saturating_add(std.mem.size_of<McapScan>())
+    total.saturating_add(std.mem.size_of<ReplaySession>())
+}
+
+priv fn replay_session_require_loaded(state: ReplaySessionState) -> () fails { ReplaySessionError } {
+    match state {
+        .Loaded => ()
+        .Empty => fail ReplaySessionError.Empty
+        .Unloaded => fail ReplaySessionError.NotLoaded
+        .Failed => fail ReplaySessionError.Failed
+    }
+}
+
+priv fn replay_session_validate_window(window_us: u64) -> () fails { ReplaySessionError } {
+    if window_us < REPLAY_SESSION_MIN_WINDOW_US || window_us > REPLAY_SESSION_MAX_WINDOW_US {
+        fail ReplaySessionError.InvalidWindow {
+            window_us
+            minimum_us: REPLAY_SESSION_MIN_WINDOW_US
+            maximum_us: REPLAY_SESSION_MAX_WINDOW_US
+        }
+    }
+}
+
+priv fn replay_session_window_bounds(cursor_us: u64, window_us: u64, last_us: u64) -> (u64, u64) {
+    let end_us = cursor_us.saturating_add(window_us.saturating_sub(1u64))
+    let clamped_end = if end_us > last_us { last_us } else { end_us }
+    let safe_end = if clamped_end < cursor_us { cursor_us } else { clamped_end }
+    (cursor_us, safe_end)
+}
+
+pub fn ReplaySession.seek(mut s: ReplaySession, target_us: u64) -> u64 fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    let first_us = match s.metadata.first_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    let last_us = match s.metadata.last_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    let clamped = if target_us < first_us {
+        first_us
+    } else if target_us > last_us {
+        last_us
+    } else {
+        target_us
+    }
+    s.cursor_us = clamped
+    clamped
+}
+
+pub fn ReplaySession.seek_exact(mut s: ReplaySession, target_us: u64) -> u64 fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    let first_us = match s.metadata.first_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    let last_us = match s.metadata.last_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    if target_us < first_us || target_us > last_us {
+        fail ReplaySessionError.SeekOutOfRange { target_us, first_us, last_us }
+    }
+    s.cursor_us = target_us
+    target_us
+}
+
+pub fn ReplaySession.reset(mut s: ReplaySession) -> u64 fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    let first_us = match s.metadata.first_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    s.cursor_us = first_us
+    first_us
+}
+
+pub fn ReplaySession.step_forward(mut s: ReplaySession, window_us: u64) -> u64 fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    replay_session_validate_window(window_us)?
+    let last_us = match s.metadata.last_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    let next_us = s.cursor_us.saturating_add(window_us)
+    let clamped = if next_us > last_us { last_us } else { next_us }
+    s.cursor_us = clamped
+    clamped
+}
+
+pub fn ReplaySession.step_backward(mut s: ReplaySession, window_us: u64) -> u64 fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    replay_session_validate_window(window_us)?
+    let first_us = match s.metadata.first_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    let previous_us = s.cursor_us.saturating_sub(window_us)
+    let clamped = if previous_us < first_us { first_us } else { previous_us }
+    s.cursor_us = clamped
+    clamped
+}
+
+priv fn ReplaySession.load_cached_chunk(mut s: ReplaySession, ordinal: u64) -> () fails { ReplaySessionError } {
+    match s.cached_chunk_ordinal {
+        .Some(cached) => {
+            if cached == ordinal {
+                return
+            }
+        }
+        .None => ()
+    }
+    let chunk = match s.scan.chunks.get_cloned(ordinal) {
+        .Some(value) => value
+        .None => fail ReplaySessionError.ChunkOutOfRange { ordinal }
+    }
+    let decoded = replay_session_decode_chunk_events(s.bytes.view_of(), s.scan, chunk)?
+    let events = move decoded.events
+    let triggers = move decoded.triggers
+    s.cached_chunk_ordinal = .Some(ordinal)
+    s.cached_events = move events
+    s.cached_triggers = move triggers
+}
+
+priv fn replay_session_chunk_overlaps(entry: ReplaySessionChunkSummary, start_us: u64, end_us_inclusive: u64) -> bool {
+    match (entry.first_us, entry.last_us) {
+        (.Some(first_us), .Some(last_us)) => first_us <= end_us_inclusive && last_us >= start_us
+        _ => false
+    }
+}
+
+priv fn replay_session_event_lower_bound(events: Vec<RecordingEvent>, target_us: u64, chunk_ordinal: u64) -> u64 fails { ReplaySessionError } {
+    let count = events.len()
+    if count == 0u64 {
+        return 0u64
+    }
+    let lo = 0u64
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let event = match events.get_cloned(mid) {
+            .Some(value) => value
+            .None => fail ReplaySessionError.ChunkEntryMissing { ordinal: chunk_ordinal, index: mid }
+        }
+        if event.t_us < target_us {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn replay_session_trigger_lower_bound(triggers: Vec<RecordingTrigger>, target_us: u64, chunk_ordinal: u64) -> u64 fails { ReplaySessionError } {
+    let count = triggers.len()
+    if count == 0u64 {
+        return 0u64
+    }
+    let lo = 0u64
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let trigger = match triggers.get_cloned(mid) {
+            .Some(value) => value
+            .None => fail ReplaySessionError.ChunkEntryMissing { ordinal: chunk_ordinal, index: mid }
+        }
+        if trigger.t_us < target_us {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+pub fn ReplaySession.decode_window_range(
+    mut s: ReplaySession,
+    start_us: u64,
+    end_us_inclusive: u64,
+) -> ReplaySessionEventBatch fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    let first_us = match s.metadata.first_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    let last_us = match s.metadata.last_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    if start_us > end_us_inclusive || start_us < first_us || end_us_inclusive > last_us {
+        fail ReplaySessionError.InvalidRange { start_us, end_us_inclusive }
+    }
+    let batch_events: Vec<RecordingEvent> = Vec.new<RecordingEvent>()
+    let batch_triggers: Vec<RecordingTrigger> = Vec.new<RecordingTrigger>()
+    let on_count = 0u64
+    let off_count = 0u64
+    let events_truncated = false
+    let triggers_truncated = false
+    let chunk_count = s.chunk_index.len()
+    let chunk_position = 0u64
+    while chunk_position < chunk_count {
+        if events_truncated && triggers_truncated {
+            break
+        }
+        let entry = match s.chunk_index.get_cloned(chunk_position) {
+            .Some(value) => value
+            .None => fail ReplaySessionError.ChunkEntryMissing { ordinal: chunk_position, index: chunk_position }
+        }
+        if replay_session_chunk_overlaps(entry, start_us, end_us_inclusive) {
+            let ordinal = entry.ordinal
+            s.load_cached_chunk(ordinal)?
+            if !events_truncated && entry.event_count > 0u64 {
+                let event_start = replay_session_event_lower_bound(s.cached_events, start_us, ordinal)?
+                let event_index = event_start
+                while event_index < s.cached_events.len() {
+                    let event = match s.cached_events.get_cloned(event_index) {
+                        .Some(value) => value
+                        .None => fail ReplaySessionError.ChunkEntryMissing { ordinal, index: event_index }
+                    }
+                    if event.t_us > end_us_inclusive {
+                        break
+                    }
+                    if batch_events.len() >= REPLAY_SESSION_MAX_WINDOW_EVENTS {
+                        events_truncated = true
+                        break
+                    }
+                    batch_events.push(event)
+                    if event.on {
+                        on_count = on_count.saturating_add(1u64)
+                    } else {
+                        off_count = off_count.saturating_add(1u64)
+                    }
+                    event_index += 1u64
+                }
+            }
+            if !triggers_truncated && entry.trigger_count > 0u64 {
+                let trigger_start = replay_session_trigger_lower_bound(s.cached_triggers, start_us, ordinal)?
+                let trigger_index = trigger_start
+                while trigger_index < s.cached_triggers.len() {
+                    let trigger = match s.cached_triggers.get_cloned(trigger_index) {
+                        .Some(value) => value
+                        .None => fail ReplaySessionError.ChunkEntryMissing { ordinal, index: trigger_index }
+                    }
+                    if trigger.t_us > end_us_inclusive {
+                        break
+                    }
+                    if batch_triggers.len() >= REPLAY_SESSION_MAX_WINDOW_TRIGGERS {
+                        triggers_truncated = true
+                        break
+                    }
+                    batch_triggers.push(trigger)
+                    trigger_index += 1u64
+                }
+            }
+        }
+        chunk_position += 1u64
+    }
+    let event_count = batch_events.len()
+    let trigger_count = batch_triggers.len()
+    ReplaySessionEventBatch {
+        start_us: start_us
+        end_us_inclusive: end_us_inclusive
+        events: move batch_events
+        triggers: move batch_triggers
+        event_count: event_count
+        trigger_count: trigger_count
+        on_count: on_count
+        off_count: off_count
+        truncated: events_truncated || triggers_truncated
+    }
+}
+
+pub fn ReplaySession.decode_window(mut s: ReplaySession, window_us: u64) -> ReplaySessionEventBatch fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    replay_session_validate_window(window_us)?
+    let first_us = match s.metadata.first_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    let last_us = match s.metadata.last_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    let cursor_us = if s.cursor_us < first_us {
+        first_us
+    } else if s.cursor_us > last_us {
+        last_us
+    } else {
+        s.cursor_us
+    }
+    let bounds = replay_session_window_bounds(cursor_us, window_us, last_us)
+    let start_us = bounds.0
+    let end_us_inclusive = bounds.1
+    s.decode_window_range(start_us, end_us_inclusive)?
+}
+
+pub fn ReplaySession.needle_mapping(
+    s: ReplaySession,
+    calibration: Option<NeedleCalibration>,
+    limits: NeedleSoftLimits,
+    waveform: Option<AppliedWaveform>,
+) -> NeedleReplayMapping fails { ReplaySessionError } {
+    match s.state {
+        .Loaded | .Empty => {
+            try {
+                map_needle_motion_from_mcap_default(s.bytes.view_of(), calibration, limits, waveform)?
+            } catch {
+                err => fail ReplaySessionError.Needle { source: err }
+            }
+        }
+        .Unloaded => fail ReplaySessionError.NotLoaded
+        .Failed => fail ReplaySessionError.Failed
+    }
+}
+
+priv fn replay_session_preview_check_geometry(width: u32, height: u32) -> () fails { ReplaySessionError } {
+    if width == 0u32 || height == 0u32 {
+        fail ReplaySessionError.Preview { source: PreviewError.DimensionsNotPositive { width, height } }
+    }
+    if width > PREVIEW_MAX_EDGE_PX || height > PREVIEW_MAX_EDGE_PX {
+        fail ReplaySessionError.Preview { source: PreviewError.DimensionsOutOfRange { width, height } }
+    }
+    let cells = width.to_u64().saturating_mul(height.to_u64())
+    if cells > MAX_PREVIEW_PIXELS {
+        fail ReplaySessionError.Preview { source: PreviewError.PixelLimitExceeded { pixels: cells } }
+    }
+    let histogram_bytes = cells.saturating_mul(PREVIEW_TIME_BUCKETS).saturating_mul(8u64)
+    let mapping_bytes = width.to_u64().saturating_mul(4u64).saturating_add(height.to_u64().saturating_mul(4u64))
+    let required_bytes = histogram_bytes.saturating_add(cells).saturating_add(mapping_bytes)
+    if required_bytes > MAX_PREVIEW_MEMORY_BYTES {
+        fail ReplaySessionError.Preview { source: PreviewError.MemoryLimitExceeded { required_bytes } }
+    }
+}
+
+priv fn replay_session_preview_render(
+    mut s: ReplaySession,
+    window_us: u64,
+    mut out_rgba: [u8],
+) -> ReplaySessionFrameStats fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    replay_session_validate_window(window_us)?
+    let width = s.metadata.width
+    let height = s.metadata.height
+    let required = width.to_u64().saturating_mul(height.to_u64()).saturating_mul(4u64)
+    let available = out_rgba.len()
+    if available < required {
+        fail ReplaySessionError.Preview { source: PreviewError.OutputBufferTooSmall { required, available } }
+    }
+    let first_us = match s.metadata.first_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    let last_us = match s.metadata.last_timestamp_us {
+        .Some(value) => value
+        .None => fail ReplaySessionError.Empty
+    }
+    let cursor_us = if s.cursor_us < first_us {
+        first_us
+    } else if s.cursor_us > last_us {
+        last_us
+    } else {
+        s.cursor_us
+    }
+    let bounds = replay_session_window_bounds(cursor_us, window_us, last_us)
+    let start_us = bounds.0
+    let end_us = bounds.1
+    let accumulation_ms = ((window_us - 1u64) / 900u64 + 1u64).to_u32()
+    let preview_window_us = accumulation_ms.to_u64().saturating_mul(1_000u64)
+    let existing: Option<Preview> = std.mem.replace(mut s.preview_cache, .None)
+    let had_cache = existing is .Some(_)
+    let same_window = had_cache
+        && s.preview_has_frame
+        && s.preview_accumulation_ms == accumulation_ms
+        && s.preview_window_start_us == start_us
+        && s.preview_window_end_us == end_us
+    let can_reuse = had_cache
+        && s.preview_has_frame
+        && s.preview_accumulation_ms == accumulation_ms
+        && !same_window
+        && end_us >= s.preview_clock_us.saturating_add(preview_window_us)
+    let preview: Preview = match move existing {
+        .Some(cached) => {
+            if same_window || can_reuse {
+                cached
+            } else {
+                try {
+                    Preview.new(width, height, accumulation_ms)?
+                } catch {
+                    err => fail ReplaySessionError.Preview { source: err }
+                }
+            }
+        }
+        .None => {
+            try {
+                Preview.new(width, height, accumulation_ms)?
+            } catch {
+                err => fail ReplaySessionError.Preview { source: err }
+            }
+        }
+    }
+    let on_count = if same_window { s.preview_on_count } else { 0u64 }
+    let off_count = if same_window { s.preview_off_count } else { 0u64 }
+    let event_count = if same_window { s.preview_event_count } else { 0u64 }
+    if !same_window {
+        let scratch = std.mem.replace(mut s.preview_scratch, Vec.new<PreviewEvent>())
+        let chunk_count = s.chunk_index.len()
+        let chunk_position = 0u64
+        while chunk_position < chunk_count {
+            let entry = match s.chunk_index.get_cloned(chunk_position) {
+                .Some(value) => value
+                .None => fail ReplaySessionError.ChunkEntryMissing { ordinal: chunk_position, index: chunk_position }
+            }
+            if entry.event_count > 0u64 && replay_session_chunk_overlaps(entry, start_us, end_us) {
+                let ordinal = entry.ordinal
+                s.load_cached_chunk(ordinal)?
+                let event_start = replay_session_event_lower_bound(s.cached_events, start_us, ordinal)?
+                let event_index = event_start
+                while event_index < s.cached_events.len() {
+                    let event = match s.cached_events.get_cloned(event_index) {
+                        .Some(value) => value
+                        .None => fail ReplaySessionError.ChunkEntryMissing { ordinal, index: event_index }
+                    }
+                    if event.t_us > end_us {
+                        break
+                    }
+                    scratch.push(PreviewEvent {
+                        t_us: event.t_us
+                        x: event.x.to_u32()
+                        y: event.y.to_u32()
+                        on: event.on
+                    })
+                    if event.on {
+                        on_count = on_count.saturating_add(1u64)
+                    } else {
+                        off_count = off_count.saturating_add(1u64)
+                    }
+                    event_count = event_count.saturating_add(1u64)
+                    if scratch.len() >= REPLAY_SESSION_PREVIEW_BATCH_EVENTS {
+                        let batch: [PreviewEvent] = scratch.view_of()
+                        try {
+                            preview.accumulate_batch(end_us, batch)?
+                        } catch {
+                            err => fail ReplaySessionError.Preview { source: err }
+                        }
+                        scratch.clear()
+                    }
+                    event_index += 1u64
+                }
+            }
+            chunk_position += 1u64
+        }
+        let final_batch: [PreviewEvent] = scratch.view_of()
+        try {
+            preview.accumulate_batch(end_us, final_batch)?
+        } catch {
+            err => fail ReplaySessionError.Preview { source: err }
+        }
+        scratch.clear()
+        s.preview_scratch = move scratch
+    }
+    if s.frame_sequence == std.u64.MAX {
+        fail ReplaySessionError.Preview { source: PreviewError.FrameSequenceExhausted }
+    }
+    let next_sequence = s.frame_sequence + 1u64
+    let preview_sequence = try {
+        preview.render_rgba(mut out_rgba)?
+    } catch {
+        err => fail ReplaySessionError.Preview { source: err }
+    }
+    let _ = preview_sequence
+    let preview_stats = preview.stats()
+    let retained_preview_bytes = preview_stats.retained_bytes
+    s.preview_cache = .Some(move preview)
+    s.preview_accumulation_ms = accumulation_ms
+    s.preview_clock_us = end_us
+    s.preview_window_start_us = start_us
+    s.preview_window_end_us = end_us
+    s.preview_has_frame = true
+    s.preview_on_count = on_count
+    s.preview_off_count = off_count
+    s.preview_event_count = event_count
+    s.preview_retained_bytes = retained_preview_bytes
+    s.frame_sequence = next_sequence
+    ReplaySessionFrameStats {
+        width: width
+        height: height
+        sequence: next_sequence
+        timestamp_us: end_us
+        window_start_us: start_us
+        on_count: on_count
+        off_count: off_count
+        event_count: event_count
+    }
+}
+
+pub fn ReplaySession.preview_frame_into(
+    mut s: ReplaySession,
+    window_us: u64,
+    mut out_rgba: [u8],
+) -> ReplaySessionFrameStats fails { ReplaySessionError } {
+    replay_session_preview_render(mut s, window_us, mut out_rgba)?
+}
+
+pub fn ReplaySession.preview_frame(mut s: ReplaySession, window_us: u64) -> ReplaySessionFrame fails { ReplaySessionError } {
+    replay_session_require_loaded(s.state)?
+    replay_session_validate_window(window_us)?
+    let width = s.metadata.width
+    let height = s.metadata.height
+    replay_session_preview_check_geometry(width, height)?
+    let required = width.to_u64().saturating_mul(height.to_u64()).saturating_mul(4u64)
+    let pixels: Vec<u8> = Vec.filled<u8>(required, 0u8)
+    let stats = {
+        let view: [u8] = pixels.view_of_mut()
+        replay_session_preview_render(mut s, window_us, mut view)?
+    }
+    ReplaySessionFrame {
+        width: stats.width
+        height: stats.height
+        sequence: stats.sequence
+        timestamp_us: stats.timestamp_us
+        window_start_us: stats.window_start_us
+        on_count: stats.on_count
+        off_count: stats.off_count
+        event_count: stats.event_count
+        pixels: move pixels
+    }
+}

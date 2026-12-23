@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-labelledby="t2 d2">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" preserveAspectRatio="xMidYMid meet" style="max-width:100%;height:auto;display:block" role="img" aria-labelledby="t2 d2">
   <title id="t2">Laser-Speckle Tactile Bench &amp; Hardware Architecture</title>
   <desc id="d2">Physical apparatus schematic showing the coherent laser, elastomer tactile skin, EVK4 event camera, mechanical shaker with LVDT and piezo sensors, Keysight 33521A wavegen, amplifier, DSO-X 2024A scope, and Apple Silicon Mac host.</desc>
   <defs>

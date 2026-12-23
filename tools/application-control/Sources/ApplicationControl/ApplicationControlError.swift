@@ -8,6 +8,7 @@ enum ApplicationControlError: Error, Equatable, CustomStringConvertible, Sendabl
     case processInspectionFailed(pid: Int32, code: Int32)
     case processPermissionDenied(pid: Int32)
     case processWaitTimedOut(pids: [Int32])
+    indirect case terminationFailed(identifier: String, cause: ApplicationControlError)
 
     var description: String {
         switch self {
@@ -29,6 +30,8 @@ enum ApplicationControlError: Error, Equatable, CustomStringConvertible, Sendabl
             "Insufficient permission to monitor process \(pid)."
         case .processWaitTimedOut(let pids):
             "Timed out waiting for processes to exit: \(pids)."
+        case .terminationFailed(let identifier, let cause):
+            "Failed to terminate \(identifier): \(cause.description)"
         }
     }
 }

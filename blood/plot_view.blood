@@ -1,0 +1,413 @@
+namespace prophesee_capture
+
+pub const PLOT_VIEW_WIDTH_REM: f32 = 16.0
+pub const PLOT_VIEW_GAP_REM: f32 = 0.375
+pub const PLOT_TICK_LABEL_WIDTH_REM: f32 = 3.0
+pub const PLOT_TICK_LABEL_HEIGHT_REM: f32 = 0.75
+pub const PLOT_TICK_GAP_REM: f32 = 0.125
+pub const PLOT_AXIS_TITLE_HEIGHT_REM: f32 = 0.875
+pub const PLOT_GRID_ALPHA: f32 = 0.55
+pub const PLOT_BAND_ALPHA: f32 = 0.22
+
+pub fn plot_badge_ink(theme: ui.Theme, tone: PlotBadgeTone) -> ui.Color {
+    match tone {
+        PlotBadgeTone.Neutral => muted_color(theme)
+        PlotBadgeTone.Live => brand_accent(theme)
+        PlotBadgeTone.Synthetic => hazard_accent(theme)
+        PlotBadgeTone.Warning => hazard_accent(theme)
+        PlotBadgeTone.Danger => danger_accent(theme)
+    }
+}
+
+pub fn plot_state_ink(theme: ui.Theme, state: PlotState) -> ui.Color {
+    match state {
+        PlotState.Ready => text_color(theme)
+        PlotState.Empty => muted_color(theme)
+        PlotState.Unknown | PlotState.Stale { .. } => hazard_accent(theme)
+        PlotState.Unavailable => danger_accent(theme)
+    }
+}
+
+pub fn plot_series_ink(theme: ui.Theme, index: u64) -> ui.Color {
+    match index % 4u64 {
+        0u64 => brand_accent(theme)
+        1u64 => hazard_accent(theme)
+        2u64 => text_color(theme)
+        _ => muted_color(theme)
+    }
+}
+
+pub fn plot_band_ink(theme: ui.Theme, kind: PlotBandKind) -> ui.Color {
+    match kind {
+        PlotBandKind.Calibration => brand_accent(theme)
+        PlotBandKind.Threshold => hazard_accent(theme)
+        PlotBandKind.SoftLimit => hazard_accent(theme)
+        PlotBandKind.Quantile => muted_color(theme)
+    }
+}
+
+pub fn plot_marker_ink(theme: ui.Theme, kind: PlotMarkerKind) -> ui.Color {
+    match kind {
+        PlotMarkerKind.Onset => brand_accent(theme)
+        PlotMarkerKind.Threshold => hazard_accent(theme)
+        PlotMarkerKind.CalibrationPoint => brand_accent(theme)
+        PlotMarkerKind.Peak => text_color(theme)
+        PlotMarkerKind.Cursor => muted_color(theme)
+        PlotMarkerKind.Median => muted_color(theme)
+    }
+}
+
+priv fn plot_view_clamp(value: f32, min_value: f32, max_value: f32) -> f32 {
+    if !std.f32.is_finite(value) {
+        return min_value
+    }
+    if max_value < min_value {
+        return min_value
+    }
+    if value < min_value {
+        min_value
+    } else if value > max_value {
+        max_value
+    } else {
+        value
+    }
+}
+
+priv fn plot_view_push_rect<Msg>(
+    mut v: ui.View<Msg>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    fill: ui.Color,
+    border: ui.Color,
+    border_w: f32,
+) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
+        return
+    }
+    if !(w > 0.0 && h > 0.0) {
+        return
+    }
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(x, y, w, h)
+        fill
+        radius
+        border_w
+        border_color: border
+    })
+}
+
+priv fn plot_view_push_text<Msg>(
+    mut v: ui.View<Msg>,
+    text: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    size_pt: f32,
+    face: u8,
+    align: ui.TextAlign,
+    color: ui.Color,
+) {
+    if text.len() == 0u64 {
+        return
+    }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
+        return
+    }
+    if !(w > 0.0 && h > 0.0) || !(size_pt > 0.0) {
+        return
+    }
+    let _ = v.paint_text(text, ui.PaintText {
+        at: ui.Rect.new(x, y, w, h)
+        color
+        font: ui.Font.aligned(size_pt, face, align)
+    })
+}
+
+priv fn plot_view_paint_strokes(scene: PlotScene, theme: ui.Theme, mut c: ui.canvas.Ctx) {
+    let area = scene.layout.plot_area
+    let metrics = scene.layout.metrics
+    let stroke_width = metrics.stroke_width_pts
+    let marker_period = metrics.legend_swatch_pts
+    for marker in scene.markers {
+        if ui.canvas.Ctx.len(c) >= ui.canvas.CTX_STROKES {
+            continue
+        }
+        let ink = plot_marker_ink(theme, marker.kind)
+        let style = ui.canvas.StrokeStyle {
+            width: stroke_width
+            ink: ink
+            caps: ui.CAP_DASH
+            dash_period: marker_period
+            dash_duty: 0.5
+        }
+        if marker.axis is PlotAxisId.X {
+            let x = area.x + marker.position * area.w
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x, area.y), ui.canvas.Pt.new(x, area.y + area.h), style)
+        } else {
+            let y = area.y + area.h - marker.position * area.h
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(area.x, y), ui.canvas.Pt.new(area.x + area.w, y), style)
+        }
+    }
+    let series_index = 0u64
+    for series in scene.series {
+        let ink = plot_series_ink(theme, series_index)
+        let style = ui.canvas.StrokeStyle {
+            width: stroke_width
+            ink: ink
+            caps: ui.CAP_ROUND
+        }
+        let point_count = series.points.len()
+        if point_count == 1u64 {
+            match series.points.get_view(0u64) {
+                .Some(point) => {
+                    if ui.canvas.Ctx.len(c) < ui.canvas.CTX_STROKES {
+                        let px = area.x + point.u * area.w
+                        let py = area.y + area.h - point.v * area.h
+                        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(px + 0.5, py), style)
+                    }
+                }
+                .None => ()
+            }
+        } else if point_count > 1u64 {
+            let previous = ui.canvas.Pt.new(0.0, 0.0)
+            let has_previous = false
+            for point in series.points {
+                let current = ui.canvas.Pt.new(
+                    area.x + point.u * area.w,
+                    area.y + area.h - point.v * area.h,
+                )
+                if has_previous && ui.canvas.Ctx.len(c) < ui.canvas.CTX_STROKES {
+                    ui.canvas.Ctx.line(mut c, previous, current, style)
+                }
+                previous = current
+                has_previous = true
+            }
+        }
+        series_index += 1u64
+    }
+}
+
+priv fn plot_view_draw_surface<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    scene: PlotScene,
+    theme: ui.Theme,
+    rem: f32,
+    display_state: PlotState,
+    display_message: str,
+) {
+    let bounds = scene.layout.bounds
+    let area = scene.layout.plot_area
+    let metrics = scene.layout.metrics
+    let view_w = bounds.w
+    let view_h = bounds.h
+    let grid_w = metrics.grid_width_pts
+    let tick_len = metrics.tick_length_pts
+    let tick_gap = rem * PLOT_TICK_GAP_REM
+    let label_box_w = rem * PLOT_TICK_LABEL_WIDTH_REM
+    let label_box_h = rem * PLOT_TICK_LABEL_HEIGHT_REM
+    let axis_title_h = rem * PLOT_AXIS_TITLE_HEIGHT_REM
+    v.stack(key, ui.Box { w: .Fixed { pt: view_w }, h: .Fixed { pt: view_h } }, |mut v| {
+        plot_view_push_rect(
+            mut v,
+            area.x,
+            area.y,
+            area.w,
+            area.h,
+            0.0,
+            background_color(theme),
+            ui.Color.clear(),
+            0.0,
+        )
+        for band in scene.bands {
+            let ink = ui.Color.with_alpha(plot_band_ink(theme, band.kind), PLOT_BAND_ALPHA)
+            if band.axis is PlotAxisId.Y {
+                let top = area.y + area.h - band.end * area.h
+                let height = (band.end - band.start) * area.h
+                plot_view_push_rect(mut v, area.x, top, area.w, height, 0.0, ink, ui.Color.clear(), 0.0)
+            } else {
+                let left = area.x + band.start * area.w
+                let width = (band.end - band.start) * area.w
+                plot_view_push_rect(mut v, left, area.y, width, area.h, 0.0, ink, ui.Color.clear(), 0.0)
+            }
+        }
+        let grid_ink = ui.Color.with_alpha(boundary_color(theme), PLOT_GRID_ALPHA)
+        let axis_ink = boundary_color(theme)
+        plot_view_push_rect(mut v, area.x, area.y, grid_w, area.h, 0.0, axis_ink, ui.Color.clear(), 0.0)
+        plot_view_push_rect(mut v, area.x, area.y + area.h, area.w, grid_w, 0.0, axis_ink, ui.Color.clear(), 0.0)
+        for tick in scene.x_axis.ticks {
+            let x = area.x + tick.position * area.w
+            plot_view_push_rect(mut v, x, area.y, grid_w, area.h, 0.0, grid_ink, ui.Color.clear(), 0.0)
+            plot_view_push_rect(mut v, x, area.y + area.h, grid_w, tick_len, 0.0, axis_ink, ui.Color.clear(), 0.0)
+            let label_x = plot_view_clamp(x - label_box_w * 0.5, 0.0, view_w - label_box_w)
+            plot_view_push_text(
+                mut v,
+                tick.label,
+                label_x,
+                area.y + area.h + tick_len + tick_gap,
+                label_box_w,
+                label_box_h,
+                metrics.small_font_pts,
+                ui.FACE_TABULAR_MONO,
+                ui.TextAlign.Center,
+                muted_color(theme),
+            )
+        }
+        for tick in scene.y_axis.ticks {
+            let y = area.y + area.h - tick.position * area.h
+            plot_view_push_rect(mut v, area.x, y, area.w, grid_w, 0.0, grid_ink, ui.Color.clear(), 0.0)
+            plot_view_push_rect(mut v, area.x - tick_len, y, tick_len, grid_w, 0.0, axis_ink, ui.Color.clear(), 0.0)
+            let label_w = area.x - tick_len - tick_gap
+            let label_y = plot_view_clamp(y - label_box_h * 0.5, 0.0, view_h - label_box_h)
+            plot_view_push_text(
+                mut v,
+                tick.label,
+                0.0,
+                label_y,
+                label_w,
+                label_box_h,
+                metrics.small_font_pts,
+                ui.FACE_TABULAR_MONO,
+                ui.TextAlign.Right,
+                muted_color(theme),
+            )
+        }
+        plot_view_push_text(
+            mut v,
+            scene.x_axis.title,
+            area.x,
+            view_h - axis_title_h,
+            area.w,
+            axis_title_h,
+            metrics.label_font_pts,
+            ui.FACE_MEDIUM,
+            ui.TextAlign.Center,
+            muted_color(theme),
+        )
+        if display_message.len() > 0u64 {
+            let message_ink = plot_state_ink(theme, display_state)
+            plot_view_push_text(
+                mut v,
+                display_message,
+                0.0,
+                area.y + area.h * 0.5 - label_box_h * 0.5,
+                view_w,
+                label_box_h,
+                metrics.label_font_pts,
+                ui.FACE_SEMIBOLD,
+                ui.TextAlign.Center,
+                message_ink,
+            )
+        }
+        v.canvas_static("plot-strokes", ui.Size { w: view_w, h: view_h }, |mut c| {
+            plot_view_paint_strokes(scene, theme, mut c)
+        })
+    })
+}
+
+pub fn draw_plot_model<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    model: PlotModel,
+    theme: ui.Theme,
+    rem: f32,
+) {
+    let metrics = plot_layout_metrics(rem)
+    let active_rem = metrics.rem
+    let width = active_rem * PLOT_VIEW_WIDTH_REM
+    let height = active_rem * PLOT_CANVAS_HEIGHT_REM
+    let bounds = PlotBounds { x: 0.0, y: 0.0, w: width, h: height }
+    let model_valid = try {
+        model.validate()?
+        true
+    } catch {
+        _ => false
+    }
+    let fallback = PlotModel.for_kind(
+        model.kind,
+        PlotState.Unavailable,
+        model.provenance,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+    let scene: PlotScene = try {
+        if model_valid {
+            plot_scene(model, bounds, active_rem)?
+        } else {
+            plot_scene(fallback, bounds, active_rem)?
+        }
+    } catch {
+        _ => return
+    }
+    let display_state: PlotState = if model_valid { model.state } else { PlotState.Unavailable }
+    let display_message: str = if model_valid { model.state.message() } else { "Plot unavailable: invalid model" }
+    let provenance_badge = model.provenance.badge()
+    let provenance_label = provenance_badge.label.clone()
+    let provenance_tone = provenance_badge.tone
+    let status_badge = display_state.badge()
+    let status_label = plot_state_badge_label(display_state)
+    let status_ink = if !model_valid {
+        danger_accent(theme)
+    } else if status_badge.label.len() == 0u64 {
+        text_color(theme)
+    } else {
+        plot_badge_ink(theme, status_badge.tone)
+    }
+    let title_style = v.style(ui.Style {
+        color: .Some(text_color(theme))
+        font: ui.Font.sized(active_rem * PLOT_HEADING_FONT_REM, ui.FACE_SEMIBOLD)
+    })
+    let axis_style = v.style(ui.Style {
+        color: .Some(muted_color(theme))
+        font: ui.Font.sized(active_rem * PLOT_LABEL_FONT_REM, ui.FACE_MEDIUM)
+    })
+    let legend_style = v.style(ui.Style {
+        color: .Some(muted_color(theme))
+        font: ui.Font.sized(active_rem * PLOT_SMALL_FONT_REM, ui.FACE_REGULAR)
+    })
+    let state_style = v.style(ui.Style {
+        color: .Some(plot_state_ink(theme, display_state))
+        font: ui.Font.sized(active_rem * PLOT_LABEL_FONT_REM, ui.FACE_MEDIUM)
+    })
+    let provenance_style = v.style(ui.Style {
+        color: .Some(plot_badge_ink(theme, provenance_tone))
+        font: ui.Font.sized(active_rem * PLOT_SMALL_FONT_REM, ui.FACE_SEMIBOLD)
+    })
+    let status_style = v.style(ui.Style {
+        color: .Some(status_ink)
+        font: ui.Font.sized(active_rem * PLOT_SMALL_FONT_REM, ui.FACE_SEMIBOLD)
+    })
+    let summary = if model_valid {
+        plot_model_status_line(model)
+    } else {
+        plot_model_status_line(fallback)
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: active_rem * PLOT_VIEW_GAP_REM }, |mut v| {
+        v.describe(0u8, summary)
+        v.row("plot-header", ui.Box { w: .Fill, h: .Hug, gap: active_rem * PLOT_VIEW_GAP_REM, align: .Baseline }, |mut v| {
+            v.text_box("plot-title", model.title, .Fill, .Hug, title_style)
+            v.text("plot-provenance", provenance_label, provenance_style)
+            v.text("plot-status", status_label, status_style)
+        })
+        v.text_box("plot-axes", plot_model_axis_summary(model), .Fill, .Hug, axis_style)
+        plot_view_draw_surface(mut v, "plot-surface", scene, theme, active_rem, display_state, display_message)
+        if display_message.len() > 0u64 {
+            v.text_box("plot-state", display_message, .Fill, .Hug, state_style)
+        }
+        if model.legends.len() > 0u64 {
+            v.col("plot-legends", ui.Box { w: .Fill, h: .Hug, gap: active_rem * PLOT_VIEW_GAP_REM }, |mut v| {
+                let legend_index = 0u64
+                for legend in model.legends {
+                    let legend_key = "plot-legend-${legend_index}"
+                    let legend_text = "${legend.role.label()}: ${legend.label}"
+                    v.text_box(legend_key, legend_text, .Fill, .Hug, legend_style)
+                    legend_index += 1u64
+                }
+            })
+        }
+    })
+}

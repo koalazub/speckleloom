@@ -62,7 +62,7 @@ enum PanelPolicy {
         guard accepted else {
             return .cancelled
         }
-        guard let path = selectedPath, !path.isEmpty else {
+        guard let path = selectedPath, !path.isEmpty, !path.contains("\0") else {
             return .selectionMissing
         }
         return .selected(path: path)
@@ -166,10 +166,11 @@ enum NativePanels {
         if windowNumber == 0 {
             return .appModal
         }
-        guard windowNumber > 0 else {
+        guard windowNumber > 0,
+              let number = Int(exactly: windowNumber) else {
             return .failure(.invalidRequest)
         }
-        guard let window = application.window(withWindowNumber: Int(windowNumber)) else {
+        guard let window = application.window(withWindowNumber: number) else {
             return .failure(.noWindow)
         }
         return .window(window)

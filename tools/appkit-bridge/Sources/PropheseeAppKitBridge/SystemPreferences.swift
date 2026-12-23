@@ -42,8 +42,8 @@ enum SystemAppearance: Equatable, Sendable {
             return .unknown
         }
         let names: [NSAppearance.Name] = [
-            .accessibilityHighContrastAqua,
             .accessibilityHighContrastDarkAqua,
+            .accessibilityHighContrastAqua,
             .darkAqua,
             .aqua
         ]
@@ -113,13 +113,28 @@ final class SystemPreferencesObserver {
         case workspace(NSObjectProtocol)
     }
 
-    private let callback: @convention(c) (UInt32) -> Void
+    private let emitChange: @MainActor (UInt32) -> Void
     private var observations: [Observation] = []
     private var lifecycle: Lifecycle = .active
 
     init(callbacks: SystemPreferencesCallbacks) {
-        self.callback = callbacks.callback
-        self.observations = []
+        let callback = callbacks.callback
+        self.emitChange = { code in
+            callback(code)
+        }
+        installObservers()
+    }
+
+    init(changeHandler: @escaping @MainActor (UInt32) -> Void) {
+        self.emitChange = changeHandler
+        installObservers()
+    }
+
+    isolated deinit {
+        stop()
+    }
+
+    private func installObservers() {
         let themeToken = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
             object: nil,
@@ -132,7 +147,7 @@ final class SystemPreferencesObserver {
                 self.emit(.appearance)
             }
         }
-        let accessibilityToken = NotificationCenter.default.addObserver(
+        let accessibilityToken = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil,
             queue: .main
@@ -150,10 +165,6 @@ final class SystemPreferencesObserver {
         ]
     }
 
-    isolated deinit {
-        stop()
-    }
-
     func stop() {
         guard lifecycle == .active else {
             return
@@ -164,7 +175,7 @@ final class SystemPreferencesObserver {
             case .distributed(let token):
                 DistributedNotificationCenter.default().removeObserver(token)
             case .workspace(let token):
-                NotificationCenter.default.removeObserver(token)
+                NSWorkspace.shared.notificationCenter.removeObserver(token)
             }
         }
         observations.removeAll()
@@ -174,6 +185,6 @@ final class SystemPreferencesObserver {
         guard lifecycle == .active else {
             return
         }
-        callback(change.rawValue)
+        emitChange(change.rawValue)
     }
 }

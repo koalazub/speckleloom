@@ -10,7 +10,7 @@ Event cameras detect brightness changes asynchronously at microsecond resolution
 
 Prophesee Capture brings event capture, bench instrumentation, physical shaker safety, and read-only recording replay into one deterministic desktop application built specifically for tactile sensing experiments.
 
-![Prophesee Capture end-to-end tactile capture pipeline](docs/diagrams/01-mission-overview.svg)
+<img src="docs/diagrams/01-mission-overview.svg" alt="Prophesee Capture end-to-end tactile capture pipeline" width="100%">
 
 ---
 
@@ -24,7 +24,7 @@ A laser illuminates an elastomer tactile skin while a mechanical shaker applies 
 - **Piezo contact sensor** records tactile contact timing.
 - **Bench display darkening** blanks instrument front panels over SCPI to keep ambient light off the dark optical bench during trials.
 
-![Laser-speckle tactile bench apparatus and instrument connections](docs/diagrams/02-experiment-apparatus.svg)
+<img src="docs/diagrams/02-experiment-apparatus.svg" alt="Laser-speckle tactile bench apparatus and instrument connections" width="100%">
 
 ---
 
@@ -32,7 +32,7 @@ A laser illuminates an elastomer tactile skin while a mechanical shaker applies 
 
 Prophesee Capture is written in [Blood](https://blood-lang.org), a memory-safe native systems language with no garbage collector and compile-time effect tracking. Building the UI and core data paths directly in Blood gives the app predictable low-latency frame pacing for millions of events per second, minimal idle CPU usage, explicit control over memory bounds and side effects, and a single native Apple Silicon executable backed by Blood's GPU-accelerated `pkg/ui` toolkit and standard library (`zstd`, filesystem, clock), paired only with minimal Swift AppKit helpers for macOS hardware hooks.
 
-![Pure Blood native architecture on Apple Silicon](docs/diagrams/03-blood-architecture.svg)
+<img src="docs/diagrams/03-blood-architecture.svg" alt="Pure Blood native architecture on Apple Silicon" width="100%">
 
 ---
 
@@ -44,7 +44,7 @@ The app opens one hardware or file stream and fans data into isolated channels. 
 - **MCAP recordings** store indexed events, triggers, piezo samples, LVDT samples, clock anchors, and operator context for replay and analysis.
 - **Derived views** (live preview, plots, and optional Rerun inspection) stay decoupled and never overwrite source recordings.
 
-![One open event stream fanning into four fault-isolated channels](docs/diagrams/04-independent-channels.svg)
+<img src="docs/diagrams/04-independent-channels.svg" alt="One open event stream fanning into four fault-isolated channels" width="100%">
 
 ---
 
@@ -52,7 +52,7 @@ The app opens one hardware or file stream and fans data into isolated channels. 
 
 Because the waveform generator drives a physical shaker through a power amplifier, the interface treats hardware state conservatively: an unreachable or unqueried device stays **`Unknown`** and is never reported as `OFF` or `0`. Arming requires verified readback, and explicit disarming (`OUTPut OFF` and sync off) governs recording stop, faults, quit, and source changes alongside an always-reachable **`Disarm Shaker`** control.
 
-![Physical shaker safety and truthful output state machine](docs/diagrams/05-shaker-safety-lifecycle.svg)
+<img src="docs/diagrams/05-shaker-safety-lifecycle.svg" alt="Physical shaker safety and truthful output state machine" width="100%">
 
 ---
 
@@ -60,15 +60,15 @@ Because the waveform generator drives a physical shaker through a power amplifie
 
 The window is organized into three panes: a left rail for source, setup, and bench controls; a centre viewport for event preview and signal plots; and a right rail for recording, safety status, and replay inspection. Away from the physical bench, the same app opens existing `.mcap` trials read-only for timeline scrubbing, filtering, provenance inspection, and Rerun export without modifying the source files.
 
-![Three-pane workspace for live bench capture and read-only offline replay](docs/diagrams/06-workspace-and-replay.svg)
+<img src="docs/diagrams/06-workspace-and-replay.svg" alt="Three-pane workspace for live bench capture and read-only offline replay" width="100%">
 
 ---
 
 ## Running and further documentation
 
-The repository uses a Nix flake for reproducible tooling and `just` as its stable task entry point so commands stay discoverable even as workflows evolve. Enter the environment (`nix develop` or `direnv allow`) and run `just --list` to see current build, test, package, and install tasks. Live EVK4 and physical shaker rig validation remain a separate lab acceptance gate from software and offline replay verification; current synthetic/replay benchmarks and the locally generated poster source are documented in `docs/benchmarks.md`.
+The repository uses a Nix flake for reproducible tooling and `just` as its stable task entry point so commands stay discoverable even as workflows evolve. Enter the environment (`nix develop` or `direnv allow`) and run `just --list` to see current build, test, package, and install tasks. Live EVK4 and physical shaker rig validation remain a separate lab acceptance gate from software and offline replay verification; current real-MCAP pipeline benchmarks and report are documented in `docs/benchmarks.md`.
 
-![Reproducible Nix environment, just task surface, and separate verification gates](docs/diagrams/07-dev-workflow.svg)
+<img src="docs/diagrams/07-dev-workflow.svg" alt="Reproducible Nix environment, just task surface, and separate verification gates" width="100%">
 
 - [docs/benchmarks.md](docs/benchmarks.md) — Three-cohort benchmark methodology, Pure Blood results, caveats, poster provenance, and rerun commands.
 - [docs/blood-ui-audit.md](docs/blood-ui-audit.md) — Active UI, host, and physical shaker safety audit findings.

@@ -8,8 +8,9 @@ pub enum Mode {
     BenchReplay { input: str, output: str, seek_samples: u64 }
     BenchReplaySeries { input: str, output_dir: str, runs: u64, seek_samples: u64 }
     BenchEventRender { output_json: str, screenshot_png: str, frames: u64 }
-    BenchmarkReport { reference: str, output_json: str, output_svg: str }
-    BenchmarkPoster { reference: str, output_png: str }
+    RealBenchReplay { input: str, output: str }
+    RealBenchPreview { input: str, output: str, screenshot: str, max_frames: u64 }
+    RealBenchSuite { recordings_dir: str, output_dir: str, report_json: str, report_svg: str }
     NeedleApproximation { input: str, output: str }
     InvalidUsage
 }
@@ -19,15 +20,6 @@ pub fn parse_cli(args: [str]) -> Mode {
     let n: u64 = args.len
     while i < n {
         let arg: str = args[i]
-        if arg == "--benchmark-report" {
-            if i != 0u64 || n != 4u64 {
-                return .InvalidUsage
-            }
-            let reference: str = args[1u64].clone()
-            let output_json: str = args[2u64].clone()
-            let output_svg: str = args[3u64].clone()
-            return .BenchmarkReport { reference, output_json, output_svg }
-        }
         if arg == "--bench-replay-series" {
             if i != 0u64 || i + 2u64 >= n {
                 return .InvalidUsage
@@ -55,14 +47,6 @@ pub fn parse_cli(args: [str]) -> Mode {
             }
             return .BenchReplaySeries { input, output_dir, runs, seek_samples }
         }
-        if arg == "--benchmark-poster" {
-            if i != 0u64 || n != 3u64 {
-                return .InvalidUsage
-            }
-            let reference: str = args[1u64].clone()
-            let output_png: str = args[2u64].clone()
-            return .BenchmarkPoster { reference, output_png }
-        }
         if arg == "--needle-approximation" {
             if i != 0u64 || n != 3u64 {
                 return .InvalidUsage
@@ -70,6 +54,41 @@ pub fn parse_cli(args: [str]) -> Mode {
             let input: str = args[1u64].clone()
             let output: str = args[2u64].clone()
             return .NeedleApproximation { input, output }
+        }
+        if arg == "--bench-real-replay" {
+            if i != 0u64 || n != 3u64 {
+                return .InvalidUsage
+            }
+            let input: str = args[1u64].clone()
+            let output: str = args[2u64].clone()
+            return .RealBenchReplay { input, output }
+        }
+        if arg == "--bench-real-suite" {
+            if i != 0u64 || n != 5u64 {
+                return .InvalidUsage
+            }
+            let recordings_dir: str = args[1u64].clone()
+            let output_dir: str = args[2u64].clone()
+            let report_json: str = args[3u64].clone()
+            let report_svg: str = args[4u64].clone()
+            return .RealBenchSuite { recordings_dir, output_dir, report_json, report_svg }
+        }
+        if arg == "--bench-real-preview" {
+            if i != 0u64 || n < 4u64 || n > 5u64 {
+                return .InvalidUsage
+            }
+            let input: str = args[1u64].clone()
+            let output: str = args[2u64].clone()
+            let screenshot: str = args[3u64].clone()
+            let max_frames: u64 = if n == 5u64 {
+                match parse_u64_arg(args[4u64]) {
+                    .Some(value) => if value == 0u64 { return .InvalidUsage } else { value },
+                    .None => return .InvalidUsage,
+                }
+            } else {
+                REAL_BENCH_PREVIEW_DEFAULT_MAX_FRAMES
+            }
+            return .RealBenchPreview { input, output, screenshot, max_frames }
         }
         if arg == "--bench-replay" {
             if i != 0u64 || i + 2u64 >= n {
@@ -187,80 +206,6 @@ pub fn run_needle_approximation(input: str, output: str) -> u8 needs { std.sys.F
     if written { 0u8 } else { 1u8 }
 }
 
-pub fn run_benchmark_poster(reference: str, output_png: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
-    let evidence: BenchmarkEvidence = try {
-        load_benchmark_evidence(reference)?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("benchmark-poster failed to load evidence: ${err.message()}")
-            return 1u8
-        }
-    }
-    let report: BenchmarkReport = try {
-        build_benchmark_report(evidence)?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("benchmark-poster validation failed: ${err.message()}")
-            return 1u8
-        }
-    }
-    let saved: bool = try {
-        render_benchmark_poster(report, output_png)?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("benchmark-poster failed: ${err.message()}")
-            return 1u8
-        }
-    }
-    if saved { 0u8 } else {
-        std.sys.Stdio.eprintln("benchmark-poster failed to save ${output_png}")
-        1u8
-    }
-}
 
-pub fn run_benchmark_report(reference: str, output_json: str, output_svg: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let evidence: BenchmarkEvidence = try {
-        load_benchmark_evidence(reference)?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("benchmark-report failed to load evidence: ${err.message()}")
-            return 1u8
-        }
-    }
-    let report: BenchmarkReport = try {
-        build_benchmark_report(evidence)?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("benchmark-report validation failed: ${err.message()}")
-            return 1u8
-        }
-    }
-    let json_text: str = benchmark_report_json(report)
-    let svg_text: str = benchmark_svg(report)
-    let json_written: bool = try {
-        std.sys.write_text(output_json, json_text)?
-        true
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("benchmark-report failed to write ${output_json}: ${kind.message()}")
-            false
-        }
-    }
-    if !json_written {
-        return 1u8
-    }
-    let svg_written: bool = try {
-        std.sys.write_text(output_svg, svg_text)?
-        true
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("benchmark-report failed to write ${output_svg}: ${kind.message()}")
-            false
-        }
-    }
-    if svg_written {
-        0u8
-    } else {
-        1u8
-    }
-}
+
+
