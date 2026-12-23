@@ -1,0 +1,5061 @@
+namespace prophesee_capture
+
+pub const CONTEXT_UI_MIN_TARGET_HEIGHT_REM: f32 = 1.75
+pub const CONTEXT_UI_MIN_TARGET_WIDTH_REM: f32 = 2.5
+pub const CONTEXT_UI_CONTROL_PAD_X_REM: f32 = 0.625
+pub const CONTEXT_UI_CONTROL_PAD_Y_REM: f32 = 0.5
+pub const CONTEXT_UI_SECTION_GAP_REM: f32 = 0.5
+pub const CONTEXT_UI_ROW_GAP_REM: f32 = 0.25
+pub const CONTEXT_UI_CONTROL_GAP_REM: f32 = 0.5
+pub const CONTEXT_UI_BORDER_WIDTH_REM: f32 = 0.125
+pub const CONTEXT_UI_RADIUS_REM: f32 = 0.375
+pub const CONTEXT_UI_FOCUS_RING_WIDTH_REM: f32 = 0.125
+pub const CONTEXT_UI_HEADING_FONT_REM: f32 = 1.0
+pub const CONTEXT_UI_BODY_FONT_REM: f32 = 0.875
+pub const CONTEXT_UI_SMALL_FONT_REM: f32 = 0.75
+pub const CONTEXT_UI_MIN_TARGET_POINTS: f32 = 24.0
+pub const CONTEXT_UI_QUALIFICATION: str = "operator_declaration_not_validation"
+
+@derive(Copy, Eq, Show)
+pub struct ContextUiMetrics {
+    pub rem_size: f32
+    pub min_target_height_pts: f32
+    pub min_target_width_pts: f32
+    pub pad_x_pts: f32
+    pub pad_y_pts: f32
+    pub section_gap_pts: f32
+    pub row_gap_pts: f32
+    pub control_gap_pts: f32
+    pub border_width_pts: f32
+    pub radius_pts: f32
+    pub focus_ring_width_pts: f32
+    pub heading_font_pts: f32
+    pub body_font_pts: f32
+    pub small_font_pts: f32
+}
+
+pub fn context_ui_metrics(rem: f32) -> ContextUiMetrics {
+    let safe_rem: f32 = if std.f32.is_finite(rem) && rem > 0.0 { rem } else { MIN_REM }
+    ContextUiMetrics {
+        rem_size: safe_rem
+        min_target_height_pts: safe_rem * CONTEXT_UI_MIN_TARGET_HEIGHT_REM
+        min_target_width_pts: safe_rem * CONTEXT_UI_MIN_TARGET_WIDTH_REM
+        pad_x_pts: safe_rem * CONTEXT_UI_CONTROL_PAD_X_REM
+        pad_y_pts: safe_rem * CONTEXT_UI_CONTROL_PAD_Y_REM
+        section_gap_pts: safe_rem * CONTEXT_UI_SECTION_GAP_REM
+        row_gap_pts: safe_rem * CONTEXT_UI_ROW_GAP_REM
+        control_gap_pts: safe_rem * CONTEXT_UI_CONTROL_GAP_REM
+        border_width_pts: safe_rem * CONTEXT_UI_BORDER_WIDTH_REM
+        radius_pts: safe_rem * CONTEXT_UI_RADIUS_REM
+        focus_ring_width_pts: safe_rem * CONTEXT_UI_FOCUS_RING_WIDTH_REM
+        heading_font_pts: safe_rem * CONTEXT_UI_HEADING_FONT_REM
+        body_font_pts: safe_rem * CONTEXT_UI_BODY_FONT_REM
+        small_font_pts: safe_rem * CONTEXT_UI_SMALL_FONT_REM
+    }
+}
+
+pub fn ContextUiMetrics.meets_min_target(metrics: ContextUiMetrics) -> bool {
+    metrics.min_target_height_pts >= CONTEXT_UI_MIN_TARGET_POINTS
+        && metrics.min_target_width_pts > 0.0
+        && metrics.focus_ring_width_pts > 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextUiSurface { Settings, RecordingContext, Provenance }
+
+pub fn ContextUiSurface.key(surface: ContextUiSurface) -> str {
+    match surface {
+        ContextUiSurface.Settings => "settings"
+        ContextUiSurface.RecordingContext => "recording_context"
+        ContextUiSurface.Provenance => "provenance"
+    }
+}
+
+pub fn ContextUiSurface.label(surface: ContextUiSurface) -> str {
+    match surface {
+        ContextUiSurface.Settings => "Settings"
+        ContextUiSurface.RecordingContext => "Recording Context"
+        ContextUiSurface.Provenance => "Provenance"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextUiDialogRole { Dialog, Inspector }
+
+pub fn ContextUiDialogRole.key(role: ContextUiDialogRole) -> str {
+    match role {
+        ContextUiDialogRole.Dialog => "dialog"
+        ContextUiDialogRole.Inspector => "inspector"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextUiControlRole { Button, Toggle, Choice, TextInput, ReadOnlyValue }
+
+pub fn ContextUiControlRole.key(role: ContextUiControlRole) -> str {
+    match role {
+        ContextUiControlRole.Button => "button"
+        ContextUiControlRole.Toggle => "toggle"
+        ContextUiControlRole.Choice => "choice"
+        ContextUiControlRole.TextInput => "text_input"
+        ContextUiControlRole.ReadOnlyValue => "read_only_value"
+    }
+}
+
+pub fn ContextUiControlRole.label(role: ContextUiControlRole) -> str {
+    match role {
+        ContextUiControlRole.Button => "Button"
+        ContextUiControlRole.Toggle => "Toggle"
+        ContextUiControlRole.Choice => "Choice"
+        ContextUiControlRole.TextInput => "Text input"
+        ContextUiControlRole.ReadOnlyValue => "Read-only value"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextUiDisabledReason {
+    NoPendingChanges
+    FrozenForRecording
+    ReadOnlyInspector
+    NoContextLoaded
+    NoSummaryLoaded
+    NoFrozenSummary
+    NoActiveScan
+    ScanInProgress
+    DirtyCloseConfirmation
+    ValidationPending
+    NoRecordingPath
+    NothingToCopy
+    NoSettingsPath
+}
+
+pub fn ContextUiDisabledReason.key(reason: ContextUiDisabledReason) -> str {
+    match reason {
+        ContextUiDisabledReason.NoPendingChanges => "no_pending_changes"
+        ContextUiDisabledReason.FrozenForRecording => "frozen_for_recording"
+        ContextUiDisabledReason.ReadOnlyInspector => "read_only_inspector"
+        ContextUiDisabledReason.NoContextLoaded => "no_context_loaded"
+        ContextUiDisabledReason.NoSummaryLoaded => "no_summary_loaded"
+        ContextUiDisabledReason.NoFrozenSummary => "no_frozen_summary"
+        ContextUiDisabledReason.NoActiveScan => "no_active_scan"
+        ContextUiDisabledReason.ScanInProgress => "scan_in_progress"
+        ContextUiDisabledReason.DirtyCloseConfirmation => "dirty_close_confirmation"
+        ContextUiDisabledReason.ValidationPending => "validation_pending"
+        ContextUiDisabledReason.NoRecordingPath => "no_recording_path"
+        ContextUiDisabledReason.NothingToCopy => "nothing_to_copy"
+        ContextUiDisabledReason.NoSettingsPath => "no_settings_path"
+    }
+}
+
+pub fn ContextUiDisabledReason.label(reason: ContextUiDisabledReason) -> str {
+    match reason {
+        ContextUiDisabledReason.NoPendingChanges => "No pending changes"
+        ContextUiDisabledReason.FrozenForRecording => "Frozen while recording"
+        ContextUiDisabledReason.ReadOnlyInspector => "Read-only inspector"
+        ContextUiDisabledReason.NoContextLoaded => "No recording context loaded"
+        ContextUiDisabledReason.NoSummaryLoaded => "No recording provenance loaded"
+        ContextUiDisabledReason.NoFrozenSummary => "No frozen recording summary"
+        ContextUiDisabledReason.NoActiveScan => "No inspection scan is active"
+        ContextUiDisabledReason.ScanInProgress => "Inspection scan in progress"
+        ContextUiDisabledReason.DirtyCloseConfirmation => "Confirm discard before continuing"
+        ContextUiDisabledReason.ValidationPending => "Correct marked fields first"
+        ContextUiDisabledReason.NoRecordingPath => "No recording path available"
+        ContextUiDisabledReason.NothingToCopy => "Nothing available to copy"
+        ContextUiDisabledReason.NoSettingsPath => "No settings file path"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextUiControlState {
+    Enabled
+    On
+    Off
+    Selected
+    Disabled(ContextUiDisabledReason)
+}
+
+pub fn ContextUiControlState.key(state: ContextUiControlState) -> str {
+    match state {
+        ContextUiControlState.Enabled => "enabled"
+        ContextUiControlState.On => "on"
+        ContextUiControlState.Off => "off"
+        ContextUiControlState.Selected => "selected"
+        ContextUiControlState.Disabled(reason) => "disabled.${reason.key()}"
+    }
+}
+
+pub fn ContextUiControlState.label(state: ContextUiControlState) -> str {
+    match state {
+        ContextUiControlState.Enabled => "Enabled"
+        ContextUiControlState.On => "On"
+        ContextUiControlState.Off => "Off"
+        ContextUiControlState.Selected => "Selected"
+        ContextUiControlState.Disabled(reason) => "Disabled: ${reason.label()}"
+    }
+}
+
+pub fn ContextUiControlState.disabled_reason(state: ContextUiControlState) -> Option<ContextUiDisabledReason> {
+    match state {
+        ContextUiControlState.Disabled(reason) => .Some(reason)
+        ContextUiControlState.Enabled
+        | ContextUiControlState.On
+        | ContextUiControlState.Off
+        | ContextUiControlState.Selected => .None
+    }
+}
+
+pub fn ContextUiControlState.is_disabled(state: ContextUiControlState) -> bool {
+    match state {
+        ContextUiControlState.Disabled(_) => true
+        _ => false,
+    }
+}
+
+pub fn ContextUiControlState.is_active(state: ContextUiControlState) -> bool {
+    match state {
+        ContextUiControlState.On | ContextUiControlState.Selected => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextUiTone { Neutral, Status, Success, Warning, Error }
+
+pub fn ContextUiTone.key(tone: ContextUiTone) -> str {
+    match tone {
+        ContextUiTone.Neutral => "neutral"
+        ContextUiTone.Status => "status"
+        ContextUiTone.Success => "success"
+        ContextUiTone.Warning => "warning"
+        ContextUiTone.Error => "error"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextUiNoticeSeverity { Status, Advisory, Error }
+
+pub fn ContextUiNoticeSeverity.key(severity: ContextUiNoticeSeverity) -> str {
+    match severity {
+        ContextUiNoticeSeverity.Status => "status"
+        ContextUiNoticeSeverity.Advisory => "advisory"
+        ContextUiNoticeSeverity.Error => "error"
+    }
+}
+
+pub fn ContextUiNoticePlacement.key(placement: ContextUiNoticePlacement) -> str {
+    match placement {
+        ContextUiNoticePlacement.OverlayTray => "overlay_tray"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextUiNoticePlacement { OverlayTray }
+
+@derive(Copy, Eq, Show)
+pub enum SettingsField {
+    DefaultSource
+    WindowSize
+    OutputDir
+    VoiceCommands
+    AccumulationMs
+    Theme
+    FitToWindow
+    DefaultCentreView
+    NeedleScopeChannel
+    NeedleSoftLimits
+    NeedleCalibration
+    PlaybackShortcuts
+    WavegenWaveform
+    WavegenFrequency
+    WavegenAmplitude
+    WavegenOffset
+    WavegenPhase
+    WavegenSync
+    ScopeCh4Scale
+    ScopeTimebase
+    AutoSetupBench
+    AutoSetupCameraConnect
+    AutoSetupHotPixelCalibration
+    AutoSetupWavegen
+    AutoSetupScope
+    DarkenBenchDisplays
+    DeveloperMode
+}
+
+pub fn SettingsField.key(field: SettingsField) -> str {
+    match field {
+        SettingsField.DefaultSource => "default_source"
+        SettingsField.WindowSize => "window_size"
+        SettingsField.OutputDir => "output_dir"
+        SettingsField.VoiceCommands => "voice_commands"
+        SettingsField.AccumulationMs => "accumulation_ms"
+        SettingsField.Theme => "theme"
+        SettingsField.FitToWindow => "fit_to_window"
+        SettingsField.DefaultCentreView => "default_centre_view"
+        SettingsField.NeedleScopeChannel => "needle_scope_channel"
+        SettingsField.NeedleSoftLimits => "needle_soft_limits"
+        SettingsField.NeedleCalibration => "needle_calibration"
+        SettingsField.PlaybackShortcuts => "playback_shortcuts"
+        SettingsField.WavegenWaveform => "wavegen_waveform"
+        SettingsField.WavegenFrequency => "wavegen_frequency"
+        SettingsField.WavegenAmplitude => "wavegen_amplitude"
+        SettingsField.WavegenOffset => "wavegen_offset"
+        SettingsField.WavegenPhase => "wavegen_phase"
+        SettingsField.WavegenSync => "wavegen_sync"
+        SettingsField.ScopeCh4Scale => "scope_ch4_scale"
+        SettingsField.ScopeTimebase => "scope_timebase"
+        SettingsField.AutoSetupBench => "auto_setup_bench"
+        SettingsField.AutoSetupCameraConnect => "auto_setup_camera_connect"
+        SettingsField.AutoSetupHotPixelCalibration => "auto_setup_hot_pixel_calibration"
+        SettingsField.AutoSetupWavegen => "auto_setup_wavegen"
+        SettingsField.AutoSetupScope => "auto_setup_scope"
+        SettingsField.DarkenBenchDisplays => "darken_bench_displays"
+        SettingsField.DeveloperMode => "developer_mode"
+    }
+}
+
+pub fn SettingsField.label(field: SettingsField) -> str {
+    match field {
+        SettingsField.DefaultSource => "Startup source"
+        SettingsField.WindowSize => "Window size on launch"
+        SettingsField.OutputDir => "Destination folder"
+        SettingsField.VoiceCommands => "Voice commands"
+        SettingsField.AccumulationMs => "Accumulation window"
+        SettingsField.Theme => "Theme"
+        SettingsField.FitToWindow => "Fit preview to window"
+        SettingsField.DefaultCentreView => "Default centre view"
+        SettingsField.NeedleScopeChannel => "Needle scope channel"
+        SettingsField.NeedleSoftLimits => "Needle soft limits"
+        SettingsField.NeedleCalibration => "Needle calibration"
+        SettingsField.PlaybackShortcuts => "Playback shortcut bindings"
+        SettingsField.WavegenWaveform => "Wavegen waveform"
+        SettingsField.WavegenFrequency => "Wavegen frequency"
+        SettingsField.WavegenAmplitude => "Wavegen amplitude"
+        SettingsField.WavegenOffset => "Wavegen DC offset"
+        SettingsField.WavegenPhase => "Wavegen phase"
+        SettingsField.WavegenSync => "Wavegen sync"
+        SettingsField.ScopeCh4Scale => "Scope CH4 scale"
+        SettingsField.ScopeTimebase => "Scope timebase"
+        SettingsField.AutoSetupBench => "Auto-setup bench"
+        SettingsField.AutoSetupCameraConnect => "Auto-connect EVK4 on launch"
+        SettingsField.AutoSetupHotPixelCalibration => "Pre-calibrate hot pixels"
+        SettingsField.AutoSetupWavegen => "Auto-setup Wavegen"
+        SettingsField.AutoSetupScope => "Auto-setup scope"
+        SettingsField.DarkenBenchDisplays => "Darken bench displays"
+        SettingsField.DeveloperMode => "Developer metrics"
+    }
+}
+
+pub fn SettingsField.description(field: SettingsField) -> str {
+    match field {
+        SettingsField.DefaultSource => "Startup capture source persisted for the next launch."
+        SettingsField.WindowSize => "Initial window size persisted for the next launch."
+        SettingsField.OutputDir => "Destination folder for future recordings. Changing it creates no file."
+        SettingsField.VoiceCommands => "Allow configured voice phrases to enqueue existing bridge commands."
+        SettingsField.AccumulationMs => "Preview display accumulation window in milliseconds."
+        SettingsField.Theme => "Application appearance. System follows the active desktop appearance."
+        SettingsField.FitToWindow => "Fit the event preview inside the available viewport."
+        SettingsField.DefaultCentreView => "Centre view selected when a session starts."
+        SettingsField.NeedleScopeChannel => "Oscilloscope channel associated with the LVDT needle signal."
+        SettingsField.NeedleSoftLimits => "Operator soft limits in millimetres. These are not a scientific validation."
+        SettingsField.NeedleCalibration => "Operator-declared LVDT calibration in volts and millimetres."
+        SettingsField.PlaybackShortcuts => "Configured playback keyboard bindings. Duplicate bindings are rejected."
+        SettingsField.WavegenWaveform => "Configured waveform function for bench presets."
+        SettingsField.WavegenFrequency => "Configured waveform frequency in hertz."
+        SettingsField.WavegenAmplitude => "Configured amplitude in volts peak-to-peak into the documented load."
+        SettingsField.WavegenOffset => "Configured DC offset in volts."
+        SettingsField.WavegenPhase => "Configured waveform phase in degrees."
+        SettingsField.WavegenSync => "Configured sync output flag for bench presets."
+        SettingsField.ScopeCh4Scale => "Configured CH4 scale in volts per division."
+        SettingsField.ScopeTimebase => "Configured scope timebase in seconds per division."
+        SettingsField.AutoSetupBench => "Bench preparation automation preference. No hardware is touched here."
+        SettingsField.AutoSetupCameraConnect => "Camera auto-connect preference on launch."
+        SettingsField.AutoSetupHotPixelCalibration => "Hot-pixel calibration preference on launch."
+        SettingsField.AutoSetupWavegen => "Wavegen setup automation preference."
+        SettingsField.AutoSetupScope => "Scope setup automation preference."
+        SettingsField.DarkenBenchDisplays => "Bench display darkening preference. No instrument panel is changed here."
+        SettingsField.DeveloperMode => "Developer metrics visibility. Raw counters appear only from the supervisor."
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextUiAction {
+    SettingsApply
+    SettingsRevert
+    SettingsSave
+    SettingsReload
+    SettingsClose
+    SettingsKeepEditing
+    SettingsDiscardAndClose
+    SettingsEditField(SettingsField)
+    ContextLoad
+    ContextSave
+    ContextClose
+    ContextKeepEditing
+    ContextDiscardAndClose
+    ContextCopyFrozen
+    ContextSetIntent(WireRecordingIntent)
+    ContextSetLoading(LoadingMode)
+    ContextSetCalibration(CalibrationStatus)
+    ContextEditField(ContextField)
+    ContextSetFieldState(ContextField, ContextValueState)
+    ContextSetFieldUnit(QuantityField, ContextUnit)
+    ProvenanceInspect
+    ProvenanceCancel
+    ProvenanceCopyPath
+    ProvenanceCopySummary
+    ProvenanceClose
+}
+
+pub fn ContextUiAction.key(action: ContextUiAction) -> str {
+    match action {
+        ContextUiAction.SettingsApply => "settings.apply"
+        ContextUiAction.SettingsRevert => "settings.revert"
+        ContextUiAction.SettingsSave => "settings.save"
+        ContextUiAction.SettingsReload => "settings.reload"
+        ContextUiAction.SettingsClose => "settings.close"
+        ContextUiAction.SettingsKeepEditing => "settings.keep-editing"
+        ContextUiAction.SettingsDiscardAndClose => "settings.discard-close"
+        ContextUiAction.SettingsEditField(field) => "settings.edit.${field.key()}"
+        ContextUiAction.ContextLoad => "context.load"
+        ContextUiAction.ContextSave => "context.save"
+        ContextUiAction.ContextClose => "context.close"
+        ContextUiAction.ContextKeepEditing => "context.keep-editing"
+        ContextUiAction.ContextDiscardAndClose => "context.discard-close"
+        ContextUiAction.ContextCopyFrozen => "context.copy-frozen"
+        ContextUiAction.ContextSetIntent(intent) => "context.set-intent.${intent.as_str()}"
+        ContextUiAction.ContextSetLoading(mode) => "context.set-loading.${mode.as_str()}"
+        ContextUiAction.ContextSetCalibration(status) => "context.set-calibration.${status.as_str()}"
+        ContextUiAction.ContextEditField(field) => "context.field.${field.key()}"
+        ContextUiAction.ContextSetFieldState(field, state) => "context.field.${field.key()}.${state.as_str()}"
+        ContextUiAction.ContextSetFieldUnit(field, unit) => "context.unit.${field.key()}.${unit.as_str()}"
+        ContextUiAction.ProvenanceInspect => "provenance.inspect"
+        ContextUiAction.ProvenanceCancel => "provenance.cancel"
+        ContextUiAction.ProvenanceCopyPath => "provenance.copy-path"
+        ContextUiAction.ProvenanceCopySummary => "provenance.copy-summary"
+        ContextUiAction.ProvenanceClose => "provenance.close"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ContextUiControl {
+    pub key: str
+    pub label: str
+    pub role: ContextUiControlRole
+    pub state: ContextUiControlState
+    pub focus_key: str
+    pub description: str
+    pub action: ContextUiAction
+    pub min_target_height_pts: f32
+    pub min_target_width_pts: f32
+}
+
+@derive(Eq, Show)
+pub struct ContextUiRow {
+    pub key: str
+    pub label: str
+    pub value: str
+    pub detail: str
+    pub tone: ContextUiTone
+    pub control: Option<ContextUiControl>
+}
+
+@derive(Eq, Show)
+pub struct ContextUiSection {
+    pub key: str
+    pub title: str
+    pub detail: str
+    pub rows: Vec<ContextUiRow>
+}
+
+@derive(Eq, Show)
+pub struct ContextUiNotice {
+    pub key: str
+    pub severity: ContextUiNoticeSeverity
+    pub placement: ContextUiNoticePlacement
+    pub title: str
+    pub detail: str
+    pub actions: Vec<ContextUiControl>
+}
+
+@derive(Eq, Show)
+pub struct ContextUiOutline {
+    pub surface: ContextUiSurface
+    pub role: ContextUiDialogRole
+    pub title: str
+    pub subtitle: str
+    pub focus_key: str
+    pub dirty: bool
+    pub metrics: ContextUiMetrics
+    pub sections: Vec<ContextUiSection>
+    pub notices: Vec<ContextUiNotice>
+}
+
+priv fn context_ui_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn context_ui_fixed2_f32(value: f32) -> str {
+    std.text.fmt_f32_fixed(value, 2u64)
+}
+
+priv fn context_ui_fixed2_f64(value: f64) -> str {
+    std.text.fmt_f64_fixed(value, 2u64)
+}
+
+priv fn context_ui_next_generation(value: u64) -> u64 {
+    let next: u64 = value.wrapping_add(1u64)
+    if next == 0u64 { 1u64 } else { next }
+}
+
+priv fn context_ui_control(
+    metrics: ContextUiMetrics,
+    key: str,
+    label: str,
+    role: ContextUiControlRole,
+    state: ContextUiControlState,
+    description: str,
+    action: ContextUiAction,
+) -> ContextUiControl {
+    ContextUiControl {
+        key: key.clone()
+        label: label.clone()
+        role: role
+        state: state
+        focus_key: action.key()
+        description: description.clone()
+        action: action
+        min_target_height_pts: metrics.min_target_height_pts
+        min_target_width_pts: metrics.min_target_width_pts
+    }
+}
+
+priv fn context_ui_row(
+    key: str,
+    label: str,
+    value: str,
+    detail: str,
+    tone: ContextUiTone,
+    control: Option<ContextUiControl>,
+) -> ContextUiRow {
+    ContextUiRow {
+        key: key.clone()
+        label: label.clone()
+        value: value.clone()
+        detail: detail.clone()
+        tone: tone
+        control: control.clone()
+    }
+}
+
+priv fn context_ui_action_row(
+    metrics: ContextUiMetrics,
+    key: str,
+    label: str,
+    state: ContextUiControlState,
+    description: str,
+    action: ContextUiAction,
+) -> ContextUiRow {
+    let control = context_ui_control(
+        metrics,
+        key,
+        label,
+        ContextUiControlRole.Button,
+        state,
+        description,
+        action,
+    )
+    let detail = if state.is_disabled() { description } else { "" }
+    context_ui_row(
+        key,
+        label,
+        state.label(),
+        detail,
+        if state.is_disabled() { ContextUiTone.Status } else { ContextUiTone.Neutral },
+        .Some(control),
+    )
+}
+
+priv fn context_ui_field_row(
+    metrics: ContextUiMetrics,
+    key: str,
+    label: str,
+    value: str,
+    detail: str,
+    tone: ContextUiTone,
+    role: ContextUiControlRole,
+    state: ContextUiControlState,
+    action: ContextUiAction,
+) -> ContextUiRow {
+    let control = context_ui_control(
+        metrics,
+        key,
+        label,
+        role,
+        state,
+        detail,
+        action,
+    )
+    context_ui_row(key, label, value, detail, tone, .Some(control))
+}
+
+priv fn context_ui_section(key: str, title: str, detail: str, rows: Vec<ContextUiRow>) -> ContextUiSection {
+    ContextUiSection {
+        key: key.clone()
+        title: title.clone()
+        detail: detail.clone()
+        rows: rows.clone()
+    }
+}
+
+priv fn context_ui_notice(
+    key: str,
+    severity: ContextUiNoticeSeverity,
+    title: str,
+    detail: str,
+    actions: Vec<ContextUiControl>,
+) -> ContextUiNotice {
+    ContextUiNotice {
+        key: key.clone()
+        severity: severity
+        placement: ContextUiNoticePlacement.OverlayTray
+        title: title.clone()
+        detail: detail.clone()
+        actions: actions.clone()
+    }
+}
+
+pub fn ContextUiOutline.focused_control(outline: ContextUiOutline) -> Option<ContextUiControl> {
+    let sections = outline.sections.clone()
+    for section in move sections {
+        let rows = section.rows.clone()
+        for row in move rows {
+            match row.control.clone() {
+                .Some(control) if control.focus_key == outline.focus_key => return .Some(control),
+                _ => ()
+            }
+        }
+    }
+    let notices = outline.notices.clone()
+    for notice in move notices {
+        let actions = notice.actions.clone()
+        for action in move actions {
+            if action.focus_key == outline.focus_key {
+                return .Some(action)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ContextUiOutline.control_count(outline: ContextUiOutline) -> u64 {
+    let count: u64 = 0u64
+    let sections = outline.sections.clone()
+    for section in move sections {
+        let rows = section.rows.clone()
+        for row in move rows {
+            let control = row.control
+            if control.is_some() {
+                count += 1u64
+            }
+        }
+    }
+    let notices = outline.notices.clone()
+    for notice in move notices {
+        count += notice.actions.len()
+    }
+    count
+}
+
+priv fn context_ui_push_control(mut out: str, control: ContextUiControl) {
+    out.push(control.key)
+    out.push("|")
+    out.push(control.label)
+    out.push("|")
+    out.push(control.role.key())
+    out.push("|")
+    out.push(control.state.label())
+    out.push("|")
+    out.push(control.focus_key)
+    out.push("|")
+    out.push(context_ui_fixed2_f32(control.min_target_height_pts))
+    out.push("x")
+    out.push(context_ui_fixed2_f32(control.min_target_width_pts))
+    out.push("|")
+    out.push(control.action.key())
+    out.push("|")
+    out.push(control.description)
+}
+
+pub fn render_context_ui_outline(move outline: ContextUiOutline) -> str {
+    let out = ""
+    let metrics = outline.metrics
+    out.push("surface=${outline.surface.key()};role=${outline.role.key()};title=${outline.title};subtitle=${outline.subtitle};focus=${outline.focus_key};dirty=${context_ui_bool_text(outline.dirty)}\n")
+    out.push("metrics=rem:${context_ui_fixed2_f32(metrics.rem_size)};target:${context_ui_fixed2_f32(metrics.min_target_height_pts)}x${context_ui_fixed2_f32(metrics.min_target_width_pts)};pad:${context_ui_fixed2_f32(metrics.pad_x_pts)}x${context_ui_fixed2_f32(metrics.pad_y_pts)};gap:${context_ui_fixed2_f32(metrics.section_gap_pts)};row_gap:${context_ui_fixed2_f32(metrics.row_gap_pts)};control_gap:${context_ui_fixed2_f32(metrics.control_gap_pts)};border:${context_ui_fixed2_f32(metrics.border_width_pts)};radius:${context_ui_fixed2_f32(metrics.radius_pts)};focus_ring:${context_ui_fixed2_f32(metrics.focus_ring_width_pts)};heading:${context_ui_fixed2_f32(metrics.heading_font_pts)};body:${context_ui_fixed2_f32(metrics.body_font_pts)};small:${context_ui_fixed2_f32(metrics.small_font_pts)}\n")
+    let sections = move outline.sections
+    for section in move sections {
+        out.push("section=${section.key};title=${section.title};detail=${section.detail}\n")
+        let rows = move section.rows
+        for row in move rows {
+            out.push("row=${row.key};label=${row.label};value=${row.value};tone=${row.tone.key()};detail=${row.detail};control=")
+            match row.control {
+                .Some(control) => context_ui_push_control(mut out, control),
+                .None => out.push("none"),
+            }
+            out.push("\n")
+        }
+    }
+    let notices = move outline.notices
+    for notice in move notices {
+        out.push("notice=${notice.key};severity=${notice.severity.key()};placement=${notice.placement.key()};title=${notice.title};detail=${notice.detail}\n")
+        let actions = move notice.actions
+        for action in move actions {
+            out.push("notice_control=")
+            context_ui_push_control(mut out, action)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub const CONTEXT_UI_TEXT_FIELDS: [TextField; 7] = [
+    TextField.SkinSample,
+    TextField.CalibrationReference,
+    TextField.ReferenceChannel,
+    TextField.RigIdentity,
+    TextField.ProfileIdentity,
+    TextField.ProfileSha256,
+    TextField.Notes,
+]
+
+pub const CONTEXT_UI_QUANTITY_FIELDS: [QuantityField; 3] = [
+    QuantityField.DriftRate,
+    QuantityField.ContactForce,
+    QuantityField.ContactTiming,
+]
+
+pub const CONTEXT_UI_FIELDS: [ContextField; 10] = [
+    ContextField.Text(TextField.SkinSample),
+    ContextField.Quantity(QuantityField.DriftRate),
+    ContextField.Quantity(QuantityField.ContactForce),
+    ContextField.Quantity(QuantityField.ContactTiming),
+    ContextField.Text(TextField.CalibrationReference),
+    ContextField.Text(TextField.ReferenceChannel),
+    ContextField.Text(TextField.RigIdentity),
+    ContextField.Text(TextField.ProfileIdentity),
+    ContextField.Text(TextField.ProfileSha256),
+    ContextField.Text(TextField.Notes),
+]
+
+pub fn context_unit_label(unit: ContextUnit) -> str {
+    match unit {
+        ContextUnit.Unspecified => "unit not selected"
+        ContextUnit.MicrometersPerSecond => "µm/s"
+        ContextUnit.MillimetersPerSecond => "mm/s"
+        ContextUnit.NewtonsPerSecond => "N/s"
+        ContextUnit.Newtons => "N"
+        ContextUnit.Millinewtons => "mN"
+        ContextUnit.RawCounts => "raw counts"
+        ContextUnit.Seconds => "s"
+        ContextUnit.Milliseconds => "ms"
+        ContextUnit.Microseconds => "µs"
+    }
+}
+
+pub fn context_ui_text_label(value: ContextText) -> str {
+    let state = ContextText.state(value)
+    match state {
+        ContextValueState.Unknown => "Unknown"
+        ContextValueState.NotApplicable => "Not applicable"
+        ContextValueState.Known => {
+            let text = ContextText.value_text(value)
+            if text.trim().len() == 0u64 { "Empty value" } else { text }
+        }
+    }
+}
+
+pub fn context_ui_quantity_parts(value: QuantityValue) -> (str, str) {
+    let state = QuantityValue.state(value)
+    match state {
+        ContextValueState.Unknown => ("Unknown", "")
+        ContextValueState.NotApplicable => ("Not applicable", "")
+        ContextValueState.Known => {
+            match QuantityValue.value_quantity(value) {
+                .Some(quantity) => {
+                    let text = context_ui_fixed2_f64(quantity.value)
+                    if quantity.unit is ContextUnit.Unspecified {
+                        (text, "")
+                    } else {
+                        (text, context_unit_label(quantity.unit))
+                    }
+                }
+                .None => ("Unknown", "")
+            }
+        }
+    }
+}
+
+pub fn context_ui_quantity_label(value: QuantityValue) -> str {
+    let parts = context_ui_quantity_parts(value)
+    let value_text = parts.0
+    let unit_text = parts.1
+    if unit_text.len() == 0u64 {
+        if QuantityValue.state(value) is ContextValueState.Known {
+            let out = ""
+            out.push(value_text)
+            out.push(" (unit not selected)")
+            out
+        } else {
+            value_text
+        }
+    } else {
+        let out = ""
+        out.push(value_text)
+        out.push(" ")
+        out.push(unit_text)
+        out
+    }
+}
+
+pub fn context_ui_quantity_accepts_unit(field: QuantityField, unit: ContextUnit) -> bool {
+    match field {
+        QuantityField.DriftRate => match unit {
+            ContextUnit.MicrometersPerSecond
+            | ContextUnit.MillimetersPerSecond
+            | ContextUnit.NewtonsPerSecond => true,
+            _ => false,
+        }
+        QuantityField.ContactForce => match unit {
+            ContextUnit.Newtons | ContextUnit.Millinewtons | ContextUnit.RawCounts => true,
+            _ => false,
+        }
+        QuantityField.ContactTiming => match unit {
+            ContextUnit.Seconds | ContextUnit.Milliseconds | ContextUnit.Microseconds => true,
+            _ => false,
+        }
+    }
+}
+
+pub fn context_field_label(field: ContextField) -> str {
+    match field {
+        ContextField.Text(TextField.SkinSample) => "Skin sample"
+        ContextField.Quantity(QuantityField.DriftRate) => "Commanded drift rate"
+        ContextField.Quantity(QuantityField.ContactForce) => "Contact-force setting"
+        ContextField.Quantity(QuantityField.ContactTiming) => "Contact-timing setting"
+        ContextField.Text(TextField.CalibrationReference) => "Calibration reference"
+        ContextField.Text(TextField.ReferenceChannel) => "Reference channel"
+        ContextField.Text(TextField.RigIdentity) => "Rig identity"
+        ContextField.Text(TextField.ProfileIdentity) => "Profile identity"
+        ContextField.Text(TextField.ProfileSha256) => "Profile SHA-256"
+        ContextField.Text(TextField.Notes) => "Operator notes"
+    }
+}
+
+pub fn context_field_help(field: ContextField) -> str {
+    match field {
+        ContextField.Text(TextField.SkinSample) => "Identify the sample used. Keep Unknown if it has not been identified."
+        ContextField.Quantity(QuantityField.DriftRate) => "Commanded setting, not measured drift. Choose a unit when supplying a number."
+        ContextField.Quantity(QuantityField.ContactForce) => "Commanded setting. Raw counts do not establish calibrated force."
+        ContextField.Quantity(QuantityField.ContactTiming) => "Nonnegative commanded timing. This does not replace recorded trigger edges."
+        ContextField.Text(TextField.CalibrationReference) => "Identify the calibration record. Required for operator-declared calibration."
+        ContextField.Text(TextField.ReferenceChannel) => "Identify the timing channel. Mark Not applicable when no channel applies."
+        ContextField.Text(TextField.RigIdentity) => "Identify the rig configuration used for this recording."
+        ContextField.Text(TextField.ProfileIdentity) => "Identify the schedule or profile used. Include its path if known."
+        ContextField.Text(TextField.ProfileSha256) => "Supply the profile's 64-character lowercase SHA-256. No hash is inferred."
+        ContextField.Text(TextField.Notes) => "Optional operator notes recorded with this context declaration."
+    }
+}
+
+pub fn context_ui_wire_intent_label(intent: WireRecordingIntent) -> str {
+    match intent {
+        WireRecordingIntent.Bench => "Bench capture"
+        WireRecordingIntent.ResearchDeclared => "Research, operator-declared"
+    }
+}
+
+pub fn context_ui_loading_label(mode: LoadingMode) -> str {
+    match mode {
+        LoadingMode.Unknown => "Unknown"
+        LoadingMode.NotApplicable => "Not applicable"
+        LoadingMode.NoContact => "No contact"
+        LoadingMode.Pressure => "Pressure"
+        LoadingMode.Shear => "Shear"
+        LoadingMode.Combined => "Combined"
+    }
+}
+
+pub fn context_ui_calibration_label(status: CalibrationStatus) -> str {
+    match status {
+        CalibrationStatus.Unknown => "Unknown"
+        CalibrationStatus.NotApplicable => "Not applicable"
+        CalibrationStatus.Uncalibrated => "Uncalibrated"
+        CalibrationStatus.OperatorDeclaredCalibrated => "Calibrated, operator-declared"
+    }
+}
+
+priv fn context_ui_wire_text(context: WireRecordingContext, field: TextField) -> ContextText {
+    match field {
+        TextField.SkinSample => context.skin_sample.clone()
+        TextField.CalibrationReference => context.calibration_reference.clone()
+        TextField.ReferenceChannel => context.reference_channel.clone()
+        TextField.RigIdentity => context.rig_identity.clone()
+        TextField.ProfileIdentity => context.profile_identity.clone()
+        TextField.ProfileSha256 => context.profile_sha256.clone()
+        TextField.Notes => context.notes.clone()
+    }
+}
+
+priv fn context_ui_wire_set_text(
+    mut context: WireRecordingContext,
+    field: TextField,
+    value: ContextText,
+) {
+    match field {
+        TextField.SkinSample => context.skin_sample = value.clone()
+        TextField.CalibrationReference => context.calibration_reference = value.clone()
+        TextField.ReferenceChannel => context.reference_channel = value.clone()
+        TextField.RigIdentity => context.rig_identity = value.clone()
+        TextField.ProfileIdentity => context.profile_identity = value.clone()
+        TextField.ProfileSha256 => context.profile_sha256 = value.clone()
+        TextField.Notes => context.notes = value.clone()
+    }
+}
+
+priv fn context_ui_wire_quantity(context: WireRecordingContext, field: QuantityField) -> QuantityValue {
+    match field {
+        QuantityField.DriftRate => context.drift_rate.clone()
+        QuantityField.ContactForce => context.contact_force.clone()
+        QuantityField.ContactTiming => context.contact_timing.clone()
+    }
+}
+
+priv fn context_ui_wire_set_quantity(
+    mut context: WireRecordingContext,
+    field: QuantityField,
+    value: QuantityValue,
+) {
+    match field {
+        QuantityField.DriftRate => context.drift_rate = value.clone()
+        QuantityField.ContactForce => context.contact_force = value.clone()
+        QuantityField.ContactTiming => context.contact_timing = value.clone()
+    }
+}
+
+pub fn context_ui_wire_field_state(context: WireRecordingContext, field: ContextField) -> ContextValueState {
+    match field {
+        ContextField.Text(text_field) => ContextText.state(context_ui_wire_text(context, text_field))
+        ContextField.Quantity(quantity_field) => QuantityValue.state(context_ui_wire_quantity(context, quantity_field))
+    }
+}
+
+pub fn context_ui_wire_field_value(context: WireRecordingContext, field: ContextField) -> str {
+    match field {
+        ContextField.Text(text_field) => context_ui_text_label(context_ui_wire_text(context, text_field))
+        ContextField.Quantity(quantity_field) => context_ui_quantity_label(context_ui_wire_quantity(context, quantity_field))
+    }
+}
+
+priv fn context_ui_text_equal(a: ContextText, b: ContextText) -> bool {
+    let state_a = ContextText.state(a)
+    let state_b = ContextText.state(b)
+    if state_a != state_b {
+        return false
+    }
+    if state_a is ContextValueState.Known {
+        return ContextText.value_text(a) == ContextText.value_text(b)
+    }
+    true
+}
+
+priv fn context_ui_quantity_equal(a: QuantityValue, b: QuantityValue) -> bool {
+    let state_a = QuantityValue.state(a)
+    let state_b = QuantityValue.state(b)
+    if state_a != state_b {
+        return false
+    }
+    if state_a is ContextValueState.Known {
+        let candidate_a = QuantityValue.value_quantity(a)
+        let candidate_b = QuantityValue.value_quantity(b)
+        let .Some(quantity_a) = candidate_a else { return false }
+        let .Some(quantity_b) = candidate_b else { return false }
+        if quantity_a.unit != quantity_b.unit {
+            return false
+        }
+        return quantity_a.value == quantity_b.value
+    }
+    true
+}
+
+pub fn context_ui_wire_equal(a: WireRecordingContext, b: WireRecordingContext) -> bool {
+    if a.schema_version != b.schema_version {
+        return false
+    }
+    if a.intent != b.intent {
+        return false
+    }
+    if a.loading_mode != b.loading_mode {
+        return false
+    }
+    if a.calibration_status != b.calibration_status {
+        return false
+    }
+    for field in CONTEXT_UI_TEXT_FIELDS {
+        if !context_ui_text_equal(context_ui_wire_text(a, field), context_ui_wire_text(b, field)) {
+            return false
+        }
+    }
+    for field in CONTEXT_UI_QUANTITY_FIELDS {
+        if !context_ui_quantity_equal(context_ui_wire_quantity(a, field), context_ui_wire_quantity(b, field)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn settings_shortcut_error_detail(error: ShortcutError) -> str {
+    match error {
+        ShortcutError.EmptyBinding => "Shortcut binding cannot be empty."
+        ShortcutError.InvalidKeystroke { binding } => "Shortcut \"${binding}\" is not a valid keystroke."
+        ShortcutError.ModifierOnly => "Shortcut needs a non-modifier key."
+        ShortcutError.UnsupportedKey { key } => "Shortcut key \"${key}\" is not supported."
+        ShortcutError.ActionMissingBinding { action } => "${action.label()} needs at least one binding."
+        ShortcutError.DuplicateBinding { binding } => "Shortcut \"${binding}\" is assigned more than once."
+        ShortcutError.ConfigurationInvalid => "Shortcut configuration is invalid."
+    }
+}
+
+pub fn settings_bench_error_detail(error: BenchPresetError) -> str {
+    match error {
+        BenchPresetError.WavegenNonFinite => "Wavegen preset values must be finite."
+        BenchPresetError.WavegenPhaseRange => "Wavegen phase must stay between -360 and 360 degrees."
+        BenchPresetError.WavegenOffsetRange => "Wavegen DC offset exceeds the configured electrical bound."
+        BenchPresetError.WavegenFrequencyRange => "Wavegen frequency is outside the supported range."
+        BenchPresetError.WavegenAmplitudeRange => "Wavegen amplitude exceeds the configured electrical bound."
+        BenchPresetError.ScopeScaleRange => "Scope CH4 scale is outside the supported range."
+        BenchPresetError.ScopeTimebaseRange => "Scope timebase is outside the supported range."
+    }
+}
+
+pub fn settings_needle_error_detail(error: NeedleError) -> str {
+    match error {
+        NeedleError.SoftLimitsNotFinite => "Needle soft limits must be finite."
+        NeedleError.SoftLimitsOrder => "Needle soft minimum must be less than the maximum."
+        NeedleError.SoftLimitsBracketZero => "Needle soft limits must bracket zero millimetres."
+        NeedleError.CalibrationZeroNotFinite => "Needle zero voltage must be finite."
+        NeedleError.CalibrationSlopeInvalid => "Needle calibration slope must be finite and nonzero."
+        NeedleError.ProvenanceEmpty => "Needle calibration provenance cannot be empty."
+        NeedleError.ProvenanceTooLong => "Needle calibration provenance is too long."
+        NeedleError.ProvenanceControl => "Needle calibration provenance cannot contain control characters."
+    }
+}
+
+pub fn settings_error_detail(error: SettingsError) -> str {
+    match error {
+        SettingsError.AccumulationOutOfRange { value } => "Accumulation window ${value} ms is outside ${MIN_ACCUMULATION_MS}-${MAX_ACCUMULATION_MS} ms."
+        SettingsError.EmptyOutputDirectory => "Destination folder cannot be empty."
+        SettingsError.InvalidOutputDirectory { defect } => match defect {
+            DirectoryDefect.ContainsControl => "Destination folder cannot contain control characters."
+            DirectoryDefect.TooLong => "Destination folder is too long."
+        }
+        SettingsError.Shortcut { source } => settings_shortcut_error_detail(source)
+        SettingsError.BenchPreset { source } => settings_bench_error_detail(source)
+        SettingsError.NeedleSoftLimits { source } => settings_needle_error_detail(source)
+        SettingsError.NeedleCalibration { source } => settings_needle_error_detail(source)
+        SettingsError.Provenance { defect } => match defect {
+            ProvenanceDefect.MissingSha256 => "Provenance is available but has no SHA-256."
+            ProvenanceDefect.UnexpectedSha256 => "Unavailable provenance unexpectedly carries a SHA-256."
+            ProvenanceDefect.InvalidSha256 => "Provenance SHA-256 must be 64 lowercase hexadecimal characters."
+            ProvenanceDefect.MissingReasonMismatch => "Provenance missing reason disagrees with its status."
+        }
+        SettingsError.InvalidContext { source } => "Recording context failed protocol validation."
+    }
+}
+
+priv fn context_ui_settings_store_failure_kind(error: SettingsStoreError) -> SettingsFailureKind {
+    match error {
+        SettingsStoreError.Read { .. } => SettingsFailureKind.StoreRead
+        SettingsStoreError.Write { .. } => SettingsFailureKind.StoreWrite
+        SettingsStoreError.Validation { .. } => SettingsFailureKind.StoreValidation
+        SettingsStoreError.Context { .. } => SettingsFailureKind.StoreContext
+    }
+}
+
+priv fn context_ui_settings_store_error_detail(error: SettingsStoreError) -> str {
+    match error {
+        SettingsStoreError.Read { path, .. } => "Could not read settings at ${path}."
+        SettingsStoreError.Write { path, .. } => "Could not write settings at ${path}."
+        SettingsStoreError.Validation { source } => "Settings were rejected: ${settings_error_detail(source)}"
+        SettingsStoreError.Context { .. } => "Recording context failed protocol validation."
+    }
+}
+
+priv fn context_ui_shortcuts_compact(shortcuts: PlaybackShortcuts) -> str {
+    let out = ""
+    let index = 0u64
+    for action in PLAYBACK_ACTIONS {
+        if index > 0u64 {
+            out.push(";")
+        }
+        out.push(action.config_key())
+        out.push("=")
+        let bindings = shortcuts.bindings(action)
+        let binding_index = 0u64
+        for binding in bindings {
+            if binding_index > 0u64 {
+                out.push(",")
+            }
+            out.push(binding)
+            binding_index += 1u64
+        }
+        index += 1u64
+    }
+    out
+}
+
+priv fn context_ui_str_vec_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for index in 0..a.len() {
+        if a.get_cloned(index) != b.get_cloned(index) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn context_ui_shortcuts_equal(a: PlaybackShortcuts, b: PlaybackShortcuts) -> bool {
+    for action in PLAYBACK_ACTIONS {
+        if !context_ui_str_vec_equal(a.bindings(action), b.bindings(action)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn context_ui_settings_equal(a: Settings, b: Settings) -> bool {
+    if a.output_dir != b.output_dir {
+        return false
+    }
+    if a.accumulation_ms != b.accumulation_ms {
+        return false
+    }
+    if a.fit_to_window != b.fit_to_window {
+        return false
+    }
+    if a.default_source != b.default_source {
+        return false
+    }
+    if a.window_size != b.window_size {
+        return false
+    }
+    if a.theme != b.theme {
+        return false
+    }
+    if !context_ui_shortcuts_equal(a.playback_shortcuts, b.playback_shortcuts) {
+        return false
+    }
+    if a.developer_mode != b.developer_mode {
+        return false
+    }
+    if a.default_centre_view != b.default_centre_view {
+        return false
+    }
+    if a.darken_bench_displays != b.darken_bench_displays {
+        return false
+    }
+    if a.voice_commands != b.voice_commands {
+        return false
+    }
+    if a.auto_setup_bench != b.auto_setup_bench {
+        return false
+    }
+    if a.auto_setup_camera_connect != b.auto_setup_camera_connect {
+        return false
+    }
+    if a.auto_setup_hot_pixel_calibration != b.auto_setup_hot_pixel_calibration {
+        return false
+    }
+    if a.auto_setup_wavegen != b.auto_setup_wavegen {
+        return false
+    }
+    if a.auto_setup_scope != b.auto_setup_scope {
+        return false
+    }
+    if a.bench_preset.wavegen.waveform != b.bench_preset.wavegen.waveform {
+        return false
+    }
+    if a.bench_preset.wavegen.frequency_hz != b.bench_preset.wavegen.frequency_hz {
+        return false
+    }
+    if a.bench_preset.wavegen.amplitude_vpp != b.bench_preset.wavegen.amplitude_vpp {
+        return false
+    }
+    if a.bench_preset.wavegen.offset_v != b.bench_preset.wavegen.offset_v {
+        return false
+    }
+    if a.bench_preset.wavegen.phase_deg != b.bench_preset.wavegen.phase_deg {
+        return false
+    }
+    if a.bench_preset.wavegen.sync != b.bench_preset.wavegen.sync {
+        return false
+    }
+    if a.bench_preset.scope.ch4_scale_v_per_div != b.bench_preset.scope.ch4_scale_v_per_div {
+        return false
+    }
+    if a.bench_preset.scope.timebase_scale_s_per_div != b.bench_preset.scope.timebase_scale_s_per_div {
+        return false
+    }
+    if a.needle_scope_channel != b.needle_scope_channel {
+        return false
+    }
+    let calibration_a = a.needle_calibration.clone()
+    let calibration_b = b.needle_calibration.clone()
+    match (calibration_a, calibration_b) {
+        (.None, .None) => ()
+        (.Some(cal_a), .Some(cal_b)) => {
+            if cal_a.zero_voltage_v != cal_b.zero_voltage_v {
+                return false
+            }
+            if cal_a.volts_per_mm != cal_b.volts_per_mm {
+                return false
+            }
+            if cal_a.calibrated_unix_ms != cal_b.calibrated_unix_ms {
+                return false
+            }
+            if cal_a.provenance != cal_b.provenance {
+                return false
+            }
+        }
+        _ => return false
+    }
+    if a.needle_soft_limits.min_mm != b.needle_soft_limits.min_mm {
+        return false
+    }
+    if a.needle_soft_limits.max_mm != b.needle_soft_limits.max_mm {
+        return false
+    }
+    true
+}
+
+priv fn context_ui_settings_field_for_edit(edit: SettingsEdit) -> SettingsField {
+    match edit {
+        SettingsEdit.SetDefaultSource(_) => SettingsField.DefaultSource
+        SettingsEdit.SetWindowSize(_) => SettingsField.WindowSize
+        SettingsEdit.SetOutputDir(_) => SettingsField.OutputDir
+        SettingsEdit.SetVoiceCommands(_) => SettingsField.VoiceCommands
+        SettingsEdit.SetAccumulationMs(_) => SettingsField.AccumulationMs
+        SettingsEdit.SetTheme(_) => SettingsField.Theme
+        SettingsEdit.SetFitToWindow(_) => SettingsField.FitToWindow
+        SettingsEdit.SetDefaultCentreView(_) => SettingsField.DefaultCentreView
+        SettingsEdit.SetNeedleScopeChannel(_) => SettingsField.NeedleScopeChannel
+        SettingsEdit.SetNeedleSoftLimits(_) => SettingsField.NeedleSoftLimits
+        SettingsEdit.SetNeedleCalibration(_) => SettingsField.NeedleCalibration
+        SettingsEdit.SetPlaybackShortcuts(_) => SettingsField.PlaybackShortcuts
+        SettingsEdit.SetBenchPreset(_) => SettingsField.WavegenWaveform
+        SettingsEdit.SetAutoSetupBench(_) => SettingsField.AutoSetupBench
+        SettingsEdit.SetAutoSetupCameraConnect(_) => SettingsField.AutoSetupCameraConnect
+        SettingsEdit.SetAutoSetupHotPixelCalibration(_) => SettingsField.AutoSetupHotPixelCalibration
+        SettingsEdit.SetAutoSetupWavegen(_) => SettingsField.AutoSetupWavegen
+        SettingsEdit.SetAutoSetupScope(_) => SettingsField.AutoSetupScope
+        SettingsEdit.SetDarkenBenchDisplays(_) => SettingsField.DarkenBenchDisplays
+        SettingsEdit.SetDeveloperMode(_) => SettingsField.DeveloperMode
+    }
+}
+
+pub fn settings_field_value(settings: Settings, field: SettingsField) -> str {
+    match field {
+        SettingsField.DefaultSource => settings.default_source.label()
+        SettingsField.WindowSize => settings.window_size.label()
+        SettingsField.OutputDir => settings.output_dir.clone()
+        SettingsField.VoiceCommands => context_ui_bool_text(settings.voice_commands)
+        SettingsField.AccumulationMs => "${settings.accumulation_ms} ms"
+        SettingsField.Theme => settings.theme.label()
+        SettingsField.FitToWindow => context_ui_bool_text(settings.fit_to_window)
+        SettingsField.DefaultCentreView => settings.default_centre_view.label()
+        SettingsField.NeedleScopeChannel => settings.needle_scope_channel.label()
+        SettingsField.NeedleSoftLimits => {
+            let out = ""
+            out.push(context_ui_fixed2_f64(settings.needle_soft_limits.min_mm))
+            out.push("..")
+            out.push(context_ui_fixed2_f64(settings.needle_soft_limits.max_mm))
+            out.push(" mm")
+            out
+        }
+        SettingsField.NeedleCalibration => {
+            let calibration = settings.needle_calibration.clone()
+            match calibration {
+                .None => "Not configured"
+                .Some(c) => {
+                    let out = ""
+                    out.push("zero ")
+                    out.push(context_ui_fixed2_f64(c.zero_voltage_v))
+                    out.push(" V; slope ")
+                    out.push(context_ui_fixed2_f64(c.volts_per_mm))
+                    out.push(" V/mm; calibrated ")
+                    out.push("${c.calibrated_unix_ms}")
+                    out.push(" ms; provenance ")
+                    out.push(c.provenance)
+                    out
+                }
+            }
+        }
+        SettingsField.PlaybackShortcuts => context_ui_shortcuts_compact(settings.playback_shortcuts)
+        SettingsField.WavegenWaveform => settings.bench_preset.wavegen.waveform.label()
+        SettingsField.WavegenFrequency => context_ui_fixed2_f64(settings.bench_preset.wavegen.frequency_hz)
+        SettingsField.WavegenAmplitude => context_ui_fixed2_f64(settings.bench_preset.wavegen.amplitude_vpp)
+        SettingsField.WavegenOffset => context_ui_fixed2_f64(settings.bench_preset.wavegen.offset_v)
+        SettingsField.WavegenPhase => context_ui_fixed2_f64(settings.bench_preset.wavegen.phase_deg)
+        SettingsField.WavegenSync => context_ui_bool_text(settings.bench_preset.wavegen.sync)
+        SettingsField.ScopeCh4Scale => context_ui_fixed2_f64(settings.bench_preset.scope.ch4_scale_v_per_div)
+        SettingsField.ScopeTimebase => context_ui_fixed2_f64(settings.bench_preset.scope.timebase_scale_s_per_div)
+        SettingsField.AutoSetupBench => context_ui_bool_text(settings.auto_setup_bench)
+        SettingsField.AutoSetupCameraConnect => context_ui_bool_text(settings.auto_setup_camera_connect)
+        SettingsField.AutoSetupHotPixelCalibration => context_ui_bool_text(settings.auto_setup_hot_pixel_calibration)
+        SettingsField.AutoSetupWavegen => context_ui_bool_text(settings.auto_setup_wavegen)
+        SettingsField.AutoSetupScope => context_ui_bool_text(settings.auto_setup_scope)
+        SettingsField.DarkenBenchDisplays => context_ui_bool_text(settings.darken_bench_displays)
+        SettingsField.DeveloperMode => context_ui_bool_text(settings.developer_mode)
+    }
+}
+
+priv fn context_ui_settings_field_role(field: SettingsField) -> ContextUiControlRole {
+    match field {
+        SettingsField.VoiceCommands
+        | SettingsField.FitToWindow
+        | SettingsField.WavegenSync
+        | SettingsField.AutoSetupBench
+        | SettingsField.AutoSetupCameraConnect
+        | SettingsField.AutoSetupHotPixelCalibration
+        | SettingsField.AutoSetupWavegen
+        | SettingsField.AutoSetupScope
+        | SettingsField.DarkenBenchDisplays
+        | SettingsField.DeveloperMode => ContextUiControlRole.Toggle
+        SettingsField.DefaultSource
+        | SettingsField.WindowSize
+        | SettingsField.Theme
+        | SettingsField.DefaultCentreView
+        | SettingsField.NeedleScopeChannel
+        | SettingsField.WavegenWaveform => ContextUiControlRole.Choice
+        _ => ContextUiControlRole.TextInput
+    }
+}
+
+priv fn context_ui_settings_field_bool(settings: Settings, field: SettingsField) -> Option<bool> {
+    match field {
+        SettingsField.VoiceCommands => .Some(settings.voice_commands)
+        SettingsField.FitToWindow => .Some(settings.fit_to_window)
+        SettingsField.WavegenSync => .Some(settings.bench_preset.wavegen.sync)
+        SettingsField.AutoSetupBench => .Some(settings.auto_setup_bench)
+        SettingsField.AutoSetupCameraConnect => .Some(settings.auto_setup_camera_connect)
+        SettingsField.AutoSetupHotPixelCalibration => .Some(settings.auto_setup_hot_pixel_calibration)
+        SettingsField.AutoSetupWavegen => .Some(settings.auto_setup_wavegen)
+        SettingsField.AutoSetupScope => .Some(settings.auto_setup_scope)
+        SettingsField.DarkenBenchDisplays => .Some(settings.darken_bench_displays)
+        SettingsField.DeveloperMode => .Some(settings.developer_mode)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsFailureKind {
+    Validation
+    StoreRead
+    StoreWrite
+    StoreValidation
+    StoreContext
+}
+
+pub fn SettingsFailureKind.key(kind: SettingsFailureKind) -> str {
+    match kind {
+        SettingsFailureKind.Validation => "validation"
+        SettingsFailureKind.StoreRead => "store_read"
+        SettingsFailureKind.StoreWrite => "store_write"
+        SettingsFailureKind.StoreValidation => "store_validation"
+        SettingsFailureKind.StoreContext => "store_context"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SettingsFailure {
+    pub kind: SettingsFailureKind
+    pub detail: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsEditorStatus {
+    Clean
+    Editing
+    Staged
+    Applied
+    Reverted
+    Saved
+    Loaded
+    Rejected
+    StoreFailed
+    ClosePrompt
+    Closed
+}
+
+pub fn SettingsEditorStatus.key(status: SettingsEditorStatus) -> str {
+    match status {
+        SettingsEditorStatus.Clean => "clean"
+        SettingsEditorStatus.Editing => "editing"
+        SettingsEditorStatus.Staged => "staged"
+        SettingsEditorStatus.Applied => "applied"
+        SettingsEditorStatus.Reverted => "reverted"
+        SettingsEditorStatus.Saved => "saved"
+        SettingsEditorStatus.Loaded => "loaded"
+        SettingsEditorStatus.Rejected => "rejected"
+        SettingsEditorStatus.StoreFailed => "store_failed"
+        SettingsEditorStatus.ClosePrompt => "close_prompt"
+        SettingsEditorStatus.Closed => "closed"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsFocusTarget {
+    None
+    Field(SettingsField)
+    Apply
+    Revert
+    Save
+    Reload
+    Close
+    KeepEditing
+    DiscardAndClose
+}
+
+pub fn SettingsFocusTarget.key(target: SettingsFocusTarget) -> str {
+    match target {
+        SettingsFocusTarget.None => ""
+        SettingsFocusTarget.Field(field) => ContextUiAction.SettingsEditField(field).key()
+        SettingsFocusTarget.Apply => "settings.apply"
+        SettingsFocusTarget.Revert => "settings.revert"
+        SettingsFocusTarget.Save => "settings.save"
+        SettingsFocusTarget.Reload => "settings.reload"
+        SettingsFocusTarget.Close => "settings.close"
+        SettingsFocusTarget.KeepEditing => "settings.keep-editing"
+        SettingsFocusTarget.DiscardAndClose => "settings.discard-close"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsClosePrompt { None, ConfirmDiscard }
+
+pub fn SettingsClosePrompt.key(prompt: SettingsClosePrompt) -> str {
+    match prompt {
+        SettingsClosePrompt.None => "none"
+        SettingsClosePrompt.ConfirmDiscard => "confirm_discard"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsCloseOutcome { Closed, AwaitingConfirmation, ConfirmationDismissed }
+
+pub enum SettingsMutation {
+    Staged { pending: u64 }
+    Applied { revision: u64 }
+    Reverted { revision: u64 }
+    Saved { revision: u64 }
+    Loaded { clean: bool, recovered_corrupt: bool }
+    Rejected { source: SettingsError }
+    StoreFailed { source: SettingsStoreError }
+}
+
+pub struct SettingsEditor {
+    pub file_path: str
+    pub policy: SettingsPolicy
+    pub saved: Settings
+    pub draft: Settings
+    pub pending_edits: Vec<SettingsEdit>
+    pub focus: SettingsFocusTarget
+    pub close_prompt: SettingsClosePrompt
+    pub status: SettingsEditorStatus
+    pub last_failure: Option<SettingsFailure>
+    pub load_issue_count: u64
+    pub load_recovered_corrupt: bool
+}
+
+pub fn SettingsEditor.new(settings: Settings) -> SettingsEditor {
+    SettingsEditor {
+        file_path: ""
+        policy: SettingsPolicy.new(settings.clone())
+        saved: settings.clone()
+        draft: settings.clone()
+        pending_edits: []
+        focus: SettingsFocusTarget.None
+        close_prompt: SettingsClosePrompt.None
+        status: SettingsEditorStatus.Clean
+        last_failure: .None
+        load_issue_count: 0u64
+        load_recovered_corrupt: false
+    }
+}
+
+pub fn SettingsEditor.default() -> SettingsEditor {
+    SettingsEditor.new(Settings.default())
+}
+
+pub fn SettingsEditor.with_path(path: str, settings: Settings) -> SettingsEditor {
+    let editor = SettingsEditor.new(settings)
+    editor.file_path = path.clone()
+    editor
+}
+
+pub fn SettingsEditor.revision(editor: SettingsEditor) -> u64 {
+    editor.policy.revision
+}
+
+pub fn SettingsEditor.dirty(editor: SettingsEditor) -> bool {
+    !context_ui_settings_equal(editor.draft, editor.policy.settings)
+}
+
+pub fn SettingsEditor.unsaved(editor: SettingsEditor) -> bool {
+    !context_ui_settings_equal(editor.policy.settings, editor.saved)
+}
+
+pub fn SettingsEditor.load_from(mut editor: SettingsEditor, path: str) -> SettingsMutation needs { std.sys.Fs } {
+    let loaded = try { load_settings(path)? } catch {
+        err => {
+            editor.last_failure = .Some(SettingsFailure {
+                kind: context_ui_settings_store_failure_kind(err)
+                detail: context_ui_settings_store_error_detail(err)
+            })
+            editor.status = SettingsEditorStatus.StoreFailed
+            return SettingsMutation.StoreFailed { source: err }
+        }
+    }
+    let clean = loaded.clean()
+    let recovered = loaded.recovered_corrupt
+    let issue_count = loaded.issues.len()
+    let settings = loaded.settings.clone()
+    editor.policy = SettingsPolicy.new(settings.clone())
+    editor.saved = settings.clone()
+    editor.draft = settings
+    editor.pending_edits = []
+    editor.file_path = path.clone()
+    editor.focus = SettingsFocusTarget.Reload
+    editor.close_prompt = SettingsClosePrompt.None
+    editor.status = SettingsEditorStatus.Loaded
+    editor.last_failure = .None
+    editor.load_issue_count = issue_count
+    editor.load_recovered_corrupt = recovered
+    SettingsMutation.Loaded { clean: clean, recovered_corrupt: recovered }
+}
+
+pub fn SettingsEditor.stage_edit(mut editor: SettingsEditor, edit: SettingsEdit) -> SettingsMutation {
+    let candidate = try { editor.draft.apply(edit.clone())? } catch {
+        err => {
+            editor.last_failure = .Some(SettingsFailure {
+                kind: SettingsFailureKind.Validation
+                detail: settings_error_detail(err)
+            })
+            editor.status = SettingsEditorStatus.Rejected
+            return SettingsMutation.Rejected { source: err }
+        }
+    }
+    editor.draft = candidate
+    editor.focus = SettingsFocusTarget.Field(context_ui_settings_field_for_edit(edit))
+    editor.pending_edits.push(edit.clone())
+    editor.close_prompt = SettingsClosePrompt.None
+    editor.last_failure = .None
+    editor.status = SettingsEditorStatus.Staged
+    let pending = editor.pending_edits.len()
+    SettingsMutation.Staged { pending: pending }
+}
+
+pub fn SettingsEditor.stage_edits(mut editor: SettingsEditor, edits: Vec<SettingsEdit>) -> SettingsMutation {
+    let candidate = try { apply_edits(editor.draft.clone(), edits.clone())? } catch {
+        err => {
+            editor.last_failure = .Some(SettingsFailure {
+                kind: SettingsFailureKind.Validation
+                detail: settings_error_detail(err)
+            })
+            editor.status = SettingsEditorStatus.Rejected
+            return SettingsMutation.Rejected { source: err }
+        }
+    }
+    editor.draft = candidate
+    let owned_edits = edits.clone()
+    for edit in move owned_edits {
+        editor.focus = SettingsFocusTarget.Field(context_ui_settings_field_for_edit(edit))
+        editor.pending_edits.push(edit)
+    }
+    editor.close_prompt = SettingsClosePrompt.None
+    editor.last_failure = .None
+    editor.status = SettingsEditorStatus.Staged
+    let pending = editor.pending_edits.len()
+    SettingsMutation.Staged { pending: pending }
+}
+
+pub fn SettingsEditor.stage_shortcut_bindings(
+    mut editor: SettingsEditor,
+    action: PlaybackAction,
+    bindings: Vec<str>,
+) -> SettingsMutation {
+    let shortcuts = editor.draft.playback_shortcuts.clone()
+    try {
+        shortcuts.set_bindings(action, bindings)?
+    } catch {
+        err => {
+            editor.last_failure = .Some(SettingsFailure {
+                kind: SettingsFailureKind.Validation
+                detail: settings_shortcut_error_detail(err)
+            })
+            editor.status = SettingsEditorStatus.Rejected
+            return SettingsMutation.Rejected { source: SettingsError.Shortcut { source: err } }
+        }
+    }
+    editor.stage_edit(SettingsEdit.SetPlaybackShortcuts(shortcuts))
+}
+
+pub fn SettingsEditor.apply_staged(mut editor: SettingsEditor) -> SettingsMutation {
+    if editor.pending_edits.len() == 0u64 {
+        editor.close_prompt = SettingsClosePrompt.None
+        editor.last_failure = .None
+        editor.status = SettingsEditorStatus.Clean
+        editor.focus = SettingsFocusTarget.Apply
+        return SettingsMutation.Applied { revision: editor.policy.revision }
+    }
+    let revision = try { editor.policy.apply(editor.pending_edits.clone())? } catch {
+        err => {
+            editor.last_failure = .Some(SettingsFailure {
+                kind: SettingsFailureKind.Validation
+                detail: settings_error_detail(err)
+            })
+            editor.status = SettingsEditorStatus.Rejected
+            return SettingsMutation.Rejected { source: err }
+        }
+    }
+    editor.draft = editor.policy.settings.clone()
+    editor.pending_edits = []
+    editor.close_prompt = SettingsClosePrompt.None
+    editor.last_failure = .None
+    editor.status = SettingsEditorStatus.Applied
+    editor.focus = SettingsFocusTarget.Apply
+    SettingsMutation.Applied { revision: revision }
+}
+
+pub fn SettingsEditor.revert(mut editor: SettingsEditor) -> SettingsMutation {
+    editor.draft = editor.policy.settings.clone()
+    editor.pending_edits = []
+    editor.close_prompt = SettingsClosePrompt.None
+    editor.last_failure = .None
+    editor.status = SettingsEditorStatus.Reverted
+    editor.focus = SettingsFocusTarget.Revert
+    SettingsMutation.Reverted { revision: editor.policy.revision }
+}
+
+pub fn SettingsEditor.save_to(mut editor: SettingsEditor, path: str) -> SettingsMutation needs { std.sys.Fs } {
+    let previous_settings = editor.policy.settings.clone()
+    let previous_revision = editor.policy.revision
+    let revision: u64 = previous_revision
+    if editor.pending_edits.len() > 0u64 {
+        let applied_revision = try { editor.policy.apply(editor.pending_edits.clone())? } catch {
+            err => {
+                editor.last_failure = .Some(SettingsFailure {
+                    kind: SettingsFailureKind.Validation
+                    detail: settings_error_detail(err)
+                })
+                editor.status = SettingsEditorStatus.Rejected
+                return SettingsMutation.Rejected { source: err }
+            }
+        }
+        revision = applied_revision
+    }
+    try {
+        save_settings(path, editor.policy.settings.clone())?
+    } catch {
+        err => {
+            editor.policy.settings = previous_settings
+            editor.policy.revision = previous_revision
+            editor.last_failure = .Some(SettingsFailure {
+                kind: context_ui_settings_store_failure_kind(err)
+                detail: context_ui_settings_store_error_detail(err)
+            })
+            editor.status = SettingsEditorStatus.StoreFailed
+            return SettingsMutation.StoreFailed { source: err }
+        }
+    }
+    editor.saved = editor.policy.settings.clone()
+    editor.draft = editor.policy.settings.clone()
+    editor.pending_edits = []
+    editor.file_path = path.clone()
+    editor.close_prompt = SettingsClosePrompt.None
+    editor.last_failure = .None
+    editor.status = SettingsEditorStatus.Saved
+    editor.focus = SettingsFocusTarget.Save
+    SettingsMutation.Saved { revision: revision }
+}
+
+pub fn SettingsEditor.request_close(mut editor: SettingsEditor) -> SettingsCloseOutcome {
+    if editor.close_prompt is SettingsClosePrompt.ConfirmDiscard {
+        editor.close_prompt = SettingsClosePrompt.None
+        editor.status = SettingsEditorStatus.Editing
+        editor.focus = SettingsFocusTarget.Close
+        return SettingsCloseOutcome.ConfirmationDismissed
+    }
+    if editor.dirty() || editor.unsaved() {
+        editor.close_prompt = SettingsClosePrompt.ConfirmDiscard
+        editor.status = SettingsEditorStatus.ClosePrompt
+        editor.focus = SettingsFocusTarget.KeepEditing
+        return SettingsCloseOutcome.AwaitingConfirmation
+    }
+    editor.draft = editor.policy.settings.clone()
+    editor.pending_edits = []
+    editor.close_prompt = SettingsClosePrompt.None
+    editor.status = SettingsEditorStatus.Closed
+    editor.focus = SettingsFocusTarget.None
+    SettingsCloseOutcome.Closed
+}
+
+pub fn SettingsEditor.keep_editing(mut editor: SettingsEditor) {
+    editor.close_prompt = SettingsClosePrompt.None
+    editor.status = SettingsEditorStatus.Editing
+    editor.focus = SettingsFocusTarget.Close
+}
+
+pub fn SettingsEditor.confirm_discard_and_close(mut editor: SettingsEditor) {
+    editor.draft = editor.policy.settings.clone()
+    editor.pending_edits = []
+    editor.close_prompt = SettingsClosePrompt.None
+    editor.last_failure = .None
+    editor.status = SettingsEditorStatus.Closed
+    editor.focus = SettingsFocusTarget.None
+}
+
+pub fn SettingsEditor.set_default_source(mut editor: SettingsEditor, value: DefaultSource) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetDefaultSource(value))
+}
+
+pub fn SettingsEditor.set_window_size(mut editor: SettingsEditor, value: WindowSize) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetWindowSize(value))
+}
+
+pub fn SettingsEditor.set_output_dir(mut editor: SettingsEditor, value: str) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetOutputDir(value.clone()))
+}
+
+pub fn SettingsEditor.set_voice_commands(mut editor: SettingsEditor, value: bool) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetVoiceCommands(value))
+}
+
+pub fn SettingsEditor.set_accumulation_ms(mut editor: SettingsEditor, value: u32) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetAccumulationMs(value))
+}
+
+pub fn SettingsEditor.set_theme(mut editor: SettingsEditor, value: ThemeMode) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetTheme(value))
+}
+
+pub fn SettingsEditor.set_fit_to_window(mut editor: SettingsEditor, value: bool) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetFitToWindow(value))
+}
+
+pub fn SettingsEditor.set_default_centre_view(mut editor: SettingsEditor, value: CentreView) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetDefaultCentreView(value))
+}
+
+pub fn SettingsEditor.set_needle_scope_channel(mut editor: SettingsEditor, value: ScopeChannel) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetNeedleScopeChannel(value))
+}
+
+pub fn SettingsEditor.set_needle_soft_limits(mut editor: SettingsEditor, value: NeedleSoftLimits) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetNeedleSoftLimits(value.clone()))
+}
+
+pub fn SettingsEditor.set_needle_calibration(
+    mut editor: SettingsEditor,
+    value: Option<NeedleCalibration>,
+) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetNeedleCalibration(value.clone()))
+}
+
+pub fn SettingsEditor.set_playback_shortcuts(
+    mut editor: SettingsEditor,
+    value: PlaybackShortcuts,
+) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetPlaybackShortcuts(value.clone()))
+}
+
+pub fn SettingsEditor.set_bench_preset(mut editor: SettingsEditor, value: BenchPreset) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetBenchPreset(value.clone()))
+}
+
+pub fn SettingsEditor.set_wavegen_preset(mut editor: SettingsEditor, value: WavegenPreset) -> SettingsMutation {
+    let next = editor.draft.bench_preset.clone()
+    next.wavegen = value.clone()
+    editor.stage_edit(SettingsEdit.SetBenchPreset(next))
+}
+
+pub fn SettingsEditor.set_scope_preset(mut editor: SettingsEditor, value: ScopePreset) -> SettingsMutation {
+    let next = editor.draft.bench_preset.clone()
+    next.scope = value.clone()
+    editor.stage_edit(SettingsEdit.SetBenchPreset(next))
+}
+
+pub fn SettingsEditor.set_auto_setup_bench(mut editor: SettingsEditor, value: bool) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetAutoSetupBench(value))
+}
+
+pub fn SettingsEditor.set_auto_setup_camera_connect(mut editor: SettingsEditor, value: bool) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetAutoSetupCameraConnect(value))
+}
+
+pub fn SettingsEditor.set_auto_setup_hot_pixel_calibration(
+    mut editor: SettingsEditor,
+    value: bool,
+) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetAutoSetupHotPixelCalibration(value))
+}
+
+pub fn SettingsEditor.set_auto_setup_wavegen(mut editor: SettingsEditor, value: bool) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetAutoSetupWavegen(value))
+}
+
+pub fn SettingsEditor.set_auto_setup_scope(mut editor: SettingsEditor, value: bool) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetAutoSetupScope(value))
+}
+
+pub fn SettingsEditor.set_darken_bench_displays(mut editor: SettingsEditor, value: bool) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetDarkenBenchDisplays(value))
+}
+
+pub fn SettingsEditor.set_developer_mode(mut editor: SettingsEditor, value: bool) -> SettingsMutation {
+    editor.stage_edit(SettingsEdit.SetDeveloperMode(value))
+}
+
+priv fn context_ui_settings_field_row(
+    editor: SettingsEditor,
+    field: SettingsField,
+    prompt: bool,
+    metrics: ContextUiMetrics,
+) -> ContextUiRow {
+    let state: ContextUiControlState = if prompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else {
+        match context_ui_settings_field_bool(editor.draft, field) {
+            .Some(true) => ContextUiControlState.On
+            .Some(false) => ContextUiControlState.Off
+            .None => ContextUiControlState.Enabled
+        }
+    }
+    let key = "settings.${field.key()}"
+    context_ui_field_row(
+        metrics,
+        key,
+        field.label(),
+        settings_field_value(editor.draft, field),
+        field.description(),
+        ContextUiTone.Neutral,
+        context_ui_settings_field_role(field),
+        state,
+        ContextUiAction.SettingsEditField(field),
+    )
+}
+
+pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOutline {
+    let metrics = context_ui_metrics(rem)
+    let prompt = editor.close_prompt is SettingsClosePrompt.ConfirmDiscard
+    let sections: Vec<ContextUiSection> = []
+
+    let startup_rows: Vec<ContextUiRow> = [
+        context_ui_settings_field_row(editor, SettingsField.DefaultSource, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.WindowSize, prompt, metrics),
+    ]
+    sections.push(context_ui_section(
+        "settings-startup",
+        "Startup",
+        "Values used when a session starts. Capturing is never started from this editor.",
+        startup_rows,
+    ))
+
+    let recording_rows: Vec<ContextUiRow> = [
+        context_ui_settings_field_row(editor, SettingsField.OutputDir, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.VoiceCommands, prompt, metrics),
+    ]
+    sections.push(context_ui_section(
+        "settings-recordings",
+        "Recordings",
+        "Destination and voice preference. Editing them creates no file and starts no recording.",
+        recording_rows,
+    ))
+
+    let preview_rows: Vec<ContextUiRow> = [
+        context_ui_settings_field_row(editor, SettingsField.Theme, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.FitToWindow, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.AccumulationMs, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.DefaultCentreView, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.NeedleScopeChannel, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.NeedleSoftLimits, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.NeedleCalibration, prompt, metrics),
+    ]
+    sections.push(context_ui_section(
+        "settings-preview",
+        "Preview and needle",
+        "Display, preview fit and needle declarations. These values do not mutate hardware or reopen a connection.",
+        preview_rows,
+    ))
+
+    let shortcut_rows: Vec<ContextUiRow> = [
+        context_ui_settings_field_row(editor, SettingsField.PlaybackShortcuts, prompt, metrics),
+    ]
+    sections.push(context_ui_section(
+        "settings-playback",
+        "Playback shortcuts",
+        "Shortcut bindings for replay transport. Duplicate or unsupported bindings are rejected.",
+        shortcut_rows,
+    ))
+
+    let bench_rows: Vec<ContextUiRow> = [
+        context_ui_settings_field_row(editor, SettingsField.WavegenWaveform, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.WavegenFrequency, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.WavegenAmplitude, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.WavegenOffset, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.WavegenPhase, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.WavegenSync, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.ScopeCh4Scale, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.ScopeTimebase, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.AutoSetupBench, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.AutoSetupCameraConnect, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.AutoSetupHotPixelCalibration, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.AutoSetupWavegen, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.AutoSetupScope, prompt, metrics),
+        context_ui_settings_field_row(editor, SettingsField.DarkenBenchDisplays, prompt, metrics),
+    ]
+    sections.push(context_ui_section(
+        "settings-bench",
+        "Bench presets",
+        "Stored bench preset and automation preferences. No instrument setting or output is changed here.",
+        bench_rows,
+    ))
+
+    let developer_rows: Vec<ContextUiRow> = [
+        context_ui_settings_field_row(editor, SettingsField.DeveloperMode, prompt, metrics),
+    ]
+    sections.push(context_ui_section(
+        "settings-developer",
+        "Developer",
+        "Developer metrics visibility. Telemetry and raw counters still come only from the supervisor.",
+        developer_rows,
+    ))
+
+    let reload_state: ContextUiControlState = if prompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else if editor.file_path.len() == 0u64 {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoSettingsPath)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let apply_state: ContextUiControlState = if prompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else if !editor.dirty() {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoPendingChanges)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let revert_state: ContextUiControlState = if prompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else if !editor.dirty() {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoPendingChanges)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let save_state: ContextUiControlState = if prompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else if editor.file_path.len() == 0u64 {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoSettingsPath)
+    } else if !editor.dirty() && !editor.unsaved() {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoPendingChanges)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let close_state: ContextUiControlState = if prompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let action_rows: Vec<ContextUiRow> = [
+        context_ui_action_row(
+            metrics,
+            "settings.action.reload",
+            "Reload Settings",
+            reload_state,
+            "Reload settings from the configured settings file. Unsaved edits are discarded.",
+            ContextUiAction.SettingsReload,
+        ),
+        context_ui_action_row(
+            metrics,
+            "settings.action.apply",
+            "Apply Settings",
+            apply_state,
+            "Validate staged edits transactionally without touching hardware or recordings.",
+            ContextUiAction.SettingsApply,
+        ),
+        context_ui_action_row(
+            metrics,
+            "settings.action.revert",
+            "Revert Changes",
+            revert_state,
+            "Discard staged edits and restore the applied settings.",
+            ContextUiAction.SettingsRevert,
+        ),
+        context_ui_action_row(
+            metrics,
+            "settings.action.save",
+            "Save Settings",
+            save_state,
+            "Persist validated settings to the settings file. No hardware or recording action is performed.",
+            ContextUiAction.SettingsSave,
+        ),
+        context_ui_action_row(
+            metrics,
+            "settings.action.close",
+            "Close Settings",
+            close_state,
+            "Close the settings editor. Unsaved edits prompt before discard.",
+            ContextUiAction.SettingsClose,
+        ),
+    ]
+    sections.push(context_ui_section(
+        "settings-actions",
+        "Actions",
+        "All edits are settings-only. No hardware mutation, auto-record or reopen is triggered.",
+        action_rows,
+    ))
+
+    let notices: Vec<ContextUiNotice> = []
+    if prompt {
+        let keep = context_ui_control(
+            metrics,
+            "settings-notice-keep-editing",
+            "Keep Editing",
+            ContextUiControlRole.Button,
+            ContextUiControlState.Enabled,
+            "Return to the settings editor and retain staged edits.",
+            ContextUiAction.SettingsKeepEditing,
+        )
+        let discard = context_ui_control(
+            metrics,
+            "settings-notice-discard-close",
+            "Discard and Close",
+            ContextUiControlRole.Button,
+            ContextUiControlState.Enabled,
+            "Discard staged edits and close the settings editor. Applied and saved settings stay unchanged.",
+            ContextUiAction.SettingsDiscardAndClose,
+        )
+        let actions: Vec<ContextUiControl> = [keep, discard]
+        notices.push(context_ui_notice(
+            "settings-unsaved-close",
+            ContextUiNoticeSeverity.Advisory,
+            "Unsaved settings changes",
+            "Discard unsaved edits and close Settings? Applied and saved settings are unchanged.",
+            actions,
+        ))
+    }
+    match editor.last_failure.clone() {
+        .Some(failure) => {
+            let no_actions: Vec<ContextUiControl> = []
+            notices.push(context_ui_notice(
+                "settings-error",
+                ContextUiNoticeSeverity.Error,
+                "Settings change not applied",
+                failure.detail,
+                no_actions,
+            ))
+        }
+        .None => ()
+    }
+
+    ContextUiOutline {
+        surface: ContextUiSurface.Settings
+        role: ContextUiDialogRole.Dialog
+        title: "Settings"
+        subtitle: "Settings edits are validated transactionally and persisted to the settings file only."
+        focus_key: editor.focus.key()
+        dirty: editor.dirty()
+        metrics: metrics
+        sections: sections
+        notices: notices
+    }
+}
+
+pub fn render_settings_summary(editor: SettingsEditor) -> str {
+    let out = ""
+    out.push("status=${editor.status.key()};revision=${editor.policy.revision};pending=${editor.pending_edits.len()};dirty=${context_ui_bool_text(editor.dirty())};unsaved=${context_ui_bool_text(editor.unsaved())};path=${editor.file_path};load_issues=${editor.load_issue_count};recovered_corrupt=${context_ui_bool_text(editor.load_recovered_corrupt)}")
+    out.push(";source=${settings_field_value(editor.draft, SettingsField.DefaultSource)}")
+    out.push(";window=${settings_field_value(editor.draft, SettingsField.WindowSize)}")
+    out.push(";accumulation_ms=${editor.draft.accumulation_ms}")
+    out.push(";output_dir=${editor.draft.output_dir}")
+    out.push(";voice=${context_ui_bool_text(editor.draft.voice_commands)}")
+    out.push(";theme=${settings_field_value(editor.draft, SettingsField.Theme)}")
+    out.push(";fit=${context_ui_bool_text(editor.draft.fit_to_window)}")
+    out.push(";centre=${settings_field_value(editor.draft, SettingsField.DefaultCentreView)}")
+    out.push(";needle_channel=${settings_field_value(editor.draft, SettingsField.NeedleScopeChannel)}")
+    out.push(";needle_limits=${settings_field_value(editor.draft, SettingsField.NeedleSoftLimits)}")
+    out.push(";needle_calibration=${settings_field_value(editor.draft, SettingsField.NeedleCalibration)}")
+    out.push(";shortcuts=${context_ui_shortcuts_compact(editor.draft.playback_shortcuts)}")
+    out.push(";wavegen=${editor.draft.bench_preset.wavegen.waveform.as_str()},${context_ui_fixed2_f64(editor.draft.bench_preset.wavegen.frequency_hz)} Hz,${context_ui_fixed2_f64(editor.draft.bench_preset.wavegen.amplitude_vpp)} Vpp,${context_ui_fixed2_f64(editor.draft.bench_preset.wavegen.offset_v)} V,${context_ui_fixed2_f64(editor.draft.bench_preset.wavegen.phase_deg)} deg,sync=${context_ui_bool_text(editor.draft.bench_preset.wavegen.sync)}")
+    out.push(";scope=${context_ui_fixed2_f64(editor.draft.bench_preset.scope.ch4_scale_v_per_div)} V/div,${context_ui_fixed2_f64(editor.draft.bench_preset.scope.timebase_scale_s_per_div)} s/div")
+    out.push(";auto_bench=${context_ui_bool_text(editor.draft.auto_setup_bench)}")
+    out.push(";auto_camera=${context_ui_bool_text(editor.draft.auto_setup_camera_connect)}")
+    out.push(";auto_hot_pixels=${context_ui_bool_text(editor.draft.auto_setup_hot_pixel_calibration)}")
+    out.push(";auto_wavegen=${context_ui_bool_text(editor.draft.auto_setup_wavegen)}")
+    out.push(";auto_scope=${context_ui_bool_text(editor.draft.auto_setup_scope)}")
+    out.push(";darken_displays=${context_ui_bool_text(editor.draft.darken_bench_displays)}")
+    out.push(";developer=${context_ui_bool_text(editor.draft.developer_mode)}")
+    out.push(";hardware_mutated=false;auto_record=false;reopen=false")
+    match editor.last_failure.clone() {
+        .Some(failure) => {
+            out.push(";failure_kind=${failure.kind.key()};failure=${failure.detail}")
+        }
+        .None => ()
+    }
+    out
+}
+
+priv fn context_ui_shortest_f64(value: f64) -> str {
+    let out = ""
+    out.push_f64_shortest(value)
+    out
+}
+
+@derive(Eq, Show)
+pub struct ContextDraftValue {
+    pub state: ContextValueState = ContextValueState.Unknown
+    pub text: str = ""
+    pub unit: ContextUnit = ContextUnit.Unspecified
+}
+
+pub fn ContextDraftValue.unknown() -> ContextDraftValue {
+    ContextDraftValue {
+        state: ContextValueState.Unknown
+        text: ""
+        unit: ContextUnit.Unspecified
+    }
+}
+
+pub fn ContextDraftValue.not_applicable() -> ContextDraftValue {
+    ContextDraftValue {
+        state: ContextValueState.NotApplicable
+        text: ""
+        unit: ContextUnit.Unspecified
+    }
+}
+
+pub fn ContextDraftValue.known_text(text: str) -> ContextDraftValue {
+    ContextDraftValue {
+        state: ContextValueState.Known
+        text: text.clone()
+        unit: ContextUnit.Unspecified
+    }
+}
+
+pub fn ContextDraftValue.known_quantity(text: str, unit: ContextUnit) -> ContextDraftValue {
+    ContextDraftValue {
+        state: ContextValueState.Known
+        text: text.clone()
+        unit: unit
+    }
+}
+
+pub struct ContextEditorDraft {
+    pub intent: WireRecordingIntent
+    pub loading_mode: LoadingMode
+    pub calibration_status: CalibrationStatus
+    pub skin_sample: ContextDraftValue
+    pub drift_rate: ContextDraftValue
+    pub contact_force: ContextDraftValue
+    pub contact_timing: ContextDraftValue
+    pub calibration_reference: ContextDraftValue
+    pub reference_channel: ContextDraftValue
+    pub rig_identity: ContextDraftValue
+    pub profile_identity: ContextDraftValue
+    pub profile_sha256: ContextDraftValue
+    pub notes: ContextDraftValue
+}
+
+pub fn ContextEditorDraft.new() -> ContextEditorDraft {
+    ContextEditorDraft {
+        intent: WireRecordingIntent.Bench
+        loading_mode: LoadingMode.Unknown
+        calibration_status: CalibrationStatus.Unknown
+        skin_sample: ContextDraftValue.unknown()
+        drift_rate: ContextDraftValue.unknown()
+        contact_force: ContextDraftValue.unknown()
+        contact_timing: ContextDraftValue.unknown()
+        calibration_reference: ContextDraftValue.unknown()
+        reference_channel: ContextDraftValue.unknown()
+        rig_identity: ContextDraftValue.unknown()
+        profile_identity: ContextDraftValue.unknown()
+        profile_sha256: ContextDraftValue.unknown()
+        notes: ContextDraftValue.unknown()
+    }
+}
+
+priv fn context_ui_draft_from_text(value: ContextText) -> ContextDraftValue {
+    match ContextText.state(value) {
+        ContextValueState.Unknown => ContextDraftValue.unknown()
+        ContextValueState.NotApplicable => ContextDraftValue.not_applicable()
+        ContextValueState.Known => ContextDraftValue.known_text(ContextText.value_text(value))
+    }
+}
+
+priv fn context_ui_draft_from_quantity(value: QuantityValue) -> ContextDraftValue {
+    match QuantityValue.state(value) {
+        ContextValueState.Unknown => ContextDraftValue.unknown()
+        ContextValueState.NotApplicable => ContextDraftValue.not_applicable()
+        ContextValueState.Known => {
+            match QuantityValue.value_quantity(value) {
+                .Some(quantity) => {
+                    ContextDraftValue.known_quantity(
+                        context_ui_shortest_f64(quantity.value),
+                        quantity.unit,
+                    )
+                }
+                .None => ContextDraftValue.unknown()
+            }
+        }
+    }
+}
+
+pub fn ContextEditorDraft.from_context(context: WireRecordingContext) -> ContextEditorDraft {
+    let draft = ContextEditorDraft.new()
+    draft.intent = context.intent
+    draft.loading_mode = context.loading_mode
+    draft.calibration_status = context.calibration_status
+    draft.skin_sample = context_ui_draft_from_text(context.skin_sample.clone())
+    draft.drift_rate = context_ui_draft_from_quantity(context.drift_rate.clone())
+    draft.contact_force = context_ui_draft_from_quantity(context.contact_force.clone())
+    draft.contact_timing = context_ui_draft_from_quantity(context.contact_timing.clone())
+    draft.calibration_reference = context_ui_draft_from_text(context.calibration_reference.clone())
+    draft.reference_channel = context_ui_draft_from_text(context.reference_channel.clone())
+    draft.rig_identity = context_ui_draft_from_text(context.rig_identity.clone())
+    draft.profile_identity = context_ui_draft_from_text(context.profile_identity.clone())
+    draft.profile_sha256 = context_ui_draft_from_text(context.profile_sha256.clone())
+    draft.notes = context_ui_draft_from_text(context.notes.clone())
+    draft
+}
+
+pub fn ContextEditorDraft.value(draft: ContextEditorDraft, field: ContextField) -> ContextDraftValue {
+    match field {
+        ContextField.Text(TextField.SkinSample) => draft.skin_sample.clone()
+        ContextField.Quantity(QuantityField.DriftRate) => draft.drift_rate.clone()
+        ContextField.Quantity(QuantityField.ContactForce) => draft.contact_force.clone()
+        ContextField.Quantity(QuantityField.ContactTiming) => draft.contact_timing.clone()
+        ContextField.Text(TextField.CalibrationReference) => draft.calibration_reference.clone()
+        ContextField.Text(TextField.ReferenceChannel) => draft.reference_channel.clone()
+        ContextField.Text(TextField.RigIdentity) => draft.rig_identity.clone()
+        ContextField.Text(TextField.ProfileIdentity) => draft.profile_identity.clone()
+        ContextField.Text(TextField.ProfileSha256) => draft.profile_sha256.clone()
+        ContextField.Text(TextField.Notes) => draft.notes.clone()
+    }
+}
+
+pub fn ContextEditorDraft.set_value(
+    mut draft: ContextEditorDraft,
+    field: ContextField,
+    value: ContextDraftValue,
+) {
+    match field {
+        ContextField.Text(TextField.SkinSample) => draft.skin_sample = value.clone()
+        ContextField.Quantity(QuantityField.DriftRate) => draft.drift_rate = value.clone()
+        ContextField.Quantity(QuantityField.ContactForce) => draft.contact_force = value.clone()
+        ContextField.Quantity(QuantityField.ContactTiming) => draft.contact_timing = value.clone()
+        ContextField.Text(TextField.CalibrationReference) => draft.calibration_reference = value.clone()
+        ContextField.Text(TextField.ReferenceChannel) => draft.reference_channel = value.clone()
+        ContextField.Text(TextField.RigIdentity) => draft.rig_identity = value.clone()
+        ContextField.Text(TextField.ProfileIdentity) => draft.profile_identity = value.clone()
+        ContextField.Text(TextField.ProfileSha256) => draft.profile_sha256 = value.clone()
+        ContextField.Text(TextField.Notes) => draft.notes = value.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextFieldIssueKind {
+    EmptyKnownValue
+    EmptyQuantity
+    InvalidNumber
+    MissingUnit
+    IncompatibleUnit
+    NegativeContactTiming
+    InvalidText
+    InvalidSha256
+    MissingCalibrationReference
+    InvalidContextValue
+}
+
+pub fn ContextFieldIssueKind.key(kind: ContextFieldIssueKind) -> str {
+    match kind {
+        ContextFieldIssueKind.EmptyKnownValue => "empty_known_value"
+        ContextFieldIssueKind.EmptyQuantity => "empty_quantity"
+        ContextFieldIssueKind.InvalidNumber => "invalid_number"
+        ContextFieldIssueKind.MissingUnit => "missing_unit"
+        ContextFieldIssueKind.IncompatibleUnit => "incompatible_unit"
+        ContextFieldIssueKind.NegativeContactTiming => "negative_contact_timing"
+        ContextFieldIssueKind.InvalidText => "invalid_text"
+        ContextFieldIssueKind.InvalidSha256 => "invalid_sha256"
+        ContextFieldIssueKind.MissingCalibrationReference => "missing_calibration_reference"
+        ContextFieldIssueKind.InvalidContextValue => "invalid_context_value"
+    }
+}
+
+priv fn context_ui_issue_detail(kind: ContextFieldIssueKind) -> str {
+    match kind {
+        ContextFieldIssueKind.EmptyKnownValue => "Known text must not be empty."
+        ContextFieldIssueKind.EmptyQuantity => "Known quantity must not be empty."
+        ContextFieldIssueKind.InvalidNumber => "Enter a finite number."
+        ContextFieldIssueKind.MissingUnit => "Choose a unit for this commanded value."
+        ContextFieldIssueKind.IncompatibleUnit => "Unit is not valid for this field."
+        ContextFieldIssueKind.NegativeContactTiming => "Contact timing cannot be negative."
+        ContextFieldIssueKind.InvalidText => "Text value was rejected by recording-context validation."
+        ContextFieldIssueKind.InvalidSha256 => "Profile SHA-256 must be 64 lowercase hexadecimal characters."
+        ContextFieldIssueKind.MissingCalibrationReference => "Operator-declared calibration requires a calibration reference."
+        ContextFieldIssueKind.InvalidContextValue => "Value was rejected by recording-context validation."
+    }
+}
+
+@derive(Eq, Show)
+pub struct ContextFieldIssue {
+    pub field: ContextField
+    pub kind: ContextFieldIssueKind
+    pub detail: str
+}
+
+priv fn context_ui_issue(field: ContextField, kind: ContextFieldIssueKind) -> ContextFieldIssue {
+    ContextFieldIssue {
+        field: field
+        kind: kind
+        detail: context_ui_issue_detail(kind)
+    }
+}
+
+priv fn context_ui_protocol_issue(error: ProtocolError) -> ContextFieldIssue {
+    match error {
+        ProtocolError.InvalidContextText { field, defect } => {
+            let kind: ContextFieldIssueKind = match defect {
+                TextDefect.Empty => ContextFieldIssueKind.EmptyKnownValue
+                TextDefect.ControlCharacter => ContextFieldIssueKind.InvalidText
+                TextDefect.InvalidSha256 => ContextFieldIssueKind.InvalidSha256
+            }
+            context_ui_issue(ContextField.Text(field), kind)
+        }
+        ProtocolError.InvalidContextTextLength { field, .. } => {
+            context_ui_issue(ContextField.Text(field), ContextFieldIssueKind.InvalidText)
+        }
+        ProtocolError.InvalidQuantity { field, defect } => {
+            let kind: ContextFieldIssueKind = match defect {
+                QuantityDefect.NonFiniteOrTooLarge => ContextFieldIssueKind.InvalidNumber
+                QuantityDefect.IncompatibleUnit(_) => ContextFieldIssueKind.IncompatibleUnit
+                QuantityDefect.NegativeContactTiming => ContextFieldIssueKind.NegativeContactTiming
+            }
+            context_ui_issue(ContextField.Quantity(field), kind)
+        }
+        ProtocolError.MissingCalibrationReference => {
+            context_ui_issue(
+                ContextField.Text(TextField.CalibrationReference),
+                ContextFieldIssueKind.MissingCalibrationReference,
+            )
+        }
+        _ => context_ui_issue(ContextField.Text(TextField.SkinSample), ContextFieldIssueKind.InvalidContextValue)
+    }
+}
+
+pub fn ContextEditorDraft.validate(draft: ContextEditorDraft) -> Result<WireRecordingContext, Vec<ContextFieldIssue>> {
+    let context = WireRecordingContext.new()
+    context.intent = draft.intent
+    context.loading_mode = draft.loading_mode
+    context.calibration_status = draft.calibration_status
+    let issues: Vec<ContextFieldIssue> = []
+    for field in CONTEXT_UI_TEXT_FIELDS {
+        let value = draft.value(ContextField.Text(field))
+        match value.state {
+            ContextValueState.Unknown => context_ui_wire_set_text(mut context, field, ContextText.Unknown)
+            ContextValueState.NotApplicable => context_ui_wire_set_text(mut context, field, ContextText.NotApplicable)
+            ContextValueState.Known => {
+                if value.text.trim().len() == 0u64 {
+                    issues.push(context_ui_issue(
+                        ContextField.Text(field),
+                        ContextFieldIssueKind.EmptyKnownValue,
+                    ))
+                    context_ui_wire_set_text(mut context, field, ContextText.Unknown)
+                } else {
+                    context_ui_wire_set_text(mut context, field, ContextText.Known(value.text.clone()))
+                }
+            }
+        }
+    }
+    for field in CONTEXT_UI_QUANTITY_FIELDS {
+        let value = draft.value(ContextField.Quantity(field))
+        match value.state {
+            ContextValueState.Unknown => context_ui_wire_set_quantity(mut context, field, QuantityValue.Unknown)
+            ContextValueState.NotApplicable => context_ui_wire_set_quantity(mut context, field, QuantityValue.NotApplicable)
+            ContextValueState.Known => {
+                let trimmed = value.text.trim()
+                if trimmed.len() == 0u64 {
+                    issues.push(context_ui_issue(
+                        ContextField.Quantity(field),
+                        ContextFieldIssueKind.EmptyQuantity,
+                    ))
+                    context_ui_wire_set_quantity(mut context, field, QuantityValue.Unknown)
+                } else {
+                    let parsed_option: Option<f64> = try {
+                        .Some(std.num.parse_f64(trimmed)?)
+                    } catch {
+                        std.Malformed { .. } => .None
+                    }
+                    match parsed_option {
+                        .None => {
+                            issues.push(context_ui_issue(
+                                ContextField.Quantity(field),
+                                ContextFieldIssueKind.InvalidNumber,
+                            ))
+                            context_ui_wire_set_quantity(mut context, field, QuantityValue.Unknown)
+                        }
+                        .Some(parsed) => {
+                            let field_context = ContextField.Quantity(field)
+                            if !std.f64.is_finite(parsed) || parsed.abs() > 1e12 {
+                                issues.push(context_ui_issue(field_context, ContextFieldIssueKind.InvalidNumber))
+                                context_ui_wire_set_quantity(mut context, field, QuantityValue.Unknown)
+                            } else if value.unit is ContextUnit.Unspecified {
+                                issues.push(context_ui_issue(field_context, ContextFieldIssueKind.MissingUnit))
+                                context_ui_wire_set_quantity(mut context, field, QuantityValue.Unknown)
+                            } else if !context_ui_quantity_accepts_unit(field, value.unit) {
+                                issues.push(context_ui_issue(field_context, ContextFieldIssueKind.IncompatibleUnit))
+                                context_ui_wire_set_quantity(mut context, field, QuantityValue.Unknown)
+                            } else if field is QuantityField.ContactTiming && parsed < 0.0 {
+                                issues.push(context_ui_issue(field_context, ContextFieldIssueKind.NegativeContactTiming))
+                                context_ui_wire_set_quantity(mut context, field, QuantityValue.Unknown)
+                            } else {
+                                context_ui_wire_set_quantity(
+                                    mut context,
+                                    field,
+                                    QuantityValue.Known(ContextQuantity {
+                                        value: parsed
+                                        unit: value.unit
+                                    }),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    try { context.validate()? } catch {
+        err => issues.push(context_ui_protocol_issue(err))
+    }
+    if issues.len() == 0u64 {
+        .Ok(context)
+    } else {
+        .Err(issues)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextFailureKind { Validation, Store, Missing }
+
+pub fn ContextFailureKind.key(kind: ContextFailureKind) -> str {
+    match kind {
+        ContextFailureKind.Validation => "validation"
+        ContextFailureKind.Store => "store"
+        ContextFailureKind.Missing => "missing"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ContextFailure {
+    pub kind: ContextFailureKind
+    pub detail: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextFocusTarget {
+    None
+    Intent(WireRecordingIntent)
+    Loading(LoadingMode)
+    Calibration(CalibrationStatus)
+    Field(ContextField)
+    Load
+    Save
+    Close
+    KeepEditing
+    DiscardAndClose
+    CopyFrozen
+}
+
+pub fn ContextFocusTarget.key(target: ContextFocusTarget) -> str {
+    match target {
+        ContextFocusTarget.None => ""
+        ContextFocusTarget.Intent(value) => ContextUiAction.ContextSetIntent(value).key()
+        ContextFocusTarget.Loading(value) => ContextUiAction.ContextSetLoading(value).key()
+        ContextFocusTarget.Calibration(value) => ContextUiAction.ContextSetCalibration(value).key()
+        ContextFocusTarget.Field(field) => ContextUiAction.ContextEditField(field).key()
+        ContextFocusTarget.Load => "context.load"
+        ContextFocusTarget.Save => "context.save"
+        ContextFocusTarget.Close => "context.close"
+        ContextFocusTarget.KeepEditing => "context.keep-editing"
+        ContextFocusTarget.DiscardAndClose => "context.discard-close"
+        ContextFocusTarget.CopyFrozen => "context.copy-frozen"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextClosePrompt { None, ConfirmDiscard }
+
+pub fn ContextClosePrompt.key(prompt: ContextClosePrompt) -> str {
+    match prompt {
+        ContextClosePrompt.None => "none"
+        ContextClosePrompt.ConfirmDiscard => "confirm_discard"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextCloseOutcome { Closed, AwaitingConfirmation, ConfirmationDismissed, FrozenForRecording }
+
+@derive(Copy, Eq, Show)
+pub enum ContextEditorStatus {
+    Closed
+    Editing
+    Frozen
+    Loaded
+    Saved
+    Applied
+    Rejected
+    StoreFailed
+    ClosePrompt
+    Missing
+}
+
+pub fn ContextEditorStatus.key(status: ContextEditorStatus) -> str {
+    match status {
+        ContextEditorStatus.Closed => "closed"
+        ContextEditorStatus.Editing => "editing"
+        ContextEditorStatus.Frozen => "frozen"
+        ContextEditorStatus.Loaded => "loaded"
+        ContextEditorStatus.Saved => "saved"
+        ContextEditorStatus.Applied => "applied"
+        ContextEditorStatus.Rejected => "rejected"
+        ContextEditorStatus.StoreFailed => "store_failed"
+        ContextEditorStatus.ClosePrompt => "close_prompt"
+        ContextEditorStatus.Missing => "missing"
+    }
+}
+
+@derive(Eq, Show)
+pub enum ContextSaveRejection {
+    NotEditing
+    FrozenForRecording
+    StaleBaseline
+    Validation(Vec<ContextFieldIssue>)
+}
+
+@derive(Eq, Show)
+pub struct FrozenContextRow {
+    pub field: ContextField
+    pub label: str
+    pub state: ContextValueState
+    pub value: str
+    pub unit: str
+    pub detail: str
+}
+
+pub struct FrozenContextSummary {
+    pub context: WireRecordingContext
+    pub intent_label: str
+    pub loading_label: str
+    pub calibration_label: str
+    pub rows: Vec<FrozenContextRow>
+    pub missing: Vec<str>
+    pub complete: bool
+    pub qualification: str
+}
+
+pub fn frozen_context_summary(context: WireRecordingContext) -> FrozenContextSummary fails { ProtocolError } {
+    context.validate()?
+    let rows: Vec<FrozenContextRow> = []
+    for field in CONTEXT_UI_FIELDS {
+        let state = context_ui_wire_field_state(context, field)
+        let label = context_field_label(field)
+        let value: str = ""
+        let unit: str = ""
+        let detail: str = ""
+        match field {
+            ContextField.Text(text_field) => {
+                let raw = context_ui_wire_text(context, text_field)
+                value = context_ui_text_label(raw)
+                detail = match state {
+                    ContextValueState.Unknown => "No declaration recorded."
+                    ContextValueState.NotApplicable => "Marked not applicable by the operator."
+                    ContextValueState.Known => "Operator-declared text."
+                }
+            }
+            ContextField.Quantity(quantity_field) => {
+                let raw = context_ui_wire_quantity(context, quantity_field)
+                let parts = context_ui_quantity_parts(raw)
+                value = parts.0
+                unit = parts.1
+                detail = match state {
+                    ContextValueState.Unknown => "No commanded value recorded."
+                    ContextValueState.NotApplicable => "Marked not applicable by the operator."
+                    ContextValueState.Known => "Operator-declared commanded value."
+                }
+            }
+        }
+        rows.push(FrozenContextRow {
+            field: field
+            label: label
+            state: state
+            value: value
+            unit: unit
+            detail: detail
+        })
+    }
+    let missing = context.missing_research_fields()
+    FrozenContextSummary {
+        intent_label: context_ui_wire_intent_label(context.intent)
+        loading_label: context_ui_loading_label(context.loading_mode)
+        calibration_label: context_ui_calibration_label(context.calibration_status)
+        complete: context.is_complete()
+        qualification: CONTEXT_UI_QUALIFICATION
+        context: context.clone()
+        rows: rows
+        missing: missing
+    }
+}
+
+pub enum ContextEditorState {
+    Closed
+    Editing
+    Frozen(FrozenContextSummary)
+}
+
+pub fn ContextEditorState.key(state: ContextEditorState) -> str {
+    match state {
+        ContextEditorState.Closed => "closed"
+        ContextEditorState.Editing => "editing"
+        ContextEditorState.Frozen(_) => "frozen"
+    }
+}
+
+pub enum ContextEditorMutation {
+    Applied { revision: u64 }
+    Saved { revision: u64 }
+    Loaded { revision: u64 }
+    Missing
+    Rejected { reason: ContextSaveRejection }
+    StoreFailed { source: SettingsStoreError }
+}
+
+pub struct RecordingContextEditor {
+    pub path: str
+    pub baseline: WireRecordingContext
+    pub saved_context: WireRecordingContext
+    pub draft: ContextEditorDraft
+    pub state: ContextEditorState
+    pub focus: ContextFocusTarget
+    pub close_prompt: ContextClosePrompt
+    pub issues: Vec<ContextFieldIssue>
+    pub status: ContextEditorStatus
+    pub last_failure: Option<ContextFailure>
+    pub revision: u64
+}
+
+pub fn RecordingContextEditor.new(context: WireRecordingContext) -> RecordingContextEditor {
+    RecordingContextEditor {
+        path: ""
+        baseline: context.clone()
+        saved_context: context.clone()
+        draft: ContextEditorDraft.from_context(context)
+        state: ContextEditorState.Editing
+        focus: ContextFocusTarget.None
+        close_prompt: ContextClosePrompt.None
+        issues: []
+        status: ContextEditorStatus.Editing
+        last_failure: .None
+        revision: 1u64
+    }
+}
+
+pub fn RecordingContextEditor.default() -> RecordingContextEditor {
+    RecordingContextEditor.new(WireRecordingContext.new())
+}
+
+pub fn RecordingContextEditor.open(mut editor: RecordingContextEditor, context: WireRecordingContext) {
+    editor.baseline = context.clone()
+    editor.saved_context = context.clone()
+    editor.draft = ContextEditorDraft.from_context(context)
+    editor.state = ContextEditorState.Editing
+    editor.focus = ContextFocusTarget.Field(ContextField.Text(TextField.SkinSample))
+    editor.close_prompt = ContextClosePrompt.None
+    editor.issues = []
+    editor.status = ContextEditorStatus.Editing
+    editor.last_failure = .None
+    editor.revision = context_ui_next_generation(editor.revision)
+}
+
+priv fn context_ui_context_editable(editor: RecordingContextEditor) -> bool {
+    match editor.state {
+        ContextEditorState.Editing => true
+        ContextEditorState.Closed | ContextEditorState.Frozen(_) => false
+    }
+}
+
+pub fn RecordingContextEditor.is_editing(editor: RecordingContextEditor) -> bool {
+    match editor.state {
+        ContextEditorState.Editing => true
+        _ => false
+    }
+}
+
+pub fn RecordingContextEditor.is_frozen(editor: RecordingContextEditor) -> bool {
+    match editor.state {
+        ContextEditorState.Frozen(_) => true
+        _ => false
+    }
+}
+
+pub fn RecordingContextEditor.frozen_summary(editor: RecordingContextEditor) -> Option<FrozenContextSummary> {
+    match editor.state.clone() {
+        ContextEditorState.Frozen(summary) => .Some(summary)
+        _ => .None
+    }
+}
+
+pub fn RecordingContextEditor.draft_value(editor: RecordingContextEditor, field: ContextField) -> ContextDraftValue {
+    editor.draft.value(field)
+}
+
+pub fn RecordingContextEditor.field_issue(
+    editor: RecordingContextEditor,
+    field: ContextField,
+) -> Option<ContextFieldIssue> {
+    let issues = editor.issues.clone()
+    for issue in move issues {
+        if issue.field == field {
+            return .Some(issue.clone())
+        }
+    }
+    .None
+}
+
+pub fn RecordingContextEditor.dirty(editor: RecordingContextEditor) -> bool {
+    match editor.state {
+        ContextEditorState.Closed => false
+        ContextEditorState.Editing | ContextEditorState.Frozen(_) => {
+            match editor.draft.validate() {
+                .Ok(context) => !context_ui_wire_equal(context, editor.baseline)
+                .Err(_) => true
+            }
+        }
+    }
+}
+
+priv fn context_ui_clear_issue(mut editor: RecordingContextEditor, field: ContextField) {
+    let kept: Vec<ContextFieldIssue> = []
+    let old = editor.issues.clone()
+    for issue in move old {
+        if issue.field != field {
+            kept.push(issue)
+        }
+    }
+    editor.issues = kept
+}
+
+priv fn context_ui_mark_editing(mut editor: RecordingContextEditor) {
+    editor.close_prompt = ContextClosePrompt.None
+    editor.status = ContextEditorStatus.Editing
+}
+
+pub fn RecordingContextEditor.set_intent(mut editor: RecordingContextEditor, value: WireRecordingIntent) -> bool {
+    if !context_ui_context_editable(editor) {
+        return false
+    }
+    editor.draft.intent = value
+    context_ui_mark_editing(mut editor)
+    editor.focus = ContextFocusTarget.Intent(value)
+    editor.last_failure = .None
+    true
+}
+
+pub fn RecordingContextEditor.set_loading(mut editor: RecordingContextEditor, value: LoadingMode) -> bool {
+    if !context_ui_context_editable(editor) {
+        return false
+    }
+    editor.draft.loading_mode = value
+    context_ui_mark_editing(mut editor)
+    editor.focus = ContextFocusTarget.Loading(value)
+    editor.last_failure = .None
+    true
+}
+
+pub fn RecordingContextEditor.set_calibration_status(
+    mut editor: RecordingContextEditor,
+    value: CalibrationStatus,
+) -> bool {
+    if !context_ui_context_editable(editor) {
+        return false
+    }
+    editor.draft.calibration_status = value
+    context_ui_mark_editing(mut editor)
+    editor.focus = ContextFocusTarget.Calibration(value)
+    editor.last_failure = .None
+    true
+}
+
+pub fn RecordingContextEditor.set_field_state(
+    mut editor: RecordingContextEditor,
+    field: ContextField,
+    value: ContextValueState,
+) -> bool {
+    if !context_ui_context_editable(editor) {
+        return false
+    }
+    let current = editor.draft.value(field)
+    let next = ContextDraftValue {
+        state: value
+        text: current.text.clone()
+        unit: current.unit
+    }
+    editor.draft.set_value(field, next)
+    context_ui_clear_issue(mut editor, field)
+    context_ui_mark_editing(mut editor)
+    editor.focus = ContextFocusTarget.Field(field)
+    editor.last_failure = .None
+    true
+}
+
+pub fn RecordingContextEditor.set_field_text(
+    mut editor: RecordingContextEditor,
+    field: ContextField,
+    text: str,
+) -> bool {
+    if !context_ui_context_editable(editor) {
+        return false
+    }
+    let current = editor.draft.value(field)
+    let next = ContextDraftValue {
+        state: current.state
+        text: text.clone()
+        unit: current.unit
+    }
+    editor.draft.set_value(field, next)
+    context_ui_clear_issue(mut editor, field)
+    context_ui_mark_editing(mut editor)
+    editor.focus = ContextFocusTarget.Field(field)
+    editor.last_failure = .None
+    true
+}
+
+pub fn RecordingContextEditor.enter_field_text(
+    mut editor: RecordingContextEditor,
+    field: ContextField,
+    text: str,
+) -> bool {
+    if !context_ui_context_editable(editor) {
+        return false
+    }
+    let current = editor.draft.value(field)
+    let next = ContextDraftValue {
+        state: ContextValueState.Known
+        text: text.clone()
+        unit: current.unit
+    }
+    editor.draft.set_value(field, next)
+    context_ui_clear_issue(mut editor, field)
+    context_ui_mark_editing(mut editor)
+    editor.focus = ContextFocusTarget.Field(field)
+    editor.last_failure = .None
+    true
+}
+
+pub fn RecordingContextEditor.set_field_unit(
+    mut editor: RecordingContextEditor,
+    field: ContextField,
+    unit: ContextUnit,
+) -> bool {
+    if !context_ui_context_editable(editor) {
+        return false
+    }
+    match field {
+        ContextField.Quantity(quantity_field) => {
+            if !context_ui_quantity_accepts_unit(quantity_field, unit) {
+                return false
+            }
+        }
+        ContextField.Text(_) => return false
+    }
+    let current = editor.draft.value(field)
+    let next = ContextDraftValue {
+        state: current.state
+        text: current.text.clone()
+        unit: unit
+    }
+    editor.draft.set_value(field, next)
+    context_ui_clear_issue(mut editor, field)
+    context_ui_mark_editing(mut editor)
+    editor.focus = ContextFocusTarget.Field(field)
+    editor.last_failure = .None
+    true
+}
+
+pub fn RecordingContextEditor.sync_external_saved(
+    mut editor: RecordingContextEditor,
+    context: WireRecordingContext,
+) {
+    editor.saved_context = context.clone()
+}
+
+pub fn RecordingContextEditor.prepare_save(
+    mut editor: RecordingContextEditor,
+) -> Result<WireRecordingContext, ContextSaveRejection> {
+    match editor.state {
+        ContextEditorState.Closed => {
+            editor.status = ContextEditorStatus.Rejected
+            return .Err(ContextSaveRejection.NotEditing)
+        }
+        ContextEditorState.Frozen(_) => {
+            editor.status = ContextEditorStatus.Rejected
+            editor.focus = ContextFocusTarget.Save
+            editor.last_failure = .Some(ContextFailure {
+                kind: ContextFailureKind.Validation
+                detail: "Context is frozen for this recording. Stop recording to edit."
+            })
+            return .Err(ContextSaveRejection.FrozenForRecording)
+        }
+        ContextEditorState.Editing => ()
+    }
+    if !context_ui_wire_equal(editor.saved_context, editor.baseline) {
+        editor.status = ContextEditorStatus.Rejected
+        editor.focus = ContextFocusTarget.Save
+        editor.last_failure = .Some(ContextFailure {
+            kind: ContextFailureKind.Validation
+            detail: "Saved context changed in another window. Close and reopen this editor before saving."
+        })
+        return .Err(ContextSaveRejection.StaleBaseline)
+    }
+    match editor.draft.validate() {
+        .Ok(context) => {
+            editor.issues = []
+            .Ok(context)
+        }
+        .Err(issues) => {
+            editor.issues = issues.clone()
+            editor.status = ContextEditorStatus.Rejected
+            editor.last_failure = .Some(ContextFailure {
+                kind: ContextFailureKind.Validation
+                detail: "Context was not saved. Correct the marked fields."
+            })
+            match issues.get_cloned(0u64) {
+                .Some(first_issue) => {
+                    editor.focus = ContextFocusTarget.Field(first_issue.field)
+                }
+                .None => ()
+            }
+            .Err(ContextSaveRejection.Validation(issues))
+        }
+    }
+}
+
+priv fn context_ui_commit_loaded(
+    mut editor: RecordingContextEditor,
+    context: WireRecordingContext,
+) -> u64 {
+    editor.baseline = context.clone()
+    editor.saved_context = context.clone()
+    editor.draft = ContextEditorDraft.from_context(context)
+    editor.issues = []
+    editor.close_prompt = ContextClosePrompt.None
+    editor.last_failure = .None
+    editor.revision = context_ui_next_generation(editor.revision)
+    editor.revision
+}
+
+pub fn RecordingContextEditor.apply_draft(mut editor: RecordingContextEditor) -> ContextEditorMutation {
+    let context = match editor.prepare_save() {
+        .Ok(context) => context
+        .Err(reason) => return ContextEditorMutation.Rejected { reason: reason }
+    }
+    let revision = context_ui_commit_loaded(mut editor, context)
+    editor.status = ContextEditorStatus.Applied
+    editor.focus = ContextFocusTarget.Save
+    ContextEditorMutation.Applied { revision: revision }
+}
+
+pub fn RecordingContextEditor.save_to(mut editor: RecordingContextEditor, path: str) -> ContextEditorMutation needs { std.sys.Fs } {
+    let context = match editor.prepare_save() {
+        .Ok(context) => context
+        .Err(reason) => return ContextEditorMutation.Rejected { reason: reason }
+    }
+    try {
+        save_recording_context(path, context.clone())?
+    } catch {
+        err => {
+            editor.status = ContextEditorStatus.StoreFailed
+            editor.last_failure = .Some(ContextFailure {
+                kind: ContextFailureKind.Store
+                detail: context_ui_settings_store_error_detail(err)
+            })
+            return ContextEditorMutation.StoreFailed { source: err }
+        }
+    }
+    let revision = context_ui_commit_loaded(mut editor, context)
+    editor.path = path.clone()
+    editor.status = ContextEditorStatus.Saved
+    editor.focus = ContextFocusTarget.Save
+    ContextEditorMutation.Saved { revision: revision }
+}
+
+pub fn RecordingContextEditor.load_from(mut editor: RecordingContextEditor, path: str) -> ContextEditorMutation needs { std.sys.Fs } {
+    let loaded = try {
+        load_recording_context(path)?
+    } catch {
+        err => {
+            editor.status = ContextEditorStatus.StoreFailed
+            editor.last_failure = .Some(ContextFailure {
+                kind: ContextFailureKind.Store
+                detail: context_ui_settings_store_error_detail(err)
+            })
+            return ContextEditorMutation.StoreFailed { source: err }
+        }
+    }
+    match loaded {
+        .None => {
+            editor.status = ContextEditorStatus.Missing
+            editor.last_failure = .Some(ContextFailure {
+                kind: ContextFailureKind.Missing
+                detail: "No saved recording context exists at this path. Nothing was changed."
+            })
+            ContextEditorMutation.Missing
+        }
+        .Some(context) => {
+            try { context.validate()? } catch {
+                err => {
+                    editor.status = ContextEditorStatus.StoreFailed
+                    editor.last_failure = .Some(ContextFailure {
+                        kind: ContextFailureKind.Store
+                        detail: "Recording context failed protocol validation."
+                    })
+                    return ContextEditorMutation.StoreFailed { source: SettingsStoreError.Context { source: err } }
+                }
+            }
+            let revision = context_ui_commit_loaded(mut editor, context)
+            editor.path = path.clone()
+            editor.state = ContextEditorState.Editing
+            editor.status = ContextEditorStatus.Loaded
+            editor.focus = ContextFocusTarget.Save
+            ContextEditorMutation.Loaded { revision: revision }
+        }
+    }
+}
+
+pub fn RecordingContextEditor.freeze_for_recording(
+    mut editor: RecordingContextEditor,
+) -> FrozenContextSummary fails { ProtocolError } {
+    let summary = frozen_context_summary(editor.baseline.clone())?
+    editor.state = ContextEditorState.Frozen(summary.clone())
+    editor.close_prompt = ContextClosePrompt.None
+    editor.status = ContextEditorStatus.Frozen
+    editor.focus = ContextFocusTarget.CopyFrozen
+    summary
+}
+
+pub fn RecordingContextEditor.stop_recording(mut editor: RecordingContextEditor) -> bool {
+    match editor.state {
+        ContextEditorState.Frozen(_) => {
+            editor.state = ContextEditorState.Editing
+            editor.status = ContextEditorStatus.Editing
+            editor.close_prompt = ContextClosePrompt.None
+            editor.focus = ContextFocusTarget.Save
+            true
+        }
+        ContextEditorState.Closed | ContextEditorState.Editing => false
+    }
+}
+
+pub fn RecordingContextEditor.request_close(mut editor: RecordingContextEditor) -> ContextCloseOutcome {
+    if editor.close_prompt is ContextClosePrompt.ConfirmDiscard {
+        editor.close_prompt = ContextClosePrompt.None
+        editor.status = ContextEditorStatus.Editing
+        editor.focus = ContextFocusTarget.Close
+        return ContextCloseOutcome.ConfirmationDismissed
+    }
+    match editor.state {
+        ContextEditorState.Closed => ContextCloseOutcome.Closed
+        ContextEditorState.Frozen(_) => ContextCloseOutcome.FrozenForRecording
+        ContextEditorState.Editing => {
+            if editor.dirty() {
+                editor.close_prompt = ContextClosePrompt.ConfirmDiscard
+                editor.status = ContextEditorStatus.ClosePrompt
+                editor.focus = ContextFocusTarget.KeepEditing
+                return ContextCloseOutcome.AwaitingConfirmation
+            }
+            editor.state = ContextEditorState.Closed
+            editor.draft = ContextEditorDraft.from_context(editor.baseline.clone())
+            editor.issues = []
+            editor.close_prompt = ContextClosePrompt.None
+            editor.status = ContextEditorStatus.Closed
+            editor.focus = ContextFocusTarget.None
+            ContextCloseOutcome.Closed
+        }
+    }
+}
+
+pub fn RecordingContextEditor.keep_editing(mut editor: RecordingContextEditor) {
+    editor.close_prompt = ContextClosePrompt.None
+    editor.status = ContextEditorStatus.Editing
+    editor.focus = ContextFocusTarget.Close
+}
+
+pub fn RecordingContextEditor.confirm_discard_and_close(mut editor: RecordingContextEditor) {
+    editor.draft = ContextEditorDraft.from_context(editor.baseline.clone())
+    editor.issues = []
+    editor.close_prompt = ContextClosePrompt.None
+    editor.last_failure = .None
+    editor.state = ContextEditorState.Closed
+    editor.status = ContextEditorStatus.Closed
+    editor.focus = ContextFocusTarget.None
+}
+
+pub fn context_ui_draft_value_compact(value: ContextDraftValue) -> str {
+    match value.state {
+        ContextValueState.Unknown => "unknown"
+        ContextValueState.NotApplicable => "not_applicable"
+        ContextValueState.Known => {
+            let out = "known:"
+            if value.text.trim().len() == 0u64 {
+                out.push("empty")
+            } else {
+                out.push(value.text)
+                if value.unit != ContextUnit.Unspecified {
+                    out.push("@")
+                    out.push(value.unit.as_str())
+                }
+            }
+            out
+        }
+    }
+}
+
+pub fn context_ui_draft_compact(draft: ContextEditorDraft) -> str {
+    let out = ""
+    out.push("intent=${draft.intent.as_str()};loading=${draft.loading_mode.as_str()};calibration=${draft.calibration_status.as_str()};skin_sample=${context_ui_draft_value_compact(draft.skin_sample)};drift_rate=${context_ui_draft_value_compact(draft.drift_rate)};contact_force=${context_ui_draft_value_compact(draft.contact_force)};contact_timing=${context_ui_draft_value_compact(draft.contact_timing)};calibration_reference=${context_ui_draft_value_compact(draft.calibration_reference)};reference_channel=${context_ui_draft_value_compact(draft.reference_channel)};rig_identity=${context_ui_draft_value_compact(draft.rig_identity)};profile_identity=${context_ui_draft_value_compact(draft.profile_identity)};profile_sha256=${context_ui_draft_value_compact(draft.profile_sha256)};notes=${context_ui_draft_value_compact(draft.notes)}")
+    out
+}
+
+pub fn context_ui_context_compact(context: WireRecordingContext) -> str {
+    context_ui_draft_compact(ContextEditorDraft.from_context(context))
+}
+
+pub fn render_context_editor_summary(editor: RecordingContextEditor) -> str {
+    let out = ""
+    out.push("state=${editor.state.key()};status=${editor.status.key()};revision=${editor.revision};dirty=${context_ui_bool_text(editor.dirty())};close_prompt=${editor.close_prompt.key()};path=${editor.path};frozen=${context_ui_bool_text(editor.is_frozen())};baseline=${context_ui_context_compact(editor.baseline)};draft=${context_ui_draft_compact(editor.draft)}")
+    match editor.last_failure.clone() {
+        .Some(failure) => {
+            out.push(";failure_kind=${failure.kind.key()};failure=${failure.detail}")
+        }
+        .None => ()
+    }
+    out
+}
+
+pub fn render_frozen_context_summary(summary: FrozenContextSummary) -> str {
+    let out = ""
+    out.push("qualification=${summary.qualification};complete=${context_ui_bool_text(summary.complete)};intent=${summary.intent_label};loading=${summary.loading_label};calibration=${summary.calibration_label};missing=[")
+    let missing_index = 0u64
+    let missing_items = summary.missing.clone()
+    for item in move missing_items {
+        if missing_index > 0u64 {
+            out.push(",")
+        }
+        out.push(item)
+        missing_index += 1u64
+    }
+    out.push("];rows=[")
+    let row_index = 0u64
+    let rows = summary.rows.clone()
+    for row in move rows {
+        if row_index > 0u64 {
+            out.push(";")
+        }
+        out.push(row.field.key())
+        out.push("=")
+        out.push(row.value)
+        if row.unit.len() > 0u64 {
+            out.push(" ")
+            out.push(row.unit)
+        }
+        row_index += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn context_ui_draft_field_display(field: ContextField, value: ContextDraftValue) -> str {
+    match value.state {
+        ContextValueState.Unknown => "Unknown"
+        ContextValueState.NotApplicable => "Not applicable"
+        ContextValueState.Known => {
+            let out = "Known: "
+            if value.text.trim().len() == 0u64 {
+                out.push("Empty value")
+                return out
+            }
+            match field {
+                ContextField.Text(_) => out.push(value.text)
+                ContextField.Quantity(_) => {
+                    out.push(value.text)
+                    if value.unit is ContextUnit.Unspecified {
+                        out.push(" (unit not selected)")
+                    } else {
+                        out.push(" ")
+                        out.push(context_unit_label(value.unit))
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn context_ui_context_choice_row(
+    metrics: ContextUiMetrics,
+    key: str,
+    label: str,
+    selected: bool,
+    enabled: bool,
+    disabled_reason: ContextUiDisabledReason,
+    action: ContextUiAction,
+) -> ContextUiRow {
+    let state: ContextUiControlState = if !enabled {
+        ContextUiControlState.Disabled(disabled_reason)
+    } else if selected {
+        ContextUiControlState.Selected
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let value = if selected { "Selected" } else { "Available" }
+    let control = context_ui_control(
+        metrics,
+        key,
+        label,
+        ContextUiControlRole.Choice,
+        state,
+        label,
+        action,
+    )
+    context_ui_row(
+        key,
+        label,
+        value,
+        if selected { "Current selection." } else { "Choose this value." },
+        if selected { ContextUiTone.Status } else { ContextUiTone.Neutral },
+        .Some(control),
+    )
+}
+
+priv fn context_ui_context_field_row(
+    editor: RecordingContextEditor,
+    field: ContextField,
+    prompt: bool,
+    metrics: ContextUiMetrics,
+) -> ContextUiRow {
+    let value = editor.draft.value(field)
+    let display = context_ui_draft_field_display(field, value.clone())
+    let control_state: ContextUiControlState = if editor.is_frozen() {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.FrozenForRecording)
+    } else if prompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let issue_opt = editor.field_issue(field)
+    let detail = match issue_opt.clone() {
+        .Some(issue) => issue.detail
+        .None => context_field_help(field)
+    }
+    let tone: ContextUiTone = match issue_opt {
+        .Some(_) => ContextUiTone.Error
+        .None => match value.state {
+            ContextValueState.Unknown => ContextUiTone.Warning
+            ContextValueState.NotApplicable => ContextUiTone.Status
+            ContextValueState.Known => ContextUiTone.Neutral
+        }
+    }
+    let label = context_field_label(field)
+    let key = "context.field.${field.key()}"
+    context_ui_field_row(
+        metrics,
+        key,
+        label,
+        display,
+        detail,
+        tone,
+        ContextUiControlRole.TextInput,
+        control_state,
+        ContextUiAction.ContextEditField(field),
+    )
+}
+
+pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> ContextUiOutline {
+    let metrics = context_ui_metrics(rem)
+    let prompt = editor.close_prompt is ContextClosePrompt.ConfirmDiscard
+    let frozen = editor.is_frozen()
+    let editable = editor.is_editing() && !prompt
+    let disabled_reason: ContextUiDisabledReason = if frozen {
+        ContextUiDisabledReason.FrozenForRecording
+    } else if prompt {
+        ContextUiDisabledReason.DirtyCloseConfirmation
+    } else {
+        ContextUiDisabledReason.FrozenForRecording
+    }
+    let sections: Vec<ContextUiSection> = []
+
+    let intent_rows: Vec<ContextUiRow> = []
+    for intent in [WireRecordingIntent.Bench, WireRecordingIntent.ResearchDeclared] {
+        let key = "context.intent.${intent.as_str()}"
+        let label = "Recording intent: ${context_ui_wire_intent_label(intent)}"
+        intent_rows.push(context_ui_context_choice_row(
+            metrics,
+            key,
+            label,
+            editor.draft.intent == intent,
+            editable,
+            disabled_reason,
+            ContextUiAction.ContextSetIntent(intent),
+        ))
+    }
+    let loading_rows: Vec<ContextUiRow> = []
+    for mode in [
+        LoadingMode.Unknown,
+        LoadingMode.NotApplicable,
+        LoadingMode.NoContact,
+        LoadingMode.Pressure,
+        LoadingMode.Shear,
+        LoadingMode.Combined,
+    ] {
+        let key = "context.loading.${mode.as_str()}"
+        let label = "Loading mode: ${context_ui_loading_label(mode)}"
+        loading_rows.push(context_ui_context_choice_row(
+            metrics,
+            key,
+            label,
+            editor.draft.loading_mode == mode,
+            editable,
+            disabled_reason,
+            ContextUiAction.ContextSetLoading(mode),
+        ))
+    }
+    let calibration_rows: Vec<ContextUiRow> = []
+    for status in [
+        CalibrationStatus.Unknown,
+        CalibrationStatus.NotApplicable,
+        CalibrationStatus.Uncalibrated,
+        CalibrationStatus.OperatorDeclaredCalibrated,
+    ] {
+        let key = "context.calibration.${status.as_str()}"
+        let label = "Calibration status: ${context_ui_calibration_label(status)}"
+        calibration_rows.push(context_ui_context_choice_row(
+            metrics,
+            key,
+            label,
+            editor.draft.calibration_status == status,
+            editable,
+            disabled_reason,
+            ContextUiAction.ContextSetCalibration(status),
+        ))
+    }
+
+    let status_rows: Vec<ContextUiRow> = [
+        context_ui_row(
+            "context.state",
+            "Editor state",
+            editor.state.key(),
+            "Recording context editor lifecycle state.",
+            ContextUiTone.Status,
+            .None,
+        ),
+        context_ui_row(
+            "context.editor-status",
+            "Last edit status",
+            editor.status.key(),
+            "Result of the last editor transition.",
+            ContextUiTone.Status,
+            .None,
+        ),
+        context_ui_row(
+            "context.dirty",
+            "Unsaved changes",
+            context_ui_bool_text(editor.dirty()),
+            "Known and invalid drafts remain dirty until applied or discarded.",
+            ContextUiTone.Status,
+            .None,
+        ),
+        context_ui_row(
+            "context.revision",
+            "Editor revision",
+            "${editor.revision}",
+            "Revision advances only when a context is loaded or committed.",
+            ContextUiTone.Status,
+            .None,
+        ),
+    ]
+    sections.push(context_ui_section(
+        "context-status",
+        "Editor status",
+        "Operator declarations carry Unknown, Not applicable and Known states explicitly.",
+        status_rows,
+    ))
+
+    let declaration_rows: Vec<ContextUiRow> = []
+    for row in move intent_rows {
+        declaration_rows.push(row)
+    }
+    for row in move loading_rows {
+        declaration_rows.push(row)
+    }
+    sections.push(context_ui_section(
+        "context-declarations",
+        "Intent and loading",
+        "Declarations are operator input, not qualification of a trial.",
+        declaration_rows,
+    ))
+
+    let calibration_section_rows: Vec<ContextUiRow> = []
+    for row in move calibration_rows {
+        calibration_section_rows.push(row)
+    }
+    sections.push(context_ui_section(
+        "context-calibration",
+        "Calibration",
+        "Operator-declared calibration requires a calibration reference.",
+        calibration_section_rows,
+    ))
+
+    let field_rows: Vec<ContextUiRow> = []
+    for field in CONTEXT_UI_FIELDS {
+        field_rows.push(context_ui_context_field_row(editor, field, prompt, metrics))
+    }
+    sections.push(context_ui_section(
+        "context-fields",
+        "Operator declarations",
+        "Unknown is not empty text; Not applicable is an explicit operator choice. Quantities carry units.",
+        field_rows,
+    ))
+
+    let load_state: ContextUiControlState = if frozen {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.FrozenForRecording)
+    } else if prompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let save_state: ContextUiControlState = if frozen {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.FrozenForRecording)
+    } else if prompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let copy_state: ContextUiControlState = if frozen {
+        ContextUiControlState.Enabled
+    } else {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoFrozenSummary)
+    }
+    let close_state: ContextUiControlState = if frozen {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.FrozenForRecording)
+    } else if prompt {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let action_rows: Vec<ContextUiRow> = [
+        context_ui_action_row(
+            metrics,
+            "context.action.load",
+            "Load Context",
+            load_state,
+            "Load saved recording context from the configured context file transactionally.",
+            ContextUiAction.ContextLoad,
+        ),
+        context_ui_action_row(
+            metrics,
+            "context.action.save",
+            "Save Context",
+            save_state,
+            "Validate and save the draft atomically for the next recording association.",
+            ContextUiAction.ContextSave,
+        ),
+        context_ui_action_row(
+            metrics,
+            "context.action.copy-frozen",
+            "Copy Frozen Summary",
+            copy_state,
+            "Copy the frozen operator declaration used for the active recording.",
+            ContextUiAction.ContextCopyFrozen,
+        ),
+        context_ui_action_row(
+            metrics,
+            "context.action.close",
+            "Close Context",
+            close_state,
+            "Close the editor. Unsaved edits prompt before discard.",
+            ContextUiAction.ContextClose,
+        ),
+    ]
+    sections.push(context_ui_section(
+        "context-actions",
+        "Actions",
+        "Context actions change only operator declarations. No hardware or recording control is issued.",
+        action_rows,
+    ))
+
+    let notices: Vec<ContextUiNotice> = []
+    if prompt {
+        let keep = context_ui_control(
+            metrics,
+            "context-notice-keep-editing",
+            "Keep Editing",
+            ContextUiControlRole.Button,
+            ContextUiControlState.Enabled,
+            "Return to the recording context editor and retain unsaved edits.",
+            ContextUiAction.ContextKeepEditing,
+        )
+        let discard = context_ui_control(
+            metrics,
+            "context-notice-discard-close",
+            "Discard and Close",
+            ContextUiControlRole.Button,
+            ContextUiControlState.Enabled,
+            "Discard unsaved edits and close the editor. Saved context is unchanged.",
+            ContextUiAction.ContextDiscardAndClose,
+        )
+        let actions: Vec<ContextUiControl> = [keep, discard]
+        notices.push(context_ui_notice(
+            "context-unsaved-close",
+            ContextUiNoticeSeverity.Advisory,
+            "Unsaved recording context",
+            "Discard unsaved edits and close this editor? Saved context is unchanged.",
+            actions,
+        ))
+    }
+    match editor.last_failure.clone() {
+        .Some(failure) => {
+            if !prompt {
+                let no_actions: Vec<ContextUiControl> = []
+                notices.push(context_ui_notice(
+                    "context-error",
+                    ContextUiNoticeSeverity.Error,
+                    "Recording context error",
+                    failure.detail,
+                    no_actions,
+                ))
+            }
+        }
+        .None => ()
+    }
+    if frozen {
+        let no_actions: Vec<ContextUiControl> = []
+        notices.push(context_ui_notice(
+            "context-frozen",
+            ContextUiNoticeSeverity.Status,
+            "Recording context is frozen",
+            "Recording context is frozen for the active recording. Unsaved edits are retained until recording stops.",
+            no_actions,
+        ))
+    }
+
+    ContextUiOutline {
+        surface: ContextUiSurface.RecordingContext
+        role: ContextUiDialogRole.Dialog
+        title: "Recording Context"
+        subtitle: "Operator declarations for the next recording association. Unknown, Not applicable and Known remain distinct."
+        focus_key: editor.focus.key()
+        dirty: editor.dirty()
+        metrics: metrics
+        sections: sections
+        notices: notices
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceValueStatus { Known, Missing, Unknown, NotApplicable, LegacyUnknown }
+
+pub fn ProvenanceValueStatus.as_str(status: ProvenanceValueStatus) -> str {
+    match status {
+        ProvenanceValueStatus.Known => "known"
+        ProvenanceValueStatus.Missing => "missing"
+        ProvenanceValueStatus.Unknown => "unknown"
+        ProvenanceValueStatus.NotApplicable => "not_applicable"
+        ProvenanceValueStatus.LegacyUnknown => "legacy_unknown"
+    }
+}
+
+pub fn ProvenanceValueStatus.label(status: ProvenanceValueStatus) -> str {
+    match status {
+        ProvenanceValueStatus.Known => "Known"
+        ProvenanceValueStatus.Missing => "Missing"
+        ProvenanceValueStatus.Unknown => "Unknown"
+        ProvenanceValueStatus.NotApplicable => "Not applicable"
+        ProvenanceValueStatus.LegacyUnknown => "Legacy unknown"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceTextValue {
+    pub status: ProvenanceValueStatus
+    pub value: str
+}
+
+pub fn ProvenanceTextValue.known(value: str) -> ProvenanceTextValue {
+    ProvenanceTextValue {
+        status: ProvenanceValueStatus.Known
+        value: value.clone()
+    }
+}
+
+pub fn ProvenanceTextValue.missing() -> ProvenanceTextValue {
+    ProvenanceTextValue { status: ProvenanceValueStatus.Missing, value: "" }
+}
+
+pub fn ProvenanceTextValue.unknown() -> ProvenanceTextValue {
+    ProvenanceTextValue { status: ProvenanceValueStatus.Unknown, value: "" }
+}
+
+pub fn ProvenanceTextValue.not_applicable() -> ProvenanceTextValue {
+    ProvenanceTextValue { status: ProvenanceValueStatus.NotApplicable, value: "" }
+}
+
+pub fn ProvenanceTextValue.legacy_unknown() -> ProvenanceTextValue {
+    ProvenanceTextValue { status: ProvenanceValueStatus.LegacyUnknown, value: "" }
+}
+
+pub fn ProvenanceTextValue.label(value: ProvenanceTextValue) -> str {
+    if value.status is ProvenanceValueStatus.Known {
+        value.value.clone()
+    } else {
+        value.status.label()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProvenanceCountValue {
+    pub status: ProvenanceValueStatus
+    pub value: u64
+}
+
+pub fn ProvenanceCountValue.known(value: u64) -> ProvenanceCountValue {
+    ProvenanceCountValue { status: ProvenanceValueStatus.Known, value: value }
+}
+
+pub fn ProvenanceCountValue.missing() -> ProvenanceCountValue {
+    ProvenanceCountValue { status: ProvenanceValueStatus.Missing, value: 0u64 }
+}
+
+pub fn ProvenanceCountValue.unknown() -> ProvenanceCountValue {
+    ProvenanceCountValue { status: ProvenanceValueStatus.Unknown, value: 0u64 }
+}
+
+pub fn ProvenanceCountValue.not_applicable() -> ProvenanceCountValue {
+    ProvenanceCountValue { status: ProvenanceValueStatus.NotApplicable, value: 0u64 }
+}
+
+pub fn ProvenanceCountValue.legacy_unknown() -> ProvenanceCountValue {
+    ProvenanceCountValue { status: ProvenanceValueStatus.LegacyUnknown, value: 0u64 }
+}
+
+pub fn ProvenanceCountValue.label(value: ProvenanceCountValue) -> str {
+    if value.status is ProvenanceValueStatus.Known {
+        "${value.value}"
+    } else {
+        value.status.label()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceCompletion { Verified, LegacyUnknown, Missing, Unknown, NotApplicable }
+
+pub fn ProvenanceCompletion.as_str(completion: ProvenanceCompletion) -> str {
+    match completion {
+        ProvenanceCompletion.Verified => "verified"
+        ProvenanceCompletion.LegacyUnknown => "legacy_unknown"
+        ProvenanceCompletion.Missing => "missing"
+        ProvenanceCompletion.Unknown => "unknown"
+        ProvenanceCompletion.NotApplicable => "not_applicable"
+    }
+}
+
+pub fn ProvenanceCompletion.label(completion: ProvenanceCompletion) -> str {
+    match completion {
+        ProvenanceCompletion.Verified => "Completion markers verified"
+        ProvenanceCompletion.LegacyUnknown => "Completion markers unavailable"
+        ProvenanceCompletion.Missing => "Not reported in this file."
+        ProvenanceCompletion.Unknown => "Unknown"
+        ProvenanceCompletion.NotApplicable => "Not applicable"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceConfigurationStage { Requested, Shadow, Returned, Readback }
+
+pub fn ProvenanceConfigurationStage.key(stage: ProvenanceConfigurationStage) -> str {
+    match stage {
+        ProvenanceConfigurationStage.Requested => "requested"
+        ProvenanceConfigurationStage.Shadow => "shadow"
+        ProvenanceConfigurationStage.Returned => "returned"
+        ProvenanceConfigurationStage.Readback => "readback"
+    }
+}
+
+pub fn ProvenanceConfigurationStage.label(stage: ProvenanceConfigurationStage) -> str {
+    match stage {
+        ProvenanceConfigurationStage.Requested => "Requested configuration"
+        ProvenanceConfigurationStage.Shadow => "Applied shadow"
+        ProvenanceConfigurationStage.Returned => "Driver returned"
+        ProvenanceConfigurationStage.Readback => "Hardware readback"
+    }
+}
+
+pub fn ProvenanceConfigurationStage.description(stage: ProvenanceConfigurationStage) -> str {
+    match stage {
+        ProvenanceConfigurationStage.Requested => "Values requested by the application when recording started."
+        ProvenanceConfigurationStage.Shadow => "Application shadow values, which are not hardware readback."
+        ProvenanceConfigurationStage.Returned => "Values returned by the driver call. A return does not establish application."
+        ProvenanceConfigurationStage.Readback => "Values read back from the hardware. Unavailable readback is never recorded as zero."
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceStageEvidence {
+    pub stage: ProvenanceConfigurationStage
+    pub status: ProvenanceValueStatus
+    pub detail: str
+}
+
+pub fn ProvenanceStageEvidence.known(stage: ProvenanceConfigurationStage, detail: str) -> ProvenanceStageEvidence {
+    ProvenanceStageEvidence {
+        stage: stage
+        status: ProvenanceValueStatus.Known
+        detail: detail.clone()
+    }
+}
+
+pub fn ProvenanceStageEvidence.missing(stage: ProvenanceConfigurationStage) -> ProvenanceStageEvidence {
+    ProvenanceStageEvidence { stage: stage, status: ProvenanceValueStatus.Missing, detail: "" }
+}
+
+pub fn ProvenanceStageEvidence.unknown(stage: ProvenanceConfigurationStage) -> ProvenanceStageEvidence {
+    ProvenanceStageEvidence { stage: stage, status: ProvenanceValueStatus.Unknown, detail: "" }
+}
+
+pub fn ProvenanceStageEvidence.not_applicable(stage: ProvenanceConfigurationStage) -> ProvenanceStageEvidence {
+    ProvenanceStageEvidence { stage: stage, status: ProvenanceValueStatus.NotApplicable, detail: "" }
+}
+
+pub fn ProvenanceStageEvidence.legacy_unknown(stage: ProvenanceConfigurationStage) -> ProvenanceStageEvidence {
+    ProvenanceStageEvidence { stage: stage, status: ProvenanceValueStatus.LegacyUnknown, detail: "" }
+}
+
+pub fn ProvenanceStageEvidence.label(evidence: ProvenanceStageEvidence) -> str {
+    if evidence.status is ProvenanceValueStatus.Known && evidence.detail.trim().len() > 0u64 {
+        evidence.detail.clone()
+    } else {
+        evidence.status.label()
+    }
+}
+
+pub enum ProvenanceContextEvidence {
+    Missing
+    Unknown
+    NotApplicable
+    LegacyUnknown
+    Recorded(WireRecordingContext)
+}
+
+pub fn ProvenanceContextEvidence.status(evidence: ProvenanceContextEvidence) -> ProvenanceValueStatus {
+    match evidence {
+        ProvenanceContextEvidence.Missing => ProvenanceValueStatus.Missing
+        ProvenanceContextEvidence.Unknown => ProvenanceValueStatus.Unknown
+        ProvenanceContextEvidence.NotApplicable => ProvenanceValueStatus.NotApplicable
+        ProvenanceContextEvidence.LegacyUnknown => ProvenanceValueStatus.LegacyUnknown
+        ProvenanceContextEvidence.Recorded(_) => ProvenanceValueStatus.Known
+    }
+}
+
+pub fn ProvenanceContextEvidence.label(evidence: ProvenanceContextEvidence) -> str {
+    match evidence {
+        ProvenanceContextEvidence.Missing => "Not recorded in this file."
+        ProvenanceContextEvidence.Unknown => "Unknown"
+        ProvenanceContextEvidence.NotApplicable => "Not applicable"
+        ProvenanceContextEvidence.LegacyUnknown => "Legacy declarations only; typed context unavailable"
+        ProvenanceContextEvidence.Recorded(_) => "Recorded operator declaration"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceNoticeCategory { Configuration, LegacyDeclaration, Inspection }
+
+pub fn ProvenanceNoticeCategory.key(category: ProvenanceNoticeCategory) -> str {
+    match category {
+        ProvenanceNoticeCategory.Configuration => "configuration"
+        ProvenanceNoticeCategory.LegacyDeclaration => "legacy_declaration"
+        ProvenanceNoticeCategory.Inspection => "inspection"
+    }
+}
+
+pub fn ProvenanceNoticeCategory.title(category: ProvenanceNoticeCategory) -> str {
+    match category {
+        ProvenanceNoticeCategory.Configuration => "Configuration provenance"
+        ProvenanceNoticeCategory.LegacyDeclaration => "Legacy declarations"
+        ProvenanceNoticeCategory.Inspection => "Inspection notes"
+    }
+}
+
+pub fn ProvenanceNoticeCategory.summary(category: ProvenanceNoticeCategory) -> str {
+    match category {
+        ProvenanceNoticeCategory.Configuration => "Metadata written alongside the typed configuration evidence."
+        ProvenanceNoticeCategory.LegacyDeclaration => "Declared by an older recorder. These entries are not typed operator context."
+        ProvenanceNoticeCategory.Inspection => "Additional notes produced while reading the recording."
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceNotice {
+    pub category: ProvenanceNoticeCategory
+    pub label: str
+    pub detail: str
+}
+
+pub fn ProvenanceNotice.configuration_notice(label: str, detail: str) -> ProvenanceNotice {
+    ProvenanceNotice {
+        category: ProvenanceNoticeCategory.Configuration
+        label: label.clone()
+        detail: detail.clone()
+    }
+}
+
+pub fn ProvenanceNotice.legacy_notice(label: str, detail: str) -> ProvenanceNotice {
+    ProvenanceNotice {
+        category: ProvenanceNoticeCategory.LegacyDeclaration
+        label: label.clone()
+        detail: detail.clone()
+    }
+}
+
+pub fn ProvenanceNotice.inspection_notice(detail: str) -> ProvenanceNotice {
+    ProvenanceNotice {
+        category: ProvenanceNoticeCategory.Inspection
+        label: "Inspection note"
+        detail: detail.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceNoticeGroup {
+    pub category: ProvenanceNoticeCategory
+    pub status: ProvenanceValueStatus
+    pub entries: Vec<ProvenanceNotice>
+}
+
+pub fn ProvenanceNoticeGroup.known(
+    category: ProvenanceNoticeCategory,
+    entries: Vec<ProvenanceNotice>,
+) -> ProvenanceNoticeGroup {
+    ProvenanceNoticeGroup {
+        category: category
+        status: ProvenanceValueStatus.Known
+        entries: entries.clone()
+    }
+}
+
+pub fn ProvenanceNoticeGroup.empty_known(category: ProvenanceNoticeCategory) -> ProvenanceNoticeGroup {
+    let entries: Vec<ProvenanceNotice> = []
+    ProvenanceNoticeGroup {
+        category: category
+        status: ProvenanceValueStatus.Known
+        entries: entries
+    }
+}
+
+pub fn ProvenanceNoticeGroup.missing(category: ProvenanceNoticeCategory) -> ProvenanceNoticeGroup {
+    let entries: Vec<ProvenanceNotice> = []
+    ProvenanceNoticeGroup {
+        category: category
+        status: ProvenanceValueStatus.Missing
+        entries: entries
+    }
+}
+
+pub fn ProvenanceNoticeGroup.unknown(category: ProvenanceNoticeCategory) -> ProvenanceNoticeGroup {
+    let entries: Vec<ProvenanceNotice> = []
+    ProvenanceNoticeGroup {
+        category: category
+        status: ProvenanceValueStatus.Unknown
+        entries: entries
+    }
+}
+
+pub fn ProvenanceNoticeGroup.not_applicable(category: ProvenanceNoticeCategory) -> ProvenanceNoticeGroup {
+    let entries: Vec<ProvenanceNotice> = []
+    ProvenanceNoticeGroup {
+        category: category
+        status: ProvenanceValueStatus.NotApplicable
+        entries: entries
+    }
+}
+
+pub fn ProvenanceNoticeGroup.legacy_unknown(category: ProvenanceNoticeCategory) -> ProvenanceNoticeGroup {
+    let entries: Vec<ProvenanceNotice> = []
+    ProvenanceNoticeGroup {
+        category: category
+        status: ProvenanceValueStatus.LegacyUnknown
+        entries: entries
+    }
+}
+
+pub struct ProvenanceSummary {
+    pub path: ProvenanceTextValue
+    pub format: ProvenanceTextValue
+    pub context: ProvenanceContextEvidence
+    pub requested_configuration: ProvenanceStageEvidence
+    pub shadow_configuration: ProvenanceStageEvidence
+    pub returned_configuration: ProvenanceStageEvidence
+    pub readback_configuration: ProvenanceStageEvidence
+    pub completion: ProvenanceCompletion
+    pub event_count: ProvenanceCountValue
+    pub trigger_count: ProvenanceCountValue
+    pub source_sha256: ProvenanceTextValue
+    pub configuration_provenance: ProvenanceNoticeGroup
+    pub legacy_declarations: ProvenanceNoticeGroup
+    pub inspection_notes: ProvenanceNoticeGroup
+}
+
+pub fn ProvenanceSummary.unknown() -> ProvenanceSummary {
+    ProvenanceSummary {
+        path: ProvenanceTextValue.unknown()
+        format: ProvenanceTextValue.unknown()
+        context: ProvenanceContextEvidence.Unknown
+        requested_configuration: ProvenanceStageEvidence.unknown(ProvenanceConfigurationStage.Requested)
+        shadow_configuration: ProvenanceStageEvidence.unknown(ProvenanceConfigurationStage.Shadow)
+        returned_configuration: ProvenanceStageEvidence.unknown(ProvenanceConfigurationStage.Returned)
+        readback_configuration: ProvenanceStageEvidence.unknown(ProvenanceConfigurationStage.Readback)
+        completion: ProvenanceCompletion.Unknown
+        event_count: ProvenanceCountValue.unknown()
+        trigger_count: ProvenanceCountValue.unknown()
+        source_sha256: ProvenanceTextValue.unknown()
+        configuration_provenance: ProvenanceNoticeGroup.unknown(ProvenanceNoticeCategory.Configuration)
+        legacy_declarations: ProvenanceNoticeGroup.unknown(ProvenanceNoticeCategory.LegacyDeclaration)
+        inspection_notes: ProvenanceNoticeGroup.unknown(ProvenanceNoticeCategory.Inspection)
+    }
+}
+
+@derive(Eq, Show)
+pub enum ProvenanceSummaryError {
+    InvalidPath
+    InvalidFormat
+    InvalidSourceSha256
+    InvalidContext { source: ProtocolError }
+    InvalidStage {
+        expected: ProvenanceConfigurationStage
+        actual: ProvenanceConfigurationStage
+    }
+    EmptyStageDetail { stage: ProvenanceConfigurationStage }
+    InvalidNoticeCategory {
+        expected: ProvenanceNoticeCategory
+        actual: ProvenanceNoticeCategory
+    }
+}
+
+priv fn context_ui_valid_sha256(text: str) -> bool {
+    if text.len() != 64u64 {
+        return false
+    }
+    for code in text.chars() {
+        if !((code >= '0' && code <= '9') || (code >= 'a' && code <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn context_ui_validate_provenance_stage(
+    evidence: ProvenanceStageEvidence,
+    expected: ProvenanceConfigurationStage,
+) -> () fails { ProvenanceSummaryError } {
+    if evidence.stage != expected {
+        fail ProvenanceSummaryError.InvalidStage {
+            expected: expected
+            actual: evidence.stage
+        }
+    }
+    if evidence.status is ProvenanceValueStatus.Known && evidence.detail.trim().len() == 0u64 {
+        fail ProvenanceSummaryError.EmptyStageDetail { stage: expected }
+    }
+}
+
+priv fn context_ui_validate_notice_group(
+    group: ProvenanceNoticeGroup,
+    expected: ProvenanceNoticeCategory,
+) -> () fails { ProvenanceSummaryError } {
+    if group.category != expected {
+        fail ProvenanceSummaryError.InvalidNoticeCategory {
+            expected: expected
+            actual: group.category
+        }
+    }
+}
+
+pub fn ProvenanceSummary.validate(summary: ProvenanceSummary) -> () fails { ProvenanceSummaryError } {
+    if summary.path.status is ProvenanceValueStatus.Known && summary.path.value.trim().len() == 0u64 {
+        fail ProvenanceSummaryError.InvalidPath
+    }
+    if summary.format.status is ProvenanceValueStatus.Known && summary.format.value.trim().len() == 0u64 {
+        fail ProvenanceSummaryError.InvalidFormat
+    }
+    if summary.source_sha256.status is ProvenanceValueStatus.Known
+        && !context_ui_valid_sha256(summary.source_sha256.value)
+    {
+        fail ProvenanceSummaryError.InvalidSourceSha256
+    }
+    match summary.context.clone() {
+        ProvenanceContextEvidence.Recorded(context) => {
+            try { context.validate()? } catch {
+                err => fail ProvenanceSummaryError.InvalidContext { source: err }
+            }
+        }
+        ProvenanceContextEvidence.Missing
+        | ProvenanceContextEvidence.Unknown
+        | ProvenanceContextEvidence.NotApplicable
+        | ProvenanceContextEvidence.LegacyUnknown => ()
+    }
+    context_ui_validate_provenance_stage(summary.requested_configuration, ProvenanceConfigurationStage.Requested)?
+    context_ui_validate_provenance_stage(summary.shadow_configuration, ProvenanceConfigurationStage.Shadow)?
+    context_ui_validate_provenance_stage(summary.returned_configuration, ProvenanceConfigurationStage.Returned)?
+    context_ui_validate_provenance_stage(summary.readback_configuration, ProvenanceConfigurationStage.Readback)?
+    context_ui_validate_notice_group(summary.configuration_provenance, ProvenanceNoticeCategory.Configuration)?
+    context_ui_validate_notice_group(summary.legacy_declarations, ProvenanceNoticeCategory.LegacyDeclaration)?
+    context_ui_validate_notice_group(summary.inspection_notes, ProvenanceNoticeCategory.Inspection)?
+}
+
+priv fn context_ui_notice_group_compact(group: ProvenanceNoticeGroup) -> str {
+    let out = group.status.as_str()
+    out.push("[")
+    if group.status is ProvenanceValueStatus.Known {
+        let index = 0u64
+        let entries = group.entries.clone()
+        for notice in move entries {
+            if index > 0u64 {
+                out.push("|")
+            }
+            out.push(notice.label)
+            out.push("=")
+            out.push(notice.detail)
+            index += 1u64
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn context_ui_render_provenance_record(summary: ProvenanceSummary) -> str {
+    let out = ""
+    out.push("path=${summary.path.label()};format=${summary.format.label()};context_status=${summary.context.status().as_str()};context=${summary.context.label()}")
+    match summary.context.clone() {
+        ProvenanceContextEvidence.Recorded(context) => {
+            out.push(";context_fields=${context_ui_context_compact(context)}")
+        }
+        _ => ()
+    }
+    out.push(";completion=${summary.completion.as_str()};events=${summary.event_count.label()};triggers=${summary.trigger_count.label()};source_sha256=${summary.source_sha256.label()}")
+    out.push(";requested=${summary.requested_configuration.label()};shadow=${summary.shadow_configuration.label()};returned=${summary.returned_configuration.label()};readback=${summary.readback_configuration.label()}")
+    out.push(";configuration_provenance=${context_ui_notice_group_compact(summary.configuration_provenance)}")
+    out.push(";legacy_declarations=${context_ui_notice_group_compact(summary.legacy_declarations)}")
+    out.push(";inspection_notes=${context_ui_notice_group_compact(summary.inspection_notes)}")
+    out
+}
+
+pub fn render_provenance_record(summary: ProvenanceSummary) -> str fails { ProvenanceSummaryError } {
+    summary.validate()?
+    context_ui_render_provenance_record(summary)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceScanStage { Queued, Header, Chunks, Summary, Validating }
+
+pub fn ProvenanceScanStage.key(stage: ProvenanceScanStage) -> str {
+    match stage {
+        ProvenanceScanStage.Queued => "queued"
+        ProvenanceScanStage.Header => "header"
+        ProvenanceScanStage.Chunks => "chunks"
+        ProvenanceScanStage.Summary => "summary"
+        ProvenanceScanStage.Validating => "validating"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceByteTotal { Unknown, Known(u64) }
+
+pub fn ProvenanceByteTotal.label(total: ProvenanceByteTotal) -> str {
+    match total {
+        ProvenanceByteTotal.Unknown => "unknown"
+        ProvenanceByteTotal.Known(bytes) => "${bytes} bytes"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProvenanceScanProgress {
+    pub generation: u64
+    pub stage: ProvenanceScanStage
+    pub bytes_scanned: u64
+    pub total_bytes: ProvenanceByteTotal
+}
+
+pub fn ProvenanceScanProgress.fraction_basis_points(progress: ProvenanceScanProgress) -> Option<u16> {
+    match progress.total_bytes {
+        ProvenanceByteTotal.Unknown => .None
+        ProvenanceByteTotal.Known(total) => {
+            if total == 0u64 {
+                return .None
+            }
+            let scanned: u64 = if progress.bytes_scanned > total { total } else { progress.bytes_scanned }
+            let scaled: f64 = scanned.to_f64() / total.to_f64() * 10_000.0
+            .Some(scaled.to_u16())
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceInspectError {
+    NotMcap
+    IoRead
+    InvalidMcap
+    UnsupportedCompression
+    InvalidContext
+    InvalidSummary
+    Cancelled
+}
+
+pub fn ProvenanceInspectError.key(error: ProvenanceInspectError) -> str {
+    match error {
+        ProvenanceInspectError.NotMcap => "not_mcap"
+        ProvenanceInspectError.IoRead => "io_read"
+        ProvenanceInspectError.InvalidMcap => "invalid_mcap"
+        ProvenanceInspectError.UnsupportedCompression => "unsupported_compression"
+        ProvenanceInspectError.InvalidContext => "invalid_context"
+        ProvenanceInspectError.InvalidSummary => "invalid_summary"
+        ProvenanceInspectError.Cancelled => "cancelled"
+    }
+}
+
+pub fn ProvenanceInspectError.label(error: ProvenanceInspectError) -> str {
+    match error {
+        ProvenanceInspectError.NotMcap => "Choose an MCAP recording to inspect its provenance."
+        ProvenanceInspectError.IoRead => "The recording could not be read."
+        ProvenanceInspectError.InvalidMcap => "The recording is not a valid MCAP file."
+        ProvenanceInspectError.UnsupportedCompression => "The recording uses an unsupported compression."
+        ProvenanceInspectError.InvalidContext => "The recorded context failed protocol validation."
+        ProvenanceInspectError.InvalidSummary => "The recording summary failed validation."
+        ProvenanceInspectError.Cancelled => "Recording provenance inspection cancelled."
+    }
+}
+
+pub enum ProvenanceScanState {
+    Idle
+    Scanning {
+        generation: u64
+        path: str
+        progress: ProvenanceScanProgress
+    }
+    Loaded {
+        generation: u64
+        path: str
+        summary: ProvenanceSummary
+    }
+    Failed {
+        generation: u64
+        path: str
+        error: ProvenanceInspectError
+    }
+    Cancelled {
+        generation: u64
+        path: str
+    }
+}
+
+pub fn ProvenanceScanState.key(state: ProvenanceScanState) -> str {
+    match state {
+        ProvenanceScanState.Idle => "idle"
+        ProvenanceScanState.Scanning { .. } => "scanning"
+        ProvenanceScanState.Loaded { .. } => "loaded"
+        ProvenanceScanState.Failed { .. } => "failed"
+        ProvenanceScanState.Cancelled { .. } => "cancelled"
+    }
+}
+
+pub fn ProvenanceScanState.generation(state: ProvenanceScanState) -> Option<u64> {
+    match state {
+        ProvenanceScanState.Idle => .None
+        ProvenanceScanState.Scanning { generation, .. }
+        | ProvenanceScanState.Loaded { generation, .. }
+        | ProvenanceScanState.Failed { generation, .. }
+        | ProvenanceScanState.Cancelled { generation, .. } => .Some(generation)
+    }
+}
+
+pub fn ProvenanceScanState.is_scanning(state: ProvenanceScanState) -> bool {
+    match state {
+        ProvenanceScanState.Scanning { .. } => true
+        _ => false,
+    }
+}
+
+pub fn ProvenanceScanState.is_loaded(state: ProvenanceScanState) -> bool {
+    match state {
+        ProvenanceScanState.Loaded { .. } => true
+        _ => false,
+    }
+}
+
+pub fn ProvenanceScanState.is_failed(state: ProvenanceScanState) -> bool {
+    match state {
+        ProvenanceScanState.Failed { .. } => true
+        _ => false,
+    }
+}
+
+pub fn ProvenanceScanState.is_cancelled(state: ProvenanceScanState) -> bool {
+    match state {
+        ProvenanceScanState.Cancelled { .. } => true
+        _ => false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceScanTicket {
+    pub generation: u64
+    pub path: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceScanOutcome {
+    Loaded
+    Failed
+    Cancelled
+    StaleGeneration
+    NotScanning
+    InvalidSummary
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceProgressOutcome {
+    Updated
+    StaleGeneration
+    NotScanning
+    Cancelled
+    RegressedBytes
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceCancelOutcome {
+    Cancelled { generation: u64 }
+    NotScanning
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceFocusTarget { None, Inspect, Cancel, CopyPath, CopySummary, Close }
+
+pub fn ProvenanceFocusTarget.key(target: ProvenanceFocusTarget) -> str {
+    match target {
+        ProvenanceFocusTarget.None => ""
+        ProvenanceFocusTarget.Inspect => "provenance.inspect"
+        ProvenanceFocusTarget.Cancel => "provenance.cancel"
+        ProvenanceFocusTarget.CopyPath => "provenance.copy-path"
+        ProvenanceFocusTarget.CopySummary => "provenance.copy-summary"
+        ProvenanceFocusTarget.Close => "provenance.close"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceCopyKind { Path, Provenance }
+
+pub fn ProvenanceCopyKind.key(kind: ProvenanceCopyKind) -> str {
+    match kind {
+        ProvenanceCopyKind.Path => "path"
+        ProvenanceCopyKind.Provenance => "provenance"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProvenanceCopyRequest {
+    pub kind: ProvenanceCopyKind
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub enum ProvenanceCopyOutcome {
+    Copied { request: ProvenanceCopyRequest }
+    Unavailable
+}
+
+pub struct ProvenanceInspector {
+    pub generation: u64
+    pub state: ProvenanceScanState
+    pub focus: ProvenanceFocusTarget
+    pub copy_outbox: Vec<ProvenanceCopyRequest>
+}
+
+pub fn ProvenanceInspector.new() -> ProvenanceInspector {
+    ProvenanceInspector {
+        generation: 0u64
+        state: ProvenanceScanState.Idle
+        focus: ProvenanceFocusTarget.None
+        copy_outbox: []
+    }
+}
+
+pub fn ProvenanceInspector.begin_scan(mut inspector: ProvenanceInspector, path: str) -> ProvenanceScanTicket {
+    let generation = context_ui_next_generation(inspector.generation)
+    inspector.generation = generation
+    let progress = ProvenanceScanProgress {
+        generation: generation
+        stage: ProvenanceScanStage.Queued
+        bytes_scanned: 0u64
+        total_bytes: ProvenanceByteTotal.Unknown
+    }
+    inspector.state = ProvenanceScanState.Scanning {
+        generation: generation
+        path: path.clone()
+        progress: progress
+    }
+    inspector.focus = ProvenanceFocusTarget.Cancel
+    inspector.copy_outbox = []
+    ProvenanceScanTicket { generation: generation, path: path.clone() }
+}
+
+pub fn ProvenanceInspector.progress_scan(
+    mut inspector: ProvenanceInspector,
+    generation: u64,
+    stage: ProvenanceScanStage,
+    bytes_scanned: u64,
+    total_bytes: ProvenanceByteTotal,
+) -> ProvenanceProgressOutcome {
+    let state = inspector.state.clone()
+    match state {
+        ProvenanceScanState.Scanning { generation: current, path, progress } => {
+            if generation != current {
+                return ProvenanceProgressOutcome.StaleGeneration
+            }
+            if bytes_scanned < progress.bytes_scanned {
+                return ProvenanceProgressOutcome.RegressedBytes
+            }
+            let next = ProvenanceScanProgress {
+                generation: current
+                stage: stage
+                bytes_scanned: bytes_scanned
+                total_bytes: total_bytes
+            }
+            inspector.state = ProvenanceScanState.Scanning {
+                generation: current
+                path: path
+                progress: next
+            }
+            ProvenanceProgressOutcome.Updated
+        }
+        ProvenanceScanState.Cancelled { generation: cancelled, .. } => {
+            if generation == cancelled {
+                ProvenanceProgressOutcome.Cancelled
+            } else {
+                ProvenanceProgressOutcome.StaleGeneration
+            }
+        }
+        ProvenanceScanState.Idle | ProvenanceScanState.Loaded { .. } | ProvenanceScanState.Failed { .. } => {
+            ProvenanceProgressOutcome.NotScanning
+        }
+    }
+}
+
+pub fn ProvenanceInspector.cancel_scan(mut inspector: ProvenanceInspector) -> ProvenanceCancelOutcome {
+    let state = inspector.state.clone()
+    match state {
+        ProvenanceScanState.Scanning { generation, path, .. } => {
+            inspector.state = ProvenanceScanState.Cancelled {
+                generation: generation
+                path: path
+            }
+            inspector.generation = context_ui_next_generation(inspector.generation)
+            inspector.focus = ProvenanceFocusTarget.Inspect
+            ProvenanceCancelOutcome.Cancelled { generation: generation }
+        }
+        ProvenanceScanState.Idle
+        | ProvenanceScanState.Loaded { .. }
+        | ProvenanceScanState.Failed { .. }
+        | ProvenanceScanState.Cancelled { .. } => ProvenanceCancelOutcome.NotScanning
+    }
+}
+
+pub fn ProvenanceInspector.finish_scan(
+    mut inspector: ProvenanceInspector,
+    generation: u64,
+    result: Result<ProvenanceSummary, ProvenanceInspectError>,
+) -> ProvenanceScanOutcome {
+    let state = inspector.state.clone()
+    let result_copy = result.clone()
+    match state {
+        ProvenanceScanState.Scanning { generation: current, path, .. } => {
+            if generation != current {
+                return ProvenanceScanOutcome.StaleGeneration
+            }
+            match result_copy {
+                .Ok(summary) => {
+                    try { summary.validate()? } catch {
+                        err => {
+                            inspector.state = ProvenanceScanState.Failed {
+                                generation: current
+                                path: path
+                                error: ProvenanceInspectError.InvalidSummary
+                            }
+                            inspector.focus = ProvenanceFocusTarget.Inspect
+                            return ProvenanceScanOutcome.InvalidSummary
+                        }
+                    }
+                    inspector.state = ProvenanceScanState.Loaded {
+                        generation: current
+                        path: path
+                        summary: summary
+                    }
+                    inspector.focus = ProvenanceFocusTarget.CopyPath
+                    ProvenanceScanOutcome.Loaded
+                }
+                .Err(error) => {
+                    if error is ProvenanceInspectError.Cancelled {
+                        inspector.state = ProvenanceScanState.Cancelled {
+                            generation: current
+                            path: path
+                        }
+                        inspector.focus = ProvenanceFocusTarget.Inspect
+                        return ProvenanceScanOutcome.Cancelled
+                    }
+                    inspector.state = ProvenanceScanState.Failed {
+                        generation: current
+                        path: path
+                        error: error
+                    }
+                    inspector.focus = ProvenanceFocusTarget.Inspect
+                    ProvenanceScanOutcome.Failed
+                }
+            }
+        }
+        ProvenanceScanState.Cancelled { generation: cancelled, .. } => {
+            if generation == cancelled {
+                ProvenanceScanOutcome.Cancelled
+            } else {
+                ProvenanceScanOutcome.StaleGeneration
+            }
+        }
+        ProvenanceScanState.Idle | ProvenanceScanState.Loaded { .. } | ProvenanceScanState.Failed { .. } => {
+            ProvenanceScanOutcome.StaleGeneration
+        }
+    }
+}
+
+pub fn ProvenanceInspector.install_summary(
+    mut inspector: ProvenanceInspector,
+    summary: ProvenanceSummary,
+) -> Result<u64, ProvenanceSummaryError> {
+    try { summary.validate()? } catch {
+        err => return .Err(err)
+    }
+    let generation = context_ui_next_generation(inspector.generation)
+    inspector.generation = generation
+    let path: str = if summary.path.status is ProvenanceValueStatus.Known {
+        summary.path.value.clone()
+    } else {
+        ""
+    }
+    inspector.state = ProvenanceScanState.Loaded {
+        generation: generation
+        path: path
+        summary: summary.clone()
+    }
+    inspector.focus = ProvenanceFocusTarget.CopyPath
+    .Ok(generation)
+}
+
+pub fn ProvenanceInspector.loaded_summary(inspector: ProvenanceInspector) -> Option<ProvenanceSummary> {
+    match inspector.state.clone() {
+        ProvenanceScanState.Loaded { summary, .. } => .Some(summary)
+        _ => .None
+    }
+}
+
+pub fn ProvenanceInspector.copy_path(mut inspector: ProvenanceInspector) -> ProvenanceCopyOutcome {
+    inspector.focus = ProvenanceFocusTarget.CopyPath
+    let state = inspector.state.clone()
+    match state {
+        ProvenanceScanState.Loaded { summary, .. } => {
+            if summary.path.status is ProvenanceValueStatus.Known && summary.path.value.len() > 0u64 {
+                let request = ProvenanceCopyRequest {
+                    kind: ProvenanceCopyKind.Path
+                    text: summary.path.value.clone()
+                }
+                inspector.copy_outbox.push(request.clone())
+                return ProvenanceCopyOutcome.Copied { request: request }
+            }
+            ProvenanceCopyOutcome.Unavailable
+        }
+        _ => ProvenanceCopyOutcome.Unavailable
+    }
+}
+
+pub fn ProvenanceInspector.copy_summary(mut inspector: ProvenanceInspector) -> ProvenanceCopyOutcome {
+    inspector.focus = ProvenanceFocusTarget.CopySummary
+    let state = inspector.state.clone()
+    match state {
+        ProvenanceScanState.Loaded { summary, .. } => {
+            let rendered = try { render_provenance_record(summary.clone())? } catch {
+                err => return ProvenanceCopyOutcome.Unavailable
+            }
+            let request = ProvenanceCopyRequest {
+                kind: ProvenanceCopyKind.Provenance
+                text: rendered
+            }
+            inspector.copy_outbox.push(request.clone())
+            ProvenanceCopyOutcome.Copied { request: request }
+        }
+        _ => ProvenanceCopyOutcome.Unavailable
+    }
+}
+
+pub fn ProvenanceInspector.take_copy_outbox(mut inspector: ProvenanceInspector) -> Vec<ProvenanceCopyRequest> {
+    let out = inspector.copy_outbox.clone()
+    inspector.copy_outbox = []
+    out
+}
+
+pub fn render_provenance_inspector_state(inspector: ProvenanceInspector) -> str {
+    let out = ""
+    out.push("state=${inspector.state.key()};generation=${inspector.generation};focus=${inspector.focus.key()};outbox=${inspector.copy_outbox.len()}")
+    let state = inspector.state.clone()
+    match state {
+        ProvenanceScanState.Idle => ()
+        ProvenanceScanState.Scanning { generation, path, progress } => {
+            out.push(";scan_generation=${generation};path=${path};stage=${progress.stage.key()};bytes_scanned=${progress.bytes_scanned};total=${progress.total_bytes.label()}")
+            match progress.fraction_basis_points() {
+                .Some(fraction) => out.push(";fraction_bp=${fraction}")
+                .None => out.push(";fraction_bp=pending")
+            }
+        }
+        ProvenanceScanState.Loaded { generation, path, summary } => {
+            out.push(";load_generation=${generation};path=${path};summary=${context_ui_render_provenance_record(summary)}")
+        }
+        ProvenanceScanState.Failed { generation, path, error } => {
+            out.push(";failure_generation=${generation};path=${path};error=${error.key()}")
+        }
+        ProvenanceScanState.Cancelled { generation, path } => {
+            out.push(";cancel_generation=${generation};path=${path}")
+        }
+    }
+    out
+}
+
+priv fn context_ui_provenance_notice_rows(group: ProvenanceNoticeGroup) -> Vec<ContextUiRow> {
+    let rows: Vec<ContextUiRow> = []
+    let category = group.category
+    if group.status is ProvenanceValueStatus.Known {
+        let entries = group.entries.clone()
+        if entries.len() == 0u64 {
+            rows.push(context_ui_row(
+                "provenance.notice.${category.key()}",
+                category.title(),
+                "None recorded",
+                category.summary(),
+                ContextUiTone.Status,
+                .None,
+            ))
+        } else {
+            let index = 0u64
+            for notice in move entries {
+                let key = "provenance.notice.${category.key()}.${index}"
+                rows.push(context_ui_row(
+                    key,
+                    notice.label,
+                    notice.detail,
+                    category.summary(),
+                    ContextUiTone.Neutral,
+                    .None,
+                ))
+                index += 1u64
+            }
+        }
+    } else {
+        rows.push(context_ui_row(
+            "provenance.notice.${category.key()}",
+            category.title(),
+            group.status.label(),
+            category.summary(),
+            ContextUiTone.Status,
+            .None,
+        ))
+    }
+    rows
+}
+
+priv fn context_ui_provenance_stage_row(evidence: ProvenanceStageEvidence) -> ContextUiRow {
+    context_ui_row(
+        "provenance.stage.${evidence.stage.key()}",
+        evidence.stage.label(),
+        evidence.label(),
+        evidence.stage.description(),
+        if evidence.status is ProvenanceValueStatus.Known {
+            ContextUiTone.Success
+        } else {
+            ContextUiTone.Status
+        },
+        .None,
+    )
+}
+
+pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) -> ContextUiOutline {
+    let metrics = context_ui_metrics(rem)
+    let scanning = inspector.state.is_scanning()
+    let loaded = inspector.state.is_loaded()
+    let failed = inspector.state.is_failed()
+    let sections: Vec<ContextUiSection> = []
+
+    let status_rows: Vec<ContextUiRow> = [
+        context_ui_row(
+            "provenance.state",
+            "Inspection state",
+            inspector.state.key(),
+            "Read-only inspection of a saved MCAP recording.",
+            if failed { ContextUiTone.Error } else if loaded { ContextUiTone.Success } else { ContextUiTone.Status },
+            .None,
+        ),
+        context_ui_row(
+            "provenance.generation",
+            "Scan generation",
+            "${inspector.generation}",
+            "Generation fences late scan, progress and cancel completions.",
+            ContextUiTone.Status,
+            .None,
+        ),
+    ]
+    sections.push(context_ui_section(
+        "provenance-status",
+        "Inspection status",
+        "Inspection is read-only. Missing, unknown and not-applicable values are never fabricated.",
+        status_rows,
+    ))
+
+    let loaded_summary: Option<ProvenanceSummary> = match inspector.state.clone() {
+        ProvenanceScanState.Loaded { summary, .. } => .Some(summary)
+        _ => .None
+    }
+    let file_rows: Vec<ContextUiRow> = []
+    match loaded_summary.clone() {
+        .Some(summary) => {
+            file_rows.push(context_ui_row(
+                "provenance.path",
+                "Path",
+                summary.path.label(),
+                "Saved MCAP path inspected read-only.",
+                ContextUiTone.Neutral,
+                .None,
+            ))
+            file_rows.push(context_ui_row(
+                "provenance.format",
+                "Format",
+                summary.format.label(),
+                "Container format reported by the summary.",
+                ContextUiTone.Neutral,
+                .None,
+            ))
+        }
+        .None => {
+            file_rows.push(context_ui_row(
+                "provenance.path",
+                "Path",
+                "Not loaded",
+                "No saved recording summary is loaded.",
+                ContextUiTone.Status,
+                .None,
+            ))
+            file_rows.push(context_ui_row(
+                "provenance.format",
+                "Format",
+                "Not loaded",
+                "No saved recording summary is loaded.",
+                ContextUiTone.Status,
+                .None,
+            ))
+        }
+    }
+    sections.push(context_ui_section(
+        "provenance-file",
+        "File",
+        "The inspected file is never modified.",
+        file_rows,
+    ))
+
+    let declaration_rows: Vec<ContextUiRow> = []
+    match loaded_summary.clone() {
+        .Some(summary) => {
+            declaration_rows.push(context_ui_row(
+                "provenance.context",
+                "Recording context",
+                summary.context.label(),
+                "Operator declarations are not scientific validation.",
+                if summary.context.status() is ProvenanceValueStatus.Known { ContextUiTone.Neutral } else { ContextUiTone.Status },
+                .None,
+            ))
+            match summary.context.clone() {
+                ProvenanceContextEvidence.Recorded(context) => {
+                    declaration_rows.push(context_ui_row(
+                        "provenance.context.intent",
+                        "Recording intent",
+                        context_ui_wire_intent_label(context.intent),
+                        "Recorded operator declaration.",
+                        ContextUiTone.Neutral,
+                        .None,
+                    ))
+                    declaration_rows.push(context_ui_row(
+                        "provenance.context.loading",
+                        "Loading mode",
+                        context_ui_loading_label(context.loading_mode),
+                        "Recorded operator declaration.",
+                        ContextUiTone.Neutral,
+                        .None,
+                    ))
+                    declaration_rows.push(context_ui_row(
+                        "provenance.context.calibration",
+                        "Calibration status",
+                        context_ui_calibration_label(context.calibration_status),
+                        "Recorded operator declaration.",
+                        ContextUiTone.Neutral,
+                        .None,
+                    ))
+                    for field in CONTEXT_UI_FIELDS {
+                        let state = context_ui_wire_field_state(context, field)
+                        declaration_rows.push(context_ui_row(
+                            "provenance.context.${field.key()}",
+                            context_field_label(field),
+                            context_ui_wire_field_value(context, field),
+                            "Recorded value. Operator declarations are not scientific validation.",
+                            match state {
+                                ContextValueState.Unknown => ContextUiTone.Status
+                                ContextValueState.NotApplicable => ContextUiTone.Status
+                                ContextValueState.Known => ContextUiTone.Neutral
+                            },
+                            .None,
+                        ))
+                    }
+                }
+                _ => ()
+            }
+        }
+        .None => {
+            declaration_rows.push(context_ui_row(
+                "provenance.context",
+                "Recording context",
+                "Not loaded",
+                "No saved recording summary is loaded.",
+                ContextUiTone.Status,
+                .None,
+            ))
+        }
+    }
+    sections.push(context_ui_section(
+        "provenance-declaration",
+        "Declaration",
+        "Context comes only from the recording. Nothing is inferred from the path or filename.",
+        declaration_rows,
+    ))
+
+    let configuration_rows: Vec<ContextUiRow> = match loaded_summary.clone() {
+        .Some(summary) => {
+            let rows: Vec<ContextUiRow> = [
+                context_ui_provenance_stage_row(summary.requested_configuration),
+                context_ui_provenance_stage_row(summary.shadow_configuration),
+                context_ui_provenance_stage_row(summary.returned_configuration),
+                context_ui_provenance_stage_row(summary.readback_configuration),
+            ]
+            rows
+        }
+        .None => {
+            let rows: Vec<ContextUiRow> = [
+                context_ui_row(
+                    "provenance.configuration",
+                    "Configuration evidence",
+                    "Not loaded",
+                    "No saved recording summary is loaded.",
+                    ContextUiTone.Status,
+                    .None,
+                ),
+            ]
+            rows
+        }
+    }
+    sections.push(context_ui_section(
+        "provenance-configuration",
+        "Configuration",
+        "Requested, shadow, returned and readback evidence remain distinct.",
+        configuration_rows,
+    ))
+
+    let validation_rows: Vec<ContextUiRow> = match loaded_summary.clone() {
+        .Some(summary) => {
+            let rows: Vec<ContextUiRow> = [
+                context_ui_row(
+                    "provenance.completion",
+                    "Completion",
+                    summary.completion.label(),
+                    "Completion marker status from the recording.",
+                    if summary.completion is ProvenanceCompletion.Verified { ContextUiTone.Success } else { ContextUiTone.Status },
+                    .None,
+                ),
+                context_ui_row(
+                    "provenance.event-count",
+                    "Event count",
+                    summary.event_count.label(),
+                    "Validated event records reported by the recording.",
+                    ContextUiTone.Neutral,
+                    .None,
+                ),
+                context_ui_row(
+                    "provenance.trigger-count",
+                    "Trigger count",
+                    summary.trigger_count.label(),
+                    "Validated external trigger records reported by the recording.",
+                    ContextUiTone.Neutral,
+                    .None,
+                ),
+                context_ui_row(
+                    "provenance.sha256",
+                    "Source SHA-256",
+                    summary.source_sha256.label(),
+                    "Source file digest reported by the recording.",
+                    ContextUiTone.Neutral,
+                    .None,
+                ),
+            ]
+            rows
+        }
+        .None => {
+            let rows: Vec<ContextUiRow> = [
+                context_ui_row(
+                    "provenance.validation",
+                    "Validation",
+                    "Not loaded",
+                    "No saved recording summary is loaded.",
+                    ContextUiTone.Status,
+                    .None,
+                ),
+            ]
+            rows
+        }
+    }
+    sections.push(context_ui_section(
+        "provenance-validation",
+        "Validation",
+        "Counts and digest are shown only as reported by the inspected record.",
+        validation_rows,
+    ))
+
+    let config_group_rows: Vec<ContextUiRow> = match loaded_summary.clone() {
+        .Some(summary) => context_ui_provenance_notice_rows(summary.configuration_provenance.clone())
+        .None => {
+            let rows: Vec<ContextUiRow> = [context_ui_row(
+                "provenance.notice.configuration",
+                "Configuration provenance",
+                "Not loaded",
+                "No saved recording summary is loaded.",
+                ContextUiTone.Status,
+                .None,
+            )]
+            rows
+        }
+    }
+    sections.push(context_ui_section(
+        "provenance-configuration-provenance",
+        "Configuration provenance",
+        ProvenanceNoticeCategory.Configuration.summary(),
+        config_group_rows,
+    ))
+
+    let legacy_rows: Vec<ContextUiRow> = match loaded_summary.clone() {
+        .Some(summary) => context_ui_provenance_notice_rows(summary.legacy_declarations.clone())
+        .None => {
+            let rows: Vec<ContextUiRow> = [context_ui_row(
+                "provenance.notice.legacy_declaration",
+                "Legacy declarations",
+                "Not loaded",
+                "No saved recording summary is loaded.",
+                ContextUiTone.Status,
+                .None,
+            )]
+            rows
+        }
+    }
+    sections.push(context_ui_section(
+        "provenance-legacy-declarations",
+        "Legacy declarations",
+        ProvenanceNoticeCategory.LegacyDeclaration.summary(),
+        legacy_rows,
+    ))
+
+    let inspection_rows: Vec<ContextUiRow> = match loaded_summary.clone() {
+        .Some(summary) => context_ui_provenance_notice_rows(summary.inspection_notes.clone())
+        .None => {
+            let rows: Vec<ContextUiRow> = [context_ui_row(
+                "provenance.notice.inspection",
+                "Inspection notes",
+                "Not loaded",
+                "No saved recording summary is loaded.",
+                ContextUiTone.Status,
+                .None,
+            )]
+            rows
+        }
+    }
+    sections.push(context_ui_section(
+        "provenance-inspection-notes",
+        "Inspection notes",
+        ProvenanceNoticeCategory.Inspection.summary(),
+        inspection_rows,
+    ))
+
+    let inspect_state: ContextUiControlState = if scanning {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.ScanInProgress)
+    } else {
+        ContextUiControlState.Enabled
+    }
+    let cancel_state: ContextUiControlState = if scanning {
+        ContextUiControlState.Enabled
+    } else {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoActiveScan)
+    }
+    let copy_path_state: ContextUiControlState = if loaded {
+        match loaded_summary.clone() {
+            .Some(summary) if summary.path.status is ProvenanceValueStatus.Known && summary.path.value.len() > 0u64 => {
+                ContextUiControlState.Enabled
+            }
+            _ => ContextUiControlState.Disabled(ContextUiDisabledReason.NoRecordingPath)
+        }
+    } else {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoSummaryLoaded)
+    }
+    let copy_summary_state: ContextUiControlState = if loaded {
+        ContextUiControlState.Enabled
+    } else {
+        ContextUiControlState.Disabled(ContextUiDisabledReason.NoSummaryLoaded)
+    }
+    let action_rows: Vec<ContextUiRow> = [
+        context_ui_action_row(
+            metrics,
+            "provenance.action.inspect",
+            "Inspect Recording",
+            inspect_state,
+            "Inspect a saved MCAP recording in the background. Inspection is read-only.",
+            ContextUiAction.ProvenanceInspect,
+        ),
+        context_ui_action_row(
+            metrics,
+            "provenance.action.cancel",
+            "Cancel Inspection",
+            cancel_state,
+            "Cancel the active inspection scan and discard its late result.",
+            ContextUiAction.ProvenanceCancel,
+        ),
+        context_ui_action_row(
+            metrics,
+            "provenance.action.copy-path",
+            "Copy Recording Path",
+            copy_path_state,
+            "Copy the inspected recording path without modifying the file.",
+            ContextUiAction.ProvenanceCopyPath,
+        ),
+        context_ui_action_row(
+            metrics,
+            "provenance.action.copy-summary",
+            "Copy Provenance Summary",
+            copy_summary_state,
+            "Copy the complete read-only provenance summary.",
+            ContextUiAction.ProvenanceCopySummary,
+        ),
+        context_ui_action_row(
+            metrics,
+            "provenance.action.close",
+            "Close Inspector",
+            ContextUiControlState.Enabled,
+            "Close the read-only provenance inspector.",
+            ContextUiAction.ProvenanceClose,
+        ),
+    ]
+    sections.push(context_ui_section(
+        "provenance-actions",
+        "Actions",
+        "Inspection and copy actions never edit or overwrite a recording.",
+        action_rows,
+    ))
+
+    let notices: Vec<ContextUiNotice> = []
+    match inspector.state.clone() {
+        ProvenanceScanState.Failed { error, .. } => {
+            let retry = context_ui_control(
+                metrics,
+                "provenance-notice-retry",
+                "Inspect Recording",
+                ContextUiControlRole.Button,
+                ContextUiControlState.Enabled,
+                "Retry read-only inspection of a saved MCAP recording.",
+                ContextUiAction.ProvenanceInspect,
+            )
+            let actions: Vec<ContextUiControl> = [retry]
+            notices.push(context_ui_notice(
+                "provenance-scan-failed",
+                ContextUiNoticeSeverity.Error,
+                "Recording inspection failed",
+                error.label(),
+                actions,
+            ))
+        }
+        ProvenanceScanState.Cancelled { .. } => {
+            let retry = context_ui_control(
+                metrics,
+                "provenance-notice-retry",
+                "Inspect Recording",
+                ContextUiControlRole.Button,
+                ContextUiControlState.Enabled,
+                "Retry read-only inspection of a saved MCAP recording.",
+                ContextUiAction.ProvenanceInspect,
+            )
+            let actions: Vec<ContextUiControl> = [retry]
+            notices.push(context_ui_notice(
+                "provenance-scan-cancelled",
+                ContextUiNoticeSeverity.Advisory,
+                "Recording inspection cancelled",
+                "Cancelled inspection results are discarded and no values are applied.",
+                actions,
+            ))
+        }
+        _ => ()
+    }
+
+    ContextUiOutline {
+        surface: ContextUiSurface.Provenance
+        role: ContextUiDialogRole.Inspector
+        title: "Provenance"
+        subtitle: "Read-only summary of a saved MCAP recording. Missing, unknown and not-applicable values are explicit."
+        focus_key: inspector.focus.key()
+        dirty: false
+        metrics: metrics
+        sections: sections
+        notices: notices
+    }
+}
+
+
+
+
+

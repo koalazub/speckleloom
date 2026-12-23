@@ -1,0 +1,1149 @@
+namespace prophesee_capture
+
+priv fn context_ui_test_sha() -> str {
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+}
+
+priv fn context_ui_test_metrics_snapshot(metrics: ContextUiMetrics) -> str {
+    let out = ""
+    out.push("rem=${std.text.fmt_f32_fixed(metrics.rem_size, 2u64)}")
+    out.push(";target=${std.text.fmt_f32_fixed(metrics.min_target_height_pts, 2u64)}x${std.text.fmt_f32_fixed(metrics.min_target_width_pts, 2u64)}")
+    out.push(";pad=${std.text.fmt_f32_fixed(metrics.pad_x_pts, 2u64)}x${std.text.fmt_f32_fixed(metrics.pad_y_pts, 2u64)}")
+    out.push(";gap=${std.text.fmt_f32_fixed(metrics.section_gap_pts, 2u64)}")
+    out.push(";row_gap=${std.text.fmt_f32_fixed(metrics.row_gap_pts, 2u64)}")
+    out.push(";control_gap=${std.text.fmt_f32_fixed(metrics.control_gap_pts, 2u64)}")
+    out.push(";border=${std.text.fmt_f32_fixed(metrics.border_width_pts, 2u64)}")
+    out.push(";radius=${std.text.fmt_f32_fixed(metrics.radius_pts, 2u64)}")
+    out.push(";focus_ring=${std.text.fmt_f32_fixed(metrics.focus_ring_width_pts, 2u64)}")
+    out.push(";heading=${std.text.fmt_f32_fixed(metrics.heading_font_pts, 2u64)}")
+    out.push(";body=${std.text.fmt_f32_fixed(metrics.body_font_pts, 2u64)}")
+    out.push(";small=${std.text.fmt_f32_fixed(metrics.small_font_pts, 2u64)}")
+    out
+}
+
+priv fn context_ui_test_context() -> WireRecordingContext {
+    let context = WireRecordingContext.new()
+    context.intent = WireRecordingIntent.ResearchDeclared
+    context.loading_mode = LoadingMode.Shear
+    context.skin_sample = ContextText.Known("silicone fixture")
+    context.drift_rate = QuantityValue.Known(ContextQuantity {
+        value: 0.25
+        unit: ContextUnit.MicrometersPerSecond
+    })
+    context.contact_force = QuantityValue.Known(ContextQuantity {
+        value: 12.5
+        unit: ContextUnit.RawCounts
+    })
+    context.contact_timing = QuantityValue.Known(ContextQuantity {
+        value: 150.5
+        unit: ContextUnit.Milliseconds
+    })
+    context.calibration_status = CalibrationStatus.OperatorDeclaredCalibrated
+    context.calibration_reference = ContextText.Known("cal-17")
+    context.reference_channel = ContextText.Known("external-trigger:1")
+    context.rig_identity = ContextText.Unknown
+    context.profile_identity = ContextText.NotApplicable
+    context.profile_sha256 = ContextText.Unknown
+    context.notes = ContextText.Known("operator note")
+    context
+}
+
+priv fn context_ui_test_provenance() -> ProvenanceSummary {
+    let config_entries: Vec<ProvenanceNotice> = [
+        ProvenanceNotice.configuration_notice("Apply status", "Verified by device readback"),
+        ProvenanceNotice.configuration_notice("Acknowledged application", "Operator declaration"),
+    ]
+    let legacy_entries: Vec<ProvenanceNotice> = [
+        ProvenanceNotice.legacy_notice("Loading mode", "Pressure"),
+    ]
+    let inspection_entries: Vec<ProvenanceNotice> = [
+        ProvenanceNotice.inspection_notice("Configuration packet unavailable"),
+    ]
+    ProvenanceSummary {
+        path: ProvenanceTextValue.known("/records/run.mcap")
+        format: ProvenanceTextValue.known("MCAP")
+        context: ProvenanceContextEvidence.Recorded(context_ui_test_context())
+        requested_configuration: ProvenanceStageEvidence.known(
+            ProvenanceConfigurationStage.Requested,
+            "Requested configuration recorded.",
+        )
+        shadow_configuration: ProvenanceStageEvidence.known(
+            ProvenanceConfigurationStage.Shadow,
+            "Application shadow recorded.",
+        )
+        returned_configuration: ProvenanceStageEvidence.missing(ProvenanceConfigurationStage.Returned)
+        readback_configuration: ProvenanceStageEvidence.unknown(ProvenanceConfigurationStage.Readback)
+        completion: ProvenanceCompletion.Verified
+        event_count: ProvenanceCountValue.known(128u64)
+        trigger_count: ProvenanceCountValue.known(16u64)
+        source_sha256: ProvenanceTextValue.known(context_ui_test_sha())
+        configuration_provenance: ProvenanceNoticeGroup.known(
+            ProvenanceNoticeCategory.Configuration,
+            config_entries,
+        )
+        legacy_declarations: ProvenanceNoticeGroup.known(
+            ProvenanceNoticeCategory.LegacyDeclaration,
+            legacy_entries,
+        )
+        inspection_notes: ProvenanceNoticeGroup.known(
+            ProvenanceNoticeCategory.Inspection,
+            inspection_entries,
+        )
+    }
+}
+
+priv fn context_ui_test_is_staged(mutation: SettingsMutation, expected_pending: u64) -> bool {
+    match mutation {
+        SettingsMutation.Staged { pending } => pending == expected_pending
+        _ => false
+    }
+}
+
+priv fn context_ui_test_check_control(control: ContextUiControl) {
+    assert control.key.len() > 0u64
+    assert control.label.len() > 0u64
+    assert control.description.len() > 0u64
+    assert control.focus_key.len() > 0u64
+    assert control.focus_key == control.action.key()
+    assert control.min_target_height_pts >= 24.0
+    assert control.min_target_width_pts >= 28.0
+    if control.state.is_disabled() {
+        assert control.state.disabled_reason().is_some()
+    } else {
+        assert control.state.disabled_reason().is_none()
+    }
+}
+
+priv fn context_ui_test_check_controls(outline: ContextUiOutline) -> u64 {
+    let focus_key = outline.focus_key.clone()
+    if focus_key.len() > 0u64 {
+        assert outline.focused_control().is_some()
+    }
+    let count = 0u64
+    let sections = outline.sections.clone()
+    for section in move sections {
+        let rows = section.rows.clone()
+        for row in move rows {
+            match row.control {
+                .Some(control) => {
+                    count += 1u64
+                    context_ui_test_check_control(control)
+                }
+                .None => ()
+            }
+        }
+    }
+    let notices = outline.notices.clone()
+    for notice in move notices {
+        let actions = notice.actions.clone()
+        for control in move actions {
+            count += 1u64
+            context_ui_test_check_control(control)
+        }
+    }
+    assert count == outline.control_count()
+    count
+}
+
+priv fn context_ui_test_control_state(
+    outline: ContextUiOutline,
+    action_key: str,
+) -> Option<ContextUiControlState> {
+    let sections = outline.sections.clone()
+    for section in move sections {
+        let rows = section.rows.clone()
+        for row in move rows {
+            match row.control {
+                .Some(control) => {
+                    if control.action.key() == action_key {
+                        return .Some(control.state)
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    let notices = outline.notices.clone()
+    for notice in move notices {
+        let actions = notice.actions.clone()
+        for control in move actions {
+            if control.action.key() == action_key {
+                return .Some(control.state)
+            }
+        }
+    }
+    .None
+}
+
+priv fn context_ui_test_notice_present(outline: ContextUiOutline, key: str) -> bool {
+    let notices = outline.notices.clone()
+    for notice in move notices {
+        if notice.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn context_ui_test_notice_action_present(outline: ContextUiOutline, notice_key: str, action_key: str) -> bool {
+    let notices = outline.notices.clone()
+    for notice in move notices {
+        if notice.key == notice_key {
+            let actions = notice.actions.clone()
+            for control in move actions {
+                if control.action.key() == action_key {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn context_ui_test_validate_context_errors(draft: ContextEditorDraft) -> Vec<ContextFieldIssue> {
+    match draft.validate() {
+        .Ok(_) => {
+            let empty: Vec<ContextFieldIssue> = []
+            empty
+        }
+        .Err(issues) => issues
+    }
+}
+
+priv fn context_ui_test_provenance_error(summary: ProvenanceSummary) -> Option<ProvenanceSummaryError> {
+    try {
+        summary.validate()?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+test "context ui rem tokens metrics and outline renderer stay pinned" {
+    let rem14 = context_ui_metrics(14.0)
+    std.test.expect(
+        context_ui_test_metrics_snapshot(rem14),
+        "rem=14.00;target=24.50x35.00;pad=8.75x7.00;gap=7.00;row_gap=3.50;control_gap=7.00;border=1.75;radius=5.25;focus_ring=1.75;heading=14.00;body=12.25;small=10.50",
+    )
+    assert rem14.meets_min_target()
+    assert rem14.min_target_height_pts >= 24.0
+    let rem16 = context_ui_metrics(16.0)
+    std.test.expect(
+        context_ui_test_metrics_snapshot(rem16),
+        "rem=16.00;target=28.00x40.00;pad=10.00x8.00;gap=8.00;row_gap=4.00;control_gap=8.00;border=2.00;radius=6.00;focus_ring=2.00;heading=16.00;body=14.00;small=12.00",
+    )
+    assert rem16.meets_min_target()
+    let fallback = context_ui_metrics(0.0)
+    assert fallback.rem_size == MIN_REM
+    assert fallback.min_target_height_pts == 24.5
+
+    assert ContextUiSurface.Settings.key() == "settings"
+    assert ContextUiSurface.RecordingContext.key() == "recording_context"
+    assert ContextUiSurface.Provenance.key() == "provenance"
+    assert ContextUiControlState.Disabled(ContextUiDisabledReason.FrozenForRecording).key() == "disabled.frozen_for_recording"
+    assert ContextUiControlState.Disabled(ContextUiDisabledReason.FrozenForRecording).is_disabled()
+    assert ContextUiControlState.On.is_active()
+    assert ContextUiControlState.Off.is_active() == false
+    assert SettingsField.DefaultSource.key() == "default_source"
+    assert SettingsField.DeveloperMode.label() == "Developer metrics"
+    assert ContextUiAction.ContextSetFieldState(ContextField.Text(TextField.Notes), ContextValueState.NotApplicable).key() == "context.field.notes.not_applicable"
+    assert ContextUiAction.ContextSetFieldUnit(QuantityField.DriftRate, ContextUnit.MicrometersPerSecond).key() == "context.unit.drift_rate.um/s"
+
+    let demo_control = ContextUiControl {
+        key: "demo.control"
+        label: "Proceed"
+        role: ContextUiControlRole.Button
+        state: ContextUiControlState.Enabled
+        focus_key: "settings.apply"
+        description: "Demo action."
+        action: ContextUiAction.SettingsApply
+        min_target_height_pts: rem14.min_target_height_pts
+        min_target_width_pts: rem14.min_target_width_pts
+    }
+    let demo_notice_control = ContextUiControl {
+        key: "demo.notice.keep"
+        label: "Keep Editing"
+        role: ContextUiControlRole.Button
+        state: ContextUiControlState.Enabled
+        focus_key: "settings.keep-editing"
+        description: "Retain edits."
+        action: ContextUiAction.SettingsKeepEditing
+        min_target_height_pts: rem14.min_target_height_pts
+        min_target_width_pts: rem14.min_target_width_pts
+    }
+    let demo_row = ContextUiRow {
+        key: "demo.row"
+        label: "Status"
+        value: "Ready"
+        detail: "Read-only status."
+        tone: ContextUiTone.Status
+        control: .Some(demo_control)
+    }
+    let demo_section = ContextUiSection {
+        key: "demo.section"
+        title: "Demo"
+        detail: "Demo section."
+        rows: [demo_row]
+    }
+    let demo_notice = ContextUiNotice {
+        key: "demo.notice"
+        severity: ContextUiNoticeSeverity.Advisory
+        placement: ContextUiNoticePlacement.OverlayTray
+        title: "Demo notice"
+        detail: "Overlay only."
+        actions: [demo_notice_control]
+    }
+    let outline = ContextUiOutline {
+        surface: ContextUiSurface.Settings
+        role: ContextUiDialogRole.Dialog
+        title: "Demo"
+        subtitle: "Outline renderer."
+        focus_key: "settings.apply"
+        dirty: true
+        metrics: rem14
+        sections: [demo_section]
+        notices: [demo_notice]
+    }
+    std.test.expect(
+        render_context_ui_outline(outline),
+        "surface=settings;role=dialog;title=Demo;subtitle=Outline renderer.;focus=settings.apply;dirty=true\nmetrics=rem:14.00;target:24.50x35.00;pad:8.75x7.00;gap:7.00;row_gap:3.50;control_gap:7.00;border:1.75;radius:5.25;focus_ring:1.75;heading:14.00;body:12.25;small:10.50\nsection=demo.section;title=Demo;detail=Demo section.\nrow=demo.row;label=Status;value=Ready;tone=status;detail=Read-only status.;control=demo.control|Proceed|button|Enabled|settings.apply|24.50x35.00|settings.apply|Demo action.\nnotice=demo.notice;severity=advisory;placement=overlay_tray;title=Demo notice;detail=Overlay only.\nnotice_control=demo.notice.keep|Keep Editing|button|Enabled|settings.keep-editing|24.50x35.00|settings.keep-editing|Retain edits.\n",
+    )
+}
+
+test "settings editor snapshots and transactional staging apply revert" {
+    let editor = SettingsEditor.with_path("/settings.conf", Settings.default())
+    std.test.expect(
+        render_settings_summary(editor),
+        "status=clean;revision=1;pending=0;dirty=false;unsaved=false;path=/settings.conf;load_issues=0;recovered_corrupt=false;source=Camera;window=Match display;accumulation_ms=50;output_dir=recordings;voice=true;theme=Dark;fit=true;centre=Events;needle_channel=CH4;needle_limits=-2.00..2.00 mm;needle_calibration=Not configured;shortcuts=toggle_playback=space,k;seek_backward=left;seek_forward=right;seek_backward_long=j;seek_forward_long=l;step_backward=,;step_forward=.;jump_start=home;jump_end=end;speed_down=<;speed_up=>;toggle_loop=shift-l;set_in_point=i;set_out_point=o;clear_range=shift-o;wavegen=sine,0.50 Hz,0.36 Vpp,0.18 V,0.00 deg,sync=true;scope=0.20 V/div,0.50 s/div;auto_bench=false;auto_camera=true;auto_hot_pixels=false;auto_wavegen=true;auto_scope=true;darken_displays=false;developer=false;hardware_mutated=false;auto_record=false;reopen=false",
+    )
+    let default_outline = settings_editor_outline(editor, 14.0)
+    assert context_ui_test_check_controls(default_outline) == 32u64
+    assert context_ui_test_control_state(default_outline.clone(), "settings.apply") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoPendingChanges))
+    assert context_ui_test_control_state(default_outline.clone(), "settings.revert") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoPendingChanges))
+    assert context_ui_test_control_state(default_outline.clone(), "settings.save") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoPendingChanges))
+    assert context_ui_test_control_state(default_outline.clone(), "settings.reload") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_control_state(default_outline.clone(), "settings.close") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_control_state(default_outline.clone(), "settings.edit.voice_commands") == .Some(ContextUiControlState.On)
+    assert context_ui_test_control_state(default_outline.clone(), "settings.edit.fit_to_window") == .Some(ContextUiControlState.On)
+    assert context_ui_test_control_state(default_outline.clone(), "settings.edit.auto_setup_bench") == .Some(ContextUiControlState.Off)
+    assert !context_ui_test_notice_present(default_outline, "settings-unsaved-close")
+
+    assert context_ui_test_is_staged(editor.set_default_source(DefaultSource.Replay), 1u64)
+    assert context_ui_test_is_staged(editor.set_window_size(WindowSize.Compact), 2u64)
+    assert context_ui_test_is_staged(editor.set_output_dir("recordings/trial 100%"), 3u64)
+    assert context_ui_test_is_staged(editor.set_voice_commands(false), 4u64)
+    assert context_ui_test_is_staged(editor.set_theme(ThemeMode.Light), 5u64)
+    assert context_ui_test_is_staged(editor.set_fit_to_window(false), 6u64)
+    assert context_ui_test_is_staged(editor.set_default_centre_view(CentreView.Split), 7u64)
+    assert context_ui_test_is_staged(editor.set_needle_scope_channel(ScopeChannel.Two), 8u64)
+    let limits = NeedleSoftLimits.new()
+    limits.min_mm = -3.5
+    limits.max_mm = 3.5
+    assert context_ui_test_is_staged(editor.set_needle_soft_limits(limits), 9u64)
+    let toggle_bindings: Vec<str> = ["shift-space"]
+    assert context_ui_test_is_staged(editor.stage_shortcut_bindings(PlaybackAction.TogglePlayback, toggle_bindings), 10u64)
+    let wavegen = WavegenPreset.new()
+    wavegen.waveform = WaveformFunction.Square
+    wavegen.frequency_hz = 12.5
+    wavegen.amplitude_vpp = 1.25
+    wavegen.offset_v = 0.1
+    wavegen.phase_deg = 45.0
+    wavegen.sync = false
+    assert context_ui_test_is_staged(editor.set_wavegen_preset(wavegen), 11u64)
+    let scope = ScopePreset.new()
+    scope.ch4_scale_v_per_div = 0.5
+    scope.timebase_scale_s_per_div = 0.01
+    assert context_ui_test_is_staged(editor.set_scope_preset(scope), 12u64)
+    assert context_ui_test_is_staged(editor.set_developer_mode(true), 13u64)
+
+    assert editor.pending_edits.len() == 13u64
+    assert editor.dirty()
+    assert !editor.unsaved()
+    assert editor.revision() == 1u64
+    assert editor.policy.settings.theme is ThemeMode.Dark
+    assert editor.draft.default_source is DefaultSource.Replay
+    assert editor.draft.window_size is WindowSize.Compact
+    assert editor.draft.output_dir == "recordings/trial 100%"
+    assert editor.draft.voice_commands == false
+    assert editor.draft.theme is ThemeMode.Light
+    assert editor.draft.fit_to_window == false
+    assert editor.draft.default_centre_view is CentreView.Split
+    assert editor.draft.needle_scope_channel is ScopeChannel.Two
+    assert editor.draft.needle_soft_limits.min_mm == -3.5
+    assert editor.draft.needle_soft_limits.max_mm == 3.5
+    assert editor.draft.playback_shortcuts.bindings(PlaybackAction.TogglePlayback).get_cloned(0) == .Some("shift-space")
+    assert editor.draft.bench_preset.wavegen.waveform is WaveformFunction.Square
+    assert editor.draft.bench_preset.wavegen.frequency_hz == 12.5
+    assert editor.draft.bench_preset.scope.ch4_scale_v_per_div == 0.5
+    assert editor.draft.developer_mode
+    assert editor.status is SettingsEditorStatus.Staged
+    assert editor.focus.key() == "settings.edit.developer_mode"
+
+    let dirty_outline = settings_editor_outline(editor, 14.0)
+    assert context_ui_test_control_state(dirty_outline.clone(), "settings.apply") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_control_state(dirty_outline.clone(), "settings.revert") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_control_state(dirty_outline.clone(), "settings.save") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_check_controls(dirty_outline) == 32u64
+
+    match editor.apply_staged() {
+        SettingsMutation.Applied { revision } => assert revision == 2u64,
+        _ => assert false,
+    }
+    assert editor.pending_edits.len() == 0u64
+    assert !editor.dirty()
+    assert editor.unsaved()
+    assert editor.revision() == 2u64
+    assert editor.status is SettingsEditorStatus.Applied
+    assert editor.policy.settings.theme is ThemeMode.Light
+    assert editor.policy.settings.default_source is DefaultSource.Replay
+    assert editor.focus is SettingsFocusTarget.Apply
+    match editor.apply_staged() {
+        SettingsMutation.Applied { revision } => assert revision == 2u64,
+        _ => assert false,
+    }
+    assert editor.revision() == 2u64
+
+    assert context_ui_test_is_staged(editor.set_theme(ThemeMode.System), 1u64)
+    assert editor.dirty()
+    match editor.revert() {
+        SettingsMutation.Reverted { revision } => assert revision == 2u64,
+        _ => assert false,
+    }
+    assert editor.draft.theme is ThemeMode.Light
+    assert editor.pending_edits.len() == 0u64
+    assert !editor.dirty()
+    assert editor.status is SettingsEditorStatus.Reverted
+    assert editor.focus is SettingsFocusTarget.Revert
+
+    let invalid = SettingsEditor.with_path("/settings.conf", Settings.default())
+    match invalid.set_accumulation_ms(0u32) {
+        SettingsMutation.Rejected { source } => {
+            assert source == SettingsError.AccumulationOutOfRange { value: 0u32 }
+        }
+        _ => assert false,
+    }
+    assert invalid.draft.accumulation_ms == DEFAULT_ACCUMULATION_MS
+    assert invalid.pending_edits.len() == 0u64
+    assert invalid.status is SettingsEditorStatus.Rejected
+    match invalid.last_failure.clone() {
+        .Some(failure) => {
+            assert failure.kind is SettingsFailureKind.Validation
+            assert failure.detail == "Accumulation window 0 ms is outside 1-2000 ms."
+        }
+        .None => assert false,
+    }
+    let conflict_bindings: Vec<str> = ["left"]
+    match invalid.stage_shortcut_bindings(PlaybackAction.TogglePlayback, conflict_bindings) {
+        SettingsMutation.Rejected { source } => match source {
+            SettingsError.Shortcut { source } => match source {
+                ShortcutError.DuplicateBinding { binding } => assert binding == "left",
+                _ => assert false,
+            }
+            _ => assert false,
+        }
+        _ => assert false,
+    }
+    match invalid.set_output_dir("bad\npath") {
+        SettingsMutation.Rejected { source } => {
+            assert source == SettingsError.InvalidOutputDirectory { defect: DirectoryDefect.ContainsControl }
+        }
+        _ => assert false,
+    }
+    let bad_limits = NeedleSoftLimits.new()
+    bad_limits.min_mm = 1.0
+    bad_limits.max_mm = 2.0
+    match invalid.set_needle_soft_limits(bad_limits) {
+        SettingsMutation.Rejected { source } => {
+            assert source == SettingsError.NeedleSoftLimits { source: NeedleError.SoftLimitsBracketZero }
+        }
+        _ => assert false,
+    }
+    let bad_wave = WavegenPreset.new()
+    bad_wave.frequency_hz = 0.0
+    match invalid.set_wavegen_preset(bad_wave) {
+        SettingsMutation.Rejected { source } => {
+            assert source == SettingsError.BenchPreset { source: BenchPresetError.WavegenFrequencyRange }
+        }
+        _ => assert false,
+    }
+    let edits: Vec<SettingsEdit> = [
+        SettingsEdit.SetTheme(ThemeMode.System),
+        SettingsEdit.SetAccumulationMs(0u32),
+    ]
+    match invalid.stage_edits(edits) {
+        SettingsMutation.Rejected { source } => {
+            assert source == SettingsError.AccumulationOutOfRange { value: 0u32 }
+        }
+        _ => assert false,
+    }
+    assert invalid.draft.theme is ThemeMode.Dark
+    assert invalid.pending_edits.len() == 0u64
+    assert invalid.last_failure.is_some()
+}
+
+test "settings editor persistence dirty close prompt and store failures stay transactional" {
+    provide { std.sys.MemFs } {
+        let editor = SettingsEditor.with_path("/settings.conf", Settings.default())
+        assert context_ui_test_is_staged(editor.set_theme(ThemeMode.Light), 1u64)
+        assert context_ui_test_is_staged(editor.set_output_dir("recordings/trial 100%"), 2u64)
+        match editor.save_to("/settings.conf") {
+            SettingsMutation.Saved { revision } => assert revision == 2u64,
+            _ => assert false,
+        }
+        assert std.sys.Fs.exists("/settings.conf")?
+        assert !editor.dirty()
+        assert !editor.unsaved()
+        assert editor.status is SettingsEditorStatus.Saved
+        assert editor.saved.theme is ThemeMode.Light
+        assert editor.saved.output_dir == "recordings/trial 100%"
+        assert editor.pending_edits.len() == 0u64
+        assert editor.focus is SettingsFocusTarget.Save
+
+        let loaded = SettingsEditor.with_path("/other.conf", Settings.default())
+        match loaded.load_from("/settings.conf") {
+            SettingsMutation.Loaded { clean, recovered_corrupt } => {
+                assert clean
+                assert !recovered_corrupt
+            }
+            _ => assert false,
+        }
+        assert loaded.status is SettingsEditorStatus.Loaded
+        assert loaded.file_path == "/settings.conf"
+        assert loaded.revision() == 1u64
+        assert loaded.draft.theme is ThemeMode.Light
+        assert loaded.draft.output_dir == "recordings/trial 100%"
+        assert loaded.load_issue_count == 0u64
+        assert !loaded.load_recovered_corrupt
+        assert loaded.focus is SettingsFocusTarget.Reload
+        assert context_ui_test_check_controls(settings_editor_outline(loaded, 14.0)) == 32u64
+
+        std.sys.Fs.write(
+            "/recovered.conf",
+            std.bytes.of_str("accumulation_ms=0\nunknown_key=1\nno_equals_line\n"),
+        )?
+        let recovered = SettingsEditor.default()
+        match recovered.load_from("/recovered.conf") {
+            SettingsMutation.Loaded { clean, recovered_corrupt } => {
+                assert !clean
+                assert recovered_corrupt
+            }
+            _ => assert false,
+        }
+        assert recovered.load_recovered_corrupt
+        assert recovered.load_issue_count > 0u64
+        assert recovered.draft.accumulation_ms == DEFAULT_ACCUMULATION_MS
+        assert recovered.draft.theme is ThemeMode.Dark
+        assert recovered.status is SettingsEditorStatus.Loaded
+
+        let bad_settings = Settings.default()
+        bad_settings.accumulation_ms = 0u32
+        let bad_editor = SettingsEditor.with_path("/bad.conf", bad_settings)
+        match bad_editor.save_to("/bad.conf") {
+            SettingsMutation.StoreFailed { source } => match source {
+                SettingsStoreError.Validation { source } => {
+                    assert source == SettingsError.AccumulationOutOfRange { value: 0u32 }
+                }
+                _ => assert false,
+            }
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists("/bad.conf")?
+        assert bad_editor.policy.settings.accumulation_ms == 0u32
+        assert bad_editor.policy.revision == 1u64
+        assert bad_editor.status is SettingsEditorStatus.StoreFailed
+        match bad_editor.last_failure.clone() {
+            .Some(failure) => assert failure.kind is SettingsFailureKind.StoreValidation,
+            .None => assert false,
+        }
+
+        let closed = SettingsEditor.with_path("/settings.conf", Settings.default())
+        assert context_ui_test_is_staged(closed.set_theme(ThemeMode.Light), 1u64)
+        assert closed.request_close() is SettingsCloseOutcome.AwaitingConfirmation
+        assert closed.close_prompt is SettingsClosePrompt.ConfirmDiscard
+        assert closed.status is SettingsEditorStatus.ClosePrompt
+        assert closed.focus is SettingsFocusTarget.KeepEditing
+        let prompt_outline = settings_editor_outline(closed, 14.0)
+        assert context_ui_test_notice_present(prompt_outline.clone(), "settings-unsaved-close")
+        assert context_ui_test_control_state(prompt_outline.clone(), "settings.apply") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation))
+        assert context_ui_test_control_state(prompt_outline.clone(), "settings.discard-close") == .Some(ContextUiControlState.Enabled)
+        assert context_ui_test_control_state(prompt_outline.clone(), "settings.keep-editing") == .Some(ContextUiControlState.Enabled)
+        assert context_ui_test_check_controls(prompt_outline) == 34u64
+        closed.keep_editing()
+        assert closed.close_prompt is SettingsClosePrompt.None
+        assert closed.status is SettingsEditorStatus.Editing
+        assert closed.focus is SettingsFocusTarget.Close
+        assert closed.request_close() is SettingsCloseOutcome.AwaitingConfirmation
+        assert closed.request_close() is SettingsCloseOutcome.ConfirmationDismissed
+        assert closed.close_prompt is SettingsClosePrompt.None
+        assert closed.request_close() is SettingsCloseOutcome.AwaitingConfirmation
+        closed.confirm_discard_and_close()
+        assert closed.close_prompt is SettingsClosePrompt.None
+        assert closed.status is SettingsEditorStatus.Closed
+        assert closed.focus is SettingsFocusTarget.None
+        assert !closed.dirty()
+        assert closed.draft.theme is ThemeMode.Dark
+
+        let no_path = SettingsEditor.default()
+        let no_path_outline = settings_editor_outline(no_path, 14.0)
+        assert context_ui_test_control_state(no_path_outline.clone(), "settings.save") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoSettingsPath))
+        assert context_ui_test_control_state(no_path_outline.clone(), "settings.reload") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoSettingsPath))
+    }
+}
+
+test "recording context editor distinguishes unknown empty units and frozen summaries" {
+    let editor = RecordingContextEditor.default()
+    std.test.expect(
+        render_context_editor_summary(editor),
+        "state=editing;status=editing;revision=1;dirty=false;close_prompt=none;path=;frozen=false;baseline=intent=bench;loading=unknown;calibration=unknown;skin_sample=unknown;drift_rate=unknown;contact_force=unknown;contact_timing=unknown;calibration_reference=unknown;reference_channel=unknown;rig_identity=unknown;profile_identity=unknown;profile_sha256=unknown;notes=unknown;draft=intent=bench;loading=unknown;calibration=unknown;skin_sample=unknown;drift_rate=unknown;contact_force=unknown;contact_timing=unknown;calibration_reference=unknown;reference_channel=unknown;rig_identity=unknown;profile_identity=unknown;profile_sha256=unknown;notes=unknown",
+    )
+    let default_outline = context_editor_outline(editor, 14.0)
+    assert context_ui_test_check_controls(default_outline.clone()) == 26u64
+    assert context_ui_test_control_state(default_outline.clone(), "context.field.skin_sample") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_control_state(default_outline.clone(), "context.copy-frozen") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoFrozenSummary))
+    assert context_ui_test_control_state(default_outline.clone(), "context.load") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_control_state(default_outline.clone(), "context.save") == .Some(ContextUiControlState.Enabled)
+
+    match editor.draft.validate() {
+        .Ok(context) => {
+            assert context_ui_wire_field_state(context, ContextField.Text(TextField.SkinSample)) is ContextValueState.Unknown
+            assert context_ui_wire_field_state(context, ContextField.Quantity(QuantityField.ContactForce)) is ContextValueState.Unknown
+        }
+        .Err(_) => assert false,
+    }
+
+    assert editor.enter_field_text(ContextField.Text(TextField.SkinSample), "   ")
+    match editor.draft.validate() {
+        .Err(issues) => {
+            let first = issues.get_cloned(0u64) ?? ContextFieldIssue {
+                field: ContextField.Text(TextField.Notes)
+                kind: ContextFieldIssueKind.InvalidContextValue
+                detail: ""
+            }
+            assert issues.len() == 1u64
+            assert first.field == ContextField.Text(TextField.SkinSample)
+            assert first.kind is ContextFieldIssueKind.EmptyKnownValue
+            assert first.detail == "Known text must not be empty."
+        }
+        .Ok(_) => assert false,
+    }
+    assert editor.set_field_state(ContextField.Text(TextField.SkinSample), ContextValueState.Unknown)
+    assert editor.set_field_state(ContextField.Quantity(QuantityField.ContactForce), ContextValueState.Known)
+    match editor.draft.validate() {
+        .Err(issues) => {
+            let first = issues.get_cloned(0u64) ?? ContextFieldIssue {
+                field: ContextField.Text(TextField.Notes)
+                kind: ContextFieldIssueKind.InvalidContextValue
+                detail: ""
+            }
+            assert first.field == ContextField.Quantity(QuantityField.ContactForce)
+            assert first.kind is ContextFieldIssueKind.EmptyQuantity
+        }
+        .Ok(_) => assert false,
+    }
+    assert editor.enter_field_text(ContextField.Quantity(QuantityField.ContactForce), "not-a-number")
+    assert editor.set_field_unit(ContextField.Quantity(QuantityField.ContactForce), ContextUnit.RawCounts)
+    let bad_number_issues = context_ui_test_validate_context_errors(editor.draft)
+    assert bad_number_issues.get_cloned(0u64).is_some()
+    let bad_number_first = bad_number_issues.get_cloned(0u64) ?? ContextFieldIssue {
+        field: ContextField.Text(TextField.Notes)
+        kind: ContextFieldIssueKind.InvalidContextValue
+        detail: ""
+    }
+    assert bad_number_first.kind is ContextFieldIssueKind.InvalidNumber
+    assert editor.enter_field_text(ContextField.Quantity(QuantityField.DriftRate), "0.25")
+    assert !editor.set_field_unit(ContextField.Quantity(QuantityField.DriftRate), ContextUnit.Seconds)
+    let missing_unit_issues = context_ui_test_validate_context_errors(editor.draft)
+    let missing_unit_first = missing_unit_issues.get_cloned(0u64) ?? ContextFieldIssue {
+        field: ContextField.Text(TextField.Notes)
+        kind: ContextFieldIssueKind.InvalidContextValue
+        detail: ""
+    }
+    assert missing_unit_first.field == ContextField.Quantity(QuantityField.DriftRate)
+    assert missing_unit_first.kind is ContextFieldIssueKind.MissingUnit
+    let incompatible_draft = ContextEditorDraft.new()
+    incompatible_draft.set_value(
+        ContextField.Quantity(QuantityField.DriftRate),
+        ContextDraftValue.known_quantity("0.25", ContextUnit.Seconds),
+    )
+    let incompatible_issues = context_ui_test_validate_context_errors(incompatible_draft)
+    let incompatible_first = incompatible_issues.get_cloned(0u64) ?? ContextFieldIssue {
+        field: ContextField.Text(TextField.Notes)
+        kind: ContextFieldIssueKind.InvalidContextValue
+        detail: ""
+    }
+    assert incompatible_first.kind is ContextFieldIssueKind.IncompatibleUnit
+    let negative_draft = ContextEditorDraft.new()
+    negative_draft.set_value(
+        ContextField.Quantity(QuantityField.ContactTiming),
+        ContextDraftValue.known_quantity("-1", ContextUnit.Seconds),
+    )
+    let negative_issues = context_ui_test_validate_context_errors(negative_draft)
+    let negative_first = negative_issues.get_cloned(0u64) ?? ContextFieldIssue {
+        field: ContextField.Text(TextField.Notes)
+        kind: ContextFieldIssueKind.InvalidContextValue
+        detail: ""
+    }
+    assert negative_first.kind is ContextFieldIssueKind.NegativeContactTiming
+
+    let calibration_editor = RecordingContextEditor.default()
+    assert calibration_editor.set_calibration_status(CalibrationStatus.OperatorDeclaredCalibrated)
+    match calibration_editor.apply_draft() {
+        ContextEditorMutation.Rejected { reason } => match reason {
+            ContextSaveRejection.Validation(issues) => {
+                let has_reference = false
+                for issue in move issues {
+                    if issue.field == ContextField.Text(TextField.CalibrationReference)
+                        && issue.kind is ContextFieldIssueKind.MissingCalibrationReference
+                    {
+                        has_reference = true
+                    }
+                }
+                assert has_reference
+            }
+            _ => assert false,
+        }
+        _ => assert false,
+    }
+    assert calibration_editor.issues.len() == 1u64
+    assert calibration_editor.enter_field_text(ContextField.Text(TextField.CalibrationReference), "cal-17")
+    assert calibration_editor.set_field_state(ContextField.Text(TextField.ProfileSha256), ContextValueState.Known)
+    assert calibration_editor.enter_field_text(ContextField.Text(TextField.ProfileSha256), "not-a-hash")
+    let sha_issues = calibration_editor.draft.validate()
+    match sha_issues {
+        .Err(issues) => {
+            let first = issues.get_cloned(0u64) ?? ContextFieldIssue {
+                field: ContextField.Text(TextField.Notes)
+                kind: ContextFieldIssueKind.InvalidContextValue
+                detail: ""
+            }
+            assert first.field == ContextField.Text(TextField.ProfileSha256)
+            assert first.kind is ContextFieldIssueKind.InvalidSha256
+        }
+        .Ok(_) => assert false,
+    }
+    assert calibration_editor.set_field_state(ContextField.Text(TextField.ProfileSha256), ContextValueState.Unknown)
+    match calibration_editor.apply_draft() {
+        ContextEditorMutation.Applied { revision } => assert revision == 2u64,
+        _ => assert false,
+    }
+    assert calibration_editor.baseline.calibration_status is CalibrationStatus.OperatorDeclaredCalibrated
+    assert context_ui_wire_field_value(calibration_editor.baseline, ContextField.Text(TextField.CalibrationReference)) == "cal-17"
+    assert !calibration_editor.dirty()
+
+    let frozen_editor = RecordingContextEditor.new(context_ui_test_context())
+    assert frozen_editor.enter_field_text(ContextField.Text(TextField.SkinSample), "unsaved sample")
+    assert frozen_editor.dirty()
+    let frozen_summary = frozen_editor.freeze_for_recording()?
+    std.test.expect(
+        render_frozen_context_summary(frozen_summary),
+        "qualification=operator_declaration_not_validation;complete=false;intent=Research, operator-declared;loading=Shear;calibration=Calibrated, operator-declared;missing=[rig_identity,profile_sha256];rows=[skin_sample=silicone fixture;drift_rate=0.25 µm/s;contact_force=12.50 raw counts;contact_timing=150.50 ms;calibration_reference=cal-17;reference_channel=external-trigger:1;rig_identity=Unknown;profile_identity=Not applicable;profile_sha256=Unknown;notes=operator note]",
+    )
+    assert frozen_editor.is_frozen()
+    assert context_ui_wire_field_value(frozen_summary.context, ContextField.Text(TextField.SkinSample)) == "silicone fixture"
+    assert context_ui_draft_value_compact(frozen_editor.draft_value(ContextField.Text(TextField.SkinSample))) == "known:unsaved sample"
+    assert !frozen_editor.set_intent(WireRecordingIntent.Bench)
+    assert !frozen_editor.set_loading(LoadingMode.Pressure)
+    assert !frozen_editor.set_calibration_status(CalibrationStatus.Uncalibrated)
+    assert !frozen_editor.enter_field_text(ContextField.Text(TextField.SkinSample), "blocked")
+    assert !frozen_editor.set_field_text(ContextField.Text(TextField.SkinSample), "blocked")
+    assert !frozen_editor.set_field_state(ContextField.Text(TextField.Notes), ContextValueState.NotApplicable)
+    assert !frozen_editor.set_field_unit(ContextField.Quantity(QuantityField.DriftRate), ContextUnit.MillimetersPerSecond)
+    assert context_ui_draft_value_compact(frozen_editor.draft_value(ContextField.Text(TextField.SkinSample))) == "known:unsaved sample"
+    let frozen_outline = context_editor_outline(frozen_editor, 14.0)
+    assert context_ui_test_notice_present(frozen_outline.clone(), "context-frozen")
+    assert context_ui_test_control_state(frozen_outline.clone(), "context.field.skin_sample") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.FrozenForRecording))
+    assert context_ui_test_control_state(frozen_outline.clone(), "context.copy-frozen") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_control_state(frozen_outline.clone(), "context.save") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.FrozenForRecording))
+    assert context_ui_test_control_state(frozen_outline.clone(), "context.set-intent.bench") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.FrozenForRecording))
+    assert context_ui_test_check_controls(frozen_outline) == 26u64
+    match frozen_editor.apply_draft() {
+        ContextEditorMutation.Rejected { reason } => assert reason is ContextSaveRejection.FrozenForRecording,
+        _ => assert false,
+    }
+    assert frozen_editor.request_close() is ContextCloseOutcome.FrozenForRecording
+    assert frozen_editor.stop_recording()
+    assert frozen_editor.is_editing()
+    assert frozen_editor.dirty()
+    match frozen_editor.apply_draft() {
+        ContextEditorMutation.Applied { revision } => assert revision == 2u64,
+        _ => assert false,
+    }
+    assert frozen_editor.frozen_summary().is_none()
+    assert !frozen_editor.dirty()
+}
+
+test "recording context dirty close prompt preserves baseline and cancels discard" {
+    let editor = RecordingContextEditor.new(context_ui_test_context())
+    assert editor.enter_field_text(ContextField.Text(TextField.Notes), "changed note")
+    assert editor.dirty()
+    assert editor.request_close() is ContextCloseOutcome.AwaitingConfirmation
+    assert editor.close_prompt is ContextClosePrompt.ConfirmDiscard
+    assert editor.status is ContextEditorStatus.ClosePrompt
+    assert editor.focus is ContextFocusTarget.KeepEditing
+    let prompt_outline = context_editor_outline(editor, 14.0)
+    assert context_ui_test_notice_present(prompt_outline.clone(), "context-unsaved-close")
+    assert context_ui_test_notice_action_present(prompt_outline.clone(), "context-unsaved-close", "context.keep-editing")
+    assert context_ui_test_notice_action_present(prompt_outline.clone(), "context-unsaved-close", "context.discard-close")
+    assert context_ui_test_control_state(prompt_outline.clone(), "context.save") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation))
+    assert context_ui_test_control_state(prompt_outline.clone(), "context.field.notes") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.DirtyCloseConfirmation))
+    assert context_ui_test_control_state(prompt_outline.clone(), "context.keep-editing") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_control_state(prompt_outline.clone(), "context.discard-close") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_check_controls(prompt_outline) > 26u64
+    assert editor.request_close() is ContextCloseOutcome.ConfirmationDismissed
+    assert editor.close_prompt is ContextClosePrompt.None
+    assert editor.status is ContextEditorStatus.Editing
+    assert editor.focus is ContextFocusTarget.Close
+    assert editor.request_close() is ContextCloseOutcome.AwaitingConfirmation
+    editor.keep_editing()
+    assert editor.close_prompt is ContextClosePrompt.None
+    assert editor.status is ContextEditorStatus.Editing
+    assert editor.focus is ContextFocusTarget.Close
+    assert editor.dirty()
+    assert editor.request_close() is ContextCloseOutcome.AwaitingConfirmation
+    editor.confirm_discard_and_close()
+    assert editor.status is ContextEditorStatus.Closed
+    assert editor.focus is ContextFocusTarget.None
+    assert editor.close_prompt is ContextClosePrompt.None
+    assert !editor.dirty()
+    assert context_ui_wire_field_value(editor.baseline, ContextField.Text(TextField.Notes)) == "operator note"
+    assert context_ui_draft_value_compact(editor.draft_value(ContextField.Text(TextField.Notes))) == "known:operator note"
+    assert editor.request_close() is ContextCloseOutcome.Closed
+}
+
+test "recording context persistence load save and stale baseline stay transactional" {
+    provide { std.sys.MemFs } {
+        let editor = RecordingContextEditor.new(context_ui_test_context())
+        match editor.save_to("/context.bin") {
+            ContextEditorMutation.Saved { revision } => assert revision == 2u64,
+            _ => assert false,
+        }
+        assert std.sys.Fs.exists("/context.bin")?
+        assert !editor.dirty()
+        assert editor.path == "/context.bin"
+        assert editor.status is ContextEditorStatus.Saved
+
+        let loaded = RecordingContextEditor.default()
+        match loaded.load_from("/context.bin") {
+            ContextEditorMutation.Loaded { revision } => assert revision == 2u64,
+            _ => assert false,
+        }
+        assert loaded.status is ContextEditorStatus.Loaded
+        assert loaded.path == "/context.bin"
+        assert loaded.is_editing()
+        assert context_ui_wire_equal(loaded.baseline, context_ui_test_context())
+        assert context_ui_wire_equal(loaded.saved_context, context_ui_test_context())
+        assert context_ui_wire_field_value(loaded.baseline, ContextField.Quantity(QuantityField.ContactForce)) == "12.50 raw counts"
+        assert context_ui_wire_field_value(loaded.baseline, ContextField.Text(TextField.ProfileIdentity)) == "Not applicable"
+        assert !loaded.dirty()
+
+        let missing = RecordingContextEditor.default()
+        match missing.load_from("/none.bin") {
+            ContextEditorMutation.Missing => ()
+            _ => assert false,
+        }
+        assert missing.status is ContextEditorStatus.Missing
+        assert context_ui_wire_equal(missing.baseline, WireRecordingContext.new())
+        assert missing.is_editing()
+        match missing.last_failure.clone() {
+            .Some(failure) => assert failure.kind is ContextFailureKind.Missing,
+            .None => assert false,
+        }
+
+        std.sys.Fs.write("/broken.bin", std.bytes.of_str("not a recording context"))?
+        let broken = RecordingContextEditor.default()
+        match broken.load_from("/broken.bin") {
+            ContextEditorMutation.StoreFailed { source } => match source {
+                SettingsStoreError.Context { .. } => ()
+                _ => assert false,
+            }
+            _ => assert false,
+        }
+        assert broken.status is ContextEditorStatus.StoreFailed
+        assert context_ui_wire_equal(broken.baseline, WireRecordingContext.new())
+        match broken.last_failure.clone() {
+            .Some(failure) => assert failure.kind is ContextFailureKind.Store,
+            .None => assert false,
+        }
+
+        assert loaded.enter_field_text(ContextField.Text(TextField.Notes), "changed")
+        let changed = context_ui_test_context()
+        changed.notes = ContextText.Known("changed elsewhere")
+        loaded.sync_external_saved(changed)
+        match loaded.apply_draft() {
+            ContextEditorMutation.Rejected { reason } => assert reason is ContextSaveRejection.StaleBaseline,
+            _ => assert false,
+        }
+        assert context_ui_wire_field_value(loaded.baseline, ContextField.Text(TextField.Notes)) == "operator note"
+        match loaded.last_failure.clone() {
+            .Some(failure) => {
+                assert failure.kind is ContextFailureKind.Validation
+                assert failure.detail.contains("changed in another window")
+            }
+            .None => assert false,
+        }
+        match loaded.load_from("/context.bin") {
+            ContextEditorMutation.Loaded { revision } => assert revision == 3u64,
+            _ => assert false,
+        }
+        assert !loaded.dirty()
+        assert loaded.enter_field_text(ContextField.Text(TextField.Notes), "changed locally")
+        match loaded.apply_draft() {
+            ContextEditorMutation.Applied { revision } => assert revision == 4u64,
+            _ => assert false,
+        }
+        assert context_ui_wire_field_value(loaded.baseline, ContextField.Text(TextField.Notes)) == "changed locally"
+    }
+}
+
+test "provenance summary validation and deterministic snapshots stay truthful" {
+    let summary = context_ui_test_provenance()
+    summary.validate()?
+    std.test.expect(
+        render_provenance_record(summary)?,
+        "path=/records/run.mcap;format=MCAP;context_status=known;context=Recorded operator declaration;context_fields=intent=research_declared;loading=shear;calibration=operator_declared_calibrated;skin_sample=known:silicone fixture;drift_rate=known:0.25@um/s;contact_force=known:12.5@raw_counts;contact_timing=known:150.5@ms;calibration_reference=known:cal-17;reference_channel=known:external-trigger:1;rig_identity=unknown;profile_identity=not_applicable;profile_sha256=unknown;notes=known:operator note;completion=verified;events=128;triggers=16;source_sha256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc;requested=Requested configuration recorded.;shadow=Application shadow recorded.;returned=Missing;readback=Unknown;configuration_provenance=known[Apply status=Verified by device readback|Acknowledged application=Operator declaration];legacy_declarations=known[Loading mode=Pressure];inspection_notes=known[Inspection note=Configuration packet unavailable]",
+    )
+    let unknown = ProvenanceSummary.unknown()
+    unknown.validate()?
+    std.test.expect(
+        render_provenance_record(unknown)?,
+        "path=Unknown;format=Unknown;context_status=unknown;context=Unknown;completion=unknown;events=Unknown;triggers=Unknown;source_sha256=Unknown;requested=Unknown;shadow=Unknown;returned=Unknown;readback=Unknown;configuration_provenance=unknown[];legacy_declarations=unknown[];inspection_notes=unknown[]",
+    )
+    assert ProvenanceValueStatus.Missing.label() == "Missing"
+    assert ProvenanceValueStatus.Unknown.label() == "Unknown"
+    assert ProvenanceValueStatus.NotApplicable.label() == "Not applicable"
+    assert ProvenanceValueStatus.LegacyUnknown.as_str() == "legacy_unknown"
+    assert ProvenanceCountValue.known(4u64).label() == "4"
+    assert ProvenanceCountValue.missing().label() == "Missing"
+    assert ProvenanceCompletion.LegacyUnknown.label() == "Completion markers unavailable"
+
+    let invalid_path = context_ui_test_provenance()
+    invalid_path.path = ProvenanceTextValue.known("   ")
+    let path_error = context_ui_test_provenance_error(invalid_path)
+    assert path_error == .Some(ProvenanceSummaryError.InvalidPath)
+    let invalid_format = context_ui_test_provenance()
+    invalid_format.format = ProvenanceTextValue.known("")
+    let format_error = context_ui_test_provenance_error(invalid_format)
+    assert format_error == .Some(ProvenanceSummaryError.InvalidFormat)
+    let invalid_sha = context_ui_test_provenance()
+    invalid_sha.source_sha256 = ProvenanceTextValue.known("not-a-sha")
+    let sha_error = context_ui_test_provenance_error(invalid_sha)
+    assert sha_error == .Some(ProvenanceSummaryError.InvalidSourceSha256)
+    let invalid_context_source = context_ui_test_context()
+    invalid_context_source.calibration_reference = ContextText.Unknown
+    let invalid_context = context_ui_test_provenance()
+    invalid_context.context = ProvenanceContextEvidence.Recorded(invalid_context_source)
+    let context_error = context_ui_test_provenance_error(invalid_context)
+    match context_error {
+        .Some(ProvenanceSummaryError.InvalidContext { source }) => {
+            assert source is ProtocolError.MissingCalibrationReference
+        }
+        _ => assert false,
+    }
+    let invalid_stage = context_ui_test_provenance()
+    invalid_stage.requested_configuration = ProvenanceStageEvidence.unknown(ProvenanceConfigurationStage.Shadow)
+    let stage_error = context_ui_test_provenance_error(invalid_stage)
+    assert stage_error == .Some(ProvenanceSummaryError.InvalidStage {
+        expected: ProvenanceConfigurationStage.Requested
+        actual: ProvenanceConfigurationStage.Shadow
+    })
+    let empty_stage = context_ui_test_provenance()
+    empty_stage.shadow_configuration = ProvenanceStageEvidence.known(ProvenanceConfigurationStage.Shadow, "   ")
+    let empty_stage_error = context_ui_test_provenance_error(empty_stage)
+    assert empty_stage_error == .Some(ProvenanceSummaryError.EmptyStageDetail {
+        stage: ProvenanceConfigurationStage.Shadow
+    })
+    let invalid_group = context_ui_test_provenance()
+    invalid_group.configuration_provenance = ProvenanceNoticeGroup.unknown(ProvenanceNoticeCategory.LegacyDeclaration)
+    let group_error = context_ui_test_provenance_error(invalid_group)
+    assert group_error == .Some(ProvenanceSummaryError.InvalidNoticeCategory {
+        expected: ProvenanceNoticeCategory.Configuration
+        actual: ProvenanceNoticeCategory.LegacyDeclaration
+    })
+    let invalid_copy: str = try {
+        render_provenance_record(invalid_sha)?
+        "ok"
+    } catch {
+        err => "rejected"
+    }
+    assert invalid_copy == "rejected"
+}
+
+test "provenance inspector scan progress cancel and stale generations stay fenced" {
+    let inspector = ProvenanceInspector.new()
+    assert inspector.state is ProvenanceScanState.Idle
+    assert inspector.generation == 0u64
+    let idle_outline = provenance_inspector_outline(inspector, 14.0)
+    assert context_ui_test_control_state(idle_outline.clone(), "provenance.inspect") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_control_state(idle_outline.clone(), "provenance.cancel") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoActiveScan))
+    assert context_ui_test_control_state(idle_outline.clone(), "provenance.copy-path") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoSummaryLoaded))
+    assert context_ui_test_control_state(idle_outline.clone(), "provenance.copy-summary") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoSummaryLoaded))
+    assert context_ui_test_check_controls(idle_outline) == 5u64
+
+    let ticket = inspector.begin_scan("/records/scan.mcap")
+    assert ticket.generation == 1u64
+    assert inspector.generation == 1u64
+    assert inspector.focus is ProvenanceFocusTarget.Cancel
+    assert inspector.state.generation() == .Some(1u64)
+    assert inspector.progress_scan(ticket.generation, ProvenanceScanStage.Chunks, 1024u64, ProvenanceByteTotal.Known(4096u64)) is ProvenanceProgressOutcome.Updated
+    std.test.expect(
+        render_provenance_inspector_state(inspector),
+        "state=scanning;generation=1;focus=provenance.cancel;outbox=0;scan_generation=1;path=/records/scan.mcap;stage=chunks;bytes_scanned=1024;total=4096 bytes;fraction_bp=2500",
+    )
+    assert inspector.progress_scan(ticket.generation, ProvenanceScanStage.Summary, 512u64, ProvenanceByteTotal.Known(4096u64)) is ProvenanceProgressOutcome.RegressedBytes
+    assert inspector.progress_scan(99u64, ProvenanceScanStage.Summary, 2048u64, ProvenanceByteTotal.Known(4096u64)) is ProvenanceProgressOutcome.StaleGeneration
+    match inspector.state.clone() {
+        ProvenanceScanState.Scanning { progress, .. } => {
+            assert progress.bytes_scanned == 1024u64
+            assert progress.stage is ProvenanceScanStage.Chunks
+            assert progress.fraction_basis_points() == .Some(2500u16)
+        }
+        _ => assert false,
+    }
+    let scanning_outline = provenance_inspector_outline(inspector, 14.0)
+    assert context_ui_test_control_state(scanning_outline.clone(), "provenance.inspect") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.ScanInProgress))
+    assert context_ui_test_control_state(scanning_outline.clone(), "provenance.cancel") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_check_controls(scanning_outline) == 5u64
+
+    let second = inspector.begin_scan("/records/scan.mcap")
+    assert second.generation == 2u64
+    assert inspector.finish_scan(ticket.generation, .Ok(context_ui_test_provenance())) is ProvenanceScanOutcome.StaleGeneration
+    assert inspector.progress_scan(ticket.generation, ProvenanceScanStage.Summary, 4096u64, ProvenanceByteTotal.Known(4096u64)) is ProvenanceProgressOutcome.StaleGeneration
+    assert inspector.state.generation() == .Some(2u64)
+    assert inspector.finish_scan(second.generation, .Err(ProvenanceInspectError.NotMcap)) is ProvenanceScanOutcome.Failed
+    match inspector.state.clone() {
+        ProvenanceScanState.Failed { error, .. } => assert error is ProvenanceInspectError.NotMcap,
+        _ => assert false,
+    }
+    let failed_outline = provenance_inspector_outline(inspector, 14.0)
+    assert context_ui_test_notice_present(failed_outline.clone(), "provenance-scan-failed")
+    assert context_ui_test_notice_action_present(failed_outline.clone(), "provenance-scan-failed", "provenance.inspect")
+    assert context_ui_test_control_state(failed_outline.clone(), "provenance.inspect") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_check_controls(failed_outline) == 6u64
+    assert inspector.progress_scan(second.generation, ProvenanceScanStage.Summary, 1u64, ProvenanceByteTotal.Unknown) is ProvenanceProgressOutcome.NotScanning
+
+    let third = inspector.begin_scan("/records/scan.mcap")
+    assert third.generation == 3u64
+    let invalid_summary = context_ui_test_provenance()
+    invalid_summary.source_sha256 = ProvenanceTextValue.known("bad")
+    assert inspector.finish_scan(third.generation, .Ok(invalid_summary)) is ProvenanceScanOutcome.InvalidSummary
+    match inspector.state.clone() {
+        ProvenanceScanState.Failed { error, .. } => assert error is ProvenanceInspectError.InvalidSummary,
+        _ => assert false,
+    }
+
+    let fourth = inspector.begin_scan("/records/scan.mcap")
+    assert fourth.generation == 4u64
+    match inspector.cancel_scan() {
+        ProvenanceCancelOutcome.Cancelled { generation } => assert generation == 4u64,
+        _ => assert false,
+    }
+    assert inspector.generation == 5u64
+    assert inspector.finish_scan(fourth.generation, .Ok(context_ui_test_provenance())) is ProvenanceScanOutcome.Cancelled
+    assert inspector.progress_scan(fourth.generation, ProvenanceScanStage.Summary, 10u64, ProvenanceByteTotal.Unknown) is ProvenanceProgressOutcome.Cancelled
+    assert inspector.finish_scan(99u64, .Ok(context_ui_test_provenance())) is ProvenanceScanOutcome.StaleGeneration
+    assert inspector.cancel_scan() is ProvenanceCancelOutcome.NotScanning
+    let cancelled_outline = provenance_inspector_outline(inspector, 14.0)
+    assert context_ui_test_notice_present(cancelled_outline.clone(), "provenance-scan-cancelled")
+    assert context_ui_test_check_controls(cancelled_outline) == 6u64
+
+    let fifth = inspector.begin_scan("/records/scan.mcap")
+    assert fifth.generation == 6u64
+    assert inspector.finish_scan(fifth.generation, .Ok(context_ui_test_provenance())) is ProvenanceScanOutcome.Loaded
+    assert inspector.loaded_summary().is_some()
+    let loaded_outline = provenance_inspector_outline(inspector, 14.0)
+    assert context_ui_test_control_state(loaded_outline.clone(), "provenance.cancel") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoActiveScan))
+    assert context_ui_test_control_state(loaded_outline.clone(), "provenance.copy-path") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_control_state(loaded_outline.clone(), "provenance.copy-summary") == .Some(ContextUiControlState.Enabled)
+    assert context_ui_test_check_controls(loaded_outline) == 5u64
+}
+
+test "provenance inspector copies only inspected values and fences installs" {
+    let summary = context_ui_test_provenance()
+    let inspector = ProvenanceInspector.new()
+    match inspector.copy_path() {
+        ProvenanceCopyOutcome.Unavailable => ()
+        _ => assert false,
+    }
+    match inspector.copy_summary() {
+        ProvenanceCopyOutcome.Unavailable => ()
+        _ => assert false,
+    }
+    match inspector.install_summary(summary.clone()) {
+        .Ok(generation) => assert generation == 1u64,
+        .Err(_) => assert false,
+    }
+    match inspector.state.clone() {
+        ProvenanceScanState.Loaded { generation, path, summary: loaded } => {
+            assert generation == 1u64
+            assert path == "/records/run.mcap"
+            match loaded.context.clone() {
+                ProvenanceContextEvidence.Recorded(context) => {
+                    assert context_ui_wire_equal(context, context_ui_test_context())
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    assert inspector.focus is ProvenanceFocusTarget.CopyPath
+    std.test.expect(
+        render_provenance_inspector_state(inspector),
+        "state=loaded;generation=1;focus=provenance.copy-path;outbox=0;load_generation=1;path=/records/run.mcap;summary=path=/records/run.mcap;format=MCAP;context_status=known;context=Recorded operator declaration;context_fields=intent=research_declared;loading=shear;calibration=operator_declared_calibrated;skin_sample=known:silicone fixture;drift_rate=known:0.25@um/s;contact_force=known:12.5@raw_counts;contact_timing=known:150.5@ms;calibration_reference=known:cal-17;reference_channel=known:external-trigger:1;rig_identity=unknown;profile_identity=not_applicable;profile_sha256=unknown;notes=known:operator note;completion=verified;events=128;triggers=16;source_sha256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc;requested=Requested configuration recorded.;shadow=Application shadow recorded.;returned=Missing;readback=Unknown;configuration_provenance=known[Apply status=Verified by device readback|Acknowledged application=Operator declaration];legacy_declarations=known[Loading mode=Pressure];inspection_notes=known[Inspection note=Configuration packet unavailable]",
+    )
+    let path_copy = inspector.copy_path()
+    match path_copy {
+        ProvenanceCopyOutcome.Copied { request } => {
+            assert request.kind is ProvenanceCopyKind.Path
+            assert request.text == "/records/run.mcap"
+        }
+        _ => assert false,
+    }
+    let expected_summary_text = render_provenance_record(summary.clone())?
+    let summary_copy = inspector.copy_summary()
+    match summary_copy {
+        ProvenanceCopyOutcome.Copied { request } => {
+            assert request.kind is ProvenanceCopyKind.Provenance
+            assert request.text == expected_summary_text
+        }
+        _ => assert false,
+    }
+    assert inspector.copy_outbox.len() == 2u64
+    assert inspector.focus is ProvenanceFocusTarget.CopySummary
+    let outbox = inspector.take_copy_outbox()
+    assert outbox.len() == 2u64
+    assert inspector.take_copy_outbox().len() == 0u64
+
+    let unknown_path = context_ui_test_provenance()
+    unknown_path.path = ProvenanceTextValue.unknown()
+    let unknown_path_inspector = ProvenanceInspector.new()
+    match unknown_path_inspector.install_summary(unknown_path) {
+        .Ok(_) => ()
+        .Err(_) => assert false,
+    }
+    assert unknown_path_inspector.focus is ProvenanceFocusTarget.CopyPath
+    let unknown_path_outline = provenance_inspector_outline(unknown_path_inspector, 14.0)
+    assert context_ui_test_control_state(unknown_path_outline.clone(), "provenance.copy-path") == .Some(ContextUiControlState.Disabled(ContextUiDisabledReason.NoRecordingPath))
+    assert context_ui_test_control_state(unknown_path_outline.clone(), "provenance.copy-summary") == .Some(ContextUiControlState.Enabled)
+    match unknown_path_inspector.copy_path() {
+        ProvenanceCopyOutcome.Unavailable => ()
+        _ => assert false,
+    }
+    match unknown_path_inspector.copy_summary() {
+        ProvenanceCopyOutcome.Copied { request } => assert request.text.contains("path=Unknown"),
+        _ => assert false,
+    }
+    assert unknown_path_inspector.take_copy_outbox().len() == 1u64
+
+    let invalid_summary = context_ui_test_provenance()
+    invalid_summary.source_sha256 = ProvenanceTextValue.known("bad")
+    let rejected_inspector = ProvenanceInspector.new()
+    let install_error = rejected_inspector.install_summary(invalid_summary)
+    match install_error {
+        .Err(error) => assert error == ProvenanceSummaryError.InvalidSourceSha256,
+        .Ok(_) => assert false,
+    }
+    assert rejected_inspector.state is ProvenanceScanState.Idle
+    assert rejected_inspector.generation == 0u64
+    assert rejected_inspector.loaded_summary().is_none()
+    assert unknown_path_inspector.loaded_summary().is_some()
+}
