@@ -1,0 +1,288 @@
+namespace prophesee_capture
+
+test "color converts between rgba u8 and f32 and rejects invalid channels" {
+    let black = Color.rgb(0u8, 0u8, 0u8)
+    assert black == Color.rgba(0u8, 0u8, 0u8, 255u8)
+    let white_f = Color.rgb(255u8, 255u8, 255u8).to_rgba_f32()
+    assert white_f.r == 1.0 && white_f.g == 1.0 && white_f.b == 1.0 && white_f.a == 1.0
+    let black_f = black.to_rgba_f32()
+    assert black_f.r == 0.0 && black_f.g == 0.0 && black_f.b == 0.0 && black_f.a == 1.0
+    let count: u64 = 256u64
+    for value in 0..count {
+        let v: u8 = value.to_u8()
+        let color = Color.rgba(v, v, v, v)
+        let restored = match Color.from_rgba_f32(color.to_rgba_f32()) {
+            .Ok(restored_color) => restored_color
+            .Err(_) => { assert false; return }
+        }
+        assert restored == color
+    }
+    let mid = match Color.from_rgba_f32(RgbaF32 { r: 0.5, g: 0.25, b: 0.75, a: 1.0 }) {
+        .Ok(mid_color) => mid_color
+        .Err(_) => { assert false; return }
+    }
+    assert mid == Color.rgba(128u8, 64u8, 191u8, 255u8)
+    match Color.from_rgba_f32(RgbaF32 { r: std.f32.NAN, g: 0.0, b: 0.0, a: 1.0 }) {
+        .Ok(_) => { assert false }
+        .Err(err) => { assert err == ColorError.NonFinite { channel: ColorChannel.Red } }
+    }
+    match Color.from_rgba_f32(RgbaF32 { r: 0.0, g: -0.01, b: 0.0, a: 1.0 }) {
+        .Ok(_) => { assert false }
+        .Err(err) => { assert err == ColorError.OutOfRange { channel: ColorChannel.Green } }
+    }
+    match Color.from_rgba_f32(RgbaF32 { r: 0.0, g: 0.0, b: 1.01, a: 1.0 }) {
+        .Ok(_) => { assert false }
+        .Err(err) => { assert err == ColorError.OutOfRange { channel: ColorChannel.Blue } }
+    }
+    match Color.from_rgba_f32(RgbaF32 { r: 0.0, g: 0.0, b: 0.0, a: std.f32.INFINITY }) {
+        .Ok(_) => { assert false }
+        .Err(err) => { assert err == ColorError.NonFinite { channel: ColorChannel.Alpha } }
+    }
+    let alpha: f32 = 128u8.to_f32() / 255.0
+    assert Color.rgba(12u8, 34u8, 56u8, 128u8).to_ui() == ui.Color.srgb(12u8, 34u8, 56u8, alpha)
+}
+
+test "alpha compositing resolves translucent colors over opaque backgrounds" {
+    let black = Color.rgb(0u8, 0u8, 0u8)
+    let white = Color.rgb(255u8, 255u8, 255u8)
+    assert Color.rgb(200u8, 100u8, 50u8).composite(black) == Color.rgb(200u8, 100u8, 50u8)
+    assert Color.rgba(255u8, 0u8, 0u8, 0u8).composite(black) == black
+    assert Color.rgba(255u8, 255u8, 255u8, 128u8).composite(black) == Color.rgba(128u8, 128u8, 128u8, 255u8)
+    assert Color.rgba(0u8, 0u8, 0u8, 128u8).composite(white) == Color.rgba(127u8, 127u8, 127u8, 255u8)
+    assert Color.rgba(0u8, 0u8, 0u8, 0u8).composite(Color.rgba(0u8, 0u8, 0u8, 0u8)) == Color.rgba(0u8, 0u8, 0u8, 0u8)
+}
+
+test "relative luminance and contrast match WCAG extremes" {
+    let black = Color.rgb(0u8, 0u8, 0u8)
+    let white = Color.rgb(255u8, 255u8, 255u8)
+    let mid = Color.rgb(128u8, 128u8, 128u8)
+    assert relative_luminance(black).abs() < 0.000001
+    assert (relative_luminance(white) - 1.0).abs() < 0.000001
+    let mid_luminance = relative_luminance(mid)
+    assert mid_luminance > 0.21 && mid_luminance < 0.22
+    assert (contrast_ratio(black, white) - 21.0).abs() < 0.001
+    assert contrast_ratio(black, white) == contrast_ratio(white, black)
+    assert (contrast_ratio(black, black) - 1.0).abs() < 0.0001
+    assert contrast_meets(black, white, 20.99)
+    assert !contrast_meets(Color.rgb(120u8, 120u8, 120u8), Color.rgb(110u8, 110u8, 110u8), TEXT_CONTRAST_MIN)
+}
+
+test "palettes satisfy every semantic contrast requirement in both themes" {
+    let requirements = contrast_requirements()
+    assert requirements.len() == 56u64
+    let text_count: u64 = 0u64
+    let boundary_count: u64 = 0u64
+    for requirement in requirements {
+        match requirement.kind {
+            ContrastKind.Text => {
+                assert requirement.minimum == TEXT_CONTRAST_MIN
+                text_count += 1u64
+            }
+            ContrastKind.Boundary => {
+                assert requirement.minimum == NON_TEXT_CONTRAST_MIN
+                boundary_count += 1u64
+            }
+        }
+    }
+    assert text_count == 33u64 && boundary_count == 23u64
+    assert Palette.dark() == Palette.for_theme(PaletteTheme.Dark)
+    assert Palette.light() == Palette.for_theme(PaletteTheme.Light)
+    assert palette_is_accessible(Palette.dark())
+    assert palette_is_accessible(Palette.light())
+    assert Palette.dark().validate().is_empty()
+    assert Palette.light().validate().is_empty()
+    for theme in [PaletteTheme.Dark, PaletteTheme.Light] {
+        let palette = Palette.for_theme(theme)
+        for requirement in requirements {
+            let foreground = palette.color(requirement.foreground)
+            let background = palette.color(requirement.background)
+            let ratio = contrast_ratio(foreground, background)
+            assert ratio >= requirement.minimum
+            assert contrast_meets(foreground, background, requirement.minimum)
+        }
+        assert contrast_ratio(palette.color(PaletteToken.Text), palette.color(PaletteToken.Bg)) >= 4.5
+        assert contrast_ratio(palette.color(PaletteToken.Muted), palette.color(PaletteToken.Surface)) >= 4.5
+        assert contrast_ratio(palette.color(PaletteToken.Border), palette.color(PaletteToken.Surface)) >= 3.0
+        assert contrast_ratio(palette.color(PaletteToken.FocusRing), palette.color(PaletteToken.Surface)) >= 3.0
+        assert contrast_ratio(palette.color(PaletteToken.SelectionInk), palette.color(PaletteToken.SelectionBg)) >= 4.5
+        assert contrast_ratio(palette.color(PaletteToken.ControlHoverBg), palette.color(PaletteToken.Surface)) >= 3.0
+        assert contrast_ratio(palette.color(PaletteToken.DisabledText), palette.color(PaletteToken.DisabledBg)) >= 4.5
+        for token in palette_tokens() {
+            assert palette.ui_color(token) == palette.color(token).to_ui()
+        }
+    }
+}
+
+test "palette semantic invariants reserve danger and keep energized hazards non-green" {
+    for theme in [PaletteTheme.Dark, PaletteTheme.Light] {
+        let palette = Palette.for_theme(theme)
+        assert palette.accent != palette.danger
+        assert palette.hazard_energized != palette.success
+        assert palette.hazard_energized != palette.warning
+        assert palette.success.g > palette.success.r && palette.success.g > palette.success.b
+        assert !(palette.hazard_energized.g > palette.hazard_energized.r && palette.hazard_energized.g > palette.hazard_energized.b)
+        assert palette.danger.r > palette.danger.g && palette.danger.r > palette.danger.b
+        assert !(palette.accent.r > palette.accent.g && palette.accent.r > palette.accent.b)
+        assert palette.disabled_bg != palette.control_bg
+        assert palette.disabled_border != palette.control_border
+        assert palette.disabled_text != palette.control_text
+        assert palette.control_hover_bg != palette.control_bg
+        assert palette.control_hover_border != palette.control_border
+        assert palette.control_pressed_bg != palette.control_bg
+        assert palette.control_pressed_border != palette.control_border
+        assert palette.selection_bg != palette.surface
+        assert palette.selection_border != palette.border
+        assert palette.focus_ring != palette.accent
+        assert palette.focus_ring != palette.border
+        for token in palette_tokens() {
+            assert palette.color(token).a == OPAQUE_ALPHA
+        }
+    }
+    let dark = Palette.dark()
+    let customized = dark.with_color(PaletteToken.Accent, Color.rgb(1u8, 2u8, 3u8))
+    assert customized.accent == Color.rgb(1u8, 2u8, 3u8)
+    assert customized.text == dark.text
+}
+
+test "token descriptions cover every semantic token uniquely" {
+    let tokens = palette_tokens()
+    assert tokens.len() == 33u64
+    let names: Vec<str> = []
+    for token in tokens {
+        let description = describe_token(token)
+        assert description.token == token
+        assert description.name.len() > 0u64
+        assert description.purpose.len() > 0u64
+        assert description.name == token.name()
+        assert description.role == token.role()
+        assert !names.contains(description.name.clone())
+        names.push(description.name.clone())
+    }
+    assert names.len() == 33u64
+    let required: Vec<PaletteToken> = [
+        PaletteToken.Bg,
+        PaletteToken.Surface,
+        PaletteToken.Border,
+        PaletteToken.Text,
+        PaletteToken.Muted,
+        PaletteToken.Accent,
+        PaletteToken.Danger,
+        PaletteToken.HazardEnergized,
+        PaletteToken.Success,
+        PaletteToken.Status,
+        PaletteToken.FocusRing,
+    ]
+    for token in required {
+        assert tokens.contains(token)
+    }
+    assert describe_token(PaletteToken.Accent).role == TokenRole.Semantic
+    assert describe_token(PaletteToken.FocusRing).role == TokenRole.Focus
+    assert describe_token(PaletteToken.DisabledText).role == TokenRole.Disabled
+    assert describe_token(PaletteToken.Border).role == TokenRole.Boundary
+}
+
+test "validation reports contrast translucency color semantics and state collisions" {
+    let dark = Palette.dark()
+    let low_text = dark.with_color(PaletteToken.Text, dark.bg)
+    let found_low_text = false
+    for violation in low_text.validate() {
+        match violation {
+            PaletteViolation.Contrast { foreground, background, required, actual } => {
+                if foreground == PaletteToken.Text && background == PaletteToken.Bg {
+                    assert required == TEXT_CONTRAST_MIN && actual < TEXT_CONTRAST_MIN
+                    found_low_text = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert found_low_text
+    let translucent = dark.with_color(PaletteToken.Text, Color.rgba(245u8, 247u8, 250u8, 128u8))
+    let found_translucent = false
+    for violation in translucent.validate() {
+        match violation {
+            PaletteViolation.Translucent { token, alpha } => {
+                if token == PaletteToken.Text {
+                    assert alpha == 128u8
+                    found_translucent = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert found_translucent
+    let hazard_green = dark.with_color(PaletteToken.HazardEnergized, dark.success)
+    let found_hazard = false
+    for violation in hazard_green.validate() {
+        match violation {
+            PaletteViolation.HazardMatchesSuccess { color } => {
+                if color == dark.success { found_hazard = true }
+            }
+            _ => {}
+        }
+    }
+    assert found_hazard
+    let accent_danger = dark.with_color(PaletteToken.Accent, dark.danger)
+    let found_accent = false
+    for violation in accent_danger.validate() {
+        match violation {
+            PaletteViolation.AccentMatchesDanger { color } => {
+                if color == dark.danger { found_accent = true }
+            }
+            _ => {}
+        }
+    }
+    assert found_accent
+    let disabled_collision = dark.with_color(PaletteToken.DisabledBg, dark.control_bg)
+    let found_collision = false
+    for violation in disabled_collision.validate() {
+        match violation {
+            PaletteViolation.TokenCollision { first, second, .. } => {
+                if first == PaletteToken.DisabledBg && second == PaletteToken.ControlBg {
+                    found_collision = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert found_collision
+}
+
+test "state mappings keep hardware truth synthetic provenance and hazards distinct" {
+    assert tone_for_hardware(HardwareState.Unknown) == StateTone.Status
+    assert tone_for_hardware(HardwareState.Ready) == StateTone.Success
+    assert tone_for_hardware(HardwareState.Unavailable) == StateTone.Neutral
+    assert tone_for_output(WavegenOutputState.Unknown) == StateTone.Status
+    assert tone_for_output(WavegenOutputState.ConfirmedOn) == StateTone.Hazard
+    assert tone_for_output(WavegenOutputState.ConfirmedOff) == StateTone.Success
+    assert tone_for_output(WavegenOutputState.ConfirmedOn) != StateTone.Success
+    assert tone_for_source(Source.Camera) == StateTone.Success
+    assert tone_for_source(Source.Synthetic) == StateTone.Warning
+    assert tone_for_source(Source.Replay) == StateTone.Status
+    assert tone_for_source(Source.Synthetic) != tone_for_source(Source.Camera)
+    assert tone_for_notice(NoticeSeverity.Progress) == StateTone.Status
+    assert tone_for_notice(NoticeSeverity.Warning) == StateTone.Warning
+    assert tone_for_notice(NoticeSeverity.Failure) == StateTone.Danger
+    for theme in [PaletteTheme.Dark, PaletteTheme.Light] {
+        let palette = Palette.for_theme(theme)
+        assert palette.hardware_colors(HardwareState.Unknown).background == palette.status
+        assert palette.hardware_colors(HardwareState.Ready).background == palette.success
+        assert palette.hardware_colors(HardwareState.Unavailable).background == palette.surface
+        assert palette.output_colors(WavegenOutputState.ConfirmedOn).background == palette.hazard_energized
+        assert palette.output_colors(WavegenOutputState.ConfirmedOn).background != palette.success
+        assert palette.output_colors(WavegenOutputState.ConfirmedOff).background == palette.success
+        assert palette.output_colors(WavegenOutputState.Unknown).background == palette.status
+        assert palette.source_colors(Source.Camera).background == palette.success
+        assert palette.source_colors(Source.Synthetic).background == palette.warning
+        assert palette.source_colors(Source.Replay).background == palette.status
+        assert palette.notice_colors(NoticeSeverity.Progress).background == palette.status
+        assert palette.notice_colors(NoticeSeverity.Warning).background == palette.warning
+        assert palette.notice_colors(NoticeSeverity.Failure).background == palette.danger
+        for tone in [StateTone.Neutral, StateTone.Status, StateTone.Accent, StateTone.Success, StateTone.Warning, StateTone.Danger, StateTone.Hazard] {
+            let colors = palette.tone_colors(tone)
+            assert contrast_ratio(colors.foreground, colors.background) >= 4.5
+            assert contrast_ratio(colors.border, palette.bg) >= 3.0
+            assert contrast_ratio(colors.border, palette.surface) >= 3.0
+        }
+    }
+}
