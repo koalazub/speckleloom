@@ -1,0 +1,465 @@
+namespace prophesee_capture.platform
+
+pub const MAX_DISPLAY_REFRESH_HZ: u32 = 240u32
+pub const DEFAULT_DISPLAY_REFRESH_HZ: u32 = 60u32
+pub const USB_PIPE_ATTACHED: u8 = 1u8
+pub const USB_PIPE_DETACHED: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub enum PlatformStatus {
+    Success
+    Unavailable
+    NotMainThread
+    InvalidArgument
+    Unsupported
+    PermissionDenied
+    TimedOut
+    Failed
+}
+
+pub fn PlatformStatus.code(status: PlatformStatus) -> i32 {
+    match status {
+        PlatformStatus.Success => 0i32
+        PlatformStatus.Unavailable => 1i32
+        PlatformStatus.NotMainThread => 2i32
+        PlatformStatus.InvalidArgument => 3i32
+        PlatformStatus.Unsupported => 4i32
+        PlatformStatus.PermissionDenied => 5i32
+        PlatformStatus.TimedOut => 6i32
+        PlatformStatus.Failed => 7i32
+    }
+}
+
+pub fn PlatformStatus.label(status: PlatformStatus) -> str {
+    match status {
+        PlatformStatus.Success => "ok"
+        PlatformStatus.Unavailable => "unavailable"
+        PlatformStatus.NotMainThread => "not on main thread"
+        PlatformStatus.InvalidArgument => "invalid argument"
+        PlatformStatus.Unsupported => "unsupported"
+        PlatformStatus.PermissionDenied => "permission denied"
+        PlatformStatus.TimedOut => "timed out"
+        PlatformStatus.Failed => "failed"
+    }
+}
+
+pub fn PlatformStatus.is_ok(status: PlatformStatus) -> bool {
+    status is .Success
+}
+
+pub fn platform_status_from_code(code: i32) -> PlatformStatus {
+    match code {
+        0i32 => PlatformStatus.Success
+        1i32 => PlatformStatus.Unavailable
+        2i32 => PlatformStatus.NotMainThread
+        3i32 => PlatformStatus.InvalidArgument
+        4i32 => PlatformStatus.Unsupported
+        5i32 => PlatformStatus.PermissionDenied
+        6i32 => PlatformStatus.TimedOut
+        _ => PlatformStatus.Failed
+    }
+}
+
+pub fn clamp_display_refresh_hz(requested_hz: u32, panel_max_hz: u32, fallback_hz: u32 = DEFAULT_DISPLAY_REFRESH_HZ) -> u32 {
+    let capped_panel = if panel_max_hz == 0u32 {
+        if fallback_hz == 0u32 { DEFAULT_DISPLAY_REFRESH_HZ } else if fallback_hz > MAX_DISPLAY_REFRESH_HZ { MAX_DISPLAY_REFRESH_HZ } else { fallback_hz }
+    } else if panel_max_hz > MAX_DISPLAY_REFRESH_HZ {
+        MAX_DISPLAY_REFRESH_HZ
+    } else {
+        panel_max_hz
+    }
+    if requested_hz == 0u32 {
+        capped_panel
+    } else if requested_hz > capped_panel {
+        capped_panel
+    } else if requested_hz < 1u32 {
+        1u32
+    } else {
+        requested_hz
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SystemAppearance {
+    Light
+    Dark
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThemePreference {
+    System
+    Light
+    Dark
+}
+
+@derive(Copy, Eq, Show)
+pub enum EffectiveTheme {
+    Light
+    Dark
+}
+
+@derive(Copy, Eq, Show)
+pub enum MotionPreference {
+    Full
+    Reduced
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContrastPreference {
+    Standard
+    Increased
+}
+
+@derive(Copy, Eq, Show)
+pub enum TransparencyPreference {
+    Full
+    Reduced
+}
+
+@derive(Copy, Eq, Show)
+pub struct SystemPreferences {
+    pub appearance: SystemAppearance = SystemAppearance.Dark
+    pub increase_contrast: bool = false
+    pub reduce_motion: bool = false
+    pub reduce_transparency: bool = false
+}
+
+pub fn SystemPreferences.defaults() -> SystemPreferences {
+    SystemPreferences {}
+}
+
+pub fn resolve_theme(preference: ThemePreference, appearance: SystemAppearance) -> EffectiveTheme {
+    match preference {
+        ThemePreference.Light => EffectiveTheme.Light
+        ThemePreference.Dark => EffectiveTheme.Dark
+        ThemePreference.System => match appearance {
+            SystemAppearance.Light => EffectiveTheme.Light
+            SystemAppearance.Dark => EffectiveTheme.Dark
+        }
+    }
+}
+
+pub fn EffectiveTheme.is_light(theme: EffectiveTheme) -> bool {
+    theme is .Light
+}
+
+pub fn resolve_theme_light(preference: ThemePreference, appearance: SystemAppearance) -> bool {
+    resolve_theme(preference, appearance).is_light()
+}
+
+pub fn resolve_motion(prefs: SystemPreferences) -> MotionPreference {
+    if prefs.reduce_motion { .Reduced } else { .Full }
+}
+
+pub fn resolve_contrast(prefs: SystemPreferences) -> ContrastPreference {
+    if prefs.increase_contrast { .Increased } else { .Standard }
+}
+
+pub fn resolve_transparency(prefs: SystemPreferences) -> TransparencyPreference {
+    if prefs.reduce_transparency { .Reduced } else { .Full }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeepAwakeReason {
+    Recording
+    BenchArming
+    BenchDisplaysDarkened
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeepAwakeRequest {
+    Release
+    Hold { reason: KeepAwakeReason }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeepAwakeInputs {
+    pub recording_active: bool = false
+    pub bench_arming: bool = false
+    pub bench_displays_darkened: bool = false
+}
+
+pub fn keep_awake_request(inputs: KeepAwakeInputs) -> KeepAwakeRequest {
+    if inputs.recording_active {
+        KeepAwakeRequest.Hold { reason: KeepAwakeReason.Recording }
+    } else if inputs.bench_arming {
+        KeepAwakeRequest.Hold { reason: KeepAwakeReason.BenchArming }
+    } else if inputs.bench_displays_darkened {
+        KeepAwakeRequest.Hold { reason: KeepAwakeReason.BenchDisplaysDarkened }
+    } else {
+        KeepAwakeRequest.Release
+    }
+}
+
+pub fn KeepAwakeRequest.is_holding(request: KeepAwakeRequest) -> bool {
+    request is .Hold { .. }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileDialogKind {
+    OpenRecording
+    SaveDerived
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileDialogMode {
+    Open
+    Save
+}
+
+@derive(Copy, Eq, Show)
+pub struct FileDialogSpec {
+    pub kind: FileDialogKind
+    pub mode: FileDialogMode
+    pub allows_multiple: bool
+    pub allows_directories: bool
+}
+
+pub fn FileDialogSpec.for_kind(kind: FileDialogKind) -> FileDialogSpec {
+    match kind {
+        FileDialogKind.OpenRecording => FileDialogSpec {
+            kind
+            mode: FileDialogMode.Open
+            allows_multiple: false
+            allows_directories: false
+        }
+        FileDialogKind.SaveDerived => FileDialogSpec {
+            kind
+            mode: FileDialogMode.Save
+            allows_multiple: false
+            allows_directories: false
+        }
+    }
+}
+
+pub fn FileDialogKind.title(kind: FileDialogKind) -> str {
+    match kind {
+        FileDialogKind.OpenRecording => "Open Recording"
+        FileDialogKind.SaveDerived => "Export Derived Recording"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileDialogOutcome {
+    Selected
+    Cancelled
+    Failed { status: PlatformStatus }
+}
+
+pub fn file_dialog_outcome(selected: bool, status: PlatformStatus) -> FileDialogOutcome {
+    if !status.is_ok() {
+        FileDialogOutcome.Failed { status }
+    } else if selected {
+        FileDialogOutcome.Selected
+    } else {
+        FileDialogOutcome.Cancelled
+    }
+}
+
+pub fn FileDialogOutcome.is_selected(outcome: FileDialogOutcome) -> bool {
+    outcome is .Selected
+}
+
+@derive(Copy, Eq, Show)
+pub enum MenuSection {
+    Application
+    File
+    View
+    Window
+    Safety
+    Help
+}
+
+@derive(Copy, Eq, Show)
+pub enum MenuCommand {
+    About
+    Settings
+    Quit
+    CloseWindow
+    OpenRecording
+    StopRecording
+    ToggleFocus
+    EnterFullScreen
+    DisarmShaker
+    ReconnectAll
+}
+
+pub fn MenuCommand.section(command: MenuCommand) -> MenuSection {
+    match command {
+        MenuCommand.About | MenuCommand.Settings | MenuCommand.Quit => MenuSection.Application
+        MenuCommand.CloseWindow => MenuSection.Window
+        MenuCommand.OpenRecording | MenuCommand.StopRecording => MenuSection.File
+        MenuCommand.ToggleFocus | MenuCommand.EnterFullScreen => MenuSection.View
+        MenuCommand.DisarmShaker | MenuCommand.ReconnectAll => MenuSection.Safety
+    }
+}
+
+pub fn MenuCommand.label(command: MenuCommand) -> str {
+    match command {
+        MenuCommand.About => "About Prophesee Capture"
+        MenuCommand.Settings => "Settings..."
+        MenuCommand.Quit => "Quit Prophesee Capture"
+        MenuCommand.CloseWindow => "Close Window"
+        MenuCommand.OpenRecording => "Open Recording..."
+        MenuCommand.StopRecording => "Stop Recording"
+        MenuCommand.ToggleFocus => "Toggle Focus View"
+        MenuCommand.EnterFullScreen => "Enter Full Screen"
+        MenuCommand.DisarmShaker => "Disarm Shaker"
+        MenuCommand.ReconnectAll => "Reconnect All Instruments"
+    }
+}
+
+pub fn default_menu_commands() -> [MenuCommand; 10] {
+    [
+        MenuCommand.About,
+        MenuCommand.Settings,
+        MenuCommand.OpenRecording,
+        MenuCommand.StopRecording,
+        MenuCommand.ToggleFocus,
+        MenuCommand.EnterFullScreen,
+        MenuCommand.CloseWindow,
+        MenuCommand.DisarmShaker,
+        MenuCommand.ReconnectAll,
+        MenuCommand.Quit,
+    ]
+}
+
+pub fn menu_contains(commands: [MenuCommand], command: MenuCommand) -> bool {
+    for candidate in commands {
+        if candidate == command { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum UsbNotification {
+    Attached
+    Detached
+}
+
+pub fn UsbNotification.code(notification: UsbNotification) -> u8 {
+    match notification {
+        UsbNotification.Attached => USB_PIPE_ATTACHED
+        UsbNotification.Detached => USB_PIPE_DETACHED
+    }
+}
+
+pub fn usb_notification_from_byte(byte: u8) -> Option<UsbNotification> {
+    match byte {
+        USB_PIPE_ATTACHED => .Some(UsbNotification.Attached)
+        USB_PIPE_DETACHED => .Some(UsbNotification.Detached)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UsbDeviceClass {
+    UsbHostDevice
+    LegacyUsbDevice
+}
+
+pub fn usb_matching_classes() -> [UsbDeviceClass; 2] {
+    [UsbDeviceClass.UsbHostDevice, UsbDeviceClass.LegacyUsbDevice]
+}
+
+@derive(Copy, Eq, Show)
+pub enum Instrument {
+    Camera
+    Piezo
+    Wavegen
+    Scope
+}
+
+pub fn all_instruments() -> [Instrument; 4] {
+    [Instrument.Camera, Instrument.Piezo, Instrument.Wavegen, Instrument.Scope]
+}
+
+@derive(Copy, Eq, Show)
+pub struct HardwareRequirements {
+    pub camera_enabled: bool = false
+    pub piezo_enabled: bool = false
+    pub wavegen_enabled: bool = false
+    pub scope_enabled: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct UsbReconcilePlan {
+    pub notification: UsbNotification
+    pub camera: bool
+    pub piezo: bool
+    pub wavegen: bool
+    pub scope: bool
+}
+
+pub fn usb_reconcile_plan(requirements: HardwareRequirements, notification: UsbNotification) -> UsbReconcilePlan {
+    UsbReconcilePlan {
+        notification
+        camera: requirements.camera_enabled
+        piezo: requirements.piezo_enabled
+        wavegen: requirements.wavegen_enabled
+        scope: requirements.scope_enabled
+    }
+}
+
+pub fn UsbReconcilePlan.includes(plan: UsbReconcilePlan, instrument: Instrument) -> bool {
+    match instrument {
+        Instrument.Camera => plan.camera
+        Instrument.Piezo => plan.piezo
+        Instrument.Wavegen => plan.wavegen
+        Instrument.Scope => plan.scope
+    }
+}
+
+pub fn UsbReconcilePlan.target_count(plan: UsbReconcilePlan) -> u64 {
+    let count = 0u64
+    if plan.camera { count += 1u64 }
+    if plan.piezo { count += 1u64 }
+    if plan.wavegen { count += 1u64 }
+    if plan.scope { count += 1u64 }
+    count
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextureSamplerMode {
+    Bilinear
+    Nearest
+}
+
+@derive(Copy, Eq, Show)
+pub struct EventTexturePlan {
+    pub requested_sampler: TextureSamplerMode
+    pub effective_sampler: TextureSamplerMode
+    pub nearest_neighbor_available: bool
+    pub srgb8_swapchain_required: bool
+    pub srgb8_swapchain_confirmed: bool
+    pub integration_gap: bool
+}
+
+pub fn event_texture_plan(host_exposes_nearest: bool, srgb8_swapchain_confirmed: bool) -> EventTexturePlan {
+    EventTexturePlan {
+        requested_sampler: TextureSamplerMode.Nearest
+        effective_sampler: if host_exposes_nearest { TextureSamplerMode.Nearest } else { TextureSamplerMode.Bilinear }
+        nearest_neighbor_available: host_exposes_nearest
+        srgb8_swapchain_required: true
+        srgb8_swapchain_confirmed
+        integration_gap: !host_exposes_nearest || !srgb8_swapchain_confirmed
+    }
+}
+
+pub fn pinned_host_event_texture_plan() -> EventTexturePlan {
+    event_texture_plan(false, true)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ViewportSnapshot {
+    pub width_pts: f32
+    pub height_pts: f32
+}
+
+pub fn viewport_snapshot<Msg>(v: ui.View<Msg>) -> ViewportSnapshot {
+    let size = v.vp()
+    ViewportSnapshot {
+        width_pts: ui.nonneg_f32(size.w)
+        height_pts: ui.nonneg_f32(size.h)
+    }
+}
