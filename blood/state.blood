@@ -1,0 +1,100 @@
+namespace prophesee_capture
+
+@derive(Copy, Eq, Show)
+pub enum HardwareState { Unknown, Ready, Unavailable }
+
+@derive(Copy, Eq, Show)
+pub enum RecordingPhase { Idle, Starting, Recording, Flushing, Completed, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum BenchTab { Source, Setup, Bench }
+
+@derive(Copy, Eq)
+pub enum Msg {
+    ToggleTheme
+    SelectSource(u64)
+    SelectBenchTab(u64)
+    DismissNotification
+    BridgeRequired
+}
+
+pub struct AppState {
+    pub theme_light: bool = false
+    pub selected_source: u64 = 0u64
+    pub bench_tab: BenchTab = BenchTab.Source
+    pub recording_phase: RecordingPhase = RecordingPhase.Idle
+    pub preview_sequence: u64 = 0u64
+    pub preview_sensor_clock_us: u64 = 0u64
+    pub preview_width: u32 = 1280u32
+    pub preview_height: u32 = 720u32
+    pub preview_positive: u64 = 0u64
+    pub preview_negative: u64 = 0u64
+    pub camera_state: HardwareState = HardwareState.Unknown
+    pub piezo_state: HardwareState = HardwareState.Unknown
+    pub wavegen_state: HardwareState = HardwareState.Unknown
+    pub wavegen_output: HardwareState = HardwareState.Unknown
+    pub scope_state: HardwareState = HardwareState.Unknown
+    pub notice: str = "Recording commands require the Rust supervisor bridge; no hardware action was taken."
+    pub show_notice: bool = false
+}
+
+pub fn AppState.source_label(s: AppState) -> str {
+    match s.selected_source {
+        1u64 => "Synthetic"
+        2u64 => "Replay"
+        _ => "Camera"
+    }
+}
+
+pub fn AppState.recording_label(s: AppState) -> str {
+    match s.recording_phase {
+        RecordingPhase.Idle => "Idle"
+        RecordingPhase.Starting => "Starting"
+        RecordingPhase.Recording => "Recording"
+        RecordingPhase.Flushing => "Flushing"
+        RecordingPhase.Completed => "Completed"
+        RecordingPhase.Failed => "Failed"
+    }
+}
+
+pub fn HardwareState.label(state: HardwareState) -> str {
+    match state {
+        HardwareState.Unknown => "Unknown"
+        HardwareState.Ready => "Ready"
+        HardwareState.Unavailable => "Unavailable"
+    }
+}
+
+pub fn HardwareState.amplifier_caption(state: HardwareState) -> str {
+    match state {
+        HardwareState.Unknown => "Wavegen output: Unknown",
+        HardwareState.Ready => "Wavegen output: ON",
+        HardwareState.Unavailable => "Wavegen output: OFF",
+    }
+}
+
+pub fn BenchTab.label(tab: BenchTab) -> str {
+    match tab {
+        BenchTab.Source => "Source"
+        BenchTab.Setup => "Setup"
+        BenchTab.Bench => "Bench"
+    }
+}
+
+pub fn AppState.on(mut s: AppState, move msg: Msg) {
+    match msg {
+        Msg.ToggleTheme => s.theme_light = !s.theme_light
+        Msg.SelectSource(index) => {
+            if index <= 2u64 { s.selected_source = index }
+        }
+        Msg.SelectBenchTab(index) => {
+            s.bench_tab = match index {
+                1u64 => BenchTab.Setup
+                2u64 => BenchTab.Bench
+                _ => BenchTab.Source
+            }
+        }
+        Msg.DismissNotification => s.show_notice = false
+        Msg.BridgeRequired => s.show_notice = true
+    }
+}

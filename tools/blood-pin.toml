@@ -1,0 +1,7 @@
+version = "0.0.19"
+url = "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-macos-arm64.tar.gz"
+archive = "blood-0.0.19-macos-arm64.tar.gz"
+sha256 = "sha256-fLtV2uWdciTi0fscaiBKTTYBBcJY96ig5GNjfO2SISg="
+commit = "2d107f137191b2c89b36998034017627a48fbf34"
+license = "MIT"
+resolved_at = "2026-12-23T00:45:00Z"

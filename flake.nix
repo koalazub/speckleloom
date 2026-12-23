@@ -58,6 +58,37 @@
       };
       cargoProject = (builtins.fromTOML (builtins.readFile (source + "/Cargo.toml"))).package;
       runePin = builtins.fromTOML (builtins.readFile ./tools/rune-pin.toml);
+      bloodPin = builtins.fromTOML (builtins.readFile ./tools/blood-pin.toml);
+      blood = pkgs.stdenvNoCC.mkDerivation {
+        pname = "blood";
+        version = bloodPin.version;
+        src = pkgs.fetchurl {
+          name = bloodPin.archive;
+          url = bloodPin.url;
+          hash = bloodPin.sha256;
+        };
+        dontConfigure = true;
+        dontBuild = true;
+        dontStrip = true;
+        unpackPhase = "tar -xzf $src";
+        installPhase = ''
+                    mkdir -p "$out/libexec/blood" "$out/bin"
+                    cp -R blood share std-store "$out/libexec/blood/"
+                    chmod +x "$out/libexec/blood/blood"
+                    cat > "$out/bin/blood" <<EOF
+          #!/bin/sh
+          unset SDKROOT DEVELOPER_DIR
+          export BLOOD_CC=/usr/bin/clang
+          exec "$out/libexec/blood/blood" "\$@"
+          EOF
+                    chmod +x "$out/bin/blood"
+        '';
+        meta = {
+          description = "Blood compiler pinned to the release archive";
+          license = lib.licenses.mit;
+          mainProgram = "blood";
+        };
+      };
       rerunArchive = pkgs.fetchurl {
         name = "rerun-cli-0.43.2-aarch64-apple-darwin";
         url = "https://github.com/rerun-io/rerun/releases/download/0.43.2/rerun-cli-0.43.2-aarch64-apple-darwin";
@@ -130,7 +161,7 @@
       cargoVendor = rustPlatform.importCargoLock {
         lockFile = rustSource + "/Cargo.lock";
         outputHashes = {
-          "rune-0.0.1" = "sha256-TtOGoe6T4nmByFfxWzAl86Zij/Cwfj0dmZFs1GpFS5Q=";
+          "rune-0.0.1" = "sha256-Xab0LSaWAZ4D5qOzCEQS8pCT3pBWzPNAzIHodwH5Qn0=";
         };
       };
       runeVendor =
@@ -257,6 +288,15 @@
             nu --no-config-file ${source}/tools/rune-pin-check.nu
             touch $out
           '';
+      bloodPinCheck =
+        pkgs.runCommand "prophesee-blood-pin-check"
+          {
+            nativeBuildInputs = [ pkgs.nushell ];
+          }
+          ''
+            nu --no-config-file ${source}/tools/blood-pin-check.nu
+            touch $out
+          '';
       runeSmokeCheck =
         pkgs.runCommand "prophesee-rune-smoke-check"
           {
@@ -331,6 +371,7 @@
           pkgs.nushell
           pkgs.nixfmt
           rerunApplication
+          blood
         ];
       };
       packages.${system} = {
@@ -341,6 +382,7 @@
         application-control = delivery.applicationControl;
         appkit-bridge = appkitBridge;
         rerun-viewer = rerunApplication;
+        blood = blood;
       };
       apps.${system} = {
         default = {
@@ -360,6 +402,7 @@
         appkit-bridge = appkitBridge;
         rune-pin = runePinCheck;
         rune-smoke = runeSmokeCheck;
+        blood-pin = bloodPinCheck;
       };
     };
 }

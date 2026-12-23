@@ -100,6 +100,18 @@ error-guardrails:
 rune-pin-check:
     nu --no-config-file tools/rune-pin-check.nu
 
+blood-pin-check:
+    nu --no-config-file tools/blood-pin-check.nu
+
+blood-check: blood-pin-check
+    cd blood; nix run 'path:{{justfile_directory()}}#blood' -- check
+
+blood-test: blood-pin-check
+    cd blood; nix run 'path:{{justfile_directory()}}#blood' -- test
+
+blood-build: blood-pin-check
+    cd blood; nix run 'path:{{justfile_directory()}}#blood' -- build prophesee_capture.main -o ../target/blood-prophesee-capture
+
 rune-headless:
     cargo nextest run -p prophesee-capture --lib --locked --no-fail-fast -E 'test(rune_app::headless) | test(rune_app::entry)'
 
@@ -114,6 +126,12 @@ snapshots:
 
 headless-perf-gate:
     cargo nextest run -p prophesee-capture --locked --test rune_headless_perf_gate --no-capture
+
+rune-event-render-fidelity:
+    cargo nextest run -p prophesee-capture --locked --no-fail-fast --test rune_event_render_fidelity
+
+rune-event-render-bench:
+    with-env { RUNE_EVENT_BENCH_OUT: "target/bench-evidence/event-render.json" } { cargo test --locked --test rune_event_render_bench -- --ignored --nocapture --test-threads=1 }
 
 rune-smoke-headless: rune-pin-check
     cargo run -p migration-smoke --locked --bin rune-smoke -- --snap target/rune-smoke-hello.png --scene on --settle
@@ -135,7 +153,7 @@ rune-lock:
 rune-nix-check:
     nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.rune-pin' 'path:{{justfile_directory()}}#checks.aarch64-darwin.rune-smoke'
 
-check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus (sim-sweep "16") rune-pin-check
+check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus (sim-sweep "16") rune-pin-check blood-pin-check
 
 style-guardrail: swift-appkit-build (rust-test-target "prophesee-capture" "style_guardrail")
 

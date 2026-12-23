@@ -1,0 +1,81 @@
+namespace prophesee_capture
+
+pub const MIN_REM: f32 = 14.0
+pub const MAX_REM: f32 = 16.0
+pub const VIEWPORT_INSET_REM: f32 = 0.75
+pub const RAIL_MIN_WIDTH_REM: f32 = 8.75
+pub const RAIL_DEFAULT_WIDTH_REM: f32 = 17.5
+pub const COLUMN_GUTTER_WIDTH_REM: f32 = 0.625
+pub const COLLAPSED_RAIL_WIDTH_REM: f32 = 1.875
+pub const SHELL_MIN_CENTRE_WIDTH_REM: f32 = 32.0
+pub const MIN_SHELL_VIEWPORT_HEIGHT: f32 = 460.0
+
+@derive(Eq, Copy, Show)
+pub enum ShellMode { Rails, Stacked }
+
+@derive(Eq, Copy, Show)
+pub struct ShellLayoutDecision {
+    pub mode: ShellMode
+    pub rem_size: f32
+    pub left_width_pts: f32
+    pub right_width_pts: f32
+    pub centre_width_pts: f32
+}
+
+pub fn rem_size_for_width(viewport_width: f32) -> f32 {
+    if !std.f32.is_finite(viewport_width) || viewport_width <= 0.0 {
+        return MIN_REM
+    }
+    let scaled: f32 = viewport_width / 75.0
+    if scaled < MIN_REM { MIN_REM } else if scaled > MAX_REM { MAX_REM } else { scaled }
+}
+
+pub fn effective_rail_width_rem(stored_width_rem: f32, collapsed: bool) -> f32 {
+    if collapsed { return COLLAPSED_RAIL_WIDTH_REM }
+    if std.f32.is_finite(stored_width_rem) {
+        if stored_width_rem > RAIL_MIN_WIDTH_REM { stored_width_rem } else { RAIL_MIN_WIDTH_REM }
+    } else {
+        RAIL_DEFAULT_WIDTH_REM
+    }
+}
+
+pub fn resolve_shell_layout(
+    viewport_width: f32,
+    viewport_height: f32,
+    left_width_rem: f32,
+    left_collapsed: bool,
+    right_width_rem: f32,
+    right_collapsed: bool,
+) -> ShellLayoutDecision {
+    let width: f32 = if std.f32.is_finite(viewport_width) && viewport_width > 0.0 { viewport_width } else { 0.0 }
+    let height: f32 = if std.f32.is_finite(viewport_height) && viewport_height > 0.0 { viewport_height } else { 0.0 }
+    let rem: f32 = rem_size_for_width(width)
+    let inset_total: f32 = 2.0 * VIEWPORT_INSET_REM * rem
+    let content_pts: f32 = if width > inset_total { width - inset_total } else { 0.0 }
+    let stacked: ShellLayoutDecision = ShellLayoutDecision {
+        mode: ShellMode.Stacked
+        rem_size: rem
+        left_width_pts: content_pts
+        right_width_pts: content_pts
+        centre_width_pts: content_pts
+    }
+    if height <= MIN_SHELL_VIEWPORT_HEIGHT || width <= 0.0 { return stacked }
+    let left_rem: f32 = effective_rail_width_rem(left_width_rem, left_collapsed)
+    let right_rem: f32 = effective_rail_width_rem(right_width_rem, right_collapsed)
+    let expanded: u64 = (if left_collapsed { 0u64 } else { 1u64 }) + (if right_collapsed { 0u64 } else { 1u64 })
+    let gutter_rem: f32 = expanded.to_f32() * COLUMN_GUTTER_WIDTH_REM
+    let available_rem: f32 = width / rem - 2.0 * VIEWPORT_INSET_REM - gutter_rem
+    let centre_rem: f32 = available_rem - left_rem - right_rem
+    if centre_rem + 0.000001 < SHELL_MIN_CENTRE_WIDTH_REM { return stacked }
+    ShellLayoutDecision {
+        mode: ShellMode.Rails
+        rem_size: rem
+        left_width_pts: left_rem * rem
+        right_width_pts: right_rem * rem
+        centre_width_pts: centre_rem * rem
+    }
+}
+
+pub fn ShellLayoutDecision.docks_rails(d: ShellLayoutDecision) -> bool {
+    d.mode is .Rails
+}

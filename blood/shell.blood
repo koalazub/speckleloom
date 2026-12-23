@@ -1,0 +1,218 @@
+namespace prophesee_capture
+
+priv fn pane_style(mut v: ui.View<Msg>, theme: ui.Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(theme.surface)
+        border_w: 1.0
+        border: .Some(theme.border)
+        radius: 8.0
+        clip_children: true
+        pad: ui.Insets.all(10.0)
+    })
+}
+
+priv fn section_style(mut v: ui.View<Msg>, theme: ui.Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(theme.text)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+}
+
+priv fn body_style(mut v: ui.View<Msg>, theme: ui.Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(theme.muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+}
+
+priv fn value_style(mut v: ui.View<Msg>, theme: ui.Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(theme.text)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+}
+
+priv fn draw_droplet(mut v: ui.View<Msg>, key: str, label: str, state: HardwareState, theme: ui.Theme) {
+    let style = v.style(ui.Style {
+        bg: .Some(theme.bg)
+        border_w: 1.0
+        border: .Some(theme.border)
+        radius: 10.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        color: .Some(theme.muted)
+    })
+    v.text(key, "${label} · ${state.label()}", style)
+}
+
+priv fn draw_toolbar(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    let bar_style = v.style(ui.Style {
+        bg: .Some(theme.bg)
+        border_w: 1.0
+        border: .Some(theme.border)
+        pad: ui.Insets.xy(rem * 0.75, 0.0)
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(theme.text)
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+    })
+    let mode_style = body_style(mut v, theme)
+    v.row("capture-toolbar", ui.Box { w: .Fill, h: .Fixed(rem * 3.25), style: bar_style, gap: rem * 0.6, align: .Center }, |mut v| {
+        v.text("capture-title", "Prophesee Capture", title_style)
+        v.text("capture-mode", "Source: ${s.source_label()} · Recording: ${s.recording_label()}", mode_style)
+        v.space()
+        draw_droplet(mut v, "droplet-camera", "EVK4", s.camera_state, theme)
+        draw_droplet(mut v, "droplet-piezo", "Piezo", s.piezo_state, theme)
+        draw_droplet(mut v, "droplet-wavegen", "Wavegen", s.wavegen_state, theme)
+        draw_droplet(mut v, "droplet-scope", "Scope", s.scope_state, theme)
+        v.button("theme-toggle", if s.theme_light { "Dark theme" } else { "Light theme" }, .ToggleTheme)
+    })
+}
+
+priv fn draw_left_rail(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, width_pts: f32) {
+    let style = pane_style(mut v, theme)
+    v.col("left-rail", ui.Box { w: .Fixed { pt: width_pts }, h: .Fill, style, gap: rem * 0.5 }, |mut v| {
+        v.row("rail-tabs", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.4 }, |mut v| {
+            v.button("rail-tab-source", "Source", .SelectBenchTab(0u64))
+            v.button("rail-tab-setup", "Setup", .SelectBenchTab(1u64))
+            v.button("rail-tab-bench", "Bench", .SelectBenchTab(2u64))
+        })
+        v.text("rail-section-title", s.bench_tab.label(), section_style(mut v, theme))
+        v.text("rail-section-detail", "Instruments reconnect through the typed supervisor bridge.", body_style(mut v, theme))
+        v.row("source-choices", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.4 }, |mut v| {
+            v.button("source-camera", "Camera", .SelectSource(0u64))
+            v.button("source-synthetic", "Synthetic", .SelectSource(1u64))
+            v.button("source-replay", "Replay", .SelectSource(2u64))
+        })
+        v.button("open-recording", "Open Recording", .BridgeRequired)
+        v.button("connect-camera", "Connect Camera", .BridgeRequired)
+    })
+}
+
+priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+    let style = pane_style(mut v, theme)
+    let preview_style = v.style(ui.Style {
+        bg: .Some(theme.bg)
+        border_w: 1.0
+        border: .Some(theme.border)
+        radius: 6.0
+        clip_children: true
+    })
+    v.col("preview-pane", ui.Box { w: .Fill, h: .Fill, style, gap: rem * 0.5 }, |mut v| {
+        v.row("preview-header", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+            v.text("preview-title", "Event preview", section_style(mut v, theme))
+            v.space()
+            v.text("preview-format", "${s.preview_width}×${s.preview_height}", body_style(mut v, theme))
+        })
+        v.stack("preview-viewport", ui.Box { w: .Fill, h: .Fill, style: preview_style }, |mut v| {
+            v.col("preview-empty", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }), align: .Center, justify: .Center, gap: rem * 0.5 }, |mut v| {
+                let headline = if s.preview_sequence == 0u64 { "No preview frame yet" } else { "Preview sequence ${s.preview_sequence}" }
+                v.text("preview-status", headline, section_style(mut v, theme))
+                let detail = if s.preview_sequence == 0u64 {
+                    "Events render only from real acquisition or replay frames."
+                } else {
+                    "Sensor clock ${s.preview_sensor_clock_us} µs · ON ${s.preview_positive} · OFF ${s.preview_negative}"
+                }
+                v.text("preview-detail", detail, body_style(mut v, theme))
+            })
+        })
+        v.row("preview-controls", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.4, align: .Center }, |mut v| {
+            v.button("preview-pause", "Pause preview", .BridgeRequired)
+            v.button("preview-fit", "Fit preview", .BridgeRequired)
+            v.text("preview-caption", "Preview, recording and Rerun remain independent operations.", body_style(mut v, theme))
+        })
+    })
+}
+
+priv fn draw_right_rail(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, width_pts: f32) {
+    let style = pane_style(mut v, theme)
+    v.col("right-rail", ui.Box { w: .Fixed { pt: width_pts }, h: .Fill, style, gap: rem * 0.5 }, |mut v| {
+        v.text("recording-title", "Recording", section_style(mut v, theme))
+        v.text("recording-status", "Phase: ${s.recording_label()}", body_style(mut v, theme))
+        v.text("amplifier-status", s.wavegen_output.amplifier_caption(), value_style(mut v, theme))
+        v.row("recording-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.4 }, |mut v| {
+            v.button("record-start", "Start Recording", .BridgeRequired)
+            v.button("record-stop", "Stop Recording", .BridgeRequired)
+        })
+        v.button("reconnect-all", "Reconnect All", .BridgeRequired)
+        v.text("bench-note", "Stage presets before recording: displays darken, then wavegen output and sync arm only after readback passes.", body_style(mut v, theme))
+    })
+}
+
+priv fn draw_body(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, decision: ShellLayoutDecision) {
+    if decision.docks_rails() {
+        let body_style = v.style(ui.Style {
+            bg: .Some(theme.bg)
+            pad: ui.Insets.all(rem * VIEWPORT_INSET_REM)
+        })
+        v.row("capture-body", ui.Box { w: .Fill, h: .Fill, style: body_style, gap: rem * COLUMN_GUTTER_WIDTH_REM }, |mut v| {
+            draw_left_rail(mut v, s, theme, rem, decision.left_width_pts)
+            draw_preview(mut v, s, theme, rem)
+            draw_right_rail(mut v, s, theme, rem, decision.right_width_pts)
+        })
+    } else {
+        let body_style = v.style(ui.Style {
+            bg: .Some(theme.bg)
+            pad: ui.Insets.all(rem * VIEWPORT_INSET_REM)
+        })
+        v.scroll("capture-body", ui.Box { w: .Fill, h: .Fill, style: body_style, gap: rem * COLUMN_GUTTER_WIDTH_REM }, |mut v| {
+            draw_left_rail(mut v, s, theme, rem, decision.left_width_pts)
+            draw_preview(mut v, s, theme, rem)
+            draw_right_rail(mut v, s, theme, rem, decision.right_width_pts)
+        })
+    }
+}
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let width: f32 = v.width()
+    let height: f32 = v.height()
+    let rem: f32 = rem_size_for_width(width)
+    let decision: ShellLayoutDecision = resolve_shell_layout(width, height, RAIL_DEFAULT_WIDTH_REM, false, RAIL_DEFAULT_WIDTH_REM, false)
+    let theme: ui.Theme = if s.theme_light { ui.Theme.light() } else { ui.Theme.dark() }
+    let root_style = v.style(ui.Style { bg: .Some(theme.bg) })
+    v.stack("capture-root", ui.Box { w: .Fill, h: .Fill, style: root_style }, |mut v| {
+        v.col("capture-shell", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }) }, |mut v| {
+            v.key(.Char { ch: 116u32 }, ui.Mods { cmd: true }, .ToggleTheme)
+            draw_toolbar(mut v, s, theme, rem)
+            draw_body(mut v, s, theme, rem, decision)
+        })
+        if s.show_notice {
+            v.col("notice-layer", ui.Box {
+                w: .Fill
+                h: .Fill
+                style: v.style(ui.Style { overlay: true, blocks_input: false })
+                justify: .End
+                align: .End
+                pad: ui.Insets.all(rem * VIEWPORT_INSET_REM)
+            }, |mut v| {
+                let notice_style = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(theme.surface)
+                    border_w: 1.0
+                    border: .Some(theme.border)
+                    radius: 10.0
+                    pad: ui.Insets.xy(rem * 0.75, rem * 0.5)
+                })
+                let notice_text_style = v.style(ui.Style {
+                    overlay: true
+                    color: .Some(theme.text)
+                    font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                })
+                v.row("notice-card", ui.Box { w: .Hug, h: .Hug, style: notice_style, gap: rem * 0.5, align: .Center }, |mut v| {
+                    v.text("notice-text", s.notice, notice_text_style)
+                    v.button("notice-dismiss", "Dismiss", .DismissNotification)
+                })
+            })
+        }
+    })
+}
+
+pub fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.on(move msg)
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.run("Prophesee Capture", 1100.0, 800.0, AppState {}, draw, on) }
+}

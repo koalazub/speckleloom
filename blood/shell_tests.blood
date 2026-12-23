@@ -1,0 +1,94 @@
+namespace prophesee_capture
+
+test "rem and shell layout preserve the Rune responsive contract" {
+    assert rem_size_for_width(640.0) == 14.0
+    assert rem_size_for_width(1050.0) == 14.0
+    assert rem_size_for_width(1125.0) == 15.0
+    assert rem_size_for_width(1200.0) == 16.0
+    assert rem_size_for_width(2560.0) == 16.0
+
+    for pair in [(640.0f32, 480.0f32), (740.0f32, 900.0f32), (900.0f32, 700.0f32)] {
+        let (w, h) = pair
+        let d = resolve_shell_layout(w, h, RAIL_DEFAULT_WIDTH_REM, false, RAIL_DEFAULT_WIDTH_REM, false)
+        assert d.mode is .Stacked
+    }
+    for pair in [(1100.0f32, 480.0f32), (1100.0f32, 800.0f32), (1440.0f32, 900.0f32)] {
+        let (w, h) = pair
+        let d = resolve_shell_layout(w, h, RAIL_DEFAULT_WIDTH_REM, false, RAIL_DEFAULT_WIDTH_REM, false)
+        assert d.mode is .Rails
+        assert d.centre_width_pts + 0.001 >= SHELL_MIN_CENTRE_WIDTH_REM * d.rem_size
+    }
+    let collapsed = resolve_shell_layout(1440.0, 900.0, RAIL_DEFAULT_WIDTH_REM, true, RAIL_DEFAULT_WIDTH_REM, true)
+    assert collapsed.left_width_pts > 0.0 && collapsed.right_width_pts > 0.0
+}
+
+test "theme and hardware labels stay truthful" {
+    assert HardwareState.Unknown.label() == "Unknown"
+    assert HardwareState.Ready.amplifier_caption() == "Wavegen output: ON"
+    assert HardwareState.Unavailable.amplifier_caption() == "Wavegen output: OFF"
+    assert HardwareState.Unknown.amplifier_caption() == "Wavegen output: Unknown"
+    assert BenchTab.Source.label() == "Source"
+    assert BenchTab.Setup.label() == "Setup"
+    assert BenchTab.Bench.label() == "Bench"
+    let s = AppState {}
+    s.recording_phase = RecordingPhase.Recording
+    assert s.recording_label() == "Recording"
+}
+
+test "shell renders rails and stacked layouts with stable pane geometry" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let kind = w.step_with(st, mut sh, text, draw)
+    assert kind is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+    let .Some(left) = w.rect_of(ui.key("capture-root").child("capture-shell").child("capture-body").child("left-rail")) else { assert false; return }
+    let .Some(preview) = w.rect_of(ui.key("capture-root").child("capture-shell").child("capture-body").child("preview-pane")) else { assert false; return }
+    let .Some(right) = w.rect_of(ui.key("capture-root").child("capture-shell").child("capture-body").child("right-rail")) else { assert false; return }
+    assert left.w > 0.0 && preview.w > 0.0 && right.w > 0.0
+    assert left.x < preview.x && preview.x < right.x
+
+    let wc = ui.Scene.open<Msg>(128u64, 900.0, 700.0)
+    let shc = ui.FakeShell {}
+    let textc = ui.OutlineText { advance: 8.5 }
+    let _ = wc.step_with(st, mut shc, textc, draw)
+    let .Some(stacked_left) = wc.rect_of(ui.key("capture-root").child("capture-shell").child("capture-body").child("left-rail")) else { assert false; return }
+    let .Some(stacked_preview) = wc.rect_of(ui.key("capture-root").child("capture-shell").child("capture-body").child("preview-pane")) else { assert false; return }
+    assert stacked_preview.y > stacked_left.y
+    assert stacked_left.w >= 800.0
+}
+
+test "theme, source and bench controls update state without touching hardware" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    w.input_with(mut st, ui.Input.Activate { id: ui.key("capture-root").child("capture-shell").child("capture-toolbar").child("theme-toggle") }, draw, on)
+    assert st.theme_light
+    w.input_with(mut st, ui.Input.Activate { id: ui.key("capture-root").child("capture-shell").child("capture-body").child("left-rail").child("source-choices").child("source-replay") }, draw, on)
+    assert st.selected_source == 2u64
+    assert st.source_label() == "Replay"
+    w.input_with(mut st, ui.Input.Activate { id: ui.key("capture-root").child("capture-shell").child("capture-body").child("left-rail").child("rail-tabs").child("rail-tab-bench") }, draw, on)
+    assert st.bench_tab is .Bench
+    assert st.camera_state is .Unknown
+    assert st.wavegen_output is .Unknown
+}
+
+test "actionable notice overlays without shifting the shell or panes" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let shell_before = w.rect_of(ui.key("capture-root").child("capture-shell"))
+    let preview_before = w.rect_of(ui.key("capture-root").child("capture-shell").child("capture-body").child("preview-pane"))
+    w.input_with(mut st, ui.Input.Activate { id: ui.key("capture-root").child("capture-shell").child("capture-body").child("left-rail").child("connect-camera") }, draw, on)
+    assert st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    let shell_after = w.rect_of(ui.key("capture-root").child("capture-shell"))
+    let preview_after = w.rect_of(ui.key("capture-root").child("capture-shell").child("capture-body").child("preview-pane"))
+    assert shell_before == shell_after
+    assert preview_before == preview_after
+    assert w.rect_of(ui.key("capture-root").child("notice-layer").child("notice-card")) is .Some(_)
+}
