@@ -31,7 +31,7 @@ Prophesee Capture is built on open-source software. This file records the primar
 
 | Component | Version | License | Repository |
 | --- | --- | --- | --- |
-| Rune | 0.0.1, revision 8d5f85715696d29f424ffc80a0d0c5f89957e0d0 | MIT | https://github.com/anomalyco/rune |
+| Rune | 0.0.1, revision 080b6271e3f0d3e15b2d7c0a718265217a6a8084 | MIT | https://github.com/anomalyco/rune |
 | Rune forks (winit, wgpu, naga, accesskit) | pinned with Rune | MIT OR Apache-2.0 | https://github.com/anomalyco/rune |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
 | metal | 0.33.0 | MIT OR Apache-2.0 | https://github.com/gfx-rs/metal-rs |

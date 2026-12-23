@@ -113,7 +113,6 @@ rules:
     src/process_supervisor/lifecycle.rs: ["4e5239b76d69a0698", "7642a2981dfc882c1", "ad5d0f479839d7069", "fe92cb32a185ed585"]
     src/process_supervisor/recording_preparation.rs: ["538d427fc777b18be", "9b2b83e4e151e0ed8", "bd9d619dbc5dfed82", "c5d6fd6708d6a106e", "dd984689594727f4a"]
     src/process_supervisor/snapshot.rs: ["4a822039cfa42f4d6"]
-    src/settings/store.rs: ["2f947acb1f0321309", "46af1e8ad8e951ed0", "46af1e8ad8e951ed0", "c5f8f92b030825bdd", "c5f8f92b030825bdd", "d89f5c957dd8037a2", "e4032e240cda0358e", "e4032e240cda0358e", "e4032e240cda0358e", "f5b71b86d49dd4ed9"]
     src/unix_lifecycle.rs: ["4f16cec4267079df1", "7421fa22e6aad2531", "8c8dec81e131c8b03", "93e6bdeb641b33c06", "f6e2bde4cada568b7"]
   lossy-map-err: {}
   ignored-result-let:

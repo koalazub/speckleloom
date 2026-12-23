@@ -324,7 +324,7 @@ if not ($lock_path | path exists) {
             } else {
                 $problems = ($problems | append $"Cargo.lock: ($name) resolves from non-Rune git source ($url)")
             }
-        } else if $rune_crate {
+        } else if $rune_crate and ($source | is-not-empty) {
             $problems = ($problems | append $"Cargo.lock: ($name) resolves from ($source), not the pinned Rune git source")
         }
     }

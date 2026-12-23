@@ -26,91 +26,118 @@ pub struct ReplayRequestState {
 }
 
 #[derive(Default)]
+struct ReplaySubsystemState {
+    events: VecDeque<ReplayAnalysisEvent>,
+    request: ReplayRequestState,
+}
+
+#[derive(Default)]
 pub struct ReplaySubsystem {
-    events: Mutex<VecDeque<ReplayAnalysisEvent>>,
-    request: Mutex<ReplayRequestState>,
+    state: Mutex<ReplaySubsystemState>,
 }
 
 impl ReplaySubsystem {
-    fn lock_events(&self) -> MutexGuard<'_, VecDeque<ReplayAnalysisEvent>> {
-        match self.events.lock() {
+    fn lock_state(&self) -> MutexGuard<'_, ReplaySubsystemState> {
+        match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
-                eprintln!("replay analysis event queue lock was poisoned: {poisoned}");
-                poisoned.into_inner()
-            }
-        }
-    }
-
-    fn lock_request(&self) -> MutexGuard<'_, ReplayRequestState> {
-        match self.request.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                eprintln!("replay analysis request state lock was poisoned: {poisoned}");
+                eprintln!("replay analysis state lock was poisoned: {poisoned}");
                 poisoned.into_inner()
             }
         }
     }
 
     pub fn reset(&self) {
-        self.lock_events().clear();
-        *self.lock_request() = ReplayRequestState::default();
+        let mut state = self.lock_state();
+        state.events.clear();
+        state.request = ReplayRequestState::default();
     }
 
-    pub fn queue_event(&self, event: ReplayAnalysisEvent) {
-        let mut queue = self.lock_events();
+    fn push_event(state: &mut ReplaySubsystemState, event: ReplayAnalysisEvent) {
         match &event {
             ReplayAnalysisEvent::Progress(progress) => {
-                if let Some(index) = queue.iter().position(|existing| {
+                if let Some(index) = state.events.iter().position(|existing| {
                     matches!(existing, ReplayAnalysisEvent::Progress(previous)
                         if previous.generation == progress.generation
                             && previous.request_id == progress.request_id)
                 }) {
-                    queue.remove(index);
+                    state.events.remove(index);
                 }
             }
             ReplayAnalysisEvent::Result(result) => {
-                if let Some(index) = queue.iter().position(|existing| {
+                if let Some(index) = state.events.iter().position(|existing| {
                     matches!(existing, ReplayAnalysisEvent::Result(previous)
                         if previous.generation == result.generation
                             && previous.request_id == result.request_id)
                 }) {
-                    queue.remove(index);
+                    state.events.remove(index);
                 }
             }
         }
-        if queue.len() >= 64 {
-            if let Some(index) = queue
+        if state.events.len() >= 64 {
+            if let Some(index) = state
+                .events
                 .iter()
                 .position(|existing| matches!(existing, ReplayAnalysisEvent::Progress(_)))
             {
-                queue.remove(index);
+                state.events.remove(index);
             } else {
-                queue.pop_front();
+                state.events.pop_front();
             }
         }
-        queue.push_back(event);
+        state.events.push_back(event);
+    }
+
+    pub fn queue_event(&self, event: ReplayAnalysisEvent) {
+        let mut state = self.lock_state();
+        Self::push_event(&mut state, event);
+    }
+
+    pub fn fail_pending_request(&self, reason: &str) -> bool {
+        let mut state = self.lock_state();
+        let ReplayRequestPhase::Awaiting {
+            generation,
+            request_id,
+            ..
+        } = state.request.pending
+        else {
+            return false;
+        };
+        state.request.pending = ReplayRequestPhase::Idle;
+        let result_queued = state.events.iter().any(|event| {
+            matches!(
+                event,
+                ReplayAnalysisEvent::Result(result)
+                    if result.generation.0 == generation
+                        && result.request_id.0 == request_id
+            )
+        });
+        if result_queued {
+            return false;
+        }
+        let result = ReplayAnalysisResult {
+            generation: crate::replay_analysis::ReplaySessionGeneration(generation),
+            request_id: crate::replay_analysis::ReplayRequestId(request_id),
+            outcome: crate::replay_analysis::ReplayAnalysisOutcome::Rejected(reason.to_owned()),
+        };
+        Self::push_event(&mut state, ReplayAnalysisEvent::Result(Box::new(result)));
+        true
     }
 
     pub fn take_events(&self) -> Vec<ReplayAnalysisEvent> {
-        let events = {
-            let mut queue = self.lock_events();
-            queue.drain(..).collect::<Vec<_>>()
-        };
-        {
-            let mut state = self.lock_request();
-            for event in &events {
-                if let ReplayAnalysisEvent::Result(result) = event
-                    && let ReplayRequestPhase::Awaiting {
-                        generation,
-                        request_id,
-                        ..
-                    } = state.pending
-                    && generation == result.generation.0
-                    && request_id == result.request_id.0
-                {
-                    state.pending = ReplayRequestPhase::Idle;
-                }
+        let mut state = self.lock_state();
+        let events = state.events.drain(..).collect::<Vec<_>>();
+        for event in &events {
+            if let ReplayAnalysisEvent::Result(result) = event
+                && let ReplayRequestPhase::Awaiting {
+                    generation,
+                    request_id,
+                    ..
+                } = state.request.pending
+                && generation == result.generation.0
+                && request_id == result.request_id.0
+            {
+                state.request.pending = ReplayRequestPhase::Idle;
             }
         }
         events
@@ -143,22 +170,22 @@ impl Supervisor {
             _ => ReplayRequestKind::Analysis,
         };
         let bytes = crate::replay_analysis_wire::encode_request(&request)?;
-        let mut request_state = match self.replay.request.lock() {
+        let mut state = match self.replay.state.lock() {
             Ok(guard) => guard,
             Err(error) => {
                 return Err(format!("replay request state is unavailable: {error}"));
             }
         };
-        if request_state.generation != request.generation.0 {
-            *request_state = ReplayRequestState {
+        if state.request.generation != request.generation.0 {
+            state.request = ReplayRequestState {
                 generation: request.generation.0,
                 ..ReplayRequestState::default()
             };
         }
-        if request_state.pending != ReplayRequestPhase::Idle {
+        if state.request.pending != ReplayRequestPhase::Idle {
             return Err("a replay-analysis request is already awaiting acknowledgement".into());
         }
-        if request.request_id.0 == 0 || request.request_id.0 <= request_state.last_request_id {
+        if request.request_id.0 == 0 || request.request_id.0 <= state.request.last_request_id {
             return Err("replay-analysis request ID is stale or non-monotonic".into());
         }
         let sender = match self.control.lock() {
@@ -179,12 +206,13 @@ impl Supervisor {
                 mpsc::TrySendError::Full(_) => "replay-analysis control queue is full".to_owned(),
                 mpsc::TrySendError::Disconnected(_) => "capture control is disconnected".to_owned(),
             })?;
-        request_state.last_request_id = request.request_id.0;
-        request_state.pending = ReplayRequestPhase::Awaiting {
+        state.request.last_request_id = request.request_id.0;
+        state.request.pending = ReplayRequestPhase::Awaiting {
             generation: request.generation.0,
             request_id: request.request_id.0,
             kind,
         };
+        drop(state);
         self.signal_worker(WakeReason::Control);
         Ok(())
     }
@@ -196,7 +224,7 @@ impl Supervisor {
         {
             return Err("clip export cancellation requires an active replay source".into());
         }
-        let request_state = match self.replay.request.lock() {
+        let state = match self.replay.state.lock() {
             Ok(guard) => guard,
             Err(error) => {
                 return Err(format!("replay request state is unavailable: {error}"));
@@ -207,7 +235,7 @@ impl Supervisor {
             request_id: request.export_request_id.0,
             kind: ReplayRequestKind::Export,
         };
-        if request_state.pending != awaiting_export {
+        if state.request.pending != awaiting_export {
             return Err("clip export cancellation request is stale".into());
         }
         let bytes = crate::replay_analysis_wire::encode_cancel(&request)?;
@@ -231,6 +259,7 @@ impl Supervisor {
                 }
                 mpsc::TrySendError::Disconnected(_) => "capture control is disconnected".to_owned(),
             })?;
+        drop(state);
         self.signal_worker(WakeReason::Control);
         Ok(())
     }

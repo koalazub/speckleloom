@@ -965,6 +965,49 @@ fn replay_analysis_launch(input: &Path) -> Launch {
     }
 }
 
+fn replay_analysis_ready_message(generation: u64, source_path: &str) -> Vec<u8> {
+    use capture_protocol::wire;
+    let mut builder = flatbuffers::FlatBufferBuilder::new();
+    let source = builder.create_string(source_path);
+    let timeline = wire::ReplayTimelineDescriptor::create(
+        &mut builder,
+        &wire::ReplayTimelineDescriptorArgs {
+            source_path: Some(source),
+            start_us: 0,
+            end_us_inclusive: 1_000,
+            cursor_us: 0,
+            width: 32,
+            height: 24,
+            rate: 1.0,
+            ..Default::default()
+        },
+    );
+    let snapshot = wire::ReplayAnalysisSnapshot::create(
+        &mut builder,
+        &wire::ReplayAnalysisSnapshotArgs {
+            timeline: Some(timeline),
+            ..Default::default()
+        },
+    );
+    let ready = wire::ReplayAnalysisReady::create(
+        &mut builder,
+        &wire::ReplayAnalysisReadyArgs {
+            generation,
+            snapshot: Some(snapshot),
+        },
+    );
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: 1,
+            payload_type: wire::Payload::ReplayAnalysisReady,
+            payload: Some(ready.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    builder.finished_data().to_vec()
+}
+
 fn wait_for_replay_result(
     supervisor: &Supervisor,
     subscription: &SnapshotSubscription,
@@ -988,6 +1031,10 @@ fn wait_for_replay_result(
             return result;
         }
         let snapshot = supervisor.snapshot();
+        assert!(
+            !matches!(snapshot.phase, Phase::Completed | Phase::Error),
+            "replay acknowledgement {generation}/{request_id} ended without a result: {snapshot:?}"
+        );
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
             !remaining.is_zero(),
@@ -1417,6 +1464,81 @@ fn replay_analysis_relocates_after_rename_and_accepts_playback() {
     );
     assert_eq!(stopped.phase, Phase::Completed, "{}", stopped.message);
     fs::remove_dir_all(directory).expect("process supervisor test operation");
+}
+
+#[test]
+fn replay_child_exit_rejects_pending_analysis_request() {
+    let input = PathBuf::from("/recordings/worker-exit-source.mcap");
+    let ready_bytes = replay_analysis_ready_message(
+        3,
+        input.to_str().expect("process supervisor test operation"),
+    );
+    let supervisor = Supervisor::new();
+    let subscription = supervisor.subscribe();
+    supervisor
+        .start_source(
+            fixture_launch(&ready_bytes, b"", 0, true, false, false, false),
+            Some(capture_protocol::Source::Replay),
+        )
+        .expect("process supervisor test operation");
+    let ready_snapshot = wait_for_event(
+        &supervisor,
+        &subscription,
+        Instant::now() + Duration::from_secs(8),
+        |snapshot| snapshot.phase == Phase::Running && snapshot.replay_analysis_ready.is_some(),
+        "supervisor fixture did not publish replay analysis readiness",
+    );
+    let ready = ready_snapshot
+        .replay_analysis_ready
+        .expect("validated replay readiness was observed");
+    assert_eq!(ready.generation.0, 3);
+    supervisor
+        .submit_replay_analysis_request(ReplayAnalysisRequest {
+            generation: ready.generation,
+            request_id: crate::replay_analysis::ReplayRequestId(1),
+            input_path: input.clone(),
+            operation: ReplayOperation::SetPlayback { playing: false },
+        })
+        .expect("process supervisor test operation");
+    let result = wait_for_replay_result(
+        &supervisor,
+        &subscription,
+        ready.generation.0,
+        1,
+        Instant::now() + Duration::from_secs(8),
+    );
+    assert_eq!(result.generation, ready.generation);
+    assert_eq!(
+        result.request_id,
+        crate::replay_analysis::ReplayRequestId(1)
+    );
+    let reason = match result.outcome {
+        crate::replay_analysis::ReplayAnalysisOutcome::Rejected(reason) => Some(reason),
+        _ => None,
+    }
+    .expect("replay worker exit must reject the pending request");
+    assert!(!reason.is_empty());
+    let terminal = wait_for_event(
+        &supervisor,
+        &subscription,
+        Instant::now() + Duration::from_secs(8),
+        |snapshot| matches!(snapshot.phase, Phase::Completed | Phase::Error),
+        "replay worker exit did not reach a terminal phase",
+    );
+    assert!(terminal.replay_analysis_ready.is_none());
+    let duplicate_results = supervisor
+        .take_replay_analysis_events()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                ReplayAnalysisEvent::Result(result)
+                    if result.generation == ready.generation
+                        && result.request_id == crate::replay_analysis::ReplayRequestId(1)
+            )
+        })
+        .count();
+    assert_eq!(duplicate_results, 0);
 }
 
 #[test]

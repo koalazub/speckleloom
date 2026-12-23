@@ -275,12 +275,14 @@ impl Supervisor {
         match worker {
             Ok(_) => Ok(()),
             Err(e) => {
+                let message = format!("Could not start supervisor: {e}");
+                self.replay.fail_pending_request(&message);
                 let mut snapshot = self
                     .inner
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 snapshot.phase = Phase::Error;
-                snapshot.message = format!("Could not start supervisor: {e}");
+                snapshot.message = message;
                 self.notifications.notify();
                 *self
                     .control

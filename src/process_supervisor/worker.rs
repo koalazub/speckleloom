@@ -620,6 +620,7 @@ fn fail_unstarted_capture(
     child: &mut std::process::Child,
     inner: &Arc<SnapshotStore>,
     notifications: &Arc<NotificationRegistry>,
+    replay: &ReplaySubsystem,
     message: String,
 ) {
     let mut cleanup_failures = Vec::new();
@@ -633,6 +634,7 @@ fn fail_unstarted_capture(
         true => message,
         false => format!("{message}; cleanup {}", cleanup_failures.join("; ")),
     };
+    replay.fail_pending_request(&message);
     set(inner, notifications, |snapshot| {
         snapshot.phase = Phase::Error;
         snapshot.message = message;
@@ -664,9 +666,11 @@ pub fn run_worker(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
+            let message = format!("Could not start {}: {error}", launch.program.display());
+            replay.fail_pending_request(&message);
             set(&inner, &notifications, |snapshot| {
                 snapshot.phase = Phase::Error;
-                snapshot.message = format!("Could not start {}: {error}", launch.program.display());
+                snapshot.message = message;
                 snapshot
                     .session_errors
                     .push(SessionDiagnostic::from_terminal(
@@ -687,6 +691,7 @@ pub fn run_worker(
             &mut child,
             &inner,
             &notifications,
+            &replay,
             format!("Could not track capture process: {error}"),
         );
         return;
@@ -696,6 +701,7 @@ pub fn run_worker(
             &mut child,
             &inner,
             &notifications,
+            &replay,
             format!("Could not record capture process exec: {error}"),
         );
         return;
@@ -709,6 +715,7 @@ pub fn run_worker(
                     &mut child,
                     &inner,
                     &notifications,
+                    &replay,
                     format!("Could not configure capture control pipe: {error}"),
                 );
                 return;
@@ -719,6 +726,7 @@ pub fn run_worker(
                 &mut child,
                 &inner,
                 &notifications,
+                &replay,
                 "Capture control pipe was not created".into(),
             );
             return;
@@ -729,6 +737,7 @@ pub fn run_worker(
             &mut child,
             &inner,
             &notifications,
+            &replay,
             "Capture stdout pipe was not created".into(),
         );
         return;
@@ -738,6 +747,7 @@ pub fn run_worker(
             &mut child,
             &inner,
             &notifications,
+            &replay,
             "Capture stderr pipe was not created".into(),
         );
         return;
@@ -892,9 +902,11 @@ pub fn run_worker(
 
     loop {
         let Some(reasons) = latch.wait(None) else {
+            let message = "capture event wait returned without a pending event";
+            replay.fail_pending_request(message);
             set(&inner, &notifications, |snapshot| {
                 snapshot.phase = Phase::Error;
-                snapshot.message = "capture event wait returned without a pending event".into();
+                snapshot.message = message.into();
             });
             break;
         };
@@ -1500,10 +1512,12 @@ pub fn run_worker(
     let final_status = match exit {
         Some(status) => status,
         None => {
+            let message = "capture child exited without an observable status";
+            replay.fail_pending_request(message);
             set(&inner, &notifications, |snapshot| {
                 snapshot.phase = Phase::Error;
                 snapshot.completion_reason = Some(CompletionReason::Failed);
-                snapshot.message = "capture child exited without an observable status".into();
+                snapshot.message = message.into();
             });
             return;
         }
@@ -1564,6 +1578,7 @@ pub fn run_worker(
             };
             let phase_is_error = phase == Phase::Error;
             let completion_reason = completion_reason_for(&phase, operator_stop_requested);
+            replay.fail_pending_request(&message);
             set(&inner, &notifications, |snapshot| {
                 if let Some(request) = snapshot.pending_configuration_request {
                     let configuration_error = format!(
@@ -1594,6 +1609,8 @@ pub fn run_worker(
             });
         }
         Err(error) => {
+            let message = format!("Could not reap child: {error}");
+            replay.fail_pending_request(&message);
             set(&inner, &notifications, |snapshot| {
                 if let Some(request) = snapshot.pending_configuration_request {
                     let configuration_error = format!(
@@ -1608,7 +1625,7 @@ pub fn run_worker(
                 snapshot.phase = Phase::Error;
                 snapshot.completion_reason = Some(CompletionReason::Failed);
                 snapshot.recording_context_locked = false;
-                snapshot.message = format!("Could not reap child: {error}");
+                snapshot.message = message;
                 fail_unconfirmed_recording(snapshot);
                 snapshot.stderr = final_stderr.chars().take(STDERR_LIMIT).collect();
                 if snapshot.session_errors.is_empty() {
