@@ -1,0 +1,727 @@
+namespace prophesee_capture.safety
+
+pub const NOMINAL_AMPLITUDE_MVPP: i64 = 360i64
+pub const NOMINAL_OFFSET_MV: i64 = 180i64
+pub const NOMINAL_FREQUENCY_MILLIHZ: i64 = 500i64
+
+@derive(Copy, Eq)
+pub enum SafetyLimit {
+    Unknown
+    Known { value: i64 }
+}
+
+pub fn SafetyLimit.is_known(limit: SafetyLimit) -> bool {
+    match limit {
+        SafetyLimit.Unknown => false
+        SafetyLimit.Known { .. } => true
+    }
+}
+
+pub fn SafetyLimit.value(limit: SafetyLimit) -> Option<i64> {
+    match limit {
+        SafetyLimit.Unknown => .None
+        SafetyLimit.Known { value } => .Some(value)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SafetyEnvelope {
+    pub amplitude_limit_mvpp: SafetyLimit = SafetyLimit.Unknown
+    pub offset_limit_mv: SafetyLimit = SafetyLimit.Unknown
+    pub frequency_limit_millihz: SafetyLimit = SafetyLimit.Unknown
+}
+
+pub fn SafetyEnvelope.nominal() -> SafetyEnvelope {
+    SafetyEnvelope {
+        amplitude_limit_mvpp: SafetyLimit.Known { value: NOMINAL_AMPLITUDE_MVPP }
+        offset_limit_mv: SafetyLimit.Known { value: NOMINAL_OFFSET_MV }
+        frequency_limit_millihz: SafetyLimit.Known { value: NOMINAL_FREQUENCY_MILLIHZ }
+    }
+}
+
+pub fn SafetyEnvelope.unknown() -> SafetyEnvelope {
+    SafetyEnvelope {
+        amplitude_limit_mvpp: SafetyLimit.Unknown
+        offset_limit_mv: SafetyLimit.Unknown
+        frequency_limit_millihz: SafetyLimit.Unknown
+    }
+}
+
+pub fn SafetyEnvelope.is_known(envelope: SafetyEnvelope) -> bool {
+    envelope.amplitude_limit_mvpp.is_known()
+        && envelope.offset_limit_mv.is_known()
+        && envelope.frequency_limit_millihz.is_known()
+}
+
+@derive(Copy, Eq)
+pub struct WaveformRequest {
+    pub amplitude_mvpp: i64 = 0i64
+    pub offset_mv: i64 = 0i64
+    pub frequency_millihz: i64 = 0i64
+}
+
+@derive(Copy, Eq)
+pub enum OutputLoad {
+    Unknown
+    FiftyOhm
+    HighZ
+}
+
+@derive(Copy, Eq)
+pub enum SwitchTruth {
+    Unknown
+    On
+    Off
+}
+
+@derive(Copy, Eq)
+pub enum VoltageLimitState {
+    Unknown
+    Enabled
+    Disabled
+}
+
+@derive(Copy, Eq)
+pub enum DisarmTrigger {
+    RecordingStop
+    RecordingFailure
+    QuitOrCloseWindow
+    SessionEnd
+    Shutdown
+    SourceSwitch
+    ToggleOff
+    LvdtInterlock
+    ManualDisarm
+}
+
+@derive(Copy, Eq)
+pub enum DisarmFault {
+    LinkUnavailable
+    OutputStillOn
+    SyncStillOn
+    InvalidReadback
+    CommandFailed
+}
+
+@derive(Copy, Eq)
+pub enum DisarmStep {
+    DisableSync
+    DisableOutput
+    ConfirmOutputOff
+    ConfirmSyncOff
+}
+
+@derive(Copy, Eq)
+pub enum ArmStep {
+    ProgramLoad50Ohm
+    ProgramVoltageLimitLow
+    ProgramVoltageLimitHigh
+    EnableVoltageLimit
+    ConfirmLoad50Ohm
+    ConfirmVoltageLimitLow
+    ConfirmVoltageLimitHigh
+    ConfirmVoltageLimitEnabled
+    ConfirmOutputOff
+    ConfirmSyncOff
+    ConfirmOutputOn
+    ConfirmSyncOn
+}
+
+@derive(Copy, Eq)
+pub enum LvdtProximity {
+    Unknown
+    Safe
+    Approaching
+    Exceeded
+}
+
+@derive(Copy, Eq)
+pub enum SafetyAlert {
+    None
+    LvdtLimitExceeded
+    DisarmFailed { trigger: DisarmTrigger, cause: DisarmFault }
+    LinkLostWhileEnergized
+    OutputLinkUnavailable
+}
+
+pub fn SafetyAlert.is_urgent(alert: SafetyAlert) -> bool {
+    match alert {
+        SafetyAlert.None => false
+        SafetyAlert.LvdtLimitExceeded
+        | SafetyAlert.DisarmFailed { .. }
+        | SafetyAlert.LinkLostWhileEnergized
+        | SafetyAlert.OutputLinkUnavailable => true
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WavegenOutputState {
+    Unknown
+    ConfirmedOff
+    ConfirmedOn
+    DisarmPending { generation: u64, trigger: DisarmTrigger }
+    Faulted { cause: DisarmFault }
+}
+
+pub fn WavegenOutputState.label(state: WavegenOutputState) -> str {
+    match state {
+        WavegenOutputState.Unknown => "Unknown"
+        WavegenOutputState.ConfirmedOff => "OFF"
+        WavegenOutputState.ConfirmedOn => "ON"
+        WavegenOutputState.DisarmPending { .. } => "Disarm pending"
+        WavegenOutputState.Faulted { .. } => "Fault"
+    }
+}
+
+pub fn WavegenOutputState.amplifier_caption(state: WavegenOutputState) -> str {
+    match state {
+        WavegenOutputState.Unknown => "Wavegen output: Unknown (link unavailable - verify amplifier physically)"
+        WavegenOutputState.ConfirmedOff => "Wavegen output: OFF"
+        WavegenOutputState.ConfirmedOn => "Wavegen output: ON"
+        WavegenOutputState.DisarmPending { .. } => "Wavegen output: Disarm pending"
+        WavegenOutputState.Faulted { .. } => "Wavegen output: Fault (verify amplifier physically)"
+    }
+}
+
+pub fn WavegenOutputState.is_confirmed_off(state: WavegenOutputState) -> bool {
+    match state {
+        WavegenOutputState.ConfirmedOff => true
+        WavegenOutputState.Unknown
+        | WavegenOutputState.ConfirmedOn
+        | WavegenOutputState.DisarmPending { .. }
+        | WavegenOutputState.Faulted { .. } => false
+    }
+}
+
+pub fn WavegenOutputState.is_confirmed_on(state: WavegenOutputState) -> bool {
+    match state {
+        WavegenOutputState.ConfirmedOn => true
+        WavegenOutputState.Unknown
+        | WavegenOutputState.ConfirmedOff
+        | WavegenOutputState.DisarmPending { .. }
+        | WavegenOutputState.Faulted { .. } => false
+    }
+}
+
+pub fn WavegenOutputState.is_disarm_pending(state: WavegenOutputState) -> bool {
+    match state {
+        WavegenOutputState.DisarmPending { .. } => true
+        WavegenOutputState.Unknown
+        | WavegenOutputState.ConfirmedOff
+        | WavegenOutputState.ConfirmedOn
+        | WavegenOutputState.Faulted { .. } => false
+    }
+}
+
+pub fn WavegenOutputState.is_faulted(state: WavegenOutputState) -> bool {
+    match state {
+        WavegenOutputState.Faulted { .. } => true
+        WavegenOutputState.Unknown
+        | WavegenOutputState.ConfirmedOff
+        | WavegenOutputState.ConfirmedOn
+        | WavegenOutputState.DisarmPending { .. } => false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct WavegenHardwareReadback {
+    pub link_available: bool = false
+    pub output: SwitchTruth = SwitchTruth.Unknown
+    pub sync: SwitchTruth = SwitchTruth.Unknown
+    pub load: OutputLoad = OutputLoad.Unknown
+    pub voltage_limit_low_mv: SafetyLimit = SafetyLimit.Unknown
+    pub voltage_limit_high_mv: SafetyLimit = SafetyLimit.Unknown
+    pub voltage_limit_state: VoltageLimitState = VoltageLimitState.Unknown
+    pub amplitude_limit_mvpp: SafetyLimit = SafetyLimit.Unknown
+    pub offset_limit_mv: SafetyLimit = SafetyLimit.Unknown
+    pub frequency_limit_millihz: SafetyLimit = SafetyLimit.Unknown
+}
+
+pub fn WavegenHardwareReadback.unknown() -> WavegenHardwareReadback {
+    WavegenHardwareReadback {
+        link_available: false
+        output: SwitchTruth.Unknown
+        sync: SwitchTruth.Unknown
+        load: OutputLoad.Unknown
+        voltage_limit_low_mv: SafetyLimit.Unknown
+        voltage_limit_high_mv: SafetyLimit.Unknown
+        voltage_limit_state: VoltageLimitState.Unknown
+        amplitude_limit_mvpp: SafetyLimit.Unknown
+        offset_limit_mv: SafetyLimit.Unknown
+        frequency_limit_millihz: SafetyLimit.Unknown
+    }
+}
+
+pub fn WavegenHardwareReadback.has_known_limits(readback: WavegenHardwareReadback) -> bool {
+    readback.amplitude_limit_mvpp.is_known()
+        && readback.offset_limit_mv.is_known()
+        && readback.frequency_limit_millihz.is_known()
+}
+
+@derive(Copy, Eq)
+pub enum SafetyViolation {
+    LinkUnavailable
+    UnknownEnvelope
+    UnknownHardwareLimits
+    InvalidEnvelopeLimit { limit_mv: i64 }
+    InvalidHardwareLimit { limit_mv: i64 }
+    NonPositiveAmplitude { amplitude_mvpp: i64 }
+    AmplitudeExceedsEnvelope { requested_mvpp: i64, limit_mvpp: i64 }
+    AmplitudeExceedsHardware { requested_mvpp: i64, limit_mvpp: i64 }
+    OffsetExceedsEnvelope { offset_mv: i64, limit_mv: i64 }
+    OffsetExceedsHardware { offset_mv: i64, limit_mv: i64 }
+    NonPositiveFrequency { frequency_millihz: i64 }
+    FrequencyExceedsEnvelope { requested_millihz: i64, limit_millihz: i64 }
+    FrequencyExceedsHardware { requested_millihz: i64, limit_millihz: i64 }
+    UnknownOutputLoad
+    OutputLoadNotFiftyOhm { load: OutputLoad }
+    UnknownVoltageLimit
+    UnknownVoltageLimitState
+    VoltageLimitDisabled
+    VoltageLimitBoundsInvalid { low_mv: i64, high_mv: i64 }
+    PeakExceedsVoltageLimitHigh { peak_mv: i64, limit_mv: i64 }
+    PeakExceedsVoltageLimitLow { peak_mv: i64, limit_mv: i64 }
+    WaveformArithmeticOverflow
+    OutputNotConfirmedOff { state: WavegenOutputState }
+    SafetyAlertActive { alert: SafetyAlert }
+}
+
+@derive(Copy, Eq)
+pub struct DisarmPlan {
+    pub trigger: DisarmTrigger
+    pub generation: u64
+}
+
+pub fn DisarmPlan.steps(_plan: DisarmPlan) -> [DisarmStep; 4] {
+    [
+        DisarmStep.DisableSync,
+        DisarmStep.DisableOutput,
+        DisarmStep.ConfirmOutputOff,
+        DisarmStep.ConfirmSyncOff,
+    ]
+}
+
+@derive(Copy, Eq)
+pub struct ArmPlan {
+    pub request: WaveformRequest
+    pub voltage_limit_low_mv: i64
+    pub voltage_limit_high_mv: i64
+}
+
+pub fn ArmPlan.steps(_plan: ArmPlan) -> [ArmStep; 12] {
+    [
+        ArmStep.ProgramLoad50Ohm,
+        ArmStep.ProgramVoltageLimitLow,
+        ArmStep.ProgramVoltageLimitHigh,
+        ArmStep.EnableVoltageLimit,
+        ArmStep.ConfirmLoad50Ohm,
+        ArmStep.ConfirmVoltageLimitLow,
+        ArmStep.ConfirmVoltageLimitHigh,
+        ArmStep.ConfirmVoltageLimitEnabled,
+        ArmStep.ConfirmOutputOff,
+        ArmStep.ConfirmSyncOff,
+        ArmStep.ConfirmOutputOn,
+        ArmStep.ConfirmSyncOn,
+    ]
+}
+
+@derive(Copy, Eq)
+pub struct DisarmReadback {
+    pub link_available: bool = false
+    pub output: SwitchTruth = SwitchTruth.Unknown
+    pub sync: SwitchTruth = SwitchTruth.Unknown
+}
+
+pub fn DisarmReadback.confirmed_off() -> DisarmReadback {
+    DisarmReadback {
+        link_available: true
+        output: SwitchTruth.Off
+        sync: SwitchTruth.Off
+    }
+}
+
+pub fn DisarmReadback.still_on() -> DisarmReadback {
+    DisarmReadback {
+        link_available: true
+        output: SwitchTruth.On
+        sync: SwitchTruth.On
+    }
+}
+
+pub fn DisarmReadback.link_unavailable() -> DisarmReadback {
+    DisarmReadback {
+        link_available: false
+        output: SwitchTruth.Unknown
+        sync: SwitchTruth.Unknown
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DisarmOutcome {
+    ConfirmedOff
+    Faulted { cause: DisarmFault }
+}
+
+@derive(Copy, Eq)
+pub enum SafetyError {
+    StaleDisarmGeneration { expected: u64, received: u64 }
+    InvalidDisarmCompletion { state: WavegenOutputState }
+    InvalidDisarmFailure { state: WavegenOutputState }
+    AlertCannotBeDismissed { state: WavegenOutputState }
+}
+
+@derive(Copy, Eq)
+pub struct SafetyCore {
+    pub output: WavegenOutputState = WavegenOutputState.Unknown
+    pub next_generation: u64 = 0u64
+    pub alert: SafetyAlert = SafetyAlert.None
+    pub envelope: SafetyEnvelope
+    pub hardware: WavegenHardwareReadback
+}
+
+pub fn SafetyCore.new() -> SafetyCore {
+    SafetyCore {
+        output: WavegenOutputState.Unknown
+        next_generation: 0u64
+        alert: SafetyAlert.None
+        envelope: SafetyEnvelope.unknown()
+        hardware: WavegenHardwareReadback.unknown()
+    }
+}
+
+priv fn safety_next_generation(current: u64) -> u64 {
+    if current == std.u64.MAX {
+        1u64
+    } else {
+        current + 1u64
+    }
+}
+
+pub fn SafetyCore.request_disarm(mut core: SafetyCore, trigger: DisarmTrigger) -> DisarmPlan {
+    let generation = safety_next_generation(core.next_generation)
+    core.next_generation = generation
+    core.output = WavegenOutputState.DisarmPending { generation, trigger }
+    if trigger is .LvdtInterlock {
+        core.alert = SafetyAlert.LvdtLimitExceeded
+    }
+    DisarmPlan { trigger, generation }
+}
+
+pub fn SafetyCore.complete_disarm(
+    mut core: SafetyCore,
+    generation: u64,
+    readback: DisarmReadback,
+) -> Result<DisarmOutcome, SafetyError> {
+    let active = match core.output {
+        WavegenOutputState.DisarmPending { generation: current, trigger } => {
+            (current, trigger)
+        }
+        _ => {
+            return .Err(SafetyError.InvalidDisarmCompletion { state: core.output })
+        }
+    }
+    let current = active.0
+    let trigger = active.1
+    if current != generation {
+        return .Err(SafetyError.StaleDisarmGeneration {
+            expected: current
+            received: generation
+        })
+    }
+    if !readback.link_available {
+        return .Ok(core.fault_disarm(trigger, DisarmFault.LinkUnavailable))
+    }
+    if readback.output is .On {
+        return .Ok(core.fault_disarm(trigger, DisarmFault.OutputStillOn))
+    }
+    if readback.sync is .On {
+        return .Ok(core.fault_disarm(trigger, DisarmFault.SyncStillOn))
+    }
+    if readback.output is .Off && readback.sync is .Off {
+        core.output = WavegenOutputState.ConfirmedOff
+        let clear = match core.alert {
+            SafetyAlert.DisarmFailed { .. }
+            | SafetyAlert.LinkLostWhileEnergized
+            | SafetyAlert.OutputLinkUnavailable => true
+            SafetyAlert.None | SafetyAlert.LvdtLimitExceeded => false
+        }
+        if clear {
+            core.alert = SafetyAlert.None
+        }
+        return .Ok(DisarmOutcome.ConfirmedOff)
+    }
+    .Ok(core.fault_disarm(trigger, DisarmFault.InvalidReadback))
+}
+
+priv fn SafetyCore.fault_disarm(
+    mut core: SafetyCore,
+    trigger: DisarmTrigger,
+    cause: DisarmFault,
+) -> DisarmOutcome {
+    core.output = WavegenOutputState.Faulted { cause }
+    core.alert = SafetyAlert.DisarmFailed { trigger, cause }
+    DisarmOutcome.Faulted { cause }
+}
+
+pub fn SafetyCore.fail_disarm(
+    mut core: SafetyCore,
+    generation: u64,
+    cause: DisarmFault,
+) -> Result<(), SafetyError> {
+    match core.output {
+        WavegenOutputState.DisarmPending { generation: current, trigger } => {
+            if current != generation {
+                return .Err(SafetyError.StaleDisarmGeneration {
+                    expected: current
+                    received: generation
+                })
+            }
+            let _ = core.fault_disarm(trigger, cause)
+            .Ok(())
+        }
+        _ => .Err(SafetyError.InvalidDisarmFailure { state: core.output })
+    }
+}
+
+pub fn SafetyCore.mark_link_unavailable(mut core: SafetyCore) -> SafetyAlert {
+    let next_alert = match core.output {
+        WavegenOutputState.ConfirmedOn => {
+            core.output = WavegenOutputState.Faulted { cause: DisarmFault.LinkUnavailable }
+            SafetyAlert.LinkLostWhileEnergized
+        }
+        WavegenOutputState.DisarmPending { trigger, .. } => {
+            let cause = DisarmFault.LinkUnavailable
+            core.output = WavegenOutputState.Faulted { cause }
+            SafetyAlert.DisarmFailed { trigger, cause }
+        }
+        WavegenOutputState.Faulted { .. } => core.alert,
+        WavegenOutputState.ConfirmedOff | WavegenOutputState.Unknown => {
+            core.output = WavegenOutputState.Unknown
+            SafetyAlert.OutputLinkUnavailable
+        }
+    }
+    core.hardware = WavegenHardwareReadback.unknown()
+    core.alert = next_alert
+    next_alert
+}
+
+pub fn SafetyCore.apply_hardware_readback(
+    mut core: SafetyCore,
+    readback: WavegenHardwareReadback,
+) {
+    if !readback.link_available {
+        let _ = core.mark_link_unavailable()
+        return
+    }
+    core.hardware = readback
+    match core.output {
+        WavegenOutputState.DisarmPending { .. } | WavegenOutputState.Faulted { .. } => {}
+        WavegenOutputState.Unknown
+        | WavegenOutputState.ConfirmedOff
+        | WavegenOutputState.ConfirmedOn => {
+            core.output = match readback.output {
+                SwitchTruth.On => WavegenOutputState.ConfirmedOn
+                SwitchTruth.Off => WavegenOutputState.ConfirmedOff
+                SwitchTruth.Unknown => WavegenOutputState.Unknown
+            }
+        }
+    }
+}
+
+pub fn SafetyCore.observe_lvdt(mut core: SafetyCore, proximity: LvdtProximity) -> Option<DisarmPlan> {
+    match proximity {
+        LvdtProximity.Exceeded => {
+            let plan = core.request_disarm(DisarmTrigger.LvdtInterlock)
+            core.alert = SafetyAlert.LvdtLimitExceeded
+            .Some(plan)
+        }
+        LvdtProximity.Unknown | LvdtProximity.Safe | LvdtProximity.Approaching => .None
+    }
+}
+
+pub fn SafetyCore.dismiss_alert(mut core: SafetyCore) -> Result<(), SafetyError> {
+    match core.output {
+        WavegenOutputState.Unknown | WavegenOutputState.ConfirmedOff => {
+            core.alert = SafetyAlert.None
+            .Ok(())
+        }
+        WavegenOutputState.ConfirmedOn
+        | WavegenOutputState.DisarmPending { .. }
+        | WavegenOutputState.Faulted { .. } => {
+            .Err(SafetyError.AlertCannotBeDismissed { state: core.output })
+        }
+    }
+}
+
+pub fn SafetyCore.validate_arm(
+    core: SafetyCore,
+    request: WaveformRequest,
+) -> Result<ArmPlan, SafetyViolation> {
+    if core.alert.is_urgent() {
+        return .Err(SafetyViolation.SafetyAlertActive { alert: core.alert })
+    }
+    if !core.hardware.link_available {
+        return .Err(SafetyViolation.LinkUnavailable)
+    }
+    if !core.output.is_confirmed_off() {
+        return .Err(SafetyViolation.OutputNotConfirmedOff { state: core.output })
+    }
+    validate_arm_request(core.envelope, core.hardware, request)
+}
+
+priv fn safety_checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    try {
+        .Some(a.checked_add(b)?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn safety_checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    try {
+        .Some(a.checked_sub(b)?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn validate_arm_request(
+    envelope: SafetyEnvelope,
+    hardware: WavegenHardwareReadback,
+    request: WaveformRequest,
+) -> Result<ArmPlan, SafetyViolation> {
+    let envelope_amplitude = match envelope.amplitude_limit_mvpp {
+        .Known { value } => value,
+        .Unknown => return .Err(SafetyViolation.UnknownEnvelope)
+    }
+    let envelope_offset = match envelope.offset_limit_mv {
+        .Known { value } => value,
+        .Unknown => return .Err(SafetyViolation.UnknownEnvelope)
+    }
+    let envelope_frequency = match envelope.frequency_limit_millihz {
+        .Known { value } => value,
+        .Unknown => return .Err(SafetyViolation.UnknownEnvelope)
+    }
+    if envelope_amplitude < 0i64 || envelope_offset < 0i64 || envelope_frequency < 0i64 {
+        return .Err(SafetyViolation.InvalidEnvelopeLimit { limit_mv: envelope_amplitude })
+    }
+    let hardware_amplitude = match hardware.amplitude_limit_mvpp {
+        .Known { value } => value,
+        .Unknown => return .Err(SafetyViolation.UnknownHardwareLimits)
+    }
+    let hardware_offset = match hardware.offset_limit_mv {
+        .Known { value } => value,
+        .Unknown => return .Err(SafetyViolation.UnknownHardwareLimits)
+    }
+    let hardware_frequency = match hardware.frequency_limit_millihz {
+        .Known { value } => value,
+        .Unknown => return .Err(SafetyViolation.UnknownHardwareLimits)
+    }
+    if hardware_amplitude < 0i64 || hardware_offset < 0i64 || hardware_frequency < 0i64 {
+        return .Err(SafetyViolation.InvalidHardwareLimit { limit_mv: hardware_amplitude })
+    }
+    if request.amplitude_mvpp <= 0i64 {
+        return .Err(SafetyViolation.NonPositiveAmplitude {
+            amplitude_mvpp: request.amplitude_mvpp
+        })
+    }
+    if request.amplitude_mvpp > envelope_amplitude {
+        return .Err(SafetyViolation.AmplitudeExceedsEnvelope {
+            requested_mvpp: request.amplitude_mvpp
+            limit_mvpp: envelope_amplitude
+        })
+    }
+    if request.amplitude_mvpp > hardware_amplitude {
+        return .Err(SafetyViolation.AmplitudeExceedsHardware {
+            requested_mvpp: request.amplitude_mvpp
+            limit_mvpp: hardware_amplitude
+        })
+    }
+    let envelope_offset_low = 0i64 - envelope_offset
+    if request.offset_mv > envelope_offset || request.offset_mv < envelope_offset_low {
+        return .Err(SafetyViolation.OffsetExceedsEnvelope {
+            offset_mv: request.offset_mv
+            limit_mv: envelope_offset
+        })
+    }
+    let hardware_offset_low = 0i64 - hardware_offset
+    if request.offset_mv > hardware_offset || request.offset_mv < hardware_offset_low {
+        return .Err(SafetyViolation.OffsetExceedsHardware {
+            offset_mv: request.offset_mv
+            limit_mv: hardware_offset
+        })
+    }
+    if request.frequency_millihz <= 0i64 {
+        return .Err(SafetyViolation.NonPositiveFrequency {
+            frequency_millihz: request.frequency_millihz
+        })
+    }
+    if request.frequency_millihz > envelope_frequency {
+        return .Err(SafetyViolation.FrequencyExceedsEnvelope {
+            requested_millihz: request.frequency_millihz
+            limit_millihz: envelope_frequency
+        })
+    }
+    if request.frequency_millihz > hardware_frequency {
+        return .Err(SafetyViolation.FrequencyExceedsHardware {
+            requested_millihz: request.frequency_millihz
+            limit_millihz: hardware_frequency
+        })
+    }
+    match hardware.load {
+        OutputLoad.Unknown => return .Err(SafetyViolation.UnknownOutputLoad),
+        OutputLoad.HighZ => {
+            return .Err(SafetyViolation.OutputLoadNotFiftyOhm { load: hardware.load })
+        }
+        OutputLoad.FiftyOhm => {}
+    }
+    let low_limit = match hardware.voltage_limit_low_mv {
+        .Known { value } => value,
+        .Unknown => return .Err(SafetyViolation.UnknownVoltageLimit)
+    }
+    let high_limit = match hardware.voltage_limit_high_mv {
+        .Known { value } => value,
+        .Unknown => return .Err(SafetyViolation.UnknownVoltageLimit)
+    }
+    match hardware.voltage_limit_state {
+        VoltageLimitState.Unknown => {
+            return .Err(SafetyViolation.UnknownVoltageLimitState)
+        }
+        VoltageLimitState.Disabled => {
+            return .Err(SafetyViolation.VoltageLimitDisabled)
+        }
+        VoltageLimitState.Enabled => {}
+    }
+    if low_limit > high_limit {
+        return .Err(SafetyViolation.VoltageLimitBoundsInvalid {
+            low_mv: low_limit
+            high_mv: high_limit
+        })
+    }
+    let half_up = request.amplitude_mvpp / 2i64 + request.amplitude_mvpp % 2i64
+    let peak_high = match safety_checked_add_i64(request.offset_mv, half_up) {
+        .Some(value) => value,
+        .None => return .Err(SafetyViolation.WaveformArithmeticOverflow)
+    }
+    let peak_low = match safety_checked_sub_i64(request.offset_mv, half_up) {
+        .Some(value) => value,
+        .None => return .Err(SafetyViolation.WaveformArithmeticOverflow)
+    }
+    if peak_high > high_limit {
+        return .Err(SafetyViolation.PeakExceedsVoltageLimitHigh {
+            peak_mv: peak_high
+            limit_mv: high_limit
+        })
+    }
+    if peak_low < low_limit {
+        return .Err(SafetyViolation.PeakExceedsVoltageLimitLow {
+            peak_mv: peak_low
+            limit_mv: low_limit
+        })
+    }
+    .Ok(ArmPlan {
+        request
+        voltage_limit_low_mv: low_limit
+        voltage_limit_high_mv: high_limit
+    })
+}

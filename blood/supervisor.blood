@@ -625,6 +625,13 @@ pub enum RuntimeError {
     InvalidReplayRange
     ReplayTargetOutsideSelection
     PreparationFailed { fault: RecordingFault }
+    StaleDisarmGeneration { expected: u64, received: u64 }
+    InvalidSafetyTransition { state: prophesee_capture.safety.WavegenOutputState }
+    DisarmFault { cause: prophesee_capture.safety.DisarmFault }
+    SourceSwitchBlockedByDisarm { generation: u64 }
+    SourceSwitchBlockedByDisarmPending { generation: u64 }
+    SourceSwitchBlockedBySafetyFault { cause: prophesee_capture.safety.DisarmFault }
+    ExitBlockedBySafety { state: prophesee_capture.safety.WavegenOutputState }
 }
 
 @derive(Copy, Eq)
@@ -637,6 +644,7 @@ pub struct Runtime {
     pub derived_output: DerivedOutputLifecycle
     pub replay: ReplayTransportLifecycle
     pub replay_selection: ReplaySelection
+    pub safety: prophesee_capture.safety.SafetyCore
 }
 
 pub fn Runtime.new() -> Runtime {
@@ -649,6 +657,7 @@ pub fn Runtime.new() -> Runtime {
         derived_output: DerivedOutputLifecycle.Disabled
         replay: ReplayTransportLifecycle.Unloaded
         replay_selection: ReplaySelection.Empty
+        safety: prophesee_capture.safety.SafetyCore.new()
     }
 }
 
@@ -837,6 +846,30 @@ pub fn Runtime.close_source(mut r: Runtime) -> Result<(), RuntimeError> {
             return .Err(RuntimeError.SourceClosingBlockedByReplay)
         }
     }
+    match r.safety.output {
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => {
+            let core = r.safety
+            let plan = core.request_disarm(prophesee_capture.safety.DisarmTrigger.SourceSwitch)
+            r.safety = core
+            return .Err(RuntimeError.SourceSwitchBlockedByDisarm {
+                generation: plan.generation
+            })
+        }
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { generation, .. } => {
+            return .Err(RuntimeError.SourceSwitchBlockedByDisarmPending {
+                generation
+            })
+        }
+        prophesee_capture.safety.WavegenOutputState.Faulted { cause } => {
+            return .Err(RuntimeError.SourceSwitchBlockedBySafetyFault { cause })
+        }
+        prophesee_capture.safety.WavegenOutputState.Unknown
+        | prophesee_capture.safety.WavegenOutputState.ConfirmedOff => {
+            let core = r.safety
+            let _ = core.request_disarm(prophesee_capture.safety.DisarmTrigger.SourceSwitch)
+            r.safety = core
+        }
+    }
     r.acquisition = SourceLifecycle.Closed
     r.preview = PreviewLifecycle.Stopped
     .Ok(())
@@ -920,6 +953,19 @@ pub fn Runtime.fail_source(mut r: Runtime, failure: SourceFault) -> Result<(), R
         RawSpoolLifecycle.Idle
         | RawSpoolLifecycle.Completed { .. }
         | RawSpoolLifecycle.Failed { .. } => {}
+    }
+    match r.safety.output {
+        prophesee_capture.safety.WavegenOutputState.Unknown => {}
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff
+        | prophesee_capture.safety.WavegenOutputState.ConfirmedOn
+        | prophesee_capture.safety.WavegenOutputState.DisarmPending { .. }
+        | prophesee_capture.safety.WavegenOutputState.Faulted { .. } => {
+            let core = r.safety
+            let _ = core.request_disarm(
+                prophesee_capture.safety.DisarmTrigger.RecordingFailure
+            )
+            r.safety = core
+        }
     }
     .Ok(())
 }
@@ -1274,6 +1320,9 @@ pub fn Runtime.stop_recording(mut r: Runtime) -> Result<(), RuntimeError> {
     match r.recording {
         RecordingLifecycle.Recording { declaration, generation } => {
             r.recording = RecordingLifecycle.Flushing { declaration, generation }
+            let core = r.safety
+            let _ = core.request_disarm(prophesee_capture.safety.DisarmTrigger.RecordingStop)
+            r.safety = core
             .Ok(())
         }
         _ => .Err(RuntimeError.InvalidRecordingTransition {
@@ -1393,6 +1442,11 @@ pub fn Runtime.fail_recording(
     match transition {
         .Some(next) => {
             r.recording = next
+            let core = r.safety
+            let _ = core.request_disarm(
+                prophesee_capture.safety.DisarmTrigger.RecordingFailure
+            )
+            r.safety = core
             .Ok(())
         }
         .None => .Err(RuntimeError.InvalidRecordingTransition {
@@ -2070,4 +2124,148 @@ pub fn Runtime.clear_replay_range(mut r: Runtime) -> Result<(), RuntimeError> {
         range: ReplayRangeSelection.None
     }
     .Ok(())
+}
+
+priv fn supervisor_map_safety_error(
+    error: prophesee_capture.safety.SafetyError,
+) -> RuntimeError {
+    match error {
+        prophesee_capture.safety.SafetyError.StaleDisarmGeneration { expected, received } => {
+            RuntimeError.StaleDisarmGeneration { expected, received }
+        }
+        prophesee_capture.safety.SafetyError.InvalidDisarmCompletion { state }
+        | prophesee_capture.safety.SafetyError.InvalidDisarmFailure { state }
+        | prophesee_capture.safety.SafetyError.AlertCannotBeDismissed { state } => {
+            RuntimeError.InvalidSafetyTransition { state }
+        }
+    }
+}
+
+pub fn Runtime.request_disarm(
+    mut r: Runtime,
+    trigger: prophesee_capture.safety.DisarmTrigger,
+) -> prophesee_capture.safety.DisarmPlan {
+    let core = r.safety
+    let plan = core.request_disarm(trigger)
+    r.safety = core
+    plan
+}
+
+pub fn Runtime.disarm_shaker(mut r: Runtime) -> prophesee_capture.safety.DisarmPlan {
+    r.request_disarm(prophesee_capture.safety.DisarmTrigger.ManualDisarm)
+}
+
+pub fn Runtime.toggle_wavegen_off(mut r: Runtime) -> prophesee_capture.safety.DisarmPlan {
+    r.request_disarm(prophesee_capture.safety.DisarmTrigger.ToggleOff)
+}
+
+pub fn Runtime.complete_disarm(
+    mut r: Runtime,
+    generation: u64,
+    readback: prophesee_capture.safety.DisarmReadback,
+) -> Result<prophesee_capture.safety.DisarmOutcome, RuntimeError> {
+    let core = r.safety
+    let outcome = core.complete_disarm(generation, readback)
+    r.safety = core
+    match outcome {
+        .Ok(value) => .Ok(value)
+        .Err(error) => .Err(supervisor_map_safety_error(error))
+    }
+}
+
+pub fn Runtime.fail_disarm(
+    mut r: Runtime,
+    generation: u64,
+    cause: prophesee_capture.safety.DisarmFault,
+) -> Result<(), RuntimeError> {
+    let core = r.safety
+    let outcome = core.fail_disarm(generation, cause)
+    r.safety = core
+    match outcome {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err(supervisor_map_safety_error(error))
+    }
+}
+
+pub fn Runtime.observe_wavegen_readback(
+    mut r: Runtime,
+    readback: prophesee_capture.safety.WavegenHardwareReadback,
+) {
+    let core = r.safety
+    core.apply_hardware_readback(readback)
+    r.safety = core
+}
+
+pub fn Runtime.observe_lvdt(
+    mut r: Runtime,
+    proximity: prophesee_capture.safety.LvdtProximity,
+) -> Option<prophesee_capture.safety.DisarmPlan> {
+    let core = r.safety
+    let plan = core.observe_lvdt(proximity)
+    r.safety = core
+    plan
+}
+
+pub fn Runtime.dismiss_safety_alert(mut r: Runtime) -> Result<(), RuntimeError> {
+    let core = r.safety
+    let outcome = core.dismiss_alert()
+    r.safety = core
+    match outcome {
+        .Ok(()) => .Ok(())
+        .Err(error) => .Err(supervisor_map_safety_error(error))
+    }
+}
+
+pub fn Runtime.validate_wavegen_arm(
+    r: Runtime,
+    request: prophesee_capture.safety.WaveformRequest,
+) -> Result<prophesee_capture.safety.ArmPlan, prophesee_capture.safety.SafetyViolation> {
+    r.safety.validate_arm(request)
+}
+
+pub fn Runtime.request_close(mut r: Runtime) -> prophesee_capture.safety.DisarmPlan {
+    r.request_disarm(prophesee_capture.safety.DisarmTrigger.QuitOrCloseWindow)
+}
+
+pub fn Runtime.request_session_end(mut r: Runtime) -> prophesee_capture.safety.DisarmPlan {
+    r.request_disarm(prophesee_capture.safety.DisarmTrigger.SessionEnd)
+}
+
+pub fn Runtime.request_shutdown(mut r: Runtime) -> prophesee_capture.safety.DisarmPlan {
+    r.request_disarm(prophesee_capture.safety.DisarmTrigger.Shutdown)
+}
+
+pub fn Runtime.request_exit(
+    mut r: Runtime,
+    trigger: prophesee_capture.safety.DisarmTrigger,
+) -> prophesee_capture.safety.DisarmPlan {
+    r.request_disarm(trigger)
+}
+
+pub fn Runtime.exit_allowed(r: Runtime) -> bool {
+    r.safety.output.is_confirmed_off()
+}
+
+pub fn Runtime.exit_block_reason(r: Runtime) -> Option<RuntimeError> {
+    if r.exit_allowed() {
+        .None
+    } else {
+        .Some(RuntimeError.ExitBlockedBySafety { state: r.safety.output })
+    }
+}
+
+pub fn Runtime.complete_exit(
+    mut r: Runtime,
+    generation: u64,
+    readback: prophesee_capture.safety.DisarmReadback,
+) -> Result<(), RuntimeError> {
+    match r.complete_disarm(generation, readback) {
+        .Ok(outcome) => match outcome {
+            prophesee_capture.safety.DisarmOutcome.ConfirmedOff => .Ok(())
+            prophesee_capture.safety.DisarmOutcome.Faulted { cause } => {
+                .Err(RuntimeError.DisarmFault { cause })
+            }
+        }
+        .Err(error) => .Err(error)
+    }
 }

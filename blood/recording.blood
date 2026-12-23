@@ -420,6 +420,36 @@ pub enum RecordingCalibrationStatus {
     OperatorDeclaredCalibrated
 }
 
+@derive(Copy, Eq)
+pub enum RecordingStopSafety {
+    DisarmPending { trigger: prophesee_capture.safety.DisarmTrigger, generation: u64 }
+    ConfirmedOff { generation: u64 }
+    Faulted { generation: u64, cause: prophesee_capture.safety.DisarmFault }
+}
+
+pub fn RecordingStopSafety.from_plan(
+    plan: prophesee_capture.safety.DisarmPlan,
+) -> RecordingStopSafety {
+    RecordingStopSafety.DisarmPending {
+        trigger: plan.trigger
+        generation: plan.generation
+    }
+}
+
+pub fn RecordingStopSafety.from_outcome(
+    generation: u64,
+    outcome: prophesee_capture.safety.DisarmOutcome,
+) -> RecordingStopSafety {
+    match outcome {
+        prophesee_capture.safety.DisarmOutcome.ConfirmedOff => {
+            RecordingStopSafety.ConfirmedOff { generation }
+        }
+        prophesee_capture.safety.DisarmOutcome.Faulted { cause } => {
+            RecordingStopSafety.Faulted { generation, cause }
+        }
+    }
+}
+
 pub enum RecordingContextText {
     Unknown
     NotApplicable

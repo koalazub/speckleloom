@@ -1254,6 +1254,15 @@ pub struct InstrumentState {
     pub presence: HardwarePresence = HardwarePresence.Unknown
     pub connection: DeviceHealth = DeviceHealth.Unknown
     pub output: SwitchState = SwitchState.Unknown
+    pub sync_on: SwitchState = SwitchState.Unknown
+    pub safety_output: prophesee_capture.safety.WavegenOutputState = prophesee_capture.safety.WavegenOutputState.Unknown
+    pub load: prophesee_capture.safety.OutputLoad = prophesee_capture.safety.OutputLoad.Unknown
+    pub voltage_limit_low_mv: MeasurementMv = MeasurementMv.Unknown
+    pub voltage_limit_high_mv: MeasurementMv = MeasurementMv.Unknown
+    pub voltage_limit_state: prophesee_capture.safety.VoltageLimitState = prophesee_capture.safety.VoltageLimitState.Unknown
+    pub amplitude_limit_mvpp: prophesee_capture.safety.SafetyLimit = prophesee_capture.safety.SafetyLimit.Unknown
+    pub offset_limit_mv: prophesee_capture.safety.SafetyLimit = prophesee_capture.safety.SafetyLimit.Unknown
+    pub frequency_limit_millihz: prophesee_capture.safety.SafetyLimit = prophesee_capture.safety.SafetyLimit.Unknown
     pub voltage_amplitude_mv: MeasurementMv = MeasurementMv.Unknown
     pub frequency_hz: MeasurementHz = MeasurementHz.Unknown
 }
@@ -1262,10 +1271,218 @@ pub fn InstrumentState.confirm_wavegen_output(
     mut s: InstrumentState,
     readback: WavegenReadback,
 ) {
-    s.output = match readback {
+    let link_ready = match s.connection {
+        DeviceHealth.Ready => true
+        DeviceHealth.Unknown
+        | DeviceHealth.Discovering
+        | DeviceHealth.Unavailable
+        | DeviceHealth.RetryableFault
+        | DeviceHealth.Fault => false
+    }
+    if !link_ready {
+        s.output = SwitchState.Unknown
+        s.safety_output = prophesee_capture.safety.WavegenOutputState.Unknown
+        return
+    }
+    match readback {
+        WavegenReadback.ConfirmedOn => {
+            s.output = SwitchState.On
+            s.safety_output = prophesee_capture.safety.WavegenOutputState.ConfirmedOn
+        }
+        WavegenReadback.ConfirmedOff => {
+            s.output = SwitchState.Off
+            s.safety_output = prophesee_capture.safety.WavegenOutputState.ConfirmedOff
+        }
+        WavegenReadback.Unknown => {
+            s.output = SwitchState.Unknown
+            s.safety_output = prophesee_capture.safety.WavegenOutputState.Unknown
+        }
+        WavegenReadback.Fault => {
+            s.output = SwitchState.Unknown
+            s.safety_output = prophesee_capture.safety.WavegenOutputState.Faulted {
+                cause: prophesee_capture.safety.DisarmFault.CommandFailed
+            }
+        }
+    }
+}
+
+pub fn InstrumentState.confirm_wavegen_sync(
+    mut s: InstrumentState,
+    readback: WavegenReadback,
+) {
+    let link_ready = match s.connection {
+        DeviceHealth.Ready => true
+        DeviceHealth.Unknown
+        | DeviceHealth.Discovering
+        | DeviceHealth.Unavailable
+        | DeviceHealth.RetryableFault
+        | DeviceHealth.Fault => false
+    }
+    if !link_ready {
+        s.sync_on = SwitchState.Unknown
+        return
+    }
+    s.sync_on = match readback {
         WavegenReadback.ConfirmedOn => SwitchState.On
         WavegenReadback.ConfirmedOff => SwitchState.Off
         WavegenReadback.Unknown | WavegenReadback.Fault => SwitchState.Unknown
+    }
+}
+
+pub fn InstrumentState.mark_wavegen_link_unavailable(mut s: InstrumentState) {
+    let next_safety = match s.safety_output {
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn
+        | prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => {
+            prophesee_capture.safety.WavegenOutputState.Faulted {
+                cause: prophesee_capture.safety.DisarmFault.LinkUnavailable
+            }
+        }
+        prophesee_capture.safety.WavegenOutputState.Faulted { .. } => s.safety_output,
+        prophesee_capture.safety.WavegenOutputState.Unknown
+        | prophesee_capture.safety.WavegenOutputState.ConfirmedOff => {
+            prophesee_capture.safety.WavegenOutputState.Unknown
+        }
+    }
+    s.connection = DeviceHealth.Fault
+    s.output = SwitchState.Unknown
+    s.sync_on = SwitchState.Unknown
+    s.safety_output = next_safety
+    s.load = prophesee_capture.safety.OutputLoad.Unknown
+    s.voltage_limit_low_mv = MeasurementMv.Unknown
+    s.voltage_limit_high_mv = MeasurementMv.Unknown
+    s.voltage_limit_state = prophesee_capture.safety.VoltageLimitState.Unknown
+    s.amplitude_limit_mvpp = prophesee_capture.safety.SafetyLimit.Unknown
+    s.offset_limit_mv = prophesee_capture.safety.SafetyLimit.Unknown
+    s.frequency_limit_millihz = prophesee_capture.safety.SafetyLimit.Unknown
+    s.voltage_amplitude_mv = MeasurementMv.Unknown
+    s.frequency_hz = MeasurementHz.Unknown
+}
+
+pub fn InstrumentState.record_wavegen_load(
+    mut s: InstrumentState,
+    load: prophesee_capture.safety.OutputLoad,
+) {
+    s.load = load
+}
+
+pub fn InstrumentState.record_voltage_limit_low(mut s: InstrumentState, millivolts: i64) {
+    s.voltage_limit_low_mv = MeasurementMv.Measured { millivolts }
+}
+
+pub fn InstrumentState.record_voltage_limit_high(mut s: InstrumentState, millivolts: i64) {
+    s.voltage_limit_high_mv = MeasurementMv.Measured { millivolts }
+}
+
+pub fn InstrumentState.record_voltage_limit_state(
+    mut s: InstrumentState,
+    state: prophesee_capture.safety.VoltageLimitState,
+) {
+    s.voltage_limit_state = state
+}
+
+pub fn InstrumentState.record_wavegen_envelope(
+    mut s: InstrumentState,
+    envelope: prophesee_capture.safety.SafetyEnvelope,
+) {
+    s.amplitude_limit_mvpp = envelope.amplitude_limit_mvpp
+    s.offset_limit_mv = envelope.offset_limit_mv
+    s.frequency_limit_millihz = envelope.frequency_limit_millihz
+}
+
+pub fn InstrumentState.wavegen_safety_readback(
+    s: InstrumentState,
+) -> prophesee_capture.safety.WavegenHardwareReadback {
+    let link_available = match s.connection {
+        DeviceHealth.Ready => true
+        DeviceHealth.Unknown
+        | DeviceHealth.Discovering
+        | DeviceHealth.Unavailable
+        | DeviceHealth.RetryableFault
+        | DeviceHealth.Fault => false
+    }
+    let output = match s.safety_output {
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => {
+            prophesee_capture.safety.SwitchTruth.On
+        }
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => {
+            prophesee_capture.safety.SwitchTruth.Off
+        }
+        prophesee_capture.safety.WavegenOutputState.Unknown
+        | prophesee_capture.safety.WavegenOutputState.DisarmPending { .. }
+        | prophesee_capture.safety.WavegenOutputState.Faulted { .. } => {
+            prophesee_capture.safety.SwitchTruth.Unknown
+        }
+    }
+    let sync = hardware_switch_truth(s.sync_on)
+    prophesee_capture.safety.WavegenHardwareReadback {
+        link_available
+        output
+        sync
+        load: s.load
+        voltage_limit_low_mv: hardware_measurement_limit(s.voltage_limit_low_mv)
+        voltage_limit_high_mv: hardware_measurement_limit(s.voltage_limit_high_mv)
+        voltage_limit_state: s.voltage_limit_state
+        amplitude_limit_mvpp: s.amplitude_limit_mvpp
+        offset_limit_mv: s.offset_limit_mv
+        frequency_limit_millihz: s.frequency_limit_millihz
+    }
+}
+
+pub fn InstrumentState.validate_wavegen_arm(
+    s: InstrumentState,
+    envelope: prophesee_capture.safety.SafetyEnvelope,
+    request: prophesee_capture.safety.WaveformRequest,
+) -> Result<prophesee_capture.safety.ArmPlan, prophesee_capture.safety.SafetyViolation> {
+    let core = prophesee_capture.safety.SafetyCore.new()
+    core.output = s.safety_output
+    core.envelope = envelope
+    core.hardware = s.wavegen_safety_readback()
+    core.validate_arm(request)
+}
+
+pub fn reconcile_wavegen_safety(
+    connection: DeviceConnection,
+    instrument: InstrumentState,
+    envelope: prophesee_capture.safety.SafetyEnvelope,
+    request: prophesee_capture.safety.WaveformRequest,
+) -> Result<prophesee_capture.safety.ArmPlan, prophesee_capture.safety.SafetyViolation> {
+    match connection {
+        DeviceConnection.Ready { .. } => {
+            let linked = instrument
+            linked.connection = DeviceHealth.Ready
+            linked.validate_wavegen_arm(envelope, request)
+        }
+        DeviceConnection.Unknown
+        | DeviceConnection.Disabled
+        | DeviceConnection.Discovering { .. }
+        | DeviceConnection.Unavailable { .. }
+        | DeviceConnection.Ambiguous { .. }
+        | DeviceConnection.Opening { .. }
+        | DeviceConnection.RetryWait { .. }
+        | DeviceConnection.Fault { .. } => {
+            .Err(prophesee_capture.safety.SafetyViolation.LinkUnavailable)
+        }
+    }
+}
+
+priv fn hardware_measurement_limit(
+    reading: MeasurementMv,
+) -> prophesee_capture.safety.SafetyLimit {
+    match reading {
+        MeasurementMv.Unknown => prophesee_capture.safety.SafetyLimit.Unknown
+        MeasurementMv.Measured { millivolts } => {
+            prophesee_capture.safety.SafetyLimit.Known { value: millivolts }
+        }
+    }
+}
+
+priv fn hardware_switch_truth(
+    state: SwitchState,
+) -> prophesee_capture.safety.SwitchTruth {
+    match state {
+        SwitchState.Unknown => prophesee_capture.safety.SwitchTruth.Unknown
+        SwitchState.On => prophesee_capture.safety.SwitchTruth.On
+        SwitchState.Off => prophesee_capture.safety.SwitchTruth.Off
     }
 }
 

@@ -1,0 +1,1103 @@
+namespace prophesee_capture.safety
+
+priv fn safety_tests_nominal_hardware() -> WavegenHardwareReadback {
+    WavegenHardwareReadback {
+        link_available: true
+        output: SwitchTruth.Off
+        sync: SwitchTruth.Off
+        load: OutputLoad.FiftyOhm
+        voltage_limit_low_mv: SafetyLimit.Known { value: -360i64 }
+        voltage_limit_high_mv: SafetyLimit.Known { value: 360i64 }
+        voltage_limit_state: VoltageLimitState.Enabled
+        amplitude_limit_mvpp: SafetyLimit.Known { value: NOMINAL_AMPLITUDE_MVPP }
+        offset_limit_mv: SafetyLimit.Known { value: NOMINAL_OFFSET_MV }
+        frequency_limit_millihz: SafetyLimit.Known { value: NOMINAL_FREQUENCY_MILLIHZ }
+    }
+}
+
+priv fn safety_tests_nominal_core() -> SafetyCore {
+    let core = SafetyCore.new()
+    core.envelope = SafetyEnvelope.nominal()
+    core.apply_hardware_readback(safety_tests_nominal_hardware())
+    core
+}
+
+priv fn safety_tests_armed_core() -> SafetyCore {
+    let core = safety_tests_nominal_core()
+    core.output = WavegenOutputState.ConfirmedOn
+    core
+}
+
+priv fn safety_tests_core_with_hardware(readback: WavegenHardwareReadback) -> SafetyCore {
+    let core = SafetyCore.new()
+    core.envelope = SafetyEnvelope.nominal()
+    core.apply_hardware_readback(readback)
+    core
+}
+
+priv fn safety_tests_nominal_request() -> WaveformRequest {
+    WaveformRequest {
+        amplitude_mvpp: NOMINAL_AMPLITUDE_MVPP
+        offset_mv: NOMINAL_OFFSET_MV
+        frequency_millihz: NOMINAL_FREQUENCY_MILLIHZ
+    }
+}
+
+test "output state never displays OFF when unavailable and link loss latches fault" {
+    let core = SafetyCore.new()
+    assert core.output.label() == "Unknown"
+    assert !core.output.is_confirmed_off()
+    assert core.output.amplifier_caption().contains("Unknown")
+    assert !core.output.amplifier_caption().contains("OFF")
+
+    let armed = safety_tests_armed_core()
+    let alert = armed.mark_link_unavailable()
+    assert alert is .LinkLostWhileEnergized
+    assert armed.alert is .LinkLostWhileEnergized
+    assert armed.alert.is_urgent()
+    assert armed.output.is_faulted()
+    assert armed.output.label() == "Fault"
+    assert armed.output.label() != "OFF"
+    assert armed.output.amplifier_caption() != "Wavegen output: OFF"
+    assert armed.hardware.load is .Unknown
+    assert armed.hardware.amplitude_limit_mvpp is .Unknown
+
+    let confirmed_off = safety_tests_nominal_core()
+    assert confirmed_off.output.is_confirmed_off()
+    let off_alert = confirmed_off.mark_link_unavailable()
+    assert off_alert is .OutputLinkUnavailable
+    assert confirmed_off.output is .Unknown
+    assert !confirmed_off.output.is_confirmed_off()
+    assert confirmed_off.output.label() != "OFF"
+    assert confirmed_off.hardware.link_available == false
+}
+
+test "link recovery readback never fabricates OFF from unknown readback" {
+    let unavailable = WavegenHardwareReadback.unknown()
+    let core = SafetyCore.new()
+    core.apply_hardware_readback(unavailable)
+    assert core.output is .Unknown
+    assert !core.output.is_confirmed_off()
+    unavailable.link_available = true
+    core.apply_hardware_readback(unavailable)
+    assert core.hardware.link_available
+    assert core.output is .Unknown
+    assert !core.output.is_confirmed_off()
+    assert core.output.label() != "OFF"
+    let off_readback = safety_tests_nominal_hardware()
+    off_readback.output = SwitchTruth.Off
+    core.apply_hardware_readback(off_readback)
+    assert core.output.is_confirmed_off()
+    let on_readback = off_readback
+    on_readback.output = SwitchTruth.On
+    core.apply_hardware_readback(on_readback)
+    assert core.output.is_confirmed_on()
+    let unknown_readback = WavegenHardwareReadback {
+        link_available: true
+        output: SwitchTruth.Unknown
+        sync: SwitchTruth.Unknown
+    }
+    core.apply_hardware_readback(unknown_readback)
+    assert core.output is .Unknown
+    assert !core.output.is_confirmed_off()
+}
+
+test "every disarm trigger starts pending plan and requires confirmed off readback" {
+    let triggers: [DisarmTrigger; 9] = [
+        DisarmTrigger.RecordingStop,
+        DisarmTrigger.RecordingFailure,
+        DisarmTrigger.QuitOrCloseWindow,
+        DisarmTrigger.SessionEnd,
+        DisarmTrigger.Shutdown,
+        DisarmTrigger.SourceSwitch,
+        DisarmTrigger.ToggleOff,
+        DisarmTrigger.LvdtInterlock,
+        DisarmTrigger.ManualDisarm,
+    ]
+    for trigger in triggers {
+        let core = safety_tests_armed_core()
+        let plan = core.request_disarm(trigger)
+        assert plan.trigger == trigger
+        assert plan.generation == 1u64
+        assert core.output.is_disarm_pending()
+        match core.output {
+            WavegenOutputState.DisarmPending { generation, trigger: active } => {
+                assert generation == plan.generation
+                assert active == trigger
+            }
+            _ => assert false
+        }
+        let steps = plan.steps()
+        assert steps.len() == 4u64
+        assert steps[0u64] is .DisableSync
+        assert steps[1u64] is .DisableOutput
+        assert steps[2u64] is .ConfirmOutputOff
+        assert steps[3u64] is .ConfirmSyncOff
+        match core.complete_disarm(plan.generation, DisarmReadback.confirmed_off()) {
+            .Ok(outcome) => match outcome {
+                DisarmOutcome.ConfirmedOff => {}
+                DisarmOutcome.Faulted { .. } => assert false
+            }
+            .Err(_) => assert false
+        }
+        assert core.output.is_confirmed_off()
+    }
+}
+
+test "disarm transaction fences stale generation and rejects non-pending completion" {
+    let core = safety_tests_armed_core()
+    let first = core.request_disarm(DisarmTrigger.RecordingStop)
+    let second = core.request_disarm(DisarmTrigger.ToggleOff)
+    assert second.generation == first.generation + 1u64
+    assert core.output.is_disarm_pending()
+    match core.complete_disarm(first.generation, DisarmReadback.confirmed_off()) {
+        .Err(error) => match error {
+            SafetyError.StaleDisarmGeneration { expected, received } => {
+                assert expected == second.generation
+                assert received == first.generation
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert core.output.is_disarm_pending()
+    match core.complete_disarm(second.generation, DisarmReadback.confirmed_off()) {
+        .Ok(outcome) => match outcome {
+            DisarmOutcome.ConfirmedOff => {}
+            DisarmOutcome.Faulted { .. } => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert core.output.is_confirmed_off()
+    match core.complete_disarm(second.generation, DisarmReadback.confirmed_off()) {
+        .Err(error) => match error {
+            SafetyError.InvalidDisarmCompletion { state } => {
+                assert state is .ConfirmedOff
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    match core.fail_disarm(second.generation, DisarmFault.CommandFailed) {
+        .Err(error) => match error {
+            SafetyError.InvalidDisarmFailure { state } => {
+                assert state is .ConfirmedOff
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "failed or unreachable disarm latches fault urgent alert and blocks dismissal" {
+    let core = safety_tests_armed_core()
+    let plan = core.request_disarm(DisarmTrigger.RecordingStop)
+    match core.complete_disarm(plan.generation, DisarmReadback.link_unavailable()) {
+        .Ok(outcome) => match outcome {
+            DisarmOutcome.Faulted { cause } => assert cause is .LinkUnavailable,
+            DisarmOutcome.ConfirmedOff => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert core.output.is_faulted()
+    assert !core.output.is_confirmed_off()
+    assert core.output.label() == "Fault"
+    assert core.alert is .DisarmFailed {
+        trigger: .RecordingStop
+        cause: .LinkUnavailable
+    }
+    assert core.alert.is_urgent()
+    match core.dismiss_alert() {
+        .Err(error) => match error {
+            SafetyError.AlertCannotBeDismissed { state } => assert state is .Faulted { .. },
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let still_on = safety_tests_armed_core()
+    let on_plan = still_on.request_disarm(DisarmTrigger.QuitOrCloseWindow)
+    match still_on.complete_disarm(on_plan.generation, DisarmReadback.still_on()) {
+        .Ok(outcome) => match outcome {
+            DisarmOutcome.Faulted { cause } => assert cause is .OutputStillOn,
+            DisarmOutcome.ConfirmedOff => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert still_on.output.is_faulted()
+    assert still_on.alert.is_urgent()
+
+    let unknown_readback = safety_tests_armed_core()
+    let unknown_plan = unknown_readback.request_disarm(DisarmTrigger.SessionEnd)
+    let bad = DisarmReadback.confirmed_off()
+    bad.output = SwitchTruth.Unknown
+    match unknown_readback.complete_disarm(unknown_plan.generation, bad) {
+        .Ok(outcome) => match outcome {
+            DisarmOutcome.Faulted { cause } => assert cause is .InvalidReadback,
+            DisarmOutcome.ConfirmedOff => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert unknown_readback.output.is_faulted()
+
+    let command_failed = safety_tests_armed_core()
+    let failed_plan = command_failed.request_disarm(DisarmTrigger.Shutdown)
+    match command_failed.fail_disarm(failed_plan.generation, DisarmFault.CommandFailed) {
+        .Ok(()) => {}
+        .Err(_) => assert false
+    }
+    assert command_failed.output is .Faulted { cause: .CommandFailed }
+    assert command_failed.alert.is_urgent()
+
+    let recovery = command_failed.request_disarm(DisarmTrigger.ManualDisarm)
+    match command_failed.complete_disarm(recovery.generation, DisarmReadback.confirmed_off()) {
+        .Ok(outcome) => match outcome {
+            DisarmOutcome.ConfirmedOff => {}
+            DisarmOutcome.Faulted { .. } => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert command_failed.output.is_confirmed_off()
+    assert command_failed.alert is .None
+}
+
+test "lvdt limit proximity interlock raises urgent alert and disarms" {
+    let core = safety_tests_armed_core()
+    assert core.observe_lvdt(LvdtProximity.Safe) is .None
+    assert core.observe_lvdt(LvdtProximity.Approaching) is .None
+    assert core.observe_lvdt(LvdtProximity.Unknown) is .None
+    assert core.output.is_confirmed_on()
+    assert core.alert is .None
+
+    let plan = match core.observe_lvdt(LvdtProximity.Exceeded) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            DisarmPlan { trigger: DisarmTrigger.ManualDisarm, generation: 0u64 }
+        }
+    }
+    assert plan.trigger is .LvdtInterlock
+    assert core.output.is_disarm_pending()
+    assert core.alert is .LvdtLimitExceeded
+    assert core.alert.is_urgent()
+    match core.complete_disarm(plan.generation, DisarmReadback.confirmed_off()) {
+        .Ok(outcome) => match outcome {
+            DisarmOutcome.ConfirmedOff => {}
+            DisarmOutcome.Faulted { .. } => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert core.output.is_confirmed_off()
+    assert core.alert is .LvdtLimitExceeded
+    let nominal = safety_tests_nominal_request()
+    match core.validate_arm(nominal) {
+        .Err(violation) => match violation {
+            SafetyViolation.SafetyAlertActive { alert } => {
+                assert alert is .LvdtLimitExceeded
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    match core.dismiss_alert() {
+        .Ok(()) => {}
+        .Err(_) => assert false
+    }
+    assert core.alert is .None
+    match core.validate_arm(nominal) {
+        .Ok(plan) => {
+            assert plan.request.amplitude_mvpp == NOMINAL_AMPLITUDE_MVPP
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "safety envelope allows nominal waveform and rejects overdrive high-z and unknown limits" {
+    let core = safety_tests_nominal_core()
+    let nominal = safety_tests_nominal_request()
+    let arm_plan = match core.validate_arm(nominal) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            ArmPlan {
+                request: nominal
+                voltage_limit_low_mv: 0i64
+                voltage_limit_high_mv: 0i64
+            }
+        }
+    }
+    assert arm_plan.request == nominal
+    assert arm_plan.voltage_limit_low_mv == -360i64
+    assert arm_plan.voltage_limit_high_mv == 360i64
+    let steps = arm_plan.steps()
+    assert steps.len() == 12u64
+    assert steps[0u64] is .ProgramLoad50Ohm
+    assert steps[11u64] is .ConfirmSyncOn
+
+    let amp_over = WaveformRequest {
+        amplitude_mvpp: 1_000i64
+        offset_mv: 0i64
+        frequency_millihz: 500i64
+    }
+    match core.validate_arm(amp_over) {
+        .Err(violation) => match violation {
+            SafetyViolation.AmplitudeExceedsEnvelope { requested_mvpp, limit_mvpp } => {
+                assert requested_mvpp == 1_000i64
+                assert limit_mvpp == NOMINAL_AMPLITUDE_MVPP
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let offset_over = WaveformRequest {
+        amplitude_mvpp: 100i64
+        offset_mv: 500i64
+        frequency_millihz: 500i64
+    }
+    match core.validate_arm(offset_over) {
+        .Err(violation) => match violation {
+            SafetyViolation.OffsetExceedsEnvelope { offset_mv, limit_mv } => {
+                assert offset_mv == 500i64
+                assert limit_mv == NOMINAL_OFFSET_MV
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let freq_over = WaveformRequest {
+        amplitude_mvpp: 100i64
+        offset_mv: 0i64
+        frequency_millihz: 1_000i64
+    }
+    match core.validate_arm(freq_over) {
+        .Err(violation) => match violation {
+            SafetyViolation.FrequencyExceedsEnvelope { requested_millihz, limit_millihz } => {
+                assert requested_millihz == 1_000i64
+                assert limit_millihz == NOMINAL_FREQUENCY_MILLIHZ
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let zero_amplitude = WaveformRequest {
+        amplitude_mvpp: 0i64
+        offset_mv: 0i64
+        frequency_millihz: 500i64
+    }
+    match core.validate_arm(zero_amplitude) {
+        .Err(violation) => match violation {
+            SafetyViolation.NonPositiveAmplitude { amplitude_mvpp } => {
+                assert amplitude_mvpp == 0i64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let zero_frequency = WaveformRequest {
+        amplitude_mvpp: 100i64
+        offset_mv: 0i64
+        frequency_millihz: 0i64
+    }
+    match core.validate_arm(zero_frequency) {
+        .Err(violation) => match violation {
+            SafetyViolation.NonPositiveFrequency { frequency_millihz } => {
+                assert frequency_millihz == 0i64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let high_z = safety_tests_nominal_hardware()
+    high_z.load = OutputLoad.HighZ
+    let high_z_core = safety_tests_core_with_hardware(high_z)
+    match high_z_core.validate_arm(nominal) {
+        .Err(violation) => match violation {
+            SafetyViolation.OutputLoadNotFiftyOhm { load } => assert load is .HighZ,
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let unknown_load = safety_tests_nominal_hardware()
+    unknown_load.load = OutputLoad.Unknown
+    let unknown_load_core = safety_tests_core_with_hardware(unknown_load)
+    match unknown_load_core.validate_arm(nominal) {
+        .Err(violation) => match violation {
+            SafetyViolation.UnknownOutputLoad => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let disabled_limits = safety_tests_nominal_hardware()
+    disabled_limits.voltage_limit_state = VoltageLimitState.Disabled
+    let disabled_core = safety_tests_core_with_hardware(disabled_limits)
+    match disabled_core.validate_arm(nominal) {
+        .Err(violation) => match violation {
+            SafetyViolation.VoltageLimitDisabled => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let unknown_limit = safety_tests_nominal_hardware()
+    unknown_limit.voltage_limit_high_mv = SafetyLimit.Unknown
+    let unknown_limit_core = safety_tests_core_with_hardware(unknown_limit)
+    match unknown_limit_core.validate_arm(nominal) {
+        .Err(violation) => match violation {
+            SafetyViolation.UnknownVoltageLimit => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let invalid_bounds = safety_tests_nominal_hardware()
+    invalid_bounds.voltage_limit_low_mv = SafetyLimit.Known { value: 100i64 }
+    invalid_bounds.voltage_limit_high_mv = SafetyLimit.Known { value: -100i64 }
+    let invalid_bounds_core = safety_tests_core_with_hardware(invalid_bounds)
+    match invalid_bounds_core.validate_arm(nominal) {
+        .Err(violation) => match violation {
+            SafetyViolation.VoltageLimitBoundsInvalid { low_mv, high_mv } => {
+                assert low_mv == 100i64
+                assert high_mv == -100i64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let tight_high = safety_tests_nominal_hardware()
+    tight_high.voltage_limit_low_mv = SafetyLimit.Known { value: -100i64 }
+    tight_high.voltage_limit_high_mv = SafetyLimit.Known { value: 100i64 }
+    let tight_high_core = safety_tests_core_with_hardware(tight_high)
+    let centered = WaveformRequest {
+        amplitude_mvpp: 360i64
+        offset_mv: 0i64
+        frequency_millihz: 500i64
+    }
+    match tight_high_core.validate_arm(centered) {
+        .Err(violation) => match violation {
+            SafetyViolation.PeakExceedsVoltageLimitHigh { peak_mv, limit_mv } => {
+                assert peak_mv == 180i64
+                assert limit_mv == 100i64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let tight_low = safety_tests_nominal_hardware()
+    tight_low.voltage_limit_low_mv = SafetyLimit.Known { value: -100i64 }
+    tight_low.voltage_limit_high_mv = SafetyLimit.Known { value: 100i64 }
+    let tight_low_core = safety_tests_core_with_hardware(tight_low)
+    let shifted = WaveformRequest {
+        amplitude_mvpp: 360i64
+        offset_mv: -180i64
+        frequency_millihz: 500i64
+    }
+    match tight_low_core.validate_arm(shifted) {
+        .Err(violation) => match violation {
+            SafetyViolation.PeakExceedsVoltageLimitLow { peak_mv, limit_mv } => {
+                assert peak_mv == -360i64
+                assert limit_mv == -100i64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let unknown_envelope = SafetyCore.new()
+    unknown_envelope.apply_hardware_readback(safety_tests_nominal_hardware())
+    match unknown_envelope.validate_arm(nominal) {
+        .Err(violation) => match violation {
+            SafetyViolation.UnknownEnvelope => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let unknown_hardware = safety_tests_nominal_hardware()
+    unknown_hardware.amplitude_limit_mvpp = SafetyLimit.Unknown
+    let unknown_hardware_core = safety_tests_core_with_hardware(unknown_hardware)
+    assert unknown_hardware_core.hardware.amplitude_limit_mvpp is .Unknown
+    assert !unknown_hardware_core.hardware.has_known_limits()
+    match unknown_hardware_core.validate_arm(nominal) {
+        .Err(violation) => match violation {
+            SafetyViolation.UnknownHardwareLimits => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let output_on = safety_tests_nominal_core()
+    output_on.output = WavegenOutputState.ConfirmedOn
+    match output_on.validate_arm(nominal) {
+        .Err(violation) => match violation {
+            SafetyViolation.OutputNotConfirmedOff { state } => {
+                assert state is .ConfirmedOn
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let link_down = SafetyCore.new()
+    link_down.envelope = SafetyEnvelope.nominal()
+    link_down.output = WavegenOutputState.ConfirmedOff
+    match link_down.validate_arm(nominal) {
+        .Err(violation) => match violation {
+            SafetyViolation.LinkUnavailable => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "safety limits stay unknown when hardware readback omits them" {
+    let unknown = WavegenHardwareReadback.unknown()
+    assert !unknown.link_available
+    assert unknown.output is .Unknown
+    assert unknown.sync is .Unknown
+    assert unknown.load is .Unknown
+    assert unknown.voltage_limit_low_mv is .Unknown
+    assert unknown.voltage_limit_high_mv is .Unknown
+    assert unknown.voltage_limit_state is .Unknown
+    assert unknown.amplitude_limit_mvpp is .Unknown
+    assert unknown.offset_limit_mv is .Unknown
+    assert unknown.frequency_limit_millihz is .Unknown
+    assert !unknown.has_known_limits()
+    let core = SafetyCore.new()
+    core.apply_hardware_readback(unknown)
+    assert core.hardware.amplitude_limit_mvpp is .Unknown
+    assert core.hardware.load is .Unknown
+    assert core.envelope.amplitude_limit_mvpp is .Unknown
+    assert !core.envelope.is_known()
+}
+
+namespace prophesee_capture
+
+priv fn safety_tests_readback_with(
+    output: prophesee_capture.safety.SwitchTruth,
+    sync: prophesee_capture.safety.SwitchTruth,
+) -> prophesee_capture.safety.WavegenHardwareReadback {
+    prophesee_capture.safety.WavegenHardwareReadback {
+        link_available: true
+        output
+        sync
+        load: prophesee_capture.safety.OutputLoad.FiftyOhm
+        voltage_limit_low_mv: prophesee_capture.safety.SafetyLimit.Known { value: -360i64 }
+        voltage_limit_high_mv: prophesee_capture.safety.SafetyLimit.Known { value: 360i64 }
+        voltage_limit_state: prophesee_capture.safety.VoltageLimitState.Enabled
+        amplitude_limit_mvpp: prophesee_capture.safety.SafetyLimit.Known {
+            value: prophesee_capture.safety.NOMINAL_AMPLITUDE_MVPP
+        }
+        offset_limit_mv: prophesee_capture.safety.SafetyLimit.Known {
+            value: prophesee_capture.safety.NOMINAL_OFFSET_MV
+        }
+        frequency_limit_millihz: prophesee_capture.safety.SafetyLimit.Known {
+            value: prophesee_capture.safety.NOMINAL_FREQUENCY_MILLIHZ
+        }
+    }
+}
+
+priv fn safety_tests_ready_runtime(output_on: bool) -> Runtime {
+    let runtime = Runtime.new()
+    if output_on {
+        runtime.observe_wavegen_readback(
+            safety_tests_readback_with(
+                prophesee_capture.safety.SwitchTruth.On,
+                prophesee_capture.safety.SwitchTruth.On,
+            )
+        )
+    } else {
+        runtime.observe_wavegen_readback(
+            safety_tests_readback_with(
+                prophesee_capture.safety.SwitchTruth.Off,
+                prophesee_capture.safety.SwitchTruth.Off,
+            )
+        )
+    }
+    let core = runtime.safety
+    core.envelope = prophesee_capture.safety.SafetyEnvelope.nominal()
+    runtime.safety = core
+    runtime
+}
+
+priv fn safety_tests_nominal_request() -> prophesee_capture.safety.WaveformRequest {
+    prophesee_capture.safety.WaveformRequest {
+        amplitude_mvpp: prophesee_capture.safety.NOMINAL_AMPLITUDE_MVPP
+        offset_mv: prophesee_capture.safety.NOMINAL_OFFSET_MV
+        frequency_millihz: prophesee_capture.safety.NOMINAL_FREQUENCY_MILLIHZ
+    }
+}
+
+priv fn safety_tests_disarm_generation(state: prophesee_capture.safety.WavegenOutputState) -> u64 {
+    match state {
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { generation, .. } => {
+            generation
+        }
+        _ => 0u64
+    }
+}
+
+test "supervisor recording stop and failure require disarm while preview and spool stay independent" {
+    let runtime = safety_tests_ready_runtime(true)
+    assert runtime.safety.output.is_confirmed_on()
+    assert runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    assert runtime.start_preview().is_ok()
+    assert runtime.start_spool(1u64).is_ok()
+    assert runtime.start_recording(RecordingDeclaration {}, 1u64).is_ok()
+    assert runtime.confirm_recording_started(1u64).is_ok()
+
+    assert runtime.stop_recording().is_ok()
+    assert runtime.recording is .Flushing { .. }
+    assert runtime.preview is .Running
+    assert runtime.raw_spool is .Spooling { .. }
+    assert runtime.safety.output.is_disarm_pending()
+    let stop_generation = safety_tests_disarm_generation(runtime.safety.output)
+    assert stop_generation == 1u64
+    match runtime.safety.output {
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { trigger, .. } => {
+            assert trigger is .RecordingStop
+        }
+        _ => assert false
+    }
+    match runtime.complete_disarm(
+        stop_generation + 1u64,
+        prophesee_capture.safety.DisarmReadback.confirmed_off(),
+    ) {
+        .Err(error) => match error {
+            RuntimeError.StaleDisarmGeneration { expected, received } => {
+                assert expected == stop_generation
+                assert received == stop_generation + 1u64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime.safety.output.is_disarm_pending()
+    match runtime.complete_disarm(
+        stop_generation,
+        prophesee_capture.safety.DisarmReadback.confirmed_off(),
+    ) {
+        .Ok(outcome) => match outcome {
+            prophesee_capture.safety.DisarmOutcome.ConfirmedOff => {}
+            prophesee_capture.safety.DisarmOutcome.Faulted { .. } => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert runtime.safety.output.is_confirmed_off()
+    assert runtime.preview is .Running
+    assert runtime.raw_spool is .Spooling { .. }
+    assert runtime.complete_recording(1u64).is_ok()
+    assert runtime.complete_spool(1u64).is_ok()
+    assert runtime.preview is .Running
+    assert runtime.safety.output.is_confirmed_off()
+
+    let failed = safety_tests_ready_runtime(true)
+    assert failed.open_source(Source.Synthetic, 1u64).is_ok()
+    assert failed.start_preview().is_ok()
+    assert failed.start_recording(RecordingDeclaration {}, 1u64).is_ok()
+    assert failed.confirm_recording_started(1u64).is_ok()
+    assert failed.fail_recording(1u64, RecordingFault.Storage).is_ok()
+    assert failed.recording is .Failed { .. }
+    assert failed.preview is .Running
+    assert failed.safety.output.is_disarm_pending()
+    match failed.safety.output {
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { trigger, .. } => {
+            assert trigger is .RecordingFailure
+        }
+        _ => assert false
+    }
+    let failure_generation = safety_tests_disarm_generation(failed.safety.output)
+    match failed.complete_disarm(
+        failure_generation,
+        prophesee_capture.safety.DisarmReadback.link_unavailable(),
+    ) {
+        .Ok(outcome) => match outcome {
+            prophesee_capture.safety.DisarmOutcome.Faulted { cause } => {
+                assert cause is .LinkUnavailable
+            }
+            prophesee_capture.safety.DisarmOutcome.ConfirmedOff => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert failed.safety.output.is_faulted()
+    assert failed.safety.alert.is_urgent()
+    assert failed.preview is .Running
+    assert failed.stop_preview().is_ok()
+    assert failed.preview is .Stopped
+}
+
+test "supervisor exit close session end shutdown and toggle require confirmed disarm" {
+    let close = safety_tests_ready_runtime(true)
+    let close_plan = close.request_close()
+    assert close_plan.trigger is .QuitOrCloseWindow
+    assert !close.exit_allowed()
+    match close.exit_block_reason() {
+        .Some(error) => match error {
+            RuntimeError.ExitBlockedBySafety { state } => {
+                assert state.is_disarm_pending()
+            }
+            _ => assert false
+        }
+        .None => assert false
+    }
+    match close.complete_exit(
+        close_plan.generation,
+        prophesee_capture.safety.DisarmReadback.link_unavailable(),
+    ) {
+        .Err(error) => match error {
+            RuntimeError.DisarmFault { cause } => assert cause is .LinkUnavailable,
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert close.safety.output.is_faulted()
+    assert close.safety.alert.is_urgent()
+    assert !close.exit_allowed()
+
+    let confirmed = safety_tests_ready_runtime(true)
+    let plan = confirmed.request_close()
+    match confirmed.complete_exit(
+        plan.generation,
+        prophesee_capture.safety.DisarmReadback.confirmed_off(),
+    ) {
+        .Ok(()) => {}
+        .Err(_) => assert false
+    }
+    assert confirmed.exit_allowed()
+    assert confirmed.exit_block_reason() is .None
+    assert confirmed.safety.output.is_confirmed_off()
+
+    let session = safety_tests_ready_runtime(true)
+    let session_plan = session.request_session_end()
+    assert session_plan.trigger is .SessionEnd
+    assert session.safety.output.is_disarm_pending()
+    assert session.request_session_end().trigger is .SessionEnd
+    assert session.safety.output.is_disarm_pending()
+
+    let shutdown = safety_tests_ready_runtime(true)
+    let shutdown_plan = shutdown.request_shutdown()
+    assert shutdown_plan.trigger is .Shutdown
+    assert shutdown.safety.output.is_disarm_pending()
+
+    let toggled = safety_tests_ready_runtime(true)
+    let toggle_plan = toggled.toggle_wavegen_off()
+    assert toggle_plan.trigger is .ToggleOff
+    assert toggled.safety.output.is_disarm_pending()
+
+    let manual = safety_tests_ready_runtime(true)
+    let manual_plan = manual.disarm_shaker()
+    assert manual_plan.trigger is .ManualDisarm
+    assert manual.safety.output.is_disarm_pending()
+}
+
+test "supervisor source switch blocks armed or pending shaker and completes through disarm" {
+    let runtime = safety_tests_ready_runtime(true)
+    assert runtime.open_source(Source.Synthetic, 1u64).is_ok()
+    assert runtime.safety.output.is_confirmed_on()
+    match runtime.close_source() {
+        .Err(error) => match error {
+            RuntimeError.SourceSwitchBlockedByDisarm { generation } => {
+                assert generation == 1u64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime.acquisition is .Synthetic { stream_generation: 1u64 }
+    assert runtime.safety.output.is_disarm_pending()
+    match runtime.close_source() {
+        .Err(error) => match error {
+            RuntimeError.SourceSwitchBlockedByDisarmPending { generation } => {
+                assert generation == 1u64
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    assert runtime.acquisition is .Synthetic { stream_generation: 1u64 }
+    let generation = safety_tests_disarm_generation(runtime.safety.output)
+    match runtime.complete_disarm(
+        generation,
+        prophesee_capture.safety.DisarmReadback.confirmed_off(),
+    ) {
+        .Ok(outcome) => match outcome {
+            prophesee_capture.safety.DisarmOutcome.ConfirmedOff => {}
+            prophesee_capture.safety.DisarmOutcome.Faulted { .. } => assert false
+        }
+        .Err(_) => assert false
+    }
+    assert runtime.safety.output.is_confirmed_off()
+    assert runtime.close_source().is_ok()
+    assert runtime.acquisition is .Closed
+    assert runtime.safety.output.is_disarm_pending()
+    match runtime.safety.output {
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { trigger, .. } => {
+            assert trigger is .SourceSwitch
+        }
+        _ => assert false
+    }
+}
+
+test "supervisor lvdt interlock and readback never fabricate OFF" {
+    let runtime = safety_tests_ready_runtime(true)
+    assert runtime.observe_lvdt(prophesee_capture.safety.LvdtProximity.Safe) is .None
+    assert runtime.safety.output.is_confirmed_on()
+    let plan = match runtime.observe_lvdt(prophesee_capture.safety.LvdtProximity.Exceeded) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            prophesee_capture.safety.DisarmPlan {
+                trigger: prophesee_capture.safety.DisarmTrigger.ManualDisarm
+                generation: 0u64
+            }
+        }
+    }
+    assert plan.trigger is .LvdtInterlock
+    assert runtime.safety.output.is_disarm_pending()
+    assert runtime.safety.alert is .LvdtLimitExceeded
+    assert runtime.safety.alert.is_urgent()
+
+    let lost = safety_tests_ready_runtime(true)
+    lost.observe_wavegen_readback(prophesee_capture.safety.WavegenHardwareReadback.unknown())
+    assert lost.safety.output is .Faulted { cause: .LinkUnavailable }
+    assert !lost.safety.output.is_confirmed_off()
+    assert lost.safety.output.label() != "OFF"
+    assert lost.safety.alert.is_urgent()
+    assert !lost.exit_allowed()
+}
+
+test "supervisor validates nominal wavegen arm envelope and rejects high-z" {
+    let runtime = safety_tests_ready_runtime(false)
+    let nominal = safety_tests_nominal_request()
+    match runtime.validate_wavegen_arm(nominal) {
+        .Ok(plan) => {
+            assert plan.request == nominal
+            assert plan.voltage_limit_low_mv == -360i64
+            assert plan.voltage_limit_high_mv == 360i64
+        }
+        .Err(_) => assert false,
+    }
+    let overdrive = prophesee_capture.safety.WaveformRequest {
+        amplitude_mvpp: 800i64
+        offset_mv: 0i64
+        frequency_millihz: 500i64
+    }
+    match runtime.validate_wavegen_arm(overdrive) {
+        .Err(violation) => match violation {
+            prophesee_capture.safety.SafetyViolation.AmplitudeExceedsEnvelope { .. } => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    let high_z = safety_tests_ready_runtime(false)
+    let readback = safety_tests_readback_with(
+        prophesee_capture.safety.SwitchTruth.Off,
+        prophesee_capture.safety.SwitchTruth.Off,
+    )
+    readback.load = prophesee_capture.safety.OutputLoad.HighZ
+    high_z.observe_wavegen_readback(readback)
+    match high_z.validate_wavegen_arm(nominal) {
+        .Err(violation) => match violation {
+            prophesee_capture.safety.SafetyViolation.OutputLoadNotFiftyOhm { load } => {
+                assert load is .HighZ
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "hardware wavegen readback confirms output sync load and limits without fabricating state" {
+    let blank = InstrumentState {}
+    assert blank.sync_on is .Unknown
+    assert blank.safety_output is .Unknown
+    assert blank.load is .Unknown
+    assert blank.voltage_limit_low_mv is .Unknown
+    assert blank.voltage_limit_high_mv is .Unknown
+    assert blank.voltage_limit_state is .Unknown
+    assert blank.amplitude_limit_mvpp is .Unknown
+    assert blank.offset_limit_mv is .Unknown
+    assert blank.frequency_limit_millihz is .Unknown
+
+    let not_ready = InstrumentState {
+        domain: HardwareDomain.WaveformGenerator
+        presence: HardwarePresence.Available
+        connection: DeviceHealth.Fault
+    }
+    not_ready.confirm_wavegen_output(WavegenReadback.ConfirmedOff)
+    assert not_ready.safety_output is .Unknown
+    assert not_ready.output is .Unknown
+    assert not_ready.safety_output.label() != "OFF"
+
+    let connected = InstrumentState {
+        domain: HardwareDomain.WaveformGenerator
+        presence: HardwarePresence.Available
+        connection: DeviceHealth.Ready
+    }
+    connected.confirm_wavegen_output(WavegenReadback.ConfirmedOff)
+    connected.confirm_wavegen_sync(WavegenReadback.ConfirmedOff)
+    connected.record_wavegen_load(prophesee_capture.safety.OutputLoad.FiftyOhm)
+    connected.record_voltage_limit_low(-360i64)
+    connected.record_voltage_limit_high(360i64)
+    connected.record_voltage_limit_state(
+        prophesee_capture.safety.VoltageLimitState.Enabled
+    )
+    connected.record_wavegen_envelope(prophesee_capture.safety.SafetyEnvelope.nominal())
+    assert connected.output is .Off
+    assert connected.sync_on is .Off
+    assert connected.safety_output.is_confirmed_off()
+    assert connected.load is .FiftyOhm
+    let readback = connected.wavegen_safety_readback()
+    assert readback.link_available
+    assert readback.output is .Off
+    assert readback.sync is .Off
+    assert readback.load is .FiftyOhm
+    assert readback.voltage_limit_state is .Enabled
+    assert readback.amplitude_limit_mvpp is .Known { value: 360i64 }
+    assert readback.has_known_limits()
+    assert connected.safety_output.label() == "OFF"
+    match connected.validate_wavegen_arm(
+        prophesee_capture.safety.SafetyEnvelope.nominal(),
+        safety_tests_nominal_request(),
+    ) {
+        .Ok(plan) => assert plan.voltage_limit_high_mv == 360i64,
+        .Err(_) => assert false,
+    }
+
+    let high_z = connected
+    high_z.record_wavegen_load(prophesee_capture.safety.OutputLoad.HighZ)
+    match high_z.validate_wavegen_arm(
+        prophesee_capture.safety.SafetyEnvelope.nominal(),
+        safety_tests_nominal_request(),
+    ) {
+        .Err(violation) => match violation {
+            prophesee_capture.safety.SafetyViolation.OutputLoadNotFiftyOhm { load } => {
+                assert load is .HighZ
+            }
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+
+    let armed = connected
+    armed.confirm_wavegen_output(WavegenReadback.ConfirmedOn)
+    assert armed.safety_output.is_confirmed_on()
+    assert armed.safety_output.label() == "ON"
+    armed.mark_wavegen_link_unavailable()
+    assert armed.safety_output is .Faulted { cause: .LinkUnavailable }
+    assert armed.safety_output.label() == "Fault"
+    assert armed.safety_output.label() != "OFF"
+    assert armed.output is .Unknown
+    assert armed.sync_on is .Unknown
+    assert armed.load is .Unknown
+    assert armed.voltage_limit_state is .Unknown
+    assert armed.amplitude_limit_mvpp is .Unknown
+    assert armed.voltage_amplitude_mv is .Unknown
+    assert armed.frequency_hz is .Unknown
+    assert armed.connection is .Fault
+    assert !armed.wavegen_safety_readback().link_available
+}
+
+test "hardware reconciler safety validation fails closed when the wavegen link is not ready" {
+    let instrument = InstrumentState {
+        domain: HardwareDomain.WaveformGenerator
+        presence: HardwarePresence.Available
+        connection: DeviceHealth.Ready
+        safety_output: prophesee_capture.safety.WavegenOutputState.ConfirmedOff
+        sync_on: SwitchState.Off
+        load: prophesee_capture.safety.OutputLoad.FiftyOhm
+        voltage_limit_low_mv: MeasurementMv.Measured { millivolts: -360i64 }
+        voltage_limit_high_mv: MeasurementMv.Measured { millivolts: 360i64 }
+        voltage_limit_state: prophesee_capture.safety.VoltageLimitState.Enabled
+        amplitude_limit_mvpp: prophesee_capture.safety.SafetyLimit.Known { value: 360i64 }
+        offset_limit_mv: prophesee_capture.safety.SafetyLimit.Known { value: 180i64 }
+        frequency_limit_millihz: prophesee_capture.safety.SafetyLimit.Known { value: 500i64 }
+    }
+    let envelope = prophesee_capture.safety.SafetyEnvelope.nominal()
+    let request = safety_tests_nominal_request()
+    match reconcile_wavegen_safety(
+        DeviceConnection.Unavailable {
+            generation: 1u64
+            presence: HardwarePresence.Absent
+        },
+        instrument,
+        envelope,
+        request,
+    ) {
+        .Err(violation) => match violation {
+            prophesee_capture.safety.SafetyViolation.LinkUnavailable => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    match reconcile_wavegen_safety(
+        DeviceConnection.Fault {
+            generation: 2u64
+            identity: HardwareIdentity {}
+            class: HardwareFailureClass.Communication
+            attempt: 1u32
+        },
+        instrument,
+        envelope,
+        request,
+    ) {
+        .Err(violation) => match violation {
+            prophesee_capture.safety.SafetyViolation.LinkUnavailable => {}
+            _ => assert false
+        }
+        .Ok(_) => assert false
+    }
+    match reconcile_wavegen_safety(
+        DeviceConnection.Ready {
+            generation: 3u64
+            identity: HardwareIdentity {}
+        },
+        instrument,
+        envelope,
+        request,
+    ) {
+        .Ok(plan) => assert plan.voltage_limit_low_mv == -360i64,
+        .Err(_) => assert false,
+    }
+}
+
+test "recording stop safety records pending confirmed and faulted disarm outcomes" {
+    let plan = prophesee_capture.safety.DisarmPlan {
+        trigger: prophesee_capture.safety.DisarmTrigger.RecordingStop
+        generation: 4u64
+    }
+    match RecordingStopSafety.from_plan(plan) {
+        RecordingStopSafety.DisarmPending { trigger, generation } => {
+            assert trigger is .RecordingStop
+            assert generation == 4u64
+        }
+        _ => assert false
+    }
+    match RecordingStopSafety.from_outcome(
+        4u64,
+        prophesee_capture.safety.DisarmOutcome.ConfirmedOff,
+    ) {
+        RecordingStopSafety.ConfirmedOff { generation } => assert generation == 4u64,
+        _ => assert false,
+    }
+    match RecordingStopSafety.from_outcome(
+        4u64,
+        prophesee_capture.safety.DisarmOutcome.Faulted {
+            cause: prophesee_capture.safety.DisarmFault.LinkUnavailable
+        },
+    ) {
+        RecordingStopSafety.Faulted { generation, cause } => {
+            assert generation == 4u64
+            assert cause is .LinkUnavailable
+        }
+        _ => assert false,
+    }
+}
