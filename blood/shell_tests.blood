@@ -1,6 +1,6 @@
 namespace prophesee_capture
 
-test "rem and shell layout preserve the Rune responsive contract" {
+test "rem and shell layout preserve the responsive contract" {
     assert rem_size_for_width(640.0) == 14.0
     assert rem_size_for_width(1050.0) == 14.0
     assert rem_size_for_width(1125.0) == 15.0
@@ -11,27 +11,43 @@ test "rem and shell layout preserve the Rune responsive contract" {
         let (w, h) = pair
         let d = resolve_shell_layout(w, h, RAIL_DEFAULT_WIDTH_REM, false, RAIL_DEFAULT_WIDTH_REM, false)
         assert d.mode is .Stacked
+        assert d.preview_viewport_height_pts + 0.001 >= PREVIEW_MIN_HEIGHT_REM * d.rem_size
     }
-    for pair in [(1100.0f32, 480.0f32), (1100.0f32, 800.0f32), (1440.0f32, 900.0f32)] {
+    for pair in [(1100.0f32, 480.0f32), (1100.0f32, 800.0f32), (1440.0f32, 480.0f32), (1440.0f32, 900.0f32)] {
         let (w, h) = pair
         let d = resolve_shell_layout(w, h, RAIL_DEFAULT_WIDTH_REM, false, RAIL_DEFAULT_WIDTH_REM, false)
         assert d.mode is .Rails
         assert d.centre_width_pts + 0.001 >= SHELL_MIN_CENTRE_WIDTH_REM * d.rem_size
+        assert d.body_height_pts > 0.0
     }
     let collapsed = resolve_shell_layout(1440.0, 900.0, RAIL_DEFAULT_WIDTH_REM, true, RAIL_DEFAULT_WIDTH_REM, true)
     assert collapsed.left_width_pts > 0.0 && collapsed.right_width_pts > 0.0
+    assert toolbar_wraps(640.0, 14.0)
+    assert toolbar_wraps(1440.0, 16.0)
+    assert !toolbar_wraps(2000.0, 16.0)
+    assert control_height_pts(14.0) >= 32.0
+    assert rail_actions_stacked(RAIL_DEFAULT_WIDTH_REM * 14.0, 14.0)
+    assert !rail_actions_stacked(600.0, 14.0)
 }
 
 test "theme and hardware labels stay truthful" {
     assert HardwareState.Unknown.label() == "Unknown"
     assert HardwareState.Ready.label() == "Ready"
     assert HardwareState.Unavailable.label() == "Unavailable"
-    assert WavegenOutputState.Unknown.label() == "Unknown"
-    assert WavegenOutputState.ConfirmedOn.label() == "ON"
-    assert WavegenOutputState.ConfirmedOff.label() == "OFF"
-    assert WavegenOutputState.Unknown.amplifier_caption() == "Wavegen output: Unknown"
-    assert WavegenOutputState.ConfirmedOn.amplifier_caption() == "Wavegen output: ON"
-    assert WavegenOutputState.ConfirmedOff.amplifier_caption() == "Wavegen output: OFF"
+    assert WavegenDisplayState.Unknown.label() == "Unknown"
+    assert WavegenDisplayState.ConfirmedOn.label() == "ON"
+    assert WavegenDisplayState.ConfirmedOff.label() == "OFF"
+    assert WavegenDisplayState.DisarmPending.label() == "Disarm Pending"
+    assert WavegenDisplayState.Faulted.label() == "Faulted"
+    assert WavegenDisplayState.Unknown.amplifier_caption() == "Wavegen output: Unknown (link unavailable — verify amplifier physically)"
+    assert WavegenDisplayState.ConfirmedOn.amplifier_caption() == "SHAKER LIVE · OUTPut ON (confirmed by readback)"
+    assert WavegenDisplayState.ConfirmedOff.amplifier_caption() == "Wavegen output: OFF (confirmed by readback)"
+    assert !WavegenDisplayState.Unknown.amplifier_caption().contains("OFF")
+    assert !WavegenDisplayState.DisarmPending.amplifier_caption().contains("OFF")
+    assert !WavegenDisplayState.Faulted.amplifier_caption().contains("OFF")
+    assert WavegenDisplayState.ConfirmedOn.is_energized()
+    assert WavegenDisplayState.Unknown.requires_physical_verification()
+    assert !WavegenDisplayState.ConfirmedOff.requires_physical_verification()
     assert BenchTab.Source.label() == "Source"
     assert BenchTab.Setup.label() == "Setup"
     assert BenchTab.Bench.label() == "Bench"
@@ -123,9 +139,15 @@ test "preview image renders inside the viewport when state carries a frame" {
     assert image.x + image.w <= viewport.x + viewport.w + 1.0
     assert image.y + image.h <= viewport.y + viewport.h + 1.0
 
-    let size = preview_image_size(546.0, 14.0)
+    let size = preview_image_size(546.0, 2000.0, 14.0)
     assert size.w == 521.5
     assert size.h == 521.5 * 9.0 / 16.0
+
+    let bounded = preview_image_size(2000.0, 200.0, 14.0)
+    assert bounded.w <= 2000.0 - PREVIEW_IMAGE_INSET_REM * 14.0 + 0.001
+    assert bounded.h <= 200.0 - PREVIEW_IMAGE_INSET_REM * 14.0 + 0.001
+    let bounded_aspect = bounded.w / bounded.h
+    assert bounded_aspect > 1.777 && bounded_aspect < 1.778
 }
 
 test "cli parses benchmark modes and preserves app headless flags" {
@@ -233,15 +255,18 @@ test "surface and replay labels stay explicit and default status is truthful" {
     assert st.wavegen_output is .Unknown
     assert st.scope_state is .Unknown
     assert st.recording_phase is .Idle
-    assert st.wavegen_output is .Unknown
+    assert st.disarm_generation == 0u64
+    assert !st.focus_view
+    assert !st.reduce_motion
+    assert !st.increase_contrast
     assert st.preview_image.is_none()
     assert !st.show_notice
-    assert st.notice == "This action requires the native supervisor; no hardware action was taken."
+    assert st.notice == "This action requires the live hardware supervisor; no hardware action was taken."
 }
 
-test "native supervisor notices stay truthful and bridge-required actions change no hardware state" {
+test "hardware supervisor notices stay truthful and bridge-required actions change no hardware state" {
     let st = AppState {}
-    assert st.notice == "This action requires the native supervisor; no hardware action was taken."
+    assert st.notice == "This action requires the live hardware supervisor; no hardware action was taken."
     assert !st.notice.contains("Rust")
     assert !st.notice.contains("bridge")
     assert !st.show_notice
@@ -450,4 +475,289 @@ test "secondary panes stay responsive in stacked layout" {
     assert scroll.h > 0.0
     assert section.h > 0.0
     assert section.y >= scroll.y
+}
+
+priv fn state_with_preview_frame() -> AppState {
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    let st = AppState {}
+    st.preview_image = ui.ImageId.external(slot)
+    st.preview_sequence = 7u64
+    st.preview_sensor_clock_us = 4200u64
+    st.preview_positive = 12u64
+    st.preview_negative = 4u64
+    st
+}
+
+priv fn layout_snapshot(width: f32, height: f32) -> str {
+    let d = resolve_shell_layout(width, height, RAIL_DEFAULT_WIDTH_REM, false, RAIL_DEFAULT_WIDTH_REM, false)
+    let mode = match d.mode {
+        ShellMode.Rails => "rails"
+        ShellMode.Stacked => "stacked"
+    }
+    "${mode}|${(d.rem_size * 1000.0).to_u64()}|${(d.left_width_pts * 1000.0).to_u64()}|${(d.right_width_pts * 1000.0).to_u64()}|${(d.centre_width_pts * 1000.0).to_u64()}|${(d.toolbar_height_pts * 1000.0).to_u64()}|${(d.preview_viewport_width_pts * 1000.0).to_u64()}"
+}
+
+priv fn nested_scroll_draw(_state: AppState, mut v: ui.View<Msg>) {
+    v.scroll("outer-scroll", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 200.0 } }, |mut v| {
+        scroll_contained(mut v, "inner-contain", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 80.0 } }, |mut v| {
+            v.spacer("inner-tall", .Fixed { pt: 120.0 }, .Fixed { pt: 400.0 })
+        })
+        v.spacer("outer-tall", .Fixed { pt: 240.0 }, .Fixed { pt: 600.0 })
+    })
+}
+
+test "shell layout geometry matches deterministic inline snapshot" {
+    std.test.expect(layout_snapshot(900.0, 700.0), "stacked|14000|879000|879000|879000|154000|859750")
+    std.test.expect(layout_snapshot(1440.0, 480.0), "rails|16000|280000|280000|836000|176000|814000")
+}
+
+test "theme tokens meet WCAG AA text and UI boundary contrast in all palettes" {
+    for kind in [ShellPaletteKind.Dark, ShellPaletteKind.Light, ShellPaletteKind.ContrastDark, ShellPaletteKind.ContrastLight] {
+        let c = shell_rgb(kind)
+        assert meets_text_contrast(c.text, c.bg)
+        assert meets_text_contrast(c.text, c.surface)
+        assert meets_text_contrast(c.muted, c.bg)
+        assert meets_text_contrast(c.muted, c.surface)
+        assert meets_text_contrast(c.text, c.control_fill)
+        assert meets_text_contrast(c.text, c.control_hover)
+        assert meets_text_contrast(c.text, c.control_pressed)
+        assert meets_text_contrast(c.muted, c.control_fill)
+        assert meets_text_contrast(c.brand_ink, c.brand_fill)
+        assert meets_text_contrast(c.brand_ink, c.brand_hover)
+        assert meets_text_contrast(c.brand_ink, c.brand_pressed)
+        assert meets_text_contrast(c.danger_ink, c.danger_fill)
+        assert meets_text_contrast(c.danger_ink, c.danger_hover)
+        assert meets_text_contrast(c.danger_ink, c.danger_pressed)
+        assert meets_text_contrast(c.danger, c.bg)
+        assert meets_text_contrast(c.danger, c.surface)
+        assert meets_text_contrast(c.hazard_ink, c.hazard_fill)
+        assert meets_text_contrast(c.hazard, c.bg)
+        assert meets_text_contrast(c.hazard, c.surface)
+        assert meets_text_contrast(c.hazard, c.hazard_fill)
+        assert meets_ui_contrast(c.border, c.bg)
+        assert meets_ui_contrast(c.border, c.surface)
+        assert meets_ui_contrast(c.border, c.control_fill)
+        assert meets_ui_contrast(c.brand, c.bg)
+        assert meets_ui_contrast(c.brand, c.surface)
+        assert meets_ui_contrast(c.brand, c.brand_fill)
+        assert meets_ui_contrast(c.danger, c.surface)
+        assert focus_ring_contrast_rgb(c.text, c.bg) >= 3.0
+        assert focus_ring_contrast_rgb(c.text, c.surface) >= 3.0
+        assert focus_ring_contrast_rgb(c.text, c.control_fill) >= 3.0
+    }
+    let dark = shell_theme(false, false)
+    let light = shell_theme(true, false)
+    let contrast_dark = shell_theme(false, true)
+    let contrast_light = shell_theme(true, true)
+    assert palette_kind(dark) is .Dark
+    assert palette_kind(light) is .Light
+    assert palette_kind(contrast_dark) is .ContrastDark
+    assert palette_kind(contrast_light) is .ContrastLight
+    assert theme_is_light(light) && !theme_is_light(dark)
+    assert theme_is_high_contrast(contrast_dark) && theme_is_high_contrast(contrast_light)
+    assert !theme_is_high_contrast(dark) && !theme_is_high_contrast(light)
+    assert shell_transition(true) is .Snap
+    assert shell_transition(false) is .Inherit
+    let hooks = AppState {}
+    hooks.on(Msg.SetReduceMotion(true))
+    hooks.on(Msg.SetIncreaseContrast(true))
+    assert hooks.reduce_motion && hooks.increase_contrast
+    hooks.on(Msg.SetReduceMotion(false))
+    hooks.on(Msg.SetIncreaseContrast(false))
+    assert !hooks.reduce_motion && !hooks.increase_contrast
+}
+
+test "wavegen output states map to calm, warning, hazard and fault tones" {
+    assert wavegen_status_tone(WavegenDisplayState.Unknown) is .Warning
+    assert wavegen_status_tone(WavegenDisplayState.DisarmPending) is .Warning
+    assert wavegen_status_tone(WavegenDisplayState.ConfirmedOff) is .Calm
+    assert wavegen_status_tone(WavegenDisplayState.ConfirmedOn) is .Hazard
+    assert wavegen_status_tone(WavegenDisplayState.Faulted) is .Fault
+    for light in [false, true] {
+        let theme = shell_theme(light, false)
+        assert wavegen_status_fill(theme, WavegenDisplayState.ConfirmedOn) == hazard_fill(theme)
+        assert wavegen_status_ink(theme, WavegenDisplayState.ConfirmedOn) == hazard_ink(theme)
+        assert wavegen_status_fill(theme, WavegenDisplayState.Faulted) == danger_fill(theme)
+        assert wavegen_status_ink(theme, WavegenDisplayState.Faulted) == danger_ink(theme)
+        assert wavegen_status_fill(theme, WavegenDisplayState.ConfirmedOn) != control_fill(theme)
+        assert wavegen_status_ink(theme, WavegenDisplayState.ConfirmedOn) != wavegen_status_ink(theme, WavegenDisplayState.ConfirmedOff)
+    }
+}
+
+test "disarm shaker control and shortcut stay reachable during recording and focus view" {
+    for pair in [(640.0f32, 480.0f32), (900.0f32, 700.0f32), (1440.0f32, 480.0f32)] {
+        let (width, height) = pair
+        let st = AppState {}
+        st.recording_phase = RecordingPhase.Recording
+        let w = ui.Scene.open<Msg>(256u64, width, height)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText { advance: 8.5 }
+        let _ = w.step_with(st, mut sh, text, draw)
+        let .Some(button_rect) = w.rect_of(disarm_shaker_id(false)) else { assert false; return }
+        assert button_rect.h >= 24.0
+        assert button_rect.x >= -0.5 && button_rect.x + button_rect.w <= width + 1.0
+        assert button_rect.y + button_rect.h <= height + 1.0
+        w.input_with(mut st, ui.Input.Activate { id: disarm_shaker_id(false) }, draw, on)
+        assert st.wavegen_output is .DisarmPending
+        assert st.disarm_generation == 1u64
+        st.on(Msg.WavegenOutputReported(WavegenDisplayState.ConfirmedOn))
+        assert st.wavegen_output is .ConfirmedOn
+        st.focus_view = true
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, text, draw)
+        let .Some(focus_rect) = w.rect_of(disarm_shaker_id(true)) else { assert false; return }
+        assert focus_rect.h >= 24.0
+        assert focus_rect.x >= -0.5 && focus_rect.x + focus_rect.w <= width + 1.0
+        w.input_with(mut st, ui.Input.Activate { id: disarm_shaker_id(true) }, draw, on)
+        assert st.wavegen_output is .DisarmPending
+        assert st.disarm_generation == 2u64
+        st.on(Msg.WavegenOutputReported(WavegenDisplayState.ConfirmedOn))
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: DISARM_SHORTCUT_CHAR }, mods: disarm_mods() }, draw, on)
+        assert st.wavegen_output is .DisarmPending
+        assert st.disarm_generation == 3u64
+    }
+    let toggled = AppState {}
+    let tw = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let tsh = ui.FakeShell {}
+    let ttext = ui.OutlineText { advance: 8.5 }
+    let _ = tw.step_with(toggled, mut tsh, ttext, draw)
+    tw.input_with(mut toggled, ui.Input.Key { key: .Char { ch: FOCUS_VIEW_SHORTCUT_CHAR }, mods: focus_view_mods() }, draw, on)
+    assert toggled.focus_view
+    tw.input_with(mut toggled, ui.Input.Key { key: .Char { ch: FOCUS_VIEW_SHORTCUT_CHAR }, mods: focus_view_mods() }, draw, on)
+    assert !toggled.focus_view
+}
+
+test "shell viewports keep panes, preview and controls unclipped" {
+    for pair in [(640.0f32, 480.0f32), (900.0f32, 700.0f32), (1440.0f32, 480.0f32)] {
+        let (width, height) = pair
+        let st = state_with_preview_frame()
+        let w = ui.Scene.open<Msg>(256u64, width, height)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText { advance: 8.5 }
+        let _ = w.step_with(st, mut sh, text, draw)
+        let shell = ui.key("capture-root").child("capture-shell")
+        let toolbar_path = shell.child("capture-toolbar")
+        let body_path = shell.child("capture-body")
+        let .Some(toolbar) = w.rect_of(toolbar_path) else { assert false; return }
+        let .Some(body) = w.rect_of(body_path) else { assert false; return }
+        assert toolbar.w > 0.0 && toolbar.h > 0.0
+        assert toolbar.x >= -0.5 && toolbar.x + toolbar.w <= width + 1.0
+        assert toolbar.y >= -0.5
+        assert body.y >= toolbar.y + toolbar.h - 1.0
+        assert body.y + body.h <= height + 1.0
+        let .Some(left) = w.rect_of(body_path.child("left-rail")) else { assert false; return }
+        let preview_path = body_path.child("preview-pane")
+        let .Some(preview) = w.rect_of(preview_path) else { assert false; return }
+        let .Some(viewport) = w.rect_of(preview_path.child("preview-viewport")) else { assert false; return }
+        let .Some(image) = w.rect_of(preview_path.child("preview-viewport").child("preview-image-fit").child("preview-image")) else { assert false; return }
+        let .Some(right) = w.rect_of(body_path.child("right-rail")) else { assert false; return }
+        assert left.w > 0.0 && left.h > 0.0 && preview.w > 0.0 && preview.h > 0.0 && right.w > 0.0 && right.h > 0.0
+        assert left.x >= -0.5 && left.x + left.w <= width + 1.0
+        assert preview.x >= -0.5 && preview.x + preview.w <= width + 1.0
+        assert right.x >= -0.5 && right.x + right.w <= width + 1.0
+        let d = resolve_shell_layout(width, height, RAIL_DEFAULT_WIDTH_REM, false, RAIL_DEFAULT_WIDTH_REM, false)
+        if d.mode is .Stacked {
+            assert preview.y > left.y
+            assert right.y > preview.y
+            assert viewport.h + 0.01 >= PREVIEW_MIN_HEIGHT_REM * d.rem_size
+        } else {
+            assert left.x < preview.x && preview.x < right.x
+        }
+        assert viewport.h > 0.0 && viewport.w > 0.0
+        assert image.w > 0.0 && image.h > 0.0
+        let aspect = image.w / image.h
+        assert aspect > 1.777 && aspect < 1.778
+        assert image.x >= viewport.x - 1.0 && image.y >= viewport.y - 1.0
+        assert image.x + image.w <= viewport.x + viewport.w + 1.0
+        assert image.y + image.h <= viewport.y + viewport.h + 1.0
+        assert image.x >= preview.x - 1.0 && image.x + image.w <= preview.x + preview.w + 1.0
+        assert image.y >= preview.y - 1.0 && image.y + image.h <= preview.y + preview.h + 1.0
+        let .Some(theme_rect) = w.rect_of(toolbar_path.child("theme-toggle")) else { assert false; return }
+        assert theme_rect.h >= 24.0
+        let .Some(disarm_rect) = w.rect_of(disarm_shaker_id(false)) else { assert false; return }
+        assert disarm_rect.h >= 24.0
+        let .Some(nav_rect) = w.rect_of(body_path.child("left-rail").child("surface-nav-primary").child("nav-settings")) else { assert false; return }
+        assert nav_rect.h >= 24.0
+        let controls = preview_path.child("preview-footer").child("preview-controls")
+        let .Some(pause_rect) = w.rect_of(controls.child("preview-pause")) else { assert false; return }
+        let .Some(fit_rect) = w.rect_of(controls.child("preview-fit")) else { assert false; return }
+        assert pause_rect.h >= 24.0 && fit_rect.h >= 24.0
+        let actions = body_path.child("right-rail").child("recording-actions")
+        let .Some(start_rect) = w.rect_of(actions.child("record-start")) else { assert false; return }
+        let .Some(stop_rect) = w.rect_of(actions.child("record-stop")) else { assert false; return }
+        assert start_rect.h >= 24.0 && stop_rect.h >= 24.0
+        assert start_rect.x >= right.x - 1.0 && start_rect.x + start_rect.w <= right.x + right.w + 1.0
+        assert stop_rect.x >= right.x - 1.0 && stop_rect.x + stop_rect.w <= right.x + right.w + 1.0
+        if d.mode is .Rails && rail_actions_stacked(d.right_width_pts, d.rem_size) {
+            assert stop_rect.y > start_rect.y
+        }
+        if d.mode is .Stacked {
+            w.input_with(mut st, ui.Input.Wheel { x: width * 0.5, y: height * 0.5, dy: 120.0 }, draw, on)
+            assert w.scroll_of(body_path) > 0.0
+        }
+    }
+}
+
+test "shell headings, selected, disabled and dialog semantics are announced" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(512u64, 2000.0, 900.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let shell = ui.key("capture-root").child("capture-shell")
+    let toolbar = shell.child("capture-toolbar")
+    let heading_id = toolbar.child("capture-title").child("text")
+    assert w.a11y.speak(heading_id).contains("heading")
+    let body = shell.child("capture-body")
+    let nav_capture = body.child("left-rail").child("surface-nav-primary").child("nav-capture")
+    assert w.a11y.speak(nav_capture).contains("selected")
+    let preview_viewport = body.child("preview-pane").child("preview-viewport")
+    assert w.a11y.speak(preview_viewport).contains("Event preview")
+    let disabled_pause = body.child("preview-pane").child("preview-footer").child("preview-controls").child("preview-pause")
+    assert w.a11y.speak(disabled_pause).contains("dimmed")
+    assert w.a11y.speak(disabled_pause.child("label")).contains("dimmed")
+    w.input_with(mut st, ui.Input.Key { key: .Tab, mods: ui.Mods {} }, draw, on)
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.focused() == disarm_shaker_id(false)
+    assert w.focus_visible()
+}
+
+test "actionable notice is a dialog with Escape dismissal and focus transfer" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let connect = ui.key("capture-root").child("capture-shell").child("capture-body").child("left-rail").child("connect-camera")
+    w.input_with(mut st, ui.Input.Activate { id: connect }, draw, on)
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert st.show_notice
+    let card = ui.key("capture-root").child("notice-layer").child("notice-card")
+    let .Some(sem) = w.a11y.node(card) else { assert false; return }
+    assert sem.role is ui.engine.Role.Dialog
+    assert w.a11y.speak(card).contains("dialog")
+    assert w.focused() == notice_dismiss_id()
+    w.input_with(mut st, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, on)
+    assert !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.focused() == disarm_shaker_id(false)
+    assert w.a11y.speak(disarm_shaker_id(false)).contains("Disarm Shaker (OUTPut OFF)")
+}
+
+test "trackpad fields survive and nested scroll containment stops wheel propagation" {
+    let .Some(wheel) = trackpad_scroll(ui.InputKind.Wheel { dx: 4.5, dy: -7.25, precise: true }) else { assert false; return }
+    assert wheel.dx == 4.5 && wheel.dy == -7.25 && wheel.precise
+    assert trackpad_scroll(ui.InputKind.Move) is .None
+
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(128u64, 320.0, 240.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, nested_scroll_draw)
+    let outer = ui.key("outer-scroll")
+    assert w.scroll_of(outer) == 0.0
+    w.input_with(mut st, ui.Input.Wheel { x: 60.0, y: 40.0, dy: 120.0 }, nested_scroll_draw, on)
+    assert w.scroll_of(outer) == 0.0
+    w.input_with(mut st, ui.Input.Wheel { x: 220.0, y: 40.0, dy: 120.0 }, nested_scroll_draw, on)
+    assert w.scroll_of(outer) > 0.0
 }

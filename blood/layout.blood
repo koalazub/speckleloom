@@ -10,18 +10,43 @@ pub const COLLAPSED_RAIL_WIDTH_REM: f32 = 1.875
 pub const SHELL_MIN_CENTRE_WIDTH_REM: f32 = 32.0
 pub const MIN_SHELL_VIEWPORT_HEIGHT: f32 = 460.0
 pub const BORDER_WIDTH_REM: f32 = 0.0625
+pub const CONTROL_BORDER_WIDTH_REM: f32 = 0.125
 pub const PANE_PAD_REM: f32 = 0.625
 pub const PANE_RADIUS_REM: f32 = 0.5
 pub const PANE_GAP_REM: f32 = 0.5
 pub const SECTION_GAP_REM: f32 = 0.375
-pub const CONTROL_GAP_REM: f32 = 0.25
+pub const CONTROL_GAP_REM: f32 = 0.375
+pub const TAB_GAP_REM: f32 = 0.375
 pub const CONTROL_RADIUS_REM: f32 = 0.375
-pub const CONTROL_PAD_X_REM: f32 = 0.5
-pub const CONTROL_PAD_Y_REM: f32 = 0.1875
+pub const CONTROL_PAD_X_REM: f32 = 0.75
+pub const CONTROL_PAD_Y_REM: f32 = 0.75
 pub const HEADING_FONT_REM: f32 = 1.0
 pub const SECTION_FONT_REM: f32 = 0.875
 pub const BODY_FONT_REM: f32 = 0.8125
 pub const SMALL_FONT_REM: f32 = 0.75
+pub const BODY_LINE_HEIGHT_REM: f32 = 1.0
+pub const CONTROL_HEIGHT_REM: f32 = BODY_LINE_HEIGHT_REM + 2.0 * CONTROL_PAD_Y_REM
+pub const TOOLBAR_PAD_X_REM: f32 = 0.75
+pub const TOOLBAR_PAD_Y_REM: f32 = 0.5
+pub const TOOLBAR_GAP_REM: f32 = 0.625
+pub const TOOLBAR_DROPLET_GAP_REM: f32 = 0.375
+pub const TOOLBAR_WIDE_MIN_REM: f32 = 120.0
+pub const TOOLBAR_NARROW_ESTIMATE_REM: f32 = 11.0
+pub const TOOLBAR_WIDE_ESTIMATE_REM: f32 = 3.75
+pub const FOCUS_BAR_ESTIMATE_REM: f32 = 7.0
+pub const DROPLET_PAD_X_REM: f32 = 0.5
+pub const DROPLET_PAD_Y_REM: f32 = 0.25
+pub const BADGE_PAD_X_REM: f32 = 0.625
+pub const BADGE_PAD_Y_REM: f32 = 0.375
+pub const NOTICE_PAD_X_REM: f32 = 0.75
+pub const NOTICE_PAD_Y_REM: f32 = 0.625
+pub const NOTICE_MAX_WIDTH_REM: f32 = 42.0
+pub const PREVIEW_IMAGE_INSET_REM: f32 = 1.75
+pub const PREVIEW_MIN_HEIGHT_REM: f32 = 12.0
+pub const PREVIEW_HEADER_ESTIMATE_REM: f32 = 1.25
+pub const PREVIEW_FOOTER_ESTIMATE_REM: f32 = 4.25
+pub const PREVIEW_FIT_MARGIN_REM: f32 = 0.5
+pub const RAIL_ACTION_ROW_MIN_WIDTH_REM: f32 = 19.0
 
 @derive(Eq, Copy, Show)
 pub enum ShellMode { Rails, Stacked }
@@ -30,9 +55,15 @@ pub enum ShellMode { Rails, Stacked }
 pub struct ShellLayoutDecision {
     pub mode: ShellMode
     pub rem_size: f32
+    pub viewport_width_pts: f32
+    pub viewport_height_pts: f32
     pub left_width_pts: f32
     pub right_width_pts: f32
     pub centre_width_pts: f32
+    pub toolbar_height_pts: f32
+    pub body_height_pts: f32
+    pub preview_viewport_width_pts: f32
+    pub preview_viewport_height_pts: f32
 }
 
 pub fn rem_size_for_width(viewport_width: f32) -> f32 {
@@ -52,6 +83,55 @@ pub fn effective_rail_width_rem(stored_width_rem: f32, collapsed: bool) -> f32 {
     }
 }
 
+pub fn toolbar_wraps(viewport_width: f32, rem: f32) -> bool {
+    if !std.f32.is_finite(viewport_width) || viewport_width <= 0.0 { return true }
+    if !std.f32.is_finite(rem) || rem <= 0.0 { return true }
+    viewport_width < TOOLBAR_WIDE_MIN_REM * rem
+}
+
+pub fn toolbar_height_pts(viewport_width: f32, rem: f32) -> f32 {
+    if toolbar_wraps(viewport_width, rem) { rem * TOOLBAR_NARROW_ESTIMATE_REM } else { rem * TOOLBAR_WIDE_ESTIMATE_REM }
+}
+
+pub fn control_height_pts(rem: f32) -> f32 {
+    if std.f32.is_finite(rem) && rem > 0.0 { rem * CONTROL_HEIGHT_REM } else { 0.0 }
+}
+
+pub fn rail_actions_stacked(width_pts: f32, rem: f32) -> bool {
+    if !std.f32.is_finite(width_pts) || !std.f32.is_finite(rem) || rem <= 0.0 { return true }
+    width_pts < RAIL_ACTION_ROW_MIN_WIDTH_REM * rem
+}
+
+pub fn preview_image_size(available_width_pts: f32, available_height_pts: f32, rem: f32) -> ui.Size {
+    let inset: f32 = if std.f32.is_finite(rem) && rem > 0.0 { rem * PREVIEW_IMAGE_INSET_REM } else { 0.0 }
+    let width: f32 = if std.f32.is_finite(available_width_pts) && available_width_pts > inset { available_width_pts - inset } else { 0.0 }
+    let height_bound: f32 = if std.f32.is_finite(available_height_pts) && available_height_pts > inset { available_height_pts - inset } else { 0.0 }
+    let width_from_height: f32 = height_bound * 16.0 / 9.0
+    let fitted_width: f32 = if width < width_from_height { width } else { width_from_height }
+    ui.Size { w: fitted_width, h: fitted_width * 9.0 / 16.0 }
+}
+
+priv fn preview_viewport_width_pts(centre_width_pts: f32, rem: f32) -> f32 {
+    let chrome: f32 = (2.0 * PANE_PAD_REM + 2.0 * BORDER_WIDTH_REM) * rem
+    if std.f32.is_finite(centre_width_pts) && centre_width_pts > chrome { centre_width_pts - chrome } else { 0.0 }
+}
+
+priv fn rails_preview_viewport_height_pts(viewport_height: f32, toolbar_height: f32, rem: f32) -> f32 {
+    let body_height: f32 = viewport_height - toolbar_height - 2.0 * VIEWPORT_INSET_REM * rem
+    let pane_inner: f32 = body_height - (2.0 * PANE_PAD_REM + 2.0 * BORDER_WIDTH_REM) * rem
+    let chrome: f32 = (PREVIEW_HEADER_ESTIMATE_REM + PREVIEW_FOOTER_ESTIMATE_REM + 2.0 * PANE_GAP_REM + PREVIEW_FIT_MARGIN_REM) * rem
+    if pane_inner > chrome { pane_inner - chrome } else { 0.0 }
+}
+
+priv fn stacked_preview_viewport_height_pts(width_pts: f32, rem: f32) -> f32 {
+    let inset: f32 = rem * PREVIEW_IMAGE_INSET_REM
+    let use_width: f32 = if width_pts > inset { width_pts - inset } else { 0.0 }
+    let fitted_height: f32 = use_width * 9.0 / 16.0
+    let ideal: f32 = fitted_height + inset + rem * PREVIEW_FIT_MARGIN_REM
+    let minimum: f32 = rem * PREVIEW_MIN_HEIGHT_REM
+    if ideal > minimum { ideal } else { minimum }
+}
+
 pub fn resolve_shell_layout(
     viewport_width: f32,
     viewport_height: f32,
@@ -65,12 +145,20 @@ pub fn resolve_shell_layout(
     let rem: f32 = rem_size_for_width(width)
     let inset_total: f32 = 2.0 * VIEWPORT_INSET_REM * rem
     let content_pts: f32 = if width > inset_total { width - inset_total } else { 0.0 }
+    let toolbar_height: f32 = toolbar_height_pts(width, rem)
+    let stacked_preview_width: f32 = preview_viewport_width_pts(content_pts, rem)
     let stacked: ShellLayoutDecision = ShellLayoutDecision {
         mode: ShellMode.Stacked
         rem_size: rem
+        viewport_width_pts: width
+        viewport_height_pts: height
         left_width_pts: content_pts
         right_width_pts: content_pts
         centre_width_pts: content_pts
+        toolbar_height_pts: toolbar_height
+        body_height_pts: if height > toolbar_height { height - toolbar_height } else { 0.0 }
+        preview_viewport_width_pts: stacked_preview_width
+        preview_viewport_height_pts: stacked_preview_viewport_height_pts(stacked_preview_width, rem)
     }
     if height <= MIN_SHELL_VIEWPORT_HEIGHT || width <= 0.0 { return stacked }
     let left_rem: f32 = effective_rail_width_rem(left_width_rem, left_collapsed)
@@ -80,12 +168,42 @@ pub fn resolve_shell_layout(
     let available_rem: f32 = width / rem - 2.0 * VIEWPORT_INSET_REM - gutter_rem
     let centre_rem: f32 = available_rem - left_rem - right_rem
     if centre_rem + 0.000001 < SHELL_MIN_CENTRE_WIDTH_REM { return stacked }
+    let centre_pts: f32 = centre_rem * rem
     ShellLayoutDecision {
         mode: ShellMode.Rails
         rem_size: rem
+        viewport_width_pts: width
+        viewport_height_pts: height
         left_width_pts: left_rem * rem
         right_width_pts: right_rem * rem
-        centre_width_pts: centre_rem * rem
+        centre_width_pts: centre_pts
+        toolbar_height_pts: toolbar_height
+        body_height_pts: if height > toolbar_height { height - toolbar_height } else { 0.0 }
+        preview_viewport_width_pts: preview_viewport_width_pts(centre_pts, rem)
+        preview_viewport_height_pts: rails_preview_viewport_height_pts(height, toolbar_height, rem)
+    }
+}
+
+pub fn resolve_focus_layout(viewport_width: f32, viewport_height: f32) -> ShellLayoutDecision {
+    let width: f32 = if std.f32.is_finite(viewport_width) && viewport_width > 0.0 { viewport_width } else { 0.0 }
+    let height: f32 = if std.f32.is_finite(viewport_height) && viewport_height > 0.0 { viewport_height } else { 0.0 }
+    let rem: f32 = rem_size_for_width(width)
+    let inset_total: f32 = 2.0 * VIEWPORT_INSET_REM * rem
+    let content_pts: f32 = if width > inset_total { width - inset_total } else { 0.0 }
+    let focus_height: f32 = rem * FOCUS_BAR_ESTIMATE_REM
+    let preview_width: f32 = preview_viewport_width_pts(content_pts, rem)
+    ShellLayoutDecision {
+        mode: ShellMode.Rails
+        rem_size: rem
+        viewport_width_pts: width
+        viewport_height_pts: height
+        left_width_pts: 0.0
+        right_width_pts: 0.0
+        centre_width_pts: content_pts
+        toolbar_height_pts: focus_height
+        body_height_pts: if height > focus_height { height - focus_height } else { 0.0 }
+        preview_viewport_width_pts: preview_width
+        preview_viewport_height_pts: rails_preview_viewport_height_pts(height, focus_height, rem)
     }
 }
 
