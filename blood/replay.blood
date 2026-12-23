@@ -1,0 +1,680 @@
+namespace prophesee_capture
+
+pub const REPLAY_MAX_EVENTS_PER_BATCH: u64 = 65_536u64
+pub const REPLAY_MAX_TRIGGERS_PER_BATCH: u64 = 4_096u64
+pub const REPLAY_MAX_BATCH_SPAN_US: u64 = 2_000u64
+pub const REPLAY_ACTIVITY_BIN_COUNT: u64 = 256u64
+
+@derive(Copy, Eq)
+pub enum ReplayIndexPhase {
+    Pending
+    Indexing
+    Complete
+}
+
+@derive(Copy, Eq)
+pub enum ReplaySeekStrategy {
+    ChunkMessageIndex
+    ChunkIndex
+    SequentialScan
+}
+
+@derive(Copy, Eq)
+pub enum ReplayArithmetic {
+    SeekSample
+    ActivityBin
+}
+
+pub enum ReplayError {
+    Io { source: std.sys.IoError }
+    Mcap { source: McapError }
+    NoSensorMessages
+    DeclaredEventMismatch { declared: u64, decoded: u64 }
+    DeclaredTriggerMismatch { declared: u64, decoded: u64 }
+    SummaryMessageCountMismatch { declared: u64, decoded: u64 }
+    TimestampRegression { stream: SensorKind, chunk_ordinal: u64, previous_us: u64, first_us: u64 }
+    ChunkIndexOutOfRange { ordinal: u64 }
+    MessageOrdinalOutOfRange { chunk_ordinal: u64, ordinal: u64 }
+    IndexCorrupt { index: u64 }
+    IndexKindMismatch { chunk_ordinal: u64, ordinal: u64 }
+    SeekNoBatch { target_us: u64 }
+    Arithmetic { operation: ReplayArithmetic }
+}
+
+pub struct ReplayBenchReport {
+    pub source: str
+    pub fixture: bool
+    pub source_bytes: u64
+    pub event_count: u64
+    pub trigger_count: u64
+    pub declared_event_count: u64
+    pub declared_trigger_count: u64
+    pub declared_message_count: u64
+    pub chunk_count: u64
+    pub index_bytes: u64
+    pub open_ms: f64
+    pub summary_load_ms: f64
+    pub open_chunks_decoded: u64
+    pub open_bytes_decompressed: u64
+    pub index_phase_at_first_batch: ReplayIndexPhase
+    pub index_wait_ms: f64
+    pub indexed_event_count: u64
+    pub indexed_trigger_count: u64
+    pub activity_bins: u64
+    pub first_batch_latency_ms: f64
+    pub batches: u64
+    pub sequential_elapsed_ms: f64
+    pub sequential_events_per_s: f64
+    pub seek_count: u64
+    pub seek_first_batch_p50_ms: f64
+    pub seek_first_batch_p95_ms: f64
+    pub peak_retained_bytes: u64
+    pub peak_reader_retained_bytes: u64
+    pub peak_batch_retained_bytes: u64
+    pub seek_strategy: ReplaySeekStrategy
+    pub max_events_per_batch: u64
+}
+
+@derive(Copy, Eq)
+priv struct SeekEntry {
+    kind: SensorKind
+    chunk_ordinal: u64
+    message_ordinal: u64
+    first_us: u64
+    last_us: u64
+    log_time: u64
+    count: u64
+}
+
+priv struct BatchState {
+    active: bool
+    start_us: u64
+    last_us: u64
+    events: u64
+    triggers: u64
+}
+
+pub fn ReplayIndexPhase.label(phase: ReplayIndexPhase) -> str {
+    match phase {
+        .Pending => "Pending"
+        .Indexing => "Indexing"
+        .Complete => "Complete"
+    }
+}
+
+pub fn ReplaySeekStrategy.label(strategy: ReplaySeekStrategy) -> str {
+    match strategy {
+        .ChunkMessageIndex => "chunk_message_index"
+        .ChunkIndex => "chunk_index"
+        .SequentialScan => "sequential_scan"
+    }
+}
+
+pub fn ReplayArithmetic.label(operation: ReplayArithmetic) -> str {
+    match operation {
+        .SeekSample => "seek sample interpolation"
+        .ActivityBin => "activity bin mapping"
+    }
+}
+
+pub fn ReplayError.message(error: ReplayError) -> str {
+    match error {
+        .Io { source } => "replay I/O failed at ${source.path}: ${source.kind.message()}"
+        .Mcap { source } => source.message()
+        .NoSensorMessages => "MCAP contains no event or trigger sensor messages"
+        .DeclaredEventMismatch { declared, decoded } => "decoded event count ${decoded} disagrees with run_stats ${declared}"
+        .DeclaredTriggerMismatch { declared, decoded } => "decoded trigger count ${decoded} disagrees with run_stats ${declared}"
+        .SummaryMessageCountMismatch { declared, decoded } => "decoded message count ${decoded} disagrees with summary ${declared}"
+        .TimestampRegression { stream, chunk_ordinal, previous_us, first_us } => "chunk ${chunk_ordinal} ${stream.label()} timestamps regress from ${previous_us} to ${first_us}"
+        .ChunkIndexOutOfRange { ordinal } => "chunk index ${ordinal} is out of range"
+        .MessageOrdinalOutOfRange { chunk_ordinal, ordinal } => "chunk ${chunk_ordinal} sensor message ${ordinal} is out of range"
+        .IndexCorrupt { index } => "seek index entry ${index} is missing"
+        .IndexKindMismatch { chunk_ordinal, ordinal } => "chunk ${chunk_ordinal} sensor message ${ordinal} disagrees with the seek index"
+        .SeekNoBatch { target_us } => "seek to ${target_us} produced no batch"
+        .Arithmetic { operation } => "replay ${operation.label()} failed"
+    }
+}
+
+pub fn json_string_literal(text: str) -> str {
+    let out: str = "\""
+    for c in text.chars() {
+        let code: u32 = c
+        if code == 34u32 {
+            out.push("\\\"")
+        } else if code == 92u32 {
+            out.push("\\\\")
+        } else if code == 10u32 {
+            out.push("\\n")
+        } else if code == 13u32 {
+            out.push("\\r")
+        } else if code == 9u32 {
+            out.push("\\t")
+        } else if code < 32u32 {
+            out.push("\\u")
+            out.push_hex_u64(code.to_u64(), 4u64)
+        } else {
+            out.push_scalar(code)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn fixed3(value: f64) -> str {
+    std.text.fmt_f64_fixed(value, 3u64)
+}
+
+priv fn elapsed_ns(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns > start_ns { end_ns - start_ns } else { 0u64 }
+}
+
+priv fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0f64
+}
+
+priv fn read_source(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ReplayError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail ReplayError.Io { source: err }
+    }
+}
+
+pub fn run_replay_bench_file(input: str, seek_samples: u64) -> ReplayBenchReport needs { std.sys.Fs, std.sys.Clock } fails { ReplayError } {
+    let bytes = read_source(input)?
+    run_replay_benchmark(input, bytes, seek_samples)?
+}
+
+priv fn merge_replay_activity_bucket(mut buckets: Vec<ActivityBucket>, bucket_index: u64, on_count: u64, off_count: u64) {
+    let length = buckets.len()
+    if length == 0u64 {
+        buckets.push(ActivityBucket { bucket_index, on_count, off_count })
+    } else {
+        let last_index = length - 1u64
+        let last = buckets.items.get(last_index)
+        if last.bucket_index == bucket_index {
+            buckets.items.set(last_index, ActivityBucket {
+                bucket_index
+                on_count: last.on_count.saturating_add(on_count)
+                off_count: last.off_count.saturating_add(off_count)
+            })
+        } else {
+            buckets.push(ActivityBucket { bucket_index, on_count, off_count })
+        }
+    }
+}
+
+priv fn partial_index_retained_bytes(scan: McapScan, event_entries: Vec<SeekEntry>, trigger_entries: Vec<SeekEntry>, activity_buckets: Vec<ActivityBucket>) -> u64 {
+    let total = scan.chunks.cap().saturating_mul(std.mem.size_of<McapChunk>())
+    let total = total.saturating_add(scan.channel_ids.cap().saturating_mul(std.mem.size_of<u16>()))
+    let total = total.saturating_add(event_entries.cap().saturating_mul(std.mem.size_of<SeekEntry>()))
+    let total = total.saturating_add(trigger_entries.cap().saturating_mul(std.mem.size_of<SeekEntry>()))
+    let total = total.saturating_add(activity_buckets.cap().saturating_mul(std.mem.size_of<ActivityBucket>()))
+    let total = total.saturating_add(std.mem.size_of<McapScan>())
+    total
+}
+
+priv fn index_retained_bytes(scan: McapScan, event_entries: Vec<SeekEntry>, trigger_entries: Vec<SeekEntry>, activity_buckets: Vec<ActivityBucket>, activity_on: Vec<u64>, activity_off: Vec<u64>) -> u64 {
+    let total = partial_index_retained_bytes(scan, event_entries, trigger_entries, activity_buckets)
+    let total = total.saturating_add(activity_on.cap().saturating_mul(std.mem.size_of<u64>()))
+    let total = total.saturating_add(activity_off.cap().saturating_mul(std.mem.size_of<u64>()))
+    total
+}
+
+priv fn activity_bin_index(offset_us: u64, span_us: u64) -> u64 fails { ReplayError } {
+    let wide = std.u64.mul_wide(offset_us, REPLAY_ACTIVITY_BIN_COUNT)
+    let pair = try {
+        std.u64.div_rem_wide(wide, span_us)?
+    } catch {
+        std.DivByZero { .. } => fail ReplayError.Arithmetic { operation: ReplayArithmetic.ActivityBin }
+        std.Overflow {} => fail ReplayError.Arithmetic { operation: ReplayArithmetic.ActivityBin }
+    }
+    pair.0
+}
+
+priv fn seek_sample_offset(sample: u64, count: u64, span_us: u64) -> u64 fails { ReplayError } {
+    let span_plus_one = if span_us == std.u64.MAX {
+        fail ReplayError.Arithmetic { operation: ReplayArithmetic.SeekSample }
+    } else {
+        span_us + 1u64
+    }
+    let wide = std.u64.mul_wide(sample, span_plus_one)
+    let pair = try {
+        std.u64.div_rem_wide(wide, count + 1u64)?
+    } catch {
+        std.DivByZero { .. } => fail ReplayError.Arithmetic { operation: ReplayArithmetic.SeekSample }
+        std.Overflow {} => fail ReplayError.Arithmetic { operation: ReplayArithmetic.SeekSample }
+    }
+    pair.0
+}
+
+priv fn seek_candidate(entries: Vec<SeekEntry>, target_us: u64) -> Option<SeekEntry> fails { ReplayError } {
+    let count = entries.len()
+    if count == 0u64 {
+        return .None
+    }
+    let lo = 0u64
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let entry = match entries.get_cloned(mid) {
+            .Some(value) => value
+            .None => fail ReplayError.IndexCorrupt { index: mid }
+        }
+        if entry.last_us < target_us {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < count {
+        let entry = match entries.get_cloned(lo) {
+            .Some(value) => value
+            .None => fail ReplayError.IndexCorrupt { index: lo }
+        }
+        if entry.first_us <= target_us {
+            return .Some(entry)
+        }
+        if lo > 0u64 {
+            return entries.get_cloned(lo - 1u64)
+        }
+        return .None
+    }
+    entries.get_cloned(count - 1u64)
+}
+
+priv fn choose_seek_entry(event: Option<SeekEntry>, trigger: Option<SeekEntry>, target_us: u64) -> Option<SeekEntry> {
+    match event {
+        .Some(event_entry) => match trigger {
+            .Some(trigger_entry) => {
+                let event_covers = event_entry.last_us >= target_us && event_entry.first_us <= target_us
+                let trigger_covers = trigger_entry.last_us >= target_us && trigger_entry.first_us <= target_us
+                if event_covers && !trigger_covers {
+                    .Some(event_entry)
+                } else if trigger_covers && !event_covers {
+                    .Some(trigger_entry)
+                } else if event_covers && trigger_covers {
+                    if event_entry.first_us <= trigger_entry.first_us {
+                        .Some(event_entry)
+                    } else {
+                        .Some(trigger_entry)
+                    }
+                } else if event_entry.last_us >= trigger_entry.last_us {
+                    .Some(event_entry)
+                } else {
+                    .Some(trigger_entry)
+                }
+            }
+            .None => .Some(event_entry)
+        }
+        .None => trigger
+    }
+}
+
+priv fn percentile_sorted(samples: Vec<u64>, percentile: u64) -> u64 {
+    let count = samples.len()
+    if count == 0u64 {
+        return 0u64
+    }
+    let pct = if percentile > 100u64 { 100u64 } else { percentile }
+    let scaled = pct.saturating_mul(count).saturating_add(99u64)
+    let rank = scaled / 100u64
+    let index = if rank == 0u64 { 0u64 } else { rank - 1u64 }
+    let clamped = if index >= count { count - 1u64 } else { index }
+    match samples.get_cloned(clamped) {
+        .Some(value) => value
+        .None => 0u64
+    }
+}
+
+pub fn run_replay_benchmark(source: str, bytes: Vec<u8>, seek_samples: u64) -> ReplayBenchReport needs { std.sys.Clock } fails { ReplayError } {
+    let open_started_ns = std.sys.Clock.now()
+    let summary_started_ns = std.sys.Clock.now()
+    let summary_probe = try {
+        read_mcap_summary(bytes.view_of())?
+    } catch {
+        err => fail ReplayError.Mcap { source: err }
+    }
+    let summary_load_ns = elapsed_ns(summary_started_ns, std.sys.Clock.now())
+    let scan = try {
+        scan_mcap(bytes.view_of())?
+    } catch {
+        err => fail ReplayError.Mcap { source: err }
+    }
+    let open_ns = elapsed_ns(open_started_ns, std.sys.Clock.now())
+    let bytes_capacity = bytes.cap()
+    let sequential_started_ns = std.sys.Clock.now()
+    let message_count = 0u64
+    let event_count = 0u64
+    let trigger_count = 0u64
+    let event_entries: Vec<SeekEntry> = Vec.new()
+    let trigger_entries: Vec<SeekEntry> = Vec.new()
+    let activity_buckets: Vec<ActivityBucket> = Vec.new()
+    let last_event_us: Option<u64> = .None
+    let last_trigger_us: Option<u64> = .None
+    let sensor_start_us: Option<u64> = .None
+    let sensor_end_us: Option<u64> = .None
+    let first_batch_latency_ns: Option<u64> = .None
+    let index_phase_at_first_batch: ReplayIndexPhase = .Pending
+    let batches = 0u64
+    let batch: BatchState = BatchState {
+        active: false
+        start_us: 0u64
+        last_us: 0u64
+        events: 0u64
+        triggers: 0u64
+    }
+    let peak_batch_bytes = std.mem.size_of<BatchState>()
+    let peak_reader_bytes = bytes_capacity.saturating_add(partial_index_retained_bytes(scan, event_entries, trigger_entries, activity_buckets))
+    let chunk_total = scan.chunks.len()
+    let chunk_ordinal = 0u64
+    while chunk_ordinal < chunk_total {
+        let chunk: McapChunk = match scan.chunks.get_cloned(chunk_ordinal) {
+            .Some(value) => value
+            .None => fail ReplayError.ChunkIndexOutOfRange { ordinal: chunk_ordinal }
+        }
+        let decoded = try {
+            decode_chunk(bytes.view_of(), scan, chunk)?
+        } catch {
+            err => fail ReplayError.Mcap { source: err }
+        }
+        message_count = message_count.saturating_add(decoded.message_count)
+        event_count = event_count.saturating_add(decoded.event_count)
+        trigger_count = trigger_count.saturating_add(decoded.trigger_count)
+        for bucket in decoded.activity {
+            merge_replay_activity_bucket(mut activity_buckets, bucket.bucket_index, bucket.on_count, bucket.off_count)
+        }
+        for msg in decoded.sensor_messages {
+            let first_us = msg.first_us
+            let last_us = msg.last_us
+            match msg.kind {
+                .Event => {
+                    match last_event_us {
+                        .Some(previous) => {
+                            if first_us < previous {
+                                fail ReplayError.TimestampRegression { stream: SensorKind.Event, chunk_ordinal, previous_us: previous, first_us }
+                            }
+                        }
+                        .None => ()
+                    }
+                    last_event_us = .Some(last_us)
+                }
+                .Trigger => {
+                    match last_trigger_us {
+                        .Some(previous) => {
+                            if first_us < previous {
+                                fail ReplayError.TimestampRegression { stream: SensorKind.Trigger, chunk_ordinal, previous_us: previous, first_us }
+                            }
+                        }
+                        .None => ()
+                    }
+                    last_trigger_us = .Some(last_us)
+                }
+            }
+            match sensor_start_us {
+                .Some(current) => {
+                    if first_us < current {
+                        sensor_start_us = .Some(first_us)
+                    }
+                }
+                .None => sensor_start_us = .Some(first_us)
+            }
+            match sensor_end_us {
+                .Some(current) => {
+                    if last_us > current {
+                        sensor_end_us = .Some(last_us)
+                    }
+                }
+                .None => sensor_end_us = .Some(last_us)
+            }
+            let entry = SeekEntry {
+                kind: msg.kind
+                chunk_ordinal
+                message_ordinal: msg.message_ordinal
+                first_us
+                last_us
+                log_time: msg.log_time
+                count: msg.count
+            }
+            match msg.kind {
+                .Event => event_entries.push(entry)
+                .Trigger => trigger_entries.push(entry)
+            }
+            if msg.count > 0u64 {
+                let message_limit: u64 = if msg.kind is .Event { REPLAY_MAX_EVENTS_PER_BATCH } else { REPLAY_MAX_TRIGGERS_PER_BATCH }
+                let remaining = msg.count
+                while remaining > 0u64 {
+                    let over_span = batch.active && first_us > batch.start_us.saturating_add(REPLAY_MAX_BATCH_SPAN_US)
+                    let full: bool = if msg.kind is .Event { batch.events >= REPLAY_MAX_EVENTS_PER_BATCH } else { batch.triggers >= REPLAY_MAX_TRIGGERS_PER_BATCH }
+                    if batch.active && (over_span || full) {
+                        batches += 1u64
+                        if first_batch_latency_ns.is_none() {
+                            first_batch_latency_ns = .Some(elapsed_ns(sequential_started_ns, std.sys.Clock.now()))
+                            index_phase_at_first_batch = ReplayIndexPhase.Indexing
+                        }
+                        batch.active = false
+                    }
+                    if !batch.active {
+                        batch.active = true
+                        batch.start_us = first_us
+                        batch.last_us = last_us
+                        batch.events = 0u64
+                        batch.triggers = 0u64
+                    }
+                    let used: u64 = if msg.kind is .Event { batch.events } else { batch.triggers }
+                    let capacity = message_limit - used
+                    let take = if remaining < capacity { remaining } else { capacity }
+                    if msg.kind is .Event {
+                        batch.events = batch.events.saturating_add(take)
+                    } else {
+                        batch.triggers = batch.triggers.saturating_add(take)
+                    }
+                    batch.last_us = last_us
+                    remaining -= take
+                    if remaining > 0u64 {
+                        batches += 1u64
+                        if first_batch_latency_ns.is_none() {
+                            first_batch_latency_ns = .Some(elapsed_ns(sequential_started_ns, std.sys.Clock.now()))
+                            index_phase_at_first_batch = ReplayIndexPhase.Indexing
+                        }
+                        batch.active = false
+                    }
+                }
+            }
+        }
+        let index_now = partial_index_retained_bytes(scan, event_entries, trigger_entries, activity_buckets)
+        let retained_now = bytes_capacity.saturating_add(index_now).saturating_add(decoded.retained_bytes)
+        if retained_now > peak_reader_bytes {
+            peak_reader_bytes = retained_now
+        }
+        chunk_ordinal += 1u64
+    }
+    if batch.active {
+        batches += 1u64
+        if first_batch_latency_ns.is_none() {
+            first_batch_latency_ns = .Some(elapsed_ns(sequential_started_ns, std.sys.Clock.now()))
+            index_phase_at_first_batch = ReplayIndexPhase.Indexing
+        }
+        batch.active = false
+    }
+    let sequential_end_ns = std.sys.Clock.now()
+    let sequential_ns = elapsed_ns(sequential_started_ns, sequential_end_ns)
+    let sensor_start = match sensor_start_us {
+        .Some(value) => value
+        .None => fail ReplayError.NoSensorMessages
+    }
+    let sensor_end = match sensor_end_us {
+        .Some(value) => value
+        .None => fail ReplayError.NoSensorMessages
+    }
+    let first_batch_ns = match first_batch_latency_ns {
+        .Some(value) => value
+        .None => fail ReplayError.NoSensorMessages
+    }
+    match scan.declared_event_count {
+        .Some(declared) => {
+            if declared != event_count {
+                fail ReplayError.DeclaredEventMismatch { declared, decoded: event_count }
+            }
+        }
+        .None => ()
+    }
+    match scan.declared_trigger_count {
+        .Some(declared) => {
+            if declared != trigger_count {
+                fail ReplayError.DeclaredTriggerMismatch { declared, decoded: trigger_count }
+            }
+        }
+        .None => ()
+    }
+    if scan.summary_stats.present && scan.summary_stats.message_count != message_count {
+        fail ReplayError.SummaryMessageCountMismatch { declared: scan.summary_stats.message_count, decoded: message_count }
+    }
+    let sequential_events_per_s: f64 = if sequential_ns > 0u64 {
+        event_count.to_f64() * 1_000_000_000.0f64 / sequential_ns.to_f64()
+    } else {
+        0.0f64
+    }
+    let index_wait_started_ns = std.sys.Clock.now()
+    let activity_on: Vec<u64> = Vec.filled<u64>(REPLAY_ACTIVITY_BIN_COUNT, 0u64)
+    let activity_off: Vec<u64> = Vec.filled<u64>(REPLAY_ACTIVITY_BIN_COUNT, 0u64)
+    let span_us = sensor_end.saturating_sub(sensor_start).saturating_add(1u64)
+    for bucket in activity_buckets {
+        let bucket_time = bucket.bucket_index.saturating_mul(MCAP_ACTIVITY_BUCKET_US)
+        let offset_us = bucket_time.saturating_sub(sensor_start)
+        let bin = activity_bin_index(offset_us, span_us)?
+        let slot = if bin >= REPLAY_ACTIVITY_BIN_COUNT { REPLAY_ACTIVITY_BIN_COUNT - 1u64 } else { bin }
+        let current_on = activity_on.items.get(slot)
+        activity_on.items.set(slot, current_on.saturating_add(bucket.on_count))
+        let current_off = activity_off.items.get(slot)
+        activity_off.items.set(slot, current_off.saturating_add(bucket.off_count))
+    }
+    let activity_bins = activity_on.len()
+    let index_bytes = index_retained_bytes(scan, event_entries, trigger_entries, activity_buckets, activity_on, activity_off)
+    let index_wait_ns = elapsed_ns(index_wait_started_ns, std.sys.Clock.now())
+    let final_reader_bytes = bytes_capacity.saturating_add(index_bytes)
+    if final_reader_bytes > peak_reader_bytes {
+        peak_reader_bytes = final_reader_bytes
+    }
+    let effective_seek_samples = if seek_samples == 0u64 { 1u64 } else { seek_samples }
+    let sensor_span = sensor_end.saturating_sub(sensor_start)
+    let seek_latencies: Vec<u64> = Vec.with_capacity<u64>(effective_seek_samples)
+    let seek_count = 0u64
+    for sample in 0..effective_seek_samples {
+        let target_offset = seek_sample_offset(sample, effective_seek_samples, sensor_span)?
+        let target_us = sensor_start.saturating_add(target_offset)
+        let seek_started_ns = std.sys.Clock.now()
+        let event_candidate = seek_candidate(event_entries, target_us)?
+        let trigger_candidate = seek_candidate(trigger_entries, target_us)?
+        let chosen = choose_seek_entry(event_candidate, trigger_candidate, target_us)
+        let entry: SeekEntry = match chosen {
+            .Some(value) => value
+            .None => fail ReplayError.SeekNoBatch { target_us }
+        }
+        let chunk: McapChunk = match scan.chunks.get_cloned(entry.chunk_ordinal) {
+            .Some(value) => value
+            .None => fail ReplayError.ChunkIndexOutOfRange { ordinal: entry.chunk_ordinal }
+        }
+        let decoded = try {
+            decode_chunk(bytes.view_of(), scan, chunk)?
+        } catch {
+            err => fail ReplayError.Mcap { source: err }
+        }
+        let selected_message: SensorMessage = match decoded.sensor_messages.get_cloned(entry.message_ordinal) {
+            .Some(value) => value
+            .None => fail ReplayError.MessageOrdinalOutOfRange { chunk_ordinal: entry.chunk_ordinal, ordinal: entry.message_ordinal }
+        }
+        if selected_message.kind != entry.kind {
+            fail ReplayError.IndexKindMismatch { chunk_ordinal: entry.chunk_ordinal, ordinal: entry.message_ordinal }
+        }
+        let seek_elapsed_ns = elapsed_ns(seek_started_ns, std.sys.Clock.now())
+        seek_latencies.push(seek_elapsed_ns)
+        seek_count += 1u64
+        let retained_now = bytes_capacity.saturating_add(index_bytes).saturating_add(decoded.retained_bytes)
+        if retained_now > peak_reader_bytes {
+            peak_reader_bytes = retained_now
+        }
+    }
+    seek_latencies.sort()
+    let p50_ns = percentile_sorted(seek_latencies, 50u64)
+    let p95_ns = percentile_sorted(seek_latencies, 95u64)
+    let peak_retained_bytes = peak_reader_bytes.saturating_add(peak_batch_bytes)
+    let declared_event_count = match scan.declared_event_count {
+        .Some(value) => value
+        .None => 0u64
+    }
+    let declared_trigger_count = match scan.declared_trigger_count {
+        .Some(value) => value
+        .None => 0u64
+    }
+    ReplayBenchReport {
+        source: source.clone()
+        fixture: false
+        source_bytes: scan.source_bytes
+        event_count
+        trigger_count
+        declared_event_count
+        declared_trigger_count
+        declared_message_count: summary_probe.message_count
+        chunk_count: scan.chunks.len()
+        index_bytes
+        open_ms: ns_to_ms(open_ns)
+        summary_load_ms: ns_to_ms(summary_load_ns)
+        open_chunks_decoded: 0u64
+        open_bytes_decompressed: 0u64
+        index_phase_at_first_batch
+        index_wait_ms: ns_to_ms(index_wait_ns)
+        indexed_event_count: event_count
+        indexed_trigger_count: trigger_count
+        activity_bins
+        first_batch_latency_ms: ns_to_ms(first_batch_ns)
+        batches
+        sequential_elapsed_ms: ns_to_ms(sequential_ns)
+        sequential_events_per_s
+        seek_count
+        seek_first_batch_p50_ms: ns_to_ms(p50_ns)
+        seek_first_batch_p95_ms: ns_to_ms(p95_ns)
+        peak_retained_bytes
+        peak_reader_retained_bytes: peak_reader_bytes
+        peak_batch_retained_bytes: peak_batch_bytes
+        seek_strategy: ReplaySeekStrategy.ChunkIndex
+        max_events_per_batch: REPLAY_MAX_EVENTS_PER_BATCH
+    }
+}
+
+pub fn bench_report_json(report: ReplayBenchReport) -> str {
+    let out: str = "{\n"
+    out.push("  \"source\": ${json_string_literal(report.source)},\n")
+    out.push("  \"fixture\": ${report.fixture},\n")
+    out.push("  \"source_bytes\": ${report.source_bytes},\n")
+    out.push("  \"event_count\": ${report.event_count},\n")
+    out.push("  \"trigger_count\": ${report.trigger_count},\n")
+    out.push("  \"declared_event_count\": ${report.declared_event_count},\n")
+    out.push("  \"declared_trigger_count\": ${report.declared_trigger_count},\n")
+    out.push("  \"declared_message_count\": ${report.declared_message_count},\n")
+    out.push("  \"chunk_count\": ${report.chunk_count},\n")
+    out.push("  \"index_bytes\": ${report.index_bytes},\n")
+    out.push("  \"open_ms\": ${fixed3(report.open_ms)},\n")
+    out.push("  \"summary_load_ms\": ${fixed3(report.summary_load_ms)},\n")
+    out.push("  \"open_chunks_decoded\": ${report.open_chunks_decoded},\n")
+    out.push("  \"open_bytes_decompressed\": ${report.open_bytes_decompressed},\n")
+    out.push("  \"index_phase_at_first_batch\": ${json_string_literal(report.index_phase_at_first_batch.label())},\n")
+    out.push("  \"index_wait_ms\": ${fixed3(report.index_wait_ms)},\n")
+    out.push("  \"indexed_event_count\": ${report.indexed_event_count},\n")
+    out.push("  \"indexed_trigger_count\": ${report.indexed_trigger_count},\n")
+    out.push("  \"activity_bins\": ${report.activity_bins},\n")
+    out.push("  \"first_batch_latency_ms\": ${fixed3(report.first_batch_latency_ms)},\n")
+    out.push("  \"batches\": ${report.batches},\n")
+    out.push("  \"sequential_elapsed_ms\": ${fixed3(report.sequential_elapsed_ms)},\n")
+    out.push("  \"sequential_events_per_s\": ${fixed3(report.sequential_events_per_s)},\n")
+    out.push("  \"seek_count\": ${report.seek_count},\n")
+    out.push("  \"seek_first_batch_p50_ms\": ${fixed3(report.seek_first_batch_p50_ms)},\n")
+    out.push("  \"seek_first_batch_p95_ms\": ${fixed3(report.seek_first_batch_p95_ms)},\n")
+    out.push("  \"peak_retained_bytes\": ${report.peak_retained_bytes},\n")
+    out.push("  \"peak_reader_retained_bytes\": ${report.peak_reader_retained_bytes},\n")
+    out.push("  \"peak_batch_retained_bytes\": ${report.peak_batch_retained_bytes},\n")
+    out.push("  \"seek_strategy\": ${json_string_literal(report.seek_strategy.label())},\n")
+    out.push("  \"max_events_per_batch\": ${report.max_events_per_batch}\n")
+    out.push("}\n")
+    out
+}

@@ -70,20 +70,32 @@ priv fn parse_u64_arg(text: str) -> Option<u64> {
     }
 }
 
-pub fn owned_bytes(text: str) -> std.bytes.Bytes {
-    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
-    bytes.push_str(text)
-    bytes
-}
-
-pub fn run_bench_replay(input: str, output: str, seek_samples: u64) -> u8 needs { Backend, std.sys.Stdio } {
-    let input_bytes: std.bytes.Bytes = owned_bytes(input)
-    let output_bytes: std.bytes.Bytes = owned_bytes(output)
-    let status: i32 = Backend.replay_bench(input_bytes.view_of(), seek_samples, output_bytes.view_of())
-    if status != 0i32 {
-        std.sys.Stdio.eprintln("bench-replay failed with status ${status}")
-        1u8
-    } else {
+pub fn run_bench_replay(input: str, output: str, seek_samples: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let rendered: Option<str> = try {
+        let report = run_replay_bench_file(input, seek_samples)?
+        .Some(bench_report_json(report))
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bench-replay failed: ${err.message()}")
+            .None
+        }
+    }
+    let json: str = match rendered {
+        .Some(value) => value
+        .None => return 1u8
+    }
+    let written: bool = try {
+        std.sys.write_text(output, json)?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bench-replay failed to write ${output}: ${err.kind.message()} (${err.path})")
+            false
+        }
+    }
+    if written {
         0u8
+    } else {
+        1u8
     }
 }

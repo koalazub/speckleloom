@@ -1,0 +1,1444 @@
+namespace prophesee_capture
+
+pub const MCAP_MAGIC: [u8; 8] = b"\x89MCAP0\r\n"
+pub const MCAP_EVENT_MAGIC: [u8; 4] = b"EVB1"
+pub const MCAP_TRIGGER_MAGIC: [u8; 4] = b"TRG1"
+pub const MCAP_EVENT_TOPIC: str = "/events"
+pub const MCAP_TRIGGER_TOPIC: str = "/triggers"
+pub const MCAP_EVENT_SCHEMA_NAME: str = "speckle.events.v1"
+pub const MCAP_TRIGGER_SCHEMA_NAME: str = "speckle.triggers.v1"
+pub const MCAP_MESSAGE_ENCODING: str = "speckle-bin-v1"
+pub const MCAP_MAX_CHUNK_BYTES: u64 = 8_388_608u64
+pub const MCAP_MAX_BATCH_EVENTS: u64 = 200_000u64
+pub const MCAP_ACTIVITY_BUCKET_US: u64 = 10_000u64
+pub const MCAP_RECORD_HEADER_BYTES: u64 = 9u64
+pub const MCAP_FOOTER_RECORD_BYTES: u64 = 29u64
+
+@derive(Copy, Eq)
+pub enum McapCompression {
+    None
+    Zstd
+}
+
+@derive(Copy, Eq)
+pub enum ChannelRole {
+    Event
+    Trigger
+    Other
+}
+
+@derive(Copy, Eq)
+pub enum SchemaRole {
+    Events
+    Triggers
+    Other
+}
+
+@derive(Copy, Eq)
+pub enum SensorKind {
+    Event
+    Trigger
+}
+
+@derive(Copy, Eq)
+pub enum PayloadKind {
+    Event
+    Trigger
+}
+
+@derive(Copy, Eq)
+pub enum HeaderProblem {
+    NotFirst
+    Duplicate
+}
+
+@derive(Copy, Eq)
+pub enum MetadataField {
+    SensorWidth
+    SensorHeight
+    EventsTotal
+    TriggersTotal
+}
+
+@derive(Copy, Eq)
+pub enum McapOpcode {
+    Header
+    Footer
+    Schema
+    Channel
+    Message
+    Chunk
+    MessageIndex
+    ChunkIndex
+    Attachment
+    AttachmentIndex
+    Statistics
+    Metadata
+    MetadataIndex
+    SummaryOffset
+    DataEnd
+    Unknown { raw: u8 }
+}
+
+@derive(Copy, Eq)
+pub struct SensorGeometry {
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Copy, Eq)
+pub struct ActivityBucket {
+    pub bucket_index: u64
+    pub on_count: u64
+    pub off_count: u64
+}
+
+pub struct EventPayloadSummary {
+    pub count: u64
+    pub first_us: u64
+    pub last_us: u64
+    pub on_count: u64
+    pub off_count: u64
+    pub buckets: Vec<ActivityBucket>
+}
+
+@derive(Copy, Eq)
+pub struct TriggerPayloadSummary {
+    pub count: u64
+    pub first_us: u64
+    pub last_us: u64
+}
+
+@derive(Copy, Eq)
+pub struct SensorMessage {
+    pub kind: SensorKind
+    pub message_ordinal: u64
+    pub log_time: u64
+    pub first_us: u64
+    pub last_us: u64
+    pub count: u64
+}
+
+pub struct DecodedChunk {
+    pub message_count: u64
+    pub event_count: u64
+    pub trigger_count: u64
+    pub bytes_decompressed: u64
+    pub retained_bytes: u64
+    pub sensor_messages: Vec<SensorMessage>
+    pub activity: Vec<ActivityBucket>
+}
+
+@derive(Copy, Eq)
+pub struct McapChunk {
+    pub ordinal: u64
+    pub record_offset: u64
+    pub compressed_offset: u64
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+    pub message_start_time: u64
+    pub message_end_time: u64
+    pub compression: McapCompression
+}
+
+@derive(Copy, Eq)
+pub struct SummaryStats {
+    pub present: bool
+    pub message_count: u64
+    pub schema_count: u64
+    pub channel_count: u64
+    pub chunk_count: u64
+}
+
+pub struct McapScan {
+    pub source_bytes: u64
+    pub summary_start: u64
+    pub summary_stats: SummaryStats
+    pub chunks: Vec<McapChunk>
+    pub channel_ids: Vec<u16>
+    pub geometry: SensorGeometry
+    pub event_channel_id: u16
+    pub trigger_channel_id: u16
+    pub declared_event_count: Option<u64>
+    pub declared_trigger_count: Option<u64>
+    pub schema_count: u64
+    pub channel_count: u64
+}
+
+pub enum PayloadError {
+    HeaderTooShort { kind: PayloadKind, actual: u64, minimum: u64 }
+    BadHeader { kind: PayloadKind }
+    Truncated { kind: PayloadKind, offset: u64 }
+    CountLimitExceeded { kind: PayloadKind, count: u64, limit: u64 }
+    LengthMismatch { kind: PayloadKind, count: u64, expected: u64, actual: u64 }
+    NonZeroEmptyBase { base_us: u64 }
+    InvalidPolarity { ordinal: u64, value: u8 }
+    NonZeroPadding { ordinal: u64, value: u8 }
+    CoordinateOutOfGeometry { ordinal: u64, x: u16, y: u16, width: u32, height: u32 }
+    EventTimestampRegression { ordinal: u64, previous_delta_us: u32, delta_us: u32 }
+    TimestampOverflow { ordinal: u64, base_us: u64, delta_us: u32 }
+    InvalidRising { ordinal: u64, value: u8 }
+    TriggerTimestampRegression { ordinal: u64, previous_us: u64, timestamp_us: u64 }
+}
+
+pub enum McapError {
+    TooShort { actual: u64, minimum: u64 }
+    BadMagic { at_end: bool }
+    FooterInvalid { opcode: u8, length: u64 }
+    SummaryBounds { summary_start: u64, footer_start: u64 }
+    DataBounds { data_end: u64, footer_start: u64 }
+    RecordHeaderTruncated { offset: u64, limit: u64 }
+    RecordBounds { offset: u64, length: u64, limit: u64 }
+    FieldTruncated { offset: u64, need: u64 }
+    InvalidUtf8 { offset: u64 }
+    InvalidHeader { reason: HeaderProblem }
+    MissingHeader
+    DuplicateDataEnd
+    DataEndInvalid { length: u64 }
+    RecordsAfterDataEnd
+    MissingDataEnd
+    DataSectionIncomplete { offset: u64, data_end: u64 }
+    UnsupportedCompression { ordinal: u64, compression: str }
+    ChunkPayloadBounds { ordinal: u64, compressed_size: u64, available: u64 }
+    ChunkSizeLimit { ordinal: u64, uncompressed_size: u64, limit: u64 }
+    ChunkSizeMismatch { ordinal: u64, expected: u64, actual: u64 }
+    ChunkLogBoundsMismatch { ordinal: u64, observed_start: u64, observed_end: u64, header_start: u64, header_end: u64 }
+    DecompressFailed { ordinal: u64, source: std.compress.zstd.Error }
+    UnsupportedRecord { opcode: u8, chunk_ordinal: u64 }
+    MessageOutsideChunk
+    UnknownChannel { channel_id: u16, chunk_ordinal: u64 }
+    MissingSchema { channel_id: u16, schema_id: u16 }
+    UnsupportedSchemaEncoding { schema: str, encoding: str }
+    ChannelSchemaMismatch { channel_id: u16, channel_role: ChannelRole, schema_role: SchemaRole }
+    UnsupportedChannelEncoding { channel_id: u16, encoding: str }
+    DuplicateChannel { role: ChannelRole }
+    DuplicateSchema { id: u16 }
+    MissingEventChannel
+    MissingTriggerChannel
+    DuplicateMetadata { name: str }
+    DuplicateStatistics
+    InvalidMetadataNumber { field: MetadataField }
+    MissingRunStats
+    MissingGeometryField { field: MetadataField }
+    InvalidGeometry { width: u64, height: u64 }
+    GeometryMismatch { field: MetadataField, run_stats: u64, bench: u64 }
+    NoChunks
+    SummaryChunkCountMismatch { declared: u64, actual: u64 }
+    SummaryChannelCountMismatch { declared: u64, actual: u64 }
+    SummarySchemaCountMismatch { declared: u64, actual: u64 }
+    TimestampRegression { stream: SensorKind, chunk_ordinal: u64, previous_us: u64, first_us: u64 }
+    Payload { source: PayloadError }
+}
+
+priv struct FooterInfo {
+    summary_start: u64
+    footer_start: u64
+    data_end: u64
+    has_summary: bool
+}
+
+priv struct ParsedSchema {
+    id: u16
+    name: str
+    encoding: str
+}
+
+priv struct ParsedChannel {
+    id: u16
+    schema_id: u16
+    topic: str
+    encoding: str
+}
+
+priv struct ParsedMetadata {
+    name: str
+    sensor_width: Option<u64>
+    sensor_height: Option<u64>
+    events_total: Option<u64>
+    triggers_total: Option<u64>
+}
+
+@derive(Copy, Eq)
+priv struct ChannelEntry {
+    id: u16
+    schema_id: u16
+    role: ChannelRole
+}
+
+priv struct RunStats {
+    present: bool
+    width: Option<u64>
+    height: Option<u64>
+    events_total: Option<u64>
+    triggers_total: Option<u64>
+}
+
+pub fn ChannelRole.label(role: ChannelRole) -> str {
+    match role {
+        .Event => "event"
+        .Trigger => "trigger"
+        .Other => "other"
+    }
+}
+
+pub fn SchemaRole.label(role: SchemaRole) -> str {
+    match role {
+        .Events => "events"
+        .Triggers => "triggers"
+        .Other => "other"
+    }
+}
+
+pub fn SensorKind.label(kind: SensorKind) -> str {
+    match kind {
+        .Event => "event"
+        .Trigger => "trigger"
+    }
+}
+
+pub fn MetadataField.label(field: MetadataField) -> str {
+    match field {
+        .SensorWidth => "sensor_width"
+        .SensorHeight => "sensor_height"
+        .EventsTotal => "events_total"
+        .TriggersTotal => "triggers_total"
+    }
+}
+
+pub fn PayloadError.message(error: PayloadError) -> str {
+    match error {
+        .HeaderTooShort { kind, actual, minimum } => "${payload_kind_label(kind)} payload has ${actual} bytes; need at least ${minimum}"
+        .BadHeader { kind } => "invalid ${payload_kind_label(kind)} payload header"
+        .Truncated { kind, offset } => "${payload_kind_label(kind)} payload is truncated at byte ${offset}"
+        .CountLimitExceeded { kind, count, limit } => "${payload_kind_label(kind)} payload has ${count} records; limit is ${limit}"
+        .LengthMismatch { kind, count, expected, actual } => "${payload_kind_label(kind)} payload count ${count} requires ${expected} bytes, found ${actual}"
+        .NonZeroEmptyBase { base_us } => "empty EVB1 payload has a nonzero timestamp base ${base_us}"
+        .InvalidPolarity { ordinal, value } => "EVB1 record ${ordinal} has invalid polarity ${value}"
+        .NonZeroPadding { ordinal, value } => "EVB1 record ${ordinal} has nonzero reserved byte ${value}"
+        .CoordinateOutOfGeometry { ordinal, x, y, width, height } => "EVB1 record ${ordinal} coordinate (${x}, ${y}) exceeds geometry ${width}x${height}"
+        .EventTimestampRegression { ordinal, previous_delta_us, delta_us } => "EVB1 record ${ordinal} deltas regress from ${previous_delta_us} to ${delta_us}"
+        .TimestampOverflow { ordinal, base_us, delta_us } => "EVB1 record ${ordinal} timestamp overflows uint64 microseconds from base ${base_us} plus ${delta_us}"
+        .InvalidRising { ordinal, value } => "TRG1 record ${ordinal} has invalid rising edge ${value}"
+        .TriggerTimestampRegression { ordinal, previous_us, timestamp_us } => "TRG1 record ${ordinal} timestamp regresses from ${previous_us} to ${timestamp_us}"
+    }
+}
+
+pub fn McapError.message(error: McapError) -> str {
+    match error {
+        .TooShort { actual, minimum } => "MCAP source has ${actual} bytes; need at least ${minimum}"
+        .BadMagic { at_end } => if at_end { "MCAP end magic is invalid" } else { "MCAP start magic is invalid" }
+        .FooterInvalid { opcode, length } => "MCAP footer record is invalid: opcode ${opcode}, length ${length}"
+        .SummaryBounds { summary_start, footer_start } => "MCAP summary start ${summary_start} is outside 17..=${footer_start}"
+        .DataBounds { data_end, footer_start } => "MCAP data section end ${data_end} is outside 17..=${footer_start}"
+        .RecordHeaderTruncated { offset, limit } => "MCAP record header at ${offset} is truncated before ${limit}"
+        .RecordBounds { offset, length, limit } => "MCAP record at ${offset} with length ${length} exceeds limit ${limit}"
+        .FieldTruncated { offset, need } => "MCAP field at ${offset} needs ${need} bytes"
+        .InvalidUtf8 { offset } => "MCAP string at ${offset} is not valid UTF-8"
+        .InvalidHeader { reason } => if reason is .NotFirst { "MCAP header record is not the first record" } else { "MCAP header record is repeated" }
+        .MissingHeader => "MCAP data section has no header record"
+        .DuplicateDataEnd => "MCAP data section has more than one DataEnd record"
+        .DataEndInvalid { length } => "MCAP DataEnd record has invalid length ${length}"
+        .RecordsAfterDataEnd => "MCAP data section has records after DataEnd"
+        .MissingDataEnd => "MCAP data section has no DataEnd record"
+        .DataSectionIncomplete { offset, data_end } => "MCAP data section stopped at ${offset} before ${data_end}"
+        .UnsupportedCompression { ordinal, compression } => "MCAP chunk ${ordinal} uses unsupported compression \"${compression}\""
+        .ChunkPayloadBounds { ordinal, compressed_size, available } => "MCAP chunk ${ordinal} declares ${compressed_size} compressed bytes with ${available} available"
+        .ChunkSizeLimit { ordinal, uncompressed_size, limit } => "MCAP chunk ${ordinal} reveals ${uncompressed_size} bytes; limit is ${limit}"
+        .ChunkSizeMismatch { ordinal, expected, actual } => "MCAP chunk ${ordinal} size mismatch: expected ${expected}, found ${actual}"
+        .ChunkLogBoundsMismatch { ordinal, observed_start, observed_end, header_start, header_end } => "MCAP chunk ${ordinal} log bounds ${observed_start}..=${observed_end} disagree with header ${header_start}..=${header_end}"
+        .DecompressFailed { ordinal, source } => "MCAP chunk ${ordinal} zstd decompression failed: ${zstd_error_label(source)}"
+        .UnsupportedRecord { opcode, chunk_ordinal } => "MCAP chunk ${chunk_ordinal} contains unsupported record opcode ${opcode}"
+        .MessageOutsideChunk => "MCAP message record is outside a chunk"
+        .UnknownChannel { channel_id, chunk_ordinal } => "MCAP chunk ${chunk_ordinal} references unknown channel ${channel_id}"
+        .MissingSchema { channel_id, schema_id } => "MCAP channel ${channel_id} references unknown schema ${schema_id}"
+        .UnsupportedSchemaEncoding { schema, encoding } => "MCAP schema ${schema} uses encoding \"${encoding}\" instead of \"${MCAP_MESSAGE_ENCODING}\""
+        .ChannelSchemaMismatch { channel_id, channel_role, schema_role } => "MCAP channel ${channel_id} topic role ${channel_role.label()} references schema role ${schema_role.label()}"
+        .UnsupportedChannelEncoding { channel_id, encoding } => "MCAP channel ${channel_id} uses encoding \"${encoding}\" instead of \"${MCAP_MESSAGE_ENCODING}\""
+        .DuplicateChannel { role } => "MCAP contains more than one ${role.label()} channel"
+        .DuplicateSchema { id } => "MCAP repeats schema ${id} with different contents"
+        .MissingEventChannel => "MCAP is missing the /events channel"
+        .MissingTriggerChannel => "MCAP is missing the /triggers channel"
+        .DuplicateMetadata { name } => "MCAP contains duplicate ${name} metadata"
+        .DuplicateStatistics => "MCAP summary contains more than one Statistics record"
+        .InvalidMetadataNumber { field } => "MCAP metadata ${field.label()} is not an unsigned integer"
+        .MissingRunStats => "MCAP is missing run_stats metadata"
+        .MissingGeometryField { field } => "MCAP run_stats is missing ${field.label()}"
+        .InvalidGeometry { width, height } => "MCAP run_stats geometry ${width}x${height} is outside uint16 bounds"
+        .GeometryMismatch { field, run_stats, bench } => "MCAP bench and run_stats disagree on ${field.label()}: ${bench} versus ${run_stats}"
+        .NoChunks => "MCAP contains no chunks"
+        .SummaryChunkCountMismatch { declared, actual } => "MCAP summary declares ${declared} chunks but the data section has ${actual}"
+        .SummaryChannelCountMismatch { declared, actual } => "MCAP summary declares ${declared} channels but ${actual} were parsed"
+        .SummarySchemaCountMismatch { declared, actual } => "MCAP summary declares ${declared} schemas but ${actual} were parsed"
+        .TimestampRegression { stream, chunk_ordinal, previous_us, first_us } => "MCAP chunk ${chunk_ordinal} ${stream.label()} timestamps regress from ${previous_us} to ${first_us}"
+        .Payload { source } => "MCAP payload is invalid: ${source.message()}"
+    }
+}
+
+priv fn payload_kind_label(kind: PayloadKind) -> str {
+    match kind {
+        .Event => "EVB1"
+        .Trigger => "TRG1"
+    }
+}
+
+priv fn zstd_error_label(error: std.compress.zstd.Error) -> str {
+    match error {
+        .BadMagic => "bad_magic"
+        .Corrupt => "corrupt"
+        .OutputTooLarge => "output_too_large"
+        .UnsupportedDict => "unsupported_dict"
+        .DictMismatch => "dict_mismatch"
+        .WindowTooLarge => "window_too_large"
+        .ChecksumMismatch => "checksum_mismatch"
+        .Truncated => "truncated"
+    }
+}
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { McapError } {
+    let offset = r.pos()
+    match r.u8() {
+        .Some(value) => value
+        .None => fail McapError.FieldTruncated { offset, need: 1u64 }
+    }
+}
+
+priv fn read_u16(mut r: std.bytes.Reader) -> u16 fails { McapError } {
+    let offset = r.pos()
+    match r.u16_le() {
+        .Some(value) => value
+        .None => fail McapError.FieldTruncated { offset, need: 2u64 }
+    }
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { McapError } {
+    let offset = r.pos()
+    match r.u32_le() {
+        .Some(value) => value
+        .None => fail McapError.FieldTruncated { offset, need: 4u64 }
+    }
+}
+
+priv fn read_u64(mut r: std.bytes.Reader) -> u64 fails { McapError } {
+    let offset = r.pos()
+    match r.u64_le() {
+        .Some(value) => value
+        .None => fail McapError.FieldTruncated { offset, need: 8u64 }
+    }
+}
+
+priv fn read_string(mut r: std.bytes.Reader) -> str fails { McapError } {
+    let offset = r.pos()
+    let length = read_u32(mut r)?.to_u64()
+    let remaining = r.remaining()
+    if length > remaining {
+        fail McapError.FieldTruncated { offset, need: length }
+    }
+    let raw: [u8] = match r.take(length) {
+        .Some(value) => value
+        .None => fail McapError.FieldTruncated { offset, need: length }
+    }
+    try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => fail McapError.InvalidUtf8 { offset }
+    }
+}
+
+priv fn parse_opcode(raw: u8) -> McapOpcode {
+    if raw == 1u8 {
+        McapOpcode.Header
+    } else if raw == 2u8 {
+        McapOpcode.Footer
+    } else if raw == 3u8 {
+        McapOpcode.Schema
+    } else if raw == 4u8 {
+        McapOpcode.Channel
+    } else if raw == 5u8 {
+        McapOpcode.Message
+    } else if raw == 6u8 {
+        McapOpcode.Chunk
+    } else if raw == 7u8 {
+        McapOpcode.MessageIndex
+    } else if raw == 8u8 {
+        McapOpcode.ChunkIndex
+    } else if raw == 9u8 {
+        McapOpcode.Attachment
+    } else if raw == 10u8 {
+        McapOpcode.AttachmentIndex
+    } else if raw == 11u8 {
+        McapOpcode.Statistics
+    } else if raw == 12u8 {
+        McapOpcode.Metadata
+    } else if raw == 13u8 {
+        McapOpcode.MetadataIndex
+    } else if raw == 14u8 {
+        McapOpcode.SummaryOffset
+    } else if raw == 15u8 {
+        McapOpcode.DataEnd
+    } else {
+        McapOpcode.Unknown { raw }
+    }
+}
+
+priv fn parse_channel_role(topic: str) -> ChannelRole {
+    if topic == MCAP_EVENT_TOPIC {
+        ChannelRole.Event
+    } else if topic == MCAP_TRIGGER_TOPIC {
+        ChannelRole.Trigger
+    } else {
+        ChannelRole.Other
+    }
+}
+
+priv fn parse_schema_role(name: str) -> SchemaRole {
+    if name == MCAP_EVENT_SCHEMA_NAME {
+        SchemaRole.Events
+    } else if name == MCAP_TRIGGER_SCHEMA_NAME {
+        SchemaRole.Triggers
+    } else {
+        SchemaRole.Other
+    }
+}
+
+priv fn parse_footer(bytes: [u8]) -> FooterInfo fails { McapError } {
+    let length = bytes.len()
+    if length < 45u64 {
+        fail McapError.TooShort { actual: length, minimum: 45u64 }
+    }
+    if !std.bytes.starts_with(bytes, MCAP_MAGIC) {
+        fail McapError.BadMagic { at_end: false }
+    }
+    if !std.bytes.ends_with(bytes, MCAP_MAGIC) {
+        fail McapError.BadMagic { at_end: true }
+    }
+    let footer_start = length - 8u64 - MCAP_FOOTER_RECORD_BYTES
+    let r = std.bytes.Reader.new(bytes)
+    match r.seek(footer_start) {
+        .Some(_) => ()
+        .None => fail McapError.FieldTruncated { offset: footer_start, need: MCAP_FOOTER_RECORD_BYTES }
+    }
+    let footer_raw: [u8] = match r.take(MCAP_FOOTER_RECORD_BYTES) {
+        .Some(value) => value
+        .None => fail McapError.FieldTruncated { offset: footer_start, need: MCAP_FOOTER_RECORD_BYTES }
+    }
+    let footer_reader = std.bytes.Reader.new(footer_raw)
+    let opcode = read_u8(mut footer_reader)?
+    let record_length = read_u64(mut footer_reader)?
+    if opcode != 2u8 || record_length != 20u64 {
+        fail McapError.FooterInvalid { opcode, length: record_length }
+    }
+    let summary_start = read_u64(mut footer_reader)?
+    let _summary_offset_start = read_u64(mut footer_reader)?
+    let _summary_crc = read_u32(mut footer_reader)?
+    if summary_start != 0u64 {
+        if summary_start < 17u64 || summary_start > footer_start {
+            fail McapError.SummaryBounds { summary_start, footer_start }
+        }
+    }
+    let has_summary = summary_start != 0u64
+    let data_end = if has_summary { summary_start } else { footer_start }
+    if data_end > footer_start || data_end < 17u64 {
+        fail McapError.DataBounds { data_end, footer_start }
+    }
+    FooterInfo { summary_start, footer_start, data_end, has_summary }
+}
+
+priv fn validate_header_payload(payload: [u8]) fails { McapError } {
+    let r = std.bytes.Reader.new(payload)
+    let _profile = read_string(mut r)?
+    let _library = read_string(mut r)?
+}
+
+priv fn parse_schema_payload(payload: [u8]) -> ParsedSchema fails { McapError } {
+    let r = std.bytes.Reader.new(payload)
+    let id = read_u16(mut r)?
+    let name = read_string(mut r)?
+    let encoding = read_string(mut r)?
+    let data_len = read_u32(mut r)?.to_u64()
+    let remaining = r.remaining()
+    if data_len > remaining {
+        fail McapError.FieldTruncated { offset: r.pos(), need: data_len }
+    }
+    match r.take(data_len) {
+        .Some(_) => ()
+        .None => fail McapError.FieldTruncated { offset: r.pos(), need: data_len }
+    }
+    ParsedSchema { id, name, encoding }
+}
+
+priv fn parse_channel_payload(payload: [u8]) -> ParsedChannel fails { McapError } {
+    let r = std.bytes.Reader.new(payload)
+    let id = read_u16(mut r)?
+    let schema_id = read_u16(mut r)?
+    let topic = read_string(mut r)?
+    let encoding = read_string(mut r)?
+    let map_len = read_u32(mut r)?.to_u64()
+    let remaining = r.remaining()
+    if map_len > remaining {
+        fail McapError.FieldTruncated { offset: r.pos(), need: map_len }
+    }
+    let map_raw: [u8] = match r.take(map_len) {
+        .Some(value) => value
+        .None => fail McapError.FieldTruncated { offset: r.pos(), need: map_len }
+    }
+    let map_reader = std.bytes.Reader.new(map_raw)
+    while !map_reader.is_empty() {
+        let _key = read_string(mut map_reader)?
+        let _value = read_string(mut map_reader)?
+    }
+    ParsedChannel { id, schema_id, topic, encoding }
+}
+
+priv fn parse_metadata_u64(text: str, field: MetadataField) -> u64 fails { McapError } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail McapError.InvalidMetadataNumber { field }
+        std.Overflow {} => fail McapError.InvalidMetadataNumber { field }
+    }
+}
+
+priv fn parse_metadata_payload(payload: [u8]) -> ParsedMetadata fails { McapError } {
+    let r = std.bytes.Reader.new(payload)
+    let name = read_string(mut r)?
+    let map_len = read_u32(mut r)?.to_u64()
+    let remaining = r.remaining()
+    if map_len > remaining {
+        fail McapError.FieldTruncated { offset: r.pos(), need: map_len }
+    }
+    let map_raw: [u8] = match r.take(map_len) {
+        .Some(value) => value
+        .None => fail McapError.FieldTruncated { offset: r.pos(), need: map_len }
+    }
+    let map_reader = std.bytes.Reader.new(map_raw)
+    let sensor_width: Option<u64> = .None
+    let sensor_height: Option<u64> = .None
+    let events_total: Option<u64> = .None
+    let triggers_total: Option<u64> = .None
+    while !map_reader.is_empty() {
+        let key = read_string(mut map_reader)?
+        let value = read_string(mut map_reader)?
+        if key == "sensor_width" {
+            sensor_width = .Some(parse_metadata_u64(value, MetadataField.SensorWidth)?)
+        } else if key == "sensor_height" {
+            sensor_height = .Some(parse_metadata_u64(value, MetadataField.SensorHeight)?)
+        } else if key == "events_total" {
+            events_total = .Some(parse_metadata_u64(value, MetadataField.EventsTotal)?)
+        } else if key == "triggers_total" {
+            triggers_total = .Some(parse_metadata_u64(value, MetadataField.TriggersTotal)?)
+        }
+    }
+    ParsedMetadata { name, sensor_width, sensor_height, events_total, triggers_total }
+}
+
+priv fn parse_statistics_payload(payload: [u8]) -> SummaryStats fails { McapError } {
+    let r = std.bytes.Reader.new(payload)
+    let message_count = read_u64(mut r)?
+    let schema_count = read_u16(mut r)?.to_u64()
+    let channel_count = read_u32(mut r)?.to_u64()
+    let _attachment_count = read_u32(mut r)?
+    let _metadata_count = read_u32(mut r)?
+    let chunk_count = read_u32(mut r)?.to_u64()
+    let _message_start_time = read_u64(mut r)?
+    let _message_end_time = read_u64(mut r)?
+    let map_len = read_u32(mut r)?.to_u64()
+    let remaining = r.remaining()
+    if map_len > remaining {
+        fail McapError.FieldTruncated { offset: r.pos(), need: map_len }
+    }
+    let map_raw: [u8] = match r.take(map_len) {
+        .Some(value) => value
+        .None => fail McapError.FieldTruncated { offset: r.pos(), need: map_len }
+    }
+    let map_reader = std.bytes.Reader.new(map_raw)
+    while !map_reader.is_empty() {
+        let _channel_id = read_u16(mut map_reader)?
+        let _count = read_u64(mut map_reader)?
+    }
+    SummaryStats { present: true, message_count, schema_count, channel_count, chunk_count }
+}
+
+priv fn parse_chunk_payload(payload: [u8], ordinal: u64, record_offset: u64) -> McapChunk fails { McapError } {
+    let r = std.bytes.Reader.new(payload)
+    let message_start_time = read_u64(mut r)?
+    let message_end_time = read_u64(mut r)?
+    let uncompressed_size = read_u64(mut r)?
+    let _uncompressed_crc = read_u32(mut r)?
+    let compression_text = read_string(mut r)?
+    let compressed_size = read_u64(mut r)?
+    let header_len = r.pos()
+    let remaining = r.remaining()
+    if compressed_size > remaining {
+        fail McapError.ChunkPayloadBounds { ordinal, compressed_size, available: remaining }
+    }
+    if uncompressed_size > MCAP_MAX_CHUNK_BYTES {
+        fail McapError.ChunkSizeLimit { ordinal, uncompressed_size, limit: MCAP_MAX_CHUNK_BYTES }
+    }
+    let compression: McapCompression = if compression_text == "zstd" {
+        McapCompression.Zstd
+    } else if compression_text.len() == 0u64 {
+        McapCompression.None
+    } else {
+        fail McapError.UnsupportedCompression { ordinal, compression: compression_text }
+    }
+    let compressed_offset = record_offset + MCAP_RECORD_HEADER_BYTES + header_len
+    McapChunk {
+        ordinal
+        record_offset
+        compressed_offset
+        compressed_size
+        uncompressed_size
+        message_start_time
+        message_end_time
+        compression
+    }
+}
+
+priv fn merge_activity_bucket(mut buckets: Vec<ActivityBucket>, bucket_index: u64, on_count: u64, off_count: u64) {
+    let length = buckets.len()
+    if length == 0u64 {
+        buckets.push(ActivityBucket { bucket_index, on_count, off_count })
+    } else {
+        let last_index = length - 1u64
+        let last = buckets.items.get(last_index)
+        if last.bucket_index == bucket_index {
+            buckets.items.set(last_index, ActivityBucket {
+                bucket_index
+                on_count: last.on_count.saturating_add(on_count)
+                off_count: last.off_count.saturating_add(off_count)
+            })
+        } else {
+            buckets.push(ActivityBucket { bucket_index, on_count, off_count })
+        }
+    }
+}
+
+pub fn decode_event_payload(data: [u8], geometry: SensorGeometry) -> EventPayloadSummary fails { PayloadError } {
+    let actual = data.len()
+    if actual < 16u64 {
+        fail PayloadError.HeaderTooShort { kind: PayloadKind.Event, actual, minimum: 16u64 }
+    }
+    if !std.bytes.starts_with(data, MCAP_EVENT_MAGIC) {
+        fail PayloadError.BadHeader { kind: PayloadKind.Event }
+    }
+    let r = std.bytes.Reader.new(data)
+    match r.take(4u64) {
+        .Some(_) => ()
+        .None => fail PayloadError.Truncated { kind: PayloadKind.Event, offset: 0u64 }
+    }
+    let count = match r.u32_le() {
+        .Some(value) => value.to_u64()
+        .None => fail PayloadError.Truncated { kind: PayloadKind.Event, offset: 4u64 }
+    }
+    let base_us = match r.u64_le() {
+        .Some(value) => value
+        .None => fail PayloadError.Truncated { kind: PayloadKind.Event, offset: 8u64 }
+    }
+    if count > MCAP_MAX_BATCH_EVENTS {
+        fail PayloadError.CountLimitExceeded { kind: PayloadKind.Event, count, limit: MCAP_MAX_BATCH_EVENTS }
+    }
+    let expected = count.saturating_mul(10u64).saturating_add(16u64)
+    if actual != expected {
+        fail PayloadError.LengthMismatch { kind: PayloadKind.Event, count, expected, actual }
+    }
+    let buckets: Vec<ActivityBucket> = Vec.new()
+    if count == 0u64 {
+        if base_us != 0u64 {
+            fail PayloadError.NonZeroEmptyBase { base_us }
+        }
+        return EventPayloadSummary {
+            count: 0u64
+            first_us: 0u64
+            last_us: 0u64
+            on_count: 0u64
+            off_count: 0u64
+            buckets
+        }
+    }
+    let ordinal = 0u64
+    let previous_delta = 0u32
+    let first_us = 0u64
+    let last_us = 0u64
+    let on_count = 0u64
+    let off_count = 0u64
+    while ordinal < count {
+        let delta = match r.u32_le() {
+            .Some(value) => value
+            .None => fail PayloadError.Truncated { kind: PayloadKind.Event, offset: r.pos() }
+        }
+        let x = match r.u16_le() {
+            .Some(value) => value
+            .None => fail PayloadError.Truncated { kind: PayloadKind.Event, offset: r.pos() }
+        }
+        let y = match r.u16_le() {
+            .Some(value) => value
+            .None => fail PayloadError.Truncated { kind: PayloadKind.Event, offset: r.pos() }
+        }
+        let polarity = match r.u8() {
+            .Some(value) => value
+            .None => fail PayloadError.Truncated { kind: PayloadKind.Event, offset: r.pos() }
+        }
+        let padding = match r.u8() {
+            .Some(value) => value
+            .None => fail PayloadError.Truncated { kind: PayloadKind.Event, offset: r.pos() }
+        }
+        if polarity > 1u8 {
+            fail PayloadError.InvalidPolarity { ordinal, value: polarity }
+        }
+        if padding != 0u8 {
+            fail PayloadError.NonZeroPadding { ordinal, value: padding }
+        }
+        if x.to_u32() >= geometry.width || y.to_u32() >= geometry.height {
+            fail PayloadError.CoordinateOutOfGeometry { ordinal, x, y, width: geometry.width, height: geometry.height }
+        }
+        if ordinal > 0u64 && delta < previous_delta {
+            fail PayloadError.EventTimestampRegression { ordinal, previous_delta_us: previous_delta, delta_us: delta }
+        }
+        let delta_u64 = delta.to_u64()
+        if delta_u64 > std.u64.MAX - base_us {
+            fail PayloadError.TimestampOverflow { ordinal, base_us, delta_us: delta }
+        }
+        let timestamp_us = base_us + delta_u64
+        if ordinal == 0u64 {
+            first_us = timestamp_us
+        }
+        last_us = timestamp_us
+        if polarity == 1u8 {
+            on_count = on_count.saturating_add(1u64)
+            merge_activity_bucket(mut buckets, timestamp_us / MCAP_ACTIVITY_BUCKET_US, 1u64, 0u64)
+        } else {
+            off_count = off_count.saturating_add(1u64)
+            merge_activity_bucket(mut buckets, timestamp_us / MCAP_ACTIVITY_BUCKET_US, 0u64, 1u64)
+        }
+        previous_delta = delta
+        ordinal += 1u64
+    }
+    EventPayloadSummary { count, first_us, last_us, on_count, off_count, buckets }
+}
+
+pub fn decode_trigger_payload(data: [u8]) -> TriggerPayloadSummary fails { PayloadError } {
+    let actual = data.len()
+    if actual < 8u64 {
+        fail PayloadError.HeaderTooShort { kind: PayloadKind.Trigger, actual, minimum: 8u64 }
+    }
+    if !std.bytes.starts_with(data, MCAP_TRIGGER_MAGIC) {
+        fail PayloadError.BadHeader { kind: PayloadKind.Trigger }
+    }
+    let r = std.bytes.Reader.new(data)
+    match r.take(4u64) {
+        .Some(_) => ()
+        .None => fail PayloadError.Truncated { kind: PayloadKind.Trigger, offset: 0u64 }
+    }
+    let count = match r.u32_le() {
+        .Some(value) => value.to_u64()
+        .None => fail PayloadError.Truncated { kind: PayloadKind.Trigger, offset: 4u64 }
+    }
+    if count > MCAP_MAX_BATCH_EVENTS {
+        fail PayloadError.CountLimitExceeded { kind: PayloadKind.Trigger, count, limit: MCAP_MAX_BATCH_EVENTS }
+    }
+    let expected = count.saturating_mul(10u64).saturating_add(8u64)
+    if actual != expected {
+        fail PayloadError.LengthMismatch { kind: PayloadKind.Trigger, count, expected, actual }
+    }
+    if count == 0u64 {
+        return TriggerPayloadSummary { count: 0u64, first_us: 0u64, last_us: 0u64 }
+    }
+    let ordinal = 0u64
+    let previous_us: Option<u64> = .None
+    let first_us = 0u64
+    let last_us = 0u64
+    while ordinal < count {
+        let timestamp_us = match r.u64_le() {
+            .Some(value) => value
+            .None => fail PayloadError.Truncated { kind: PayloadKind.Trigger, offset: r.pos() }
+        }
+        let _id = match r.u8() {
+            .Some(value) => value
+            .None => fail PayloadError.Truncated { kind: PayloadKind.Trigger, offset: r.pos() }
+        }
+        let rising = match r.u8() {
+            .Some(value) => value
+            .None => fail PayloadError.Truncated { kind: PayloadKind.Trigger, offset: r.pos() }
+        }
+        if rising > 1u8 {
+            fail PayloadError.InvalidRising { ordinal, value: rising }
+        }
+        if previous_us is .Some(previous) && timestamp_us < previous {
+            let previous_value = previous
+            fail PayloadError.TriggerTimestampRegression { ordinal, previous_us: previous_value, timestamp_us }
+        }
+        if ordinal == 0u64 {
+            first_us = timestamp_us
+        }
+        previous_us = .Some(timestamp_us)
+        last_us = timestamp_us
+        ordinal += 1u64
+    }
+    TriggerPayloadSummary { count, first_us, last_us }
+}
+
+pub fn scan_mcap(bytes: [u8]) -> McapScan fails { McapError } {
+    let footer = parse_footer(bytes)?
+    let chunks: Vec<McapChunk> = Vec.with_capacity<McapChunk>(16u64)
+    let channel_ids: Vec<u16> = Vec.with_capacity<u16>(16u64)
+    let schemas: Map<u16, SchemaRole> = Map.new()
+    let channels: Map<u16, ChannelEntry> = Map.new()
+    let summary_stats = SummaryStats {
+        present: false
+        message_count: 0u64
+        schema_count: 0u64
+        channel_count: 0u64
+        chunk_count: 0u64
+    }
+    let run_stats = RunStats {
+        present: false
+        width: .None
+        height: .None
+        events_total: .None
+        triggers_total: .None
+    }
+    let bench_width: Option<u64> = .None
+    let bench_height: Option<u64> = .None
+    let header_seen = false
+    let data_end_seen = false
+    let data_reader = std.bytes.Reader.new(bytes)
+    match data_reader.seek(8u64) {
+        .Some(_) => ()
+        .None => fail McapError.DataBounds { data_end: footer.data_end, footer_start: footer.footer_start }
+    }
+    while data_reader.pos() < footer.data_end {
+        let record_offset = data_reader.pos()
+        if footer.data_end - record_offset < MCAP_RECORD_HEADER_BYTES {
+            fail McapError.RecordHeaderTruncated { offset: record_offset, limit: footer.data_end }
+        }
+        let opcode_byte = read_u8(mut data_reader)?
+        let length = read_u64(mut data_reader)?
+        let body_start = data_reader.pos()
+        if length > footer.data_end - body_start {
+            fail McapError.RecordBounds { offset: record_offset, length, limit: footer.data_end }
+        }
+        let body_end = body_start + length
+        let payload: [u8] = match data_reader.take(length) {
+            .Some(value) => value
+            .None => fail McapError.RecordBounds { offset: record_offset, length, limit: footer.data_end }
+        }
+        match parse_opcode(opcode_byte) {
+            .Header => {
+                if record_offset != 8u64 {
+                    fail McapError.InvalidHeader { reason: HeaderProblem.NotFirst }
+                }
+                if header_seen {
+                    fail McapError.InvalidHeader { reason: HeaderProblem.Duplicate }
+                }
+                validate_header_payload(payload)?
+                header_seen = true
+            }
+            .Schema => {
+                let parsed = parse_schema_payload(payload)?
+                let schema_id = parsed.id
+                let schema_name = parsed.name
+                let schema_encoding = parsed.encoding
+                let role = parse_schema_role(schema_name)
+                if schema_encoding != MCAP_MESSAGE_ENCODING {
+                    fail McapError.UnsupportedSchemaEncoding { schema: schema_name, encoding: schema_encoding }
+                }
+                match schemas.get_cloned(schema_id) {
+                    .Some(existing) => {
+                        if existing != role {
+                            fail McapError.DuplicateSchema { id: schema_id }
+                        }
+                    }
+                    .None => schemas.insert(schema_id, role)
+                }
+            }
+            .Channel => {
+                let parsed = parse_channel_payload(payload)?
+                let channel_id = parsed.id
+                let schema_id = parsed.schema_id
+                let topic = parsed.topic
+                let encoding = parsed.encoding
+                let role = parse_channel_role(topic)
+                if role != ChannelRole.Other && encoding != MCAP_MESSAGE_ENCODING {
+                    fail McapError.UnsupportedChannelEncoding { channel_id, encoding }
+                }
+                if !channels.contains(channel_id) {
+                    channel_ids.push(channel_id)
+                }
+                channels.insert(channel_id, ChannelEntry { id: channel_id, schema_id, role })
+            }
+            .Message => fail McapError.MessageOutsideChunk
+            .Chunk => {
+                let ordinal = chunks.len()
+                let chunk = parse_chunk_payload(payload, ordinal, record_offset)?
+                chunks.push(chunk)
+            }
+            .DataEnd => {
+                if data_end_seen {
+                    fail McapError.DuplicateDataEnd
+                }
+                if length != 4u64 {
+                    fail McapError.DataEndInvalid { length }
+                }
+                if body_end != footer.data_end {
+                    fail McapError.RecordsAfterDataEnd
+                }
+                data_end_seen = true
+            }
+            .Metadata => {
+                let parsed = parse_metadata_payload(payload)?
+                if parsed.name == "run_stats" {
+                    if run_stats.present {
+                        fail McapError.DuplicateMetadata { name: parsed.name.clone() }
+                    }
+                    run_stats.present = true
+                    run_stats.width = parsed.sensor_width
+                    run_stats.height = parsed.sensor_height
+                    run_stats.events_total = parsed.events_total
+                    run_stats.triggers_total = parsed.triggers_total
+                } else if parsed.name == "bench" {
+                    bench_width = parsed.sensor_width
+                    bench_height = parsed.sensor_height
+                }
+            }
+            .Footer | .MessageIndex | .ChunkIndex | .Attachment | .AttachmentIndex | .Statistics | .MetadataIndex | .SummaryOffset | .Unknown { .. } => ()
+        }
+    }
+    if !header_seen {
+        fail McapError.MissingHeader
+    }
+    if !data_end_seen {
+        fail McapError.MissingDataEnd
+    }
+    if data_reader.pos() != footer.data_end {
+        fail McapError.DataSectionIncomplete { offset: data_reader.pos(), data_end: footer.data_end }
+    }
+    if footer.has_summary {
+        let summary_reader = std.bytes.Reader.new(bytes)
+        match summary_reader.seek(footer.summary_start) {
+            .Some(_) => ()
+            .None => fail McapError.SummaryBounds { summary_start: footer.summary_start, footer_start: footer.footer_start }
+        }
+        while summary_reader.pos() < footer.footer_start {
+            let record_offset = summary_reader.pos()
+            if footer.footer_start - record_offset < MCAP_RECORD_HEADER_BYTES {
+                fail McapError.RecordHeaderTruncated { offset: record_offset, limit: footer.footer_start }
+            }
+            let opcode_byte = read_u8(mut summary_reader)?
+            let length = read_u64(mut summary_reader)?
+            let body_start = summary_reader.pos()
+            if length > footer.footer_start - body_start {
+                fail McapError.RecordBounds { offset: record_offset, length, limit: footer.footer_start }
+            }
+            let payload: [u8] = match summary_reader.take(length) {
+                .Some(value) => value
+                .None => fail McapError.RecordBounds { offset: record_offset, length, limit: footer.footer_start }
+            }
+            match parse_opcode(opcode_byte) {
+                .Schema => {
+                    let parsed = parse_schema_payload(payload)?
+                    let schema_id = parsed.id
+                    let schema_name = parsed.name
+                    let schema_encoding = parsed.encoding
+                    let role = parse_schema_role(schema_name)
+                    if schema_encoding != MCAP_MESSAGE_ENCODING {
+                        fail McapError.UnsupportedSchemaEncoding { schema: schema_name, encoding: schema_encoding }
+                    }
+                    match schemas.get_cloned(schema_id) {
+                        .Some(existing) => {
+                            if existing != role {
+                                fail McapError.DuplicateSchema { id: schema_id }
+                            }
+                        }
+                        .None => schemas.insert(schema_id, role)
+                    }
+                }
+                .Channel => {
+                    let parsed = parse_channel_payload(payload)?
+                    let channel_id = parsed.id
+                    let schema_id = parsed.schema_id
+                    let topic = parsed.topic
+                    let encoding = parsed.encoding
+                    let role = parse_channel_role(topic)
+                    if role != ChannelRole.Other && encoding != MCAP_MESSAGE_ENCODING {
+                        fail McapError.UnsupportedChannelEncoding { channel_id, encoding }
+                    }
+                    if !channels.contains(channel_id) {
+                        channel_ids.push(channel_id)
+                    }
+                    channels.insert(channel_id, ChannelEntry { id: channel_id, schema_id, role })
+                }
+                .Statistics => {
+                    if summary_stats.present {
+                        fail McapError.DuplicateStatistics
+                    }
+                    let stats = parse_statistics_payload(payload)?
+                    summary_stats.present = true
+                    summary_stats.message_count = stats.message_count
+                    summary_stats.schema_count = stats.schema_count
+                    summary_stats.channel_count = stats.channel_count
+                    summary_stats.chunk_count = stats.chunk_count
+                }
+                .Header | .Footer | .Message | .Chunk | .MessageIndex | .ChunkIndex | .Attachment | .AttachmentIndex | .Metadata | .MetadataIndex | .SummaryOffset | .DataEnd | .Unknown { .. } => ()
+            }
+        }
+    }
+    let schema_count = schemas.len()
+    let channel_count = channels.len()
+    if summary_stats.present {
+        if summary_stats.chunk_count != chunks.len() {
+            fail McapError.SummaryChunkCountMismatch { declared: summary_stats.chunk_count, actual: chunks.len() }
+        }
+        if summary_stats.channel_count != channel_count {
+            fail McapError.SummaryChannelCountMismatch { declared: summary_stats.channel_count, actual: channel_count }
+        }
+        if summary_stats.schema_count != schema_count {
+            fail McapError.SummarySchemaCountMismatch { declared: summary_stats.schema_count, actual: schema_count }
+        }
+    }
+    let event_channel_id: Option<u16> = .None
+    let trigger_channel_id: Option<u16> = .None
+    for pair in channels.into_entries() {
+        let entry = pair.1
+        let schema_role: SchemaRole = match schemas.get_cloned(entry.schema_id) {
+            .Some(role) => role
+            .None => fail McapError.MissingSchema { channel_id: entry.id, schema_id: entry.schema_id }
+        }
+        match entry.role {
+            .Event => {
+                if schema_role != SchemaRole.Events {
+                    fail McapError.ChannelSchemaMismatch { channel_id: entry.id, channel_role: ChannelRole.Event, schema_role }
+                }
+                match event_channel_id {
+                    .Some(_) => fail McapError.DuplicateChannel { role: ChannelRole.Event }
+                    .None => event_channel_id = .Some(entry.id)
+                }
+            }
+            .Trigger => {
+                if schema_role != SchemaRole.Triggers {
+                    fail McapError.ChannelSchemaMismatch { channel_id: entry.id, channel_role: ChannelRole.Trigger, schema_role }
+                }
+                match trigger_channel_id {
+                    .Some(_) => fail McapError.DuplicateChannel { role: ChannelRole.Trigger }
+                    .None => trigger_channel_id = .Some(entry.id)
+                }
+            }
+            .Other => ()
+        }
+    }
+    let event_id: u16 = match event_channel_id {
+        .Some(value) => value
+        .None => fail McapError.MissingEventChannel
+    }
+    let trigger_id: u16 = match trigger_channel_id {
+        .Some(value) => value
+        .None => fail McapError.MissingTriggerChannel
+    }
+    if !run_stats.present {
+        fail McapError.MissingRunStats
+    }
+    let width_u64 = match run_stats.width {
+        .Some(value) => value
+        .None => fail McapError.MissingGeometryField { field: MetadataField.SensorWidth }
+    }
+    let height_u64 = match run_stats.height {
+        .Some(value) => value
+        .None => fail McapError.MissingGeometryField { field: MetadataField.SensorHeight }
+    }
+    if width_u64 == 0u64 || height_u64 == 0u64 || width_u64 > 65535u64 || height_u64 > 65535u64 {
+        fail McapError.InvalidGeometry { width: width_u64, height: height_u64 }
+    }
+    match bench_width {
+        .Some(value) => {
+            if value != width_u64 {
+                fail McapError.GeometryMismatch { field: MetadataField.SensorWidth, run_stats: width_u64, bench: value }
+            }
+        }
+        .None => ()
+    }
+    match bench_height {
+        .Some(value) => {
+            if value != height_u64 {
+                fail McapError.GeometryMismatch { field: MetadataField.SensorHeight, run_stats: height_u64, bench: value }
+            }
+        }
+        .None => ()
+    }
+    if chunks.is_empty() {
+        fail McapError.NoChunks
+    }
+    let geometry = SensorGeometry { width: width_u64.to_u32(), height: height_u64.to_u32() }
+    McapScan {
+        source_bytes: bytes.len()
+        summary_start: footer.summary_start
+        summary_stats
+        chunks
+        channel_ids
+        geometry
+        event_channel_id: event_id
+        trigger_channel_id: trigger_id
+        declared_event_count: run_stats.events_total
+        declared_trigger_count: run_stats.triggers_total
+        schema_count
+        channel_count
+    }
+}
+
+pub fn read_mcap_summary(bytes: [u8]) -> SummaryStats fails { McapError } {
+    let footer = parse_footer(bytes)?
+    let summary_stats = SummaryStats {
+        present: false
+        message_count: 0u64
+        schema_count: 0u64
+        channel_count: 0u64
+        chunk_count: 0u64
+    }
+    if !footer.has_summary {
+        return summary_stats
+    }
+    let summary_reader = std.bytes.Reader.new(bytes)
+    match summary_reader.seek(footer.summary_start) {
+        .Some(_) => ()
+        .None => fail McapError.SummaryBounds { summary_start: footer.summary_start, footer_start: footer.footer_start }
+    }
+    while summary_reader.pos() < footer.footer_start {
+        let record_offset = summary_reader.pos()
+        if footer.footer_start - record_offset < MCAP_RECORD_HEADER_BYTES {
+            fail McapError.RecordHeaderTruncated { offset: record_offset, limit: footer.footer_start }
+        }
+        let opcode_byte = read_u8(mut summary_reader)?
+        let length = read_u64(mut summary_reader)?
+        let body_start = summary_reader.pos()
+        if length > footer.footer_start - body_start {
+            fail McapError.RecordBounds { offset: record_offset, length, limit: footer.footer_start }
+        }
+        let payload: [u8] = match summary_reader.take(length) {
+            .Some(value) => value
+            .None => fail McapError.RecordBounds { offset: record_offset, length, limit: footer.footer_start }
+        }
+        match parse_opcode(opcode_byte) {
+            .Schema => {
+                let _ = parse_schema_payload(payload)?
+            }
+            .Channel => {
+                let _ = parse_channel_payload(payload)?
+            }
+            .Statistics => {
+                if summary_stats.present {
+                    fail McapError.DuplicateStatistics
+                }
+                let stats = parse_statistics_payload(payload)?
+                summary_stats.present = true
+                summary_stats.message_count = stats.message_count
+                summary_stats.schema_count = stats.schema_count
+                summary_stats.channel_count = stats.channel_count
+                summary_stats.chunk_count = stats.chunk_count
+            }
+            .Header | .Footer | .Message | .Chunk | .MessageIndex | .ChunkIndex | .Attachment | .AttachmentIndex | .Metadata | .MetadataIndex | .SummaryOffset | .DataEnd | .Unknown { .. } => ()
+        }
+    }
+    summary_stats
+}
+
+priv fn contains_channel_id(ids: [u16], channel_id: u16) -> bool {
+    for id in ids {
+        if id == channel_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn decode_chunk(bytes: [u8], scan: McapScan, chunk: McapChunk) -> DecodedChunk fails { McapError } {
+    let start = chunk.compressed_offset
+    let size = chunk.compressed_size
+    let length = bytes.len()
+    if start > length || size > length - start {
+        fail McapError.ChunkPayloadBounds { ordinal: chunk.ordinal, compressed_size: size, available: length.saturating_sub(start) }
+    }
+    let file_reader = std.bytes.Reader.new(bytes)
+    match file_reader.seek(start) {
+        .Some(_) => ()
+        .None => fail McapError.ChunkPayloadBounds { ordinal: chunk.ordinal, compressed_size: size, available: length.saturating_sub(start) }
+    }
+    let compressed: [u8] = match file_reader.take(size) {
+        .Some(value) => value
+        .None => fail McapError.ChunkPayloadBounds { ordinal: chunk.ordinal, compressed_size: size, available: length.saturating_sub(start) }
+    }
+    match chunk.compression {
+        .None => {
+            if size != chunk.uncompressed_size {
+                fail McapError.ChunkSizeMismatch { ordinal: chunk.ordinal, expected: chunk.uncompressed_size, actual: size }
+            }
+            decode_chunk_records(compressed, chunk, scan)?
+        }
+        .Zstd => {
+            let decompressed: Vec<u8> = try {
+                std.compress.zstd.decompress(compressed, chunk.uncompressed_size)?
+            } catch {
+                err => fail McapError.DecompressFailed { ordinal: chunk.ordinal, source: err }
+            }
+            let actual = decompressed.len()
+            if actual != chunk.uncompressed_size {
+                fail McapError.ChunkSizeMismatch { ordinal: chunk.ordinal, expected: chunk.uncompressed_size, actual }
+            }
+            let decoded = decode_chunk_records(decompressed.view_of(), chunk, scan)?
+            decoded.retained_bytes = decoded.retained_bytes.saturating_add(decompressed.cap())
+            decoded
+        }
+    }
+}
+
+priv fn decode_chunk_records(data: [u8], chunk: McapChunk, scan: McapScan) -> DecodedChunk fails { McapError } {
+    let sensor_messages: Vec<SensorMessage> = Vec.new()
+    let activity: Vec<ActivityBucket> = Vec.new()
+    let reader = std.bytes.Reader.new(data)
+    let message_count = 0u64
+    let event_count = 0u64
+    let trigger_count = 0u64
+    let log_start: Option<u64> = .None
+    let log_end: Option<u64> = .None
+    let last_event_us: Option<u64> = .None
+    let last_trigger_us: Option<u64> = .None
+    while !reader.is_empty() {
+        let record_offset = reader.pos()
+        let opcode_byte = read_u8(mut reader)?
+        let length = read_u64(mut reader)?
+        let available = reader.remaining()
+        if length > available {
+            fail McapError.RecordBounds { offset: record_offset, length, limit: data.len() }
+        }
+        let payload: [u8] = match reader.take(length) {
+            .Some(value) => value
+            .None => fail McapError.RecordBounds { offset: record_offset, length, limit: data.len() }
+        }
+        match parse_opcode(opcode_byte) {
+            .Schema => {
+                let _ = parse_schema_payload(payload)?
+            }
+            .Channel => {
+                let _ = parse_channel_payload(payload)?
+            }
+            .Message => {
+                let message_reader = std.bytes.Reader.new(payload)
+                let channel_id = read_u16(mut message_reader)?
+                let _sequence = read_u32(mut message_reader)?
+                let log_time = read_u64(mut message_reader)?
+                let _publish_time = read_u64(mut message_reader)?
+                let payload_len = message_reader.remaining()
+                let message_data: [u8] = match message_reader.take(payload_len) {
+                    .Some(value) => value
+                    .None => fail McapError.FieldTruncated { offset: message_reader.pos(), need: payload_len }
+                }
+                message_count += 1u64
+                match log_start {
+                    .Some(existing) => {
+                        if log_time < existing {
+                            log_start = .Some(log_time)
+                        }
+                    }
+                    .None => log_start = .Some(log_time)
+                }
+                match log_end {
+                    .Some(existing) => {
+                        if log_time > existing {
+                            log_end = .Some(log_time)
+                        }
+                    }
+                    .None => log_end = .Some(log_time)
+                }
+                if channel_id == scan.event_channel_id {
+                    let summary = try {
+                        decode_event_payload(message_data, scan.geometry)?
+                    } catch {
+                        err => fail McapError.Payload { source: err }
+                    }
+                    if summary.count > 0u64 {
+                        match last_event_us {
+                            .Some(previous) => {
+                                if summary.first_us < previous {
+                                    fail McapError.TimestampRegression { stream: SensorKind.Event, chunk_ordinal: chunk.ordinal, previous_us: previous, first_us: summary.first_us }
+                                }
+                            }
+                            .None => ()
+                        }
+                        last_event_us = .Some(summary.last_us)
+                        let ordinal = sensor_messages.len()
+                        sensor_messages.push(SensorMessage {
+                            kind: SensorKind.Event
+                            message_ordinal: ordinal
+                            log_time
+                            first_us: summary.first_us
+                            last_us: summary.last_us
+                            count: summary.count
+                        })
+                        event_count = event_count.saturating_add(summary.count)
+                        for bucket in summary.buckets {
+                            merge_activity_bucket(mut activity, bucket.bucket_index, bucket.on_count, bucket.off_count)
+                        }
+                    }
+                } else if channel_id == scan.trigger_channel_id {
+                    let summary = try {
+                        decode_trigger_payload(message_data)?
+                    } catch {
+                        err => fail McapError.Payload { source: err }
+                    }
+                    if summary.count > 0u64 {
+                        match last_trigger_us {
+                            .Some(previous) => {
+                                if summary.first_us < previous {
+                                    fail McapError.TimestampRegression { stream: SensorKind.Trigger, chunk_ordinal: chunk.ordinal, previous_us: previous, first_us: summary.first_us }
+                                }
+                            }
+                            .None => ()
+                        }
+                        last_trigger_us = .Some(summary.last_us)
+                        let ordinal = sensor_messages.len()
+                        sensor_messages.push(SensorMessage {
+                            kind: SensorKind.Trigger
+                            message_ordinal: ordinal
+                            log_time
+                            first_us: summary.first_us
+                            last_us: summary.last_us
+                            count: summary.count
+                        })
+                        trigger_count = trigger_count.saturating_add(summary.count)
+                    }
+                } else if !contains_channel_id(scan.channel_ids.view_of(), channel_id) {
+                    fail McapError.UnknownChannel { channel_id, chunk_ordinal: chunk.ordinal }
+                }
+            }
+            .Header | .Footer | .Chunk | .MessageIndex | .ChunkIndex | .Attachment | .AttachmentIndex | .Statistics | .Metadata | .MetadataIndex | .SummaryOffset | .DataEnd | .Unknown { .. } => {
+                fail McapError.UnsupportedRecord { opcode: opcode_byte, chunk_ordinal: chunk.ordinal }
+            }
+        }
+    }
+    let observed_start = if message_count == 0u64 {
+        0u64
+    } else {
+        match log_start {
+            .Some(value) => value
+            .None => fail McapError.ChunkLogBoundsMismatch { ordinal: chunk.ordinal, observed_start: 0u64, observed_end: 0u64, header_start: chunk.message_start_time, header_end: chunk.message_end_time }
+        }
+    }
+    let observed_end = if message_count == 0u64 {
+        0u64
+    } else {
+        match log_end {
+            .Some(value) => value
+            .None => fail McapError.ChunkLogBoundsMismatch { ordinal: chunk.ordinal, observed_start, observed_end: 0u64, header_start: chunk.message_start_time, header_end: chunk.message_end_time }
+        }
+    }
+    if observed_start != chunk.message_start_time || observed_end != chunk.message_end_time {
+        fail McapError.ChunkLogBoundsMismatch { ordinal: chunk.ordinal, observed_start, observed_end, header_start: chunk.message_start_time, header_end: chunk.message_end_time }
+    }
+    let retained_bytes = sensor_messages.cap().saturating_mul(std.mem.size_of<SensorMessage>()).saturating_add(activity.cap().saturating_mul(std.mem.size_of<ActivityBucket>()))
+    DecodedChunk {
+        message_count
+        event_count
+        trigger_count
+        bytes_decompressed: chunk.uncompressed_size
+        retained_bytes
+        sensor_messages
+        activity
+    }
+}

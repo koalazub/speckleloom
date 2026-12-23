@@ -1,0 +1,471 @@
+namespace prophesee_capture
+
+priv fn test_push_string(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn test_record(mut out: Vec<u8>, opcode: u8, body: Vec<u8>) {
+    out.push_byte(opcode)
+    out.push_u64_le(body.len())
+    out.push_bytes(body.view_of())
+}
+
+priv fn test_schema(id: u16, name: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_le(id)
+    test_push_string(mut body, name)
+    test_push_string(mut body, "speckle-bin-v1")
+    body.push_u32_le(4u32)
+    body.push_bytes(b"EVB1")
+    body
+}
+
+priv fn test_channel(id: u16, schema_id: u16, topic: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_le(id)
+    body.push_u16_le(schema_id)
+    test_push_string(mut body, topic)
+    test_push_string(mut body, "speckle-bin-v1")
+    body.push_u32_le(0u32)
+    body
+}
+
+priv fn test_run_stats(events_total: u64, triggers_total: u64) -> Vec<u8> {
+    let map: Vec<u8> = []
+    test_push_string(mut map, "sensor_width")
+    test_push_string(mut map, "16")
+    test_push_string(mut map, "sensor_height")
+    test_push_string(mut map, "16")
+    test_push_string(mut map, "events_total")
+    test_push_string(mut map, "${events_total}")
+    test_push_string(mut map, "triggers_total")
+    test_push_string(mut map, "${triggers_total}")
+    let body: Vec<u8> = []
+    test_push_string(mut body, "run_stats")
+    body.push_u32_le(map.len().to_u32())
+    body.push_bytes(map.view_of())
+    body
+}
+
+priv fn test_statistics(message_count: u64, schema_count: u16, channel_count: u32, chunk_count: u32) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u64_le(message_count)
+    body.push_u16_le(schema_count)
+    body.push_u32_le(channel_count)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(chunk_count)
+    body.push_u64_le(0u64)
+    body.push_u64_le(0u64)
+    body.push_u32_le(0u32)
+    body
+}
+
+priv fn test_event_payload() -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push_str("EVB1")
+    payload.push_u32_le(2u32)
+    payload.push_u64_le(100u64)
+    payload.push_u32_le(0u32)
+    payload.push_u16_le(1u16)
+    payload.push_u16_le(2u16)
+    payload.push_byte(1u8)
+    payload.push_byte(0u8)
+    payload.push_u32_le(5u32)
+    payload.push_u16_le(3u16)
+    payload.push_u16_le(4u16)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload
+}
+
+priv fn test_trigger_payload() -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push_str("TRG1")
+    payload.push_u32_le(1u32)
+    payload.push_u64_le(104u64)
+    payload.push_byte(7u8)
+    payload.push_byte(1u8)
+    payload
+}
+
+priv fn test_message(channel_id: u16, sequence: u32, log_time: u64, payload: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_u16_le(channel_id)
+    body.push_u32_le(sequence)
+    body.push_u64_le(log_time)
+    body.push_u64_le(log_time)
+    body.push_bytes(payload.view_of())
+    body
+}
+
+priv fn test_inner_records() -> Vec<u8> {
+    let inner: Vec<u8> = []
+    let event_payload = test_event_payload()
+    let event_message = test_message(1u16, 0u32, 1000u64, event_payload)
+    test_record(mut inner, 5u8, event_message)
+    let trigger_payload = test_trigger_payload()
+    let trigger_message = test_message(2u16, 0u32, 1005u64, trigger_payload)
+    test_record(mut inner, 5u8, trigger_message)
+    inner
+}
+
+priv fn test_mcap(compression: str) -> Vec<u8> {
+    let inner = test_inner_records()
+    let uncompressed_size = inner.len()
+    let chunk_data: Vec<u8> = if compression == "zstd" { std.compress.zstd.compress(inner.view_of()) } else { inner.clone() }
+    let out: Vec<u8> = []
+    out.push_bytes(MCAP_MAGIC)
+    let header: Vec<u8> = []
+    test_push_string(mut header, "")
+    test_push_string(mut header, "blood-test")
+    test_record(mut out, 1u8, header)
+    test_record(mut out, 3u8, test_schema(1u16, "speckle.events.v1"))
+    test_record(mut out, 3u8, test_schema(2u16, "speckle.triggers.v1"))
+    test_record(mut out, 4u8, test_channel(1u16, 1u16, "/events"))
+    test_record(mut out, 4u8, test_channel(2u16, 2u16, "/triggers"))
+    test_record(mut out, 12u8, test_run_stats(2u64, 1u64))
+    let chunk_body: Vec<u8> = []
+    chunk_body.push_u64_le(1000u64)
+    chunk_body.push_u64_le(1005u64)
+    chunk_body.push_u64_le(uncompressed_size)
+    chunk_body.push_u32_le(0u32)
+    test_push_string(mut chunk_body, compression)
+    chunk_body.push_u64_le(chunk_data.len())
+    chunk_body.push_bytes(chunk_data.view_of())
+    test_record(mut out, 6u8, chunk_body)
+    let data_end: Vec<u8> = []
+    data_end.push_u32_le(0u32)
+    test_record(mut out, 15u8, data_end)
+    let summary_start = out.len()
+    test_record(mut out, 11u8, test_statistics(2u64, 2u16, 2u32, 1u32))
+    let footer: Vec<u8> = []
+    footer.push_u64_le(summary_start)
+    footer.push_u64_le(0u64)
+    footer.push_u32_le(0u32)
+    test_record(mut out, 2u8, footer)
+    out.push_bytes(MCAP_MAGIC)
+    out
+}
+
+test "EVB1 and TRG1 payloads decode with typed validation" {
+    let geometry = SensorGeometry { width: 16u32, height: 16u32 }
+    let events = test_event_payload()
+    let summary = decode_event_payload(events.view_of(), geometry)?
+    assert summary.count == 2u64
+    assert summary.first_us == 100u64
+    assert summary.last_us == 105u64
+    assert summary.on_count == 1u64
+    assert summary.off_count == 1u64
+    assert summary.buckets.len() == 1u64
+    let bucket = summary.buckets.items.get(0u64)
+    assert bucket.on_count == 1u64
+    assert bucket.off_count == 1u64
+
+    let triggers = test_trigger_payload()
+    let trigger = decode_trigger_payload(triggers.view_of())?
+    assert trigger.count == 1u64
+    assert trigger.first_us == 104u64
+    assert trigger.last_us == 104u64
+
+    let bad_geometry = events.clone()
+    bad_geometry.put_u16_le(20u64, 16u16)
+    let geometry_failed = try {
+        let _ = decode_event_payload(bad_geometry.view_of(), geometry)?
+        false
+    } catch {
+        err => match err {
+            .CoordinateOutOfGeometry { ordinal, x, y, width, height } => ordinal == 0u64 && x == 16u16 && y == 2u16 && width == 16u32 && height == 16u32
+            _ => false
+        }
+    }
+    assert geometry_failed
+
+    let bad_polarity = events.clone()
+    std.bytes.set_byte(mut bad_polarity, 24u64, 2u8)
+    let polarity_failed = try {
+        let _ = decode_event_payload(bad_polarity.view_of(), geometry)?
+        false
+    } catch {
+        err => match err {
+            .InvalidPolarity { ordinal, value } => ordinal == 0u64 && value == 2u8
+            _ => false
+        }
+    }
+    assert polarity_failed
+
+    let bad_padding = events.clone()
+    std.bytes.set_byte(mut bad_padding, 25u64, 1u8)
+    let padding_failed = try {
+        let _ = decode_event_payload(bad_padding.view_of(), geometry)?
+        false
+    } catch {
+        err => match err {
+            .NonZeroPadding { ordinal, value } => ordinal == 0u64 && value == 1u8
+            _ => false
+        }
+    }
+    assert padding_failed
+
+    let regress = events.clone()
+    regress.put_u32_le(16u64, 5u32)
+    regress.put_u32_le(26u64, 3u32)
+    let regression_failed = try {
+        let _ = decode_event_payload(regress.view_of(), geometry)?
+        false
+    } catch {
+        err => match err {
+            .EventTimestampRegression { ordinal, previous_delta_us, delta_us } => ordinal == 1u64 && previous_delta_us == 5u32 && delta_us == 3u32
+            _ => false
+        }
+    }
+    assert regression_failed
+
+    let overflow = events.clone()
+    overflow.put_u64_le(8u64, std.u64.MAX)
+    overflow.put_u32_le(16u64, 1u32)
+    let overflow_failed = try {
+        let _ = decode_event_payload(overflow.view_of(), geometry)?
+        false
+    } catch {
+        err => match err {
+            .TimestampOverflow { ordinal, base_us, delta_us } => ordinal == 0u64 && base_us == std.u64.MAX && delta_us == 1u32
+            _ => false
+        }
+    }
+    assert overflow_failed
+
+    let bad_trigger = triggers.clone()
+    std.bytes.set_byte(mut bad_trigger, 17u64, 2u8)
+    let rising_failed = try {
+        let _ = decode_trigger_payload(bad_trigger.view_of())?
+        false
+    } catch {
+        err => match err {
+            .InvalidRising { ordinal, value } => ordinal == 0u64 && value == 2u8
+            _ => false
+        }
+    }
+    assert rising_failed
+}
+
+test "MCAP scan decodes raw chunks, geometry and declared counts" {
+    let bytes = test_mcap("")
+    let scan = scan_mcap(bytes.view_of())?
+    assert scan.source_bytes == bytes.len()
+    assert scan.geometry.width == 16u32 && scan.geometry.height == 16u32
+    assert scan.chunks.len() == 1u64
+    assert scan.event_channel_id == 1u16
+    assert scan.trigger_channel_id == 2u16
+    assert scan.declared_event_count == .Some(2u64)
+    assert scan.declared_trigger_count == .Some(1u64)
+    assert scan.summary_stats.present
+    assert scan.summary_stats.message_count == 2u64
+    assert scan.summary_stats.chunk_count == 1u64
+    assert scan.schema_count == 2u64
+    assert scan.channel_count == 2u64
+    let summary = read_mcap_summary(bytes.view_of())?
+    assert summary.present
+    assert summary.message_count == 2u64
+    let chunk = match scan.chunks.get_cloned(0u64) {
+        .Some(value) => value
+        .None => fail McapError.NoChunks
+    }
+    assert chunk.compression is .None
+    let decoded = decode_chunk(bytes.view_of(), scan, chunk)?
+    assert decoded.message_count == 2u64
+    assert decoded.event_count == 2u64
+    assert decoded.trigger_count == 1u64
+    assert decoded.sensor_messages.len() == 2u64
+    assert decoded.activity.len() == 1u64
+    assert decoded.retained_bytes > 0u64
+}
+
+test "MCAP scan decodes zstd-compressed chunks" {
+    let bytes = test_mcap("zstd")
+    let scan = scan_mcap(bytes.view_of())?
+    let chunk = match scan.chunks.get_cloned(0u64) {
+        .Some(value) => value
+        .None => fail McapError.NoChunks
+    }
+    assert chunk.compression is .Zstd
+    let decoded = decode_chunk(bytes.view_of(), scan, chunk)?
+    assert decoded.message_count == 2u64
+    assert decoded.event_count == 2u64
+    assert decoded.trigger_count == 1u64
+    assert decoded.bytes_decompressed == chunk.uncompressed_size
+}
+
+test "MCAP rejects unsupported compression, bad magic and truncation with typed errors" {
+    let unsupported = test_mcap("lz4")
+    let compression_failed = try {
+        let _ = scan_mcap(unsupported.view_of())?
+        false
+    } catch {
+        err => match err {
+            .UnsupportedCompression { ordinal, compression } => ordinal == 0u64 && compression == "lz4"
+            _ => false
+        }
+    }
+    assert compression_failed
+
+    let corrupt = test_mcap("")
+    std.bytes.set_byte(mut corrupt, 0u64, 0u8)
+    let magic_failed = try {
+        let _ = scan_mcap(corrupt.view_of())?
+        false
+    } catch {
+        err => match err {
+            .BadMagic { at_end } => !at_end
+            _ => false
+        }
+    }
+    assert magic_failed
+
+    let empty: Vec<u8> = []
+    let short_failed = try {
+        let _ = scan_mcap(empty.view_of())?
+        false
+    } catch {
+        err => match err {
+            .TooShort { actual, minimum } => actual == 0u64 && minimum == 45u64
+            _ => false
+        }
+    }
+    assert short_failed
+
+    let bad_payload = test_event_payload()
+    bad_payload.put_u16_le(20u64, 40u16)
+    let decoded_error = try {
+        let geometry = SensorGeometry { width: 16u32, height: 16u32 }
+        let _ = decode_event_payload(bad_payload.view_of(), geometry)?
+        false
+    } catch {
+        err => match err {
+            .CoordinateOutOfGeometry { ordinal, .. } => ordinal == 0u64
+            _ => false
+        }
+    }
+    assert decoded_error
+}
+
+test "pure Blood replay benchmark measures real metrics and emits full json" {
+    let bytes = test_mcap("")
+    let source_bytes = bytes.len()
+    provide { std.sys.Clock.Fixed } {
+        let report = run_replay_benchmark("/fixtures/raw.mcap", bytes, 3u64)?
+        assert !report.fixture
+        assert report.source_bytes == source_bytes
+        assert report.event_count == 2u64
+        assert report.trigger_count == 1u64
+        assert report.declared_event_count == 2u64
+        assert report.declared_trigger_count == 1u64
+        assert report.declared_message_count == 2u64
+        assert report.chunk_count == 1u64
+        assert report.index_bytes > 0u64
+        assert report.open_chunks_decoded == 0u64
+        assert report.open_bytes_decompressed == 0u64
+        assert report.index_phase_at_first_batch is .Indexing
+        assert report.indexed_event_count == 2u64
+        assert report.indexed_trigger_count == 1u64
+        assert report.activity_bins == 256u64
+        assert report.batches >= 1u64
+        assert report.seek_count == 3u64
+        assert report.seek_strategy is .ChunkIndex
+        assert report.max_events_per_batch == 65_536u64
+        assert report.peak_reader_retained_bytes >= source_bytes
+        assert report.peak_batch_retained_bytes > 0u64
+        assert report.peak_retained_bytes >= report.peak_reader_retained_bytes
+        assert report.open_ms >= 0.0f64
+        assert report.summary_load_ms >= 0.0f64
+        assert report.index_wait_ms >= 0.0f64
+        assert report.first_batch_latency_ms >= 0.0f64
+        assert report.sequential_elapsed_ms >= 0.0f64
+        assert report.sequential_events_per_s >= 0.0f64
+        assert report.seek_first_batch_p50_ms >= 0.0f64
+        assert report.seek_first_batch_p95_ms >= 0.0f64
+        let json = bench_report_json(report)
+        let fields: [str] = [
+            "source",
+            "fixture",
+            "source_bytes",
+            "event_count",
+            "trigger_count",
+            "declared_event_count",
+            "declared_trigger_count",
+            "declared_message_count",
+            "chunk_count",
+            "index_bytes",
+            "open_ms",
+            "summary_load_ms",
+            "open_chunks_decoded",
+            "open_bytes_decompressed",
+            "index_phase_at_first_batch",
+            "index_wait_ms",
+            "indexed_event_count",
+            "indexed_trigger_count",
+            "activity_bins",
+            "first_batch_latency_ms",
+            "batches",
+            "sequential_elapsed_ms",
+            "sequential_events_per_s",
+            "seek_count",
+            "seek_first_batch_p50_ms",
+            "seek_first_batch_p95_ms",
+            "peak_retained_bytes",
+            "peak_reader_retained_bytes",
+            "peak_batch_retained_bytes",
+            "seek_strategy",
+            "max_events_per_batch",
+        ]
+        for field in fields {
+            let marker = "  \"${field}\":"
+            assert json.contains(marker)
+        }
+        assert json.contains("\"source\": \"/fixtures/raw.mcap\",")
+        assert json.contains("\"fixture\": false")
+        assert json.contains("\"event_count\": 2,")
+        assert json.contains("\"trigger_count\": 1,")
+        assert json.contains("\"chunk_count\": 1,")
+        assert json.contains("\"index_phase_at_first_batch\": \"Indexing\"")
+        assert json.contains("\"seek_strategy\": \"chunk_index\"")
+        assert json.contains("\"max_events_per_batch\": 65536")
+        assert json.ends_with("}\n")
+        let lower = std.text.lower(json)
+        assert !lower.contains("nan")
+        assert !lower.contains("inf")
+    }
+}
+
+test "zstd replay benchmark reports the same counts" {
+    let bytes = test_mcap("zstd")
+    provide { std.sys.Clock.Fixed } {
+        let report = run_replay_benchmark("/fixtures/zstd.mcap", bytes, 1u64)?
+        assert report.event_count == 2u64
+        assert report.trigger_count == 1u64
+        assert report.chunk_count == 1u64
+        assert report.seek_count == 1u64
+    }
+}
+
+test "json string literal escapes quotes, backslashes and controls" {
+    let escaped = json_string_literal("/tmp/a\"b\\c.mcap")
+    assert escaped == "\"/tmp/a\\\"b\\\\c.mcap\""
+    let controls = json_string_literal("a\nb\tc")
+    assert controls == "\"a\\nb\\tc\""
+}
+
+test "cli replay writes the json report through the filesystem" {
+    let bytes = test_mcap("")
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        std.sys.Fs.write("/in.mcap", bytes)?
+        let status = run_bench_replay("/in.mcap", "/out.json", 2u64)
+        assert status == 0u8
+        let text = std.sys.Fs.read_text("/out.json")?
+        assert text.contains("\"event_count\": 2,")
+        assert text.contains("\"trigger_count\": 1,")
+        assert text.contains("\"seek_count\": 2,")
+        assert text.ends_with("}\n")
+    }
+}
