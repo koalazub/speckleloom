@@ -176,27 +176,4 @@ mod tests {
             "--voice-command"
         )]));
     }
-
-    #[test]
-    fn voice_commands_setting_defaults_on_and_round_trips_through_persistence() {
-        use crate::settings::{Settings, SettingsChanges};
-        assert!(Settings::default().voice_commands());
-        let path = std::env::temp_dir().join(format!(
-            "prophesee-voice-settings-{}.conf",
-            std::process::id()
-        ));
-        let stored = Settings::default()
-            .changed(SettingsChanges {
-                voice_commands: Some(false),
-                ..Default::default()
-            })
-            .expect("voice command test operation");
-        assert!(!stored.voice_commands());
-        stored.save_to(&path).expect("voice command test operation");
-        let loaded = Settings::load_from(&path).expect("persisted voice setting");
-        assert!(!loaded.voice_commands());
-        if let Err(error) = std::fs::remove_file(path) {
-            eprintln!("could not remove voice settings fixture: {error}");
-        }
-    }
 }

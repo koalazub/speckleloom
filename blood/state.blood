@@ -25,6 +25,7 @@ pub struct AppState {
     pub recording_phase: RecordingPhase = RecordingPhase.Idle
     pub preview_sequence: u64 = 0u64
     pub preview_sensor_clock_us: u64 = 0u64
+    pub preview_image: ui.ImageId = ui.ImageId.none()
     pub preview_width: u32 = 1280u32
     pub preview_height: u32 = 720u32
     pub preview_positive: u64 = 0u64

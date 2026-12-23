@@ -1,9 +1,6 @@
-#[path = "../ui_design/format.rs"]
 pub mod format;
-#[path = "../ui_design/layout.rs"]
 pub mod layout;
-#[path = "../rune_ui/tokens.rs"]
-pub mod tokens;
+pub use crate::rune_ui::tokens;
 
 pub use format::*;
 pub use layout::*;

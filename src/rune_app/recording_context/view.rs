@@ -988,7 +988,7 @@ fn footer(
     locked: bool,
     status: String,
 ) -> El {
-    let mut footer = pane(
+    let footer = pane(
         "context-footer",
         "Recording context actions",
         view_context.dark,

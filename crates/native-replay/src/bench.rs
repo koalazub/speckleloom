@@ -292,18 +292,9 @@ pub fn run_replay_bench(
     } else {
         0.0
     };
-    let declared_event_count = match info.declared_event_count {
-        Some(count) => count,
-        None => 0,
-    };
-    let declared_trigger_count = match info.declared_trigger_count {
-        Some(count) => count,
-        None => 0,
-    };
-    let declared_message_count = match info.declared_message_count {
-        Some(count) => count,
-        None => 0,
-    };
+    let declared_event_count = info.declared_event_count.unwrap_or(0);
+    let declared_trigger_count = info.declared_trigger_count.unwrap_or(0);
+    let declared_message_count = info.declared_message_count.unwrap_or(0);
     Ok(ReplayBenchReport {
         source: input.to_path_buf(),
         fixture: options.fixture,

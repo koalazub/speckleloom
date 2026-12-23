@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use migration_smoke::smoke::{PresentationFailure, SmokeProbe};
 use rune::compose::{Compositor, DeviceKey, Frame, GpuHandle};
+use rune_smoke::smoke::{PresentationFailure, SmokeProbe};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub const SLOT: u32 = 1;

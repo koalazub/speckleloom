@@ -248,8 +248,8 @@ fn preview_synthetic_step_tracks_palette_pixels_and_stats() -> TestResult<()> {
         )
     };
     assert!(first_sequence > 0);
-    for chunk in rgba.chunks_exact(4) {
-        let pixel: [u8; 4] = chunk.try_into()?;
+    for chunk in rgba.as_chunks::<4>().0 {
+        let pixel: [u8; 4] = *chunk;
         assert!(
             pixel == PREVIEW_BACKGROUND_RGBA
                 || pixel == PREVIEW_POSITIVE_RGBA

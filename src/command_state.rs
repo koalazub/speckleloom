@@ -1373,10 +1373,6 @@ impl CommandState {
         });
     }
 
-    pub(crate) fn sync_preferences(&mut self, preferences: &crate::settings::Settings) {
-        self.sync_core_settings(preferences.core_settings());
-    }
-
     pub(crate) fn observe_source(&mut self, source: ServiceSource) {
         self.run_service_best_effort(ServiceInput::ObserveSource { source });
     }

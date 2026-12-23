@@ -22,7 +22,7 @@ use crate::capture_protocol::{
     recording_context::{self, RecordingContext},
 };
 use crate::command_state::ControlDeliveryFailure;
-use crate::replay_analysis_ui::{
+use crate::replay_analysis::{
     ReplayAnalysisProgressEvent, ReplayAnalysisReady, ReplayAnalysisRequest, ReplayAnalysisResult,
     ReplayExportCancelRequest, ReplayOperation,
 };

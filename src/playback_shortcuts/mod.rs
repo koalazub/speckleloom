@@ -1,6 +1,4 @@
-#[path = "../playback_shortcuts/binding.rs"]
 pub mod binding;
-#[path = "../playback_shortcuts/model.rs"]
 pub mod model;
 
 #[cfg(test)]

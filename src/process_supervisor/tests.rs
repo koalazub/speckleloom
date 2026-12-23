@@ -1064,8 +1064,8 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     assert!(eof_snapshot.replay_analysis_ready.is_some());
 
     let stale_request = ReplayAnalysisRequest {
-        generation: crate::replay_analysis_ui::ReplaySessionGeneration(generation + 1),
-        request_id: crate::replay_analysis_ui::ReplayRequestId(1),
+        generation: crate::replay_analysis::ReplaySessionGeneration(generation + 1),
+        request_id: crate::replay_analysis::ReplayRequestId(1),
         input_path: input.clone(),
         operation: ReplayOperation::SetPlayback { playing: false },
     };
@@ -1079,7 +1079,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: ready.generation,
-            request_id: crate::replay_analysis_ui::ReplayRequestId(1),
+            request_id: crate::replay_analysis::ReplayRequestId(1),
             input_path: input.clone(),
             operation: ReplayOperation::SetPlayback { playing: false },
         })
@@ -1096,7 +1096,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
         1,
         Instant::now() + Duration::from_secs(20),
     );
-    let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+    let crate::replay_analysis::ReplayAnalysisOutcome::Applied {
         snapshot: paused_snapshot,
         ..
     } = paused.outcome
@@ -1108,7 +1108,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: ready.generation,
-            request_id: crate::replay_analysis_ui::ReplayRequestId(2),
+            request_id: crate::replay_analysis::ReplayRequestId(2),
             input_path: input.clone(),
             operation: ReplayOperation::Seek {
                 sensor_time_us: 110,
@@ -1123,7 +1123,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
         2,
         Instant::now() + Duration::from_secs(20),
     );
-    let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+    let crate::replay_analysis::ReplayAnalysisOutcome::Applied {
         snapshot: sought_snapshot,
         temporal_state_reset,
     } = sought.outcome
@@ -1133,9 +1133,9 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     assert_eq!(sought_snapshot.timeline.cursor_us, 110);
     assert!(temporal_state_reset);
 
-    let filters = crate::replay_analysis_ui::ReplayFilterChain {
-        filters: vec![crate::replay_analysis_ui::ReplayFilterSpec::Polarity(
-            crate::replay_analysis_ui::PolarityFilter {
+    let filters = crate::replay_analysis::ReplayFilterChain {
+        filters: vec![crate::replay_analysis::ReplayFilterSpec::Polarity(
+            crate::replay_analysis::PolarityFilter {
                 include_on: true,
                 include_off: false,
             },
@@ -1144,7 +1144,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: ready.generation,
-            request_id: crate::replay_analysis_ui::ReplayRequestId(3),
+            request_id: crate::replay_analysis::ReplayRequestId(3),
             input_path: input.clone(),
             operation: ReplayOperation::SetFilters {
                 filters: filters.clone(),
@@ -1160,7 +1160,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
         3,
         Instant::now() + Duration::from_secs(20),
     );
-    let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+    let crate::replay_analysis::ReplayAnalysisOutcome::Applied {
         snapshot: filtered_snapshot,
         ..
     } = filtered.outcome
@@ -1169,17 +1169,17 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     };
     assert_eq!(filtered_snapshot.filters, filters);
 
-    let range = crate::replay_analysis_ui::SensorTimeRange::new(100, 131)
+    let range = crate::replay_analysis::SensorTimeRange::new(100, 131)
         .expect("process supervisor test operation");
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: ready.generation,
-            request_id: crate::replay_analysis_ui::ReplayRequestId(4),
+            request_id: crate::replay_analysis::ReplayRequestId(4),
             input_path: input.clone(),
             operation: ReplayOperation::ExportClip {
                 range,
-                mode: crate::replay_analysis_ui::ClipExportMode::OriginalEvents,
-                filter_specs: crate::replay_analysis_ui::ReplayFilterChain::empty(),
+                mode: crate::replay_analysis::ClipExportMode::OriginalEvents,
+                filter_specs: crate::replay_analysis::ReplayFilterChain::empty(),
                 output_path: export.clone(),
                 source_generation: ready.generation,
             },
@@ -1192,8 +1192,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
         4,
         Instant::now() + Duration::from_secs(20),
     );
-    let crate::replay_analysis_ui::ReplayAnalysisOutcome::Exported(receipt) = exported.outcome
-    else {
+    let crate::replay_analysis::ReplayAnalysisOutcome::Exported(receipt) = exported.outcome else {
         panic!("clip export was not acknowledged by the replay worker: {exported:?}");
     };
     assert_eq!(receipt.events_written, expected_events);
@@ -1217,7 +1216,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
         supervisor
             .submit_replay_analysis_request(ReplayAnalysisRequest {
                 generation: ready.generation,
-                request_id: crate::replay_analysis_ui::ReplayRequestId(5),
+                request_id: crate::replay_analysis::ReplayRequestId(5),
                 input_path: input.clone(),
                 operation: ReplayOperation::SetPlayback { playing: true },
             })
@@ -1252,7 +1251,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
         supervisor
             .submit_replay_analysis_request(ReplayAnalysisRequest {
                 generation: ready.generation,
-                request_id: crate::replay_analysis_ui::ReplayRequestId(1),
+                request_id: crate::replay_analysis::ReplayRequestId(1),
                 input_path: input.clone(),
                 operation: ReplayOperation::Seek {
                     sensor_time_us: 120,
@@ -1265,7 +1264,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: reopened.generation,
-            request_id: crate::replay_analysis_ui::ReplayRequestId(1),
+            request_id: crate::replay_analysis::ReplayRequestId(1),
             input_path: input.clone(),
             operation: ReplayOperation::Seek {
                 sensor_time_us: 120,
@@ -1282,7 +1281,7 @@ fn replay_analysis_handshake_and_reopen_cycle() {
     );
     assert!(matches!(
         reopened_seek.outcome,
-        crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied { .. }
+        crate::replay_analysis::ReplayAnalysisOutcome::Applied { .. }
     ));
     supervisor.stop();
     let reopened_stopped = wait_for_event(
@@ -1343,7 +1342,7 @@ fn replay_analysis_relocates_after_rename_and_accepts_playback() {
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: ready.generation,
-            request_id: crate::replay_analysis_ui::ReplayRequestId(1),
+            request_id: crate::replay_analysis::ReplayRequestId(1),
             input_path: renamed.clone(),
             operation: ReplayOperation::RelocateSource {
                 path: renamed.clone(),
@@ -1357,7 +1356,7 @@ fn replay_analysis_relocates_after_rename_and_accepts_playback() {
         1,
         Instant::now() + Duration::from_secs(20),
     );
-    let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+    let crate::replay_analysis::ReplayAnalysisOutcome::Applied {
         snapshot: relocated_snapshot,
         ..
     } = relocated.outcome
@@ -1388,7 +1387,7 @@ fn replay_analysis_relocates_after_rename_and_accepts_playback() {
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: ready.generation,
-            request_id: crate::replay_analysis_ui::ReplayRequestId(2),
+            request_id: crate::replay_analysis::ReplayRequestId(2),
             input_path: renamed.clone(),
             operation: ReplayOperation::SetPlayback { playing: true },
         })
@@ -1400,7 +1399,7 @@ fn replay_analysis_relocates_after_rename_and_accepts_playback() {
         2,
         Instant::now() + Duration::from_secs(20),
     );
-    let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+    let crate::replay_analysis::ReplayAnalysisOutcome::Applied {
         snapshot: played_snapshot,
         ..
     } = played.outcome
@@ -1507,7 +1506,7 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: ready.generation,
-            request_id: crate::replay_analysis_ui::ReplayRequestId(1),
+            request_id: crate::replay_analysis::ReplayRequestId(1),
             input_path: canonical.clone(),
             operation: ReplayOperation::SetPlaybackLoop { enabled: true },
         })
@@ -1519,7 +1518,7 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
         1,
         Instant::now() + Duration::from_secs(10),
     );
-    let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+    let crate::replay_analysis::ReplayAnalysisOutcome::Applied {
         snapshot: looped_snapshot,
         ..
     } = looped.outcome
@@ -1564,10 +1563,10 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: ready.generation,
-            request_id: crate::replay_analysis_ui::ReplayRequestId(2),
+            request_id: crate::replay_analysis::ReplayRequestId(2),
             input_path: canonical.clone(),
             operation: ReplayOperation::SelectRange {
-                range: crate::replay_analysis_ui::SensorTimeRange::new(
+                range: crate::replay_analysis::SensorTimeRange::new(
                     range_start,
                     u128::from(range_end_exclusive),
                 )
@@ -1582,7 +1581,7 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
         2,
         Instant::now() + Duration::from_secs(10),
     );
-    let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+    let crate::replay_analysis::ReplayAnalysisOutcome::Applied {
         snapshot: ranged_snapshot,
         ..
     } = ranged.outcome
@@ -1627,7 +1626,7 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
             generation: ready.generation,
-            request_id: crate::replay_analysis_ui::ReplayRequestId(3),
+            request_id: crate::replay_analysis::ReplayRequestId(3),
             input_path: canonical.clone(),
             operation: ReplayOperation::SetPlaybackLoop { enabled: false },
         })
@@ -1639,7 +1638,7 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
         3,
         Instant::now() + Duration::from_secs(10),
     );
-    let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+    let crate::replay_analysis::ReplayAnalysisOutcome::Applied {
         snapshot: unlooped_snapshot,
         ..
     } = unlooped.outcome

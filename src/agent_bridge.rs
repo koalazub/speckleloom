@@ -1,9 +1,5 @@
 use std::path::PathBuf;
 
-#[cfg(test)]
-#[path = "agent_bridge/legacy.rs"]
-mod legacy;
-
 fn env_path_value(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) => Some(value),

@@ -1,0 +1,447 @@
+namespace prophesee_capture
+
+pub const BENCH_WIDTH: u32 = 1280u32
+pub const BENCH_HEIGHT: u32 = 720u32
+pub const BENCH_ACCUMULATION_MS: u32 = 10u32
+pub const BENCH_EVENTS_PER_FRAME: u64 = 50_000u64
+pub const BENCH_FRAME_INTERVAL_US: u64 = 16_666u64
+
+@derive(Copy, Eq)
+pub struct TruthPixelComparison {
+    pub pixels: u64
+    pub mismatches: u64
+    pub truth_background_pixels: u64
+    pub truth_positive_pixels: u64
+    pub truth_negative_pixels: u64
+    pub truth_other_pixels: u64
+    pub rendered_background_pixels: u64
+    pub rendered_positive_pixels: u64
+    pub rendered_negative_pixels: u64
+    pub rendered_other_pixels: u64
+}
+
+pub struct TruthRenderReport {
+    pub frame_ok: bool
+    pub upload_ok: bool
+    pub readback_ok: bool
+    pub comparison: TruthPixelComparison
+}
+
+pub struct BenchReport {
+    pub width: u32
+    pub height: u32
+    pub accumulation_ms: u32
+    pub frames: u64
+    pub events_per_frame: u64
+    pub events: u64
+    pub frame_interval_us: u64
+    pub backend_events_processed: u64
+    pub backend_frames_built: u64
+    pub backend_retained_bytes: u64
+    pub truth_cpu_ok: bool
+    pub truth_metal_ok: bool
+    pub backend_step_p50_us: u64
+    pub backend_step_p95_us: u64
+    pub texture_upload_p50_us: u64
+    pub texture_upload_p95_us: u64
+    pub ui_step_p50_us: u64
+    pub ui_step_p95_us: u64
+    pub present_p50_us: u64
+    pub present_p95_us: u64
+    pub total_frame_p50_us: u64
+    pub total_frame_p95_us: u64
+    pub screenshot_saved: bool
+    pub ui_millions_events_per_s_milli: u64
+    pub truth_render: TruthRenderReport
+    pub palette_ok: bool
+    pub rendered_truth_ok: bool
+}
+
+priv struct TruthState {
+    image: ui.ImageId
+}
+
+priv fn draw_truth(s: TruthState, mut v: ui.View<Msg>) {
+    let root_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+    v.stack("truth-root", ui.Box { w: .Fill, h: .Fill, style: root_style }, |mut v| {
+        v.image("truth-image", ui.Size { w: BENCH_WIDTH.to_f32(), h: BENCH_HEIGHT.to_f32() }, s.image)
+    })
+}
+
+pub fn elapsed_us(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns > start_ns { (end_ns - start_ns) / 1000u64 } else { 0u64 }
+}
+
+pub fn percentile_us(mut samples: Vec<u64>, percentile: u64) -> u64 {
+    let count: u64 = samples.len()
+    if count == 0u64 { return 0u64 }
+    samples.sort()
+    let pct: u64 = if percentile > 100u64 { 100u64 } else { percentile }
+    let last: u64 = count - 1u64
+    let scaled: u64 = std.u64.saturating_add(std.u64.saturating_mul(last, pct), 50u64)
+    let index: u64 = scaled / 100u64
+    samples[index]
+}
+
+pub fn TruthPixelComparison.palette_ok(c: TruthPixelComparison) -> bool {
+    c.pixels > 0u64
+        && c.truth_other_pixels == 0u64
+        && c.rendered_other_pixels == 0u64
+        && c.truth_background_pixels == c.rendered_background_pixels
+        && c.truth_positive_pixels == c.rendered_positive_pixels
+        && c.truth_negative_pixels == c.rendered_negative_pixels
+}
+
+pub fn failed_truth_comparison(pixels: u64) -> TruthPixelComparison {
+    TruthPixelComparison {
+        pixels
+        mismatches: pixels
+        truth_background_pixels: 0u64
+        truth_positive_pixels: 0u64
+        truth_negative_pixels: 0u64
+        truth_other_pixels: 0u64
+        rendered_background_pixels: 0u64
+        rendered_positive_pixels: 0u64
+        rendered_negative_pixels: 0u64
+        rendered_other_pixels: 0u64
+    }
+}
+
+pub fn compare_rgba_truth_to_bgra(rgba: [u8], bgra: [u8]) -> TruthPixelComparison {
+    let rgba_pixels: u64 = rgba.len / 4u64
+    let bgra_pixels: u64 = bgra.len / 4u64
+    let pixels: u64 = if rgba_pixels < bgra_pixels { rgba_pixels } else { bgra_pixels }
+    let mismatches: u64 = 0u64
+    let truth_background: u64 = 0u64
+    let truth_positive: u64 = 0u64
+    let truth_negative: u64 = 0u64
+    let truth_other: u64 = 0u64
+    let rendered_background: u64 = 0u64
+    let rendered_positive: u64 = 0u64
+    let rendered_negative: u64 = 0u64
+    let rendered_other: u64 = 0u64
+    for i in 0u64..pixels {
+        let off: u64 = i * 4u64
+        let r: u8 = rgba[off]
+        let g: u8 = rgba[off + 1u64]
+        let b: u8 = rgba[off + 2u64]
+        let a: u8 = rgba[off + 3u64]
+        if r == 0u8 && g == 0u8 && b == 0u8 && a == 255u8 {
+            truth_background += 1u64
+        } else if r == 255u8 && g == 205u8 && b == 0u8 && a == 255u8 {
+            truth_positive += 1u64
+        } else if r == 0u8 && g == 184u8 && b == 255u8 && a == 255u8 {
+            truth_negative += 1u64
+        } else {
+            truth_other += 1u64
+        }
+        let rb: u8 = bgra[off]
+        let rg: u8 = bgra[off + 1u64]
+        let rr: u8 = bgra[off + 2u64]
+        let ra: u8 = bgra[off + 3u64]
+        if rb == 0u8 && rg == 0u8 && rr == 0u8 && ra == 255u8 {
+            rendered_background += 1u64
+        } else if rb == 0u8 && rg == 205u8 && rr == 255u8 && ra == 255u8 {
+            rendered_positive += 1u64
+        } else if rb == 255u8 && rg == 184u8 && rr == 0u8 && ra == 255u8 {
+            rendered_negative += 1u64
+        } else {
+            rendered_other += 1u64
+        }
+        if rb != b || rg != g || rr != r || ra != a {
+            mismatches += 1u64
+        }
+    }
+    TruthPixelComparison {
+        pixels
+        mismatches
+        truth_background_pixels: truth_background
+        truth_positive_pixels: truth_positive
+        truth_negative_pixels: truth_negative
+        truth_other_pixels: truth_other
+        rendered_background_pixels: rendered_background
+        rendered_positive_pixels: rendered_positive
+        rendered_negative_pixels: rendered_negative
+        rendered_other_pixels: rendered_other
+    }
+}
+
+priv fn render_truth_window(truth_rgba: [u8]) -> TruthRenderReport needs { ui.WindowHost } {
+    let total_bytes: u64 = truth_rgba.len
+    let total_pixels: u64 = total_bytes / 4u64
+    let failed = failed_truth_comparison(total_pixels)
+    if total_bytes == 0u64 {
+        return TruthRenderReport { frame_ok: true, upload_ok: false, readback_ok: false, comparison: failed }
+    }
+    let sh = ui.Window.open(
+        BENCH_WIDTH.to_f32(),
+        BENCH_HEIGHT.to_f32(),
+        "Prophesee Capture Truth",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+    )
+    if !sh.is_open() {
+        return TruthRenderReport { frame_ok: true, upload_ok: false, readback_ok: false, comparison: failed }
+    }
+    defer sh.close()
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    if !sh.upload_external(slot, truth_rgba, BENCH_WIDTH.to_u64(), BENCH_HEIGHT.to_u64(), ui.PixelOrder.Rgba8) {
+        return TruthRenderReport { frame_ok: true, upload_ok: false, readback_ok: false, comparison: failed }
+    }
+    let tw = ui.Scene.open<Msg>(64u64, BENCH_WIDTH.to_f32(), BENCH_HEIGHT.to_f32())
+    let truth_state = TruthState { image: ui.ImageId.external(slot) }
+    let kind = tw.step_host_with(truth_state, mut sh, draw_truth)
+    let _ = sh.present_offscreen(mut tw, kind, tw.wants_frame())
+    let readback: buf<u8> = std.buf.filled<u8>(total_bytes, 0u8)
+    let got: u64 = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut readback, 0u64, total_bytes)
+        sh.read_pixels(mut dst)
+    }
+    let readback_ok: bool = got == total_bytes
+    let read_view: [u8] = std.buf.slice_u8(readback, 0u64, total_bytes)
+    let comparison = compare_rgba_truth_to_bgra(truth_rgba, read_view)
+    TruthRenderReport { frame_ok: true, upload_ok: true, readback_ok, comparison }
+}
+
+pub fn bench_json(report: BenchReport) -> str {
+    let out: str = "{\n"
+    out.push("  \"fixture\": \"synthetic_evk4_shaped_not_live_hardware\",\n")
+    out.push("  \"cohort\": \"blood\",\n")
+    out.push("  \"window\": \"1100x800@2x\",\n")
+    out.push("  \"backend_use_metal\": true,\n")
+    out.push("  \"width\": ${report.width},\n")
+    out.push("  \"height\": ${report.height},\n")
+    out.push("  \"accumulation_ms\": ${report.accumulation_ms},\n")
+    out.push("  \"frames\": ${report.frames},\n")
+    out.push("  \"events_per_frame\": ${report.events_per_frame},\n")
+    out.push("  \"events\": ${report.events},\n")
+    out.push("  \"frame_interval_us\": ${report.frame_interval_us},\n")
+    out.push("  \"backend_events_processed\": ${report.backend_events_processed},\n")
+    out.push("  \"backend_frames_built\": ${report.backend_frames_built},\n")
+    out.push("  \"backend_retained_bytes\": ${report.backend_retained_bytes},\n")
+    out.push("  \"truth_cpu_ok\": ${report.truth_cpu_ok},\n")
+    out.push("  \"truth_metal_ok\": ${report.truth_metal_ok},\n")
+    out.push("  \"backend_step_p50_us\": ${report.backend_step_p50_us},\n")
+    out.push("  \"backend_step_p95_us\": ${report.backend_step_p95_us},\n")
+    out.push("  \"texture_upload_p50_us\": ${report.texture_upload_p50_us},\n")
+    out.push("  \"texture_upload_p95_us\": ${report.texture_upload_p95_us},\n")
+    out.push("  \"ui_step_p50_us\": ${report.ui_step_p50_us},\n")
+    out.push("  \"ui_step_p95_us\": ${report.ui_step_p95_us},\n")
+    out.push("  \"present_p50_us\": ${report.present_p50_us},\n")
+    out.push("  \"present_p95_us\": ${report.present_p95_us},\n")
+    out.push("  \"total_frame_p50_us\": ${report.total_frame_p50_us},\n")
+    out.push("  \"total_frame_p95_us\": ${report.total_frame_p95_us},\n")
+    out.push("  \"screenshot_saved\": ${report.screenshot_saved},\n")
+    out.push("  \"ui_millions_events_per_s_milli\": ${report.ui_millions_events_per_s_milli},\n")
+    out.push("  \"blood_truth_frame_ok\": ${report.truth_render.frame_ok},\n")
+    out.push("  \"blood_truth_upload_ok\": ${report.truth_render.upload_ok},\n")
+    out.push("  \"blood_readback_ok\": ${report.truth_render.readback_ok},\n")
+    out.push("  \"blood_rendered_pixels\": ${report.truth_render.comparison.pixels},\n")
+    out.push("  \"blood_truth_background_pixels\": ${report.truth_render.comparison.truth_background_pixels},\n")
+    out.push("  \"blood_truth_positive_pixels\": ${report.truth_render.comparison.truth_positive_pixels},\n")
+    out.push("  \"blood_truth_negative_pixels\": ${report.truth_render.comparison.truth_negative_pixels},\n")
+    out.push("  \"blood_truth_other_pixels\": ${report.truth_render.comparison.truth_other_pixels},\n")
+    out.push("  \"blood_rendered_background_pixels\": ${report.truth_render.comparison.rendered_background_pixels},\n")
+    out.push("  \"blood_rendered_positive_pixels\": ${report.truth_render.comparison.rendered_positive_pixels},\n")
+    out.push("  \"blood_rendered_negative_pixels\": ${report.truth_render.comparison.rendered_negative_pixels},\n")
+    out.push("  \"blood_rendered_other_pixels\": ${report.truth_render.comparison.rendered_other_pixels},\n")
+    out.push("  \"blood_rendered_palette_ok\": ${report.palette_ok},\n")
+    out.push("  \"blood_rendered_pixel_mismatches\": ${report.truth_render.comparison.mismatches},\n")
+    out.push("  \"blood_rendered_truth_ok\": ${report.rendered_truth_ok}\n")
+    out.push("}\n")
+    out
+}
+
+pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64) -> u8 needs { Backend, ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let truth_cpu_ok: bool = Backend.preview_truth_check(0u32) == 0i32
+    let truth_metal_ok: bool = Backend.preview_truth_check(1u32) == 0i32
+
+    let width: u32 = BENCH_WIDTH
+    let height: u32 = BENCH_HEIGHT
+    let accumulation_ms: u32 = BENCH_ACCUMULATION_MS
+    let events_per_frame: u64 = BENCH_EVENTS_PER_FRAME
+    let frame_interval_us: u64 = BENCH_FRAME_INTERVAL_US
+    let rgba_len: u64 = width.to_u64() * height.to_u64() * 4u64
+    let events_total: u64 = frames * events_per_frame
+
+    let handle = Backend.preview_open(width, height, accumulation_ms, 1u32)
+    if handle == 0u64 {
+        std.sys.Stdio.eprintln("failed to open Metal preview accumulator for benchmark")
+        return 1u8
+    }
+    let sh = ui.Window.open(
+        1100.0,
+        800.0,
+        "Prophesee Capture",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+    )
+    if !sh.is_open() {
+        let _ = Backend.preview_close(handle)
+        std.sys.Stdio.eprintln("failed to open headless benchmark window")
+        return 1u8
+    }
+    let closed: bool = false
+    defer {
+        if !closed {
+            sh.close()
+            let _ = Backend.preview_close(handle)
+        }
+    }
+
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    let w = ui.Scene.open<Msg>(256u64, 1100.0, 800.0)
+    let state = AppState {}
+    state.preview_width = width
+    state.preview_height = height
+    let rgba_buf: buf<u8> = std.buf.filled<u8>(rgba_len, 0u8)
+    let backend_step: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let texture_upload: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let ui_step: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let present: Vec<u64> = Vec.with_capacity<u64>(frames)
+    let total_frame: Vec<u64> = Vec.with_capacity<u64>(frames)
+
+    let frame_index: u64 = 0u64
+    let bench_start_ns: u64 = std.sys.Clock.now()
+    while frame_index < frames {
+        let frame_start_ns: u64 = std.sys.Clock.now()
+        let backend_start_ns: u64 = std.sys.Clock.now()
+        let seq: i64 = {
+            let out_slice: [u8] = std.buf.slice_u8_mut(mut rgba_buf, 0u64, rgba_len)
+            Backend.preview_step_synthetic(handle, frame_index, events_per_frame, frame_interval_us, mut out_slice)
+        }
+        let backend_end_ns: u64 = std.sys.Clock.now()
+        if seq <= 0i64 {
+            std.sys.Stdio.eprintln("preview_step_synthetic failed at frame ${frame_index} with status ${seq}")
+            return 1u8
+        }
+        let upload_start_ns: u64 = std.sys.Clock.now()
+        let uploaded: bool = {
+            let rgba_view: [u8] = std.buf.slice_u8(rgba_buf, 0u64, rgba_len)
+            sh.upload_external(slot, rgba_view, width.to_u64(), height.to_u64(), ui.PixelOrder.Rgba8)
+        }
+        let upload_end_ns: u64 = std.sys.Clock.now()
+        if !uploaded {
+            std.sys.Stdio.eprintln("texture upload failed at frame ${frame_index}")
+            return 1u8
+        }
+        let ui_start_ns: u64 = std.sys.Clock.now()
+        state.preview_sequence = seq.to_u64()
+        state.preview_sensor_clock_us = (frame_index + 1u64) * frame_interval_us
+        state.preview_image = ui.ImageId.external(slot)
+        w.invalidate()
+        let kind = w.step_host_with(state, mut sh, draw)
+        let ui_end_ns: u64 = std.sys.Clock.now()
+        let present_start_ns: u64 = std.sys.Clock.now()
+        let _ = sh.present_offscreen(mut w, kind, w.wants_frame())
+        let present_end_ns: u64 = std.sys.Clock.now()
+        let frame_end_ns: u64 = std.sys.Clock.now()
+        backend_step.push(elapsed_us(backend_start_ns, backend_end_ns))
+        texture_upload.push(elapsed_us(upload_start_ns, upload_end_ns))
+        ui_step.push(elapsed_us(ui_start_ns, ui_end_ns))
+        present.push(elapsed_us(present_start_ns, present_end_ns))
+        total_frame.push(elapsed_us(frame_start_ns, frame_end_ns))
+        frame_index += 1u64
+    }
+    let bench_end_ns: u64 = std.sys.Clock.now()
+    let ui_elapsed_ns: u64 = if bench_end_ns > bench_start_ns { bench_end_ns - bench_start_ns } else { 0u64 }
+
+    let stats: [u64; 3] = [0u64; 3]
+    let stats_status: i32 = Backend.preview_stats(handle, mut stats)
+    if stats_status != 0i32 {
+        std.sys.Stdio.eprintln("preview_stats failed with status ${stats_status}")
+        return 1u8
+    }
+    let backend_events_processed: u64 = stats[0u64]
+    let backend_frames_built: u64 = stats[1u64]
+    let backend_retained_bytes: u64 = stats[2u64]
+    let screenshot_saved: bool = sh.screenshot(screenshot_png)
+    let _ = Backend.preview_close(handle)
+    sh.close()
+    closed = true
+
+    let truth_buf: buf<u8> = std.buf.filled<u8>(rgba_len, 0u8)
+    let truth_frame_ok: bool = {
+        let out_slice: [u8] = std.buf.slice_u8_mut(mut truth_buf, 0u64, rgba_len)
+        Backend.truth_frame(width, height, mut out_slice) == 0i32
+    }
+    let truth_render: TruthRenderReport = if truth_frame_ok {
+        let truth_view: [u8] = std.buf.slice_u8(truth_buf, 0u64, rgba_len)
+        render_truth_window(truth_view)
+    } else {
+        TruthRenderReport {
+            frame_ok: false
+            upload_ok: false
+            readback_ok: false
+            comparison: failed_truth_comparison(width.to_u64() * height.to_u64())
+        }
+    }
+    let palette_ok: bool = truth_render.frame_ok
+        && truth_render.upload_ok
+        && truth_render.readback_ok
+        && truth_render.comparison.palette_ok()
+    let rendered_truth_ok: bool = truth_render.frame_ok
+        && truth_render.upload_ok
+        && truth_render.readback_ok
+        && palette_ok
+        && truth_render.comparison.mismatches == 0u64
+    let ui_millions_events_per_s_milli: u64 = if ui_elapsed_ns > 0u64 {
+        std.u64.saturating_mul(events_total, 1_000_000u64) / ui_elapsed_ns
+    } else {
+        0u64
+    }
+
+    let backend_step_p50_us: u64 = percentile_us(mut backend_step, 50u64)
+    let backend_step_p95_us: u64 = percentile_us(mut backend_step, 95u64)
+    let texture_upload_p50_us: u64 = percentile_us(mut texture_upload, 50u64)
+    let texture_upload_p95_us: u64 = percentile_us(mut texture_upload, 95u64)
+    let ui_step_p50_us: u64 = percentile_us(mut ui_step, 50u64)
+    let ui_step_p95_us: u64 = percentile_us(mut ui_step, 95u64)
+    let present_p50_us: u64 = percentile_us(mut present, 50u64)
+    let present_p95_us: u64 = percentile_us(mut present, 95u64)
+    let total_frame_p50_us: u64 = percentile_us(mut total_frame, 50u64)
+    let total_frame_p95_us: u64 = percentile_us(mut total_frame, 95u64)
+    let report = BenchReport {
+        width
+        height
+        accumulation_ms
+        frames
+        events_per_frame
+        events: events_total
+        frame_interval_us
+        backend_events_processed
+        backend_frames_built
+        backend_retained_bytes
+        truth_cpu_ok
+        truth_metal_ok
+        backend_step_p50_us: backend_step_p50_us
+        backend_step_p95_us: backend_step_p95_us
+        texture_upload_p50_us: texture_upload_p50_us
+        texture_upload_p95_us: texture_upload_p95_us
+        ui_step_p50_us: ui_step_p50_us
+        ui_step_p95_us: ui_step_p95_us
+        present_p50_us: present_p50_us
+        present_p95_us: present_p95_us
+        total_frame_p50_us: total_frame_p50_us
+        total_frame_p95_us: total_frame_p95_us
+        screenshot_saved
+        ui_millions_events_per_s_milli
+        truth_render
+        palette_ok
+        rendered_truth_ok
+    }
+    let json: str = bench_json(report)
+    let written: bool = try {
+        std.sys.write_text(output_json, json)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("failed to write benchmark output: ${kind.message()}")
+            false
+        },
+    }
+    if !written {
+        return 1u8
+    }
+    0u8
+}

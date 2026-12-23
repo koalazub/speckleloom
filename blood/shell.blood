@@ -89,7 +89,14 @@ priv fn draw_left_rail(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f
     })
 }
 
-priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32) {
+pub fn preview_image_size(centre_width_pts: f32, rem: f32) -> ui.Size {
+    let inset: f32 = if rem > 0.0 { rem * 1.75 } else { 0.0 }
+    let width: f32 = if centre_width_pts > inset { centre_width_pts - inset } else { 0.0 }
+    let height: f32 = width * 9.0 / 16.0
+    ui.Size { w: width, h: height }
+}
+
+priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, decision: ShellLayoutDecision) {
     let style = pane_style(mut v, theme)
     let preview_style = v.style(ui.Style {
         bg: .Some(theme.bg)
@@ -98,6 +105,7 @@ priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32
         radius: 6.0
         clip_children: true
     })
+    let image_size: ui.Size = preview_image_size(decision.centre_width_pts, rem)
     v.col("preview-pane", ui.Box { w: .Fill, h: .Fill, style, gap: rem * 0.5 }, |mut v| {
         v.row("preview-header", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
             v.text("preview-title", "Event preview", section_style(mut v, theme))
@@ -105,16 +113,22 @@ priv fn draw_preview(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32
             v.text("preview-format", "${s.preview_width}×${s.preview_height}", body_style(mut v, theme))
         })
         v.stack("preview-viewport", ui.Box { w: .Fill, h: .Fill, style: preview_style }, |mut v| {
-            v.col("preview-empty", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }), align: .Center, justify: .Center, gap: rem * 0.5 }, |mut v| {
-                let headline = if s.preview_sequence == 0u64 { "No preview frame yet" } else { "Preview sequence ${s.preview_sequence}" }
-                v.text("preview-status", headline, section_style(mut v, theme))
-                let detail = if s.preview_sequence == 0u64 {
-                    "Events render only from real acquisition or replay frames."
-                } else {
-                    "Sensor clock ${s.preview_sensor_clock_us} µs · ON ${s.preview_positive} · OFF ${s.preview_negative}"
-                }
-                v.text("preview-detail", detail, body_style(mut v, theme))
-            })
+            if s.preview_image.is_none() {
+                v.col("preview-empty", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }), align: .Center, justify: .Center, gap: rem * 0.5 }, |mut v| {
+                    let headline = if s.preview_sequence == 0u64 { "No preview frame yet" } else { "Preview sequence ${s.preview_sequence}" }
+                    v.text("preview-status", headline, section_style(mut v, theme))
+                    let detail = if s.preview_sequence == 0u64 {
+                        "Events render only from real acquisition or replay frames."
+                    } else {
+                        "Sensor clock ${s.preview_sensor_clock_us} µs · ON ${s.preview_positive} · OFF ${s.preview_negative}"
+                    }
+                    v.text("preview-detail", detail, body_style(mut v, theme))
+                })
+            } else {
+                v.col("preview-image-fit", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                    v.image("preview-image", image_size, s.preview_image)
+                })
+            }
         })
         v.row("preview-controls", ui.Box { w: .Fill, h: .Hug, gap: rem * 0.4, align: .Center }, |mut v| {
             v.button("preview-pause", "Pause preview", .BridgeRequired)
@@ -147,7 +161,7 @@ priv fn draw_body(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, d
         })
         v.row("capture-body", ui.Box { w: .Fill, h: .Fill, style: body_style, gap: rem * COLUMN_GUTTER_WIDTH_REM }, |mut v| {
             draw_left_rail(mut v, s, theme, rem, decision.left_width_pts)
-            draw_preview(mut v, s, theme, rem)
+            draw_preview(mut v, s, theme, rem, decision)
             draw_right_rail(mut v, s, theme, rem, decision.right_width_pts)
         })
     } else {
@@ -157,7 +171,7 @@ priv fn draw_body(mut v: ui.View<Msg>, s: AppState, theme: ui.Theme, rem: f32, d
         })
         v.scroll("capture-body", ui.Box { w: .Fill, h: .Fill, style: body_style, gap: rem * COLUMN_GUTTER_WIDTH_REM }, |mut v| {
             draw_left_rail(mut v, s, theme, rem, decision.left_width_pts)
-            draw_preview(mut v, s, theme, rem)
+            draw_preview(mut v, s, theme, rem, decision)
             draw_right_rail(mut v, s, theme, rem, decision.right_width_pts)
         })
     }
@@ -214,5 +228,23 @@ pub fn on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.run("Prophesee Capture", 1100.0, 800.0, AppState {}, draw, on) }
+    provide {
+        ui.WindowHost,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        Backend,
+    } {
+        let args: Vec<str> = std.os.args()
+        match parse_cli(args.view_of()) {
+            .App => ui.run("Prophesee Capture", 1100.0, 800.0, AppState {}, draw, on)
+            .BenchReplay { input, output, seek_samples } => run_bench_replay(input, output, seek_samples)
+            .BenchEventRender { output_json, screenshot_png, frames } => run_bench_event_render(output_json, screenshot_png, frames)
+            .InvalidUsage => {
+                std.sys.Stdio.eprintln("usage: prophesee_capture [--headless-render <png> --frames <n>] | --bench-replay <input.mcap> <output.json> [seek_samples] | --bench-event-render <output.json> <screenshot.png> [frames]")
+                2u8
+            }
+        }
+    }
 }

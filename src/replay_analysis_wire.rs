@@ -13,7 +13,7 @@ use crate::{
         },
         wire,
     },
-    replay_analysis_ui::{
+    replay_analysis::{
         ClipExportMode, ClipExportProgress, ClipExportReceipt, ClipInputIdentity,
         DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, PlaybackSelection, ReplayAnalysisOutcome,
         ReplayAnalysisProgressEvent, ReplayAnalysisReady, ReplayAnalysisRequest,
@@ -894,7 +894,7 @@ fn decode_result_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replay_analysis_ui::{
+    use crate::replay_analysis::{
         PerPixelRefractoryFilter, PolarityFilter, SpatialROIFilter, SpatiotemporalNeighborFilter,
         TemporalRangeFilter,
     };

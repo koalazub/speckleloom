@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
 
-use migration_smoke::smoke;
-use migration_smoke::smoke::{
-    PresentationFailure, PresentationSubject, PresentationTarget, SmokeProbe,
-};
 use rune::tok::{self, motion, type_};
 use rune::{App, AppSpec, Cx, El, Runtime, col, el, text};
+use rune_smoke::smoke;
+use rune_smoke::smoke::{PresentationFailure, PresentationSubject, PresentationTarget, SmokeProbe};
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;

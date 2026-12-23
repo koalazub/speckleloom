@@ -32,7 +32,7 @@ fn sessions() -> &'static Mutex<BTreeMap<u64, PreviewSession>> {
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 fn allocate_handle() -> BloodResult<u64> {
-    match NEXT_HANDLE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+    match NEXT_HANDLE.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         current.checked_add(1)
     }) {
         Ok(handle) => Ok(handle),

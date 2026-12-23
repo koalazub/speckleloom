@@ -488,7 +488,7 @@ fn accept_stdout_message(
             stdout_latch.signal(WakeReason::StdoutState);
         }
         capture_protocol::Message::ReplayAnalysisResult(result) => {
-            if let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied { snapshot, .. } =
+            if let crate::replay_analysis::ReplayAnalysisOutcome::Applied { snapshot, .. } =
                 &result.outcome
             {
                 let mut state = stdout_state
@@ -1018,14 +1018,12 @@ pub fn run_worker(
                                 .to_owned();
                             replay.queue_event(ReplayAnalysisEvent::Result(Box::new(
                                 ReplayAnalysisResult {
-                                    generation: crate::replay_analysis_ui::ReplaySessionGeneration(
+                                    generation: crate::replay_analysis::ReplaySessionGeneration(
                                         generation,
                                     ),
-                                    request_id: crate::replay_analysis_ui::ReplayRequestId(
-                                        request_id,
-                                    ),
+                                    request_id: crate::replay_analysis::ReplayRequestId(request_id),
                                     outcome:
-                                        crate::replay_analysis_ui::ReplayAnalysisOutcome::Rejected(
+                                        crate::replay_analysis::ReplayAnalysisOutcome::Rejected(
                                             message.clone(),
                                         ),
                                 },
@@ -1045,14 +1043,12 @@ pub fn run_worker(
                                 .to_owned();
                             replay.queue_event(ReplayAnalysisEvent::Result(Box::new(
                                 ReplayAnalysisResult {
-                                    generation: crate::replay_analysis_ui::ReplaySessionGeneration(
+                                    generation: crate::replay_analysis::ReplaySessionGeneration(
                                         generation,
                                     ),
-                                    request_id: crate::replay_analysis_ui::ReplayRequestId(
-                                        request_id,
-                                    ),
+                                    request_id: crate::replay_analysis::ReplayRequestId(request_id),
                                     outcome:
-                                        crate::replay_analysis_ui::ReplayAnalysisOutcome::Rejected(
+                                        crate::replay_analysis::ReplayAnalysisOutcome::Rejected(
                                             message.clone(),
                                         ),
                                 },

@@ -2238,15 +2238,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "migration-smoke"
-version = "0.0.0"
-dependencies = [
- "bytemuck",
- "rune",
- "rune-gpu",
-]
-
-[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4859,6 +4850,15 @@ dependencies = [
  "rune-x11",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "rune-smoke"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "rune",
+ "rune-gpu",
 ]
 
 [[package]]

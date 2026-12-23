@@ -1,12 +1,7 @@
-#[path = "../replay_analysis/clip.rs"]
 pub mod clip;
-#[path = "../replay_analysis/controller.rs"]
 pub mod controller;
-#[path = "../replay_analysis/filter.rs"]
 pub mod filter;
-#[path = "../replay_analysis/model.rs"]
 pub mod model;
-#[path = "../replay_analysis/timeline.rs"]
 pub mod timeline;
 
 pub use clip::{

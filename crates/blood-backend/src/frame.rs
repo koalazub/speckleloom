@@ -58,8 +58,11 @@ pub(crate) fn write_rgba_to_slice(pixels: &[u8], target: &mut [u8]) -> BloodResu
             available: target.len(),
         });
     };
-    for (pixel, chunk) in pixels.iter().zip(destination.chunks_exact_mut(4)) {
-        chunk.copy_from_slice(&preview_palette_rgba(*pixel));
+    for (pixel, chunk) in pixels
+        .iter()
+        .zip(destination.as_chunks_mut::<4>().0.iter_mut())
+    {
+        *chunk = preview_palette_rgba(*pixel);
     }
     Ok(())
 }

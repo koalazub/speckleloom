@@ -17,13 +17,9 @@ pub(crate) mod native_usb;
 pub mod needle_model;
 pub mod output_folder;
 pub mod piezo_graph;
-#[path = "rune_compat/playback_shortcuts.rs"]
 pub(crate) mod playback_shortcuts;
 pub mod process_supervisor;
-#[path = "rune_compat/replay_analysis.rs"]
 pub(crate) mod replay_analysis;
-#[path = "rune_compat/replay_analysis_ui.rs"]
-pub(crate) mod replay_analysis_ui;
 pub mod replay_analysis_wire;
 pub mod replay_selection;
 pub mod replay_worker_protocol;
@@ -31,16 +27,9 @@ pub mod rerun_link;
 pub mod runtime_paths;
 pub mod selection;
 pub mod session_diagnostics;
-#[path = "rune_compat/settings.rs"]
-pub(crate) mod settings;
-#[path = "rune_compat/ui_design.rs"]
 pub(crate) mod ui_design;
 pub mod unix_lifecycle;
 pub mod voice_commands;
-
-#[cfg(test)]
-#[path = "rune_compat/recording_context_ui.rs"]
-pub(crate) mod recording_context_ui;
 
 #[cfg(test)]
 pub(crate) fn test_child_binary() -> std::path::PathBuf {

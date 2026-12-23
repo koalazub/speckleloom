@@ -92,3 +92,110 @@ test "actionable notice overlays without shifting the shell or panes" {
     assert preview_before == preview_after
     assert w.rect_of(ui.key("capture-root").child("notice-layer").child("notice-card")) is .Some(_)
 }
+
+test "preview image renders inside the viewport when state carries a frame" {
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    let st = AppState {}
+    st.preview_image = ui.ImageId.external(slot)
+    st.preview_sequence = 3u64
+    let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let kind = w.step_with(st, mut sh, text, draw)
+    assert kind is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+    let preview_path = ui.key("capture-root").child("capture-shell").child("capture-body").child("preview-pane")
+    let .Some(preview) = w.rect_of(preview_path) else { assert false; return }
+    let .Some(viewport) = w.rect_of(preview_path.child("preview-viewport")) else { assert false; return }
+    let .Some(image) = w.rect_of(preview_path.child("preview-viewport").child("preview-image-fit").child("preview-image")) else { assert false; return }
+    assert w.rect_of(preview_path.child("preview-viewport").child("preview-empty")) is .None
+    assert image.w > 0.0 && image.h > 0.0
+    let aspect = image.w / image.h
+    assert aspect > 1.77 && aspect < 1.78
+    assert image.x >= preview.x && image.y >= preview.y
+    assert image.x + image.w <= preview.x + preview.w + 1.0
+    assert image.y + image.h <= preview.y + preview.h + 1.0
+    assert image.x >= viewport.x - 1.0 && image.y >= viewport.y - 1.0
+    assert image.x + image.w <= viewport.x + viewport.w + 1.0
+    assert image.y + image.h <= viewport.y + viewport.h + 1.0
+
+    let size = preview_image_size(546.0, 14.0)
+    assert size.w == 521.5
+    assert size.h == 521.5 * 9.0 / 16.0
+}
+
+test "cli parses benchmark modes and preserves app headless flags" {
+    let no_args: [str] = []
+    let headless_args: [str] = ["--headless-render", "shot.png", "--frames", "3"]
+    assert parse_cli(no_args) is .App
+    assert parse_cli(headless_args) is .App
+
+    let default_replay: [str] = ["--bench-replay", "in.mcap", "out.json"]
+    let .BenchReplay { input, output, seek_samples } = parse_cli(default_replay) else { assert false; return }
+    assert input == "in.mcap"
+    assert output == "out.json"
+    assert seek_samples == 100u64
+
+    let seek_replay: [str] = ["--bench-replay", "in.mcap", "out.json", "200"]
+    let .BenchReplay { seek_samples: seek_count, .. } = parse_cli(seek_replay) else { assert false; return }
+    assert seek_count == 200u64
+
+    let default_render: [str] = ["--bench-event-render", "out.json", "shot.png"]
+    let .BenchEventRender { output_json, screenshot_png, frames } = parse_cli(default_render) else { assert false; return }
+    assert output_json == "out.json"
+    assert screenshot_png == "shot.png"
+    assert frames == 60u64
+
+    let custom_render: [str] = ["--bench-event-render", "out.json", "shot.png", "7"]
+    let .BenchEventRender { frames: frame_count, .. } = parse_cli(custom_render) else { assert false; return }
+    assert frame_count == 7u64
+
+    let missing_output: [str] = ["--bench-replay", "in.mcap"]
+    let bad_seek: [str] = ["--bench-replay", "in.mcap", "out.json", "bad"]
+    let zero_frames: [str] = ["--bench-event-render", "out.json", "shot.png", "0"]
+    let extra_render: [str] = ["--bench-event-render", "out.json", "shot.png", "7", "extra"]
+    assert parse_cli(missing_output) is .InvalidUsage
+    assert parse_cli(bad_seek) is .InvalidUsage
+    assert parse_cli(zero_frames) is .InvalidUsage
+    assert parse_cli(extra_render) is .InvalidUsage
+}
+
+test "percentile and elapsed helpers stay integer and deterministic" {
+    let samples: Vec<u64> = [5u64, 1u64, 9u64, 3u64, 7u64]
+    assert percentile_us(mut samples, 50u64) == 5u64
+    assert percentile_us(mut samples, 95u64) == 9u64
+    let empty: Vec<u64> = []
+    assert percentile_us(mut empty, 50u64) == 0u64
+    assert elapsed_us(1000u64, 4500u64) == 3u64
+    assert elapsed_us(4500u64, 1000u64) == 0u64
+}
+
+test "truth comparison counts palette pixels without masking mismatches" {
+    let rgba: [u8; 12] = [
+        0u8, 0u8, 0u8, 255u8,
+        255u8, 205u8, 0u8, 255u8,
+        0u8, 184u8, 255u8, 255u8,
+    ]
+    let bgra: [u8; 12] = [
+        0u8, 0u8, 0u8, 255u8,
+        0u8, 205u8, 255u8, 255u8,
+        255u8, 184u8, 0u8, 255u8,
+    ]
+    let ok = compare_rgba_truth_to_bgra(rgba, bgra)
+    assert ok.pixels == 3u64
+    assert ok.mismatches == 0u64
+    assert ok.truth_background_pixels == 1u64 && ok.truth_positive_pixels == 1u64 && ok.truth_negative_pixels == 1u64
+    assert ok.truth_other_pixels == 0u64
+    assert ok.rendered_background_pixels == 1u64 && ok.rendered_positive_pixels == 1u64 && ok.rendered_negative_pixels == 1u64
+    assert ok.palette_ok()
+
+    let perturbed: [u8; 12] = [
+        0u8, 0u8, 0u8, 255u8,
+        0u8, 205u8, 255u8, 255u8,
+        254u8, 184u8, 0u8, 255u8,
+    ]
+    let bad = compare_rgba_truth_to_bgra(rgba, perturbed)
+    assert bad.mismatches == 1u64
+    assert bad.rendered_negative_pixels == 0u64
+    assert bad.rendered_other_pixels == 1u64
+    assert !bad.palette_ok()
+}

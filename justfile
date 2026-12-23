@@ -104,7 +104,9 @@ blood-pin-check:
     nu --no-config-file tools/blood-pin-check.nu
 
 blood-backend-build:
-    cargo build -p blood-backend --release --locked
+    cargo build -p blood-backend --locked
+    mkdir blood/generated
+    cp target/debug/libblood_backend.a blood/generated/libblood_backend.a
 
 blood-check: blood-pin-check blood-backend-build
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- check
@@ -137,18 +139,18 @@ rune-event-render-bench:
     with-env { RUNE_EVENT_BENCH_OUT: "target/bench-evidence/event-render.json" } { cargo test --locked --test rune_event_render_bench -- --ignored --nocapture --test-threads=1 }
 
 rune-smoke-headless: rune-pin-check
-    cargo run -p migration-smoke --locked --bin rune-smoke -- --snap target/rune-smoke-hello.png --scene on --settle
-    cargo run -p migration-smoke --locked --bin rune-smoke -- --tree target/rune-smoke-hello.json --scene on --settle
-    cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- --snap target/rune-smoke-gpu.png --scene on --settle
-    cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- --tree target/rune-smoke-gpu.json --scene on --settle
+    cargo run -p rune-smoke --locked --bin rune-smoke -- --snap target/rune-smoke-hello.png --scene on --settle
+    cargo run -p rune-smoke --locked --bin rune-smoke -- --tree target/rune-smoke-hello.json --scene on --settle
+    cargo run -p rune-smoke --locked --bin rune-gpu-smoke -- --snap target/rune-smoke-gpu.png --scene on --settle
+    cargo run -p rune-smoke --locked --bin rune-gpu-smoke -- --tree target/rune-smoke-gpu.json --scene on --settle
 
 rune-smoke-window: rune-pin-check
-    with-env { RUNE_SMOKE_NATIVE_WINDOW: "1", RUNE_SMOKE_QUIT_MS: "5000" } { cargo run -p migration-smoke --locked --bin rune-smoke -- }
-    with-env { RUNE_SMOKE_NATIVE_WINDOW: "1", RUNE_SMOKE_QUIT_MS: "5000" } { cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- }
+    with-env { RUNE_SMOKE_NATIVE_WINDOW: "1", RUNE_SMOKE_QUIT_MS: "5000" } { cargo run -p rune-smoke --locked --bin rune-smoke -- }
+    with-env { RUNE_SMOKE_NATIVE_WINDOW: "1", RUNE_SMOKE_QUIT_MS: "5000" } { cargo run -p rune-smoke --locked --bin rune-gpu-smoke -- }
 
 rune-smoke-self-check: rune-pin-check
-    with-env { RUNE_SMOKE_SELF_CHECK: "1" } { cargo run -p migration-smoke --locked --bin rune-smoke -- }
-    with-env { RUNE_SMOKE_SELF_CHECK: "1" } { cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- }
+    with-env { RUNE_SMOKE_SELF_CHECK: "1" } { cargo run -p rune-smoke --locked --bin rune-smoke -- }
+    with-env { RUNE_SMOKE_SELF_CHECK: "1" } { cargo run -p rune-smoke --locked --bin rune-gpu-smoke -- }
 
 rune-lock:
     cargo update --workspace

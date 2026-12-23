@@ -170,7 +170,7 @@ FlatBuffers bindings are generated into `capture-protocol`'s compiler-managed Ca
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Rune application (`rune_app`, `rune_ui`, `rune_compat`), supervisor integration, recording context/provenance UI, replay analysis, MCP/agent bridge and native Rerun worker. |
+| `src/` | Rune application (`rune_app`, `rune_ui`), supervisor integration, recording context/provenance UI, replay analysis, MCP/agent bridge and native Rerun worker. |
 | `src/bin/` | Native workers `capture_native` and `capture_replay`. |
 | `crates/` | Shared Rust libraries: `capture-protocol` (envelope and generated bindings), `native-stream-types` (`speckle-bin-v1` contract), `native-acquisition`, `native-camera`, `native-recording`, `native-raw-evt3`, `native-replay`, `native-preview`, `native-piezo`, `native-instruments`, `event-filters`, `prophesee-events` (CLI/importer/analysis), `capture-sim`, `supervisor-core`, `app-service-core`, and the pinned `neuromorphic-drivers`. |
 | `protocol/capture.fbs` | Versioned FlatBuffers transport contract shared by app and workers. |
