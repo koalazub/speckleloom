@@ -1,6 +1,6 @@
 # Third-party notices
 
-Prophesee Capture is built on open-source software. This file records the primary upstream projects, the versions this repository pins, their licenses and their repositories. The complete resolved native dependency graph is pinned in `Cargo.lock`; every package retains its own copyright and license.
+Prophesee Capture is built on open-source software. This file records the primary upstream projects, the versions this repository pins, their licenses and their repositories. The complete resolved legacy Rust dependency graph is pinned in `Cargo.lock`; the Blood package graph is pinned in `blood/package.lock`. Every package retains its own copyright and license.
 
 ## Neuromorphic Drivers
 
@@ -31,7 +31,8 @@ Prophesee Capture is built on open-source software. This file records the primar
 
 | Component | Version | License | Repository |
 | --- | --- | --- | --- |
-| Rune | 0.0.1, revision 080b6271e3f0d3e15b2d7c0a718265217a6a8084 | MIT | https://github.com/anomalyco/rune |
+| Blood | 0.0.19, commit 2d107f137191b2c89b36998034017627a48fbf34 | MIT | https://github.com/anomalyco/blood |
+| Rune (legacy UI context) | 0.0.1, revision 080b6271e3f0d3e15b2d7c0a718265217a6a8084 | MIT | https://github.com/anomalyco/rune |
 | Rune forks (winit, wgpu, naga, accesskit) | pinned with Rune | MIT OR Apache-2.0 | https://github.com/anomalyco/rune |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
 | metal | 0.33.0 | MIT OR Apache-2.0 | https://github.com/gfx-rs/metal-rs |
@@ -41,11 +42,11 @@ Prophesee Capture is built on open-source software. This file records the primar
 | libc | 0.2.191 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | RMCP (Rust MCP SDK) | 3.13.0 | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk |
 
-Rune crates resolve from the exact revision recorded in `tools/rune-pin.toml` and `Cargo.lock`.
+Blood packages resolve from the pinned v0.0.19 commit recorded in `tools/blood-pin.toml` and `blood/package.lock`; upstream `pkg/ui` is fetched into the ignored `blood/.blood` package cache. Rune crates resolve from the exact revision recorded in `tools/rune-pin.toml` and `Cargo.lock` for legacy UI context.
 
 ## Build and verification tools
 
-The pinned build environment uses the Rust toolchain (MIT OR Apache-2.0), fenix (MIT), nixpkgs (MIT), the FlatBuffers compiler (Apache-2.0) and cargo-nextest (MIT OR Apache-2.0). These are development tools and are not redistributed with the application except where their licenses permit it.
+The pinned build environment uses the Blood compiler v0.0.19 (MIT), and for legacy paths the Rust toolchain (MIT OR Apache-2.0), fenix (MIT), nixpkgs (MIT), the FlatBuffers compiler (Apache-2.0) and cargo-nextest (MIT OR Apache-2.0). These are development tools and are not redistributed with the application except where their licenses permit it.
 
 The AppKit, Metal, CoreGraphics, Foundation and Swift runtime components are provided by the host Xcode toolchain and macOS. They are not redistributed with this project.
 
