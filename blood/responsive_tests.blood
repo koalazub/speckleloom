@@ -405,10 +405,10 @@ test "responsive contracts leave hardware state and surface labels truthful" {
     assert state.source_label() == "Camera"
     assert ShellSurface.Capture.label() == "Capture"
     assert ShellSurface.Settings.label() == "Settings"
-    assert ShellSurface.DeviceControls.label() == "Camera Controls"
+    assert ShellSurface.DeviceControls.label() == "Camera controls"
     assert ShellSurface.DeviceControls.label() != state.source_label()
-    assert ShellSurface.RecordingContext.label() == "Recording Context"
-    assert ShellSurface.Provenance.label() == "Provenance"
+    assert ShellSurface.RecordingContext.label() == "Recording context"
+    assert ShellSurface.Provenance.label() == "Recording details"
     assert ShellSurface.About.label() == "About"
     assert ShellSurface.Replay.label() == "Replay"
     let plan = responsive_layout_plan(640.0, 480.0)

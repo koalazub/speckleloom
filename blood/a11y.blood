@@ -258,16 +258,16 @@ pub enum DisabledReason {
 
 pub fn DisabledReason.label(reason: DisabledReason) -> str {
     match reason {
-        DisabledReason.RequiresNativeSupervisor => "Unavailable: live supervisor integration is not connected"
-        DisabledReason.CameraUnavailable => "Unavailable: camera is not connected"
-        DisabledReason.PiezoUnavailable => "Unavailable: piezo sensor is not connected"
-        DisabledReason.WavegenUnavailable => "Unavailable: waveform generator is not connected"
-        DisabledReason.ScopeUnavailable => "Unavailable: oscilloscope is not connected"
-        DisabledReason.RecordingActive => "Unavailable while recording is active"
-        DisabledReason.NoPreviewFrame => "Unavailable: no preview frame is available"
-        DisabledReason.ReplayUnavailable => "Unavailable: no replay recording is loaded"
-        DisabledReason.Busy => "Unavailable while another operation completes"
-        DisabledReason.PermissionDenied => "Unavailable: macOS permission is required"
+        DisabledReason.RequiresNativeSupervisor => "Connect hardware to use this control"
+        DisabledReason.CameraUnavailable => "Connect a camera"
+        DisabledReason.PiezoUnavailable => "Connect a piezo sensor"
+        DisabledReason.WavegenUnavailable => "Connect a waveform generator"
+        DisabledReason.ScopeUnavailable => "Connect an oscilloscope"
+        DisabledReason.RecordingActive => "Stop recording first"
+        DisabledReason.NoPreviewFrame => "Wait for a preview frame"
+        DisabledReason.ReplayUnavailable => "Open a recording first"
+        DisabledReason.Busy => "Wait for the current operation to finish"
+        DisabledReason.PermissionDenied => "Allow permission in System Settings"
     }
 }
 

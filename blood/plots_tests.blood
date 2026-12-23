@@ -128,7 +128,7 @@ test "plot axes expose units labels and bounded deterministic ticks" {
     assert !PlotKind.ScopeSignal.is_compact()
 
     let snapshot = plot_test_scene_snapshot(scene)
-    std.test.expect(snapshot, "title=Needle displacement\nstate=|\nprovenance=LIVE|live\nx=Time (ms)|ms|linear|0.0@0.0000;0.5@0.2500;1.0@0.5000;1.5@0.7500;2.0@1.0000\ny=Needle displacement (mm)|mm|linear|0.0@0.0000;0.2@0.2000;0.4@0.4000;0.6@0.6000;0.8@0.8000;1.0@1.0000\narea=45.5000,7.0000,427.5000,205.0000\nseries=Signal|3|false|0.0000:0.0000;0.5000:0.5000;1.0000:1.0000")
+    std.test.expect(snapshot, "title=Needle displacement\nstate=|\nprovenance=Live|live\nx=Time (ms)|ms|linear|0.0@0.0000;0.5@0.2500;1.0@0.5000;1.5@0.7500;2.0@1.0000\ny=Needle displacement (mm)|mm|linear|0.0@0.0000;0.2@0.2000;0.4@0.4000;0.6@0.6000;0.8@0.8000;1.0@1.0000\narea=45.5000,7.0000,427.5000,205.0000\nseries=Signal|3|false|0.0000:0.0000;0.5000:0.5000;1.0000:1.0000")
 }
 
 test "plot downsampling bounds samples bytes and preserves extrema" {
@@ -282,7 +282,7 @@ test "plot states preserve empty unknown stale unavailable and provenance truthf
     }
     assert ready_scene.status_badge.label == ""
     assert ready_scene.status_message == ""
-    assert ready_scene.provenance_badge.label == "SYNTHETIC"
+    assert ready_scene.provenance_badge.label == "Test events"
     assert ready_scene.provenance_badge.tone is .Synthetic
 
     let stale_model = PlotModel.for_kind(
@@ -304,10 +304,10 @@ test "plot states preserve empty unknown stale unavailable and provenance truthf
         .Some(series) => assert series.points.len() == 3u64,
         .None => assert false
     }
-    assert stale_scene.status_badge.label == "STALE"
+    assert stale_scene.status_badge.label == "Stale"
     assert stale_scene.status_badge.tone is .Warning
     assert stale_scene.status_message == "Stale: 450 ms old (limit 250 ms)"
-    assert stale_scene.provenance_badge.label == "LIVE"
+    assert stale_scene.provenance_badge.label == "Live"
     assert stale_scene.provenance_badge.tone is .Live
 
     let empty_model = PlotModel.for_kind(
@@ -320,9 +320,9 @@ test "plot states preserve empty unknown stale unavailable and provenance truthf
     let empty_scene = plot_scene(empty_model, bounds, 14.0)?
     assert empty_scene.series.len() == 0u64
     assert empty_scene.bands.len() == 0u64 && empty_scene.markers.len() == 0u64
-    assert empty_scene.status_badge.label == "EMPTY"
-    assert empty_scene.status_message == "Empty: no samples"
-    assert empty_scene.provenance_badge.label == "REPLAY"
+    assert empty_scene.status_badge.label == "Empty"
+    assert empty_scene.status_message == "No samples"
+    assert empty_scene.provenance_badge.label == "Replay"
     assert empty_scene.provenance_badge.tone is .Neutral
 
     let unknown_model = PlotModel.for_kind(
@@ -334,9 +334,9 @@ test "plot states preserve empty unknown stale unavailable and provenance truthf
     )
     let unknown_scene = plot_scene(unknown_model, bounds, 14.0)?
     assert unknown_scene.series.len() == 0u64
-    assert unknown_scene.status_badge.label == "UNKNOWN"
-    assert unknown_scene.status_message == "Unknown: not measured"
-    assert unknown_scene.provenance_badge.label == "UNKNOWN SOURCE"
+    assert unknown_scene.status_badge.label == "Unknown"
+    assert unknown_scene.status_message == "Not measured"
+    assert unknown_scene.provenance_badge.label == "Unknown source"
     assert unknown_scene.provenance_badge.tone is .Warning
 
     let unavailable_model = PlotModel.for_kind(
@@ -348,7 +348,7 @@ test "plot states preserve empty unknown stale unavailable and provenance truthf
     )
     let unavailable_scene = plot_scene(unavailable_model, bounds, 14.0)?
     assert unavailable_scene.series.len() == 0u64
-    assert unavailable_scene.status_badge.label == "UNAVAILABLE"
+    assert unavailable_scene.status_badge.label == "Unavailable"
     assert unavailable_scene.status_message == "Unavailable"
     assert unavailable_scene.status_badge.tone is .Danger
 
@@ -358,7 +358,7 @@ test "plot states preserve empty unknown stale unavailable and provenance truthf
     state_lines.push(plot_test_state_snapshot(empty_scene))
     state_lines.push(plot_test_state_snapshot(unknown_scene))
     state_lines.push(plot_test_state_snapshot(unavailable_scene))
-    std.test.expect(std.text.join(state_lines, "\n"), "Ready|||SYNTHETIC|synthetic|1|0|0\nStale|STALE|Stale: 450 ms old (limit 250 ms)|LIVE|live|1|0|0\nEmpty|EMPTY|Empty: no samples|REPLAY|neutral|0|0|0\nUnknown|UNKNOWN|Unknown: not measured|UNKNOWN SOURCE|warning|0|0|0\nUnavailable|UNAVAILABLE|Unavailable|LIVE|live|0|0|0")
+    std.test.expect(std.text.join(state_lines, "\n"), "Ready|||Test events|synthetic|1|0|0\nStale|Stale|Stale: 450 ms old (limit 250 ms)|Live|live|1|0|0\nEmpty|Empty|No samples|Replay|neutral|0|0|0\nUnknown|Unknown|Not measured|Unknown source|warning|0|0|0\nUnavailable|Unavailable|Unavailable|Live|live|0|0|0")
 
     let conflict_ready = PlotModel.for_kind(
         PlotKind.PiezoQuantile,
@@ -472,7 +472,7 @@ test "plot geometry keeps bands markers log scales and layout deterministic" {
     let again = plot_scene(model, bounds, 14.0)?
     let second_snapshot = plot_test_scene_snapshot(again)
     assert first_snapshot == second_snapshot
-    std.test.expect(first_snapshot, "title=Needle displacement\nstate=|\nprovenance=REPLAY|neutral\nx=Time (ms)|ms|linear|0.0@0.0000;0.5@0.2500;1.0@0.5000;1.5@0.7500;2.0@1.0000\ny=Needle displacement (mm)|mm|linear|0.0@0.0000;0.2@0.2000;0.4@0.4000;0.6@0.6000;0.8@0.8000;1.0@1.0000\narea=45.5000,7.0000,427.5000,225.0000\nseries=Signal|3|false|0.0000:0.0000;0.5000:0.5000;1.0000:1.0000\nband=Calibration|Calibration|0.2500:0.7500\nband=Soft limit|Soft limit|0.8000:1.0000\nmarker=Threshold|Threshold|0.6000\nmarker=Onset|Onset|0.5000\nlegend=series|Signal\nlegend=calibration|Calibration")
+    std.test.expect(first_snapshot, "title=Needle displacement\nstate=|\nprovenance=Replay|neutral\nx=Time (ms)|ms|linear|0.0@0.0000;0.5@0.2500;1.0@0.5000;1.5@0.7500;2.0@1.0000\ny=Needle displacement (mm)|mm|linear|0.0@0.0000;0.2@0.2000;0.4@0.4000;0.6@0.6000;0.8@0.8000;1.0@1.0000\narea=45.5000,7.0000,427.5000,225.0000\nseries=Signal|3|false|0.0000:0.0000;0.5000:0.5000;1.0000:1.0000\nband=Calibration|Calibration|0.2500:0.7500\nband=Soft limit|Soft limit|0.8000:1.0000\nmarker=Threshold|Threshold|0.6000\nmarker=Onset|Onset|0.5000\nlegend=Series|Signal\nlegend=Calibration|Calibration")
     let shifted_bounds = PlotBounds { x: 12.0, y: 8.0, w: 480.0, h: 260.0 }
     let shifted = plot_scene(model, shifted_bounds, 16.0)?
     assert shifted.layout.plot_area.x > scene.layout.plot_area.x
@@ -636,9 +636,9 @@ test "plot model validation bounds labels bands markers and formatting" {
         assert !label.contains("e") && !label.contains("E")
     }
     std.test.expect(std.text.join(labels, "|"), "0|10|2.5|1234.5|0.0003|0.000|-1.50|0.33")
-    assert PlotError.EmptyTitle.message() == "plot title is empty"
+    assert PlotError.EmptyTitle.message() == "Plot title is empty."
     assert PlotBandKind.SoftLimit.label() == "Soft limit"
     assert PlotMarkerKind.Onset.label() == "Onset"
-    assert PlotLegendRole.SoftLimit.label() == "soft_limit"
-    assert PlotProvenance.Synthetic.label() == "Synthetic"
+    assert PlotLegendRole.SoftLimit.label() == "Soft limit"
+    assert PlotProvenance.Synthetic.label() == "Test events"
 }

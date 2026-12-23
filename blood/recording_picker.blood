@@ -1,0 +1,622 @@
+namespace prophesee_capture
+
+pub const RECORDING_PICKER_WIDTH_REM: f32 = 36.0
+pub const RECORDING_PICKER_LIST_HEIGHT_REM: f32 = 14.0
+pub const RECORDING_PICKER_ROW_HEIGHT_REM: f32 = 2.25
+pub const RECORDING_PICKER_FIELD_HEIGHT_REM: f32 = 2.25
+pub const RECORDING_PICKER_GAP_REM: f32 = 0.5
+pub const RECORDING_PICKER_PATH_ERROR_REM: f32 = 1.5
+
+@derive(Copy, Eq, Show)
+pub enum RecordingPickerTab {
+    Recent
+    DefaultFolder
+}
+
+pub fn RecordingPickerTab.label(tab: RecordingPickerTab) -> str {
+    match tab {
+        RecordingPickerTab.Recent => "Recent"
+        RecordingPickerTab.DefaultFolder => "Default folder"
+    }
+}
+
+pub fn RecordingPickerTab.key(tab: RecordingPickerTab) -> str {
+    match tab {
+        RecordingPickerTab.Recent => "recording-picker-tab-recent"
+        RecordingPickerTab.DefaultFolder => "recording-picker-tab-default"
+    }
+}
+
+pub enum RecordingPickerListing {
+    Pending
+    Loaded {
+        directory: str
+        entries: Vec<RecordingFileEntry>
+        truncated: bool
+        skipped_unreadable: u64
+    }
+    Failed {
+        directory: str
+        error: AppServicesError
+    }
+}
+
+pub enum ReplayOpenError {
+    Path { source: AppServicesError }
+    Session { source: ReplaySessionError }
+    Runtime { source: RuntimeError }
+    Ui { source: ReplayUiTransitionError }
+}
+
+pub fn ReplayOpenError.message(error: ReplayOpenError) -> str {
+    match error {
+        ReplayOpenError.Path { source } => app_services_error_message(source)
+        ReplayOpenError.Session { source } => match source {
+            ReplaySessionError.Io { .. } => "Check that the file exists and can be read."
+            ReplaySessionError.Empty => "The recording has no sensor events."
+            ReplaySessionError.Failed => "The recording couldn't be opened."
+            _ => "The recording is damaged or isn't supported."
+        },
+        ReplayOpenError.Runtime { .. } => "The recording couldn't be loaded for playback. Try another file."
+        ReplayOpenError.Ui { .. } => "Playback couldn't be prepared for this recording."
+    }
+}
+
+pub fn app_services_error_message(error: AppServicesError) -> str {
+    match error {
+        AppServicesError.SettingsLoad { path, source: _ } => "Settings load failed at ${path}"
+        AppServicesError.SettingsSave { path, source: _ } => "Settings save failed at ${path}"
+        AppServicesError.SettingsRejected { path, source: _ } => "Settings were rejected at ${path}"
+        AppServicesError.SettingsPermissionDenied { path, source: _ } => "Settings permission denied at ${path}"
+        AppServicesError.RecordingContextLoad { path, source: _ } => "Recording context load failed at ${path}"
+        AppServicesError.RecordingContextSave { path, source: _ } => "Recording context save failed at ${path}"
+        AppServicesError.RecordingContextInvalid { path, source: _ } => "Recording context is invalid at ${path}"
+        AppServicesError.RecordingContextPermissionDenied { path, source: _ } => "Recording context permission denied at ${path}"
+        AppServicesError.RecordingMissing { path, source } => "Recording not found at ${path}: ${source.kind.message()}"
+        AppServicesError.RecordingPermissionDenied { path, source } => "Recording permission denied at ${path}: ${source.kind.message()}"
+        AppServicesError.RecordingRead { path, source } => "Recording read failed at ${path}: ${source.kind.message()}"
+        AppServicesError.RecordingNotRegular { path, kind: _ } => "Recording path is not a regular file: ${path}"
+        AppServicesError.RecordingTooLarge { path, bytes, limit } => "Recording at ${path} is ${bytes} bytes; limit is ${limit}"
+        AppServicesError.RecordingMalformed { path, source } => "Recording at ${path} is malformed: ${source.message()}"
+        AppServicesError.RecordingMetadataInvalid { path, defect: _ } => "Recording metadata is invalid at ${path}"
+        AppServicesError.ProvenanceSummaryInvalid { path, source: _ } => "Recording details are invalid at ${path}"
+        AppServicesError.DirectoryMissing { path, source } => "Recordings folder not found at ${path}: ${source.kind.message()}"
+        AppServicesError.DirectoryPermissionDenied { path, source } => "Recordings folder permission denied at ${path}: ${source.kind.message()}"
+        AppServicesError.DirectoryRead { path, source } => "Recordings folder read failed at ${path}: ${source.kind.message()}"
+        AppServicesError.DirectoryNotDirectory { path, kind: _ } => "Recordings path is not a folder: ${path}"
+        AppServicesError.PathInvalid { input, defect } => match defect {
+            RecordingPathDefect.Invalid { .. } => "Invalid recording path: ${input}"
+            RecordingPathDefect.HomeUnavailable => "Home directory is unavailable for recording path: ${input}"
+            RecordingPathDefect.HomeNotAbsolute => "Home directory is not absolute for recording path: ${input}"
+            RecordingPathDefect.NotMcap => "Choose a recording file ending in .mcap: ${input}"
+        }
+        AppServicesError.ClipboardWrite { path, source } => "Clipboard file write failed at ${path}: ${source.kind.message()}"
+    }
+}
+
+pub struct RecordingPickerDialog {
+    pub tab: RecordingPickerTab = RecordingPickerTab.DefaultFolder
+    pub listing: RecordingPickerListing = RecordingPickerListing.Pending
+    pub selected: u64 = 0u64
+    pub direct_path: ui.TextField = ui.TextField {}
+    pub open_error: Option<ReplayOpenError> = .None
+    pub selection_error: str = ""
+}
+
+pub enum RecordingPickerState {
+    Closed
+    Open(RecordingPickerDialog)
+}
+
+pub enum RecordingPickerAction {
+    None
+    Close
+    RequestDefaultListing
+    OpenPath { input: str }
+}
+
+pub enum RecordingPickerMsg {
+    Dismiss
+    SelectTab(RecordingPickerTab)
+    Refresh
+    Previous
+    Next
+    First
+    Last
+    ActivateSelected
+    OpenEntry { index: u64 }
+    DirectPathChanged { change: ui.FieldChange }
+    SubmitDirectPath
+}
+
+pub struct RecordingPickerUpdate {
+    pub action: RecordingPickerAction = RecordingPickerAction.None
+}
+
+pub fn recording_picker_open_default() -> RecordingPickerState {
+    RecordingPickerState.Open(RecordingPickerDialog {
+        tab: RecordingPickerTab.DefaultFolder
+        listing: RecordingPickerListing.Pending
+        selected: 0u64
+        direct_path: ui.TextField {}
+        open_error: .None
+        selection_error: ""
+    })
+}
+
+pub fn RecordingPickerState.is_open(state: RecordingPickerState) -> bool {
+    state is .Open(_)
+}
+
+pub fn recording_picker_entry_count(dialog: RecordingPickerDialog, recent: Vec<RecordingFileEntry>) -> u64 {
+    match dialog.tab {
+        RecordingPickerTab.Recent => recent.len()
+        RecordingPickerTab.DefaultFolder => match dialog.listing {
+            RecordingPickerListing.Loaded { entries, .. } => entries.len()
+            RecordingPickerListing.Pending | RecordingPickerListing.Failed { .. } => 0u64
+        }
+    }
+}
+
+pub fn recording_picker_entry_at(
+    dialog: RecordingPickerDialog,
+    recent: Vec<RecordingFileEntry>,
+    index: u64,
+) -> Option<RecordingFileEntry> {
+    match dialog.tab {
+        RecordingPickerTab.Recent => recent.get_cloned(index)
+        RecordingPickerTab.DefaultFolder => match dialog.listing {
+            RecordingPickerListing.Loaded { entries, .. } => entries.get_cloned(index)
+            RecordingPickerListing.Pending | RecordingPickerListing.Failed { .. } => .None
+        }
+    }
+}
+
+priv fn recording_picker_clamp_selection(mut dialog: RecordingPickerDialog, recent: Vec<RecordingFileEntry>) {
+    let count = recording_picker_entry_count(dialog, recent)
+    if count == 0u64 {
+        dialog.selected = 0u64
+    } else if dialog.selected >= count {
+        dialog.selected = count - 1u64
+    }
+}
+
+pub fn recording_picker_update_listing(
+    mut dialog: RecordingPickerDialog,
+    move listing: RecordingPickerListing,
+    recent: Vec<RecordingFileEntry>,
+) -> RecordingPickerDialog {
+    dialog.listing = move listing
+    dialog.open_error = .None
+    dialog.selection_error = ""
+    recording_picker_clamp_selection(mut dialog, recent)
+    dialog.clone()
+}
+
+pub fn recording_picker_record_open_error(
+    mut dialog: RecordingPickerDialog,
+    move error: ReplayOpenError,
+) -> RecordingPickerDialog {
+    dialog.open_error = .Some(move error)
+    dialog.selection_error = ""
+    dialog.clone()
+}
+
+pub fn recording_picker_load_default() -> RecordingPickerListing needs { std.sys.Env, std.sys.Fs } {
+    let listing = try {
+        list_default_recordings()?
+    } catch {
+        error => {
+            let directory = try {
+                default_recordings_directory()?
+            } catch {
+                _ => APP_SERVICES_RECORDINGS_DIRECTORY_DEFAULT.clone()
+            }
+            return RecordingPickerListing.Failed { directory, error }
+        }
+    }
+    RecordingPickerListing.Loaded {
+        directory: listing.directory
+        entries: listing.entries
+        truncated: listing.truncated
+        skipped_unreadable: listing.skipped_unreadable
+    }
+}
+
+pub fn recording_picker_update(
+    mut dialog: RecordingPickerDialog,
+    recent: Vec<RecordingFileEntry>,
+    move msg: RecordingPickerMsg,
+) -> RecordingPickerUpdate {
+    let action = RecordingPickerAction.None
+    match msg {
+        RecordingPickerMsg.Dismiss => {
+            action = RecordingPickerAction.Close
+        }
+        RecordingPickerMsg.SelectTab(tab) => {
+            dialog.tab = tab
+            dialog.selected = 0u64
+            dialog.selection_error = ""
+            dialog.open_error = .None
+        }
+        RecordingPickerMsg.Refresh => {
+            dialog.tab = RecordingPickerTab.DefaultFolder
+            dialog.listing = RecordingPickerListing.Pending
+            dialog.selected = 0u64
+            dialog.selection_error = ""
+            dialog.open_error = .None
+            action = RecordingPickerAction.RequestDefaultListing
+        }
+        RecordingPickerMsg.Previous => {
+            let count = recording_picker_entry_count(dialog, recent)
+            dialog.selection_error = ""
+            if count > 0u64 {
+                if dialog.selected == 0u64 {
+                    dialog.selected = count - 1u64
+                } else {
+                    dialog.selected -= 1u64
+                }
+            }
+        }
+        RecordingPickerMsg.Next => {
+            let count = recording_picker_entry_count(dialog, recent)
+            dialog.selection_error = ""
+            if count > 0u64 {
+                if dialog.selected + 1u64 >= count {
+                    dialog.selected = 0u64
+                } else {
+                    dialog.selected += 1u64
+                }
+            }
+        }
+        RecordingPickerMsg.First => {
+            dialog.selected = 0u64
+            dialog.selection_error = ""
+        }
+        RecordingPickerMsg.Last => {
+            let count = recording_picker_entry_count(dialog, recent)
+            dialog.selected = if count > 0u64 { count - 1u64 } else { 0u64 }
+            dialog.selection_error = ""
+        }
+        RecordingPickerMsg.ActivateSelected => {
+            let index = dialog.selected
+            match recording_picker_entry_at(dialog, recent, index) {
+                .Some(entry) => {
+                    dialog.open_error = .None
+                    dialog.selection_error = ""
+                    action = RecordingPickerAction.OpenPath { input: entry.path }
+                }
+                .None => {
+                    dialog.selection_error = "Select a recording file to open."
+                }
+            }
+        }
+        RecordingPickerMsg.OpenEntry { index } => {
+            let count = recording_picker_entry_count(dialog, recent)
+            if index < count {
+                dialog.selected = index
+            }
+            match recording_picker_entry_at(dialog, recent, index) {
+                .Some(entry) => {
+                    dialog.open_error = .None
+                    dialog.selection_error = ""
+                    action = RecordingPickerAction.OpenPath { input: entry.path }
+                }
+                .None => {
+                    dialog.selection_error = "Select a recording file to open."
+                }
+            }
+        }
+        RecordingPickerMsg.DirectPathChanged { change } => {
+            let _ = dialog.direct_path.apply_change(change)
+            dialog.open_error = .None
+            dialog.selection_error = ""
+        }
+        RecordingPickerMsg.SubmitDirectPath => {
+            let trimmed = std.text.trim(dialog.direct_path.value).clone()
+            if trimmed.len() == 0u64 {
+                dialog.open_error = .None
+                dialog.selection_error = "Enter a recording path."
+            } else {
+                dialog.open_error = .None
+                dialog.selection_error = ""
+                action = RecordingPickerAction.OpenPath { input: trimmed }
+            }
+        }
+    }
+    RecordingPickerUpdate { action }
+}
+
+pub fn recording_path_display_name(path: str) -> str {
+    let name: str = ""
+    for code in path.chars() {
+        let scalar: u32 = code
+        if scalar == 47u32 {
+            name = ""
+        } else {
+            name.push_scalar(scalar)
+        }
+    }
+    if name.len() == 0u64 {
+        path.clone()
+    } else {
+        name
+    }
+}
+
+pub fn recording_picker_layer_id() -> ui.Id {
+    ui.key("capture-root").child("recording-picker-layer")
+}
+
+pub fn recording_picker_panel_id() -> ui.Id {
+    recording_picker_layer_id().child("recording-picker-panel")
+}
+
+pub fn recording_picker_tab_id(tab: RecordingPickerTab) -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-tabs").child(tab.key())
+}
+
+pub fn recording_picker_list_id() -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-list")
+}
+
+pub fn recording_picker_row_id(index: u64) -> ui.Id {
+    recording_picker_list_id().child("recording-picker-row-${index}")
+}
+
+pub fn recording_picker_refresh_id() -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-tabs").child("recording-picker-refresh")
+}
+
+pub fn recording_picker_retry_id() -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-retry-row").child("recording-picker-retry")
+}
+
+pub fn recording_picker_open_selected_id() -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-list-actions").child("recording-picker-open-selected")
+}
+
+pub fn recording_picker_direct_id() -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-direct")
+}
+
+pub fn recording_picker_path_input_id() -> ui.Id {
+    recording_picker_direct_id().child("recording-picker-path-input")
+}
+
+pub fn recording_picker_path_submit_id() -> ui.Id {
+    recording_picker_direct_id().child("recording-picker-path-actions").child("recording-picker-path-submit")
+}
+
+pub fn recording_picker_cancel_id() -> ui.Id {
+    recording_picker_panel_id().child("recording-picker-header").child("recording-picker-cancel")
+}
+
+pub fn recording_picker_initial_focus(s: AppState) -> ui.Id {
+    match s.recording_picker {
+        RecordingPickerState.Open(dialog) => {
+            if recording_picker_entry_count(dialog, s.recording_recent) > 0u64 {
+                recording_picker_row_id(dialog.selected)
+            } else {
+                recording_picker_path_input_id()
+            }
+        }
+        RecordingPickerState.Closed => disarm_shaker_id(s.focus_view)
+    }
+}
+
+priv fn recording_picker_row_style<Msg>(
+    mut v: ui.View<Msg>,
+    owner: ui.Id,
+    selected: bool,
+    theme: ui.Theme,
+    rem: f32,
+) -> ui.StyleId {
+    let background = if selected { brand_fill(theme) } else { control_fill(theme) }
+    let hover = if selected { brand_hover_fill(theme) } else { control_hover_fill(theme) }
+    let pressed = if selected { brand_pressed_fill(theme) } else { control_pressed_fill(theme) }
+    let border = if selected { brand_accent(theme) } else { boundary_color(theme) }
+    let ink = if selected { brand_ink(theme) } else { text_color(theme) }
+    v.style(ui.Style {
+        bg: .Some(background)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        border_w: rem * CONTROL_BORDER_WIDTH_REM
+        border: .Some(border)
+        hover_border: .Some(brand_accent(theme))
+        pressed_border: .Some(brand_accent(theme))
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * CONTROL_PAD_Y_REM)
+        font: ui.Font.aligned(rem * BODY_FONT_REM, ui.FACE_MEDIUM, .Left)
+        color: .Some(ink)
+        hover_color: .Some(ink)
+        pressed_color: .Some(ink)
+        focus_for: owner
+    })
+}
+
+pub fn draw_recording_picker(
+    mut v: ui.View<Msg>,
+    dialog: RecordingPickerDialog,
+    recent: Vec<RecordingFileEntry>,
+    theme: ui.Theme,
+    rem: f32,
+) {
+    let layer_style = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(background_color(theme).with_alpha(0.72))
+    })
+    let panel_style = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(surface_color(theme))
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(boundary_color(theme))
+        radius: rem * PANE_RADIUS_REM
+        clip_children: true
+        pad: ui.Insets.all(rem * PANE_PAD_REM)
+    })
+    let heading = heading_style(mut v, theme, rem)
+    let section = section_style(mut v, theme, rem)
+    let body = body_style(mut v, theme, rem)
+    let value = value_style(mut v, theme, rem)
+    let error_style = v.style(ui.Style {
+        color: .Some(danger_accent(theme))
+        font: ui.Font.sized(rem * SMALL_FONT_REM, ui.FACE_MEDIUM)
+    })
+    let list_style = v.style(ui.Style {
+        bg: .Some(background_color(theme))
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(boundary_color(theme))
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.all(rem * CONTROL_GAP_REM)
+    })
+    v.col("recording-picker-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_style
+        justify: .Center
+        align: .Center
+        pad: ui.Insets.all(rem * VIEWPORT_INSET_REM)
+    }, |mut v| {
+        v.col("recording-picker-panel", ui.Box {
+            w: .Fixed { pt: rem * RECORDING_PICKER_WIDTH_REM }
+            h: .Hug
+            style: panel_style
+            gap: rem * RECORDING_PICKER_GAP_REM
+        }, |mut v| {
+            v.describe_dialog()
+            v.describe(0u8, "Open a recording for replay")
+            v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.Dismiss))
+            v.row("recording-picker-header", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+                heading_text(mut v, "recording-picker-title", "Open Recording", heading)
+                v.space()
+                interactive_button(mut v, "recording-picker-cancel", "Cancel", theme, rem, Msg.RecordingPicker(RecordingPickerMsg.Dismiss))
+            })
+            v.text_box("recording-picker-subtitle", "Choose a recording to open in Replay. Files open read-only.", .Fill, .Hug, body)
+            v.row("recording-picker-tabs", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+                interactive_selected_button(mut v, RecordingPickerTab.Recent.key(), RecordingPickerTab.Recent.label(), dialog.tab is .Recent, theme, rem, Msg.RecordingPicker(RecordingPickerMsg.SelectTab(RecordingPickerTab.Recent)))
+                interactive_selected_button(mut v, RecordingPickerTab.DefaultFolder.key(), RecordingPickerTab.DefaultFolder.label(), dialog.tab is .DefaultFolder, theme, rem, Msg.RecordingPicker(RecordingPickerMsg.SelectTab(RecordingPickerTab.DefaultFolder)))
+                v.space()
+                interactive_button(mut v, "recording-picker-refresh", "Refresh", theme, rem, Msg.RecordingPicker(RecordingPickerMsg.Refresh))
+            })
+            match dialog.listing {
+                RecordingPickerListing.Pending => {
+                    v.text("recording-picker-listing-status", "Loading recordings…", body)
+                }
+                RecordingPickerListing.Loaded { directory, entries, truncated, skipped_unreadable } => {
+                    let count = entries.len()
+                    let truncated_text = if truncated { " · list truncated" } else { "" }
+                    let skipped_text = if skipped_unreadable > 0u64 { " · skipped ${skipped_unreadable} unreadable" } else { "" }
+                    v.text_box("recording-picker-listing-status", "${count} recordings in ${directory}${truncated_text}${skipped_text}", .Fill, .Hug, value)
+                }
+                RecordingPickerListing.Failed { directory, error } => {
+                    let message = app_services_error_message(error)
+                    v.text_box("recording-picker-listing-error", "${message} (${directory})", .Fill, .Hug, error_style)
+                    v.row("recording-picker-retry-row", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+                        interactive_button(mut v, "recording-picker-retry", "Retry listing", theme, rem, Msg.RecordingPicker(RecordingPickerMsg.Refresh))
+                        v.text_box("recording-picker-fallback-hint", "Enter an absolute or ~/ path below.", .Fill, .Hug, body)
+                    })
+                }
+            }
+            let count = recording_picker_entry_count(dialog, recent)
+            v.scroll("recording-picker-list", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: rem * RECORDING_PICKER_LIST_HEIGHT_REM }
+                style: list_style
+                gap: rem * CONTROL_GAP_REM
+            }, |mut v| {
+                if count == 0u64 {
+                    let empty_text = match dialog.tab {
+                        RecordingPickerTab.Recent => "No recordings opened in this session.",
+                        RecordingPickerTab.DefaultFolder => match dialog.listing {
+                            RecordingPickerListing.Pending => "Loading recordings…"
+                            RecordingPickerListing.Loaded { .. } => "No recordings in this folder."
+                            RecordingPickerListing.Failed { .. } => "Can't list this folder. Enter a file path below."
+                        }
+                    }
+                    v.text_box("recording-picker-empty", empty_text, .Fill, .Hug, body)
+                } else {
+                    for index in 0..count {
+                        match recording_picker_entry_at(dialog, recent, index) {
+                            .Some(entry) => {
+                                let row_key = "recording-picker-row-${index}"
+                                let owner = v.scope_id().child(row_key)
+                                let selected = dialog.selected == index
+                                let style = recording_picker_row_style(mut v, owner, selected, theme, rem)
+                                v.button_box(
+                                    row_key,
+                                    entry.name,
+                                    .Fill,
+                                    .Fixed { pt: rem * RECORDING_PICKER_ROW_HEIGHT_REM },
+                                    style,
+                                    Msg.RecordingPicker(RecordingPickerMsg.OpenEntry { index }),
+                                )
+                                let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+                                v.describe(flags, "${entry.path} · ${entry.size_bytes} bytes")
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            })
+            v.row("recording-picker-list-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+                if count > 0u64 {
+                    interactive_button(mut v, "recording-picker-open-selected", "Open Selected", theme, rem, Msg.RecordingPicker(RecordingPickerMsg.ActivateSelected))
+                } else {
+                    interactive_disabled_button(mut v, "recording-picker-open-selected", "Open Selected", "No recording is listed in this tab.", theme, rem)
+                }
+                let selection_error = dialog.selection_error
+                if selection_error.len() > 0u64 {
+                    v.text_box("recording-picker-selection-error", selection_error, .Fill, .Fixed { pt: rem * RECORDING_PICKER_PATH_ERROR_REM }, error_style)
+                }
+            })
+            v.col("recording-picker-direct", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+                heading_text(mut v, "recording-picker-direct-title", "Direct path", section)
+                v.text_box("recording-picker-direct-hint", "Enter a recording path if the folder isn't listed.", .Fill, .Hug, body)
+                let input_owner = v.scope_id().child("recording-picker-path-input")
+                let field_style = v.style(ui.Style {
+                    bg: .Some(background_color(theme))
+                    border_w: rem * BORDER_WIDTH_REM
+                    border: .Some(boundary_color(theme))
+                    pressed_border: .Some(brand_accent(theme))
+                    radius: rem * CONTROL_RADIUS_REM
+                    pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * CONTROL_PAD_Y_REM)
+                    font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_REGULAR)
+                    color: .Some(text_color(theme))
+                    focus_for: input_owner
+                })
+                v.text_field(
+                    "recording-picker-path-input",
+                    "Recording file path",
+                    dialog.direct_path,
+                    ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: rem * RECORDING_PICKER_FIELD_HEIGHT_REM }
+                        style: field_style
+                    },
+                    |move change| Msg.RecordingPicker(RecordingPickerMsg.DirectPathChanged { change: move change }),
+                )
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.SubmitDirectPath))
+                v.row("recording-picker-path-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+                    interactive_primary_button(mut v, "recording-picker-path-submit", "Open Path", theme, rem, Msg.RecordingPicker(RecordingPickerMsg.SubmitDirectPath))
+                    v.space()
+                    v.text("recording-picker-hint", "↑/↓ select · Enter open · Esc cancel", body)
+                })
+                match dialog.open_error {
+                    .Some(error) => {
+                        let message = error.message()
+                        v.text_box("recording-picker-open-error", message, .Fill, .Fixed { pt: rem * RECORDING_PICKER_PATH_ERROR_REM }, error_style)
+                    }
+                    .None => ()
+                }
+            })
+            v.key(ui.KeyIn.Up, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.Previous))
+            v.key(ui.KeyIn.Down, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.Next))
+            v.key(ui.KeyIn.Home, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.First))
+            v.key(ui.KeyIn.End, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.Last))
+            v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.RecordingPicker(RecordingPickerMsg.ActivateSelected))
+        })
+    })
+}

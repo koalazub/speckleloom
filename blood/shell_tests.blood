@@ -35,13 +35,13 @@ test "theme and hardware labels stay truthful" {
     assert HardwareState.Ready.label() == "Ready"
     assert HardwareState.Unavailable.label() == "Unavailable"
     assert WavegenDisplayState.Unknown.label() == "Unknown"
-    assert WavegenDisplayState.ConfirmedOn.label() == "ON"
-    assert WavegenDisplayState.ConfirmedOff.label() == "OFF"
-    assert WavegenDisplayState.DisarmPending.label() == "Disarm Pending"
-    assert WavegenDisplayState.Faulted.label() == "Faulted"
-    assert WavegenDisplayState.Unknown.amplifier_caption() == "Wavegen output: Unknown (link unavailable — verify amplifier physically)"
-    assert WavegenDisplayState.ConfirmedOn.amplifier_caption() == "SHAKER LIVE · OUTPut ON (confirmed by readback)"
-    assert WavegenDisplayState.ConfirmedOff.amplifier_caption() == "Wavegen output: OFF (confirmed by readback)"
+    assert WavegenDisplayState.ConfirmedOn.label() == "On"
+    assert WavegenDisplayState.ConfirmedOff.label() == "Off"
+    assert WavegenDisplayState.DisarmPending.label() == "Turning off"
+    assert WavegenDisplayState.Faulted.label() == "Fault"
+    assert WavegenDisplayState.Unknown.amplifier_caption() == "Shaker output unknown — verify the amplifier physically"
+    assert WavegenDisplayState.ConfirmedOn.amplifier_caption() == "Shaker output on — shaker energized"
+    assert WavegenDisplayState.ConfirmedOff.amplifier_caption() == "Shaker output off"
     assert !WavegenDisplayState.Unknown.amplifier_caption().contains("OFF")
     assert !WavegenDisplayState.DisarmPending.amplifier_caption().contains("OFF")
     assert !WavegenDisplayState.Faulted.amplifier_caption().contains("OFF")
@@ -230,9 +230,9 @@ test "truth comparison counts palette pixels without masking mismatches" {
 test "surface and replay labels stay explicit and default status is truthful" {
     assert ShellSurface.Capture.label() == "Capture"
     assert ShellSurface.Settings.label() == "Settings"
-    assert ShellSurface.DeviceControls.label() == "Camera Controls"
-    assert ShellSurface.RecordingContext.label() == "Recording Context"
-    assert ShellSurface.Provenance.label() == "Provenance"
+    assert ShellSurface.DeviceControls.label() == "Camera controls"
+    assert ShellSurface.RecordingContext.label() == "Recording context"
+    assert ShellSurface.Provenance.label() == "Recording details"
     assert ShellSurface.About.label() == "About"
     assert ShellSurface.Replay.label() == "Replay"
     assert ReplaySection.Controls.label() == "Controls"
@@ -261,12 +261,12 @@ test "surface and replay labels stay explicit and default status is truthful" {
     assert !st.increase_contrast
     assert st.preview_image.is_none()
     assert !st.show_notice
-    assert st.notice == "This action requires the live hardware supervisor; no hardware action was taken."
+    assert st.notice == "Connect the hardware, then try again."
 }
 
 test "hardware supervisor notices stay truthful and bridge-required actions change no hardware state" {
     let st = AppState {}
-    assert st.notice == "This action requires the live hardware supervisor; no hardware action was taken."
+    assert st.notice == "Connect the hardware, then try again."
     assert !st.notice.contains("Rust")
     assert !st.notice.contains("bridge")
     assert !st.show_notice
@@ -351,10 +351,10 @@ test "device controls and settings fail closed with unknown values and accessibl
     let .Some(apply_sem) = w.a11y.node(apply) else { assert false; return }
     assert (apply_sem.flags & ui.DISABLED) != 0u8
     assert apply_sem.value_len > 0u32
-    assert w.a11y.speak(apply).contains("native supervisor adapter is not wired")
+    assert w.a11y.speak(apply).contains("Device is not ready")
     st.on(Msg.Interactive(InteractiveMsg.Hardware(InteractiveHardwareMsg.Request(InteractiveHardwareRequest.ApplyCameraSettings))))
     assert st.show_notice
-    assert st.notice.contains("native supervisor adapter is not wired")
+    assert st.notice.contains("Device is not ready")
     assert st.surface is .DeviceControls
     assert st.camera_state is .Unknown
     assert st.piezo_state is .Unknown
@@ -381,7 +381,7 @@ test "device controls and settings fail closed with unknown values and accessibl
     assert w.rect_of(settings) is .Some(_)
     w.input_with(mut st, ui.Input.Activate { id: settings.child("settings-scroll").child("settings-startup").child("settings-apply-startup") }, draw, on)
     assert st.show_notice
-    assert st.notice.contains("no unsaved setting changes to apply")
+    assert st.notice.contains("No changes to apply")
     assert st.surface is .Settings
     assert st.camera_state is .Unknown
     assert st.piezo_state is .Unknown
@@ -457,7 +457,7 @@ test "recording context, provenance and about panes expose typed sections" {
     let _ = w.step_with(st, mut sh, text, draw)
     assert w.rect_of(body.child("provenance-surface")) is .Some(_)
     assert w.rect_of(body.child("provenance-surface").child("provenance-header").child("provenance-actions")) is .Some(_)
-    assert w.rect_of(body.child("provenance-surface").child("provenance-scroll").child("provenance-file")) is .Some(_)
+    assert w.rect_of(body.child("provenance-surface").child("provenance-scroll").child("provenance-empty")) is .Some(_)
 
     st.surface = ShellSurface.About
     w.invalidate()
@@ -725,10 +725,10 @@ test "shell headings, selected, disabled and dialog semantics are announced" {
     let nav_capture = body.child("left-rail").child("surface-nav-primary").child("nav-capture")
     assert w.a11y.speak(nav_capture).contains("selected")
     let preview_viewport = body.child("preview-pane").child("preview-viewport")
-    assert w.a11y.speak(preview_viewport).contains("Event preview")
-    let disabled_pause = body.child("preview-pane").child("preview-footer").child("preview-controls").child("preview-pause")
-    assert w.a11y.speak(disabled_pause).contains("dimmed")
-    assert w.a11y.speak(disabled_pause.child("label")).contains("dimmed")
+    let preview_speech = w.a11y.speak(preview_viewport)
+    assert preview_speech.contains("Event preview")
+    assert preview_speech.contains("no frame yet")
+    assert w.rect_of(body.child("preview-pane").child("preview-footer")) is .None
     w.input_with(mut st, ui.Input.Key { key: .Tab, mods: ui.Mods {} }, draw, on)
     let _ = w.step_with(st, mut sh, text, draw)
     assert w.focused() == disarm_shaker_id(false)
@@ -754,7 +754,7 @@ test "actionable notice is a dialog with Escape dismissal and focus transfer" {
     assert !st.show_notice
     let _ = w.step_with(st, mut sh, text, draw)
     assert w.focused() == disarm_shaker_id(false)
-    assert w.a11y.speak(disarm_shaker_id(false)).contains("Disarm Shaker (OUTPut OFF)")
+    assert w.a11y.speak(disarm_shaker_id(false)).contains("Disarm shaker")
 }
 
 test "trackpad fields survive and nested scroll containment stops wheel propagation" {
@@ -788,7 +788,7 @@ test "shutdown cleanup stages are transactional and fail closed" {
         fault: prophesee_capture.app_loop.ShutdownFault.RecordingFlushFailed
     }
     assert recording.show_notice
-    assert recording.notice.contains("recording flush failed")
+    assert recording.notice.contains("Recording is still active")
 
     let runtime_active = AppState {}
     runtime_active.runtime.recording = RecordingLifecycle.Recording { declaration: RecordingDeclaration {}, generation: 1u64 }
@@ -914,7 +914,7 @@ test "setup and bench rail tabs render wired panes and fail closed without hardw
     let disarm = bench.child("bench-safety").child("bench-disarm-shaker")
     let .Some(disarm_rect) = w.rect_of(disarm) else { assert false; return }
     assert disarm_rect.h >= 24.0
-    assert w.a11y.speak(disarm).contains("Disarm Shaker (OUTPut OFF)")
+    assert w.a11y.speak(disarm).contains("Disarm shaker")
     w.input_with(mut st, ui.Input.Activate { id: disarm }, draw, on)
     assert st.show_notice
     assert st.notice.contains("power amplifier")
@@ -974,7 +974,7 @@ test "interactive settings context and provenance update state truthfully" {
     w.input_with(mut st, ui.Input.Activate { id: settings.child("settings-scroll").child("settings-startup").child("settings-apply-startup") }, draw, on)
     assert st.interactive.settings.status is InteractiveSettingsStatus.Failed { reason: InteractiveSettingsReason.StoreNotWired }
     assert st.show_notice
-    assert st.notice.contains("settings store adapter")
+    assert st.notice.contains("Settings weren't saved")
     assert st.camera_state is HardwareState.Unknown
     st.on(Msg.DismissNotification)
     assert !st.show_notice
@@ -1001,9 +1001,9 @@ test "interactive settings context and provenance update state truthfully" {
     w.input_with(mut st, ui.Input.Activate { id: left.child("surface-nav-inspect").child("nav-provenance") }, draw, on)
     let _ = w.step_with(st, mut sh, text, draw)
     let provenance = body.child("provenance-surface")
-    assert w.rect_of(provenance.child("provenance-scroll").child("provenance-file")) is .Some(_)
+    assert w.rect_of(provenance.child("provenance-scroll").child("provenance-empty")) is .Some(_)
     assert st.interactive.provenance.status is InteractiveProvenanceStatus.Unavailable { reason: InteractiveProvenanceReason.NoRecordingSelected }
-    assert st.interactive.provenance.summary.declared_events.label("events") == "Unknown"
+    assert st.interactive.provenance.summary.declared_events.label("events") == "Not recorded"
     w.input_with(mut st, ui.Input.Activate { id: provenance.child("provenance-header").child("provenance-actions").child("provenance-inspect") }, draw, on)
     assert st.show_notice
     assert st.interactive.provenance.status is InteractiveProvenanceStatus.Unavailable { reason: InteractiveProvenanceReason.NoRecordingSelected }
@@ -1111,21 +1111,89 @@ test "replay transport updates replay_ui model and supervisor state with confirm
     assert !st.show_notice
 }
 
-test "shell right rail exposes truthful plot contract metadata" {
+test "shell right rail shows recording status without placeholder plot" {
     let st = AppState {}
     let w = ui.Scene.open<Msg>(128u64, 1100.0, 800.0)
     let sh = ui.FakeShell {}
     let text = ui.OutlineText { advance: 8.5 }
     let _ = w.step_with(st, mut sh, text, draw)
     let body = ui.key("capture-root").child("capture-shell").child("capture-body")
-    let plot = body.child("right-rail").child("plot-contract-summary")
-    assert w.rect_of(plot) is .Some(_)
-    assert w.a11y.speak(plot.child("plot-title")).contains("Event rate")
-    let axes = w.a11y.speak(plot.child("plot-axes"))
-    assert axes.contains("ms") && axes.contains("Hz")
-    assert w.a11y.speak(plot.child("plot-legend-row").child("plot-legend")).contains("Event rate")
-    assert w.a11y.speak(plot.child("plot-legend-row").child("plot-provenance")).contains("UNKNOWN SOURCE")
-    assert w.a11y.speak(plot.child("plot-state")).contains("not measured")
+    let rail = body.child("right-rail")
+    assert w.rect_of(rail.child("plot-contract-summary")) is .None
+    let recording = rail.child("recording-status")
+    assert w.a11y.speak(recording.child("recording-status-label")).contains("Status")
+    assert w.a11y.speak(recording.child("recording-status-value")).contains("Not recording")
+    assert w.a11y.speak(rail.child("amplifier-status")).contains("Shaker output unknown")
+}
+
+test "recording picker opens from configured shortcut menu command and replay request with dialog semantics" {
+    let st = AppState {}
+    let w = ui.Scene.open<Msg>(256u64, 1100.0, 800.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw)
+    let shell = ui.key("capture-root").child("capture-shell")
+    let shell_before = w.rect_of(shell)
+    let preview_before = w.rect_of(shell.child("capture-body").child("preview-pane"))
+    w.input_with(mut st, ui.Input.Key { key: .Char { ch: 111u32 }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert st.recording_picker.is_open()
+    assert st.pending_service_request is .Some(_)
+    let _ = w.step_with(st, mut sh, text, draw)
+    let panel = recording_picker_panel_id()
+    assert w.rect_of(panel) is .Some(_)
+    assert w.rect_of(shell) == shell_before
+    assert w.rect_of(shell.child("capture-body").child("preview-pane")) == preview_before
+    let .Some(panel_sem) = w.a11y.node(panel) else { assert false; return }
+    assert panel_sem.role is ui.engine.Role.Dialog
+    assert w.a11y.speak(panel).contains("dialog")
+    assert w.a11y.speak(recording_picker_panel_id().child("recording-picker-header").child("recording-picker-title").child("text")).contains("heading")
+    assert w.focused() == recording_picker_path_input_id()
+    assert w.a11y.speak(recording_picker_cancel_id()).contains("Cancel")
+    w.input_with(mut st, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, on)
+    assert !st.recording_picker.is_open()
+    assert !st.show_notice
+    let _ = w.step_with(st, mut sh, text, draw)
+    w.input_with(mut st, ui.Input.Key { key: .Char { ch: 111u32 }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert st.recording_picker.is_open()
+    let _ = w.step_with(st, mut sh, text, draw)
+    for c in "/a.mcap".chars() {
+        let code: u32 = c
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: code }, mods: ui.Mods {} }, draw, on)
+    }
+    match st.recording_picker {
+        RecordingPickerState.Open(dialog) => assert dialog.direct_path.value == "/a.mcap",
+        RecordingPickerState.Closed => assert false,
+    }
+    w.input_with(mut st, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }, draw, on)
+    match st.pending_service_request {
+        .Some(AppServiceRequest.OpenRecordingPath { input }) => assert input == "/a.mcap",
+        _ => assert false,
+    }
+    assert st.recording_picker.is_open()
+    w.input_with(mut st, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, on)
+    assert !st.recording_picker.is_open()
+    assert st.pending_service_request is .None
+    let menu_msg = menu_action_message(3i32)
+    match menu_msg {
+        .Some(message) => st.on(message)
+        .None => assert false
+    }
+    assert st.recording_picker.is_open()
+    st.on(Msg.RecordingPicker(RecordingPickerMsg.Dismiss))
+    let custom = AppState {}
+    let bindings: Vec<str> = ["shift-cmd-o"]
+    custom.shortcuts.open_recording = bindings
+    let cw = ui.Scene.open<Msg>(256u64, 1100.0, 800.0)
+    cw.prefer(.Instant)
+    let csh = ui.FakeShell {}
+    let _ = cw.step_with(custom, mut csh, text, draw)
+    cw.input_with(mut custom, ui.Input.Key { key: .Char { ch: 111u32 }, mods: ui.Mods { cmd: true, shift: true } }, draw, on)
+    assert custom.recording_picker.is_open()
+    let rq = AppState {}
+    rq.on(Msg.Interactive(InteractiveMsg.Replay(InteractiveReplayMsg.RequestOpen)))
+    assert rq.surface is ShellSurface.Replay
+    assert rq.recording_picker.is_open()
 }
 
 test "wavegen display states map one-to-one with safety and shaker states" {
@@ -1144,10 +1212,10 @@ test "wavegen display states map one-to-one with safety and shaker states" {
     st.report_wavegen_output(WavegenDisplayState.ConfirmedOn)
     assert st.commands.safety is prophesee_capture.commands.ShakerSafetyState.ConfirmedOn
     assert st.interactive.wavegen_output is prophesee_capture.safety.WavegenOutputState.ConfirmedOn
-    assert st.wavegen_output.amplifier_caption().contains("SHAKER LIVE")
+    assert st.wavegen_output.amplifier_caption().contains("shaker energized")
     st.report_wavegen_output(WavegenDisplayState.Unknown)
     assert st.wavegen_output is WavegenDisplayState.Faulted
     assert st.show_notice
-    assert st.notice.contains("link lost")
+    assert st.notice.contains("Shaker output may still be on")
 }
 

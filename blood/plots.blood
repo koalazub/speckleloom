@@ -439,17 +439,17 @@ pub fn PlotProvenance.label(provenance: PlotProvenance) -> str {
     match provenance {
         PlotProvenance.Live => "Live"
         PlotProvenance.Replay => "Replay"
-        PlotProvenance.Synthetic => "Synthetic"
+        PlotProvenance.Synthetic => "Test events"
         PlotProvenance.Unknown => "Unknown"
     }
 }
 
 pub fn PlotProvenance.badge(provenance: PlotProvenance) -> PlotBadge {
     match provenance {
-        PlotProvenance.Live => PlotBadge { label: "LIVE", tone: PlotBadgeTone.Live }
-        PlotProvenance.Replay => PlotBadge { label: "REPLAY", tone: PlotBadgeTone.Neutral }
-        PlotProvenance.Synthetic => PlotBadge { label: "SYNTHETIC", tone: PlotBadgeTone.Synthetic }
-        PlotProvenance.Unknown => PlotBadge { label: "UNKNOWN SOURCE", tone: PlotBadgeTone.Warning }
+        PlotProvenance.Live => PlotBadge { label: "Live", tone: PlotBadgeTone.Live }
+        PlotProvenance.Replay => PlotBadge { label: "Replay", tone: PlotBadgeTone.Neutral }
+        PlotProvenance.Synthetic => PlotBadge { label: "Test events", tone: PlotBadgeTone.Synthetic }
+        PlotProvenance.Unknown => PlotBadge { label: "Unknown source", tone: PlotBadgeTone.Warning }
     }
 }
 
@@ -466,8 +466,8 @@ pub fn PlotState.label(state: PlotState) -> str {
 pub fn PlotState.message(state: PlotState) -> str {
     match state {
         PlotState.Ready => ""
-        PlotState.Empty => "Empty: no samples"
-        PlotState.Unknown => "Unknown: not measured"
+        PlotState.Empty => "No samples"
+        PlotState.Unknown => "Not measured"
         PlotState.Stale { age_ms, stale_after_ms } => "Stale: ${age_ms} ms old (limit ${stale_after_ms} ms)"
         PlotState.Unavailable => "Unavailable"
     }
@@ -476,10 +476,10 @@ pub fn PlotState.message(state: PlotState) -> str {
 pub fn PlotState.badge(state: PlotState) -> PlotBadge {
     match state {
         PlotState.Ready => PlotBadge { label: "", tone: PlotBadgeTone.Neutral }
-        PlotState.Empty => PlotBadge { label: "EMPTY", tone: PlotBadgeTone.Neutral }
-        PlotState.Unknown => PlotBadge { label: "UNKNOWN", tone: PlotBadgeTone.Warning }
-        PlotState.Stale { .. } => PlotBadge { label: "STALE", tone: PlotBadgeTone.Warning }
-        PlotState.Unavailable => PlotBadge { label: "UNAVAILABLE", tone: PlotBadgeTone.Danger }
+        PlotState.Empty => PlotBadge { label: "Empty", tone: PlotBadgeTone.Neutral }
+        PlotState.Unknown => PlotBadge { label: "Unknown", tone: PlotBadgeTone.Warning }
+        PlotState.Stale { .. } => PlotBadge { label: "Stale", tone: PlotBadgeTone.Warning }
+        PlotState.Unavailable => PlotBadge { label: "Unavailable", tone: PlotBadgeTone.Danger }
     }
 }
 
@@ -512,38 +512,38 @@ pub fn PlotMarkerKind.label(kind: PlotMarkerKind) -> str {
 
 pub fn PlotLegendRole.label(role: PlotLegendRole) -> str {
     match role {
-        PlotLegendRole.Series => "series"
-        PlotLegendRole.CalibrationBand => "calibration"
-        PlotLegendRole.Threshold => "threshold"
-        PlotLegendRole.SoftLimit => "soft_limit"
-        PlotLegendRole.QuantileBand => "quantile"
-        PlotLegendRole.Onset => "onset"
-        PlotLegendRole.Marker => "marker"
+        PlotLegendRole.Series => "Series"
+        PlotLegendRole.CalibrationBand => "Calibration"
+        PlotLegendRole.Threshold => "Threshold"
+        PlotLegendRole.SoftLimit => "Soft limit"
+        PlotLegendRole.QuantileBand => "Quantile"
+        PlotLegendRole.Onset => "Onset"
+        PlotLegendRole.Marker => "Marker"
     }
 }
 
 pub fn PlotError.message(error: PlotError) -> str {
     match error {
-        PlotError.EmptyTitle => "plot title is empty"
-        PlotError.TitleTooLong { bytes, limit } => "plot title is ${bytes} bytes; limit is ${limit}"
-        PlotError.LabelTooLong { bytes, limit } => "plot label is ${bytes} bytes; limit is ${limit}"
-        PlotError.EmptySeriesLabel { index } => "plot series ${index} has no label"
-        PlotError.EmptyLegendLabel { index } => "plot legend ${index} has no label"
-        PlotError.InvalidRange { axis } => "plot ${axis_name(axis)} axis range is invalid"
-        PlotError.InvalidLogRange { axis } => "plot ${axis_name(axis)} logarithmic range requires positive bounds"
-        PlotError.InvalidTickCount { axis, requested } => "plot ${axis_name(axis)} tick count ${requested} is outside 2..${PLOT_MAX_TICKS}"
-        PlotError.InvalidSampleBudget { requested, limit } => "plot sample budget ${requested} is outside 1..${limit}"
-        PlotError.DownsamplingRequired { samples, limit } => "plot received ${samples} samples without an explicit downsample budget of ${limit}"
-        PlotError.NonFiniteSample { index } => "plot sample ${index} is not finite"
-        PlotError.TooManySamples { samples, limit } => "plot retains ${samples} samples; limit is ${limit}"
-        PlotError.TooManySeries { count, limit } => "plot has ${count} series; limit is ${limit}"
-        PlotError.TooManyBands { count, limit } => "plot has ${count} bands; limit is ${limit}"
-        PlotError.TooManyMarkers { count, limit } => "plot has ${count} markers; limit is ${limit}"
-        PlotError.TooManyLegends { count, limit } => "plot has ${count} legends; limit is ${limit}"
-        PlotError.InvalidBandRange { index } => "plot band ${index} has an invalid range"
-        PlotError.InvalidMarkerValue { index } => "plot marker ${index} has an invalid value"
-        PlotError.SampleStateConflict => "plot state conflicts with retained samples"
-        PlotError.RetainedBytesExceeded { bytes, limit } => "plot retains ${bytes} bytes; limit is ${limit}"
+        PlotError.EmptyTitle => "Plot title is empty."
+        PlotError.TitleTooLong { bytes, limit } => "Plot title is ${bytes} bytes; limit is ${limit}."
+        PlotError.LabelTooLong { bytes, limit } => "Plot label is ${bytes} bytes; limit is ${limit}."
+        PlotError.EmptySeriesLabel { index } => "Plot series ${index} has no label."
+        PlotError.EmptyLegendLabel { index } => "Plot legend ${index} has no label."
+        PlotError.InvalidRange { axis } => "Plot ${axis_name(axis)} axis range is invalid."
+        PlotError.InvalidLogRange { axis } => "Plot ${axis_name(axis)} logarithmic range needs positive bounds."
+        PlotError.InvalidTickCount { axis, requested } => "Plot ${axis_name(axis)} tick count ${requested} is outside 2..${PLOT_MAX_TICKS}."
+        PlotError.InvalidSampleBudget { requested, limit } => "Plot sample budget ${requested} is outside 1..${limit}."
+        PlotError.DownsamplingRequired { samples, limit } => "Plot received ${samples} samples without a downsample limit of ${limit}."
+        PlotError.NonFiniteSample { index } => "Plot sample ${index} is not finite."
+        PlotError.TooManySamples { samples, limit } => "Plot retains ${samples} samples; limit is ${limit}."
+        PlotError.TooManySeries { count, limit } => "Plot has ${count} series; limit is ${limit}."
+        PlotError.TooManyBands { count, limit } => "Plot has ${count} bands; limit is ${limit}."
+        PlotError.TooManyMarkers { count, limit } => "Plot has ${count} markers; limit is ${limit}."
+        PlotError.TooManyLegends { count, limit } => "Plot has ${count} legends; limit is ${limit}."
+        PlotError.InvalidBandRange { index } => "Plot band ${index} has an invalid range."
+        PlotError.InvalidMarkerValue { index } => "Plot marker ${index} has an invalid value."
+        PlotError.SampleStateConflict => "Plot state conflicts with retained samples."
+        PlotError.RetainedBytesExceeded { bytes, limit } => "Plot retains ${bytes} bytes; limit is ${limit}."
     }
 }
 

@@ -393,7 +393,7 @@ pub fn DiagnosticKind.title(kind: DiagnosticKind) -> str {
         DiagnosticKind.CameraUnsupported => "Unsupported camera"
         DiagnosticKind.CameraOpenFailure => "Unable to open the camera"
         DiagnosticKind.RecordingFailure => "Recording failed"
-        DiagnosticKind.RecordingDerivedOutputFailure => "Derived MCAP unavailable"
+        DiagnosticKind.RecordingDerivedOutputFailure => "Derived recording unavailable"
         DiagnosticKind.PreviewFailure => "Preview failed"
         DiagnosticKind.VisualizationFailure => "Rerun connection failed"
         DiagnosticKind.ReplayFailure => "Replay failed"
@@ -422,10 +422,10 @@ pub fn DiagnosticKind.cause(kind: DiagnosticKind) -> str {
         }
         DiagnosticKind.CameraOpenFailure => "The camera could not be opened."
         DiagnosticKind.RecordingFailure => {
-            "The recording could not be completed; the output may be incomplete."
+            "The recording could not be completed and may be incomplete."
         }
         DiagnosticKind.RecordingDerivedOutputFailure => {
-            "Raw EVT3 evidence continued while the derived event MCAP output failed."
+            "The raw recording continued while the derived recording failed."
         }
         DiagnosticKind.PreviewFailure => "The preview reported an error."
         DiagnosticKind.VisualizationFailure => "Rerun reported an error."
@@ -437,7 +437,7 @@ pub fn DiagnosticKind.cause(kind: DiagnosticKind) -> str {
 pub fn DiagnosticKind.recovery(kind: DiagnosticKind) -> str {
     match kind {
         DiagnosticKind.CameraUnavailable => {
-            "Connect an EVK4 or EVK3 HD over USB, then retry. Synthetic preview remains available without a camera."
+            "Connect an EVK4 or EVK3 HD over USB, then retry. Test source remains available without a camera."
         }
         DiagnosticKind.CameraBusy => "Close other applications using the camera, then retry."
         DiagnosticKind.CameraPermissionDenied => {
@@ -462,17 +462,17 @@ pub fn DiagnosticKind.recovery(kind: DiagnosticKind) -> str {
             "Stop capture and inspect the output before starting another recording."
         }
         DiagnosticKind.RecordingDerivedOutputFailure => {
-            "Raw EVT3 evidence remains available; inspect or recover the derived MCAP from the raw file."
+            "The raw recording remains available. Inspect or recover the derived recording from the raw file."
         }
-        DiagnosticKind.PreviewFailure => "Restart preview after checking the technical details."
+        DiagnosticKind.PreviewFailure => "Restart preview after checking diagnostics."
         DiagnosticKind.VisualizationFailure => {
             "Check the Rerun connection and retry it from the capture controls."
         }
         DiagnosticKind.ReplayFailure => {
-            "Check the recording and replay details before retrying."
+            "Check the recording and retry replay."
         }
         DiagnosticKind.WorkerFailure => {
-            "Review the technical details before retrying the session."
+            "Check diagnostics before retrying."
         }
     }
 }

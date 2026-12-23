@@ -74,8 +74,8 @@ pub fn ContextUiSurface.key(surface: ContextUiSurface) -> str {
 pub fn ContextUiSurface.label(surface: ContextUiSurface) -> str {
     match surface {
         ContextUiSurface.Settings => "Settings"
-        ContextUiSurface.RecordingContext => "Recording Context"
-        ContextUiSurface.Provenance => "Provenance"
+        ContextUiSurface.RecordingContext => "Recording context"
+        ContextUiSurface.Provenance => "Recording details"
     }
 }
 
@@ -149,19 +149,19 @@ pub fn ContextUiDisabledReason.key(reason: ContextUiDisabledReason) -> str {
 
 pub fn ContextUiDisabledReason.label(reason: ContextUiDisabledReason) -> str {
     match reason {
-        ContextUiDisabledReason.NoPendingChanges => "No pending changes"
-        ContextUiDisabledReason.FrozenForRecording => "Frozen while recording"
-        ContextUiDisabledReason.ReadOnlyInspector => "Read-only inspector"
-        ContextUiDisabledReason.NoContextLoaded => "No recording context loaded"
-        ContextUiDisabledReason.NoSummaryLoaded => "No recording provenance loaded"
-        ContextUiDisabledReason.NoFrozenSummary => "No frozen recording summary"
-        ContextUiDisabledReason.NoActiveScan => "No inspection scan is active"
-        ContextUiDisabledReason.ScanInProgress => "Inspection scan in progress"
-        ContextUiDisabledReason.DirtyCloseConfirmation => "Confirm discard before continuing"
+        ContextUiDisabledReason.NoPendingChanges => "No changes to apply"
+        ContextUiDisabledReason.FrozenForRecording => "Stop recording to edit"
+        ContextUiDisabledReason.ReadOnlyInspector => "Read only"
+        ContextUiDisabledReason.NoContextLoaded => "Load a context first"
+        ContextUiDisabledReason.NoSummaryLoaded => "Inspect a recording first"
+        ContextUiDisabledReason.NoFrozenSummary => "Start a recording first"
+        ContextUiDisabledReason.NoActiveScan => "Start an inspection first"
+        ContextUiDisabledReason.ScanInProgress => "Wait for inspection to finish"
+        ContextUiDisabledReason.DirtyCloseConfirmation => "Discard or keep editing"
         ContextUiDisabledReason.ValidationPending => "Correct marked fields first"
-        ContextUiDisabledReason.NoRecordingPath => "No recording path available"
-        ContextUiDisabledReason.NothingToCopy => "Nothing available to copy"
-        ContextUiDisabledReason.NoSettingsPath => "No settings file path"
+        ContextUiDisabledReason.NoRecordingPath => "Choose a recording first"
+        ContextUiDisabledReason.NothingToCopy => "Nothing to copy"
+        ContextUiDisabledReason.NoSettingsPath => "Choose a settings file first"
     }
 }
 
@@ -324,23 +324,23 @@ pub fn SettingsField.label(field: SettingsField) -> str {
         SettingsField.Theme => "Theme"
         SettingsField.FitToWindow => "Fit preview to window"
         SettingsField.DefaultCentreView => "Default centre view"
-        SettingsField.NeedleScopeChannel => "Needle scope channel"
+        SettingsField.NeedleScopeChannel => "Needle oscilloscope channel"
         SettingsField.NeedleSoftLimits => "Needle soft limits"
         SettingsField.NeedleCalibration => "Needle calibration"
         SettingsField.PlaybackShortcuts => "Playback shortcut bindings"
-        SettingsField.WavegenWaveform => "Wavegen waveform"
-        SettingsField.WavegenFrequency => "Wavegen frequency"
-        SettingsField.WavegenAmplitude => "Wavegen amplitude"
-        SettingsField.WavegenOffset => "Wavegen DC offset"
-        SettingsField.WavegenPhase => "Wavegen phase"
-        SettingsField.WavegenSync => "Wavegen sync"
-        SettingsField.ScopeCh4Scale => "Scope CH4 scale"
-        SettingsField.ScopeTimebase => "Scope timebase"
+        SettingsField.WavegenWaveform => "Waveform generator waveform"
+        SettingsField.WavegenFrequency => "Waveform generator frequency"
+        SettingsField.WavegenAmplitude => "Waveform generator amplitude"
+        SettingsField.WavegenOffset => "Waveform generator DC offset"
+        SettingsField.WavegenPhase => "Waveform generator phase"
+        SettingsField.WavegenSync => "Waveform generator sync"
+        SettingsField.ScopeCh4Scale => "Oscilloscope CH4 scale"
+        SettingsField.ScopeTimebase => "Oscilloscope timebase"
         SettingsField.AutoSetupBench => "Auto-setup bench"
-        SettingsField.AutoSetupCameraConnect => "Auto-connect EVK4 on launch"
+        SettingsField.AutoSetupCameraConnect => "Auto-connect camera on launch"
         SettingsField.AutoSetupHotPixelCalibration => "Pre-calibrate hot pixels"
-        SettingsField.AutoSetupWavegen => "Auto-setup Wavegen"
-        SettingsField.AutoSetupScope => "Auto-setup scope"
+        SettingsField.AutoSetupWavegen => "Auto-setup waveform generator"
+        SettingsField.AutoSetupScope => "Auto-setup oscilloscope"
         SettingsField.DarkenBenchDisplays => "Darken bench displays"
         SettingsField.DeveloperMode => "Developer metrics"
     }
@@ -348,33 +348,33 @@ pub fn SettingsField.label(field: SettingsField) -> str {
 
 pub fn SettingsField.description(field: SettingsField) -> str {
     match field {
-        SettingsField.DefaultSource => "Startup capture source persisted for the next launch."
-        SettingsField.WindowSize => "Initial window size persisted for the next launch."
-        SettingsField.OutputDir => "Destination folder for future recordings. Changing it creates no file."
-        SettingsField.VoiceCommands => "Allow configured voice phrases to enqueue existing bridge commands."
-        SettingsField.AccumulationMs => "Preview display accumulation window in milliseconds."
-        SettingsField.Theme => "Application appearance. System follows the active desktop appearance."
-        SettingsField.FitToWindow => "Fit the event preview inside the available viewport."
-        SettingsField.DefaultCentreView => "Centre view selected when a session starts."
-        SettingsField.NeedleScopeChannel => "Oscilloscope channel associated with the LVDT needle signal."
-        SettingsField.NeedleSoftLimits => "Operator soft limits in millimetres. These are not a scientific validation."
-        SettingsField.NeedleCalibration => "Operator-declared LVDT calibration in volts and millimetres."
-        SettingsField.PlaybackShortcuts => "Configured playback keyboard bindings. Duplicate bindings are rejected."
-        SettingsField.WavegenWaveform => "Configured waveform function for bench presets."
-        SettingsField.WavegenFrequency => "Configured waveform frequency in hertz."
-        SettingsField.WavegenAmplitude => "Configured amplitude in volts peak-to-peak into the documented load."
-        SettingsField.WavegenOffset => "Configured DC offset in volts."
-        SettingsField.WavegenPhase => "Configured waveform phase in degrees."
-        SettingsField.WavegenSync => "Configured sync output flag for bench presets."
-        SettingsField.ScopeCh4Scale => "Configured CH4 scale in volts per division."
-        SettingsField.ScopeTimebase => "Configured scope timebase in seconds per division."
-        SettingsField.AutoSetupBench => "Bench preparation automation preference. No hardware is touched here."
-        SettingsField.AutoSetupCameraConnect => "Camera auto-connect preference on launch."
-        SettingsField.AutoSetupHotPixelCalibration => "Hot-pixel calibration preference on launch."
-        SettingsField.AutoSetupWavegen => "Wavegen setup automation preference."
-        SettingsField.AutoSetupScope => "Scope setup automation preference."
-        SettingsField.DarkenBenchDisplays => "Bench display darkening preference. No instrument panel is changed here."
-        SettingsField.DeveloperMode => "Developer metrics visibility. Raw counters appear only from the supervisor."
+        SettingsField.DefaultSource => "Source used when the app starts."
+        SettingsField.WindowSize => "Window size used when the app starts."
+        SettingsField.OutputDir => "Folder for new recordings."
+        SettingsField.VoiceCommands => "Enable configured voice phrases for supported commands."
+        SettingsField.AccumulationMs => "Preview accumulation time in milliseconds."
+        SettingsField.Theme => "App appearance. System follows the desktop setting."
+        SettingsField.FitToWindow => "Fit the event preview to the window."
+        SettingsField.DefaultCentreView => "Centre view when a session starts."
+        SettingsField.NeedleScopeChannel => "Oscilloscope channel for the LVDT needle."
+        SettingsField.NeedleSoftLimits => "Needle soft limits in millimetres."
+        SettingsField.NeedleCalibration => "LVDT needle calibration in volts and millimetres."
+        SettingsField.PlaybackShortcuts => "Keyboard bindings for playback."
+        SettingsField.WavegenWaveform => "Waveform for bench presets."
+        SettingsField.WavegenFrequency => "Frequency in hertz."
+        SettingsField.WavegenAmplitude => "Amplitude in volts peak-to-peak."
+        SettingsField.WavegenOffset => "DC offset in volts."
+        SettingsField.WavegenPhase => "Phase in degrees."
+        SettingsField.WavegenSync => "Sync output for bench presets."
+        SettingsField.ScopeCh4Scale => "Channel 4 scale in volts per division."
+        SettingsField.ScopeTimebase => "Timebase in seconds per division."
+        SettingsField.AutoSetupBench => "Prepare bench instruments automatically when a session starts."
+        SettingsField.AutoSetupCameraConnect => "Connect the camera automatically on launch."
+        SettingsField.AutoSetupHotPixelCalibration => "Calibrate hot pixels on launch."
+        SettingsField.AutoSetupWavegen => "Configure the waveform generator automatically."
+        SettingsField.AutoSetupScope => "Configure the oscilloscope automatically."
+        SettingsField.DarkenBenchDisplays => "Darken bench instrument displays."
+        SettingsField.DeveloperMode => "Show developer metrics and counters."
     }
 }
 
@@ -749,7 +749,7 @@ pub const CONTEXT_UI_FIELDS: [ContextField; 10] = [
 
 pub fn context_unit_label(unit: ContextUnit) -> str {
     match unit {
-        ContextUnit.Unspecified => "unit not selected"
+        ContextUnit.Unspecified => "No unit"
         ContextUnit.MicrometersPerSecond => "µm/s"
         ContextUnit.MillimetersPerSecond => "mm/s"
         ContextUnit.NewtonsPerSecond => "N/s"
@@ -765,11 +765,11 @@ pub fn context_unit_label(unit: ContextUnit) -> str {
 pub fn context_ui_text_label(value: ContextText) -> str {
     let state = ContextText.state(value)
     match state {
-        ContextValueState.Unknown => "Unknown"
+        ContextValueState.Unknown => "Not set"
         ContextValueState.NotApplicable => "Not applicable"
         ContextValueState.Known => {
             let text = ContextText.value_text(value)
-            if text.trim().len() == 0u64 { "Empty value" } else { text }
+            if text.trim().len() == 0u64 { "Empty" } else { text }
         }
     }
 }
@@ -777,7 +777,7 @@ pub fn context_ui_text_label(value: ContextText) -> str {
 pub fn context_ui_quantity_parts(value: QuantityValue) -> (str, str) {
     let state = QuantityValue.state(value)
     match state {
-        ContextValueState.Unknown => ("Unknown", "")
+        ContextValueState.Unknown => ("Not set", "")
         ContextValueState.NotApplicable => ("Not applicable", "")
         ContextValueState.Known => {
             match QuantityValue.value_quantity(value) {
@@ -789,7 +789,7 @@ pub fn context_ui_quantity_parts(value: QuantityValue) -> (str, str) {
                         (text, context_unit_label(quantity.unit))
                     }
                 }
-                .None => ("Unknown", "")
+                .None => ("Not set", "")
             }
         }
     }
@@ -803,7 +803,7 @@ pub fn context_ui_quantity_label(value: QuantityValue) -> str {
         if QuantityValue.state(value) is ContextValueState.Known {
             let out = ""
             out.push(value_text)
-            out.push(" (unit not selected)")
+            out.push(" (no unit)")
             out
         } else {
             value_text
@@ -853,29 +853,29 @@ pub fn context_field_label(field: ContextField) -> str {
 
 pub fn context_field_help(field: ContextField) -> str {
     match field {
-        ContextField.Text(TextField.SkinSample) => "Identify the sample used. Keep Unknown if it has not been identified."
-        ContextField.Quantity(QuantityField.DriftRate) => "Commanded setting, not measured drift. Choose a unit when supplying a number."
-        ContextField.Quantity(QuantityField.ContactForce) => "Commanded setting. Raw counts do not establish calibrated force."
-        ContextField.Quantity(QuantityField.ContactTiming) => "Nonnegative commanded timing. This does not replace recorded trigger edges."
-        ContextField.Text(TextField.CalibrationReference) => "Identify the calibration record. Required for operator-declared calibration."
-        ContextField.Text(TextField.ReferenceChannel) => "Identify the timing channel. Mark Not applicable when no channel applies."
-        ContextField.Text(TextField.RigIdentity) => "Identify the rig configuration used for this recording."
-        ContextField.Text(TextField.ProfileIdentity) => "Identify the schedule or profile used. Include its path if known."
-        ContextField.Text(TextField.ProfileSha256) => "Supply the profile's 64-character lowercase SHA-256. No hash is inferred."
-        ContextField.Text(TextField.Notes) => "Optional operator notes recorded with this context declaration."
+        ContextField.Text(TextField.SkinSample) => "Sample used for this recording."
+        ContextField.Quantity(QuantityField.DriftRate) => "Commanded drift rate. Choose a unit."
+        ContextField.Quantity(QuantityField.ContactForce) => "Commanded contact force."
+        ContextField.Quantity(QuantityField.ContactTiming) => "Commanded contact timing."
+        ContextField.Text(TextField.CalibrationReference) => "Calibration record reference."
+        ContextField.Text(TextField.ReferenceChannel) => "Timing reference channel."
+        ContextField.Text(TextField.RigIdentity) => "Rig used for this recording."
+        ContextField.Text(TextField.ProfileIdentity) => "Schedule or profile used."
+        ContextField.Text(TextField.ProfileSha256) => "64-character lowercase SHA-256."
+        ContextField.Text(TextField.Notes) => "Optional notes for this recording."
     }
 }
 
 pub fn context_ui_wire_intent_label(intent: WireRecordingIntent) -> str {
     match intent {
-        WireRecordingIntent.Bench => "Bench capture"
-        WireRecordingIntent.ResearchDeclared => "Research, operator-declared"
+        WireRecordingIntent.Bench => "Bench"
+        WireRecordingIntent.ResearchDeclared => "Research"
     }
 }
 
 pub fn context_ui_loading_label(mode: LoadingMode) -> str {
     match mode {
-        LoadingMode.Unknown => "Unknown"
+        LoadingMode.Unknown => "Not set"
         LoadingMode.NotApplicable => "Not applicable"
         LoadingMode.NoContact => "No contact"
         LoadingMode.Pressure => "Pressure"
@@ -886,10 +886,10 @@ pub fn context_ui_loading_label(mode: LoadingMode) -> str {
 
 pub fn context_ui_calibration_label(status: CalibrationStatus) -> str {
     match status {
-        CalibrationStatus.Unknown => "Unknown"
+        CalibrationStatus.Unknown => "Not set"
         CalibrationStatus.NotApplicable => "Not applicable"
         CalibrationStatus.Uncalibrated => "Uncalibrated"
-        CalibrationStatus.OperatorDeclaredCalibrated => "Calibrated, operator-declared"
+        CalibrationStatus.OperatorDeclaredCalibrated => "Calibrated"
     }
 }
 
@@ -1026,26 +1026,26 @@ pub fn settings_shortcut_error_detail(error: ShortcutError) -> str {
 
 pub fn settings_bench_error_detail(error: BenchPresetError) -> str {
     match error {
-        BenchPresetError.WavegenNonFinite => "Wavegen preset values must be finite."
-        BenchPresetError.WavegenPhaseRange => "Wavegen phase must stay between -360 and 360 degrees."
-        BenchPresetError.WavegenOffsetRange => "Wavegen DC offset exceeds the configured electrical bound."
-        BenchPresetError.WavegenFrequencyRange => "Wavegen frequency is outside the supported range."
-        BenchPresetError.WavegenAmplitudeRange => "Wavegen amplitude exceeds the configured electrical bound."
-        BenchPresetError.ScopeScaleRange => "Scope CH4 scale is outside the supported range."
-        BenchPresetError.ScopeTimebaseRange => "Scope timebase is outside the supported range."
+        BenchPresetError.WavegenNonFinite => "Waveform generator preset values must be finite."
+        BenchPresetError.WavegenPhaseRange => "Waveform generator phase must stay between -360 and 360 degrees."
+        BenchPresetError.WavegenOffsetRange => "Waveform generator DC offset exceeds the configured limit."
+        BenchPresetError.WavegenFrequencyRange => "Waveform generator frequency is outside the supported range."
+        BenchPresetError.WavegenAmplitudeRange => "Waveform generator amplitude exceeds the configured limit."
+        BenchPresetError.ScopeScaleRange => "Oscilloscope CH4 scale is outside the supported range."
+        BenchPresetError.ScopeTimebaseRange => "Oscilloscope timebase is outside the supported range."
     }
 }
 
 pub fn settings_needle_error_detail(error: NeedleError) -> str {
     match error {
         NeedleError.SoftLimitsNotFinite => "Needle soft limits must be finite."
-        NeedleError.SoftLimitsOrder => "Needle soft minimum must be less than the maximum."
-        NeedleError.SoftLimitsBracketZero => "Needle soft limits must bracket zero millimetres."
+        NeedleError.SoftLimitsOrder => "Needle minimum must be less than maximum."
+        NeedleError.SoftLimitsBracketZero => "Needle limits must span zero millimetres."
         NeedleError.CalibrationZeroNotFinite => "Needle zero voltage must be finite."
         NeedleError.CalibrationSlopeInvalid => "Needle calibration slope must be finite and nonzero."
-        NeedleError.ProvenanceEmpty => "Needle calibration provenance cannot be empty."
-        NeedleError.ProvenanceTooLong => "Needle calibration provenance is too long."
-        NeedleError.ProvenanceControl => "Needle calibration provenance cannot contain control characters."
+        NeedleError.ProvenanceEmpty => "Calibration source cannot be empty."
+        NeedleError.ProvenanceTooLong => "Calibration source is too long."
+        NeedleError.ProvenanceControl => "Calibration source cannot contain control characters."
     }
 }
 
@@ -1062,12 +1062,12 @@ pub fn settings_error_detail(error: SettingsError) -> str {
         SettingsError.NeedleSoftLimits { source } => settings_needle_error_detail(source)
         SettingsError.NeedleCalibration { source } => settings_needle_error_detail(source)
         SettingsError.Provenance { defect } => match defect {
-            ProvenanceDefect.MissingSha256 => "Provenance is available but has no SHA-256."
-            ProvenanceDefect.UnexpectedSha256 => "Unavailable provenance unexpectedly carries a SHA-256."
-            ProvenanceDefect.InvalidSha256 => "Provenance SHA-256 must be 64 lowercase hexadecimal characters."
-            ProvenanceDefect.MissingReasonMismatch => "Provenance missing reason disagrees with its status."
+            ProvenanceDefect.MissingSha256 => "Recording details are available but have no SHA-256."
+            ProvenanceDefect.UnexpectedSha256 => "Unavailable recording details include a SHA-256."
+            ProvenanceDefect.InvalidSha256 => "Recording SHA-256 must be 64 lowercase hexadecimal characters."
+            ProvenanceDefect.MissingReasonMismatch => "Recording details availability does not match the missing reason."
         }
-        SettingsError.InvalidContext { source } => "Recording context failed protocol validation."
+        SettingsError.InvalidContext { .. } => "Recording context is invalid."
     }
 }
 
@@ -1085,7 +1085,7 @@ priv fn context_ui_settings_store_error_detail(error: SettingsStoreError) -> str
         SettingsStoreError.Read { path, .. } => "Could not read settings at ${path}."
         SettingsStoreError.Write { path, .. } => "Could not write settings at ${path}."
         SettingsStoreError.Validation { source } => "Settings were rejected: ${settings_error_detail(source)}"
-        SettingsStoreError.Context { .. } => "Recording context failed protocol validation."
+        SettingsStoreError.Context { .. } => "The saved context file is invalid."
     }
 }
 
@@ -1285,7 +1285,7 @@ pub fn settings_field_value(settings: Settings, field: SettingsField) -> str {
         SettingsField.NeedleCalibration => {
             let calibration = settings.needle_calibration.clone()
             match calibration {
-                .None => "Not configured"
+                .None => "Not set"
                 .Some(c) => {
                     let out = ""
                     out.push("zero ")
@@ -1294,7 +1294,7 @@ pub fn settings_field_value(settings: Settings, field: SettingsField) -> str {
                     out.push(context_ui_fixed2_f64(c.volts_per_mm))
                     out.push(" V/mm; calibrated ")
                     out.push("${c.calibrated_unix_ms}")
-                    out.push(" ms; provenance ")
+                    out.push(" ms; source ")
                     out.push(c.provenance)
                     out
                 }
@@ -1867,7 +1867,7 @@ pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOut
     sections.push(context_ui_section(
         "settings-startup",
         "Startup",
-        "Values used when a session starts. Capturing is never started from this editor.",
+        "Used on launch.",
         startup_rows,
     ))
 
@@ -1878,7 +1878,7 @@ pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOut
     sections.push(context_ui_section(
         "settings-recordings",
         "Recordings",
-        "Destination and voice preference. Editing them creates no file and starts no recording.",
+        "",
         recording_rows,
     ))
 
@@ -1894,7 +1894,7 @@ pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOut
     sections.push(context_ui_section(
         "settings-preview",
         "Preview and needle",
-        "Display, preview fit and needle declarations. These values do not mutate hardware or reopen a connection.",
+        "",
         preview_rows,
     ))
 
@@ -1904,7 +1904,7 @@ pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOut
     sections.push(context_ui_section(
         "settings-playback",
         "Playback shortcuts",
-        "Shortcut bindings for replay transport. Duplicate or unsupported bindings are rejected.",
+        "Bindings for replay controls.",
         shortcut_rows,
     ))
 
@@ -1927,7 +1927,7 @@ pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOut
     sections.push(context_ui_section(
         "settings-bench",
         "Bench presets",
-        "Stored bench preset and automation preferences. No instrument setting or output is changed here.",
+        "",
         bench_rows,
     ))
 
@@ -1937,7 +1937,7 @@ pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOut
     sections.push(context_ui_section(
         "settings-developer",
         "Developer",
-        "Developer metrics visibility. Telemetry and raw counters still come only from the supervisor.",
+        "",
         developer_rows,
     ))
 
@@ -1980,48 +1980,48 @@ pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOut
         context_ui_action_row(
             metrics,
             "settings.action.reload",
-            "Reload Settings",
+            "Reload settings",
             reload_state,
-            "Reload settings from the configured settings file. Unsaved edits are discarded.",
+            "Discard edits and reload from the settings file.",
             ContextUiAction.SettingsReload,
         ),
         context_ui_action_row(
             metrics,
             "settings.action.apply",
-            "Apply Settings",
+            "Apply settings",
             apply_state,
-            "Validate staged edits transactionally without touching hardware or recordings.",
+            "Apply staged edits.",
             ContextUiAction.SettingsApply,
         ),
         context_ui_action_row(
             metrics,
             "settings.action.revert",
-            "Revert Changes",
+            "Revert changes",
             revert_state,
-            "Discard staged edits and restore the applied settings.",
+            "Discard staged edits.",
             ContextUiAction.SettingsRevert,
         ),
         context_ui_action_row(
             metrics,
             "settings.action.save",
-            "Save Settings",
+            "Save settings",
             save_state,
-            "Persist validated settings to the settings file. No hardware or recording action is performed.",
+            "Save changes to the settings file.",
             ContextUiAction.SettingsSave,
         ),
         context_ui_action_row(
             metrics,
             "settings.action.close",
-            "Close Settings",
+            "Close settings",
             close_state,
-            "Close the settings editor. Unsaved edits prompt before discard.",
+            "Close the settings editor.",
             ContextUiAction.SettingsClose,
         ),
     ]
     sections.push(context_ui_section(
         "settings-actions",
         "Actions",
-        "All edits are settings-only. No hardware mutation, auto-record or reopen is triggered.",
+        "",
         action_rows,
     ))
 
@@ -2030,19 +2030,19 @@ pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOut
         let keep = context_ui_control(
             metrics,
             "settings-notice-keep-editing",
-            "Keep Editing",
+            "Keep editing",
             ContextUiControlRole.Button,
             ContextUiControlState.Enabled,
-            "Return to the settings editor and retain staged edits.",
+            "Return to the editor.",
             ContextUiAction.SettingsKeepEditing,
         )
         let discard = context_ui_control(
             metrics,
             "settings-notice-discard-close",
-            "Discard and Close",
+            "Discard and close",
             ContextUiControlRole.Button,
             ContextUiControlState.Enabled,
-            "Discard staged edits and close the settings editor. Applied and saved settings stay unchanged.",
+            "Close without saving.",
             ContextUiAction.SettingsDiscardAndClose,
         )
         let actions: Vec<ContextUiControl> = [keep, discard]
@@ -2050,7 +2050,7 @@ pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOut
             "settings-unsaved-close",
             ContextUiNoticeSeverity.Advisory,
             "Unsaved settings changes",
-            "Discard unsaved edits and close Settings? Applied and saved settings are unchanged.",
+            "Discard unsaved changes and close Settings?",
             actions,
         ))
     }
@@ -2072,7 +2072,7 @@ pub fn settings_editor_outline(editor: SettingsEditor, rem: f32) -> ContextUiOut
         surface: ContextUiSurface.Settings
         role: ContextUiDialogRole.Dialog
         title: "Settings"
-        subtitle: "Settings edits are validated transactionally and persisted to the settings file only."
+        subtitle: "Changes are saved to the settings file."
         focus_key: editor.focus.key()
         dirty: editor.dirty()
         metrics: metrics
@@ -2303,16 +2303,16 @@ pub fn ContextFieldIssueKind.key(kind: ContextFieldIssueKind) -> str {
 
 priv fn context_ui_issue_detail(kind: ContextFieldIssueKind) -> str {
     match kind {
-        ContextFieldIssueKind.EmptyKnownValue => "Known text must not be empty."
-        ContextFieldIssueKind.EmptyQuantity => "Known quantity must not be empty."
+        ContextFieldIssueKind.EmptyKnownValue => "Enter a value."
+        ContextFieldIssueKind.EmptyQuantity => "Enter a number."
         ContextFieldIssueKind.InvalidNumber => "Enter a finite number."
-        ContextFieldIssueKind.MissingUnit => "Choose a unit for this commanded value."
-        ContextFieldIssueKind.IncompatibleUnit => "Unit is not valid for this field."
+        ContextFieldIssueKind.MissingUnit => "Choose a unit."
+        ContextFieldIssueKind.IncompatibleUnit => "Choose a unit that matches this field."
         ContextFieldIssueKind.NegativeContactTiming => "Contact timing cannot be negative."
-        ContextFieldIssueKind.InvalidText => "Text value was rejected by recording-context validation."
-        ContextFieldIssueKind.InvalidSha256 => "Profile SHA-256 must be 64 lowercase hexadecimal characters."
-        ContextFieldIssueKind.MissingCalibrationReference => "Operator-declared calibration requires a calibration reference."
-        ContextFieldIssueKind.InvalidContextValue => "Value was rejected by recording-context validation."
+        ContextFieldIssueKind.InvalidText => "Enter plain text without control characters."
+        ContextFieldIssueKind.InvalidSha256 => "Enter a 64-character lowercase SHA-256."
+        ContextFieldIssueKind.MissingCalibrationReference => "Add a calibration reference."
+        ContextFieldIssueKind.InvalidContextValue => "Check this value."
     }
 }
 
@@ -2586,9 +2586,9 @@ pub fn frozen_context_summary(context: WireRecordingContext) -> FrozenContextSum
                 let raw = context_ui_wire_text(context, text_field)
                 value = context_ui_text_label(raw)
                 detail = match state {
-                    ContextValueState.Unknown => "No declaration recorded."
-                    ContextValueState.NotApplicable => "Marked not applicable by the operator."
-                    ContextValueState.Known => "Operator-declared text."
+                    ContextValueState.Unknown => "Not recorded."
+                    ContextValueState.NotApplicable => "Not applicable."
+                    ContextValueState.Known => "Recorded text."
                 }
             }
             ContextField.Quantity(quantity_field) => {
@@ -2597,9 +2597,9 @@ pub fn frozen_context_summary(context: WireRecordingContext) -> FrozenContextSum
                 value = parts.0
                 unit = parts.1
                 detail = match state {
-                    ContextValueState.Unknown => "No commanded value recorded."
-                    ContextValueState.NotApplicable => "Marked not applicable by the operator."
-                    ContextValueState.Known => "Operator-declared commanded value."
+                    ContextValueState.Unknown => "Not recorded."
+                    ContextValueState.NotApplicable => "Not applicable."
+                    ContextValueState.Known => "Recorded value."
                 }
             }
         }
@@ -2920,7 +2920,7 @@ pub fn RecordingContextEditor.prepare_save(
             editor.focus = ContextFocusTarget.Save
             editor.last_failure = .Some(ContextFailure {
                 kind: ContextFailureKind.Validation
-                detail: "Context is frozen for this recording. Stop recording to edit."
+                detail: "Stop recording to edit the context."
             })
             return .Err(ContextSaveRejection.FrozenForRecording)
         }
@@ -2931,7 +2931,7 @@ pub fn RecordingContextEditor.prepare_save(
         editor.focus = ContextFocusTarget.Save
         editor.last_failure = .Some(ContextFailure {
             kind: ContextFailureKind.Validation
-            detail: "Saved context changed in another window. Close and reopen this editor before saving."
+            detail: "Context changed elsewhere. Reopen it before saving."
         })
         return .Err(ContextSaveRejection.StaleBaseline)
     }
@@ -2945,7 +2945,7 @@ pub fn RecordingContextEditor.prepare_save(
             editor.status = ContextEditorStatus.Rejected
             editor.last_failure = .Some(ContextFailure {
                 kind: ContextFailureKind.Validation
-                detail: "Context was not saved. Correct the marked fields."
+                detail: "Fix the marked fields before saving."
             })
             match issues.get_cloned(0u64) {
                 .Some(first_issue) => {
@@ -3025,7 +3025,7 @@ pub fn RecordingContextEditor.load_from(mut editor: RecordingContextEditor, path
             editor.status = ContextEditorStatus.Missing
             editor.last_failure = .Some(ContextFailure {
                 kind: ContextFailureKind.Missing
-                detail: "No saved recording context exists at this path. Nothing was changed."
+                detail: "No saved context found at this path."
             })
             ContextEditorMutation.Missing
         }
@@ -3035,7 +3035,7 @@ pub fn RecordingContextEditor.load_from(mut editor: RecordingContextEditor, path
                     editor.status = ContextEditorStatus.StoreFailed
                     editor.last_failure = .Some(ContextFailure {
                         kind: ContextFailureKind.Store
-                        detail: "Recording context failed protocol validation."
+                        detail: "The saved context file is invalid."
                     })
                     return ContextEditorMutation.StoreFailed { source: SettingsStoreError.Context { source: err } }
                 }
@@ -3194,12 +3194,12 @@ pub fn render_frozen_context_summary(summary: FrozenContextSummary) -> str {
 
 priv fn context_ui_draft_field_display(field: ContextField, value: ContextDraftValue) -> str {
     match value.state {
-        ContextValueState.Unknown => "Unknown"
+        ContextValueState.Unknown => "Not set"
         ContextValueState.NotApplicable => "Not applicable"
         ContextValueState.Known => {
-            let out = "Known: "
+            let out = ""
             if value.text.trim().len() == 0u64 {
-                out.push("Empty value")
+                out.push("Empty")
                 return out
             }
             match field {
@@ -3207,7 +3207,7 @@ priv fn context_ui_draft_field_display(field: ContextField, value: ContextDraftV
                 ContextField.Quantity(_) => {
                     out.push(value.text)
                     if value.unit is ContextUnit.Unspecified {
-                        out.push(" (unit not selected)")
+                        out.push(" (no unit)")
                     } else {
                         out.push(" ")
                         out.push(context_unit_label(value.unit))
@@ -3372,7 +3372,7 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
             "context.state",
             "Editor state",
             editor.state.key(),
-            "Recording context editor lifecycle state.",
+            "",
             ContextUiTone.Status,
             .None,
         ),
@@ -3380,7 +3380,7 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
             "context.editor-status",
             "Last edit status",
             editor.status.key(),
-            "Result of the last editor transition.",
+            "",
             ContextUiTone.Status,
             .None,
         ),
@@ -3388,7 +3388,7 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
             "context.dirty",
             "Unsaved changes",
             context_ui_bool_text(editor.dirty()),
-            "Known and invalid drafts remain dirty until applied or discarded.",
+            "",
             ContextUiTone.Status,
             .None,
         ),
@@ -3396,7 +3396,7 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
             "context.revision",
             "Editor revision",
             "${editor.revision}",
-            "Revision advances only when a context is loaded or committed.",
+            "",
             ContextUiTone.Status,
             .None,
         ),
@@ -3404,7 +3404,7 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
     sections.push(context_ui_section(
         "context-status",
         "Editor status",
-        "Operator declarations carry Unknown, Not applicable and Known states explicitly.",
+        "",
         status_rows,
     ))
 
@@ -3418,7 +3418,7 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
     sections.push(context_ui_section(
         "context-declarations",
         "Intent and loading",
-        "Declarations are operator input, not qualification of a trial.",
+        "",
         declaration_rows,
     ))
 
@@ -3429,7 +3429,7 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
     sections.push(context_ui_section(
         "context-calibration",
         "Calibration",
-        "Operator-declared calibration requires a calibration reference.",
+        "Calibration needs a reference.",
         calibration_section_rows,
     ))
 
@@ -3439,8 +3439,8 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
     }
     sections.push(context_ui_section(
         "context-fields",
-        "Operator declarations",
-        "Unknown is not empty text; Not applicable is an explicit operator choice. Quantities carry units.",
+        "Details",
+        "",
         field_rows,
     ))
 
@@ -3474,40 +3474,40 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
         context_ui_action_row(
             metrics,
             "context.action.load",
-            "Load Context",
+            "Load context",
             load_state,
-            "Load saved recording context from the configured context file transactionally.",
+            "Load saved context from the configured file.",
             ContextUiAction.ContextLoad,
         ),
         context_ui_action_row(
             metrics,
             "context.action.save",
-            "Save Context",
+            "Save context",
             save_state,
-            "Validate and save the draft atomically for the next recording association.",
+            "Save this context for the next recording.",
             ContextUiAction.ContextSave,
         ),
         context_ui_action_row(
             metrics,
             "context.action.copy-frozen",
-            "Copy Frozen Summary",
+            "Copy frozen summary",
             copy_state,
-            "Copy the frozen operator declaration used for the active recording.",
+            "Copy the context used for the active recording.",
             ContextUiAction.ContextCopyFrozen,
         ),
         context_ui_action_row(
             metrics,
             "context.action.close",
-            "Close Context",
+            "Close context",
             close_state,
-            "Close the editor. Unsaved edits prompt before discard.",
+            "Close the context editor.",
             ContextUiAction.ContextClose,
         ),
     ]
     sections.push(context_ui_section(
         "context-actions",
         "Actions",
-        "Context actions change only operator declarations. No hardware or recording control is issued.",
+        "",
         action_rows,
     ))
 
@@ -3516,27 +3516,27 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
         let keep = context_ui_control(
             metrics,
             "context-notice-keep-editing",
-            "Keep Editing",
+            "Keep editing",
             ContextUiControlRole.Button,
             ContextUiControlState.Enabled,
-            "Return to the recording context editor and retain unsaved edits.",
+            "Continue editing.",
             ContextUiAction.ContextKeepEditing,
         )
         let discard = context_ui_control(
             metrics,
             "context-notice-discard-close",
-            "Discard and Close",
+            "Discard and close",
             ContextUiControlRole.Button,
             ContextUiControlState.Enabled,
-            "Discard unsaved edits and close the editor. Saved context is unchanged.",
+            "Close without saving.",
             ContextUiAction.ContextDiscardAndClose,
         )
         let actions: Vec<ContextUiControl> = [keep, discard]
         notices.push(context_ui_notice(
             "context-unsaved-close",
             ContextUiNoticeSeverity.Advisory,
-            "Unsaved recording context",
-            "Discard unsaved edits and close this editor? Saved context is unchanged.",
+            "Unsaved changes",
+            "Discard your changes and close?",
             actions,
         ))
     }
@@ -3560,8 +3560,8 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
         notices.push(context_ui_notice(
             "context-frozen",
             ContextUiNoticeSeverity.Status,
-            "Recording context is frozen",
-            "Recording context is frozen for the active recording. Unsaved edits are retained until recording stops.",
+            "Recording context locked",
+            "Stop recording to edit. Unsaved edits are kept.",
             no_actions,
         ))
     }
@@ -3569,8 +3569,8 @@ pub fn context_editor_outline(editor: RecordingContextEditor, rem: f32) -> Conte
     ContextUiOutline {
         surface: ContextUiSurface.RecordingContext
         role: ContextUiDialogRole.Dialog
-        title: "Recording Context"
-        subtitle: "Operator declarations for the next recording association. Unknown, Not applicable and Known remain distinct."
+        title: "Recording context"
+        subtitle: "Values saved with the next recording."
         focus_key: editor.focus.key()
         dirty: editor.dirty()
         metrics: metrics
@@ -3594,11 +3594,11 @@ pub fn ProvenanceValueStatus.as_str(status: ProvenanceValueStatus) -> str {
 
 pub fn ProvenanceValueStatus.label(status: ProvenanceValueStatus) -> str {
     match status {
-        ProvenanceValueStatus.Known => "Known"
-        ProvenanceValueStatus.Missing => "Missing"
+        ProvenanceValueStatus.Known => "Recorded"
+        ProvenanceValueStatus.Missing => "Not recorded"
         ProvenanceValueStatus.Unknown => "Unknown"
         ProvenanceValueStatus.NotApplicable => "Not applicable"
-        ProvenanceValueStatus.LegacyUnknown => "Legacy unknown"
+        ProvenanceValueStatus.LegacyUnknown => "Legacy"
     }
 }
 
@@ -3688,9 +3688,9 @@ pub fn ProvenanceCompletion.as_str(completion: ProvenanceCompletion) -> str {
 
 pub fn ProvenanceCompletion.label(completion: ProvenanceCompletion) -> str {
     match completion {
-        ProvenanceCompletion.Verified => "Completion markers verified"
-        ProvenanceCompletion.LegacyUnknown => "Completion markers unavailable"
-        ProvenanceCompletion.Missing => "Not reported in this file."
+        ProvenanceCompletion.Verified => "Verified"
+        ProvenanceCompletion.LegacyUnknown => "Unavailable"
+        ProvenanceCompletion.Missing => "Not recorded"
         ProvenanceCompletion.Unknown => "Unknown"
         ProvenanceCompletion.NotApplicable => "Not applicable"
     }
@@ -3710,19 +3710,19 @@ pub fn ProvenanceConfigurationStage.key(stage: ProvenanceConfigurationStage) -> 
 
 pub fn ProvenanceConfigurationStage.label(stage: ProvenanceConfigurationStage) -> str {
     match stage {
-        ProvenanceConfigurationStage.Requested => "Requested configuration"
-        ProvenanceConfigurationStage.Shadow => "Applied shadow"
-        ProvenanceConfigurationStage.Returned => "Driver returned"
-        ProvenanceConfigurationStage.Readback => "Hardware readback"
+        ProvenanceConfigurationStage.Requested => "Requested"
+        ProvenanceConfigurationStage.Shadow => "Applied in app"
+        ProvenanceConfigurationStage.Returned => "Driver response"
+        ProvenanceConfigurationStage.Readback => "Hardware values"
     }
 }
 
 pub fn ProvenanceConfigurationStage.description(stage: ProvenanceConfigurationStage) -> str {
     match stage {
-        ProvenanceConfigurationStage.Requested => "Values requested by the application when recording started."
-        ProvenanceConfigurationStage.Shadow => "Application shadow values, which are not hardware readback."
-        ProvenanceConfigurationStage.Returned => "Values returned by the driver call. A return does not establish application."
-        ProvenanceConfigurationStage.Readback => "Values read back from the hardware. Unavailable readback is never recorded as zero."
+        ProvenanceConfigurationStage.Requested => "Values requested when recording started."
+        ProvenanceConfigurationStage.Shadow => "Values applied in the app, not confirmed by hardware."
+        ProvenanceConfigurationStage.Returned => "Values returned by the driver. This does not confirm they were applied."
+        ProvenanceConfigurationStage.Readback => "Values read from the hardware. Unknown values are never shown as zero."
     }
 }
 
@@ -3785,11 +3785,11 @@ pub fn ProvenanceContextEvidence.status(evidence: ProvenanceContextEvidence) -> 
 
 pub fn ProvenanceContextEvidence.label(evidence: ProvenanceContextEvidence) -> str {
     match evidence {
-        ProvenanceContextEvidence.Missing => "Not recorded in this file."
+        ProvenanceContextEvidence.Missing => "Not recorded"
         ProvenanceContextEvidence.Unknown => "Unknown"
         ProvenanceContextEvidence.NotApplicable => "Not applicable"
-        ProvenanceContextEvidence.LegacyUnknown => "Legacy declarations only; typed context unavailable"
-        ProvenanceContextEvidence.Recorded(_) => "Recorded operator declaration"
+        ProvenanceContextEvidence.LegacyUnknown => "Older recording"
+        ProvenanceContextEvidence.Recorded(_) => "Recorded"
     }
 }
 
@@ -3806,17 +3806,17 @@ pub fn ProvenanceNoticeCategory.key(category: ProvenanceNoticeCategory) -> str {
 
 pub fn ProvenanceNoticeCategory.title(category: ProvenanceNoticeCategory) -> str {
     match category {
-        ProvenanceNoticeCategory.Configuration => "Configuration provenance"
-        ProvenanceNoticeCategory.LegacyDeclaration => "Legacy declarations"
+        ProvenanceNoticeCategory.Configuration => "Configuration notes"
+        ProvenanceNoticeCategory.LegacyDeclaration => "Older recording notes"
         ProvenanceNoticeCategory.Inspection => "Inspection notes"
     }
 }
 
 pub fn ProvenanceNoticeCategory.summary(category: ProvenanceNoticeCategory) -> str {
     match category {
-        ProvenanceNoticeCategory.Configuration => "Metadata written alongside the typed configuration evidence."
-        ProvenanceNoticeCategory.LegacyDeclaration => "Declared by an older recorder. These entries are not typed operator context."
-        ProvenanceNoticeCategory.Inspection => "Additional notes produced while reading the recording."
+        ProvenanceNoticeCategory.Configuration => "Notes about the saved configuration."
+        ProvenanceNoticeCategory.LegacyDeclaration => "Recorded by an older version."
+        ProvenanceNoticeCategory.Inspection => "Notes from reading the recording."
     }
 }
 
@@ -4150,13 +4150,13 @@ pub fn ProvenanceInspectError.key(error: ProvenanceInspectError) -> str {
 
 pub fn ProvenanceInspectError.label(error: ProvenanceInspectError) -> str {
     match error {
-        ProvenanceInspectError.NotMcap => "Choose an MCAP recording to inspect its provenance."
+        ProvenanceInspectError.NotMcap => "Choose an MCAP recording."
         ProvenanceInspectError.IoRead => "The recording could not be read."
-        ProvenanceInspectError.InvalidMcap => "The recording is not a valid MCAP file."
-        ProvenanceInspectError.UnsupportedCompression => "The recording uses an unsupported compression."
-        ProvenanceInspectError.InvalidContext => "The recorded context failed protocol validation."
-        ProvenanceInspectError.InvalidSummary => "The recording summary failed validation."
-        ProvenanceInspectError.Cancelled => "Recording provenance inspection cancelled."
+        ProvenanceInspectError.InvalidMcap => "The file is not a valid MCAP recording."
+        ProvenanceInspectError.UnsupportedCompression => "The recording uses unsupported compression."
+        ProvenanceInspectError.InvalidContext => "The recorded context is invalid."
+        ProvenanceInspectError.InvalidSummary => "The recording summary is invalid."
+        ProvenanceInspectError.Cancelled => "Inspection cancelled."
     }
 }
 
@@ -4628,15 +4628,15 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
             "provenance.state",
             "Inspection state",
             inspector.state.key(),
-            "Read-only inspection of a saved MCAP recording.",
+            "",
             if failed { ContextUiTone.Error } else if loaded { ContextUiTone.Success } else { ContextUiTone.Status },
             .None,
         ),
         context_ui_row(
             "provenance.generation",
-            "Scan generation",
+            "Scan version",
             "${inspector.generation}",
-            "Generation fences late scan, progress and cancel completions.",
+            "",
             ContextUiTone.Status,
             .None,
         ),
@@ -4644,7 +4644,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
     sections.push(context_ui_section(
         "provenance-status",
         "Inspection status",
-        "Inspection is read-only. Missing, unknown and not-applicable values are never fabricated.",
+        "Read-only inspection.",
         status_rows,
     ))
 
@@ -4659,7 +4659,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                 "provenance.path",
                 "Path",
                 summary.path.label(),
-                "Saved MCAP path inspected read-only.",
+                "Saved recording path.",
                 ContextUiTone.Neutral,
                 .None,
             ))
@@ -4667,7 +4667,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                 "provenance.format",
                 "Format",
                 summary.format.label(),
-                "Container format reported by the summary.",
+                "Recording format.",
                 ContextUiTone.Neutral,
                 .None,
             ))
@@ -4677,7 +4677,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                 "provenance.path",
                 "Path",
                 "Not loaded",
-                "No saved recording summary is loaded.",
+                "",
                 ContextUiTone.Status,
                 .None,
             ))
@@ -4685,7 +4685,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                 "provenance.format",
                 "Format",
                 "Not loaded",
-                "No saved recording summary is loaded.",
+                "",
                 ContextUiTone.Status,
                 .None,
             ))
@@ -4694,7 +4694,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
     sections.push(context_ui_section(
         "provenance-file",
         "File",
-        "The inspected file is never modified.",
+        "The recording is never changed.",
         file_rows,
     ))
 
@@ -4705,7 +4705,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                 "provenance.context",
                 "Recording context",
                 summary.context.label(),
-                "Operator declarations are not scientific validation.",
+                "Recorded values, not scientific validation.",
                 if summary.context.status() is ProvenanceValueStatus.Known { ContextUiTone.Neutral } else { ContextUiTone.Status },
                 .None,
             ))
@@ -4715,7 +4715,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                         "provenance.context.intent",
                         "Recording intent",
                         context_ui_wire_intent_label(context.intent),
-                        "Recorded operator declaration.",
+                        "From the recording.",
                         ContextUiTone.Neutral,
                         .None,
                     ))
@@ -4723,7 +4723,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                         "provenance.context.loading",
                         "Loading mode",
                         context_ui_loading_label(context.loading_mode),
-                        "Recorded operator declaration.",
+                        "From the recording.",
                         ContextUiTone.Neutral,
                         .None,
                     ))
@@ -4731,7 +4731,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                         "provenance.context.calibration",
                         "Calibration status",
                         context_ui_calibration_label(context.calibration_status),
-                        "Recorded operator declaration.",
+                        "From the recording.",
                         ContextUiTone.Neutral,
                         .None,
                     ))
@@ -4741,7 +4741,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                             "provenance.context.${field.key()}",
                             context_field_label(field),
                             context_ui_wire_field_value(context, field),
-                            "Recorded value. Operator declarations are not scientific validation.",
+                            "From the recording, not a scientific validation.",
                             match state {
                                 ContextValueState.Unknown => ContextUiTone.Status
                                 ContextValueState.NotApplicable => ContextUiTone.Status
@@ -4759,7 +4759,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                 "provenance.context",
                 "Recording context",
                 "Not loaded",
-                "No saved recording summary is loaded.",
+                "",
                 ContextUiTone.Status,
                 .None,
             ))
@@ -4767,8 +4767,8 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
     }
     sections.push(context_ui_section(
         "provenance-declaration",
-        "Declaration",
-        "Context comes only from the recording. Nothing is inferred from the path or filename.",
+        "Recording context",
+        "Read from the recording.",
         declaration_rows,
     ))
 
@@ -4786,9 +4786,9 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
             let rows: Vec<ContextUiRow> = [
                 context_ui_row(
                     "provenance.configuration",
-                    "Configuration evidence",
+                    "Configuration",
                     "Not loaded",
-                    "No saved recording summary is loaded.",
+                    "",
                     ContextUiTone.Status,
                     .None,
                 ),
@@ -4799,7 +4799,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
     sections.push(context_ui_section(
         "provenance-configuration",
         "Configuration",
-        "Requested, shadow, returned and readback evidence remain distinct.",
+        "Requested, applied, driver and hardware values are shown separately.",
         configuration_rows,
     ))
 
@@ -4810,7 +4810,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                     "provenance.completion",
                     "Completion",
                     summary.completion.label(),
-                    "Completion marker status from the recording.",
+                    "From the recording.",
                     if summary.completion is ProvenanceCompletion.Verified { ContextUiTone.Success } else { ContextUiTone.Status },
                     .None,
                 ),
@@ -4818,7 +4818,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                     "provenance.event-count",
                     "Event count",
                     summary.event_count.label(),
-                    "Validated event records reported by the recording.",
+                    "Reported by the recording.",
                     ContextUiTone.Neutral,
                     .None,
                 ),
@@ -4826,7 +4826,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                     "provenance.trigger-count",
                     "Trigger count",
                     summary.trigger_count.label(),
-                    "Validated external trigger records reported by the recording.",
+                    "Reported by the recording.",
                     ContextUiTone.Neutral,
                     .None,
                 ),
@@ -4834,7 +4834,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                     "provenance.sha256",
                     "Source SHA-256",
                     summary.source_sha256.label(),
-                    "Source file digest reported by the recording.",
+                    "Reported by the recording.",
                     ContextUiTone.Neutral,
                     .None,
                 ),
@@ -4847,7 +4847,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                     "provenance.validation",
                     "Validation",
                     "Not loaded",
-                    "No saved recording summary is loaded.",
+                    "",
                     ContextUiTone.Status,
                     .None,
                 ),
@@ -4858,7 +4858,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
     sections.push(context_ui_section(
         "provenance-validation",
         "Validation",
-        "Counts and digest are shown only as reported by the inspected record.",
+        "Shown only as reported by the recording.",
         validation_rows,
     ))
 
@@ -4867,9 +4867,9 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
         .None => {
             let rows: Vec<ContextUiRow> = [context_ui_row(
                 "provenance.notice.configuration",
-                "Configuration provenance",
+                "Configuration notes",
                 "Not loaded",
-                "No saved recording summary is loaded.",
+                "",
                 ContextUiTone.Status,
                 .None,
             )]
@@ -4878,7 +4878,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
     }
     sections.push(context_ui_section(
         "provenance-configuration-provenance",
-        "Configuration provenance",
+        "Configuration notes",
         ProvenanceNoticeCategory.Configuration.summary(),
         config_group_rows,
     ))
@@ -4888,9 +4888,9 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
         .None => {
             let rows: Vec<ContextUiRow> = [context_ui_row(
                 "provenance.notice.legacy_declaration",
-                "Legacy declarations",
+                "Older recording notes",
                 "Not loaded",
-                "No saved recording summary is loaded.",
+                "",
                 ContextUiTone.Status,
                 .None,
             )]
@@ -4899,7 +4899,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
     }
     sections.push(context_ui_section(
         "provenance-legacy-declarations",
-        "Legacy declarations",
+        "Older recording notes",
         ProvenanceNoticeCategory.LegacyDeclaration.summary(),
         legacy_rows,
     ))
@@ -4911,7 +4911,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                 "provenance.notice.inspection",
                 "Inspection notes",
                 "Not loaded",
-                "No saved recording summary is loaded.",
+                "",
                 ContextUiTone.Status,
                 .None,
             )]
@@ -4954,48 +4954,48 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
         context_ui_action_row(
             metrics,
             "provenance.action.inspect",
-            "Inspect Recording",
+            "Inspect recording",
             inspect_state,
-            "Inspect a saved MCAP recording in the background. Inspection is read-only.",
+            "Read a saved recording without changing it.",
             ContextUiAction.ProvenanceInspect,
         ),
         context_ui_action_row(
             metrics,
             "provenance.action.cancel",
-            "Cancel Inspection",
+            "Cancel inspection",
             cancel_state,
-            "Cancel the active inspection scan and discard its late result.",
+            "Stop the current inspection.",
             ContextUiAction.ProvenanceCancel,
         ),
         context_ui_action_row(
             metrics,
             "provenance.action.copy-path",
-            "Copy Recording Path",
+            "Copy recording path",
             copy_path_state,
-            "Copy the inspected recording path without modifying the file.",
+            "Copy the recording path.",
             ContextUiAction.ProvenanceCopyPath,
         ),
         context_ui_action_row(
             metrics,
             "provenance.action.copy-summary",
-            "Copy Provenance Summary",
+            "Copy recording summary",
             copy_summary_state,
-            "Copy the complete read-only provenance summary.",
+            "Copy the full read-only summary.",
             ContextUiAction.ProvenanceCopySummary,
         ),
         context_ui_action_row(
             metrics,
             "provenance.action.close",
-            "Close Inspector",
+            "Close inspector",
             ContextUiControlState.Enabled,
-            "Close the read-only provenance inspector.",
+            "Close this window.",
             ContextUiAction.ProvenanceClose,
         ),
     ]
     sections.push(context_ui_section(
         "provenance-actions",
         "Actions",
-        "Inspection and copy actions never edit or overwrite a recording.",
+        "Read only; the recording is never changed.",
         action_rows,
     ))
 
@@ -5005,10 +5005,10 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
             let retry = context_ui_control(
                 metrics,
                 "provenance-notice-retry",
-                "Inspect Recording",
+                "Inspect recording",
                 ContextUiControlRole.Button,
                 ContextUiControlState.Enabled,
-                "Retry read-only inspection of a saved MCAP recording.",
+                "Try inspecting the recording again.",
                 ContextUiAction.ProvenanceInspect,
             )
             let actions: Vec<ContextUiControl> = [retry]
@@ -5024,10 +5024,10 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
             let retry = context_ui_control(
                 metrics,
                 "provenance-notice-retry",
-                "Inspect Recording",
+                "Inspect recording",
                 ContextUiControlRole.Button,
                 ContextUiControlState.Enabled,
-                "Retry read-only inspection of a saved MCAP recording.",
+                "Try inspecting the recording again.",
                 ContextUiAction.ProvenanceInspect,
             )
             let actions: Vec<ContextUiControl> = [retry]
@@ -5035,7 +5035,7 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
                 "provenance-scan-cancelled",
                 ContextUiNoticeSeverity.Advisory,
                 "Recording inspection cancelled",
-                "Cancelled inspection results are discarded and no values are applied.",
+                "Inspection stopped. No results were applied.",
                 actions,
             ))
         }
@@ -5045,8 +5045,8 @@ pub fn provenance_inspector_outline(inspector: ProvenanceInspector, rem: f32) ->
     ContextUiOutline {
         surface: ContextUiSurface.Provenance
         role: ContextUiDialogRole.Inspector
-        title: "Provenance"
-        subtitle: "Read-only summary of a saved MCAP recording. Missing, unknown and not-applicable values are explicit."
+        title: "Recording details"
+        subtitle: "Read-only summary of a saved recording."
         focus_key: inspector.focus.key()
         dirty: false
         metrics: metrics

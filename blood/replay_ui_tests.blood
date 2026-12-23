@@ -157,17 +157,17 @@ test "timecode parsing, formatting and inline timecode snapshot preserve validat
 test "transport labels and inline transport snapshot stay icon plus text" {
     assert ReplayUiTransportAction.Play.visible_label() == "▶ Play"
     assert ReplayUiTransportAction.Pause.visible_label() == "⏸ Pause"
-    assert ReplayUiTransportAction.PlayAgain.visible_label() == "↻ Play Again"
+    assert ReplayUiTransportAction.PlayAgain.visible_label() == "↻ Play again"
     assert ReplayUiTransportAction.Step.visible_label() == "⏭ Step"
-    assert ReplayUiTransportAction.SetIn.visible_label() == "⟦ Set In"
-    assert ReplayUiTransportAction.SetOut.visible_label() == "⟧ Set Out"
+    assert ReplayUiTransportAction.SetIn.visible_label() == "⟦ Set loop start"
+    assert ReplayUiTransportAction.SetOut.visible_label() == "⟧ Set loop end"
     assert ReplayUiTransportAction.Play.accessible_label() == "Play"
     assert ReplayUiTransportAction.Pause.accessible_label() == "Pause"
-    assert ReplayUiTransportAction.PlayAgain.accessible_label() == "Play Again"
+    assert ReplayUiTransportAction.PlayAgain.accessible_label() == "Play again"
     assert ReplayUiTransportAction.Step.accessible_label() == "Step"
-    assert ReplayUiTransportAction.SetIn.accessible_label() == "Set In"
-    assert ReplayUiTransportAction.SetOut.accessible_label() == "Set Out"
-    std.test.expect(replay_ui_transport_labels_snapshot(), "play=▶ Play\npause=⏸ Pause\nplay_again=↻ Play Again\nstep=⏭ Step\nset_in=⟦ Set In\nset_out=⟧ Set Out")
+    assert ReplayUiTransportAction.SetIn.accessible_label() == "Set loop start"
+    assert ReplayUiTransportAction.SetOut.accessible_label() == "Set loop end"
+    std.test.expect(replay_ui_transport_labels_snapshot(), "play=▶ Play\npause=⏸ Pause\nplay_again=↻ Play again\nstep=⏭ Step\nset_in=⟦ Set loop start\nset_out=⟧ Set loop end")
 }
 
 test "timeline snapshot, truthful states and lifecycle reject invalid transitions" {
@@ -266,7 +266,7 @@ test "timeline snapshot, truthful states and lifecycle reject invalid transition
     t_ok_unit(replay_ui_load_started(mut failed_model, "/recordings/broken.mcap"))
     t_ok_unit(replay_ui_load_failed(mut failed_model, ReplayUiFailure.SourceUnreadable))
     assert failed_model.phase == ReplayUiPhase.Failed { reason: ReplayUiFailure.SourceUnreadable }
-    assert failed_model.phase_label() == "Failed: Source unreadable"
+    assert failed_model.phase_label() == "Failed: Recording unreadable"
     assert failed_model.source_label() == "/recordings/broken.mcap"
     assert failed_model.duration_label() == "Unknown"
     assert failed_model.rate_label() == "Unknown"
@@ -503,7 +503,7 @@ test "loop and range selection validates order and confirms only after core resp
     assert replay_ui_selection_valid(looped, bounds)
     assert !replay_ui_selection_valid(ReplayUiRangeSelection.Loop { range: ReplayUiRange { start_us: 500_000u64, end_us: 500_000u64 } }, bounds)
     assert !replay_ui_selection_valid(ReplayUiRangeSelection.InOnly { in_us: 3_000_000u64 }, bounds)
-    assert ReplayUiRangeError.OutNotAfterIn.message() == "Set Out must be later than Set In."
+    assert ReplayUiRangeError.OutNotAfterIn.message() == "Set loop end must be later than loop start."
 
     let model = t_ready_model()
     let set_in = replay_ui_update(mut model, ReplayUiMsg.Transport(ReplayUiTransportAction.SetIn))
@@ -897,4 +897,21 @@ test "interactive buttons dispatch loop, filter, rate and export messages with p
     w.input_with(mut app, ui.Input.Focus { id: replay_ui_export_cancel_id() }, t_replay_ui_draw, t_replay_ui_on)
     let _ = w.step_with(app, mut sh, text, t_replay_ui_draw)
     assert w.focused().is_none()
+}
+
+test "reset request and playback tick intervals follow replay state" {
+    let model = t_ready_model()
+    let reset = replay_ui_update(mut model, ReplayUiMsg.Reset)
+    match t_first_command(reset) {
+        ReplayUiCommand.Reset => {}
+        _ => assert false,
+    }
+    let unavailable = ReplayUiModel {}
+    assert replay_ui_update(mut unavailable, ReplayUiMsg.Reset).commands.len() == 0u64
+    assert replay_ui_tick_interval_ms(Option.Some(ReplayUiRate.Tenth)) == 100u64
+    assert replay_ui_tick_interval_ms(Option.Some(ReplayUiRate.Quarter)) == 40u64
+    assert replay_ui_tick_interval_ms(Option.Some(ReplayUiRate.Half)) == 20u64
+    assert replay_ui_tick_interval_ms(Option.Some(ReplayUiRate.Normal)) == 10u64
+    assert replay_ui_tick_interval_ms(Option.Some(ReplayUiRate.Double)) == 5u64
+    assert replay_ui_tick_interval_ms(Option.None) == 10u64
 }

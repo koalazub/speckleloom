@@ -50,7 +50,7 @@ The app opens one hardware or file stream and fans data into isolated channels. 
 
 ## Physical safety and truthful state
 
-Because the waveform generator drives a physical shaker through a power amplifier, the interface treats hardware state conservatively: an unreachable or unqueried device stays **`Unknown`** and is never reported as `OFF` or `0`. Arming requires verified readback, and explicit disarming (`OUTPut OFF` and sync off) governs recording stop, faults, quit, and source changes alongside an always-reachable **`Disarm Shaker`** control.
+Because the waveform generator drives a physical shaker through a power amplifier, the interface treats hardware state conservatively: an unreachable or unqueried device stays **`Unknown`** and is never reported as `OFF` or `0`. Arming requires verified readback, and explicit disarming (output off and sync off) governs recording stop, faults, quit, and source changes alongside an always-reachable **`Disarm shaker`** control.
 
 <img src="docs/diagrams/05-shaker-safety-lifecycle.svg" alt="Physical shaker safety and truthful output state machine" width="100%">
 
@@ -58,7 +58,7 @@ Because the waveform generator drives a physical shaker through a power amplifie
 
 ## Workspace and offline replay
 
-The window is organized into three panes: a left rail for source, setup, and bench controls; a centre viewport for event preview and signal plots; and a right rail for recording, safety status, and replay inspection. Away from the physical bench, the same app opens existing `.mcap` trials read-only for timeline scrubbing, filtering, provenance inspection, and Rerun export without modifying the source files.
+The window is organized into three panes: a left rail for source, setup, and bench controls; a centre viewport for event preview and signal plots; and a right rail for recording, safety status, and replay inspection. Away from the physical bench, the same app opens existing `.mcap` trials read-only for event preview, playback, timecode seeking, loop ranges, and recorded signal plots without modifying the source files. Choose **Open Recording…** in the Source rail or press **⌘O** to pick a recording; playback shortcuts work once a recording is loaded.
 
 <img src="docs/diagrams/06-workspace-and-replay.svg" alt="Three-pane workspace for live bench capture and read-only offline replay" width="100%">
 

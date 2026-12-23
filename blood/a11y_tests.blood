@@ -170,16 +170,31 @@ test "accessible names descriptions and disabled reasons stay typed and truthful
     assert fallback.text == "Additional detail"
     assert fallback.source is .DescriptionFallback
     assert accessible_name(" ", " ", " ") is .None
-    assert DisabledReason.RequiresNativeSupervisor.label() == "Unavailable: live supervisor integration is not connected"
-    assert DisabledReason.CameraUnavailable.label() == "Unavailable: camera is not connected"
-    assert DisabledReason.PiezoUnavailable.label() == "Unavailable: piezo sensor is not connected"
-    assert DisabledReason.WavegenUnavailable.label() == "Unavailable: waveform generator is not connected"
-    assert DisabledReason.ScopeUnavailable.label() == "Unavailable: oscilloscope is not connected"
-    assert DisabledReason.RecordingActive.label() == "Unavailable while recording is active"
-    assert DisabledReason.NoPreviewFrame.label() == "Unavailable: no preview frame is available"
-    assert DisabledReason.ReplayUnavailable.label() == "Unavailable: no replay recording is loaded"
-    assert DisabledReason.Busy.label() == "Unavailable while another operation completes"
-    assert DisabledReason.PermissionDenied.label() == "Unavailable: macOS permission is required"
+    assert DisabledReason.RequiresNativeSupervisor.label() == "Connect hardware to use this control"
+    assert DisabledReason.CameraUnavailable.label() == "Connect a camera"
+    assert DisabledReason.PiezoUnavailable.label() == "Connect a piezo sensor"
+    assert DisabledReason.WavegenUnavailable.label() == "Connect a waveform generator"
+    assert DisabledReason.ScopeUnavailable.label() == "Connect an oscilloscope"
+    assert DisabledReason.RecordingActive.label() == "Stop recording first"
+    assert DisabledReason.NoPreviewFrame.label() == "Wait for a preview frame"
+    assert DisabledReason.ReplayUnavailable.label() == "Open a recording first"
+    assert DisabledReason.Busy.label() == "Wait for the current operation to finish"
+    assert DisabledReason.PermissionDenied.label() == "Allow permission in System Settings"
+    let reasons: [DisabledReason; 10] = [
+        DisabledReason.RequiresNativeSupervisor,
+        DisabledReason.CameraUnavailable,
+        DisabledReason.PiezoUnavailable,
+        DisabledReason.WavegenUnavailable,
+        DisabledReason.ScopeUnavailable,
+        DisabledReason.RecordingActive,
+        DisabledReason.NoPreviewFrame,
+        DisabledReason.ReplayUnavailable,
+        DisabledReason.Busy,
+        DisabledReason.PermissionDenied,
+    ]
+    for reason in reasons {
+        assert !operator_copy_contains_stale_terms(reason.label())
+    }
     assert FieldRequirement.Required.label() == "required"
     assert FieldRequirement.Optional.label() == "optional"
     assert FieldRequirement.NotApplicable.label() == "not_applicable"
@@ -204,9 +219,9 @@ test "annotation states map to ui flags values and validation issues" {
         .disabled(.RequiresNativeSupervisor)
     std.test.expect(
         annotation_snapshot(button),
-        "role=button;name=Start Recording;source=explicit;desc=Start raw acquisition;value=;heading=none;req=not_applicable;flags=8;states=Unavailable: live supervisor integration is not connected;issues=",
+        "role=button;name=Start Recording;source=explicit;desc=Start raw acquisition;value=;heading=none;req=not_applicable;flags=8;states=Connect hardware to use this control;issues=",
     )
-    assert button.describe_value() == "Start raw acquisition; Unavailable: live supervisor integration is not connected"
+    assert button.describe_value() == "Start raw acquisition; Connect hardware to use this control"
     assert button.state.ui_flags() == ui.DISABLED
     assert button.state.disabled_reason() == .Some(DisabledReason.RequiresNativeSupervisor)
     let combined = accessible_annotation(A11yRole.Button, "Preview and recording").with_state(A11yState {
@@ -310,7 +325,7 @@ test "semantic tree snapshot pins roles names states and integration descriptors
     ]
     std.test.expect(
         semantic_tree_snapshot(nodes),
-        "role=heading;name=Prophesee Capture;source=explicit;desc=;value=;heading=h1;req=not_applicable;flags=0;states=;issues=\nrole=button;name=Start Recording;source=explicit;desc=;value=;heading=none;req=not_applicable;flags=8;states=Unavailable while recording is active;issues=\nrole=switch;name=Light theme;source=explicit;desc=;value=;heading=none;req=not_applicable;flags=1;states=checked;issues=\nrole=text field;name=Recording name;source=explicit;desc=;value=trial-01;heading=none;req=optional;flags=0;states=;issues=\nrole=dialog;name=Details;source=explicit;desc=Recording provenance;value=;heading=none;req=not_applicable;flags=0;states=;issues=",
+        "role=heading;name=Prophesee Capture;source=explicit;desc=;value=;heading=h1;req=not_applicable;flags=0;states=;issues=\nrole=button;name=Start Recording;source=explicit;desc=;value=;heading=none;req=not_applicable;flags=8;states=Stop recording first;issues=\nrole=switch;name=Light theme;source=explicit;desc=;value=;heading=none;req=not_applicable;flags=1;states=checked;issues=\nrole=text field;name=Recording name;source=explicit;desc=;value=trial-01;heading=none;req=optional;flags=0;states=;issues=\nrole=dialog;name=Details;source=explicit;desc=Recording provenance;value=;heading=none;req=not_applicable;flags=0;states=;issues=",
     )
     let button = accessible_annotation(A11yRole.Button, "Fit preview").disabled(.NoPreviewFrame)
     std.test.expect(

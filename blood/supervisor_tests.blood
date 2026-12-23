@@ -1529,7 +1529,7 @@ test "session diagnostics redact sensitive data, preserve units, and group by do
         device,
         "raw EVT3 evidence remained complete",
     )
-    assert derived.title() == "Derived MCAP unavailable"
+    assert derived.title() == "Derived recording unavailable"
     assert derived.severity() is .Recoverable
     assert derived.kind is .RecordingDerivedOutputFailure
 

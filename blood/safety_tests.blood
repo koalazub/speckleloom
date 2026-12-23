@@ -47,7 +47,7 @@ test "output state never displays OFF when unavailable and link loss latches fau
     let core = SafetyCore.new()
     assert core.output.label() == "Unknown"
     assert !core.output.is_confirmed_off()
-    assert core.output.amplifier_caption().contains("Unknown")
+    assert core.output.amplifier_caption().contains("unknown")
     assert !core.output.amplifier_caption().contains("OFF")
 
     let armed = safety_tests_armed_core()
@@ -58,7 +58,7 @@ test "output state never displays OFF when unavailable and link loss latches fau
     assert armed.output.is_faulted()
     assert armed.output.label() == "Fault"
     assert armed.output.label() != "OFF"
-    assert armed.output.amplifier_caption() != "Wavegen output: OFF"
+    assert armed.output.amplifier_caption() != "Shaker output off"
     assert armed.hardware.load is .Unknown
     assert armed.hardware.amplitude_limit_mvpp is .Unknown
 
@@ -963,7 +963,7 @@ test "hardware wavegen readback confirms output sync load and limits without fab
     assert readback.voltage_limit_state is .Enabled
     assert readback.amplitude_limit_mvpp is .Known { value: 360i64 }
     assert readback.has_known_limits()
-    assert connected.safety_output.label() == "OFF"
+    assert connected.safety_output.label() == "Off"
     match connected.validate_wavegen_arm(
         prophesee_capture.safety.SafetyEnvelope.nominal(),
         safety_tests_nominal_request(),
@@ -990,7 +990,7 @@ test "hardware wavegen readback confirms output sync load and limits without fab
     let armed = connected
     armed.confirm_wavegen_output(WavegenReadback.ConfirmedOn)
     assert armed.safety_output.is_confirmed_on()
-    assert armed.safety_output.label() == "ON"
+    assert armed.safety_output.label() == "On"
     armed.mark_wavegen_link_unavailable()
     assert armed.safety_output is .Faulted { cause: .LinkUnavailable }
     assert armed.safety_output.label() == "Fault"

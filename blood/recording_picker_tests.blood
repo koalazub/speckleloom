@@ -1,0 +1,340 @@
+namespace prophesee_capture
+
+priv fn rp_push_string(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn rp_push_record(mut out: Vec<u8>, opcode: u8, body: Vec<u8>) {
+    out.push_byte(opcode)
+    out.push_u64_le(body.len())
+    out.push_bytes(body.view_of())
+}
+
+priv fn rp_fixture_mcap() -> Vec<u8> fails { RecordingError } {
+    let geometry = RecordingGeometry { width: 8u32, height: 8u32 }
+    let events: Vec<RecordingEvent> = [
+        RecordingEvent { t_us: 100u64, x: 1u16, y: 2u16, on: true },
+        RecordingEvent { t_us: 105u64, x: 3u16, y: 4u16, on: false },
+        RecordingEvent { t_us: 205u64, x: 1u16, y: 2u16, on: false },
+        RecordingEvent { t_us: 20_000u64, x: 5u16, y: 6u16, on: true },
+    ]
+    let triggers: Vec<RecordingTrigger> = [
+        RecordingTrigger { t_us: 104u64, id: 7u8, rising: true },
+    ]
+    let event_payload = encode_recording_events(events.view_of(), geometry)?
+    let trigger_payload = encode_recording_triggers(triggers.view_of())?
+    let inner: Vec<u8> = []
+    let event_message: Vec<u8> = []
+    event_message.push_u16_le(RECORDING_EVENT_CHANNEL_ID)
+    event_message.push_u32_le(0u32)
+    event_message.push_u64_le(1_000u64)
+    event_message.push_u64_le(1_000u64)
+    event_message.push_bytes(event_payload.view_of())
+    rp_push_record(mut inner, 5u8, event_message)
+    let trigger_message: Vec<u8> = []
+    trigger_message.push_u16_le(RECORDING_TRIGGER_CHANNEL_ID)
+    trigger_message.push_u32_le(1u32)
+    trigger_message.push_u64_le(2_000u64)
+    trigger_message.push_u64_le(2_000u64)
+    trigger_message.push_bytes(trigger_payload.view_of())
+    rp_push_record(mut inner, 5u8, trigger_message)
+    let out: Vec<u8> = []
+    out.push_bytes(MCAP_FILE_MAGIC)
+    let header: Vec<u8> = []
+    rp_push_string(mut header, "")
+    rp_push_string(mut header, "recording-picker-test")
+    rp_push_record(mut out, 1u8, header)
+    let event_schema: Vec<u8> = []
+    event_schema.push_u16_le(RECORDING_EVENT_SCHEMA_ID)
+    rp_push_string(mut event_schema, MCAP_EVENT_SCHEMA_NAME)
+    rp_push_string(mut event_schema, MCAP_MESSAGE_ENCODING)
+    let event_schema_text = "EVB1:dt_us:u32,x:u16,y:u16,polarity:u8,pad:u8;t_start_us:u64"
+    event_schema.push_u32_le(event_schema_text.len().to_u32())
+    event_schema.push_str(event_schema_text)
+    rp_push_record(mut out, 3u8, event_schema)
+    let trigger_schema: Vec<u8> = []
+    trigger_schema.push_u16_le(RECORDING_TRIGGER_SCHEMA_ID)
+    rp_push_string(mut trigger_schema, MCAP_TRIGGER_SCHEMA_NAME)
+    rp_push_string(mut trigger_schema, MCAP_MESSAGE_ENCODING)
+    let trigger_schema_text = "TRG1:t_us:u64,id:u8,rising:u8"
+    trigger_schema.push_u32_le(trigger_schema_text.len().to_u32())
+    trigger_schema.push_str(trigger_schema_text)
+    rp_push_record(mut out, 3u8, trigger_schema)
+    let event_channel: Vec<u8> = []
+    event_channel.push_u16_le(RECORDING_EVENT_CHANNEL_ID)
+    event_channel.push_u16_le(RECORDING_EVENT_SCHEMA_ID)
+    rp_push_string(mut event_channel, MCAP_EVENT_TOPIC)
+    rp_push_string(mut event_channel, MCAP_MESSAGE_ENCODING)
+    event_channel.push_u32_le(0u32)
+    rp_push_record(mut out, 4u8, event_channel)
+    let trigger_channel: Vec<u8> = []
+    trigger_channel.push_u16_le(RECORDING_TRIGGER_CHANNEL_ID)
+    trigger_channel.push_u16_le(RECORDING_TRIGGER_SCHEMA_ID)
+    rp_push_string(mut trigger_channel, MCAP_TRIGGER_TOPIC)
+    rp_push_string(mut trigger_channel, MCAP_MESSAGE_ENCODING)
+    trigger_channel.push_u32_le(0u32)
+    rp_push_record(mut out, 4u8, trigger_channel)
+    let run_stats: Vec<u8> = []
+    let stats_map: Vec<u8> = []
+    rp_push_string(mut stats_map, "sensor_width")
+    rp_push_string(mut stats_map, "8")
+    rp_push_string(mut stats_map, "sensor_height")
+    rp_push_string(mut stats_map, "8")
+    rp_push_string(mut stats_map, "events_total")
+    rp_push_string(mut stats_map, "4")
+    rp_push_string(mut stats_map, "triggers_total")
+    rp_push_string(mut stats_map, "1")
+    rp_push_string(mut run_stats, "run_stats")
+    run_stats.push_u32_le(stats_map.len().to_u32())
+    run_stats.push_bytes(stats_map.view_of())
+    rp_push_record(mut out, 12u8, run_stats)
+    let chunk: Vec<u8> = []
+    chunk.push_u64_le(1_000u64)
+    chunk.push_u64_le(2_000u64)
+    chunk.push_u64_le(inner.len())
+    chunk.push_u32_le(0u32)
+    rp_push_string(mut chunk, "")
+    chunk.push_u64_le(inner.len())
+    chunk.push_bytes(inner.view_of())
+    rp_push_record(mut out, 6u8, chunk)
+    let data_end: Vec<u8> = []
+    data_end.push_u32_le(0u32)
+    rp_push_record(mut out, 15u8, data_end)
+    let footer: Vec<u8> = []
+    footer.push_u64_le(0u64)
+    footer.push_u64_le(0u64)
+    footer.push_u32_le(0u32)
+    rp_push_record(mut out, 2u8, footer)
+    out.push_bytes(MCAP_FILE_MAGIC)
+    out
+}
+
+priv fn rp_entry(name: str, path: str, size_bytes: u64) -> RecordingFileEntry {
+    RecordingFileEntry { name: name.clone(), path: path.clone(), size_bytes }
+}
+
+test "recording picker pure updates select entries dismiss and submit direct paths" {
+    let recent: Vec<RecordingFileEntry> = [
+        rp_entry("a.mcap", "/recordings/a.mcap", 10u64),
+        rp_entry("b.mcap", "/recordings/b.mcap", 20u64),
+    ]
+    let dialog = RecordingPickerDialog {}
+    dialog.tab = RecordingPickerTab.DefaultFolder
+    let update_next = recording_picker_update(mut dialog, recent, RecordingPickerMsg.SelectTab(RecordingPickerTab.Recent))
+    assert update_next.action is RecordingPickerAction.None
+    assert dialog.tab is RecordingPickerTab.Recent
+    assert dialog.selected == 0u64
+    let _ = recording_picker_update(mut dialog, recent, RecordingPickerMsg.Next)
+    assert dialog.selected == 1u64
+    let _ = recording_picker_update(mut dialog, recent, RecordingPickerMsg.Next)
+    assert dialog.selected == 0u64
+    let _ = recording_picker_update(mut dialog, recent, RecordingPickerMsg.Previous)
+    assert dialog.selected == 1u64
+    let _ = recording_picker_update(mut dialog, recent, RecordingPickerMsg.First)
+    assert dialog.selected == 0u64
+    let _ = recording_picker_update(mut dialog, recent, RecordingPickerMsg.Last)
+    assert dialog.selected == 1u64
+    let activate = recording_picker_update(mut dialog, recent, RecordingPickerMsg.ActivateSelected)
+    match activate.action {
+        RecordingPickerAction.OpenPath { input } => assert input == "/recordings/b.mcap",
+        _ => assert false,
+    }
+    let open_entry = recording_picker_update(mut dialog, recent, RecordingPickerMsg.OpenEntry { index: 0u64 })
+    match open_entry.action {
+        RecordingPickerAction.OpenPath { input } => assert input == "/recordings/a.mcap",
+        _ => assert false,
+    }
+    assert dialog.selected == 0u64
+    let missing_entry = recording_picker_update(mut dialog, recent, RecordingPickerMsg.OpenEntry { index: 9u64 })
+    assert missing_entry.action is RecordingPickerAction.None
+    assert dialog.selection_error.len() > 0u64
+    let empty_recent: Vec<RecordingFileEntry> = []
+    let empty_activate = recording_picker_update(mut dialog, empty_recent, RecordingPickerMsg.ActivateSelected)
+    assert empty_activate.action is RecordingPickerAction.None
+    let dismiss = recording_picker_update(mut dialog, recent, RecordingPickerMsg.Dismiss)
+    assert dismiss.action is RecordingPickerAction.Close
+    let submit_empty = recording_picker_update(mut dialog, recent, RecordingPickerMsg.SubmitDirectPath)
+    assert submit_empty.action is RecordingPickerAction.None
+    assert dialog.selection_error.contains("Enter a recording path")
+    dialog.direct_path.set("  ~/Movies/Prophesee Capture/trial.mcap  ")
+    let submit = recording_picker_update(mut dialog, recent, RecordingPickerMsg.SubmitDirectPath)
+    match submit.action {
+        RecordingPickerAction.OpenPath { input } => assert input == "~/Movies/Prophesee Capture/trial.mcap",
+        _ => assert false,
+    }
+    let loaded_listing = RecordingPickerListing.Loaded {
+        directory: "/recordings"
+        entries: recent.clone()
+        truncated: false
+        skipped_unreadable: 0u64
+    }
+    let updated = recording_picker_update_listing(mut dialog, move loaded_listing, recent)
+    match updated.listing {
+        RecordingPickerListing.Loaded { entries, .. } => assert entries.len() == 2u64,
+        _ => assert false,
+    }
+    assert recording_path_display_name("/a/b/trial.mcap") == "trial.mcap"
+    assert recording_path_display_name("/") == "/"
+}
+
+test "recording picker lists real recordings and opens the selected mcap end to end" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("recording_picker_open")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let home = std.path.join(base, "home")
+        let movies = std.path.join(home, "Movies")
+        let folder = std.path.join(movies, "Prophesee Capture")
+        std.sys.Fs.make_dir_all(folder.clone())?
+        let fixture_bytes = rp_fixture_mcap()?
+        let trial_path = std.path.join(folder.clone(), "trial.mcap")
+        std.sys.Fs.write(trial_path.clone(), fixture_bytes.clone())?
+        let notes_path = std.path.join(folder.clone(), "notes.txt")
+        std.sys.Fs.write(notes_path.clone(), std.bytes.of_str("ignore"))?
+        let folder_mcap = std.path.join(folder.clone(), "folder.mcap")
+        std.sys.Fs.create_dir_mode(folder_mcap.clone(), 448u32)?
+        let env_map = std.sys.EnvMap.from([("HOME", home.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let st = AppState {}
+            st.on(Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand {
+                command: prophesee_capture.commands.CommandId.SourceOpenRecording
+            }))
+            assert st.recording_picker.is_open()
+            assert st.pending_service_request is .Some(_)
+            assert apply_app_service_requests(mut st)
+            match st.recording_picker {
+                RecordingPickerState.Open(dialog) => match dialog.listing {
+                    RecordingPickerListing.Loaded { directory, entries, truncated, skipped_unreadable } => {
+                        assert directory == std.path.normalize(folder.clone())
+                        assert entries.len() == 1u64
+                        assert !truncated
+                        assert skipped_unreadable == 0u64
+                        match entries.get_cloned(0u64) {
+                            .Some(entry) => {
+                                assert entry.name == "trial.mcap"
+                                assert entry.path == std.path.normalize(trial_path.clone())
+                                assert entry.size_bytes == fixture_bytes.len()
+                            }
+                            .None => assert false,
+                        }
+                    }
+                    _ => assert false,
+                }
+                RecordingPickerState.Closed => assert false,
+            }
+            st.on(Msg.RecordingPicker(RecordingPickerMsg.OpenEntry { index: 0u64 }))
+            assert apply_app_service_requests(mut st)
+            assert !st.recording_picker.is_open()
+            assert st.selected_source == 2u64
+            assert st.replay_session.state is .Loaded
+            assert st.replay_session.metadata.source_path == std.path.normalize(trial_path.clone())
+            assert st.replay_session.metadata.event_count == 4u64
+            assert st.replay_session.metadata.trigger_count == 1u64
+            assert st.replay_ui.phase is ReplayUiPhase.Ready
+            assert st.replay_ui.bounds == Option.Some(ReplayUiBounds { start_us: 100u64, end_us_inclusive: 20_000u64 })
+            assert st.replay_ui.rate == Option.Some(ReplayUiRate.Normal)
+            assert st.runtime.replay is ReplayTransportLifecycle.Ready { generation: 1u64 }
+            assert st.replay_controls_state is .Loaded
+            assert st.replay_timeline_state is .Loaded
+            assert st.replay_needle_state is .Unavailable
+            assert st.replay_piezo_state is .Unavailable
+            assert st.replay_plots.activity_readout.total_on == 2u64
+            assert st.replay_plots.activity_readout.total_off == 2u64
+            assert st.replay_plots.activity_readout.active_bins == 2u64
+            assert st.replay_plots.needle_readout.provenance_label == "Unavailable"
+            assert st.replay_plots.piezo_readout.signal_label == "Unavailable"
+            assert st.replay_rgba.len() == 8u64 * 8u64 * 4u64
+            assert st.preview_sequence == 1u64
+            assert st.preview_width == 8u32 && st.preview_height == 8u32
+            assert st.pending_replay_upload == Option.Some(1u64)
+            assert st.recording_recent.len() == 1u64
+            assert !st.show_notice
+            let negative_at = (4u64 * 8u64 + 3u64) * 4u64
+            assert st.replay_rgba.items.get(negative_at) == 0u8
+            assert st.replay_rgba.items.get(negative_at + 1u64) == 184u8
+            assert st.replay_rgba.items.get(negative_at + 2u64) == 255u8
+            assert st.replay_rgba.items.get(negative_at + 3u64) == 255u8
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.Play)))
+            assert st.replay_ui.phase is ReplayUiPhase.Playing
+            assert st.runtime.replay is ReplayTransportLifecycle.Playing { generation: 1u64 }
+            assert st.replay_ui.cursor_us == 100u64
+            st.on(Msg.ReplayTick(0u64))
+            assert st.replay_session.cursor_us == 10_100u64
+            assert st.replay_ui.cursor_us == 10_100u64
+            assert st.preview_sequence == 2u64
+            st.on(Msg.ReplayTick(0u64))
+            assert st.replay_ui.phase is ReplayUiPhase.Ready
+            assert st.replay_session.cursor_us == 20_000u64
+            assert st.replay_ui.cursor_us == 20_000u64
+            assert st.preview_sequence == 3u64
+            st.on(Msg.ReplayUi(ReplayUiMsg.Reset))
+            assert st.replay_session.cursor_us == 100u64
+            assert st.replay_ui.cursor_us == 100u64
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.Play)))
+            assert st.replay_ui.phase is ReplayUiPhase.Playing
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.Pause)))
+            assert st.replay_ui.phase is ReplayUiPhase.Paused
+            st.on(Msg.ReplayUi(ReplayUiMsg.Transport(ReplayUiTransportAction.Step)))
+            assert st.replay_session.cursor_us == 10_100u64
+            assert st.replay_ui.cursor_us == 10_100u64
+        }
+    }
+}
+
+test "recording picker keeps typed listing and open errors visible without fake state" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("recording_picker_errors")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let home = std.path.join(base, "home")
+        std.sys.Fs.make_dir_all(home.clone())?
+        let bad_path = std.path.join(base, "broken.mcap")
+        std.sys.Fs.write(bad_path.clone(), std.bytes.of_str("not an mcap"))?
+        let env_map = std.sys.EnvMap.from([("HOME", home.clone())])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let st = AppState {}
+            st.on(Msg.Interactive(InteractiveMsg.Replay(InteractiveReplayMsg.RequestOpen)))
+            assert st.surface is ShellSurface.Replay
+            assert st.recording_picker.is_open()
+            assert apply_app_service_requests(mut st)
+            match st.recording_picker {
+                RecordingPickerState.Open(dialog) => match dialog.listing {
+                    RecordingPickerListing.Failed { error, .. } => match error {
+                        AppServicesError.DirectoryMissing { .. } => {}
+                        _ => assert false,
+                    }
+                    _ => assert false,
+                }
+                RecordingPickerState.Closed => assert false,
+            }
+            let current = std.mem.replace(mut st.recording_picker, RecordingPickerState.Closed)
+            match move current {
+                RecordingPickerState.Open(dialog) => {
+                    dialog.direct_path.set(bad_path.clone())
+                    st.recording_picker = RecordingPickerState.Open(move dialog)
+                }
+                RecordingPickerState.Closed => assert false,
+            }
+            st.on(Msg.RecordingPicker(RecordingPickerMsg.SubmitDirectPath))
+            assert apply_app_service_requests(mut st)
+            assert st.recording_picker.is_open()
+            assert st.replay_session.is_unloaded()
+            assert st.replay_ui.phase is ReplayUiPhase.Unavailable
+            assert st.show_notice
+            assert st.notice.contains("Recording couldn't be opened")
+            match st.recording_picker {
+                RecordingPickerState.Open(dialog) => match dialog.open_error {
+                    .Some(error) => match error {
+                        ReplayOpenError.Session { .. } => {}
+                        _ => assert false,
+                    }
+                    .None => assert false,
+                }
+                RecordingPickerState.Closed => assert false,
+            }
+            st.on(Msg.RecordingPicker(RecordingPickerMsg.Dismiss))
+            assert !st.recording_picker.is_open()
+        }
+    }
+}

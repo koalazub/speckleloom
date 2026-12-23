@@ -498,21 +498,20 @@ test "plot builders preserve activity bin provenance bounds and downsample limit
 test "plot model status lines report badges states and messages truthfully" {
     let calibrated = plot_model_status_line(needle_displacement_plot(plot_test_mapping_calibrated()))
     assert calibrated.contains("Needle displacement")
-    assert calibrated.contains("REPLAY")
+    assert calibrated.contains("Replay")
     assert calibrated.contains("Ready")
 
     let empty_bins: Vec<PlotActivityBin> = []
     let empty = plot_model_status_line(activity_timeline_plot(PlotActivitySeries { bins: empty_bins, provenance: PlotProvenance.Replay }))
-    assert empty.contains("EMPTY")
-    assert empty.contains("Empty: no samples")
-    assert empty.contains("REPLAY")
+    assert empty.contains("Empty")
+    assert empty.contains("No samples")
+    assert empty.contains("Replay")
 
     let unknown = plot_model_status_line(needle_displacement_plot(plot_test_mapping_estimate()))
-    assert unknown.contains("UNKNOWN")
-    assert unknown.contains("Unknown: not measured")
+    assert unknown.contains("Unknown")
+    assert unknown.contains("Not measured")
 
     let unavailable = plot_model_status_line(needle_displacement_plot(plot_test_mapping_uncalibrated()))
-    assert unavailable.contains("UNAVAILABLE")
     assert unavailable.contains("Unavailable")
 
     let stale = PlotModel.for_kind(
@@ -523,9 +522,9 @@ test "plot model status lines report badges states and messages truthfully" {
         PlotRange { min: 0.0, max: 1.0 },
     )
     let stale_line = plot_model_status_line(stale)
-    assert stale_line.contains("STALE")
+    assert stale_line.contains("Stale")
     assert stale_line.contains("Stale: 450 ms old")
-    assert plot_model_badge_summary(stale).contains("LIVE")
+    assert plot_model_badge_summary(stale).contains("Live")
     assert plot_model_axis_summary(stale).contains("Time (ms)")
 }
 
@@ -534,7 +533,7 @@ test "plot renderer paints labels axes legends strokes and truthful state messag
     let dark_view = plot_test_render_view(displacement, ui.Theme.dark())
     let dark_text = plot_test_decl_text(dark_view)
     assert dark_text.contains("Needle displacement")
-    assert dark_text.contains("REPLAY")
+    assert dark_text.contains("Replay")
     assert dark_text.contains("Ready")
     assert dark_text.contains("Time (ms)")
     assert dark_text.contains("Needle displacement (mm)")
@@ -557,7 +556,7 @@ test "plot renderer paints labels axes legends strokes and truthful state messag
     assert piezo_text.contains("Piezo contact (relative approximation)")
     assert piezo_text.contains("Relative piezo counts")
     assert piezo_text.contains("125.0 Hz")
-    assert piezo_text.contains("REPLAY")
+    assert piezo_text.contains("Replay")
     assert piezo_view.decl.strokes.len() > 0u64
     assert !std.text.lower(piezo_text).contains("mm")
 
@@ -566,7 +565,7 @@ test "plot renderer paints labels axes legends strokes and truthful state messag
     let drive_view = plot_test_render_view(drive, ui.Theme.dark())
     let drive_text = plot_test_decl_text(drive_view)
     assert drive_text.contains("Drive waveform estimate")
-    assert drive_text.contains("SYNTHETIC")
+    assert drive_text.contains("Test events")
     assert drive_text.contains("Estimate - not measured displacement")
     assert drive_view.decl.strokes.len() > 0u64
 
@@ -575,8 +574,8 @@ test "plot renderer paints labels axes legends strokes and truthful state messag
     let empty_view = plot_test_render_view(empty, ui.Theme.dark())
     let empty_text = plot_test_decl_text(empty_view)
     assert empty_text.contains("Activity timeline")
-    assert empty_text.contains("EMPTY")
-    assert empty_text.contains("Empty: no samples")
+    assert empty_text.contains("Empty")
+    assert empty_text.contains("No samples")
     assert empty_view.decl.canvases.len() >= 1u64
     assert empty_view.decl.strokes.len() == 0u64
     assert empty_view.decl.paints.len() > 0u64
@@ -584,14 +583,13 @@ test "plot renderer paints labels axes legends strokes and truthful state messag
     let unknown = needle_displacement_plot(plot_test_mapping_estimate())
     let unknown_view = plot_test_render_view(unknown, ui.Theme.dark())
     let unknown_text = plot_test_decl_text(unknown_view)
-    assert unknown_text.contains("UNKNOWN")
-    assert unknown_text.contains("Unknown: not measured")
+    assert unknown_text.contains("Unknown")
+    assert unknown_text.contains("Not measured")
     assert unknown_view.decl.strokes.len() == 0u64
 
     let unavailable = needle_lvdt_voltage_plot(plot_test_mapping_piezo(Option<f64>.Some(125.0)))
     let unavailable_view = plot_test_render_view(unavailable, ui.Theme.dark())
     let unavailable_text = plot_test_decl_text(unavailable_view)
-    assert unavailable_text.contains("UNAVAILABLE")
     assert unavailable_text.contains("Unavailable")
     assert unavailable_view.decl.strokes.len() == 0u64
 
@@ -604,7 +602,7 @@ test "plot renderer paints labels axes legends strokes and truthful state messag
     )
     let invalid_view = plot_test_render_view(invalid, ui.Theme.dark())
     let invalid_text = plot_test_decl_text(invalid_view)
-    assert invalid_text.contains("Plot unavailable: invalid model")
+    assert invalid_text.contains("Plot unavailable")
     assert invalid_view.decl.canvases.len() >= 1u64
     assert invalid_view.decl.strokes.len() == 0u64
 }

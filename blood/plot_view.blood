@@ -344,7 +344,7 @@ pub fn draw_plot_model<Msg>(
         _ => return
     }
     let display_state: PlotState = if model_valid { model.state } else { PlotState.Unavailable }
-    let display_message: str = if model_valid { model.state.message() } else { "Plot unavailable: invalid model" }
+    let display_message: str = if model_valid { model.state.message() } else { "Plot unavailable" }
     let provenance_badge = model.provenance.badge()
     let provenance_label = provenance_badge.label.clone()
     let provenance_tone = provenance_badge.tone

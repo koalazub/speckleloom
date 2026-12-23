@@ -120,7 +120,7 @@ test "setup outline snapshots keep unknown and supplied values truthful" {
     let st = SetupBenchState {}
     std.test.expect(
         st.setup_outline(),
-        "Setup\nsource=Unknown\ncamera=Unknown\ndestination=Unknown\ncontext.intent=Unknown\ncontext.loading=Unknown\ncontext.calibration=Unknown\nprovenance=Unknown\ntoggle.auto_connect_camera=Unknown\ntoggle.auto_calibrate_hot_pixels=Unknown\ntoggle.darken_displays=Unknown\ntoggle.auto_setup_bench=Unknown\ntoggle.wavegen_target=Unknown\ntoggle.scope_target=Unknown",
+        "Setup\nsource=Unknown\ncamera=Unknown\ndestination=Not set\ncontext.intent=Not set\ncontext.loading=Not set\ncontext.calibration=Not set\nprovenance=Not set\ntoggle.auto_connect_camera=Not set\ntoggle.auto_calibrate_hot_pixels=Not set\ntoggle.darken_displays=Not set\ntoggle.auto_setup_bench=Not set\ntoggle.wavegen_target=Not set\ntoggle.scope_target=Not set",
     )
     assert st.setup.camera is DeviceCheck.Unknown
     assert st.setup.destination.is_configured() == false
@@ -150,7 +150,7 @@ test "setup outline snapshots keep unknown and supplied values truthful" {
     }
     std.test.expect(
         state.setup_outline(),
-        "Setup\nsource=Replay\ncamera=Unavailable — Camera is not connected\ndestination=/recordings\ncontext.intent=Research declared\ncontext.loading=Pressure\ncontext.calibration=Uncalibrated\nprovenance=Available\ntoggle.auto_connect_camera=On\ntoggle.auto_calibrate_hot_pixels=Off\ntoggle.darken_displays=On\ntoggle.auto_setup_bench=On\ntoggle.wavegen_target=On\ntoggle.scope_target=On",
+        "Setup\nsource=Replay\ncamera=Unavailable — Camera is not connected\ndestination=/recordings\ncontext.intent=Research\ncontext.loading=Pressure\ncontext.calibration=Uncalibrated\nprovenance=Available\ntoggle.auto_connect_camera=On\ntoggle.auto_calibrate_hot_pixels=Off\ntoggle.darken_displays=On\ntoggle.auto_setup_bench=On\ntoggle.wavegen_target=On\ntoggle.scope_target=On",
     )
     state.setup.destination = DestinationFolder.Unavailable { reason: RailReason.DestinationUnavailable }
     assert state.setup.destination.display() == "Unavailable — Destination folder is unavailable"
@@ -158,7 +158,7 @@ test "setup outline snapshots keep unknown and supplied values truthful" {
     assert state.setup.context.intent_label() == "Unavailable"
     assert state.setup.context.loading_label() == "Unavailable"
     assert state.setup.context.calibration_label() == "Unavailable"
-    assert ProvenanceEntry.Unknown.label() == "Unknown"
+    assert ProvenanceEntry.Unknown.label() == "Not set"
     assert ProvenanceEntry.Available.label() == "Available"
 }
 
@@ -166,10 +166,10 @@ test "bench outline snapshot keeps unknown values off zero and off" {
     let st = SetupBenchState {}
     std.test.expect(
         st.bench_outline(),
-        "Bench\noutput=Wavegen output: Unknown — link unavailable; verify amplifier physically\nsync=Unknown\npiezo=Unknown\nwavegen=Unknown\nwavegen.function=Unknown\nwavegen.amplitude=Unknown\nwavegen.offset=Unknown\nwavegen.frequency=Unknown\nwavegen.load=Unknown\nenvelope.amplitude_min=Unknown\nenvelope.amplitude_max=Unknown\nenvelope.offset_max=Unknown\nenvelope.frequency_min=Unknown\nenvelope.frequency_max=Unknown\nenvelope.load=Unknown\nenvelope.shaker_amplitude=Unknown\nenvelope.shaker_offset=Unknown\nenvelope.shaker_frequency=Unknown\nenvelope.guard=Nominal guard 0.36 Vpp / 0.18 V offset / 0.5 Hz\nscope=Unknown\nscope.channel=Unknown\nscope.scale=Unknown\nscope.timebase=Unknown\nscope.coupling=Unknown\nneedle.calibration=Unknown\nneedle.zero_voltage=Unknown\nneedle.volts_per_mm=Unknown\nneedle.soft_limits=Unknown\nneedle.half_travel=Unknown\ndisplay.restore=Unknown",
+        "Bench\noutput=Shaker output unknown — verify amplifier physically\nsync=Unknown\npiezo=Unknown\nwavegen=Unknown\nwavegen.function=Unknown\nwavegen.amplitude=Unknown\nwavegen.offset=Unknown\nwavegen.frequency=Unknown\nwavegen.load=Unknown\nenvelope.amplitude_min=Unknown\nenvelope.amplitude_max=Unknown\nenvelope.offset_max=Unknown\nenvelope.frequency_min=Unknown\nenvelope.frequency_max=Unknown\nenvelope.load=Unknown\nenvelope.shaker_amplitude=Unknown\nenvelope.shaker_offset=Unknown\nenvelope.shaker_frequency=Unknown\nenvelope.guard=Nominal guard 0.36 Vpp / 0.18 V offset / 0.5 Hz\nscope=Unknown\nscope.channel=Unknown\nscope.scale=Unknown\nscope.timebase=Unknown\nscope.coupling=Unknown\nneedle.calibration=Unknown\nneedle.zero_voltage=Unknown\nneedle.volts_per_mm=Unknown\nneedle.soft_limits=Unknown\nneedle.half_travel=Unknown\ndisplay.restore=Unknown",
     )
-    assert !st.bench_outline().contains("Wavegen output: OFF")
-    assert !st.bench_outline().contains("sync=OFF")
+    assert !st.bench_outline().contains("Shaker output off")
+    assert !st.bench_outline().contains("sync=Off")
     assert !st.bench_outline().contains("wavegen.load=50")
     assert !st.bench_outline().contains("needle.zero_voltage=0")
 
@@ -195,24 +195,24 @@ test "bench outline snapshot keeps unknown values off zero and off" {
     state.bench.needle_half_travel_mm = LimitValue.Known(2.0)
     state.bench.display_restore = DisplayRestoreState.Restorable
     let outline = state.bench_outline()
-    assert outline.contains("wavegen=Unavailable — Wavegen is unavailable")
+    assert outline.contains("wavegen=Unavailable — Waveform generator is unavailable")
     assert outline.contains("wavegen.function=Square")
     assert outline.contains("wavegen.amplitude=0.36 Vpp")
     assert outline.contains("wavegen.offset=0.18 V")
     assert outline.contains("wavegen.frequency=0.5 Hz")
     assert outline.contains("wavegen.load=50 Ω")
-    assert outline.contains("sync=ON")
+    assert outline.contains("sync=On")
     assert outline.contains("envelope.amplitude_max=10.0 Vpp")
     assert outline.contains("envelope.load=50.0 Ω")
     assert outline.contains("scope.scale=0.2 V/div")
     assert outline.contains("scope.coupling=DC")
-    assert outline.contains("needle.calibration=Supplied")
+    assert outline.contains("needle.calibration=Available")
     assert outline.contains("needle.zero_voltage=2.5 V")
     assert outline.contains("needle.volts_per_mm=1.25 V/mm")
     assert outline.contains("needle.soft_limits=-1.5 mm to 1.5 mm")
     assert outline.contains("needle.half_travel=2.0 mm")
     assert outline.contains("display.restore=Restorable")
-    assert outline.contains("output=Wavegen output: Unknown — link unavailable; verify amplifier physically")
+    assert outline.contains("output=Shaker output unknown — verify amplifier physically")
 }
 
 test "setup local form state changes without commands or notices" {
@@ -253,7 +253,7 @@ test "setup actions route typed commands and fail closed without capabilities" {
     assert notice.rejection == SetupBenchRejection.Unavailable(RailReason.SupervisorUnknown)
     assert notice.kind() is SetupBenchNoticeKind.ActionableError
     assert notice.title().contains("unavailable")
-    assert notice.remedy().contains("Wait for the supervisor")
+    assert notice.remedy().contains("Wait for the device to connect")
     assert !notice.remedy().contains("BridgeRequired")
 
     assert st.on(SetupBenchMsg.OpenRecordingContext) == SetupBenchEffect.Command(SetupBenchCommand.OpenRecordingContext)
@@ -339,8 +339,8 @@ test "bench hardware actions fail closed with actionable typed reasons" {
     assert notice.operation is SetupBenchOperation.DisarmShaker
     assert notice.rejection == SetupBenchRejection.Unavailable(RailReason.SupervisorUnknown)
     assert notice.remedy().contains("power amplifier")
-    assert notice.remedy().contains("front-panel output")
-    assert notice.remedy().contains("OUTPut OFF")
+    assert notice.remedy().contains("waveform generator output")
+    assert notice.remedy().contains("Disarm shaker")
     assert !notice.remedy().contains("BridgeRequired")
 
     st.bench.control = DeviceCheck.Ready
@@ -609,15 +609,15 @@ test "rendered panes expose accessible focusable controls and non-layout notices
     let check_id = setup_content.child("setup-sources").child("setup-check-camera")
     assert w.rect_of(check_id) is Option.Some(_)
     let check_speech = w.a11y.speak(check_id)
-    assert check_speech.contains("Check Camera, button")
-    assert check_speech.contains("Supervisor control is unknown")
+    assert check_speech.contains("Check camera, button")
+    assert check_speech.contains("Wait for the device to connect")
     assert check_speech.contains("dimmed")
     let remove_id = setup_content.child("setup-content-absent")
     assert w.rect_of(remove_id) is Option.None
     let toggle_id = setup_content.child("setup-startup-section").child("setup-toggle-auto-connect-camera")
     assert w.rect_of(toggle_id) is Option.Some(_)
     let toggle_speech = w.a11y.speak(toggle_id)
-    assert toggle_speech.contains("Auto-connect EVK4 on launch: Unknown, switch")
+    assert toggle_speech.contains("Auto-connect camera on launch: Not set, switch")
     assert !toggle_speech.contains("checked")
     w.input_with(mut st, ui.Input.Focus { id: toggle_id }, draw_setup_harness, harness_on)
     let _ = w.step_with(st, mut sh, text, draw_setup_harness)
@@ -627,11 +627,11 @@ test "rendered panes expose accessible focusable controls and non-layout notices
     assert st.notice is Option.None
     let _ = w.step_with(st, mut sh, text, draw_setup_harness)
     let toggled_speech = w.a11y.speak(toggle_id)
-    assert toggled_speech.contains("Auto-connect EVK4 on launch: On, switch, checked")
+    assert toggled_speech.contains("Auto-connect camera on launch: On, switch, checked")
     let dest_id = setup_content.child("setup-destination-section").child("setup-destination-actions").child("setup-open-destination")
     let dest_speech = w.a11y.speak(dest_id)
-    assert dest_speech.contains("Open Destination Folder, button")
-    assert dest_speech.contains("Destination folder is not configured")
+    assert dest_speech.contains("Open destination folder, button")
+    assert dest_speech.contains("Destination folder is not set")
     assert dest_speech.contains("dimmed")
 
     let bench_state = SetupBenchState {}
@@ -648,11 +648,11 @@ test "rendered panes expose accessible focusable controls and non-layout notices
     assert pane_before is Option.Some(_)
     assert disarm_before is Option.Some(_)
     let output_speech = bw.a11y.speak(output_id)
-    assert output_speech.contains("Wavegen output: Unknown")
+    assert output_speech.contains("Shaker output unknown")
     assert output_speech.contains("verify amplifier physically")
-    assert !output_speech.contains("Wavegen output: OFF")
+    assert !output_speech.contains("Shaker output off")
     let disarm_speech = bw.a11y.speak(disarm_id)
-    assert disarm_speech == "Disarm Shaker (OUTPut OFF), button"
+    assert disarm_speech == "Disarm shaker, button"
     let disarm_node = match bw.a11y.node(disarm_id) {
         Option.Some(value) => value
         Option.None => { assert false; return }
@@ -660,8 +660,8 @@ test "rendered panes expose accessible focusable controls and non-layout notices
     assert (disarm_node.flags & ui.DISABLED) == 0u8
     let reconnect_id = bench_pane.child("bench-content").child("bench-piezo-section").child("bench-piezo-reconnect")
     let reconnect_speech = bw.a11y.speak(reconnect_id)
-    assert reconnect_speech.contains("Reconnect Piezo, button")
-    assert reconnect_speech.contains("Supervisor control is unknown")
+    assert reconnect_speech.contains("Reconnect piezo, button")
+    assert reconnect_speech.contains("Wait for the device to connect")
     assert reconnect_speech.contains("dimmed")
 
     bw.input_with(mut bench_state, ui.Input.Focus { id: disarm_id }, draw_bench_harness, harness_on)
@@ -675,9 +675,9 @@ test "rendered panes expose accessible focusable controls and non-layout notices
     assert bw.rect_of(bench_pane) == pane_before
     assert bw.rect_of(disarm_id) == disarm_before
     let notice_title = notice_card.child("setup-bench-notice-title")
-    assert bw.a11y.speak(notice_title).contains("Disarm Shaker unavailable")
+    assert bw.a11y.speak(notice_title).contains("Disarm shaker unavailable")
     let notice_remedy = notice_card.child("setup-bench-notice-remedy")
-    assert bw.a11y.speak(notice_remedy).contains("front-panel output")
+    assert bw.a11y.speak(notice_remedy).contains("waveform generator output")
     let notice = match bench_state.notice {
         Option.Some(value) => value
         Option.None => { assert false; return }
@@ -741,11 +741,11 @@ test "render does not mutate hardware snapshots or create notices" {
     assert st.bench == bench_before
     assert st.bench.wavegen_output is ShakerOutput.ConfirmedOff
     assert st.notice is Option.None
-    assert st.bench.wavegen_output.caption() == "Wavegen output: OFF — readback confirmed"
+    assert st.bench.wavegen_output.caption() == "Shaker output off"
     assert ShakerOutput.Unknown.caption().contains("verify amplifier physically")
     assert !ShakerOutput.Unknown.caption().contains(": OFF")
-    assert ShakerOutput.ConfirmedOn.caption().contains("SHAKER LIVE · OUTPut ON")
-    assert ShakerOutput.DisarmPending.caption().contains("Disarm pending")
+    assert ShakerOutput.ConfirmedOn.caption().contains("Shaker output on")
+    assert ShakerOutput.DisarmPending.caption().contains("Shaker output turning off")
     assert ShakerOutput.Faulted.caption().contains("verify amplifier physically")
     assert ShakerOutput.from_wavegen_output(prophesee_capture.safety.WavegenOutputState.Unknown) is ShakerOutput.Unknown
     assert ShakerOutput.from_wavegen_output(prophesee_capture.safety.WavegenOutputState.ConfirmedOn) is ShakerOutput.ConfirmedOn

@@ -275,7 +275,7 @@ test "camera controls fail closed with disabled targets and truthful unknown rea
     assert (apply_sem.flags & ui.DISABLED) != 0u8
     assert apply_sem.value_len > 0u32
     let spoken = w.a11y.speak(apply)
-    assert spoken.contains("native supervisor adapter is not wired")
+    assert spoken.contains("Device is not ready")
     assert w.a11y.node(surface.child("device-controls-scroll").child("device-live").child("device-camera-state").child("value")) is .Some(_)
     let camera_value = surface.child("device-controls-scroll").child("device-live").child("device-camera-state").child("value")
     let .Some(camera_sem) = w.a11y.node(camera_value) else { assert false; return }
@@ -407,9 +407,9 @@ test "provenance derives typed summary from MCAP scan and rejects stale data tru
         InteractiveProvenanceStatus.Unavailable { reason } => assert reason is .NoRecordingSelected,
         _ => assert false,
     }
-    assert initial.provenance.summary.declared_events.label("events") == "Unknown"
-    assert initial.provenance.summary.geometry.label() == "Unknown"
-    assert interactive_state_summary(initial) == "settings=Clean context=Clean provenance=Unavailable replay=Unloaded"
+    assert initial.provenance.summary.declared_events.label("events") == "Not recorded"
+    assert initial.provenance.summary.geometry.label() == "Not recorded"
+    assert interactive_state_summary(initial) == "settings=Up to date context=Saved provenance=Unavailable replay=Not loaded"
 
     let chunks: Vec<McapChunk> = Vec.with_capacity<McapChunk>(1u64)
     chunks.push(McapChunk {
@@ -470,7 +470,7 @@ test "provenance derives typed summary from MCAP scan and rejects stale data tru
     assert s.provenance.status is .Loaded
     assert s.provenance.summary.declared_events.label("events") == "42 events"
     assert s.provenance.summary.declared_triggers.label("triggers") == "3 triggers"
-    assert interactive_recording_notes_label(s.provenance.summary.context.notes) == "Unknown"
+    assert interactive_recording_notes_label(s.provenance.summary.context.notes) == "Not set"
     assert s.provenance.summary.path == "trial.mcap"
 
     match s.apply(InteractiveMsg.Provenance(InteractiveProvenanceMsg.Rejected { reason: InteractiveProvenanceReason.InvalidMcap })) {
@@ -481,7 +481,7 @@ test "provenance derives typed summary from MCAP scan and rejects stale data tru
         InteractiveProvenanceStatus.Rejected { reason } => assert reason is .InvalidMcap,
         _ => assert false,
     }
-    assert s.provenance.summary.declared_events.label("events") == "Unknown"
+    assert s.provenance.summary.declared_events.label("events") == "Not recorded"
     assert s.provenance.summary.path == ""
 
     match s.apply(InteractiveMsg.Provenance(InteractiveProvenanceMsg.Clear)) {
@@ -694,16 +694,14 @@ test "context provenance about and pane geometry render truthful unknown metadat
     let .Some(intent_sem) = w.a11y.node(intent_heading) else { assert false; return }
     assert intent_sem.role is ui.engine.Role.Heading
     let intent_value = context_surface.child("recording-context-scroll").child("context-declarations").child("context-intent").child("value")
-    assert w.a11y.speak(intent_value).contains("Unknown")
+    assert w.a11y.speak(intent_value).contains("Not set")
 
     let w2 = ui.Scene.open<InteractiveMsg>(1024u64, 1100.0, 800.0)
     let sh2 = ui.FakeShell {}
     let _ = w2.step_with(app, mut sh2, text, parity_provenance_draw)
-    assert w2.rect_of(ui.key("provenance-surface").child("provenance-scroll").child("provenance-file")) is .Some(_)
-    let path = ui.key("provenance-surface").child("provenance-scroll").child("provenance-file").child("provenance-path").child("value")
-    let .Some(path_sem) = w2.a11y.node(path) else { assert false; return }
-    assert path_sem.label_len > 0u32
-    assert w2.a11y.speak(path).contains("Unknown")
+    assert w2.rect_of(ui.key("provenance-surface").child("provenance-scroll").child("provenance-empty")) is .Some(_)
+    let empty_detail = ui.key("provenance-surface").child("provenance-scroll").child("provenance-empty").child("provenance-empty-detail")
+    assert w2.a11y.speak(empty_detail).contains("Open a recording in Replay")
 
     let w3 = ui.Scene.open<InteractiveMsg>(1024u64, 900.0, 700.0)
     let sh3 = ui.FakeShell {}
@@ -749,20 +747,20 @@ test "context provenance about and pane geometry render truthful unknown metadat
     assert context_section.w > 0.0f32
 
     let wavegen_unknown = interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.Unknown)
-    assert wavegen_unknown.contains("Unknown")
+    assert wavegen_unknown.contains("unknown")
     assert wavegen_unknown.contains("verify amplifier physically")
     assert !wavegen_unknown.contains("OFF")
     let wavegen_on = interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.ConfirmedOn)
-    assert wavegen_on.contains("ON")
+    assert wavegen_on.contains("on")
     assert wavegen_on.contains("energized")
-    assert interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.ConfirmedOff) == "Wavegen output: OFF"
+    assert interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.ConfirmedOff) == "Shaker output off"
     let wavegen_pending = interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.DisarmPending { generation: 2u64, trigger: prophesee_capture.safety.DisarmTrigger.RecordingStop })
-    assert wavegen_pending.contains("Disarm pending")
-    assert !wavegen_pending.contains("Wavegen output: OFF")
+    assert wavegen_pending.contains("turning off")
+    assert !wavegen_pending.contains("Shaker output off")
     let wavegen_fault = interactive_wavegen_output_caption(prophesee_capture.safety.WavegenOutputState.Faulted { cause: prophesee_capture.safety.DisarmFault.LinkUnavailable })
-    assert wavegen_fault.contains("Fault")
+    assert wavegen_fault.contains("fault")
     assert wavegen_fault.contains("verify amplifier physically")
-    std.test.expect(interactive_state_summary(app), "settings=Clean context=Clean provenance=Unavailable replay=Unloaded")
+    std.test.expect(interactive_state_summary(app), "settings=Up to date context=Saved provenance=Unavailable replay=Not loaded")
 }
 
 test "pane inactive hardware and replay controls never fabricate values" {
@@ -790,5 +788,5 @@ test "pane inactive hardware and replay controls never fabricate values" {
         _ => assert false,
     }
     assert state.settings.status is .Clean
-    assert interactive_recording_notes_label(state.recording_context.draft.notes) == "Unknown"
+    assert interactive_recording_notes_label(state.recording_context.draft.notes) == "Not set"
 }

@@ -166,20 +166,20 @@ pub enum WavegenOutputState {
 pub fn WavegenOutputState.label(state: WavegenOutputState) -> str {
     match state {
         WavegenOutputState.Unknown => "Unknown"
-        WavegenOutputState.ConfirmedOff => "OFF"
-        WavegenOutputState.ConfirmedOn => "ON"
-        WavegenOutputState.DisarmPending { .. } => "Disarm pending"
+        WavegenOutputState.ConfirmedOff => "Off"
+        WavegenOutputState.ConfirmedOn => "On"
+        WavegenOutputState.DisarmPending { .. } => "Turning off"
         WavegenOutputState.Faulted { .. } => "Fault"
     }
 }
 
 pub fn WavegenOutputState.amplifier_caption(state: WavegenOutputState) -> str {
     match state {
-        WavegenOutputState.Unknown => "Wavegen output: Unknown (link unavailable - verify amplifier physically)"
-        WavegenOutputState.ConfirmedOff => "Wavegen output: OFF"
-        WavegenOutputState.ConfirmedOn => "Wavegen output: ON"
-        WavegenOutputState.DisarmPending { .. } => "Wavegen output: Disarm pending"
-        WavegenOutputState.Faulted { .. } => "Wavegen output: Fault (verify amplifier physically)"
+        WavegenOutputState.Unknown => "Shaker output unknown — verify the amplifier physically"
+        WavegenOutputState.ConfirmedOff => "Shaker output off"
+        WavegenOutputState.ConfirmedOn => "Shaker output on — shaker energized"
+        WavegenOutputState.DisarmPending { .. } => "Shaker output turning off — verify the amplifier physically"
+        WavegenOutputState.Faulted { .. } => "Shaker output fault — verify the amplifier physically"
     }
 }
 

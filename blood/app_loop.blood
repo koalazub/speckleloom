@@ -600,3 +600,169 @@ pub fn drive_window<S, Msg: std.Clone + std.Storable>(
     if shutdown.should_close() { let _ = shutdown.finish_close() }
     0u8
 }
+
+priv fn settle_capture(mut state: prophesee_capture.AppState, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let service_changed = prophesee_capture.apply_app_service_requests(mut state)
+    let upload_changed = prophesee_capture.upload_pending_replay_frame(mut state, mut sh)
+    service_changed || upload_changed
+}
+
+priv fn capture_draw(s: prophesee_capture.AppState, mut v: ui.View<prophesee_capture.Msg>) {
+    prophesee_capture.draw(s, mut v)
+}
+
+priv fn capture_on(
+    mut s: prophesee_capture.AppState,
+    move msg: prophesee_capture.Msg,
+    move cmds: ui.Cmds<prophesee_capture.Msg>,
+) -> ui.Cmds<prophesee_capture.Msg> {
+    prophesee_capture.on(mut s, move msg, move cmds)
+}
+
+pub fn drive_capture_window(
+    mut sh: ui.Window,
+    mut w: ui.Scene<prophesee_capture.Msg>,
+    mut state: prophesee_capture.AppState,
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let empty_event = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_event)
+    let text = ui.OutlineText {}
+    let shutdown = ShutdownState.new()
+    let need_step = true
+    let last_present_active = false
+    let last_event_ns = 0u64
+    let keep_running = true
+    while keep_running {
+        if !sh.is_open() { break }
+        let now = current_now(last_event_ns)
+        if shutdown.tick(now) {
+            w.invalidate()
+            need_step = true
+        }
+        if shutdown.should_close() {
+            let _ = shutdown.finish_close()
+            break
+        }
+        if settle_capture(mut state, mut sh) {
+            w.invalidate()
+            need_step = true
+        }
+        if need_step {
+            let kind = w.step_host_with(state, mut sh, capture_draw)
+            let active = w.wants_frame_now()
+            if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || (last_present_active && !active) {
+                let _ = sh.present(mut w, kind, active)
+                last_present_active = active
+            }
+            need_step = false
+        }
+        let progressed = false
+        loop {
+            let progress = match shutdown.requested_progress() {
+                .Some(p) => p
+                .None => break
+            }
+            let outcome = prophesee_capture.cleanup_shutdown(mut state, progress.stage)
+            let changed = shutdown.apply_outcome(outcome, current_now(last_event_ns))
+            if changed { progressed = true }
+            match outcome {
+                ShutdownStageOutcome.Confirmed => {
+                    if shutdown.should_close() { break }
+                }
+                ShutdownStageOutcome.Pending { .. } => break
+                ShutdownStageOutcome.Failed { .. } => break
+            }
+        }
+        if progressed {
+            w.invalidate()
+            need_step = true
+        }
+        if shutdown.should_close() {
+            let _ = shutdown.finish_close()
+            break
+        }
+        if need_step { continue }
+        let wakeup = loop_wakeup(w, shutdown)
+        let now_wait = current_now(last_event_ns)
+        let wait_ms = poll_wait_ms(wakeup, shutdown.deadline_ns(), last_present_active, now_wait)
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        let n = sh.poll_window(wait_ms, mut into, mut w, text, false)
+        if n == 0u64 {
+            let now_wake = current_now(last_event_ns)
+            if shutdown.tick(now_wake) {
+                w.invalidate()
+                need_step = true
+            }
+            if w.next_deadline_ns() is .Some(due_ns) {
+                if due_ns <= now_wake {
+                    w.input_with(mut state, ui.Input.Tick { now_ns: now_wake }, capture_draw, capture_on)
+                    need_step = true
+                }
+            }
+            continue
+        }
+        let batch_changed = false
+        for i in 0..n {
+            let ev = into[i]
+            if ev.t_ns > last_event_ns { last_event_ns = ev.t_ns }
+            let ev_now = current_now(last_event_ns)
+            if shutdown.tick(ev_now) {
+                w.invalidate()
+                batch_changed = true
+            }
+            if shutdown.should_close() { break }
+            if ev.kind == ui.engine.EV_MENU {
+                match prophesee_capture.menu_action_message(ev.a) {
+                    .Some(msg) => {
+                        ui.dispatch_with(mut w, mut state, msg, capture_draw, capture_on)
+                        batch_changed = true
+                    }
+                    .None => {}
+                }
+                continue
+            }
+            match classify_host_event(ev) {
+                HostEventAction.Quit { trigger } => {
+                    let msg = match trigger {
+                        ShutdownTrigger.AppQuit => prophesee_capture.Msg.RequestQuit
+                        ShutdownTrigger.WindowClose => prophesee_capture.Msg.RequestClose
+                    }
+                    if shutdown.request(trigger, ev_now) {
+                        ui.dispatch_with(mut w, mut state, msg, capture_draw, capture_on)
+                        batch_changed = true
+                    }
+                }
+                HostEventAction.Reopen { visible } => {
+                    if !visible { sh.set_visible(true) }
+                    w.invalidate()
+                    batch_changed = true
+                }
+                HostEventAction.Resize { .. } | HostEventAction.Route => {
+                    let alive = sh.route_event_with(ev, mut w, mut state, capture_draw, capture_on)
+                    batch_changed = true
+                    if !alive {
+                        let _ = shutdown.request(ShutdownTrigger.AppQuit, ev_now)
+                    }
+                }
+            }
+        }
+        if batch_changed { need_step = true }
+        if shutdown.should_close() { break }
+    }
+    if shutdown.should_close() { let _ = shutdown.finish_close() }
+    0u8
+}
+
+pub fn run_capture_app(
+    title: str,
+    width: f32,
+    height: f32,
+    move state: prophesee_capture.AppState,
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let sh = ui.Window.open(width, height, title, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    let w = ui.Scene.new<prophesee_capture.Msg>(width, height)
+    drive_capture_window(mut sh, mut w, mut state)
+}

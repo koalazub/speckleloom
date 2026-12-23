@@ -228,16 +228,16 @@ pub enum PreviewSourceKind { Camera, Synthetic, Replay }
 pub fn PreviewSourceKind.label(source: PreviewSourceKind) -> str {
     match source {
         PreviewSourceKind.Camera => "Camera"
-        PreviewSourceKind.Synthetic => "Synthetic"
+        PreviewSourceKind.Synthetic => "Test source"
         PreviewSourceKind.Replay => "Replay"
     }
 }
 
 pub fn preview_badge_label(source: PreviewSourceKind, has_frame: bool) -> str {
-    if !has_frame { return "No preview frame yet" }
+    if !has_frame { return "No preview yet" }
     match source {
         PreviewSourceKind.Camera => "Live"
-        PreviewSourceKind.Synthetic => "Synthetic"
+        PreviewSourceKind.Synthetic => "Test source"
         PreviewSourceKind.Replay => "Replay"
     }
 }
@@ -339,6 +339,25 @@ pub fn sources_contain_stale_ui_copy(source: str) -> bool {
         || source.contains("wgpu")
         || source.contains("naga")
         || source.contains("accesskit")
+}
+
+pub fn operator_copy_contains_stale_terms(text: str) -> bool {
+    let lower = std.text.lower(text)
+    sources_contain_stale_ui_copy(text)
+        || lower.contains("pure blood")
+        || lower.contains("supervisor")
+        || lower.contains("not wired")
+        || lower.contains("synthetic")
+        || lower.contains("wavegen")
+        || lower.contains("confirmed by readback")
+        || lower.contains("awaiting readback")
+        || text.contains("OUTPut")
+        || text.contains("OUTput")
+        || lower.contains("truth scope")
+        || lower.contains("truthful")
+        || lower.contains("unavailable:")
+        || lower.contains("unavailable while")
+        || lower.contains("blocked:")
 }
 
 pub fn source_has_numeric_after(source: str, needle: str) -> bool {

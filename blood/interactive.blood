@@ -26,7 +26,7 @@ pub enum InteractiveAdapter {
 
 pub fn InteractiveAdapter.label(adapter: InteractiveAdapter) -> str {
     match adapter {
-        InteractiveAdapter.Unwired => "Unwired"
+        InteractiveAdapter.Unwired => "Not connected"
         InteractiveAdapter.Ready => "Ready"
     }
 }
@@ -226,7 +226,7 @@ pub fn interactive_header_pane<Msg>(
     key: str,
     title: str,
     detail: str,
-    supervisor_state: HardwareState,
+    _supervisor_state: HardwareState,
     theme: ui.Theme,
     rem: f32,
     body: |mut ui.View<Msg>| -> (),
@@ -234,8 +234,9 @@ pub fn interactive_header_pane<Msg>(
     let style = interactive_pane_style(mut v, theme, rem)
     v.col(key, ui.Box { w: .Fill, h: .Hug, style, gap: rem * SECTION_GAP_REM }, |mut v| {
         interactive_heading(mut v, "title", title, theme, rem)
-        v.text("scope", detail, interactive_body_style(mut v, theme, rem))
-        v.text("supervisor", "Native supervisor: ${supervisor_state.label()}", interactive_body_style(mut v, theme, rem))
+        if detail.len() > 0u64 {
+            v.text("scope", detail, interactive_body_style(mut v, theme, rem))
+        }
         body(mut v)
     })
 }
@@ -403,7 +404,7 @@ pub fn interactive_disabled_button<Msg>(
         border: .Some(interactive_border_color(theme))
         radius: rem * CONTROL_RADIUS_REM
         pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * INTERACTIVE_CONTROL_PAD_Y_REM)
-        opacity: INTERACTIVE_DISABLED_OPACITY
+        color: .Some(theme.muted)
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: rem * INTERACTIVE_CONTROL_HEIGHT_REM }, style, align: .Center }, |mut v| {
         v.describe(ui.DISABLED, reason)
@@ -484,27 +485,27 @@ pub enum InteractiveHardwareReason {
 
 pub fn InteractiveHardwareReason.label(reason: InteractiveHardwareReason) -> str {
     match reason {
-        InteractiveHardwareReason.SupervisorUnavailable => "SupervisorUnavailable"
-        InteractiveHardwareReason.CameraUnknown => "CameraUnknown"
-        InteractiveHardwareReason.WriteLocked => "WriteLocked"
-        InteractiveHardwareReason.PresetUnavailable => "PresetUnavailable"
-        InteractiveHardwareReason.HotPixelCalibrationUnavailable => "HotPixelCalibrationUnavailable"
-        InteractiveHardwareReason.DisplayRestoreUnavailable => "DisplayRestoreUnavailable"
-        InteractiveHardwareReason.DiagnosticsUnavailable => "DiagnosticsUnavailable"
-        InteractiveHardwareReason.CalibrationUnavailable => "CalibrationUnavailable"
+        InteractiveHardwareReason.SupervisorUnavailable => "Device not ready"
+        InteractiveHardwareReason.CameraUnknown => "Camera not ready"
+        InteractiveHardwareReason.WriteLocked => "Sensor writes locked"
+        InteractiveHardwareReason.PresetUnavailable => "Presets unavailable"
+        InteractiveHardwareReason.HotPixelCalibrationUnavailable => "Hot-pixel calibration unavailable"
+        InteractiveHardwareReason.DisplayRestoreUnavailable => "Display restore unavailable"
+        InteractiveHardwareReason.DiagnosticsUnavailable => "Diagnostics unavailable"
+        InteractiveHardwareReason.CalibrationUnavailable => "Calibration unavailable"
     }
 }
 
 pub fn InteractiveHardwareReason.message(reason: InteractiveHardwareReason) -> str {
     match reason {
-        InteractiveHardwareReason.SupervisorUnavailable => "Blocked: native supervisor adapter is not wired; no hardware command was issued."
-        InteractiveHardwareReason.CameraUnknown => "Blocked: camera state is Unknown; reconnect or verify EVK4 before writing."
-        InteractiveHardwareReason.WriteLocked => "Blocked: sensor writes are locked until the supervisor confirms device state."
-        InteractiveHardwareReason.PresetUnavailable => "Blocked: camera preset path is unavailable."
-        InteractiveHardwareReason.HotPixelCalibrationUnavailable => "Blocked: hot-pixel calibration requires an idle, ready camera."
-        InteractiveHardwareReason.DisplayRestoreUnavailable => "Blocked: bench display restoration requires the supervisor adapter."
-        InteractiveHardwareReason.DiagnosticsUnavailable => "Blocked: hardware diagnostics are unavailable."
-        InteractiveHardwareReason.CalibrationUnavailable => "Blocked: needle calibration requires the bench adapter and oscilloscope."
+        InteractiveHardwareReason.SupervisorUnavailable => "Device is not ready; no command was sent."
+        InteractiveHardwareReason.CameraUnknown => "Camera is not ready; reconnect and retry."
+        InteractiveHardwareReason.WriteLocked => "Sensor writes are locked until the camera is ready."
+        InteractiveHardwareReason.PresetUnavailable => "Camera presets are unavailable."
+        InteractiveHardwareReason.HotPixelCalibrationUnavailable => "Connect an idle, ready camera first."
+        InteractiveHardwareReason.DisplayRestoreUnavailable => "Bench display restore is unavailable."
+        InteractiveHardwareReason.DiagnosticsUnavailable => "Hardware diagnostics are unavailable."
+        InteractiveHardwareReason.CalibrationUnavailable => "Connect the oscilloscope to calibrate the needle."
     }
 }
 
@@ -552,14 +553,14 @@ pub fn InteractiveHardwareAction.label(state: InteractiveHardwareAction) -> str 
         InteractiveHardwareAction.Idle => "Idle"
         InteractiveHardwareAction.Requested { request } => "Requested: ${request.label()}"
         InteractiveHardwareAction.Confirmed { request } => "Confirmed: ${request.label()}"
-        InteractiveHardwareAction.Blocked { reason } => "Blocked: ${reason.label()}"
+        InteractiveHardwareAction.Blocked { reason } => "Not available: ${reason.label()}"
     }
 }
 
 pub fn InteractiveHardwareAction.message(state: InteractiveHardwareAction) -> str {
     match state {
-        InteractiveHardwareAction.Idle => "No hardware request pending."
-        InteractiveHardwareAction.Requested { request } => "Requested: ${request.label()} — awaiting supervisor confirmation."
+        InteractiveHardwareAction.Idle => "No hardware action pending."
+        InteractiveHardwareAction.Requested { request } => "Requested: ${request.label()} — waiting for confirmation."
         InteractiveHardwareAction.Confirmed { request } => "Confirmed: ${request.label()}."
         InteractiveHardwareAction.Blocked { reason } => reason.message()
     }
@@ -652,7 +653,7 @@ pub fn InteractiveStartupSource.label(value: InteractiveStartupSource) -> str {
     match value {
         InteractiveStartupSource.Unknown => "Unknown"
         InteractiveStartupSource.Camera => "Camera"
-        InteractiveStartupSource.Synthetic => "Synthetic"
+        InteractiveStartupSource.Synthetic => "Test source"
         InteractiveStartupSource.Replay => "Replay"
     }
 }
@@ -864,29 +865,29 @@ pub enum InteractiveSettingsReason {
 
 pub fn InteractiveSettingsReason.label(reason: InteractiveSettingsReason) -> str {
     match reason {
-        InteractiveSettingsReason.StoreUnavailable => "StoreUnavailable"
-        InteractiveSettingsReason.StoreNotWired => "StoreNotWired"
-        InteractiveSettingsReason.NotDirty => "NotDirty"
+        InteractiveSettingsReason.StoreUnavailable => "Settings unavailable"
+        InteractiveSettingsReason.StoreNotWired => "Saving unavailable"
+        InteractiveSettingsReason.NotDirty => "No changes"
         InteractiveSettingsReason.Applying => "Applying"
-        InteractiveSettingsReason.ValidationFailed => "ValidationFailed"
-        InteractiveSettingsReason.PersistenceFailed => "PersistenceFailed"
-        InteractiveSettingsReason.DestinationUnknown => "DestinationUnknown"
-        InteractiveSettingsReason.ValueUnknown => "ValueUnknown"
-        InteractiveSettingsReason.ShortcutUnavailable => "ShortcutUnavailable"
+        InteractiveSettingsReason.ValidationFailed => "Invalid value"
+        InteractiveSettingsReason.PersistenceFailed => "Save failed"
+        InteractiveSettingsReason.DestinationUnknown => "Destination not set"
+        InteractiveSettingsReason.ValueUnknown => "Value unknown"
+        InteractiveSettingsReason.ShortcutUnavailable => "Shortcuts unavailable"
     }
 }
 
 pub fn InteractiveSettingsReason.message(reason: InteractiveSettingsReason) -> str {
     match reason {
-        InteractiveSettingsReason.StoreUnavailable => "settings store is unavailable."
-        InteractiveSettingsReason.StoreNotWired => "settings store adapter is not wired."
-        InteractiveSettingsReason.NotDirty => "no unsaved setting changes to apply."
-        InteractiveSettingsReason.Applying => "a settings change is already awaiting confirmation."
-        InteractiveSettingsReason.ValidationFailed => "the edited value is invalid."
-        InteractiveSettingsReason.PersistenceFailed => "the settings store rejected the change."
-        InteractiveSettingsReason.DestinationUnknown => "destination folder is Unknown."
-        InteractiveSettingsReason.ValueUnknown => "the current value is Unknown."
-        InteractiveSettingsReason.ShortcutUnavailable => "playback shortcut profile is unavailable."
+        InteractiveSettingsReason.StoreUnavailable => "Settings are unavailable."
+        InteractiveSettingsReason.StoreNotWired => "Saving settings is unavailable."
+        InteractiveSettingsReason.NotDirty => "No changes to apply."
+        InteractiveSettingsReason.Applying => "A settings change is still being applied."
+        InteractiveSettingsReason.ValidationFailed => "Fix the invalid value."
+        InteractiveSettingsReason.PersistenceFailed => "Settings could not be saved."
+        InteractiveSettingsReason.DestinationUnknown => "Destination folder is not set."
+        InteractiveSettingsReason.ValueUnknown => "The current value is unknown."
+        InteractiveSettingsReason.ShortcutUnavailable => "Playback shortcuts are unavailable."
     }
 }
 
@@ -902,20 +903,20 @@ pub enum InteractiveSettingsStatus {
 pub fn InteractiveSettingsStatus.label(status: InteractiveSettingsStatus) -> str {
     match status {
         InteractiveSettingsStatus.Unavailable { .. } => "Unavailable"
-        InteractiveSettingsStatus.Clean => "Clean"
-        InteractiveSettingsStatus.Dirty => "Dirty"
-        InteractiveSettingsStatus.Applying { scope } => "Applying ${scope.label()}"
+        InteractiveSettingsStatus.Clean => "Up to date"
+        InteractiveSettingsStatus.Dirty => "Unsaved changes"
+        InteractiveSettingsStatus.Applying { scope } => "Applying ${scope.label()}…"
         InteractiveSettingsStatus.Failed { .. } => "Failed"
     }
 }
 
 pub fn InteractiveSettingsStatus.message(status: InteractiveSettingsStatus) -> str {
     match status {
-        InteractiveSettingsStatus.Unavailable { reason } => "Unavailable: ${reason.message()}"
-        InteractiveSettingsStatus.Clean => "Clean: no unsaved changes."
-        InteractiveSettingsStatus.Dirty => "Unsaved changes: apply to persist the draft."
-        InteractiveSettingsStatus.Applying { scope } => "Applying ${scope.label()}: awaiting settings store confirmation."
-        InteractiveSettingsStatus.Failed { reason } => "Blocked: ${reason.message()}"
+        InteractiveSettingsStatus.Unavailable { reason } => reason.message()
+        InteractiveSettingsStatus.Clean => "No unsaved changes."
+        InteractiveSettingsStatus.Dirty => "Apply to save your changes."
+        InteractiveSettingsStatus.Applying { scope } => "Applying ${scope.label()}…"
+        InteractiveSettingsStatus.Failed { reason } => "Failed: ${reason.message()}"
     }
 }
 
@@ -1249,15 +1250,15 @@ pub enum InteractiveContextReason {
 
 pub fn InteractiveContextReason.label(reason: InteractiveContextReason) -> str {
     match reason {
-        InteractiveContextReason.IntentUnknown => "IntentUnknown"
-        InteractiveContextReason.ApplyPending => "ApplyPending"
+        InteractiveContextReason.IntentUnknown => "Intent not set"
+        InteractiveContextReason.ApplyPending => "Applying"
     }
 }
 
 pub fn InteractiveContextReason.message(reason: InteractiveContextReason) -> str {
     match reason {
-        InteractiveContextReason.IntentUnknown => "Choose a recording intent before applying context."
-        InteractiveContextReason.ApplyPending => "Blocked: context apply is awaiting supervisor confirmation."
+        InteractiveContextReason.IntentUnknown => "Choose a recording intent first."
+        InteractiveContextReason.ApplyPending => "Applying the current context."
     }
 }
 
@@ -1272,21 +1273,21 @@ pub enum InteractiveContextStatus {
 
 pub fn InteractiveContextStatus.label(status: InteractiveContextStatus) -> str {
     match status {
-        InteractiveContextStatus.Clean => "Clean"
-        InteractiveContextStatus.Dirty => "Dirty"
-        InteractiveContextStatus.Applying => "Applying"
-        InteractiveContextStatus.Confirmed => "Confirmed"
-        InteractiveContextStatus.Rejected { .. } => "Rejected"
+        InteractiveContextStatus.Clean => "Saved"
+        InteractiveContextStatus.Dirty => "Unsaved"
+        InteractiveContextStatus.Applying => "Applying…"
+        InteractiveContextStatus.Confirmed => "Saved"
+        InteractiveContextStatus.Rejected { .. } => "Failed"
     }
 }
 
 pub fn InteractiveContextStatus.message(status: InteractiveContextStatus) -> str {
     match status {
-        InteractiveContextStatus.Clean => "Recording context matches the last confirmed declaration."
-        InteractiveContextStatus.Dirty => "Unsaved context edits describe the next recording."
-        InteractiveContextStatus.Applying => "Applying: awaiting supervisor declaration confirmation."
-        InteractiveContextStatus.Confirmed => "Confirmed: context declaration applied to the next recording."
-        InteractiveContextStatus.Rejected { reason } => "Blocked: ${reason.message()}"
+        InteractiveContextStatus.Clean => "Matches the saved context."
+        InteractiveContextStatus.Dirty => "Unsaved edits apply to the next recording."
+        InteractiveContextStatus.Applying => "Applying…"
+        InteractiveContextStatus.Confirmed => "Saved for the next recording."
+        InteractiveContextStatus.Rejected { reason } => reason.message()
     }
 }
 
@@ -1321,15 +1322,15 @@ pub enum InteractiveContextMsg {
 
 pub fn interactive_recording_intent_label(value: RecordingIntent) -> str {
     match value {
-        RecordingIntent.Unknown => "Unknown"
+        RecordingIntent.Unknown => "Not set"
         RecordingIntent.Bench => "Bench"
-        RecordingIntent.ResearchDeclared => "Research declared"
+        RecordingIntent.ResearchDeclared => "Research"
     }
 }
 
 pub fn interactive_recording_loading_label(value: RecordingLoadingMode) -> str {
     match value {
-        RecordingLoadingMode.Unknown => "Unknown"
+        RecordingLoadingMode.Unknown => "Not set"
         RecordingLoadingMode.NotApplicable => "Not applicable"
         RecordingLoadingMode.NoContact => "No contact"
         RecordingLoadingMode.Pressure => "Pressure"
@@ -1340,16 +1341,16 @@ pub fn interactive_recording_loading_label(value: RecordingLoadingMode) -> str {
 
 pub fn interactive_recording_calibration_label(value: RecordingCalibrationStatus) -> str {
     match value {
-        RecordingCalibrationStatus.Unknown => "Unknown"
+        RecordingCalibrationStatus.Unknown => "Not set"
         RecordingCalibrationStatus.NotApplicable => "Not applicable"
         RecordingCalibrationStatus.Uncalibrated => "Uncalibrated"
-        RecordingCalibrationStatus.OperatorDeclaredCalibrated => "Operator declared calibrated"
+        RecordingCalibrationStatus.OperatorDeclaredCalibrated => "Calibrated"
     }
 }
 
 pub fn interactive_recording_notes_label(value: RecordingContextText) -> str {
     match value {
-        RecordingContextText.Unknown => "Unknown"
+        RecordingContextText.Unknown => "Not set"
         RecordingContextText.NotApplicable => "Not applicable"
         RecordingContextText.Known(text) => text.clone()
     }
@@ -1506,19 +1507,19 @@ pub enum InteractiveProvenanceReason {
 
 pub fn InteractiveProvenanceReason.label(reason: InteractiveProvenanceReason) -> str {
     match reason {
-        InteractiveProvenanceReason.NoRecordingSelected => "NoRecordingSelected"
+        InteractiveProvenanceReason.NoRecordingSelected => "No recording selected"
         InteractiveProvenanceReason.Unreadable => "Unreadable"
-        InteractiveProvenanceReason.InvalidMcap => "InvalidMcap"
-        InteractiveProvenanceReason.StaleSummary => "StaleSummary"
+        InteractiveProvenanceReason.InvalidMcap => "Invalid MCAP"
+        InteractiveProvenanceReason.StaleSummary => "Outdated result"
     }
 }
 
 pub fn InteractiveProvenanceReason.message(reason: InteractiveProvenanceReason) -> str {
     match reason {
-        InteractiveProvenanceReason.NoRecordingSelected => "No recording selected for provenance inspection."
-        InteractiveProvenanceReason.Unreadable => "Recording file could not be read."
-        InteractiveProvenanceReason.InvalidMcap => "MCAP file failed structural validation."
-        InteractiveProvenanceReason.StaleSummary => "Ignored a stale provenance summary."
+        InteractiveProvenanceReason.NoRecordingSelected => "Choose a recording to inspect."
+        InteractiveProvenanceReason.Unreadable => "The recording could not be read."
+        InteractiveProvenanceReason.InvalidMcap => "The file is not a valid MCAP recording."
+        InteractiveProvenanceReason.StaleSummary => "A newer inspection replaced this result."
     }
 }
 
@@ -1533,15 +1534,15 @@ pub fn InteractiveProvenanceStatus.label(status: InteractiveProvenanceStatus) ->
     match status {
         InteractiveProvenanceStatus.Unavailable { .. } => "Unavailable"
         InteractiveProvenanceStatus.Loaded => "Loaded"
-        InteractiveProvenanceStatus.Rejected { .. } => "Rejected"
+        InteractiveProvenanceStatus.Rejected { .. } => "Failed"
     }
 }
 
 pub fn InteractiveProvenanceStatus.message(status: InteractiveProvenanceStatus) -> str {
     match status {
         InteractiveProvenanceStatus.Unavailable { reason } => reason.message()
-        InteractiveProvenanceStatus.Loaded => "Read-only summary from MCAP scan; unrecorded fields stay Unknown."
-        InteractiveProvenanceStatus.Rejected { reason } => "Inspection rejected: ${reason.message()}"
+        InteractiveProvenanceStatus.Loaded => "Read-only summary. Unrecorded fields stay unknown."
+        InteractiveProvenanceStatus.Rejected { reason } => "Inspection failed: ${reason.message()}"
     }
 }
 
@@ -1561,7 +1562,7 @@ pub enum InteractiveDeclaredCount {
 
 pub fn InteractiveDeclaredCount.label(value: InteractiveDeclaredCount, unit: str) -> str {
     match value {
-        InteractiveDeclaredCount.Unknown => "Unknown"
+        InteractiveDeclaredCount.Unknown => "Not recorded"
         InteractiveDeclaredCount.Declared { count } => "${count} ${unit}"
     }
 }
@@ -1574,7 +1575,7 @@ pub enum InteractiveGeometry {
 
 pub fn InteractiveGeometry.label(value: InteractiveGeometry) -> str {
     match value {
-        InteractiveGeometry.Unknown => "Unknown"
+        InteractiveGeometry.Unknown => "Not recorded"
         InteractiveGeometry.Known { width, height } => "${width}×${height} px"
     }
 }
@@ -1588,9 +1589,9 @@ pub enum InteractiveSummaryState {
 
 pub fn InteractiveSummaryState.label(value: InteractiveSummaryState) -> str {
     match value {
-        InteractiveSummaryState.Unknown => "Unknown"
+        InteractiveSummaryState.Unknown => "Not recorded"
         InteractiveSummaryState.Present => "Present"
-        InteractiveSummaryState.Absent => "Absent"
+        InteractiveSummaryState.Absent => "Not present"
     }
 }
 
@@ -1769,41 +1770,41 @@ pub enum InteractiveReplayBlockedReason {
 
 pub fn InteractiveReplayBlockedReason.label(reason: InteractiveReplayBlockedReason) -> str {
     match reason {
-        InteractiveReplayBlockedReason.TransportNotReady => "TransportNotReady"
-        InteractiveReplayBlockedReason.AlreadyPlaying => "AlreadyPlaying"
-        InteractiveReplayBlockedReason.NotPlaying => "NotPlaying"
-        InteractiveReplayBlockedReason.SelectionUnavailable => "SelectionUnavailable"
-        InteractiveReplayBlockedReason.InvalidRange => "InvalidRange"
-        InteractiveReplayBlockedReason.TargetOutsideSelection => "TargetOutsideSelection"
-        InteractiveReplayBlockedReason.NoSeekPending => "NoSeekPending"
-        InteractiveReplayBlockedReason.AlreadyUnloaded => "AlreadyUnloaded"
-        InteractiveReplayBlockedReason.AlreadyLoaded => "AlreadyLoaded"
-        InteractiveReplayBlockedReason.InvalidGeneration => "InvalidGeneration"
-        InteractiveReplayBlockedReason.GenerationMismatch => "GenerationMismatch"
-        InteractiveReplayBlockedReason.Busy => "Busy"
-        InteractiveReplayBlockedReason.NoRangeSelected => "NoRangeSelected"
-        InteractiveReplayBlockedReason.NoSelection => "NoSelection"
-        InteractiveReplayBlockedReason.InvalidTransportState => "InvalidTransportState"
+        InteractiveReplayBlockedReason.TransportNotReady => "Replay not ready"
+        InteractiveReplayBlockedReason.AlreadyPlaying => "Already playing"
+        InteractiveReplayBlockedReason.NotPlaying => "Not playing"
+        InteractiveReplayBlockedReason.SelectionUnavailable => "Selection unavailable"
+        InteractiveReplayBlockedReason.InvalidRange => "Invalid range"
+        InteractiveReplayBlockedReason.TargetOutsideSelection => "Outside selection"
+        InteractiveReplayBlockedReason.NoSeekPending => "No seek pending"
+        InteractiveReplayBlockedReason.AlreadyUnloaded => "Already unloaded"
+        InteractiveReplayBlockedReason.AlreadyLoaded => "Already loaded"
+        InteractiveReplayBlockedReason.InvalidGeneration => "Invalid request"
+        InteractiveReplayBlockedReason.GenerationMismatch => "Outdated request"
+        InteractiveReplayBlockedReason.Busy => "Waiting"
+        InteractiveReplayBlockedReason.NoRangeSelected => "No range selected"
+        InteractiveReplayBlockedReason.NoSelection => "No selection"
+        InteractiveReplayBlockedReason.InvalidTransportState => "Unavailable in this state"
     }
 }
 
 pub fn InteractiveReplayBlockedReason.message(reason: InteractiveReplayBlockedReason) -> str {
     match reason {
-        InteractiveReplayBlockedReason.TransportNotReady => "Blocked: replay transport is not ready or paused."
-        InteractiveReplayBlockedReason.AlreadyPlaying => "Blocked: replay is already playing."
-        InteractiveReplayBlockedReason.NotPlaying => "Blocked: replay is not playing."
-        InteractiveReplayBlockedReason.SelectionUnavailable => "Blocked: replay selection is unavailable."
-        InteractiveReplayBlockedReason.InvalidRange => "Blocked: loop range requires start before end."
-        InteractiveReplayBlockedReason.TargetOutsideSelection => "Blocked: seek target lies outside the selected loop range."
-        InteractiveReplayBlockedReason.NoSeekPending => "Blocked: no replay seek is pending."
-        InteractiveReplayBlockedReason.AlreadyUnloaded => "Blocked: replay is already unloaded."
-        InteractiveReplayBlockedReason.AlreadyLoaded => "Blocked: replay recording is already loaded."
-        InteractiveReplayBlockedReason.InvalidGeneration => "Blocked: replay generation must be non-zero."
-        InteractiveReplayBlockedReason.GenerationMismatch => "Blocked: replay generation does not match the pending load."
-        InteractiveReplayBlockedReason.Busy => "Blocked: replay command is awaiting supervisor confirmation."
-        InteractiveReplayBlockedReason.NoRangeSelected => "Blocked: no loop range is selected."
-        InteractiveReplayBlockedReason.NoSelection => "Blocked: no piezo selection is active."
-        InteractiveReplayBlockedReason.InvalidTransportState => "Blocked: replay transport state does not allow that command."
+        InteractiveReplayBlockedReason.TransportNotReady => "Replay is not ready."
+        InteractiveReplayBlockedReason.AlreadyPlaying => "Replay is already playing."
+        InteractiveReplayBlockedReason.NotPlaying => "Replay is not playing."
+        InteractiveReplayBlockedReason.SelectionUnavailable => "Load a replay recording first."
+        InteractiveReplayBlockedReason.InvalidRange => "Set the start before the end."
+        InteractiveReplayBlockedReason.TargetOutsideSelection => "Choose a time inside the loop range."
+        InteractiveReplayBlockedReason.NoSeekPending => "No seek is pending."
+        InteractiveReplayBlockedReason.AlreadyUnloaded => "No replay is loaded."
+        InteractiveReplayBlockedReason.AlreadyLoaded => "A replay is already loaded."
+        InteractiveReplayBlockedReason.InvalidGeneration => "Replay request is not valid. Try again."
+        InteractiveReplayBlockedReason.GenerationMismatch => "Replay request is out of date. Try again."
+        InteractiveReplayBlockedReason.Busy => "Waiting for the previous replay command."
+        InteractiveReplayBlockedReason.NoRangeSelected => "Select a loop range first."
+        InteractiveReplayBlockedReason.NoSelection => "Select a region in the piezo view first."
+        InteractiveReplayBlockedReason.InvalidTransportState => "This action is not available now."
     }
 }
 
@@ -1821,29 +1822,29 @@ pub fn interactive_replay_action_label(action: ReplayAction) -> str {
         ReplayAction.Ready => "Ready"
         ReplayAction.Play => "Play"
         ReplayAction.Pause => "Pause"
-        ReplayAction.BeginSeek => "BeginSeek"
-        ReplayAction.CompleteSeek => "CompleteSeek"
+        ReplayAction.BeginSeek => "Seek"
+        ReplayAction.CompleteSeek => "Finish seeking"
         ReplayAction.Fail => "Fail"
         ReplayAction.Unload => "Unload"
-        ReplayAction.SelectRange => "SelectRange"
-        ReplayAction.ClearRange => "ClearRange"
-        ReplayAction.SetLooping => "SetLooping"
+        ReplayAction.SelectRange => "Set range"
+        ReplayAction.ClearRange => "Clear range"
+        ReplayAction.SetLooping => "Set looping"
     }
 }
 
 pub fn InteractiveReplayFailure.message(failure: InteractiveReplayFailure) -> str {
     match failure {
-        InteractiveReplayFailure.None => "Replay transport has no pending error."
+        InteractiveReplayFailure.None => "No replay error."
         InteractiveReplayFailure.Blocked { reason } => reason.message()
         InteractiveReplayFailure.BlockedHardware { reason } => reason.message()
         InteractiveReplayFailure.Core { error } => match error {
-            RuntimeError.ReplayNotReady => "Supervisor rejected replay command: replay source not ready."
-            RuntimeError.ReplaySelectionUnavailable => "Supervisor rejected replay command: replay selection unavailable."
-            RuntimeError.InvalidReplayRange => "Supervisor rejected replay command: invalid replay range."
-            RuntimeError.ReplayTargetOutsideSelection => "Supervisor rejected replay command: seek target outside selection."
-            RuntimeError.StaleGeneration { expected, received } => "Supervisor rejected replay command: stale generation ${received}; expected ${expected}."
-            RuntimeError.InvalidReplayTransition { action, .. } => "Supervisor rejected replay ${interactive_replay_action_label(action)} in the current transport state."
-            _ => "Supervisor rejected replay command."
+            RuntimeError.ReplayNotReady => "Replay source is not ready."
+            RuntimeError.ReplaySelectionUnavailable => "Replay selection is unavailable."
+            RuntimeError.InvalidReplayRange => "Replay range is invalid."
+            RuntimeError.ReplayTargetOutsideSelection => "Seek target is outside the selection."
+            RuntimeError.StaleGeneration { .. } => "Replay request is out of date. Try again."
+            RuntimeError.InvalidReplayTransition { .. } => "That action is not available in the current replay state."
+            _ => "Replay command failed."
         }
     }
 }
@@ -1880,10 +1881,10 @@ pub fn InteractiveReplayPending.label(pending: InteractiveReplayPending) -> str 
         InteractiveReplayPending.Play => "Play"
         InteractiveReplayPending.Pause => "Pause"
         InteractiveReplayPending.BeginSeek => "Seek"
-        InteractiveReplayPending.CompleteSeek => "Complete seek"
+        InteractiveReplayPending.CompleteSeek => "Finish seek"
         InteractiveReplayPending.SetRange => "Set range"
         InteractiveReplayPending.ClearRange => "Clear range"
-        InteractiveReplayPending.SetLooping => "Set looping"
+        InteractiveReplayPending.SetLooping => "Loop"
         InteractiveReplayPending.Unload => "Unload"
     }
 }
@@ -1896,7 +1897,7 @@ pub enum InteractiveReplayTime {
 
 pub fn InteractiveReplayTime.label(time: InteractiveReplayTime) -> str {
     match time {
-        InteractiveReplayTime.Unknown => "Unknown"
+        InteractiveReplayTime.Unknown => "Not set"
         InteractiveReplayTime.At { sensor_time_us } => "${sensor_time_us} µs"
     }
 }
@@ -1909,7 +1910,7 @@ pub enum InteractiveReplaySpan {
 
 pub fn InteractiveReplaySpan.label(span: InteractiveReplaySpan) -> str {
     match span {
-        InteractiveReplaySpan.Unknown => "Unknown"
+        InteractiveReplaySpan.Unknown => "Not recorded"
         InteractiveReplaySpan.Known { start_sensor_time_us, end_sensor_time_us_exclusive } => "${start_sensor_time_us}–${end_sensor_time_us_exclusive} µs"
     }
 }
@@ -1972,12 +1973,12 @@ pub enum InteractiveReplayMsg {
 
 pub fn interactive_replay_transport_label(state: ReplayTransportLifecycle) -> str {
     match state {
-        ReplayTransportLifecycle.Unloaded => "Unloaded"
-        ReplayTransportLifecycle.Loading { .. } => "Loading"
+        ReplayTransportLifecycle.Unloaded => "Not loaded"
+        ReplayTransportLifecycle.Loading { .. } => "Loading…"
         ReplayTransportLifecycle.Ready { .. } => "Ready"
         ReplayTransportLifecycle.Playing { .. } => "Playing"
         ReplayTransportLifecycle.Paused { .. } => "Paused"
-        ReplayTransportLifecycle.Seeking { .. } => "Seeking"
+        ReplayTransportLifecycle.Seeking { .. } => "Seeking…"
         ReplayTransportLifecycle.Failed { .. } => "Failed"
     }
 }
@@ -2359,11 +2360,11 @@ pub fn InteractiveState.apply_replay_command(
 
 pub fn interactive_recording_phase_label(phase: RecordingPhase) -> str {
     match phase {
-        RecordingPhase.Idle => "Idle"
-        RecordingPhase.Starting => "Starting"
+        RecordingPhase.Idle => "Not recording"
+        RecordingPhase.Starting => "Starting…"
         RecordingPhase.Recording => "Recording"
-        RecordingPhase.Flushing => "Flushing"
-        RecordingPhase.Completed => "Completed"
+        RecordingPhase.Flushing => "Finishing…"
+        RecordingPhase.Completed => "Saved"
         RecordingPhase.Failed => "Failed"
     }
 }
@@ -2458,11 +2459,11 @@ pub fn interactive_state_summary(s: InteractiveState) -> str {
 
 pub fn interactive_wavegen_output_caption(state: prophesee_capture.safety.WavegenOutputState) -> str {
     match state {
-        prophesee_capture.safety.WavegenOutputState.Unknown => "Wavegen output: Unknown (link unavailable — verify amplifier physically)"
-        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => "Wavegen output: ON — shaker energized"
-        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => "Wavegen output: OFF"
-        prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => "Wavegen output: Disarm pending — OUTPut OFF unconfirmed"
-        prophesee_capture.safety.WavegenOutputState.Faulted { .. } => "Wavegen output: Fault (verify amplifier physically)"
+        prophesee_capture.safety.WavegenOutputState.Unknown => "Shaker output unknown — verify amplifier physically"
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOn => "Shaker output on — shaker energized"
+        prophesee_capture.safety.WavegenOutputState.ConfirmedOff => "Shaker output off"
+        prophesee_capture.safety.WavegenOutputState.DisarmPending { .. } => "Shaker output turning off — verify amplifier physically"
+        prophesee_capture.safety.WavegenOutputState.Faulted { .. } => "Shaker output fault — verify amplifier physically"
     }
 }
 
@@ -2547,7 +2548,7 @@ priv fn interactive_choice_row_intent<Msg>(
         let research = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetIntent(RecordingIntent.ResearchDeclared)))
         interactive_choice_button_setting(mut v, "context-intent-research", "Research", current is .ResearchDeclared, theme, rem, move research)
         let unknown = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetIntent(RecordingIntent.Unknown)))
-        interactive_choice_button_setting(mut v, "context-intent-unknown", "Unknown", current is .Unknown, theme, rem, move unknown)
+        interactive_choice_button_setting(mut v, "context-intent-unknown", "Not set", current is .Unknown, theme, rem, move unknown)
     })
 }
 
@@ -2563,9 +2564,9 @@ priv fn interactive_choice_row_loading<Msg>(
     let rem: f32 = rem.clone()
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
         let v0 = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetLoading(RecordingLoadingMode.Unknown)))
-        interactive_choice_button_setting(mut v, "context-loading-unknown", "Unknown", current is .Unknown, theme, rem, move v0)
+        interactive_choice_button_setting(mut v, "context-loading-unknown", "Not set", current is .Unknown, theme, rem, move v0)
         let v1 = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetLoading(RecordingLoadingMode.NotApplicable)))
-        interactive_choice_button_setting(mut v, "context-loading-not-applicable", "N/A", current is .NotApplicable, theme, rem, move v1)
+        interactive_choice_button_setting(mut v, "context-loading-not-applicable", "Not applicable", current is .NotApplicable, theme, rem, move v1)
         let v2 = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetLoading(RecordingLoadingMode.NoContact)))
         interactive_choice_button_setting(mut v, "context-loading-none", "No contact", current is .NoContact, theme, rem, move v2)
         let v3 = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetLoading(RecordingLoadingMode.Pressure)))
@@ -2589,13 +2590,13 @@ priv fn interactive_choice_row_calibration<Msg>(
     let rem: f32 = rem.clone()
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
         let v0 = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetCalibration(RecordingCalibrationStatus.Unknown)))
-        interactive_choice_button_setting(mut v, "context-calibration-unknown", "Unknown", current is .Unknown, theme, rem, move v0)
+        interactive_choice_button_setting(mut v, "context-calibration-unknown", "Not set", current is .Unknown, theme, rem, move v0)
         let v1 = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetCalibration(RecordingCalibrationStatus.NotApplicable)))
-        interactive_choice_button_setting(mut v, "context-calibration-not-applicable", "N/A", current is .NotApplicable, theme, rem, move v1)
+        interactive_choice_button_setting(mut v, "context-calibration-not-applicable", "Not applicable", current is .NotApplicable, theme, rem, move v1)
         let v2 = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetCalibration(RecordingCalibrationStatus.Uncalibrated)))
         interactive_choice_button_setting(mut v, "context-calibration-uncalibrated", "Uncalibrated", current is .Uncalibrated, theme, rem, move v2)
         let v3 = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetCalibration(RecordingCalibrationStatus.OperatorDeclaredCalibrated)))
-        interactive_choice_button_setting(mut v, "context-calibration-declared", "Operator declared", current is .OperatorDeclaredCalibrated, theme, rem, move v3)
+        interactive_choice_button_setting(mut v, "context-calibration-declared", "Calibrated", current is .OperatorDeclaredCalibrated, theme, rem, move v3)
     })
 }
 
@@ -2614,7 +2615,7 @@ pub fn draw_settings_interactive<Msg>(
             mut v,
             "settings-header",
             "Settings",
-            "Preference edits stay in a draft until the pure Blood settings store confirms persistence.",
+            "",
             s.bridge_state,
             theme,
             rem,
@@ -2627,7 +2628,7 @@ pub fn draw_settings_interactive<Msg>(
                     let m0 = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetStartupSource(InteractiveStartupSource.Camera)))
                     interactive_choice_button_setting(mut v, "settings-source-camera", "Camera", s.settings.draft.startup_source is .Camera, theme, rem, move m0)
                     let m1 = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetStartupSource(InteractiveStartupSource.Synthetic)))
-                    interactive_choice_button_setting(mut v, "settings-source-synthetic", "Synthetic", s.settings.draft.startup_source is .Synthetic, theme, rem, move m1)
+                    interactive_choice_button_setting(mut v, "settings-source-synthetic", "Test source", s.settings.draft.startup_source is .Synthetic, theme, rem, move m1)
                     let m2 = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetStartupSource(InteractiveStartupSource.Replay)))
                     interactive_choice_button_setting(mut v, "settings-source-replay", "Replay", s.settings.draft.startup_source is .Replay, theme, rem, move m2)
                 })
@@ -2642,11 +2643,11 @@ pub fn draw_settings_interactive<Msg>(
                 })
                 match s.settings.status {
                     InteractiveSettingsStatus.Applying { .. } => {
-                        interactive_disabled_button(mut v, "settings-apply-startup", "Apply Startup Settings", "Blocked: a settings change is awaiting confirmation.", theme, rem)
+                        interactive_disabled_button(mut v, "settings-apply-startup", "Apply startup settings", "Applying…", theme, rem)
                     }
                     _ => {
                         let msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.ApplyScope(InteractiveSettingsScope.Startup)))
-                        interactive_button(mut v, "settings-apply-startup", "Apply Startup Settings", theme, rem, move msg)
+                        interactive_button(mut v, "settings-apply-startup", "Apply startup settings", theme, rem, move msg)
                     }
                 }
             })
@@ -2655,10 +2656,9 @@ pub fn draw_settings_interactive<Msg>(
                 let path_text = interactive_directory_path_text(s.settings.draft.destination)
                 let destination_spec = interactive_field_spec(mut v, "settings-destination-field", theme, rem)
                 v.field("settings-destination-field", "Set destination folder", path_text, destination_spec, |move value| to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetDestination(InteractiveDirectorySetting.Configured { path: move value }))))
-                interactive_value_row(mut v, "settings-voice-commands", "Voice commands", s.settings.draft.voice_commands.label(), theme, rem)
                 let voice_checked = s.settings.draft.voice_commands is .On
                 let voice_next = !voice_checked
-                let voice_label = "Voice commands: ${s.settings.draft.voice_commands.label()}"
+                let voice_label = "Voice commands"
                 let voice_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetVoiceCommands(voice_next)))
                 interactive_toggle_button(mut v, "settings-voice-commands-toggle", voice_label, voice_checked, theme, rem, move voice_msg)
                 let copy_destination_enabled = match s.settings.draft.destination {
@@ -2667,9 +2667,9 @@ pub fn draw_settings_interactive<Msg>(
                 }
                 if copy_destination_enabled {
                     let msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.CopyDestination))
-                    interactive_button(mut v, "settings-copy-destination", "Copy Destination Path", theme, rem, move msg)
+                    interactive_button(mut v, "settings-copy-destination", "Copy destination path", theme, rem, move msg)
                 } else {
-                    interactive_disabled_button(mut v, "settings-copy-destination", "Copy Destination Path", "Destination folder is Unknown.", theme, rem)
+                    interactive_disabled_button(mut v, "settings-copy-destination", "Copy destination path", "Destination folder is not set.", theme, rem)
                 }
             })
             interactive_section_pane(mut v, "settings-preview", "Preview", "", theme, rem, |mut v| {
@@ -2684,10 +2684,9 @@ pub fn draw_settings_interactive<Msg>(
                     let m2 = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetSavedAppearance(InteractiveAppearance.Light)))
                     interactive_choice_button_setting(mut v, "settings-appearance-light", "Light", s.settings.draft.saved_appearance is .Light, theme, rem, move m2)
                 })
-                interactive_value_row(mut v, "settings-fit-preview", "Fit preview to window", s.settings.draft.fit_preview.label(), theme, rem)
                 let fit_checked = s.settings.draft.fit_preview is .On
                 let fit_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetFitPreview(!fit_checked)))
-                interactive_toggle_button(mut v, "settings-fit-preview-toggle", "Fit preview: ${s.settings.draft.fit_preview.label()}", fit_checked, theme, rem, move fit_msg)
+                interactive_toggle_button(mut v, "settings-fit-preview-toggle", "Fit preview to window", fit_checked, theme, rem, move fit_msg)
                 interactive_value_row(mut v, "settings-centre-view", "Default centre view", s.settings.draft.default_centre_view.label(), theme, rem)
                 v.row("settings-centre-view-options", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
                     let m0 = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetCentreView(InteractiveCentreView.Events)))
@@ -2715,44 +2714,38 @@ pub fn draw_settings_interactive<Msg>(
             interactive_section_pane(mut v, "settings-playback", "Playback shortcuts", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "settings-shortcut-bindings", "Playback bindings", s.settings.draft.shortcut_profile.label(), theme, rem)
                 let edit_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.EditShortcuts))
-                interactive_button(mut v, "settings-edit-shortcuts", "Edit Playback Shortcuts", theme, rem, move edit_msg)
+                interactive_button(mut v, "settings-edit-shortcuts", "Edit playback shortcuts", theme, rem, move edit_msg)
                 let reset_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.ResetShortcuts))
-                interactive_button(mut v, "settings-reset-shortcuts", "Reset Playback Shortcuts", theme, rem, move reset_msg)
+                interactive_button(mut v, "settings-reset-shortcuts", "Reset playback shortcuts", theme, rem, move reset_msg)
             })
             interactive_section_pane(mut v, "settings-bench", "Bench instruments", "", theme, rem, |mut v| {
-                interactive_value_row(mut v, "settings-auto-bench", "Auto-setup bench", s.settings.draft.auto_bench.label(), theme, rem)
                 let auto_bench_checked = s.settings.draft.auto_bench is .On
                 let auto_bench_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetAutoBench(!auto_bench_checked)))
-                interactive_toggle_button(mut v, "settings-auto-bench-toggle", "Auto-setup bench: ${s.settings.draft.auto_bench.label()}", auto_bench_checked, theme, rem, move auto_bench_msg)
-                interactive_value_row(mut v, "settings-auto-camera", "Auto-connect EVK4 on launch", s.settings.draft.auto_camera.label(), theme, rem)
+                interactive_toggle_button(mut v, "settings-auto-bench-toggle", "Auto-setup bench", auto_bench_checked, theme, rem, move auto_bench_msg)
                 let auto_camera_checked = s.settings.draft.auto_camera is .On
                 let auto_camera_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetAutoCamera(!auto_camera_checked)))
-                interactive_toggle_button(mut v, "settings-auto-camera-toggle", "Auto-connect EVK4: ${s.settings.draft.auto_camera.label()}", auto_camera_checked, theme, rem, move auto_camera_msg)
-                interactive_value_row(mut v, "settings-precalibrate", "Pre-calibrate hot pixels", s.settings.draft.precalibrate_hot_pixels.label(), theme, rem)
+                interactive_toggle_button(mut v, "settings-auto-camera-toggle", "Auto-connect camera on launch", auto_camera_checked, theme, rem, move auto_camera_msg)
                 let precalibrate_checked = s.settings.draft.precalibrate_hot_pixels is .On
                 let precalibrate_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetPrecalibrate(!precalibrate_checked)))
-                interactive_toggle_button(mut v, "settings-precalibrate-toggle", "Pre-calibrate hot pixels: ${s.settings.draft.precalibrate_hot_pixels.label()}", precalibrate_checked, theme, rem, move precalibrate_msg)
-                interactive_value_row(mut v, "settings-darken-displays", "Darken bench displays", s.settings.draft.darken_displays.label(), theme, rem)
+                interactive_toggle_button(mut v, "settings-precalibrate-toggle", "Pre-calibrate hot pixels", precalibrate_checked, theme, rem, move precalibrate_msg)
                 let darken_checked = s.settings.draft.darken_displays is .On
                 let darken_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetDarkenDisplays(!darken_checked)))
-                interactive_toggle_button(mut v, "settings-darken-displays-toggle", "Darken bench displays: ${s.settings.draft.darken_displays.label()}", darken_checked, theme, rem, move darken_msg)
-                interactive_value_row(mut v, "settings-wavegen-config", "Wavegen configuration", s.settings.draft.wavegen_config.label(), theme, rem)
+                interactive_toggle_button(mut v, "settings-darken-displays-toggle", "Darken bench displays", darken_checked, theme, rem, move darken_msg)
+                interactive_value_row(mut v, "settings-wavegen-config", "Waveform generator configuration", s.settings.draft.wavegen_config.label(), theme, rem)
                 let wavegen_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.ConfigureWavegen))
-                interactive_button(mut v, "settings-configure-wavegen", "Configure Wavegen", theme, rem, move wavegen_msg)
-                interactive_value_row(mut v, "settings-scope-config", "Scope configuration", s.settings.draft.scope_config.label(), theme, rem)
+                interactive_button(mut v, "settings-configure-wavegen", "Configure waveform generator", theme, rem, move wavegen_msg)
+                interactive_value_row(mut v, "settings-scope-config", "Oscilloscope configuration", s.settings.draft.scope_config.label(), theme, rem)
                 let scope_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.ConfigureScope))
-                interactive_button(mut v, "settings-configure-scope", "Configure Scope", theme, rem, move scope_msg)
+                interactive_button(mut v, "settings-configure-scope", "Configure oscilloscope", theme, rem, move scope_msg)
                 let apply_bench_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.ApplyScope(InteractiveSettingsScope.Bench)))
-                interactive_button(mut v, "settings-apply-bench", "Apply Bench Preset", theme, rem, move apply_bench_msg)
+                interactive_button(mut v, "settings-apply-bench", "Apply bench preset", theme, rem, move apply_bench_msg)
                 let reset_bench_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.ResetScope(InteractiveSettingsScope.Bench)))
-                interactive_button(mut v, "settings-reset-bench", "Reset Bench Preset", theme, rem, move reset_bench_msg)
+                interactive_button(mut v, "settings-reset-bench", "Reset bench preset", theme, rem, move reset_bench_msg)
             })
             interactive_section_pane(mut v, "settings-developer", "Developer", "", theme, rem, |mut v| {
-                interactive_value_row(mut v, "settings-development-metrics", "Development metrics", s.settings.draft.development_metrics.label(), theme, rem)
                 let metrics_checked = s.settings.draft.development_metrics is .On
                 let metrics_msg = to_msg(InteractiveMsg.Settings(InteractiveSettingsMsg.SetDevelopmentMetrics(!metrics_checked)))
-                interactive_toggle_button(mut v, "settings-development-metrics-toggle", "Development metrics: ${s.settings.draft.development_metrics.label()}", metrics_checked, theme, rem, move metrics_msg)
-                v.text("settings-developer-note", "Telemetry and raw counters appear only when enabled through the native supervisor.", interactive_body_style(mut v, theme, rem))
+                interactive_toggle_button(mut v, "settings-development-metrics-toggle", "Development metrics", metrics_checked, theme, rem, move metrics_msg)
             })
             interactive_value_row_tone(
                 mut v,
@@ -2783,8 +2776,8 @@ pub fn draw_camera_controls_interactive<Msg>(
         interactive_header_pane(
             mut v,
             "device-controls-header",
-            "Camera Controls",
-            "Live sensor writes, presets and hot-pixel checks require the native supervisor adapter; unconfirmed values stay Unknown.",
+            "Camera controls",
+            "",
             s.bridge_state,
             theme,
             rem,
@@ -2792,21 +2785,21 @@ pub fn draw_camera_controls_interactive<Msg>(
                 v.row("device-controls-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
                     interactive_hardware_button(mut v, "device-apply", "Apply", InteractiveHardwareRequest.ApplyCameraSettings, adapter, camera_state, theme, rem, to_msg)
                     interactive_hardware_button(mut v, "device-revert", "Revert", InteractiveHardwareRequest.RevertCameraSettings, adapter, camera_state, theme, rem, to_msg)
-                    interactive_hardware_button(mut v, "device-reconnect", "Reconnect Camera", InteractiveHardwareRequest.ReconnectCamera, adapter, camera_state, theme, rem, to_msg)
+                    interactive_hardware_button(mut v, "device-reconnect", "Reconnect camera", InteractiveHardwareRequest.ReconnectCamera, adapter, camera_state, theme, rem, to_msg)
                 })
             },
         )
         interactive_scroll_region(mut v, "device-controls-scroll", stacked, rem, |mut v| {
-            interactive_section_pane(mut v, "device-live", "Live sensor settings", "Live sensor writes stay locked until the native supervisor confirms device state.", theme, rem, |mut v| {
+            interactive_section_pane(mut v, "device-live", "Live sensor settings", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "device-camera-state", "Camera state", s.hardware.camera_state.label(), theme, rem)
                 interactive_value_row(mut v, "device-write-access", "Write access", s.hardware.write_access.label(), theme, rem)
-                interactive_value_row(mut v, "device-requested", "Requested configuration", s.hardware.requested_configuration.label(), theme, rem)
-                interactive_value_row(mut v, "device-applied", "Applied shadow", s.hardware.applied_shadow.label(), theme, rem)
-                interactive_value_row(mut v, "device-readback", "Driver readback", s.hardware.driver_readback.label(), theme, rem)
+                interactive_value_row(mut v, "device-requested", "Requested", s.hardware.requested_configuration.label(), theme, rem)
+                interactive_value_row(mut v, "device-applied", "Applied", s.hardware.applied_shadow.label(), theme, rem)
+                interactive_value_row(mut v, "device-readback", "Driver values", s.hardware.driver_readback.label(), theme, rem)
                 interactive_value_row(mut v, "device-clock", "Clock source", s.hardware.clock_source.label(), theme, rem)
                 interactive_value_row(mut v, "device-trigger", "External trigger", s.hardware.external_trigger.label(), theme, rem)
                 interactive_value_row(mut v, "device-erc", "ERC rate limiter", s.hardware.erc_rate_limiter.label(), theme, rem)
-                interactive_value_row_tone(mut v, "device-action-state", "Hardware action", s.hardware.action.message(), theme, rem, interactive_hardware_action_tone(s.hardware.action))
+                interactive_value_row_tone(mut v, "device-action-state", "Action status", s.hardware.action.message(), theme, rem, interactive_hardware_action_tone(s.hardware.action))
             })
             interactive_section_pane(mut v, "device-masks", "Sensor masks", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "device-x-mask", "X mask", s.hardware.x_mask.label(), theme, rem)
@@ -2817,30 +2810,30 @@ pub fn draw_camera_controls_interactive<Msg>(
             interactive_section_pane(mut v, "device-presets", "Presets and defaults", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "device-preset-path", "Preset path", s.hardware.preset_path.label(), theme, rem)
                 interactive_value_row(mut v, "device-defaults-summary", "Driver defaults", s.hardware.driver_defaults.label(), theme, rem)
-                interactive_hardware_button(mut v, "device-save-preset", "Save Preset", InteractiveHardwareRequest.SaveCameraPreset, adapter, camera_state, theme, rem, to_msg)
-                interactive_hardware_button(mut v, "device-load-preset", "Load Preset", InteractiveHardwareRequest.LoadCameraPreset, adapter, camera_state, theme, rem, to_msg)
-                interactive_hardware_button(mut v, "device-stage-defaults", "Stage Driver Defaults", InteractiveHardwareRequest.StageDriverDefaults, adapter, camera_state, theme, rem, to_msg)
+                interactive_hardware_button(mut v, "device-save-preset", "Save preset", InteractiveHardwareRequest.SaveCameraPreset, adapter, camera_state, theme, rem, to_msg)
+                interactive_hardware_button(mut v, "device-load-preset", "Load preset", InteractiveHardwareRequest.LoadCameraPreset, adapter, camera_state, theme, rem, to_msg)
+                interactive_hardware_button(mut v, "device-stage-defaults", "Stage driver defaults", InteractiveHardwareRequest.StageDriverDefaults, adapter, camera_state, theme, rem, to_msg)
             })
             interactive_section_pane(mut v, "device-display", "Preview display", "", theme, rem, |mut v| {
-                interactive_value_row_tone(mut v, "device-wavegen-output", "Wavegen output", interactive_wavegen_output_caption(s.wavegen_output), theme, rem, interactive_wavegen_output_tone(s.wavegen_output))
+                interactive_value_row_tone(mut v, "device-wavegen-output", "Shaker", interactive_wavegen_output_caption(s.wavegen_output), theme, rem, interactive_wavegen_output_tone(s.wavegen_output))
                 interactive_value_row(mut v, "device-darken", "Display darkening", s.hardware.display_darkening.label(), theme, rem)
                 interactive_value_row(mut v, "device-preview-state", "Preview display state", s.hardware.preview_display_state.label(), theme, rem)
-                interactive_hardware_button(mut v, "device-restore-displays", "Restore Bench Displays", InteractiveHardwareRequest.RestoreBenchDisplays, adapter, camera_state, theme, rem, to_msg)
+                interactive_hardware_button(mut v, "device-restore-displays", "Restore bench displays", InteractiveHardwareRequest.RestoreBenchDisplays, adapter, camera_state, theme, rem, to_msg)
             })
             interactive_section_pane(mut v, "device-hot-pixel", "Hot-pixel check", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "device-hot-pixel-profile", "Hot-pixel profile", s.hardware.hot_pixel_profile.label(), theme, rem)
                 interactive_value_row(mut v, "device-hot-pixel-candidates", "Candidate slots", s.hardware.hot_pixel_candidate_slots.label(), theme, rem)
                 interactive_value_row(mut v, "device-hot-pixel-status", "Calibration status", s.hardware.hot_pixel_status.label(), theme, rem)
-                interactive_hardware_button(mut v, "device-check-hot-pixels", "Check Hot Pixels", InteractiveHardwareRequest.CheckHotPixels, adapter, camera_state, theme, rem, to_msg)
-                interactive_hardware_button(mut v, "device-apply-hot-pixels", "Apply Selected Mask", InteractiveHardwareRequest.ApplyHotPixelMask, adapter, camera_state, theme, rem, to_msg)
-                interactive_hardware_button(mut v, "device-calibrate-record", "Calibrate and Record", InteractiveHardwareRequest.CalibrateAndRecord, adapter, camera_state, theme, rem, to_msg)
+                interactive_hardware_button(mut v, "device-check-hot-pixels", "Check hot pixels", InteractiveHardwareRequest.CheckHotPixels, adapter, camera_state, theme, rem, to_msg)
+                interactive_hardware_button(mut v, "device-apply-hot-pixels", "Apply selected mask", InteractiveHardwareRequest.ApplyHotPixelMask, adapter, camera_state, theme, rem, to_msg)
+                interactive_hardware_button(mut v, "device-calibrate-record", "Calibrate and record", InteractiveHardwareRequest.CalibrateAndRecord, adapter, camera_state, theme, rem, to_msg)
             })
             interactive_section_pane(mut v, "device-diagnostics", "Diagnostics", "", theme, rem, |mut v| {
-                interactive_value_row(mut v, "device-provenance-requested", "Requested values", s.hardware.requested_configuration.label(), theme, rem)
-                interactive_value_row(mut v, "device-provenance-shadow", "Applied shadow", s.hardware.applied_shadow.label(), theme, rem)
-                interactive_value_row(mut v, "device-provenance-returned", "Driver returned", s.hardware.driver_readback.label(), theme, rem)
-                interactive_value_row(mut v, "device-provenance-readback", "Hardware readback", s.hardware.driver_readback.label(), theme, rem)
-                interactive_hardware_button(mut v, "device-copy-diagnostics", "Copy Diagnostics", InteractiveHardwareRequest.CopyDiagnostics, adapter, camera_state, theme, rem, to_msg)
+                interactive_value_row(mut v, "device-provenance-requested", "Requested", s.hardware.requested_configuration.label(), theme, rem)
+                interactive_value_row(mut v, "device-provenance-shadow", "Applied", s.hardware.applied_shadow.label(), theme, rem)
+                interactive_value_row(mut v, "device-provenance-returned", "Driver response", s.hardware.driver_readback.label(), theme, rem)
+                interactive_value_row(mut v, "device-provenance-readback", "Hardware values", s.hardware.driver_readback.label(), theme, rem)
+                interactive_hardware_button(mut v, "device-copy-diagnostics", "Copy diagnostics", InteractiveHardwareRequest.CopyDiagnostics, adapter, camera_state, theme, rem, to_msg)
             })
         })
     })
@@ -2861,8 +2854,8 @@ pub fn draw_recording_context_interactive<Msg>(
         interactive_header_pane(
             mut v,
             "recording-context-header",
-            "Recording Context",
-            "Declarations describe the next recording; applying updates the pure Blood supervisor declaration only while idle.",
+            "Recording context",
+            "",
             s.bridge_state,
             theme,
             rem,
@@ -2870,23 +2863,23 @@ pub fn draw_recording_context_interactive<Msg>(
                 v.row("recording-context-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
                     match context_status {
                         InteractiveContextStatus.Applying => {
-                            interactive_disabled_button(mut v, "context-load", "Load Context", "Blocked: context apply is awaiting confirmation.", theme, rem)
-                            interactive_disabled_button(mut v, "context-save", "Save Context", "Blocked: context apply is awaiting confirmation.", theme, rem)
+                            interactive_disabled_button(mut v, "context-load", "Load context", "Applying…", theme, rem)
+                            interactive_disabled_button(mut v, "context-save", "Save context", "Applying…", theme, rem)
                         }
                         _ => {
                             let load_msg = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.RequestLoad))
-                            interactive_button(mut v, "context-load", "Load Context", theme, rem, move load_msg)
+                            interactive_button(mut v, "context-load", "Load context", theme, rem, move load_msg)
                             let save_msg = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.Save))
-                            interactive_button(mut v, "context-save", "Save Context", theme, rem, move save_msg)
+                            interactive_button(mut v, "context-save", "Save context", theme, rem, move save_msg)
                             let revert_msg = to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.Revert))
-                            interactive_button(mut v, "context-revert", "Revert Context", theme, rem, move revert_msg)
+                            interactive_button(mut v, "context-revert", "Revert context", theme, rem, move revert_msg)
                         }
                     }
                 })
             },
         )
         interactive_scroll_region(mut v, "recording-context-scroll", stacked, rem, |mut v| {
-            interactive_section_pane(mut v, "context-declarations", "Declarations", "Values distinguish Unknown from Not applicable; operator notes carry no fabricated calibration.", theme, rem, |mut v| {
+            interactive_section_pane(mut v, "context-declarations", "Context", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "context-intent", "Recording intent", interactive_recording_intent_label(s.recording_context.draft.intent), theme, rem)
                 interactive_choice_row_intent(mut v, "context-intent-options", s.recording_context.draft.intent, theme, rem, to_msg)
                 interactive_value_row(mut v, "context-loading", "Loading mode", interactive_recording_loading_label(s.recording_context.draft.loading), theme, rem)
@@ -2898,11 +2891,10 @@ pub fn draw_recording_context_interactive<Msg>(
                 let notes_spec = interactive_field_spec(mut v, "context-notes-field", theme, rem)
                 v.field("context-notes-field", "Operator notes", notes, notes_spec, |move value| to_msg(InteractiveMsg.RecordingContext(InteractiveContextMsg.SetNotes(move value))))
             })
-            interactive_section_pane(mut v, "context-status", "Context status", "", theme, rem, |mut v| {
-                interactive_value_row(mut v, "context-supervisor", "Supervisor adapter", s.adapter.label(), theme, rem)
-                interactive_value_row(mut v, "context-phase", "Recording phase", interactive_recording_phase_label(s.recording_phase), theme, rem)
-                interactive_value_row(mut v, "context-frozen", "Saved context", s.recording_context.status.label(), theme, rem)
-                interactive_value_row_tone(mut v, "context-state", "Context state", s.recording_context.status.message(), theme, rem, s.recording_context.status.tone())
+            interactive_section_pane(mut v, "context-status", "Status", "", theme, rem, |mut v| {
+                interactive_value_row(mut v, "context-phase", "Recording", interactive_recording_phase_label(s.recording_phase), theme, rem)
+                interactive_value_row(mut v, "context-frozen", "Context status", s.recording_context.status.label(), theme, rem)
+                interactive_value_row_tone(mut v, "context-state", "Details", s.recording_context.status.message(), theme, rem, s.recording_context.status.tone())
             })
         })
     })
@@ -2911,7 +2903,7 @@ pub fn draw_recording_context_interactive<Msg>(
 priv fn interactive_provenance_text(status: InteractiveProvenanceStatus, value: str) -> str {
     match status {
         InteractiveProvenanceStatus.Loaded => value.clone()
-        InteractiveProvenanceStatus.Unavailable { .. } => "Unknown"
+        InteractiveProvenanceStatus.Unavailable { .. } => "Not loaded"
         InteractiveProvenanceStatus.Rejected { .. } => "Unavailable"
     }
 }
@@ -2931,7 +2923,7 @@ pub fn draw_provenance_interactive<Msg>(
         interactive_header_pane(
             mut v,
             "provenance-header",
-            "Provenance",
+            "Recording details",
             provenance_status.message(),
             s.bridge_state,
             theme,
@@ -2939,23 +2931,30 @@ pub fn draw_provenance_interactive<Msg>(
             |mut v| {
                 v.row("provenance-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
                     let open_msg = to_msg(InteractiveMsg.Provenance(InteractiveProvenanceMsg.OpenRecordingRequest))
-                    interactive_button(mut v, "provenance-open", "Choose Recording File", theme, rem, move open_msg)
+                    interactive_button(mut v, "provenance-open", "Choose recording file", theme, rem, move open_msg)
                     let inspect_msg = to_msg(InteractiveMsg.Provenance(InteractiveProvenanceMsg.InspectFileRequest))
-                    interactive_button(mut v, "provenance-inspect", "Inspect Recording File", theme, rem, move inspect_msg)
+                    interactive_button(mut v, "provenance-inspect", "Inspect recording file", theme, rem, move inspect_msg)
                     let clear_enabled = match provenance_status {
                         InteractiveProvenanceStatus.Loaded | InteractiveProvenanceStatus.Rejected { .. } => true
                         InteractiveProvenanceStatus.Unavailable { .. } => false
                     }
                     if clear_enabled {
                         let clear_msg = to_msg(InteractiveMsg.Provenance(InteractiveProvenanceMsg.Clear))
-                        interactive_button(mut v, "provenance-clear", "Clear Summary", theme, rem, move clear_msg)
-                    } else {
-                        interactive_disabled_button(mut v, "provenance-clear", "Clear Summary", "No provenance summary loaded.", theme, rem)
+                        interactive_button(mut v, "provenance-clear", "Clear summary", theme, rem, move clear_msg)
                     }
                 })
             },
         )
         interactive_scroll_region(mut v, "provenance-scroll", stacked, rem, |mut v| {
+            match provenance_status {
+                InteractiveProvenanceStatus.Unavailable { reason } => {
+                    interactive_section_pane(mut v, "provenance-empty", "No recording selected", reason.message(), theme, rem, |mut v| {
+                        v.text_box("provenance-empty-detail", "Open a recording in Replay to view its details here.", .Fill, .Hug, interactive_body_style(mut v, theme, rem))
+                    })
+                    return
+                }
+                _ => {}
+            }
             interactive_section_pane(mut v, "provenance-file", "File", "", theme, rem, |mut v| {
                 let path = interactive_provenance_text(s.provenance.status, s.provenance.summary.path)
                 let format = interactive_provenance_text(s.provenance.status, s.provenance.summary.format)
@@ -2965,7 +2964,7 @@ pub fn draw_provenance_interactive<Msg>(
                 interactive_value_row(mut v, "provenance-geometry", "Geometry", s.provenance.summary.geometry.label(), theme, rem)
                 interactive_value_row(mut v, "provenance-summary", "Summary statistics", s.provenance.summary.summary_available.label(), theme, rem)
             })
-            interactive_section_pane(mut v, "provenance-declaration", "Declaration", "", theme, rem, |mut v| {
+            interactive_section_pane(mut v, "provenance-declaration", "Recording context", "", theme, rem, |mut v| {
                 let loaded = s.provenance.status is .Loaded
                 let intent = if loaded { interactive_recording_intent_label(s.provenance.summary.context.intent) } else { interactive_provenance_text(s.provenance.status, "") }
                 let loading = if loaded { interactive_recording_loading_label(s.provenance.summary.context.loading) } else { interactive_provenance_text(s.provenance.status, "") }
@@ -2974,13 +2973,13 @@ pub fn draw_provenance_interactive<Msg>(
                 interactive_value_row(mut v, "provenance-intent", "Recording intent", intent, theme, rem)
                 interactive_value_row(mut v, "provenance-loading", "Loading mode", loading, theme, rem)
                 interactive_value_row(mut v, "provenance-calibration", "Calibration status", calibration, theme, rem)
-                interactive_value_row(mut v, "provenance-context", "Recording context notes", notes, theme, rem)
+                interactive_value_row(mut v, "provenance-context", "Notes", notes, theme, rem)
             })
             interactive_section_pane(mut v, "provenance-configuration", "Configuration", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "provenance-config-requested", "Requested configuration", s.provenance.summary.requested_configuration.label(), theme, rem)
                 interactive_value_row(mut v, "provenance-config-applied", "Applied configuration", s.provenance.summary.applied_configuration.label(), theme, rem)
-                interactive_value_row(mut v, "provenance-config-returned", "Driver returned", s.provenance.summary.returned_configuration.label(), theme, rem)
-                interactive_value_row(mut v, "provenance-config-readback", "Hardware readback", s.provenance.summary.readback_configuration.label(), theme, rem)
+                interactive_value_row(mut v, "provenance-config-returned", "Driver response", s.provenance.summary.returned_configuration.label(), theme, rem)
+                interactive_value_row(mut v, "provenance-config-readback", "Hardware values", s.provenance.summary.readback_configuration.label(), theme, rem)
             })
             interactive_section_pane(mut v, "provenance-validation", "Validation", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "provenance-completion", "Completion", s.provenance.summary.completion.label(), theme, rem)
@@ -2992,16 +2991,16 @@ pub fn draw_provenance_interactive<Msg>(
                 interactive_value_row(mut v, "provenance-channel-count", "Channel count", s.provenance.summary.channel_count.label("channels"), theme, rem)
                 interactive_value_row(mut v, "provenance-sha256", "Source SHA-256", s.provenance.summary.source_sha256.label(), theme, rem)
             })
-            interactive_section_pane(mut v, "provenance-configuration-provenance", "Configuration provenance", "", theme, rem, |mut v| {
-                interactive_value_row(mut v, "provenance-config-metadata", "Configuration metadata", s.provenance.summary.configuration_metadata.label(), theme, rem)
+            interactive_section_pane(mut v, "provenance-configuration-provenance", "Configuration metadata", "", theme, rem, |mut v| {
+                interactive_value_row(mut v, "provenance-config-metadata", "Metadata", s.provenance.summary.configuration_metadata.label(), theme, rem)
             })
-            interactive_section_pane(mut v, "provenance-legacy-declarations", "Legacy declarations", "", theme, rem, |mut v| {
-                interactive_value_row(mut v, "provenance-legacy-entries", "Legacy entries", s.provenance.summary.legacy_declarations.label(), theme, rem)
+            interactive_section_pane(mut v, "provenance-legacy-declarations", "Older recording notes", "", theme, rem, |mut v| {
+                interactive_value_row(mut v, "provenance-legacy-entries", "Entries", s.provenance.summary.legacy_declarations.label(), theme, rem)
             })
             interactive_section_pane(mut v, "provenance-inspection-notes", "Inspection notes", "", theme, rem, |mut v| {
                 interactive_value_row(mut v, "provenance-notes", "Inspection notes", s.provenance.summary.inspection_notes.label(), theme, rem)
             })
-            interactive_value_row_tone(mut v, "provenance-status", "Provenance status", s.provenance.status.message(), theme, rem, s.provenance.status.tone())
+            interactive_value_row_tone(mut v, "provenance-status", "Status", s.provenance.status.message(), theme, rem, s.provenance.status.tone())
         })
     })
 }
@@ -3021,7 +3020,7 @@ pub fn draw_about_interactive<Msg>(
             mut v,
             "about-header",
             "Prophesee Capture",
-            "Attribution and build metadata; runtime values stay Unknown until supplied by the host.",
+            "",
             s.bridge_state,
             theme,
             rem,
@@ -3034,7 +3033,7 @@ pub fn draw_about_interactive<Msg>(
                 interactive_value_row(mut v, "about-platform", "Platform", s.platform.label(), theme, rem)
                 interactive_value_row(mut v, "about-ui-stack", "UI stack", "Blood v0.0.19 · pkg/ui", theme, rem)
             })
-            interactive_section_pane(mut v, "about-credits", "Open source credits", "Bundled THIRD_PARTY_NOTICES.md retains full notices and license texts.", theme, rem, |mut v| {
+            interactive_section_pane(mut v, "about-credits", "Open source credits", "Full notices are in THIRD_PARTY_NOTICES.md.", theme, rem, |mut v| {
                 interactive_value_row(mut v, "about-credit-blood", "Blood", "v0.0.19 · Anomaly · MIT", theme, rem)
                 interactive_value_row(mut v, "about-credit-pkg-ui", "Blood pkg/ui", "v0.0.19 · Anomaly · MIT", theme, rem)
                 interactive_value_row(mut v, "about-credit-neuromorphic", "Neuromorphic Drivers", "0.17.0 · ICNS · MIT", theme, rem)
@@ -3071,7 +3070,7 @@ pub fn draw_replay_interactive<Msg>(
             mut v,
             "replay-header",
             "Replay",
-            "Replay transport mirrors the pure Blood supervisor state; unavailable observations stay Unknown.",
+            "",
             s.bridge_state,
             theme,
             rem,
@@ -3112,7 +3111,7 @@ priv fn draw_replay_controls_interactive<Msg>(
         mut v,
         "replay-controls-pane",
         "Replay controls",
-        "Transport commands drive the pure Blood supervisor runtime; unconfirmed state stays visible until sync.",
+        "",
         theme,
         rem,
         |mut v| {
@@ -3120,9 +3119,9 @@ priv fn draw_replay_controls_interactive<Msg>(
             interactive_value_row(mut v, "replay-playback-state", "Playback state", interactive_replay_transport_label(s.replay.transport), theme, rem)
             interactive_value_row(mut v, "replay-position", "Position", s.replay.cursor.label(), theme, rem)
             interactive_value_row(mut v, "replay-duration", "Duration", s.replay.timeline.label(), theme, rem)
-            interactive_value_row(mut v, "replay-rate", "Playback rate", "Unknown", theme, rem)
+            interactive_value_row(mut v, "replay-rate", "Playback rate", "Not recorded", theme, rem)
             interactive_value_row(mut v, "replay-loop-range", "Loop range", interactive_replay_selection_range_label(s.replay.selection), theme, rem)
-            interactive_value_row(mut v, "replay-filters", "Filters", "Unknown", theme, rem)
+            interactive_value_row(mut v, "replay-filters", "Filters", "Not recorded", theme, rem)
             v.row("replay-controls-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
                 match s.replay.transport {
                     ReplayTransportLifecycle.Ready { .. } | ReplayTransportLifecycle.Paused { .. } => {
@@ -3133,7 +3132,7 @@ priv fn draw_replay_controls_interactive<Msg>(
                         interactive_disabled_button(mut v, "replay-play", "Play", "Replay is already playing.", theme, rem)
                     }
                     _ => {
-                        interactive_disabled_button(mut v, "replay-play", "Play", "Replay transport is not ready or paused.", theme, rem)
+                        interactive_disabled_button(mut v, "replay-play", "Play", "Replay is not ready.", theme, rem)
                     }
                 }
                 match s.replay.transport {
@@ -3152,20 +3151,20 @@ priv fn draw_replay_controls_interactive<Msg>(
                     InteractiveReplayTime.At { sensor_time_us } => {
                         if playback_ready {
                             let msg = to_msg(InteractiveMsg.Replay(InteractiveReplayMsg.SetInAt { sensor_time_us }))
-                            interactive_button(mut v, "replay-set-in", "Set In", theme, rem, move msg)
+                            interactive_button(mut v, "replay-set-in", "Set in", theme, rem, move msg)
                         } else {
-                            interactive_disabled_button(mut v, "replay-set-in", "Set In", "Replay transport or selection is unavailable.", theme, rem)
+                            interactive_disabled_button(mut v, "replay-set-in", "Set in", "Load a replay first.", theme, rem)
                         }
                         if playback_ready {
                             let msg = to_msg(InteractiveMsg.Replay(InteractiveReplayMsg.SetOutAt { sensor_time_us }))
-                            interactive_button(mut v, "replay-set-out", "Set Out", theme, rem, move msg)
+                            interactive_button(mut v, "replay-set-out", "Set out", theme, rem, move msg)
                         } else {
-                            interactive_disabled_button(mut v, "replay-set-out", "Set Out", "Replay transport or selection is unavailable.", theme, rem)
+                            interactive_disabled_button(mut v, "replay-set-out", "Set out", "Load a replay first.", theme, rem)
                         }
                     }
                     InteractiveReplayTime.Unknown => {
-                        interactive_disabled_button(mut v, "replay-set-in", "Set In", "Replay cursor position is Unknown.", theme, rem)
-                        interactive_disabled_button(mut v, "replay-set-out", "Set Out", "Replay cursor position is Unknown.", theme, rem)
+                        interactive_disabled_button(mut v, "replay-set-in", "Set in", "No cursor position yet.", theme, rem)
+                        interactive_disabled_button(mut v, "replay-set-out", "Set out", "No cursor position yet.", theme, rem)
                     }
                 }
                 if playback_ready {
@@ -3173,17 +3172,17 @@ priv fn draw_replay_controls_interactive<Msg>(
                     let msg = to_msg(InteractiveMsg.Replay(InteractiveReplayMsg.ToggleLoop))
                     interactive_toggle_button(mut v, "replay-loop-toggle", "Loop: ${if looping { "On" } else { "Off" }}", looping, theme, rem, move msg)
                 } else {
-                    interactive_disabled_button(mut v, "replay-loop-toggle", "Loop: Unavailable", "Replay selection is unavailable.", theme, rem)
+                    interactive_disabled_button(mut v, "replay-loop-toggle", "Loop: Unavailable", "Load a replay first.", theme, rem)
                 }
                 if playback_ready && interactive_replay_has_range(s.replay.selection) {
                     let msg = to_msg(InteractiveMsg.Replay(InteractiveReplayMsg.ClearRange))
-                    interactive_button(mut v, "replay-clear-range", "Clear Range", theme, rem, move msg)
+                    interactive_button(mut v, "replay-clear-range", "Clear range", theme, rem, move msg)
                 } else {
-                    interactive_disabled_button(mut v, "replay-clear-range", "Clear Range", "No loop range is selected or replay is unavailable.", theme, rem)
+                    interactive_disabled_button(mut v, "replay-clear-range", "Clear range", "Select a loop range first.", theme, rem)
                 }
                 match s.replay.transport {
                     ReplayTransportLifecycle.Unloaded => {
-                        interactive_disabled_button(mut v, "replay-unload", "Unload", "Replay is already unloaded.", theme, rem)
+                        interactive_disabled_button(mut v, "replay-unload", "Unload", "No replay loaded.", theme, rem)
                     }
                     _ => {
                         let msg = to_msg(InteractiveMsg.Replay(InteractiveReplayMsg.Unload))
@@ -3194,14 +3193,14 @@ priv fn draw_replay_controls_interactive<Msg>(
             match s.replay.transport {
                 ReplayTransportLifecycle.Seeking { .. } => {
                     let msg = to_msg(InteractiveMsg.Replay(InteractiveReplayMsg.CompleteSeek))
-                    interactive_button(mut v, "replay-complete-seek", "Complete Seek", theme, rem, move msg)
+                    interactive_button(mut v, "replay-complete-seek", "Complete seek", theme, rem, move msg)
                 }
                 _ => {
-                    interactive_disabled_button(mut v, "replay-complete-seek", "Complete Seek", "No replay seek is pending.", theme, rem)
+                    interactive_disabled_button(mut v, "replay-complete-seek", "Complete seek", "No seek pending.", theme, rem)
                 }
             }
-            interactive_value_row(mut v, "replay-pending", "Pending confirmation", s.replay.pending.label(), theme, rem)
-            interactive_value_row_tone(mut v, "replay-status", "Replay status", s.replay.failure.message(), theme, rem, interactive_replay_failure_tone(s.replay.failure))
+            interactive_value_row(mut v, "replay-pending", "Pending", s.replay.pending.label(), theme, rem)
+            interactive_value_row_tone(mut v, "replay-status", "Status", s.replay.failure.message(), theme, rem, interactive_replay_failure_tone(s.replay.failure))
         },
     )
 }
@@ -3219,17 +3218,17 @@ priv fn draw_replay_timeline_interactive<Msg>(
         mut v,
         "replay-timeline-pane",
         "Timeline",
-        "Timeline data appears only from a loaded replay recording; unloaded values stay Unknown.",
+        "",
         theme,
         rem,
         |mut v| {
             interactive_value_row(mut v, "replay-timeline-data", "Timeline data", interactive_replay_data_label(s.replay.transport), theme, rem)
             interactive_value_row(mut v, "replay-timeline-range", "Sensor range", s.replay.timeline.label(), theme, rem)
             interactive_value_row(mut v, "replay-timeline-cursor", "Cursor", s.replay.cursor.label(), theme, rem)
-            interactive_value_row(mut v, "replay-timeline-bins", "Activity bins", "Unknown", theme, rem)
+            interactive_value_row(mut v, "replay-timeline-bins", "Activity bins", "Not recorded", theme, rem)
             interactive_value_row(mut v, "replay-timeline-selection", "Selection", interactive_replay_selection_range_label(s.replay.selection), theme, rem)
             let open_msg = to_msg(InteractiveMsg.Replay(InteractiveReplayMsg.RequestOpen))
-            interactive_button(mut v, "replay-timeline-open", "Choose Replay File", theme, rem, move open_msg)
+            interactive_button(mut v, "replay-timeline-open", "Choose replay file", theme, rem, move open_msg)
             if interactive_replay_transport_active(s.replay.transport) && interactive_replay_selection_loaded(s.replay.selection) {
                 let cursor_time = match s.replay.cursor {
                     InteractiveReplayTime.At { sensor_time_us } => sensor_time_us
@@ -3237,12 +3236,12 @@ priv fn draw_replay_timeline_interactive<Msg>(
                 }
                 if s.replay.cursor is .At { .. } {
                     let msg = to_msg(InteractiveMsg.Replay(InteractiveReplayMsg.SeekTo { sensor_time_us: cursor_time }))
-                    interactive_button(mut v, "replay-timeline-seek", "Seek to Cursor", theme, rem, move msg)
+                    interactive_button(mut v, "replay-timeline-seek", "Seek to cursor", theme, rem, move msg)
                 } else {
-                    interactive_disabled_button(mut v, "replay-timeline-seek", "Seek to Cursor", "Replay cursor position is Unknown.", theme, rem)
+                    interactive_disabled_button(mut v, "replay-timeline-seek", "Seek to cursor", "No cursor position yet.", theme, rem)
                 }
             } else {
-                interactive_disabled_button(mut v, "replay-timeline-seek", "Seek to Cursor", "Replay transport or selection is unavailable.", theme, rem)
+                interactive_disabled_button(mut v, "replay-timeline-seek", "Seek to cursor", "Load a replay first.", theme, rem)
             }
         },
     )
@@ -3261,16 +3260,16 @@ priv fn draw_replay_needle_interactive<Msg>(
         mut v,
         "replay-needle-pane",
         "Needle",
-        "Needle observations appear only from real LVDT replay samples; calibration values stay Unknown without a device readback.",
+        "",
         theme,
         rem,
         |mut v| {
             interactive_value_row(mut v, "replay-needle-data", "LVDT data", interactive_replay_data_label(s.replay.transport), theme, rem)
-            interactive_value_row(mut v, "replay-needle-position", "Needle position", "Unknown", theme, rem)
-            interactive_value_row(mut v, "replay-needle-voltage", "LVDT voltage", "Unknown", theme, rem)
-            interactive_value_row(mut v, "replay-needle-calibration", "Calibration", "Unknown", theme, rem)
-            interactive_value_row(mut v, "replay-needle-limits", "Soft limits", "Unknown", theme, rem)
-            interactive_hardware_button(mut v, "replay-needle-calibrate", "Calibrate Needle", InteractiveHardwareRequest.CalibrateNeedle, s.adapter, s.hardware.camera_state, theme, rem, to_msg)
+            interactive_value_row(mut v, "replay-needle-position", "Needle position", "Not recorded", theme, rem)
+            interactive_value_row(mut v, "replay-needle-voltage", "LVDT voltage", "Not recorded", theme, rem)
+            interactive_value_row(mut v, "replay-needle-calibration", "Calibration", "Not recorded", theme, rem)
+            interactive_value_row(mut v, "replay-needle-limits", "Soft limits", "Not recorded", theme, rem)
+            interactive_hardware_button(mut v, "replay-needle-calibrate", "Calibrate needle", InteractiveHardwareRequest.CalibrateNeedle, s.adapter, s.hardware.camera_state, theme, rem, to_msg)
         },
     )
 }
@@ -3288,20 +3287,20 @@ priv fn draw_replay_piezo_interactive<Msg>(
         mut v,
         "replay-piezo-pane",
         "Piezo",
-        "Contact observations appear only from real piezo replay samples; unrecorded values stay Unknown.",
+        "",
         theme,
         rem,
         |mut v| {
             interactive_value_row(mut v, "replay-piezo-data", "Contact data", interactive_replay_data_label(s.replay.transport), theme, rem)
-            interactive_value_row(mut v, "replay-piezo-signal", "Piezo signal", "Unknown", theme, rem)
-            interactive_value_row(mut v, "replay-piezo-contact", "Contact state", "Unknown", theme, rem)
-            interactive_value_row(mut v, "replay-piezo-onsets", "Onsets", "Unknown", theme, rem)
+            interactive_value_row(mut v, "replay-piezo-signal", "Piezo signal", "Not recorded", theme, rem)
+            interactive_value_row(mut v, "replay-piezo-contact", "Contact state", "Not recorded", theme, rem)
+            interactive_value_row(mut v, "replay-piezo-onsets", "Onsets", "Not recorded", theme, rem)
             interactive_value_row(mut v, "replay-piezo-selection", "Selection", s.replay.piezo_selection.label(), theme, rem)
             if interactive_selection_can_clear(s.replay.piezo_selection) {
                 let msg = to_msg(InteractiveMsg.Replay(InteractiveReplayMsg.ClearPiezoSelection))
-                interactive_button(mut v, "replay-piezo-clear", "Clear Selection", theme, rem, move msg)
+                interactive_button(mut v, "replay-piezo-clear", "Clear selection", theme, rem, move msg)
             } else {
-                interactive_disabled_button(mut v, "replay-piezo-clear", "Clear Selection", "No piezo selection is active.", theme, rem)
+                interactive_disabled_button(mut v, "replay-piezo-clear", "Clear selection", "No piezo selection is active.", theme, rem)
             }
         },
     )

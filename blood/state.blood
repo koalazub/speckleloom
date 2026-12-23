@@ -1,5 +1,7 @@
 namespace prophesee_capture
 
+pub const REPLAY_PREVIEW_SLOT_RAW: u32 = 1u32
+
 @derive(Copy, Eq, Show)
 pub enum HardwareState { Unknown, Ready, Unavailable }
 
@@ -27,7 +29,113 @@ pub enum ShellSurface {
 pub enum ReplaySection { Controls, Timeline, Needle, Piezo }
 
 @derive(Copy, Eq, Show)
-pub enum ReplayDataState { Unavailable, Empty }
+pub enum ReplayDataState { Unavailable, Empty, Loaded, Failed }
+
+@derive(Copy, Eq, Show)
+pub struct ReplayActivityReadout {
+    pub total_on: u64
+    pub total_off: u64
+    pub active_bins: u64
+    pub bin_count: u64
+}
+
+pub fn ReplayActivityReadout.label(readout: ReplayActivityReadout) -> str {
+    "${readout.bin_count} bins · ON ${readout.total_on} · OFF ${readout.total_off} · ${readout.active_bins} active"
+}
+
+pub struct ReplayNeedleReadout {
+    pub provenance_label: str
+    pub position_label: str
+    pub voltage_label: str
+    pub calibration_label: str
+    pub limits_label: str
+    pub caveat: str
+    pub sample_count: u64
+    pub dropped_samples: u64
+}
+
+pub struct ReplayPiezoReadout {
+    pub provenance_label: str
+    pub signal_label: str
+    pub contact_label: str
+    pub onsets_label: str
+    pub caveat: str
+    pub sample_count: u64
+    pub dropped_samples: u64
+}
+
+pub struct ReplayPlotSnapshot {
+    pub activity: PlotModel
+    pub needle_displacement: PlotModel
+    pub needle_voltage: PlotModel
+    pub piezo_contact: PlotModel
+    pub activity_readout: ReplayActivityReadout
+    pub needle_readout: ReplayNeedleReadout
+    pub piezo_readout: ReplayPiezoReadout
+}
+
+pub fn replay_plots_unavailable() -> ReplayPlotSnapshot {
+    ReplayPlotSnapshot {
+        activity: PlotModel.for_kind(
+            PlotKind.ActivityTimeline,
+            PlotState.Unavailable,
+            PlotProvenance.Replay,
+            PlotRange { min: 0.0, max: 1.0 },
+            PlotRange { min: 0.0, max: 1.0 },
+        )
+        needle_displacement: PlotModel.for_kind(
+            PlotKind.NeedleDisplacement,
+            PlotState.Unavailable,
+            PlotProvenance.Replay,
+            PlotRange { min: 0.0, max: 1.0 },
+            PlotRange { min: 0.0, max: 1.0 },
+        )
+        needle_voltage: PlotModel.for_kind(
+            PlotKind.NeedleLvdtVoltage,
+            PlotState.Unavailable,
+            PlotProvenance.Replay,
+            PlotRange { min: 0.0, max: 1.0 },
+            PlotRange { min: 0.0, max: 1.0 },
+        )
+        piezo_contact: PlotModel.for_kind(
+            PlotKind.PiezoContact,
+            PlotState.Unavailable,
+            PlotProvenance.Replay,
+            PlotRange { min: 0.0, max: 1.0 },
+            PlotRange { min: 0.0, max: 1.0 },
+        )
+        activity_readout: ReplayActivityReadout {
+            total_on: 0u64
+            total_off: 0u64
+            active_bins: 0u64
+            bin_count: 0u64
+        }
+        needle_readout: ReplayNeedleReadout {
+            provenance_label: "Unavailable"
+            position_label: "Unavailable"
+            voltage_label: "Unavailable"
+            calibration_label: "Unavailable"
+            limits_label: "Unavailable"
+            caveat: "No replay recording is loaded."
+            sample_count: 0u64
+            dropped_samples: 0u64
+        }
+        piezo_readout: ReplayPiezoReadout {
+            provenance_label: "Unavailable"
+            signal_label: "Unavailable"
+            contact_label: "Unavailable"
+            onsets_label: "Unavailable"
+            caveat: "No replay recording is loaded."
+            sample_count: 0u64
+            dropped_samples: 0u64
+        }
+    }
+}
+
+pub enum AppServiceRequest {
+    ListDefaultRecordings
+    OpenRecordingPath { input: str }
+}
 
 pub enum Msg {
     ToggleTheme
@@ -48,6 +156,8 @@ pub enum Msg {
     Interactive(InteractiveMsg)
     ReplayUi(ReplayUiMsg)
     Command(prophesee_capture.commands.CommandMessage)
+    RecordingPicker(RecordingPickerMsg)
+    ReplayTick(u64)
 }
 
 pub struct AppState {
@@ -78,7 +188,7 @@ pub struct AppState {
     pub wavegen_output: WavegenDisplayState = WavegenDisplayState.Unknown
     pub disarm_generation: u64 = 0u64
     pub scope_state: HardwareState = HardwareState.Unknown
-    pub notice: str = "This action requires the live hardware supervisor; no hardware action was taken."
+    pub notice: str = "Connect the hardware, then try again."
     pub show_notice: bool = false
     pub commands: prophesee_capture.commands.CommandsState = prophesee_capture.commands.CommandsState {}
     pub settings: Settings = Settings.default()
@@ -87,15 +197,24 @@ pub struct AppState {
     pub interactive: InteractiveState = InteractiveState {}
     pub replay_ui: ReplayUiModel = ReplayUiModel {}
     pub runtime: Runtime = Runtime.new()
+    pub recording_picker: RecordingPickerState = RecordingPickerState.Closed
+    pub recording_recent: Vec<RecordingFileEntry> = []
+    pub pending_service_request: Option<AppServiceRequest> = .None
+    pub replay_session: ReplaySession = ReplaySession.unloaded()
+    pub replay_generation: u64 = 0u64
+    pub replay_rgba: Vec<u8> = []
+    pub pending_replay_upload: Option<u64> = .None
+    pub replay_plots: ReplayPlotSnapshot = replay_plots_unavailable()
+    pub replay_tick_token: u64 = 0u64
 }
 
 pub fn ShellSurface.label(surface: ShellSurface) -> str {
     match surface {
         ShellSurface.Capture => "Capture"
         ShellSurface.Settings => "Settings"
-        ShellSurface.DeviceControls => "Camera Controls"
-        ShellSurface.RecordingContext => "Recording Context"
-        ShellSurface.Provenance => "Provenance"
+        ShellSurface.DeviceControls => "Camera controls"
+        ShellSurface.RecordingContext => "Recording context"
+        ShellSurface.Provenance => "Recording details"
         ShellSurface.About => "About"
         ShellSurface.Replay => "Replay"
     }
@@ -114,12 +233,14 @@ pub fn ReplayDataState.label(state: ReplayDataState) -> str {
     match state {
         ReplayDataState.Unavailable => "Unavailable"
         ReplayDataState.Empty => "Empty"
+        ReplayDataState.Loaded => "Loaded"
+        ReplayDataState.Failed => "Failed"
     }
 }
 
 pub fn AppState.source_label(s: AppState) -> str {
     match s.selected_source {
-        1u64 => "Synthetic"
+        1u64 => "Test source"
         2u64 => "Replay"
         _ => "Camera"
     }
@@ -127,11 +248,11 @@ pub fn AppState.source_label(s: AppState) -> str {
 
 pub fn AppState.recording_label(s: AppState) -> str {
     match s.recording_phase {
-        RecordingPhase.Idle => "Idle"
-        RecordingPhase.Starting => "Starting"
+        RecordingPhase.Idle => "Not recording"
+        RecordingPhase.Starting => "Starting…"
         RecordingPhase.Recording => "Recording"
-        RecordingPhase.Flushing => "Flushing"
-        RecordingPhase.Completed => "Completed"
+        RecordingPhase.Flushing => "Finishing…"
+        RecordingPhase.Completed => "Saved"
         RecordingPhase.Failed => "Failed"
     }
 }
@@ -147,30 +268,30 @@ pub fn HardwareState.label(state: HardwareState) -> str {
 pub fn WavegenDisplayState.label(state: WavegenDisplayState) -> str {
     match state {
         WavegenDisplayState.Unknown => "Unknown"
-        WavegenDisplayState.ConfirmedOff => "OFF"
-        WavegenDisplayState.ConfirmedOn => "ON"
-        WavegenDisplayState.DisarmPending => "Disarm Pending"
-        WavegenDisplayState.Faulted => "Faulted"
+        WavegenDisplayState.ConfirmedOff => "Off"
+        WavegenDisplayState.ConfirmedOn => "On"
+        WavegenDisplayState.DisarmPending => "Turning off"
+        WavegenDisplayState.Faulted => "Fault"
     }
 }
 
 pub fn WavegenDisplayState.amplifier_caption(state: WavegenDisplayState) -> str {
     match state {
-        WavegenDisplayState.Unknown => "Wavegen output: Unknown (link unavailable — verify amplifier physically)"
-        WavegenDisplayState.ConfirmedOff => "Wavegen output: OFF (confirmed by readback)"
-        WavegenDisplayState.ConfirmedOn => "SHAKER LIVE · OUTPut ON (confirmed by readback)"
-        WavegenDisplayState.DisarmPending => "Wavegen output: Disarm pending (awaiting readback confirmation)"
-        WavegenDisplayState.Faulted => "Wavegen output: Faulted — verify amplifier physically"
+        WavegenDisplayState.Unknown => "Shaker output unknown — verify the amplifier physically"
+        WavegenDisplayState.ConfirmedOff => "Shaker output off"
+        WavegenDisplayState.ConfirmedOn => "Shaker output on — shaker energized"
+        WavegenDisplayState.DisarmPending => "Shaker output turning off — verify the amplifier physically"
+        WavegenDisplayState.Faulted => "Shaker output fault — verify the amplifier physically"
     }
 }
 
 pub fn WavegenDisplayState.badge_caption(state: WavegenDisplayState) -> str {
     match state {
-        WavegenDisplayState.Unknown => "Wavegen: Unknown — verify rig"
-        WavegenDisplayState.ConfirmedOff => "Wavegen: OFF confirmed"
-        WavegenDisplayState.ConfirmedOn => "SHAKER LIVE · OUTPut ON"
-        WavegenDisplayState.DisarmPending => "Wavegen: disarming…"
-        WavegenDisplayState.Faulted => "Wavegen: FAULTED — verify rig"
+        WavegenDisplayState.Unknown => "Shaker output unknown"
+        WavegenDisplayState.ConfirmedOff => "Shaker output off"
+        WavegenDisplayState.ConfirmedOn => "Shaker output on"
+        WavegenDisplayState.DisarmPending => "Turning off shaker output…"
+        WavegenDisplayState.Faulted => "Shaker output fault"
     }
 }
 
@@ -260,7 +381,7 @@ pub fn AppState.report_wavegen_output(mut s: AppState, state: WavegenDisplayStat
     safety.output = next.to_safety()
     s.runtime.safety = safety
     if lost_live_link {
-        s.show_message("Wavegen link lost while output was not confirmed OFF; turn off the power amplifier and the 33521A front-panel output, verify the shaker is de-energized.")
+        s.show_message("Shaker output may still be on. Turn off the power amplifier and the 33521A output, and verify the shaker is de-energized.")
     }
 }
 
@@ -269,7 +390,7 @@ pub fn AppState.show_message(mut s: AppState, text: str) {
     s.show_notice = true
 }
 
-priv fn runtime_error_message(error: RuntimeError) -> str {
+pub fn runtime_error_message(error: RuntimeError) -> str {
     match error {
         RuntimeError.InvalidGeneration { received } => "invalid generation ${received}"
         RuntimeError.SourceClosed => "source is closed"
@@ -296,11 +417,11 @@ priv fn runtime_error_message(error: RuntimeError) -> str {
         RuntimeError.PreparationFailed { .. } => "recording preparation failed"
         RuntimeError.StaleDisarmGeneration { expected, received } => "stale disarm generation ${received}; expected ${expected}"
         RuntimeError.InvalidSafetyTransition { .. } => "invalid safety transition"
-        RuntimeError.DisarmFault { .. } => "Wavegen disarm fault"
+        RuntimeError.DisarmFault { .. } => "shaker disarm fault"
         RuntimeError.SourceSwitchBlockedByDisarm { generation } => "source switch blocked by disarm generation ${generation}"
         RuntimeError.SourceSwitchBlockedByDisarmPending { generation } => "source switch blocked by pending disarm generation ${generation}"
         RuntimeError.SourceSwitchBlockedBySafetyFault { .. } => "source switch blocked by safety fault"
-        RuntimeError.ExitBlockedBySafety { .. } => "exit blocked by Wavegen safety state"
+        RuntimeError.ExitBlockedBySafety { .. } => "exit blocked until shaker output is off"
     }
 }
 
@@ -388,13 +509,7 @@ priv fn replay_section_from_tab(tab: InteractiveReplayTab) -> ReplaySection {
 }
 
 priv fn shortcut_error_message(error: prophesee_capture.commands.ShortcutBindingError) -> str {
-    match error {
-        prophesee_capture.commands.ShortcutBindingError.Settings { .. } => "settings rejected the binding"
-        prophesee_capture.commands.ShortcutBindingError.InvalidKey { key } => "invalid key ${key}"
-        prophesee_capture.commands.ShortcutBindingError.UnsupportedUiKey { key } => "unsupported key ${key}"
-        prophesee_capture.commands.ShortcutBindingError.MissingBinding { action } => "missing binding for ${action.label()}"
-        prophesee_capture.commands.ShortcutBindingError.Conflict { binding, existing, incoming } => "conflict for ${binding} between ${existing.label()} and ${incoming.label()}"
-    }
+    prophesee_capture.commands.shortcut_binding_error_message(error)
 }
 
 priv fn setup_bench_notice_message(notice: SetupBenchNotice) -> str {
@@ -405,10 +520,10 @@ priv fn interactive_blocked_message(blocked: InteractiveBlocked) -> str {
     match blocked {
         InteractiveBlocked.Settings(reason) => "Settings: ${reason.message()}"
         InteractiveBlocked.RecordingContext(reason) => "Recording context: ${reason.message()}"
-        InteractiveBlocked.Provenance(reason) => "Provenance: ${reason.message()}"
+        InteractiveBlocked.Provenance(reason) => "Recording details: ${reason.message()}"
         InteractiveBlocked.Replay(reason) => reason.message()
         InteractiveBlocked.Hardware(reason) => reason.message()
-        InteractiveBlocked.NoPiezoSelection => "Blocked: no piezo selection is active."
+        InteractiveBlocked.NoPiezoSelection => "No piezo selection is active."
     }
 }
 
@@ -433,8 +548,8 @@ priv fn apply_setup_bench_command(mut s: AppState, command: SetupBenchCommand) {
         SetupBenchCommand.OpenRecordingContext => s.surface = ShellSurface.RecordingContext
         SetupBenchCommand.OpenProvenance => s.surface = ShellSurface.Provenance
         SetupBenchCommand.DisarmShaker => s.request_disarm()
-        SetupBenchCommand.ChooseDestinationFolder => s.show_message("Native file dialog adapter is not wired; destination folder was not changed.")
-        SetupBenchCommand.OpenDestinationFolder => s.show_message("Native file dialog adapter is not wired; destination folder was not opened.")
+        SetupBenchCommand.ChooseDestinationFolder => s.show_message("Couldn't choose a folder. Try again.")
+        SetupBenchCommand.OpenDestinationFolder => s.show_message("Couldn't open the destination folder. Try again.")
         SetupBenchCommand.CheckCamera
         | SetupBenchCommand.ReconnectPiezo
         | SetupBenchCommand.ConfigureWavegen(_)
@@ -444,7 +559,7 @@ priv fn apply_setup_bench_command(mut s: AppState, command: SetupBenchCommand) {
         | SetupBenchCommand.ApplyNeedleSoftLimits(_)
         | SetupBenchCommand.RestoreBenchDisplays
         | SetupBenchCommand.ApplyStartupRequirements(_) => {
-            s.show_message("Hardware action unavailable: native supervisor adapter is not wired; no hardware command was issued.")
+            s.show_message("Hardware controls aren't available. Reconnect the instruments, then try again.")
         }
     }
 }
@@ -474,19 +589,19 @@ priv fn apply_interactive_command(mut s: AppState, command: InteractiveCommand) 
             let settings = s.interactive.settings.clone()
             let _ = settings.update(InteractiveSettingsMsg.Rejected { reason: InteractiveSettingsReason.StoreNotWired })
             s.interactive.settings = settings
-            s.show_message("settings store adapter is not wired; no settings were persisted.")
+            s.show_message("Settings weren't saved. Check the settings file, then try again.")
         }
         InteractiveCommand.ResetSettings { scope: _ } => {
             let settings = s.interactive.settings.clone()
             let _ = settings.update(InteractiveSettingsMsg.Rejected { reason: InteractiveSettingsReason.StoreNotWired })
             s.interactive.settings = settings
-            s.show_message("settings store adapter is not wired; playback shortcuts were not reset.")
+            s.show_message("Shortcuts weren't reset. Check the settings file, then try again.")
         }
-        InteractiveCommand.CopyText { text } => {
-            s.show_message("Native clipboard adapter is not wired; copy unavailable for: ${text}")
+        InteractiveCommand.CopyText { text: _ } => {
+            s.show_message("Couldn't copy to the clipboard. Try again.")
         }
         InteractiveCommand.ChooseDestinationFolder => {
-            s.show_message("Native file dialog adapter is not wired; destination folder remains Unknown.")
+            s.show_message("Couldn't choose a folder. Try again.")
         }
         InteractiveCommand.OpenPlaybackShortcuts => open_shortcut_overlay(mut s),
         InteractiveCommand.OpenBenchConfiguration(domain) => {
@@ -510,12 +625,12 @@ priv fn apply_interactive_command(mut s: AppState, command: InteractiveCommand) 
                     let context = s.interactive.recording_context.clone()
                     let _ = context.update(InteractiveContextMsg.Rejected { reason: InteractiveContextReason.ApplyPending })
                     s.interactive.recording_context = context
-                    s.show_message("Recording declaration rejected by supervisor: ${runtime_error_message(error)}")
+                    s.show_message("Couldn't update recording details: ${runtime_error_message(error)}")
                 }
             }
         }
         InteractiveCommand.LoadRecordingContext => {
-            s.show_message("Native file dialog adapter is not wired; recording context file was not loaded.")
+            s.show_message("Couldn't open recording details. Try again.")
         }
         InteractiveCommand.Replay(replay_command) => {
             let interactive = s.interactive.clone()
@@ -529,28 +644,28 @@ priv fn apply_interactive_command(mut s: AppState, command: InteractiveCommand) 
                 .Err(error) => {
                     s.interactive = interactive
                     s.runtime = runtime
-                    s.show_message("Replay command rejected by supervisor: ${runtime_error_message(error)}")
+                    s.show_message("Couldn't run that replay command: ${runtime_error_message(error)}")
                 }
             }
         }
         InteractiveCommand.OpenReplayRecording => {
             s.surface = ShellSurface.Replay
-            s.show_message("Native file dialog adapter is not wired; no replay recording was opened.")
+            open_recording_picker(mut s)
         }
         InteractiveCommand.OpenProvenanceRecording => {
             s.surface = ShellSurface.Provenance
-            s.show_message("Native file dialog adapter is not wired; no recording was selected for provenance.")
+            s.show_message("Open a recording from Source, or enter its path in the recording picker.")
         }
         InteractiveCommand.InspectProvenanceFile => {
             s.surface = ShellSurface.Provenance
-            s.show_message("Provenance inspection requires a selected recording from the native file dialog adapter.")
+            s.show_message("Open a recording in Replay to view its details.")
         }
         InteractiveCommand.HardwareRequest(request) => {
             let interactive = s.interactive.clone()
             let _ = interactive.apply(InteractiveMsg.Hardware(InteractiveHardwareMsg.Rejected { reason: InteractiveHardwareReason.SupervisorUnavailable }))
             interactive.adapter = InteractiveAdapter.Unwired
             s.interactive = interactive
-            s.show_message("${request.label()} blocked: ${InteractiveHardwareReason.SupervisorUnavailable.message()}")
+            s.show_message("${request.label()} isn't available. Reconnect the instruments, then try again.")
         }
     }
 }
@@ -571,43 +686,732 @@ priv fn apply_interactive_message(mut s: AppState, move message: InteractiveMsg)
     }
 }
 
+priv fn open_recording_picker(mut s: AppState) {
+    s.recording_picker = recording_picker_open_default()
+    s.pending_service_request = .Some(AppServiceRequest.ListDefaultRecordings)
+    s.show_notice = false
+}
+
+priv fn apply_recording_picker_message(mut s: AppState, move message: RecordingPickerMsg) {
+    let current = std.mem.replace(mut s.recording_picker, RecordingPickerState.Closed)
+    match move current {
+        RecordingPickerState.Closed => {}
+        RecordingPickerState.Open(dialog) => {
+            let recent = s.recording_recent.clone()
+            let update = recording_picker_update(mut dialog, recent, move message)
+            let action = update.action
+            match move action {
+                RecordingPickerAction.Close => {
+                    s.recording_picker = RecordingPickerState.Closed
+                    s.pending_service_request = .None
+                }
+                RecordingPickerAction.None => {
+                    s.recording_picker = RecordingPickerState.Open(move dialog)
+                }
+                RecordingPickerAction.RequestDefaultListing => {
+                    s.pending_service_request = .Some(AppServiceRequest.ListDefaultRecordings)
+                    s.recording_picker = RecordingPickerState.Open(move dialog)
+                }
+                RecordingPickerAction.OpenPath { input } => {
+                    s.pending_service_request = .Some(AppServiceRequest.OpenRecordingPath { input })
+                    s.recording_picker = RecordingPickerState.Open(move dialog)
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_app_service_requests(mut s: AppState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let request = std.mem.replace(mut s.pending_service_request, .None)
+    match move request {
+        .None => false
+        .Some(AppServiceRequest.ListDefaultRecordings) => {
+            let listing = recording_picker_load_default()
+            let recent = s.recording_recent.clone()
+            let current = std.mem.replace(mut s.recording_picker, RecordingPickerState.Closed)
+            match move current {
+                RecordingPickerState.Closed => {}
+                RecordingPickerState.Open(dialog) => {
+                    let updated = recording_picker_update_listing(mut dialog, move listing, recent)
+                    s.recording_picker = RecordingPickerState.Open(move updated)
+                }
+            }
+            true
+        }
+        .Some(AppServiceRequest.OpenRecordingPath { input }) => {
+            let opened = open_recording_path(mut s, input)
+            match opened {
+                .Ok(()) => true
+                .Err(error) => {
+                    report_recording_open_failure(mut s, move error)
+                    true
+                }
+            }
+        }
+    }
+}
+
+priv fn report_recording_open_failure(mut s: AppState, move error: ReplayOpenError) {
+    let message = error.message()
+    let current = std.mem.replace(mut s.recording_picker, RecordingPickerState.Closed)
+    match move current {
+        RecordingPickerState.Closed => {}
+        RecordingPickerState.Open(dialog) => {
+            let updated = recording_picker_record_open_error(mut dialog, move error)
+            s.recording_picker = RecordingPickerState.Open(move updated)
+        }
+    }
+    s.show_message("Recording couldn't be opened. ${message}")
+}
+
+pub fn open_recording_path(mut s: AppState, input: str) -> Result<(), ReplayOpenError> needs { std.sys.Env, std.sys.Fs } {
+    let resolved = try {
+        resolve_recording_path(input)?
+    } catch {
+        error => return .Err(ReplayOpenError.Path { source: error })
+    }
+    let session = try {
+        ReplaySession.open(resolved.clone())?
+    } catch {
+        error => return .Err(ReplayOpenError.Session { source: error })
+    }
+    if session.is_failed() {
+        return .Err(ReplayOpenError.Session { source: ReplaySessionError.Failed })
+    }
+    if session.is_loaded() {
+        match (session.metadata.first_timestamp_us, session.metadata.last_timestamp_us) {
+            (.Some(_), .Some(_)) => {}
+            _ => return .Err(ReplayOpenError.Session { source: ReplaySessionError.Empty }),
+        }
+    }
+    commit_replay_session(mut s, resolved, move session)
+}
+
+priv fn commit_replay_session(mut s: AppState, resolved: str, move session: ReplaySession) -> Result<(), ReplayOpenError> {
+    let empty = session.is_empty()
+    let first_us = match session.metadata.first_timestamp_us {
+        .Some(value) => value
+        .None => 0u64
+    }
+    let last_us = match session.metadata.last_timestamp_us {
+        .Some(value) => value
+        .None => first_us
+    }
+    let runtime = s.runtime
+    match runtime.replay {
+        ReplayTransportLifecycle.Unloaded => {}
+        _ => match runtime.unload_replay() {
+            .Ok(()) => {}
+            .Err(error) => return .Err(ReplayOpenError.Runtime { source: error }),
+        }
+    }
+    let next_generation = if s.replay_generation == std.u64.MAX {
+        1u64
+    } else {
+        s.replay_generation + 1u64
+    }
+    match runtime.load_replay(next_generation) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(ReplayOpenError.Runtime { source: error }),
+    }
+    if empty {
+        match runtime.unload_replay() {
+            .Ok(()) => {}
+            .Err(error) => return .Err(ReplayOpenError.Runtime { source: error }),
+        }
+    } else {
+        match runtime.replay_ready(next_generation) {
+            .Ok(()) => {}
+            .Err(error) => return .Err(ReplayOpenError.Runtime { source: error }),
+        }
+    }
+    let plots = build_replay_plots(session, s.settings.clone())
+    let needle_state: ReplayDataState = if plots.needle_readout.sample_count > 0u64 {
+        ReplayDataState.Loaded
+    } else if !empty && session.metadata.has_lvdt_channel {
+        ReplayDataState.Empty
+    } else {
+        ReplayDataState.Unavailable
+    }
+    let piezo_state: ReplayDataState = if plots.piezo_readout.sample_count > 0u64 {
+        ReplayDataState.Loaded
+    } else if !empty && session.metadata.has_piezo_channel {
+        ReplayDataState.Empty
+    } else {
+        ReplayDataState.Unavailable
+    }
+    let model = s.replay_ui.clone()
+    match replay_ui_unload(mut model) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(ReplayOpenError.Ui { source: error }),
+    }
+    match replay_ui_load_started(mut model, resolved.clone()) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(ReplayOpenError.Ui { source: error }),
+    }
+    let bounds = ReplayUiBounds { start_us: first_us, end_us_inclusive: last_us }
+    match replay_ui_load_succeeded(mut model, bounds, Option.Some(ReplayUiRate.Normal), empty) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(ReplayOpenError.Ui { source: error }),
+    }
+    let empty_filters: Vec<ReplayUiFilterEntry> = []
+    let _ = replay_ui_confirm_filters(mut model, move empty_filters, false)
+    let interactive_replay = s.interactive.replay.clone()
+    interactive_replay.sync_from_runtime(runtime)
+    if !empty {
+        interactive_replay.timeline = InteractiveReplaySpan.Known {
+            start_sensor_time_us: first_us
+            end_sensor_time_us_exclusive: last_us.saturating_add(1u64)
+        }
+        interactive_replay.cursor = InteractiveReplayTime.At { sensor_time_us: first_us }
+    }
+    let entry = RecordingFileEntry {
+        name: recording_path_display_name(resolved.clone())
+        path: resolved.clone()
+        size_bytes: session.metadata.source_bytes
+    }
+    let recent: Vec<RecordingFileEntry> = []
+    recent.push(entry)
+    let recent_index = 0u64
+    while recent_index < s.recording_recent.len() && recent.len() < 16u64 {
+        match s.recording_recent.get_cloned(recent_index) {
+            .Some(existing) => {
+                if existing.path != resolved {
+                    recent.push(existing)
+                }
+            }
+            .None => {}
+        }
+        recent_index += 1u64
+    }
+    let preview_width = session.metadata.width
+    let preview_height = session.metadata.height
+    s.runtime = runtime
+    s.replay_generation = next_generation
+    s.replay_session = move session
+    s.replay_ui = model
+    s.replay_plots = move plots
+    s.interactive.replay = interactive_replay
+    s.recording_recent = move recent
+    s.recording_picker = RecordingPickerState.Closed
+    s.pending_service_request = .None
+    s.pending_replay_upload = .None
+    s.preview_image = ui.ImageId.none()
+    s.selected_source = 2u64
+    s.setup_bench.setup.source = SourceSelection.Replay
+    s.show_notice = false
+    s.replay_controls_state = if empty { ReplayDataState.Empty } else { ReplayDataState.Loaded }
+    s.replay_timeline_state = if empty { ReplayDataState.Empty } else { ReplayDataState.Loaded }
+    s.replay_needle_state = needle_state
+    s.replay_piezo_state = piezo_state
+    s.preview_width = preview_width
+    s.preview_height = preview_height
+    if empty {
+        s.replay_rgba.clear()
+        s.preview_sequence = 0u64
+        s.preview_sensor_clock_us = first_us
+        s.preview_positive = 0u64
+        s.preview_negative = 0u64
+        s.show_message("Recording contains no sensor messages: ${resolved}")
+    } else {
+        refresh_replay_frame(mut s)
+    }
+    .Ok(())
+}
+
+priv fn refresh_replay_frame(mut s: AppState) {
+    let session = std.mem.replace(mut s.replay_session, ReplaySession.unloaded())
+    let state = session.state
+    if state is .Empty {
+        s.replay_session = move session
+        s.pending_replay_upload = .None
+        s.preview_image = ui.ImageId.none()
+        return
+    }
+    if !(state is .Loaded) {
+        s.replay_session = move session
+        s.pending_replay_upload = .None
+        s.preview_image = ui.ImageId.none()
+        return
+    }
+    let width = session.metadata.width
+    let height = session.metadata.height
+    if width == 0u32 || height == 0u32 {
+        s.replay_session = move session
+        s.pending_replay_upload = .None
+        s.preview_image = ui.ImageId.none()
+        s.show_message("Replay preview failed: recording geometry is invalid.")
+        return
+    }
+    let required = width.to_u64().saturating_mul(height.to_u64()).saturating_mul(4u64)
+    if required == 0u64 || required > MAX_PREVIEW_MEMORY_BYTES {
+        s.replay_session = move session
+        s.pending_replay_upload = .None
+        s.preview_image = ui.ImageId.none()
+        s.show_message("Replay preview failed: frame buffer exceeds the preview memory limit.")
+        return
+    }
+    let pixels = std.mem.replace(mut s.replay_rgba, Vec.new<u8>())
+    if pixels.len() != required {
+        pixels = Vec.filled<u8>(required, 0u8)
+    }
+    let result: Result<ReplaySessionFrameStats, ReplaySessionError> = try {
+        let view: [u8] = pixels.view_of_mut()
+        .Ok(session.preview_frame_into(REPLAY_SESSION_DEFAULT_WINDOW_US, mut view)?)
+    } catch {
+        err => .Err(err)
+    }
+    s.replay_session = move session
+    s.replay_rgba = move pixels
+    match result {
+        .Ok(stats) => {
+            s.preview_width = stats.width
+            s.preview_height = stats.height
+            s.preview_sequence = stats.sequence
+            s.preview_sensor_clock_us = stats.timestamp_us
+            s.preview_positive = stats.on_count
+            s.preview_negative = stats.off_count
+            s.pending_replay_upload = .Some(stats.sequence)
+            s.preview_image = ui.ImageId.none()
+        }
+        .Err(error) => {
+            s.pending_replay_upload = .None
+            s.preview_image = ui.ImageId.none()
+            s.show_message("Replay preview failed: ${error.message()}")
+        }
+    }
+}
+
+priv fn sync_replay_interactive_after_transport(mut s: AppState) {
+    let interactive_replay = s.interactive.replay.clone()
+    interactive_replay.sync_from_runtime(s.runtime)
+    if s.replay_session.is_loaded() {
+        match (s.replay_session.metadata.first_timestamp_us, s.replay_session.metadata.last_timestamp_us) {
+            (.Some(first_us), .Some(last_us)) => {
+                interactive_replay.timeline = InteractiveReplaySpan.Known {
+                    start_sensor_time_us: first_us
+                    end_sensor_time_us_exclusive: last_us.saturating_add(1u64)
+                }
+            }
+            _ => {}
+        }
+        interactive_replay.cursor = InteractiveReplayTime.At { sensor_time_us: s.replay_session.cursor_us }
+    }
+    s.interactive.replay = interactive_replay
+}
+
+priv fn update_replay_cursor_models(mut s: AppState, cursor_us: u64) {
+    let model = s.replay_ui.clone()
+    let _ = replay_ui_confirm_cursor(mut model, cursor_us)
+    s.replay_ui = model
+    let interactive_replay = s.interactive.replay.clone()
+    interactive_replay.cursor = InteractiveReplayTime.At { sensor_time_us: cursor_us }
+    s.interactive.replay = interactive_replay
+}
+
 priv fn replay_ui_command_failure(mut s: AppState, detail: str) {
-    s.show_message("Replay transport unavailable: ${detail}")
+    s.show_message("Couldn't run that replay command. ${detail}")
+}
+
+priv fn replay_fmt_f64(value: f64, decimals: u64) -> str {
+    if std.f64.is_finite(value) {
+        std.text.fmt_f64_fixed(value, decimals)
+    } else {
+        "Unknown"
+    }
+}
+
+priv fn replay_unavailable_plot(kind: PlotKind, state: PlotState) -> PlotModel {
+    PlotModel.for_kind(
+        kind,
+        state,
+        PlotProvenance.Replay,
+        PlotRange { min: 0.0, max: 1.0 },
+        PlotRange { min: 0.0, max: 1.0 },
+    )
+}
+
+priv fn replay_activity_series(session: ReplaySession) -> PlotActivitySeries {
+    let bins: Vec<PlotActivityBin> = Vec.with_capacity<PlotActivityBin>(session.metadata.activity_bins.len())
+    let first_us = match session.metadata.first_timestamp_us {
+        .Some(value) => value
+        .None => 0u64
+    }
+    let last_us = match session.metadata.last_timestamp_us {
+        .Some(value) => value
+        .None => first_us
+    }
+    let span = last_us.saturating_sub(first_us).saturating_add(1u64)
+    let count = session.metadata.activity_bins.len()
+    let index = 0u64
+    while index < count {
+        match session.metadata.activity_bins.get_cloned(index) {
+            .Some(bucket) => {
+                let offset = if count == 0u64 { 0u64 } else { span.saturating_mul(index) / count }
+                bins.push(PlotActivityBin {
+                    start_us: first_us.saturating_add(offset)
+                    count: bucket.on_count.saturating_add(bucket.off_count)
+                })
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    PlotActivitySeries { bins: move bins, provenance: PlotProvenance.Replay }
+}
+
+priv fn replay_activity_readout(session: ReplaySession) -> ReplayActivityReadout {
+    let total_on = 0u64
+    let total_off = 0u64
+    let active_bins = 0u64
+    let index = 0u64
+    let count = session.metadata.activity_bins.len()
+    while index < count {
+        match session.metadata.activity_bins.get_cloned(index) {
+            .Some(bucket) => {
+                total_on = total_on.saturating_add(bucket.on_count)
+                total_off = total_off.saturating_add(bucket.off_count)
+                if bucket.on_count > 0u64 || bucket.off_count > 0u64 {
+                    active_bins += 1u64
+                }
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    ReplayActivityReadout { total_on, total_off, active_bins, bin_count: count }
+}
+
+priv fn replay_needle_readout_from(mapping: NeedleReplayMapping, limits: NeedleSoftLimits) -> ReplayNeedleReadout {
+    let position_label = match mapping.provenance {
+        NeedleReplayProvenance.MeasuredLvdtCalibrated => match (mapping.center_mm, mapping.amplitude_mm) {
+            (.Some(center), .Some(amplitude)) => "center ${replay_fmt_f64(center, 2u64)} mm · ±${replay_fmt_f64(amplitude, 2u64)} mm"
+            _ => "Unavailable"
+        }
+        NeedleReplayProvenance.MeasuredLvdtUncalibrated => "Unavailable (uncalibrated LVDT)"
+        NeedleReplayProvenance.RelativePiezoApproximation => "Unavailable (relative piezo approximation)"
+        NeedleReplayProvenance.AppliedWaveformEstimateOnly => "Unavailable (waveform estimate only)"
+        NeedleReplayProvenance.Unavailable => "Unavailable"
+    }
+    let voltage_label = match (mapping.raw_voltage_min_v, mapping.raw_voltage_max_v) {
+        (.Some(low), .Some(high)) => "${replay_fmt_f64(low, 3u64)} to ${replay_fmt_f64(high, 3u64)} V"
+        _ => match mapping.provenance {
+            NeedleReplayProvenance.RelativePiezoApproximation => "No LVDT voltage channel"
+            _ => "Unavailable"
+        }
+    }
+    let calibration_label = match mapping.provenance {
+        NeedleReplayProvenance.MeasuredLvdtCalibrated => "Recorded calibration applied"
+        NeedleReplayProvenance.MeasuredLvdtUncalibrated => "Uncalibrated"
+        NeedleReplayProvenance.RelativePiezoApproximation => "Not calibrated millimetres"
+        NeedleReplayProvenance.AppliedWaveformEstimateOnly => "Estimate only"
+        NeedleReplayProvenance.Unavailable => "Unavailable"
+    }
+    let limits_label = "${replay_fmt_f64(limits.min_mm, 1u64)} to ${replay_fmt_f64(limits.max_mm, 1u64)} mm · ${mapping.proximity.label()}"
+    ReplayNeedleReadout {
+        provenance_label: mapping.provenance.label().clone()
+        position_label
+        voltage_label
+        calibration_label
+        limits_label
+        caveat: mapping.caveat().clone()
+        sample_count: mapping.lvdt_sample_count
+        dropped_samples: mapping.dropped_samples
+    }
+}
+
+priv fn replay_piezo_readout_from(mapping: NeedleReplayMapping) -> ReplayPiezoReadout {
+    let is_approximation = mapping.provenance is .RelativePiezoApproximation
+    let signal_label = if is_approximation {
+        match (mapping.baseline_raw, mapping.peak_to_peak_raw) {
+            (.Some(baseline), .Some(peak_to_peak)) => "baseline ${replay_fmt_f64(baseline, 2u64)} counts · peak-to-peak ${replay_fmt_f64(peak_to_peak, 2u64)} counts"
+            _ => "Recorded relative piezo signal"
+        }
+    } else if mapping.piezo_sample_count > 0u64 {
+        "Recorded piezo signal"
+    } else if mapping.has_piezo_channel {
+        "No piezo samples"
+    } else {
+        "Unavailable"
+    }
+    let contact_label = if is_approximation {
+        "Unknown (relative approximation)"
+    } else {
+        "Unavailable"
+    }
+    let onsets_label = if mapping.piezo_sample_count > 0u64 {
+        "Unavailable (no onset detector)"
+    } else {
+        "Unavailable"
+    }
+    ReplayPiezoReadout {
+        provenance_label: mapping.provenance.label().clone()
+        signal_label
+        contact_label
+        onsets_label
+        caveat: mapping.caveat().clone()
+        sample_count: mapping.piezo_sample_count
+        dropped_samples: mapping.dropped_samples
+    }
+}
+
+priv fn build_replay_plots(session: ReplaySession, settings: Settings) -> ReplayPlotSnapshot {
+    let activity = activity_timeline_plot(replay_activity_series(session))
+    let activity_readout = replay_activity_readout(session)
+    let limits = settings.needle_soft_limits.clone()
+    let mapping_option: Option<NeedleReplayMapping> = try {
+        .Some(session.needle_mapping(
+            settings.needle_calibration.clone(),
+            limits.clone(),
+            Option<AppliedWaveform>.None,
+        )?)
+    } catch {
+        _ => .None
+    }
+    match mapping_option {
+        .Some(mapping) => ReplayPlotSnapshot {
+            activity
+            needle_displacement: needle_displacement_plot(mapping)
+            needle_voltage: needle_lvdt_voltage_plot(mapping)
+            piezo_contact: piezo_contact_plot(mapping)
+            activity_readout
+            needle_readout: replay_needle_readout_from(mapping, limits)
+            piezo_readout: replay_piezo_readout_from(mapping)
+        }
+        .None => ReplayPlotSnapshot {
+            activity
+            needle_displacement: replay_unavailable_plot(PlotKind.NeedleDisplacement, PlotState.Unavailable)
+            needle_voltage: replay_unavailable_plot(PlotKind.NeedleLvdtVoltage, PlotState.Unavailable)
+            piezo_contact: replay_unavailable_plot(PlotKind.PiezoContact, PlotState.Unavailable)
+            activity_readout
+            needle_readout: ReplayNeedleReadout {
+                provenance_label: "Unavailable"
+                position_label: "Unavailable"
+                voltage_label: "Unavailable"
+                calibration_label: "Unavailable"
+                limits_label: "Unavailable"
+                caveat: "Needle mapping unavailable for this recording."
+                sample_count: 0u64
+                dropped_samples: 0u64
+            }
+            piezo_readout: ReplayPiezoReadout {
+                provenance_label: "Unavailable"
+                signal_label: "Unavailable"
+                contact_label: "Unavailable"
+                onsets_label: "Unavailable"
+                caveat: "Piezo mapping unavailable for this recording."
+                sample_count: 0u64
+                dropped_samples: 0u64
+            }
+        }
+    }
+}
+
+priv fn apply_replay_seek(mut s: AppState, target_us: u64) -> bool {
+    if !s.replay_session.is_loaded() {
+        replay_ui_command_failure(mut s, "Open a recording first.")
+        return false
+    }
+    let session = std.mem.replace(mut s.replay_session, ReplaySession.unloaded())
+    let result: Result<u64, ReplaySessionError> = try {
+        .Ok(session.seek(target_us)?)
+    } catch {
+        err => .Err(err)
+    }
+    s.replay_session = move session
+    match result {
+        .Ok(cursor) => {
+            update_replay_cursor_models(mut s, cursor)
+            refresh_replay_frame(mut s)
+            true
+        }
+        .Err(error) => {
+            replay_ui_command_failure(mut s, error.message())
+            false
+        }
+    }
+}
+
+priv fn apply_replay_step(mut s: AppState, forward: bool) -> bool {
+    if !s.replay_session.is_loaded() {
+        replay_ui_command_failure(mut s, "Open a recording first.")
+        return false
+    }
+    let session = std.mem.replace(mut s.replay_session, ReplaySession.unloaded())
+    let result: Result<u64, ReplaySessionError> = try {
+        if forward {
+            .Ok(session.step_forward(REPLAY_SESSION_DEFAULT_WINDOW_US)?)
+        } else {
+            .Ok(session.step_backward(REPLAY_SESSION_DEFAULT_WINDOW_US)?)
+        }
+    } catch {
+        err => .Err(err)
+    }
+    s.replay_session = move session
+    match result {
+        .Ok(cursor) => {
+            update_replay_cursor_models(mut s, cursor)
+            refresh_replay_frame(mut s)
+            true
+        }
+        .Err(error) => {
+            replay_ui_command_failure(mut s, error.message())
+            false
+        }
+    }
+}
+
+priv fn apply_replay_reset(mut s: AppState) -> bool {
+    if !s.replay_session.is_loaded() {
+        let .Some(bounds) = s.replay_ui.bounds else {
+            replay_ui_command_failure(mut s, "Open a recording first.")
+            return false
+        }
+        update_replay_cursor_models(mut s, bounds.start_us)
+        return true
+    }
+    let session = std.mem.replace(mut s.replay_session, ReplaySession.unloaded())
+    let result: Result<u64, ReplaySessionError> = try {
+        .Ok(session.reset()?)
+    } catch {
+        err => .Err(err)
+    }
+    s.replay_session = move session
+    match result {
+        .Ok(cursor) => {
+            update_replay_cursor_models(mut s, cursor)
+            refresh_replay_frame(mut s)
+            true
+        }
+        .Err(error) => {
+            replay_ui_command_failure(mut s, error.message())
+            false
+        }
+    }
+}
+
+priv fn apply_replay_range_edge(mut s: AppState, is_in: bool, sensor_time_us: u64) {
+    let .Some(bounds) = s.replay_ui.bounds else {
+        replay_ui_command_failure(mut s, "Open a recording first.")
+        return
+    }
+    let selection_result = if is_in {
+        replay_ui_selection_set_in(s.replay_ui.range, sensor_time_us, bounds)
+    } else {
+        replay_ui_selection_set_out(s.replay_ui.range, sensor_time_us, bounds)
+    }
+    let selection = match selection_result {
+        .Ok(value) => value
+        .Err(error) => {
+            replay_ui_command_failure(mut s, error.message())
+            return
+        }
+    }
+    match selection {
+        ReplayUiRangeSelection.Loop { range } => {
+            let runtime = s.runtime
+            match runtime.set_replay_range(range.start_us, range.end_us.saturating_add(1u64)) {
+                .Ok(()) => s.runtime = runtime
+                .Err(error) => {
+                    replay_ui_command_failure(mut s, runtime_error_message(error))
+                    return
+                }
+            }
+        }
+        ReplayUiRangeSelection.InOnly { .. }
+        | ReplayUiRangeSelection.OutOnly { .. }
+        | ReplayUiRangeSelection.None => {
+            let runtime = s.runtime
+            match runtime.replay_selection {
+                ReplaySelection.Loaded { range: ReplayRangeSelection.Selected { .. }, .. } => {
+                    match runtime.clear_replay_range() {
+                        .Ok(()) => s.runtime = runtime
+                        .Err(error) => {
+                            replay_ui_command_failure(mut s, runtime_error_message(error))
+                            return
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let model = s.replay_ui.clone()
+    if !replay_ui_confirm_range(mut model, selection) {
+        replay_ui_command_failure(mut s, "The loop range couldn't be updated.")
+        return
+    }
+    s.replay_ui = model
+    let interactive_replay = s.interactive.replay.clone()
+    interactive_replay.selection = s.runtime.replay_selection
+    s.interactive.replay = interactive_replay
+}
+
+priv fn apply_replay_play(mut s: AppState, play_again: bool) -> bool {
+    if play_again {
+        if !apply_replay_reset(mut s) {
+            return false
+        }
+    }
+    let runtime = s.runtime
+    match runtime.play_replay() {
+        .Ok(()) => {
+            s.runtime = runtime
+            let model = s.replay_ui.clone()
+            match replay_ui_confirm_playback(mut model, true) {
+                .Ok(()) => {
+                    s.replay_ui = model
+                    sync_replay_interactive_after_transport(mut s)
+                    true
+                }
+                .Err(error) => {
+                    replay_ui_command_failure(mut s, error.message())
+                    false
+                }
+            }
+        }
+        .Err(_) => {
+            replay_ui_command_failure(mut s, "Open a recording first.")
+            false
+        }
+    }
+}
+
+priv fn apply_replay_pause(mut s: AppState) {
+    let runtime = s.runtime
+    match runtime.pause_replay() {
+        .Ok(()) => {
+            s.runtime = runtime
+            let model = s.replay_ui.clone()
+            match replay_ui_confirm_playback(mut model, false) {
+                .Ok(()) => {
+                    s.replay_ui = model
+                    sync_replay_interactive_after_transport(mut s)
+                }
+                .Err(error) => replay_ui_command_failure(mut s, error.message()),
+            }
+        }
+        .Err(_) => replay_ui_command_failure(mut s, "Replay isn't playing."),
+    }
 }
 
 priv fn apply_replay_ui_command(mut s: AppState, command: ReplayUiCommand) {
     match command {
-        ReplayUiCommand.Play | ReplayUiCommand.PlayAgain => {
-            let runtime = s.runtime
-            match runtime.play_replay() {
-                .Ok(()) => {
-                    s.runtime = runtime
-                    let model = s.replay_ui.clone()
-                    match replay_ui_confirm_playback(mut model, true) {
-                        .Ok(()) => s.replay_ui = model,
-                        .Err(error) => replay_ui_command_failure(mut s, error.message()),
-                    }
-                }
-                .Err(_) => replay_ui_command_failure(mut s, "replay source is not ready."),
-            }
+        ReplayUiCommand.Play => {
+            let _ = apply_replay_play(mut s, false)
         }
-        ReplayUiCommand.Pause => {
-            let runtime = s.runtime
-            match runtime.pause_replay() {
-                .Ok(()) => {
-                    s.runtime = runtime
-                    let model = s.replay_ui.clone()
-                    match replay_ui_confirm_playback(mut model, false) {
-                        .Ok(()) => s.replay_ui = model,
-                        .Err(error) => replay_ui_command_failure(mut s, error.message()),
-                    }
-                }
-                .Err(_) => replay_ui_command_failure(mut s, "replay is not playing."),
-            }
+        ReplayUiCommand.PlayAgain => {
+            let _ = apply_replay_play(mut s, true)
         }
-        ReplayUiCommand.StepForward => replay_ui_command_failure(mut s, "step requires a loaded replay decoder."),
-        ReplayUiCommand.Seek { .. } => replay_ui_command_failure(mut s, "seek requires a loaded replay decoder."),
-        ReplayUiCommand.SetIn { .. } | ReplayUiCommand.SetOut { .. } => replay_ui_command_failure(mut s, "range selection requires a loaded replay decoder."),
+        ReplayUiCommand.Pause => apply_replay_pause(mut s),
+        ReplayUiCommand.StepForward => {
+            let _ = apply_replay_step(mut s, true)
+        }
+        ReplayUiCommand.Seek { sensor_time_us } => {
+            let _ = apply_replay_seek(mut s, sensor_time_us)
+        }
+        ReplayUiCommand.SetIn { sensor_time_us } => apply_replay_range_edge(mut s, true, sensor_time_us),
+        ReplayUiCommand.SetOut { sensor_time_us } => apply_replay_range_edge(mut s, false, sensor_time_us),
         ReplayUiCommand.ClearRange => {
             let runtime = s.runtime
             match runtime.clear_replay_range() {
@@ -616,11 +1420,14 @@ priv fn apply_replay_ui_command(mut s: AppState, command: ReplayUiCommand) {
                     let model = s.replay_ui.clone()
                     if replay_ui_confirm_range(mut model, ReplayUiRangeSelection.None) {
                         s.replay_ui = model
+                        let interactive_replay = s.interactive.replay.clone()
+                        interactive_replay.selection = s.runtime.replay_selection
+                        s.interactive.replay = interactive_replay
                     } else {
-                        replay_ui_command_failure(mut s, "range state could not be confirmed.")
+                        replay_ui_command_failure(mut s, "The loop range couldn't be updated.")
                     }
                 }
-                .Err(_) => replay_ui_command_failure(mut s, "no replay range is active."),
+                .Err(_) => replay_ui_command_failure(mut s, "No loop range is set."),
             }
         }
         ReplayUiCommand.SetLoop { enabled, .. } => {
@@ -632,11 +1439,14 @@ priv fn apply_replay_ui_command(mut s: AppState, command: ReplayUiCommand) {
                     let model = s.replay_ui.clone()
                     if replay_ui_confirm_loop(mut model, enabled) {
                         s.replay_ui = model
+                        let interactive_replay = s.interactive.replay.clone()
+                        interactive_replay.selection = s.runtime.replay_selection
+                        s.interactive.replay = interactive_replay
                     } else {
-                        replay_ui_command_failure(mut s, "loop state could not be confirmed.")
+                        replay_ui_command_failure(mut s, "Loop playback couldn't be updated.")
                     }
                 }
-                .Err(_) => replay_ui_command_failure(mut s, "replay loop requires a loaded replay selection."),
+                .Err(_) => replay_ui_command_failure(mut s, "Set a loop range first."),
             }
         }
         ReplayUiCommand.SetRate { rate } => {
@@ -657,14 +1467,107 @@ priv fn apply_replay_ui_command(mut s: AppState, command: ReplayUiCommand) {
                 s.replay_ui = model
             }
         }
-        ReplayUiCommand.Export { .. } => replay_ui_command_failure(mut s, "clip export requires a loaded replay decoder."),
+        ReplayUiCommand.Export { .. } => replay_ui_command_failure(mut s, "Clip export isn't available yet."),
         ReplayUiCommand.CancelExport => {
             let model = s.replay_ui.clone()
             if replay_ui_confirm_export(mut model, ReplayUiExportState.Cancelling) {
                 s.replay_ui = model
             }
         }
+        ReplayUiCommand.Reset => {
+            let _ = apply_replay_reset(mut s)
+        }
     }
+}
+
+priv fn apply_replay_tick(mut s: AppState) {
+    if !(s.replay_ui.phase is ReplayUiPhase.Playing) {
+        return
+    }
+    let .Some(bounds) = s.replay_ui.bounds else {
+        return
+    }
+    let window_us = REPLAY_SESSION_DEFAULT_WINDOW_US
+    let cursor_us = if s.replay_session.is_loaded() {
+        s.replay_session.cursor_us
+    } else {
+        s.replay_ui.cursor_us
+    }
+    let loop_range: Option<ReplayUiRange> = if s.replay_ui.loop_enabled {
+        match s.replay_ui.range {
+            ReplayUiRangeSelection.Loop { range } => .Some(range)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let target = cursor_us.saturating_add(window_us)
+    let wrap = false
+    match loop_range {
+        .Some(range) => {
+            if cursor_us >= range.end_us || target > range.end_us {
+                wrap = true
+                target = range.start_us
+            } else if target < range.start_us {
+                target = range.start_us
+            }
+        }
+        .None => {}
+    }
+    if !wrap && target > bounds.end_us_inclusive {
+        let end_cursor = bounds.end_us_inclusive
+        if s.replay_session.is_loaded() {
+            let session = std.mem.replace(mut s.replay_session, ReplaySession.unloaded())
+            let result: Result<u64, ReplaySessionError> = try {
+                .Ok(session.seek(end_cursor)?)
+            } catch {
+                err => .Err(err)
+            }
+            s.replay_session = move session
+            match result {
+                .Ok(_) => {}
+                .Err(error) => replay_ui_command_failure(mut s, error.message()),
+            }
+        }
+        update_replay_cursor_models(mut s, end_cursor)
+        let model = s.replay_ui.clone()
+        match replay_ui_apply_event(mut model, ReplayUiLifecycleEvent.PlaybackEnded) {
+            .Ok(()) => s.replay_ui = model
+            .Err(error) => replay_ui_command_failure(mut s, error.message()),
+        }
+        match s.runtime.replay {
+            ReplayTransportLifecycle.Playing { .. } => {
+                let runtime = s.runtime
+                match runtime.pause_replay() {
+                    .Ok(()) => {
+                        s.runtime = runtime
+                        sync_replay_interactive_after_transport(mut s)
+                    }
+                    .Err(error) => replay_ui_command_failure(mut s, runtime_error_message(error)),
+                }
+            }
+            _ => sync_replay_interactive_after_transport(mut s),
+        }
+        refresh_replay_frame(mut s)
+        return
+    }
+    if s.replay_session.is_loaded() {
+        let session = std.mem.replace(mut s.replay_session, ReplaySession.unloaded())
+        let result: Result<u64, ReplaySessionError> = try {
+            .Ok(session.seek(target)?)
+        } catch {
+            err => .Err(err)
+        }
+        s.replay_session = move session
+        match result {
+            .Ok(cursor) => update_replay_cursor_models(mut s, cursor),
+            .Err(error) => replay_ui_command_failure(mut s, error.message()),
+        }
+    } else {
+        let clamped = bounds.clamp(target)
+        update_replay_cursor_models(mut s, clamped)
+    }
+    refresh_replay_frame(mut s)
 }
 
 priv fn apply_replay_ui_message(mut s: AppState, move message: ReplayUiMsg) {
@@ -674,6 +1577,145 @@ priv fn apply_replay_ui_message(mut s: AppState, move message: ReplayUiMsg) {
     for command in update.commands {
         apply_replay_ui_command(mut s, command)
     }
+}
+
+priv fn replay_rate_next(rate: Option<ReplayUiRate>, up: bool) -> Option<ReplayUiRate> {
+    match rate {
+        .Some(current) => if up {
+            match current {
+                ReplayUiRate.Tenth => .Some(ReplayUiRate.Quarter)
+                ReplayUiRate.Quarter => .Some(ReplayUiRate.Half)
+                ReplayUiRate.Half => .Some(ReplayUiRate.Normal)
+                ReplayUiRate.Normal => .Some(ReplayUiRate.Double)
+                ReplayUiRate.Double => .None
+            }
+        } else {
+            match current {
+                ReplayUiRate.Double => .Some(ReplayUiRate.Normal)
+                ReplayUiRate.Normal => .Some(ReplayUiRate.Half)
+                ReplayUiRate.Half => .Some(ReplayUiRate.Quarter)
+                ReplayUiRate.Quarter => .Some(ReplayUiRate.Tenth)
+                ReplayUiRate.Tenth => .None
+            }
+        }
+        .None => .Some(ReplayUiRate.Normal)
+    }
+}
+
+priv fn apply_playback_seek_delta(mut s: AppState, forward: bool, long: bool) {
+    let .Some(bounds) = s.replay_ui.bounds else {
+        replay_ui_command_failure(mut s, "Open a recording first.")
+        return
+    }
+    let step = if long {
+        REPLAY_UI_KEYBOARD_SCRUB_STEP_US.saturating_mul(5u64)
+    } else {
+        REPLAY_UI_KEYBOARD_SCRUB_STEP_US
+    }
+    let raw = if forward {
+        s.replay_ui.cursor_us.saturating_add(step)
+    } else {
+        s.replay_ui.cursor_us.saturating_sub(step)
+    }
+    let target = bounds.clamp(raw)
+    if s.replay_session.is_loaded() {
+        let _ = apply_replay_seek(mut s, target)
+    } else {
+        update_replay_cursor_models(mut s, target)
+    }
+}
+
+priv fn apply_playback_action(mut s: AppState, action: prophesee_capture.PlaybackAction) {
+    match action {
+        prophesee_capture.PlaybackAction.TogglePlayback => {
+            let toggle = if s.replay_ui.phase is ReplayUiPhase.Playing {
+                ReplayUiMsg.Transport(ReplayUiTransportAction.Pause)
+            } else {
+                ReplayUiMsg.Transport(ReplayUiTransportAction.Play)
+            }
+            apply_replay_ui_message(mut s, toggle)
+        }
+        prophesee_capture.PlaybackAction.SeekBackward => apply_playback_seek_delta(mut s, false, false),
+        prophesee_capture.PlaybackAction.SeekForward => apply_playback_seek_delta(mut s, true, false),
+        prophesee_capture.PlaybackAction.SeekBackwardLong => apply_playback_seek_delta(mut s, false, true),
+        prophesee_capture.PlaybackAction.SeekForwardLong => apply_playback_seek_delta(mut s, true, true),
+        prophesee_capture.PlaybackAction.StepBackward => {
+            let _ = apply_replay_step(mut s, false)
+        }
+        prophesee_capture.PlaybackAction.StepForward => {
+            let _ = apply_replay_step(mut s, true)
+        }
+        prophesee_capture.PlaybackAction.JumpStart => {
+            let _ = apply_replay_reset(mut s)
+        }
+        prophesee_capture.PlaybackAction.JumpEnd => {
+            let .Some(bounds) = s.replay_ui.bounds else {
+                replay_ui_command_failure(mut s, "Open a recording first.")
+                return
+            }
+            let target = bounds.end_us_inclusive
+            if s.replay_session.is_loaded() {
+                let _ = apply_replay_seek(mut s, target)
+            } else {
+                update_replay_cursor_models(mut s, target)
+            }
+        }
+        prophesee_capture.PlaybackAction.SpeedDown => {
+            match replay_rate_next(s.replay_ui.rate, false) {
+                .Some(rate) => {
+                    let model = s.replay_ui.clone()
+                    if replay_ui_confirm_rate(mut model, rate) {
+                        s.replay_ui = model
+                    }
+                }
+                .None => {}
+            }
+        }
+        prophesee_capture.PlaybackAction.SpeedUp => {
+            match replay_rate_next(s.replay_ui.rate, true) {
+                .Some(rate) => {
+                    let model = s.replay_ui.clone()
+                    if replay_ui_confirm_rate(mut model, rate) {
+                        s.replay_ui = model
+                    }
+                }
+                .None => {}
+            }
+        }
+        prophesee_capture.PlaybackAction.ToggleLoop => apply_replay_ui_message(mut s, ReplayUiMsg.ToggleLoop),
+        prophesee_capture.PlaybackAction.SetInPoint => apply_replay_ui_message(mut s, ReplayUiMsg.Transport(ReplayUiTransportAction.SetIn)),
+        prophesee_capture.PlaybackAction.SetOutPoint => apply_replay_ui_message(mut s, ReplayUiMsg.Transport(ReplayUiTransportAction.SetOut)),
+        prophesee_capture.PlaybackAction.ClearRange => apply_replay_ui_message(mut s, ReplayUiMsg.ClearRange),
+    }
+}
+
+pub fn menu_action_message(action_code: i32) -> Option<Msg> {
+    match prophesee_capture.platform.menu_command_from_action_code(action_code) {
+        .Some(menu) => match prophesee_capture.commands.command_for_menu_command(menu) {
+            .Some(command) => .Some(Msg.Command(prophesee_capture.commands.CommandMessage.ActivateCommand { command })),
+            .None => .None,
+        }
+        .None => .None,
+    }
+}
+
+pub fn ReplaySessionMetadata.geometry_label(metadata: ReplaySessionMetadata) -> str {
+    "${metadata.width}×${metadata.height}"
+}
+
+pub fn ReplaySessionMetadata.event_summary(metadata: ReplaySessionMetadata) -> str {
+    "${metadata.event_count} events · ${metadata.trigger_count} triggers"
+}
+
+pub fn ReplaySessionMetadata.storage_summary(metadata: ReplaySessionMetadata) -> str {
+    "${metadata.chunk_count} chunks · ${metadata.source_bytes} bytes"
+}
+
+pub fn ReplaySessionMetadata.activity_label(metadata: ReplaySessionMetadata) -> str {
+    if metadata.activity_bins.len() == 0u64 {
+        return "Unavailable"
+    }
+    "${metadata.activity_bins.len()} activity bins"
 }
 
 priv fn apply_command_effect(mut s: AppState, effect: prophesee_capture.commands.CommandEffect) {
@@ -686,35 +1728,25 @@ priv fn apply_command_effect(mut s: AppState, effect: prophesee_capture.commands
             }
         }
         prophesee_capture.commands.CommandEffect.OpenRecording => {
-            s.show_message("Native file dialog adapter is not wired; no recording was opened.")
+            open_recording_picker(mut s)
         }
         prophesee_capture.commands.CommandEffect.StartRecording => {
-            s.show_message("Recording start unavailable: live hardware supervisor is not connected; no MCAP was created.")
+            s.show_message("Can't start recording. Connect the camera and bench instruments first.")
         }
         prophesee_capture.commands.CommandEffect.StopRecording => {
-            s.show_message("No recording is active to stop.")
+            s.show_message("No recording is active.")
         }
         prophesee_capture.commands.CommandEffect.PausePreview => {
-            s.show_message("Preview pause requires the live preview transport; no acquisition state changed.")
+            s.show_message("Preview can't pause yet. Open a camera, test source, or recording first.")
         }
         prophesee_capture.commands.CommandEffect.ResumePreview => {
-            s.show_message("Preview resume requires the live preview transport; no acquisition state changed.")
+            s.show_message("Preview can't resume yet. Open a camera, test source, or recording first.")
         }
         prophesee_capture.commands.CommandEffect.FitPreview => {
-            s.show_message("Preview already fits the available viewport; no acquisition state changed.")
+            s.show_message("Preview already fits the window.")
         }
         prophesee_capture.commands.CommandEffect.Playback(action) => {
-            match action {
-                prophesee_capture.PlaybackAction.TogglePlayback => {
-                    let toggle = if s.replay_ui.phase is ReplayUiPhase.Playing {
-                        ReplayUiMsg.Transport(ReplayUiTransportAction.Pause)
-                    } else {
-                        ReplayUiMsg.Transport(ReplayUiTransportAction.Play)
-                    }
-                    apply_replay_ui_message(mut s, toggle)
-                }
-                _ => replay_ui_command_failure(mut s, "playback shortcut requires a loaded replay transport."),
-            }
+            apply_playback_action(mut s, action)
         }
         prophesee_capture.commands.CommandEffect.OpenSettings => s.surface = ShellSurface.Settings,
         prophesee_capture.commands.CommandEffect.ToggleTheme => s.theme_light = !s.theme_light,
@@ -736,13 +1768,13 @@ priv fn apply_command_effect(mut s: AppState, effect: prophesee_capture.commands
         }
         prophesee_capture.commands.CommandEffect.OpenAbout => s.surface = ShellSurface.About,
         prophesee_capture.commands.CommandEffect.ReconnectAll => {
-            s.show_message("Reconnect All unavailable: native hardware supervisor is not connected; no devices were probed.")
+            s.show_message("Couldn't reconnect devices. Check the connections, then try again.")
         }
         prophesee_capture.commands.CommandEffect.RestoreBenchDisplays => {
-            s.show_message("Restore Bench Displays unavailable: native supervisor is not connected; verify instrument front panels manually.")
+            s.show_message("Bench displays weren't restored. Restore the 33521A and DSO-X 2024A front panels manually.")
         }
         prophesee_capture.commands.CommandEffect.ApplyBenchPreset => {
-            s.show_message("Bench preset unavailable: native supervisor is not connected; no instrument settings were written.")
+            s.show_message("Couldn't apply the bench preset. Connect the instruments, then try again.")
         }
         prophesee_capture.commands.CommandEffect.RequestDisarm => s.request_disarm(),
         prophesee_capture.commands.CommandEffect.ShowSafetyStatus => {
@@ -750,10 +1782,10 @@ priv fn apply_command_effect(mut s: AppState, effect: prophesee_capture.commands
             s.show_message(caption)
         }
         prophesee_capture.commands.CommandEffect.CopyDiagnostics => {
-            s.show_message("Native clipboard adapter is not wired; diagnostics were not copied.")
+            s.show_message("Couldn't copy diagnostics. Try again.")
         }
         prophesee_capture.commands.CommandEffect.OpenDiagnostics => {
-            s.show_message("Diagnostics require the native supervisor; no live hardware diagnostics are available.")
+            s.show_message("No live diagnostics are available.")
         }
     }
 }
@@ -775,14 +1807,14 @@ priv fn apply_command_outcome(mut s: AppState, outcome: prophesee_capture.comman
         }
         prophesee_capture.commands.CommandOutcome.FocusTransitionRejected { .. } => {}
         prophesee_capture.commands.CommandOutcome.CommandDisabled { command, reason } => {
-            let text = "${command.title()} is unavailable: ${reason.label()}"
+            let text = "Can't run ${command.title()}. ${reason.label()}."
             s.show_message(text)
         }
         prophesee_capture.commands.CommandOutcome.CommandDispatched { command: _, effect } => {
             apply_command_effect(mut s, effect)
         }
         prophesee_capture.commands.CommandOutcome.ShortcutRejected { error } => {
-            let text = "Shortcut rejected: ${shortcut_error_message(error)}"
+            let text = shortcut_error_message(error)
             s.show_message(text)
         }
         prophesee_capture.commands.CommandOutcome.SafetyDisarmRequested { generation, .. } => {
@@ -872,5 +1904,7 @@ pub fn AppState.on(mut s: AppState, move msg: Msg) {
         Msg.Interactive(message) => apply_interactive_message(mut s, move message)
         Msg.ReplayUi(message) => apply_replay_ui_message(mut s, move message)
         Msg.Command(message) => apply_shell_command_message(mut s, move message)
+        Msg.RecordingPicker(message) => apply_recording_picker_message(mut s, move message)
+        Msg.ReplayTick(_) => apply_replay_tick(mut s)
     }
 }

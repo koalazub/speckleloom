@@ -258,13 +258,24 @@ priv fn has_cross_theme_container(w: ui.Scene<Msg>, mode: VisualThemeMode) -> bo
 }
 
 priv fn disabled_reason_ok(n: ui.engine.A11yNode, bytes: Vec<u8>) -> bool {
-    if n.value_len > 0u32 { return true }
-    let label = std.text.lower(node_label(n, bytes))
-    label.contains("unavailable") || label.contains("disabled") || label.contains("no preview") || label.contains("not available") || label.contains("connect") || label.contains("requires")
+    let label = node_label(n, bytes)
+    let value = node_value(n, bytes)
+    if operator_copy_contains_stale_terms(label) { return false }
+    if value.trim().len() > 0u64 {
+        return !operator_copy_contains_stale_terms(value)
+    }
+    let lower = std.text.lower(label)
+    lower.contains("connect")
+        || lower.contains("first")
+        || lower.contains("wait")
+        || lower.contains("allow permission")
+        || lower.contains("select a preview source")
+        || lower.contains("choose a recording")
+        || lower.contains("resolve")
 }
 
 priv fn stale_copy_in_text(text: str) -> bool {
-    sources_contain_stale_ui_copy(text)
+    operator_copy_contains_stale_terms(text)
 }
 
 priv fn unlabeled_diagnostic_count(nodes: Vec<ui.engine.A11yNode>, bytes: Vec<u8>) -> u64 {
@@ -337,9 +348,9 @@ test "visual contract models cover WCAG contrast sRGB capture titlebar clearance
     assert !preview_aspect_ok(ui.Rect.new(10.0, 10.0, 100.0, 100.0))
 
     assert preview_badge_label(.Camera, true) == "Live"
-    assert preview_badge_label(.Synthetic, true) == "Synthetic"
+    assert preview_badge_label(.Synthetic, true) == "Test source"
     assert preview_badge_label(.Replay, true) == "Replay"
-    assert preview_badge_label(.Synthetic, false) == "No preview frame yet"
+    assert preview_badge_label(.Synthetic, false) == "No preview yet"
 
     for kind in [
         PlotKind.NeedleDisplacement,
@@ -368,8 +379,9 @@ test "visual contract models cover WCAG contrast sRGB capture titlebar clearance
         assert !no_badge.complete()
         let synthetic = PlotContract.required(kind, PlotProvenance.Synthetic)
         assert synthetic.complete()
-        assert synthetic.provenance.badge().label == "SYNTHETIC"
+        assert synthetic.provenance.badge().label.len() > 0u64
         assert synthetic.provenance.badge().label != PlotProvenance.Live.badge().label
+        assert !operator_copy_contains_stale_terms(synthetic.provenance.badge().label)
     }
 
     assert diagnostic_row_labeled("Requested values", "Unknown")
@@ -379,12 +391,26 @@ test "visual contract models cover WCAG contrast sRGB capture titlebar clearance
     assert !control_contract_ok("", ui.key("pause"), 24.0, false, "")
     assert !control_contract_ok("Pause preview", ui.NO_KEY, 24.0, false, "")
     assert !control_contract_ok("Pause preview", ui.key("pause"), 23.0, false, "")
-    assert control_contract_ok("Pause preview", ui.key("pause"), 24.0, true, "Preview unavailable")
+    assert control_contract_ok("Pause preview", ui.key("pause"), 24.0, true, "Start preview first")
     assert !control_contract_ok("Pause preview", ui.key("pause"), 24.0, true, "")
     assert source_has_hardcoded_style_literal("let pad = rem * 0.75")
     assert !source_has_hardcoded_style_literal("let pad = rem * PANE_PAD_REM")
     assert sources_contain_stale_ui_copy("Rune forks")
     assert !sources_contain_stale_ui_copy("Native supervisor ready")
+    assert operator_copy_contains_stale_terms("Pure Blood v0.0.19")
+    assert operator_copy_contains_stale_terms("Rust backend")
+    assert operator_copy_contains_stale_terms("Rune runtime")
+    assert operator_copy_contains_stale_terms("Hardware supervisor unavailable")
+    assert operator_copy_contains_stale_terms("Clipboard adapter is not wired")
+    assert operator_copy_contains_stale_terms("Synthetic source")
+    assert operator_copy_contains_stale_terms("OUTPut OFF")
+    assert operator_copy_contains_stale_terms("truth scope badge")
+    assert !operator_copy_contains_stale_terms("Disarm Shaker")
+    assert !operator_copy_contains_stale_terms("Use test source")
+    assert !operator_copy_contains_stale_terms("Turn the output off")
+    assert !operator_copy_contains_stale_terms("Waveform generator output: OFF")
+    assert !operator_copy_contains_stale_terms("Power adapter ready")
+    assert operator_copy_contains_stale_terms("Clock confirmed by readback")
     assert ui_theme_matches_mode(ui.Theme.dark(), VisualThemeMode.Dark)
     assert ui_theme_matches_mode(ui.Theme.light(), VisualThemeMode.Light)
     assert color_meets_text_aa(ui.Theme.dark().text, ui.Theme.dark().bg)
@@ -396,11 +422,11 @@ test "visual contract models cover WCAG contrast sRGB capture titlebar clearance
 
     std.test.expect(
         visual_contract_summary(),
-        "titlebar_safe=true\ntitlebar_collision_rejected=true\ncapture=srgb8|bits=8|clean=true\ndark=dark:text_bg=true,muted_surface=true,border_surface=true,accent_ink=true,polarity=true\nlight=light:text_bg=true,muted_surface=true,border_surface=true,accent_ink=true,polarity=true\npreview_live=Live\npreview_synthetic=Synthetic\n",
+        "titlebar_safe=true\ntitlebar_collision_rejected=true\ncapture=srgb8|bits=8|clean=true\ndark=dark:text_bg=true,muted_surface=true,border_surface=true,accent_ink=true,polarity=true\nlight=light:text_bg=true,muted_surface=true,border_surface=true,accent_ink=true,polarity=true\npreview_live=Live\npreview_synthetic=Test source\n",
     )
     std.test.expect(
         plot_contract_summary(),
-        "needle_displacement|axes=Time (ms) / Needle displacement (mm)|unit=mm|legend=Needle displacement|badge=LIVE|ok=true\nneedle_lvdt_voltage|axes=Time (ms) / LVDT voltage (V)|unit=V|legend=LVDT voltage|badge=LIVE|ok=true\nneedle_drive_waveform|axes=Time (ms) / Drive voltage (V)|unit=V|legend=Drive voltage|badge=LIVE|ok=true\npiezo_contact|axes=Time (ms) / Contact signal (count)|unit=count|legend=Contact signal|badge=LIVE|ok=true\npiezo_quantile|axes=Time (ms) / Contact quantile (count)|unit=count|legend=Contact quantile|badge=LIVE|ok=true\npiezo_onset|axes=Time (ms) / Onset marker (count)|unit=count|legend=Onset marker|badge=LIVE|ok=true\nscope_signal|axes=Time (ms) / Voltage (V)|unit=V|legend=Voltage|badge=LIVE|ok=true\nevent_rate|axes=Time (ms) / Event rate (Hz)|unit=Hz|legend=Event rate|badge=LIVE|ok=true\nactivity_timeline|axes=Time (ms) / Event count (count)|unit=count|legend=Event count|badge=LIVE|ok=true\nsparkline|axes=Window (ms) / Activity (count)|unit=count|legend=Activity|badge=LIVE|ok=true\n",
+        "needle_displacement|axes=Time (ms) / Needle displacement (mm)|unit=mm|legend=Needle displacement|badge=Live|ok=true\nneedle_lvdt_voltage|axes=Time (ms) / LVDT voltage (V)|unit=V|legend=LVDT voltage|badge=Live|ok=true\nneedle_drive_waveform|axes=Time (ms) / Drive voltage (V)|unit=V|legend=Drive voltage|badge=Live|ok=true\npiezo_contact|axes=Time (ms) / Contact signal (count)|unit=count|legend=Contact signal|badge=Live|ok=true\npiezo_quantile|axes=Time (ms) / Contact quantile (count)|unit=count|legend=Contact quantile|badge=Live|ok=true\npiezo_onset|axes=Time (ms) / Onset marker (count)|unit=count|legend=Onset marker|badge=Live|ok=true\nscope_signal|axes=Time (ms) / Voltage (V)|unit=V|legend=Voltage|badge=Live|ok=true\nevent_rate|axes=Time (ms) / Event rate (Hz)|unit=Hz|legend=Event rate|badge=Live|ok=true\nactivity_timeline|axes=Time (ms) / Event count (count)|unit=count|legend=Event count|badge=Live|ok=true\nsparkline|axes=Window (ms) / Activity (count)|unit=count|legend=Activity|badge=Live|ok=true\n",
     )
 }
 
@@ -575,14 +601,14 @@ test "selected source controls expose their selected state" {
     let (cam_nodes, cam_bytes) = pack_a11y(cam_scene)
     let .Some(cam_selected) = find_control_by_label(cam_nodes, cam_bytes, "Camera") else { assert false; return }
     assert (cam_selected.flags & (ui.SELECTED | ui.CHECKED)) != 0u8
-    let .Some(cam_not_syn) = find_control_by_label(cam_nodes, cam_bytes, "Synthetic") else { assert false; return }
+    let .Some(cam_not_syn) = find_control_by_label(cam_nodes, cam_bytes, "Test source") else { assert false; return }
     assert (cam_not_syn.flags & (ui.SELECTED | ui.CHECKED)) == 0u8
 
     let synthetic_state = AppState {}
     synthetic_state.selected_source = 1u64
     let syn_scene = open_scene(synthetic_state, 1100.0, 800.0)
     let (syn_nodes, syn_bytes) = pack_a11y(syn_scene)
-    let .Some(syn_selected) = find_control_by_label(syn_nodes, syn_bytes, "Synthetic") else { assert false; return }
+    let .Some(syn_selected) = find_control_by_label(syn_nodes, syn_bytes, "Test source") else { assert false; return }
     assert (syn_selected.flags & (ui.SELECTED | ui.CHECKED)) != 0u8
     let .Some(syn_not_cam) = find_control_by_label(syn_nodes, syn_bytes, "Camera") else { assert false; return }
     assert (syn_not_cam.flags & (ui.SELECTED | ui.CHECKED)) == 0u8
@@ -597,7 +623,7 @@ test "preview badges and controls stay truthful for unavailable running syntheti
     assert node_with_both(nodes, bytes, "EVK4", "Unknown")
     assert !any_text_contains(nodes, bytes, "EVK4 · Ready")
     assert !any_text_contains(nodes, bytes, "EVK4 · Unavailable")
-    assert !any_text_contains(nodes, bytes, "Source: Synthetic")
+    assert !any_text_contains(nodes, bytes, "Source: Test source")
     assert !any_text_contains_ci(nodes, bytes, "preview stopped")
     let button_role = ui.engine.Role.Button.raw()
     for n in nodes {
@@ -615,10 +641,10 @@ test "preview badges and controls stay truthful for unavailable running syntheti
     let slot = ui.ExternalSlot { raw: 1u32 }
     synthetic.preview_image = ui.ImageId.external(slot)
     synthetic.preview_sequence = 7u64
-    assert synthetic.source_label() == "Synthetic"
+    assert synthetic.source_label() == "Test source"
     let syn_scene = open_scene(synthetic, 1100.0, 800.0)
     let (syn_nodes, syn_bytes) = pack_a11y(syn_scene)
-    assert any_text_contains(syn_nodes, syn_bytes, "Source: Synthetic")
+    assert any_text_contains(syn_nodes, syn_bytes, "Source: Test source")
     assert !any_text_contains(syn_nodes, syn_bytes, "Source: Camera")
     assert !any_text_contains(syn_nodes, syn_bytes, "No preview frame yet")
     assert !any_text_contains_ci(syn_nodes, syn_bytes, "preview stopped")

@@ -15,8 +15,8 @@ priv fn commands_test_id_snapshot(commands: Vec<CommandId>) -> str {
 
 priv fn commands_test_reason_snapshot(reason: DisabledReason) -> str {
     match reason {
-        DisabledReason.MissingHardware(capability) => "missing_hardware:${capability.label()}"
-        DisabledReason.HardwareUnknown(capability) => "hardware_unknown:${capability.label()}"
+        DisabledReason.MissingHardware(capability) => "missing_hardware:${capability.key_name()}"
+        DisabledReason.HardwareUnknown(capability) => "hardware_unknown:${capability.key_name()}"
         DisabledReason.RecordingAlreadyActive => "recording_already_active"
         DisabledReason.RecordingNotActive => "recording_not_active"
         DisabledReason.RecordingAlreadyStopping => "recording_already_stopping"
@@ -291,12 +291,32 @@ test "command registry covers categories providers and truthful metadata" {
         assert !command.detail().contains("Rune")
         assert !command.keywords().contains("Rust")
         assert !command.keywords().contains("Rune")
+        assert !prophesee_capture.operator_copy_contains_stale_terms(command.title())
+        assert !prophesee_capture.operator_copy_contains_stale_terms(command.detail())
     }
     assert CommandId.SafetyDisarmShaker.title() == DISARM_SHAKER_LABEL
+    assert CommandId.SourceSynthetic.title() == "Use test source"
+    assert CommandId.SourceOpenRecording.title() == "Open recording…"
+    assert CommandSource.Synthetic.label() == "Test source"
+    let capabilities: [HardwareCapability; 5] = [
+        HardwareCapability.Camera,
+        HardwareCapability.Piezo,
+        HardwareCapability.Wavegen,
+        HardwareCapability.Scope,
+        HardwareCapability.BenchDisplays,
+    ]
+    for capability in capabilities {
+        assert !prophesee_capture.operator_copy_contains_stale_terms(capability.label())
+        assert !prophesee_capture.operator_copy_contains_stale_terms(capability.status_label())
+    }
     assert menu_command_for(CommandId.SafetyDisarmShaker) == .Some(prophesee_capture.platform.MenuCommand.DisarmShaker)
     assert command_for_menu_command(prophesee_capture.platform.MenuCommand.DisarmShaker) == .Some(CommandId.SafetyDisarmShaker)
     assert menu_command_for(CommandId.SettingsOpen) == .Some(prophesee_capture.platform.MenuCommand.Settings)
     assert command_for_menu_command(prophesee_capture.platform.MenuCommand.Settings) == .Some(CommandId.SettingsOpen)
+    assert menu_command_for(CommandId.SourceOpenRecording) == .Some(prophesee_capture.platform.MenuCommand.OpenRecording)
+    assert command_for_menu_command(prophesee_capture.platform.MenuCommand.OpenRecording) == .Some(CommandId.SourceOpenRecording)
+    assert command_effect(CommandId.SourceOpenRecording) == CommandEffect.OpenRecording
+    assert command_availability(CommandId.SourceOpenRecording, CommandContext {}).is_enabled()
     for menu in prophesee_capture.platform.default_menu_commands() {
         match command_for_menu_command(menu) {
             .Some(command) => assert menu_command_for(command) == .Some(menu),
@@ -321,8 +341,9 @@ test "command palette search filters and ranks deterministically" {
     )
     std.test.expect(commands_test_id_snapshot(palette_results("disarm", context)), "safety_disarm_shaker")
     std.test.expect(commands_test_id_snapshot(palette_results("  DISARM  ", context)), "safety_disarm_shaker")
-    std.test.expect(commands_test_id_snapshot(palette_results("shaker", context)), "safety_open_status,safety_disarm_shaker,settings_toggle_focus_view")
+    std.test.expect(commands_test_id_snapshot(palette_results("shaker", context)), "safety_disarm_shaker,safety_open_status,settings_toggle_focus_view")
     std.test.expect(commands_test_id_snapshot(palette_results("theme", context)), "settings_toggle_theme")
+    std.test.expect(commands_test_id_snapshot(palette_results("open recording", context)), "source_open_recording")
     std.test.expect(commands_test_id_snapshot(palette_results("zzzzmissing", context)), "")
 }
 
@@ -531,23 +552,23 @@ test "focus view transitions are transactional and escape never disarms" {
 test "shaker safety banner is truthful and generation fenced" {
     std.test.expect(
         commands_test_safety_snapshot(ShakerSafetyState.Unknown),
-        "state=unknown;tone=unknown;bg=warning;ink=warning_ink;border=warning;banner=Wavegen output: Unknown (link unavailable — verify amplifier physically)",
+        "state=unknown;tone=unknown;bg=warning;ink=warning_ink;border=warning;banner=Shaker output unknown — verify the amplifier physically",
     )
     std.test.expect(
         commands_test_safety_snapshot(ShakerSafetyState.ConfirmedOff),
-        "state=confirmed_off;tone=neutral;bg=surface;ink=text;border=border;banner=Wavegen output: OFF (OUTPut OFF confirmed)",
+        "state=confirmed_off;tone=neutral;bg=surface;ink=text;border=border;banner=Shaker output off",
     )
     std.test.expect(
         commands_test_safety_snapshot(ShakerSafetyState.ConfirmedOn),
-        "state=confirmed_on;tone=energized_hazard;bg=hazard_energized;ink=hazard_ink;border=hazard_energized;banner=SHAKER LIVE · OUTPut ON",
+        "state=confirmed_on;tone=energized_hazard;bg=hazard_energized;ink=hazard_ink;border=hazard_energized;banner=Shaker output on — shaker energized",
     )
     std.test.expect(
         commands_test_safety_snapshot(ShakerSafetyState.DisarmPending),
-        "state=disarm_pending;tone=pending;bg=warning;ink=warning_ink;border=warning;banner=Disarm pending — confirming OUTPut OFF",
+        "state=disarm_pending;tone=pending;bg=warning;ink=warning_ink;border=warning;banner=Turning off shaker output…",
     )
     std.test.expect(
         commands_test_safety_snapshot(ShakerSafetyState.Faulted),
-        "state=faulted;tone=faulted;bg=danger;ink=danger_ink;border=danger;banner=Disarm faulted — turn off the amplifier physically",
+        "state=faulted;tone=faulted;bg=danger;ink=danger_ink;border=danger;banner=Shaker output fault — verify the amplifier physically",
     )
     let (hazard_bg, hazard_ink, hazard_border) = safety_banner_tokens(SafetyBannerTone.EnergizedHazard)
     assert hazard_bg.name() == "hazard_energized"
@@ -711,12 +732,218 @@ test "shortcut configuration customizes dispatch through settings and rejects co
     let rows = shortcut_menu_rows(updated_settings, customized.commands, context)?
     std.test.expect(
         commands_test_menu_row_snapshot(rows, ShortcutAction.DisarmShaker),
-        "disarm_shaker|Safety|Disarm Shaker (OUTPut OFF)|alt-cmd-d|enabled",
+        "disarm_shaker|Safety|Disarm Shaker|alt-cmd-d|enabled",
     )
     std.test.expect(
         commands_test_menu_row_snapshot(rows, ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback)),
         "playback.toggle_playback|Playback|Play / pause|shift-space|enabled",
     )
+}
+
+test "open recording shortcut defaults validate and dispatch in every context" {
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    assert shortcuts.open_recording.get_cloned(0) == .Some("cmd-o")
+    assert ShortcutAction.OpenRecording.config_key() == "open_recording"
+    assert ShortcutAction.OpenRecording.label() == "Open recording…"
+    assert ShortcutAction.OpenRecording.label() == CommandId.SourceOpenRecording.title()
+    assert ShortcutAction.OpenRecording.section() is ShortcutSection.Global
+    let config = ShortcutConfiguration.from_settings(settings, shortcuts)
+    config.validate()?
+    assert config.bindings(ShortcutAction.OpenRecording).get_cloned(0) == .Some("cmd-o")
+    let chord = parse_shortcut_binding("cmd-o")?
+    assert config.resolve(chord)? == ShortcutResolution.Bound(ShortcutAction.OpenRecording)
+    let bindings = configured_key_bindings(settings, shortcuts)?
+    let found_open = false
+    for binding in bindings {
+        if binding.chord.normalized() == "cmd-o" {
+            found_open = true
+            assert binding.key == ui.KeyIn.Char { ch: 111u32 }
+            assert binding.mods == ui.Mods { cmd: true }
+        }
+    }
+    assert found_open
+    let context_default = CommandContext {}
+    let context_recording = CommandContext {
+        recording_phase: prophesee_capture.RecordingPhase.Recording
+        preview: PreviewStatus.Running
+        replay: ReplayStatus.Unavailable
+        supervisor_online: true
+        safety: ShakerSafetyState.ConfirmedOn
+    }
+    let context_fault = CommandContext {
+        hardware: HardwareAvailability {
+            camera: CapabilityAvailability.Unavailable
+            piezo: CapabilityAvailability.Unavailable
+            wavegen: CapabilityAvailability.Unavailable
+            scope: CapabilityAvailability.Unavailable
+            bench_displays: CapabilityAvailability.Unavailable
+        }
+        recording_phase: prophesee_capture.RecordingPhase.Failed
+        preview: PreviewStatus.Paused
+        replay: ReplayStatus.Empty
+        supervisor_online: false
+        safety: ShakerSafetyState.Faulted
+    }
+    for tested_context in [context_default, context_recording, context_fault] {
+        assert ShortcutAction.OpenRecording.availability(tested_context).is_enabled()
+        assert command_dispatch(CommandId.SourceOpenRecording, tested_context) == CommandDecision.Allowed(CommandEffect.OpenRecording)
+        let context_state = CommandsState {}
+        let outcome = apply_shortcut_chord(mut context_state, settings, shortcuts, tested_context, chord)?
+        assert outcome is .CommandDispatched { command: CommandId.SourceOpenRecording, effect: .OpenRecording }
+        assert context_state.focus is FocusViewMode.Standard
+        assert context_state.overlay is CommandOverlay.None
+    }
+    let focus_state = CommandsState {}
+    focus_state.focus = FocusViewMode.Focus
+    let focus_outcome = apply_shortcut_chord(mut focus_state, settings, shortcuts, context_recording, chord)?
+    assert focus_outcome is .CommandDispatched { command: CommandId.SourceOpenRecording, effect: .OpenRecording }
+    assert focus_state.focus is FocusViewMode.Focus
+    assert focus_state.overlay is CommandOverlay.None
+    std.test.expect(commands_test_outcome_kind(focus_outcome), "command_dispatched:source_open_recording")
+}
+
+test "open recording shortcut validates conflicts accepts customization and renders in menu" {
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext { replay: ReplayStatus.Ready }
+    let config = ShortcutConfiguration.from_settings(settings, shortcuts)
+    let conflict_bindings: Vec<str> = ["cmd-k"]
+    let conflict = commands_test_set_binding_error(config, ShortcutAction.OpenRecording, conflict_bindings)
+    let conflict_error = match conflict {
+        .Some(error) => error
+        .None => {
+            assert false
+            return
+        }
+    }
+    std.test.expect(commands_test_error_snapshot(conflict_error), "conflict:cmd-k:toggle_command_palette:open_recording")
+    let playback_bindings: Vec<str> = ["cmd-o"]
+    let playback_conflict = commands_test_set_binding_error(config, ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback), playback_bindings)
+    let playback_error = match playback_conflict {
+        .Some(error) => error
+        .None => {
+            assert false
+            return
+        }
+    }
+    std.test.expect(commands_test_error_snapshot(playback_error), "conflict:cmd-o:open_recording:playback.toggle_playback")
+    let empty_bindings: Vec<str> = []
+    let missing = commands_test_set_binding_error(config, ShortcutAction.OpenRecording, empty_bindings)
+    let missing_error = match missing {
+        .Some(error) => error
+        .None => {
+            assert false
+            return
+        }
+    }
+    std.test.expect(commands_test_error_snapshot(missing_error), "missing_binding:open_recording")
+    assert config.bindings(ShortcutAction.OpenRecording).get_cloned(0) == .Some("cmd-o")
+    let customized = config.clone()
+    let custom_keys: Vec<str> = ["shift-cmd-o"]
+    customized.set_binding(ShortcutAction.OpenRecording, custom_keys)?
+    customized.validate()?
+    assert customized.bindings(ShortcutAction.OpenRecording).get_cloned(0) == .Some("shift-cmd-o")
+    assert customized.commands.open_recording.get_cloned(0) == .Some("shift-cmd-o")
+    let state = CommandsState {}
+    let old_chord = parse_shortcut_binding("cmd-o")?
+    let old_outcome = apply_shortcut_chord(mut state, settings, customized.commands, context, old_chord)?
+    assert old_outcome is .Noop
+    let new_chord = parse_shortcut_binding("shift-cmd-o")?
+    let new_outcome = apply_shortcut_chord(mut state, settings, customized.commands, context, new_chord)?
+    assert new_outcome is .CommandDispatched { command: CommandId.SourceOpenRecording, effect: .OpenRecording }
+    let rows = shortcut_menu_rows(settings, customized.commands, context)?
+    std.test.expect(
+        commands_test_menu_row_snapshot(rows, ShortcutAction.OpenRecording),
+        "open_recording|Global|Open recording…|shift-cmd-o|enabled",
+    )
+    let updated_settings = customized.apply_to_settings(settings)?
+    assert updated_settings.playback_shortcuts.bindings(prophesee_capture.PlaybackAction.TogglePlayback).get_cloned(0) == .Some("space")
+    assert updated_settings.playback_shortcuts.bindings(prophesee_capture.PlaybackAction.SeekBackward).get_cloned(0) == .Some("left")
+}
+
+test "open recording shortcut dispatches from rendered keyboard routing and palette search" {
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext {
+        recording_phase: prophesee_capture.RecordingPhase.Recording
+        safety: ShakerSafetyState.ConfirmedOn
+    }
+    let app = commands_test_app_for(settings, shortcuts, CommandsState {}, context)?
+    let w = ui.Scene.open<CommandMessage>(256u64, 1100.0, 800.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(
+        mut app,
+        ui.Input.Key { key: ui.KeyIn.Char { ch: 111u32 }, mods: ui.Mods { cmd: true } },
+        commands_test_draw,
+        commands_test_on,
+    )
+    assert app.last_outcome is .CommandDispatched { command: CommandId.SourceOpenRecording, effect: .OpenRecording }
+    std.test.expect(commands_test_outcome_kind(app.last_outcome), "command_dispatched:source_open_recording")
+    assert app.state.overlay is CommandOverlay.None
+    assert app.state.focus is FocusViewMode.Standard
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    w.input_with(
+        mut app,
+        ui.Input.Key { key: ui.KeyIn.Char { ch: 107u32 }, mods: ui.Mods { cmd: true } },
+        commands_test_draw,
+        commands_test_on,
+    )
+    assert app.state.overlay is CommandOverlay.Palette
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    let root = ui.key("commands-test-root")
+    let field_id = root.child("command-palette-layer").child("command-palette-panel").child("command-palette-search")
+    w.input_with(mut app, ui.Input.Focus { id: field_id }, commands_test_draw, commands_test_on)
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    for code in "open recording".chars() {
+        w.input_with(
+            mut app,
+            ui.Input.Key { key: ui.KeyIn.Char { ch: code } },
+            commands_test_draw,
+            commands_test_on,
+        )
+    }
+    let _ = w.step_with(app, mut sh, text, commands_test_draw)
+    assert app.state.palette.query == "open recording"
+    assert palette_results(app.state.palette.query, context).len() == 1u64
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, commands_test_draw, commands_test_on)
+    assert app.last_outcome is .CommandDispatched { command: CommandId.SourceOpenRecording, effect: .OpenRecording }
+    assert app.state.overlay is CommandOverlay.None
+}
+
+test "default playback shortcuts remain bound after adding open recording" {
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let config = ShortcutConfiguration.from_settings(settings, shortcuts)
+    config.validate()?
+    for action in prophesee_capture.PLAYBACK_ACTIONS {
+        let bindings = settings.playback_shortcuts.bindings(action)
+        assert bindings.len() > 0u64
+        for binding in bindings {
+            let chord = parse_shortcut_binding(binding)?
+            assert config.resolve(chord)? == ShortcutResolution.Bound(ShortcutAction.Playback(action))
+        }
+    }
+    let context = CommandContext { replay: ReplayStatus.Ready }
+    let state = CommandsState {}
+    let space_outcome = apply_shortcut_chord(mut state, settings, shortcuts, context, parse_shortcut_binding("space")?)?
+    assert space_outcome is .CommandDispatched { command: CommandId.ReplayPlayPause, effect: .Playback(.TogglePlayback) }
+    let k_outcome = apply_shortcut_chord(mut state, settings, shortcuts, context, parse_shortcut_binding("k")?)?
+    assert k_outcome is .CommandDispatched { command: CommandId.ReplayPlayPause, effect: .Playback(.TogglePlayback) }
+    let left_outcome = apply_shortcut_chord(mut state, settings, shortcuts, context, parse_shortcut_binding("left")?)?
+    assert left_outcome is .CommandDispatched { command: CommandId.ReplaySeekBackward, effect: .Playback(.SeekBackward) }
+    let right_outcome = apply_shortcut_chord(mut state, settings, shortcuts, context, parse_shortcut_binding("right")?)?
+    assert right_outcome is .CommandDispatched { command: CommandId.ReplaySeekForward, effect: .Playback(.SeekForward) }
+    let step_back_outcome = apply_shortcut_chord(mut state, settings, shortcuts, context, parse_shortcut_binding(",")?)?
+    assert step_back_outcome is .CommandDispatched { command: CommandId.ReplayStepBackward, effect: .Playback(.StepBackward) }
+    let step_forward_outcome = apply_shortcut_chord(mut state, settings, shortcuts, context, parse_shortcut_binding(".")?)?
+    assert step_forward_outcome is .CommandDispatched { command: CommandId.ReplayStepForward, effect: .Playback(.StepForward) }
+    let o_outcome = apply_shortcut_chord(mut state, settings, shortcuts, context, parse_shortcut_binding("o")?)?
+    assert o_outcome is .CommandDispatched { command: CommandId.ReplaySetOutPoint, effect: .Playback(.SetOutPoint) }
+    let shift_o_outcome = apply_shortcut_chord(mut state, settings, shortcuts, context, parse_shortcut_binding("shift-o")?)?
+    assert shift_o_outcome is .CommandDispatched { command: CommandId.ReplayClearRange, effect: .Playback(.ClearRange) }
 }
 
 test "shortcut menu lists configured bindings and keeps safety action active" {
@@ -728,14 +955,14 @@ test "shortcut menu lists configured bindings and keeps safety action active" {
         safety: ShakerSafetyState.ConfirmedOn
     }
     let rows = shortcut_menu_rows(settings, shortcuts, context)?
-    assert rows.len() == 19u64
+    assert rows.len() == 20u64
     std.test.expect(
         commands_test_menu_row_snapshot(rows, ShortcutAction.DisarmShaker),
-        "disarm_shaker|Safety|Disarm Shaker (OUTPut OFF)|shift-cmd-d|enabled",
+        "disarm_shaker|Safety|Disarm Shaker|shift-cmd-d|enabled",
     )
     std.test.expect(
         commands_test_menu_row_snapshot(rows, ShortcutAction.ToggleCommandPalette),
-        "toggle_command_palette|Global|Toggle Command Palette|cmd-k|enabled",
+        "toggle_command_palette|Global|Toggle command palette|cmd-k|enabled",
     )
     std.test.expect(
         commands_test_menu_row_snapshot(rows, ShortcutAction.ToggleFocusView),
@@ -743,7 +970,11 @@ test "shortcut menu lists configured bindings and keeps safety action active" {
     )
     std.test.expect(
         commands_test_menu_row_snapshot(rows, ShortcutAction.OpenShortcutMenu),
-        "open_shortcut_menu|Global|Open Shortcut Menu|shift-cmd-k|enabled",
+        "open_shortcut_menu|Global|Show keyboard shortcuts|shift-cmd-k|enabled",
+    )
+    std.test.expect(
+        commands_test_menu_row_snapshot(rows, ShortcutAction.OpenRecording),
+        "open_recording|Global|Open recording…|cmd-o|enabled",
     )
     std.test.expect(
         commands_test_menu_row_snapshot(rows, ShortcutAction.Playback(prophesee_capture.PlaybackAction.TogglePlayback)),
@@ -961,10 +1192,109 @@ test "shortcut menu renders full configured list as overlay without layout shift
     let list_path = panel_path.child("shortcut-menu-list")
     assert w.rect_of(panel_path) is .Some(_)
     assert w.rect_of(list_path.child("shortcut-menu-row-0")) is .Some(_)
-    assert w.rect_of(list_path.child("shortcut-menu-row-18")) is .Some(_)
+    assert w.rect_of(list_path.child("shortcut-menu-row-19")) is .Some(_)
     assert w.rect_of(panel_path.child("shortcut-menu-close")) is .Some(_)
     assert w.rect_of(workspace_path) == workspace_before
     w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, commands_test_draw, commands_test_on)
     assert app.state.overlay is CommandOverlay.None
     std.test.expect(commands_test_outcome_kind(app.last_outcome), "shortcut_menu_closed")
+}
+
+test "command palette and shortcut overlay render concise operator copy without repeated sections" {
+    assert DisabledReason.MissingHardware(HardwareCapability.Camera).label() == "Connect a camera"
+    assert DisabledReason.RecordingAlreadyActive.label() == "Stop recording first"
+    let reasons: [DisabledReason; 18] = [
+        DisabledReason.MissingHardware(HardwareCapability.Camera),
+        DisabledReason.MissingHardware(HardwareCapability.Piezo),
+        DisabledReason.MissingHardware(HardwareCapability.Wavegen),
+        DisabledReason.MissingHardware(HardwareCapability.Scope),
+        DisabledReason.MissingHardware(HardwareCapability.BenchDisplays),
+        DisabledReason.HardwareUnknown(HardwareCapability.Camera),
+        DisabledReason.HardwareUnknown(HardwareCapability.Wavegen),
+        DisabledReason.RecordingAlreadyActive,
+        DisabledReason.RecordingNotActive,
+        DisabledReason.RecordingAlreadyStopping,
+        DisabledReason.PreviewUnavailable,
+        DisabledReason.PreviewNotRunning,
+        DisabledReason.PreviewAlreadyPaused,
+        DisabledReason.PreviewAlreadyRunning,
+        DisabledReason.ReplayUnavailable,
+        DisabledReason.ReplayEmpty,
+        DisabledReason.SupervisorUnavailable,
+        DisabledReason.SafetyFaulted,
+    ]
+    for reason in reasons {
+        assert reason.label().len() > 0u64
+        assert !prophesee_capture.operator_copy_contains_stale_terms(reason.label())
+    }
+    let safety_states: [ShakerSafetyState; 5] = [
+        ShakerSafetyState.Unknown,
+        ShakerSafetyState.ConfirmedOff,
+        ShakerSafetyState.ConfirmedOn,
+        ShakerSafetyState.DisarmPending,
+        ShakerSafetyState.Faulted,
+    ]
+    for safety in safety_states {
+        assert safety.banner_text().len() > 0u64
+        assert !prophesee_capture.operator_copy_contains_stale_terms(safety.banner_text())
+    }
+    let settings = prophesee_capture.Settings.default()
+    let shortcuts = CommandShortcuts.new()
+    let context = CommandContext {
+        hardware: HardwareAvailability {
+            camera: CapabilityAvailability.Available
+            wavegen: CapabilityAvailability.Available
+        }
+    }
+    let palette_state = CommandsState {}
+    palette_state.overlay = CommandOverlay.Palette
+    let palette_app = commands_test_app_for(settings.clone(), shortcuts.clone(), palette_state, context)?
+    let w = ui.Scene.open<CommandMessage>(256u64, 1100.0, 800.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(palette_app, mut sh, text, commands_test_draw)
+    let palette_panel = ui.key("commands-test-root").child("command-palette-layer").child("command-palette-panel")
+    assert w.a11y.speak(palette_panel.child("command-palette-title")).contains("Search commands")
+    let footer_speech = w.a11y.speak(palette_panel.child("command-palette-footer"))
+    assert footer_speech.contains("Navigate")
+    assert !footer_speech.contains("commands")
+    let row0_speech = w.a11y.speak(palette_panel.child("command-palette-list").child("command-palette-row-0"))
+    assert row0_speech.contains("Use camera source")
+    assert !row0_speech.contains("Source ·")
+    assert !prophesee_capture.operator_copy_contains_stale_terms(row0_speech)
+
+    let empty_state = CommandsState {}
+    empty_state.overlay = CommandOverlay.Palette
+    empty_state.palette.query = "zzzzmissing"
+    let empty_app = commands_test_app_for(settings.clone(), shortcuts.clone(), empty_state, context)?
+    let w_empty = ui.Scene.open<CommandMessage>(256u64, 1100.0, 800.0)
+    let sh_empty = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text_empty = ui.OutlineText { advance: 8.5 }
+    let _ = w_empty.step_with(empty_app, mut sh_empty, text_empty, commands_test_draw)
+    let empty_speech = w_empty.a11y.speak(
+        ui.key("commands-test-root")
+            .child("command-palette-layer")
+            .child("command-palette-panel")
+            .child("command-palette-list")
+            .child("command-palette-empty")
+    )
+    assert empty_speech.contains("No matching commands")
+    assert !prophesee_capture.operator_copy_contains_stale_terms(empty_speech)
+
+    let menu_state = CommandsState {}
+    menu_state.overlay = CommandOverlay.ShortcutMenu
+    let menu_app = commands_test_app_for(settings, shortcuts, menu_state, context)?
+    let w_menu = ui.Scene.open<CommandMessage>(256u64, 1100.0, 800.0)
+    let sh_menu = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text_menu = ui.OutlineText { advance: 8.5 }
+    let _ = w_menu.step_with(menu_app, mut sh_menu, text_menu, commands_test_draw)
+    let menu_panel = ui.key("commands-test-root").child("shortcut-menu-layer").child("shortcut-menu-panel")
+    assert w_menu.a11y.speak(menu_panel.child("shortcut-menu-title")).contains("Keyboard shortcuts")
+    let list = menu_panel.child("shortcut-menu-list")
+    assert w_menu.rect_of(list.child("shortcut-menu-section-0")) is .Some(_)
+    assert w_menu.rect_of(list.child("shortcut-menu-section-1")) is .Some(_)
+    assert w_menu.rect_of(list.child("shortcut-menu-row-0")) is .Some(_)
+    let row0_label = w_menu.a11y.speak(list.child("shortcut-menu-row-0").child("label"))
+    assert row0_label.contains("Disarm Shaker")
+    assert !prophesee_capture.operator_copy_contains_stale_terms(row0_label)
 }

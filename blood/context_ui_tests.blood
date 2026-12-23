@@ -314,7 +314,7 @@ test "settings editor snapshots and transactional staging apply revert" {
     let editor = SettingsEditor.with_path("/settings.conf", Settings.default())
     std.test.expect(
         render_settings_summary(editor),
-        "status=clean;revision=1;pending=0;dirty=false;unsaved=false;path=/settings.conf;load_issues=0;recovered_corrupt=false;source=Camera;window=Match display;accumulation_ms=50;output_dir=recordings;voice=true;theme=Dark;fit=true;centre=Events;needle_channel=CH4;needle_limits=-2.00..2.00 mm;needle_calibration=Not configured;shortcuts=toggle_playback=space,k;seek_backward=left;seek_forward=right;seek_backward_long=j;seek_forward_long=l;step_backward=,;step_forward=.;jump_start=home;jump_end=end;speed_down=<;speed_up=>;toggle_loop=shift-l;set_in_point=i;set_out_point=o;clear_range=shift-o;wavegen=sine,0.50 Hz,0.36 Vpp,0.18 V,0.00 deg,sync=true;scope=0.20 V/div,0.50 s/div;auto_bench=false;auto_camera=true;auto_hot_pixels=false;auto_wavegen=true;auto_scope=true;darken_displays=false;developer=false;hardware_mutated=false;auto_record=false;reopen=false",
+        "status=clean;revision=1;pending=0;dirty=false;unsaved=false;path=/settings.conf;load_issues=0;recovered_corrupt=false;source=Camera;window=Match display;accumulation_ms=50;output_dir=recordings;voice=true;theme=Dark;fit=true;centre=Events;needle_channel=CH4;needle_limits=-2.00..2.00 mm;needle_calibration=Not set;shortcuts=toggle_playback=space,k;seek_backward=left;seek_forward=right;seek_backward_long=j;seek_forward_long=l;step_backward=,;step_forward=.;jump_start=home;jump_end=end;speed_down=<;speed_up=>;toggle_loop=shift-l;set_in_point=i;set_out_point=o;clear_range=shift-o;wavegen=sine,0.50 Hz,0.36 Vpp,0.18 V,0.00 deg,sync=true;scope=0.20 V/div,0.50 s/div;auto_bench=false;auto_camera=true;auto_hot_pixels=false;auto_wavegen=true;auto_scope=true;darken_displays=false;developer=false;hardware_mutated=false;auto_record=false;reopen=false",
     )
     let default_outline = settings_editor_outline(editor, 14.0)
     assert context_ui_test_check_controls(default_outline) == 32u64
@@ -622,7 +622,7 @@ test "recording context editor distinguishes unknown empty units and frozen summ
             assert issues.len() == 1u64
             assert first.field == ContextField.Text(TextField.SkinSample)
             assert first.kind is ContextFieldIssueKind.EmptyKnownValue
-            assert first.detail == "Known text must not be empty."
+            assert first.detail == "Enter a value."
         }
         .Ok(_) => assert false,
     }
@@ -736,7 +736,7 @@ test "recording context editor distinguishes unknown empty units and frozen summ
     let frozen_summary = frozen_editor.freeze_for_recording()?
     std.test.expect(
         render_frozen_context_summary(frozen_summary),
-        "qualification=operator_declaration_not_validation;complete=false;intent=Research, operator-declared;loading=Shear;calibration=Calibrated, operator-declared;missing=[rig_identity,profile_sha256];rows=[skin_sample=silicone fixture;drift_rate=0.25 µm/s;contact_force=12.50 raw counts;contact_timing=150.50 ms;calibration_reference=cal-17;reference_channel=external-trigger:1;rig_identity=Unknown;profile_identity=Not applicable;profile_sha256=Unknown;notes=operator note]",
+        "qualification=operator_declaration_not_validation;complete=false;intent=Research;loading=Shear;calibration=Calibrated;missing=[rig_identity,profile_sha256];rows=[skin_sample=silicone fixture;drift_rate=0.25 µm/s;contact_force=12.50 raw counts;contact_timing=150.50 ms;calibration_reference=cal-17;reference_channel=external-trigger:1;rig_identity=Not set;profile_identity=Not applicable;profile_sha256=Not set;notes=operator note]",
     )
     assert frozen_editor.is_frozen()
     assert context_ui_wire_field_value(frozen_summary.context, ContextField.Text(TextField.SkinSample)) == "silicone fixture"
@@ -877,7 +877,7 @@ test "recording context persistence load save and stale baseline stay transactio
         match loaded.last_failure.clone() {
             .Some(failure) => {
                 assert failure.kind is ContextFailureKind.Validation
-                assert failure.detail.contains("changed in another window")
+                assert failure.detail.contains("changed elsewhere")
             }
             .None => assert false,
         }
@@ -900,7 +900,7 @@ test "provenance summary validation and deterministic snapshots stay truthful" {
     summary.validate()?
     std.test.expect(
         render_provenance_record(summary)?,
-        "path=/records/run.mcap;format=MCAP;context_status=known;context=Recorded operator declaration;context_fields=intent=research_declared;loading=shear;calibration=operator_declared_calibrated;skin_sample=known:silicone fixture;drift_rate=known:0.25@um/s;contact_force=known:12.5@raw_counts;contact_timing=known:150.5@ms;calibration_reference=known:cal-17;reference_channel=known:external-trigger:1;rig_identity=unknown;profile_identity=not_applicable;profile_sha256=unknown;notes=known:operator note;completion=verified;events=128;triggers=16;source_sha256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc;requested=Requested configuration recorded.;shadow=Application shadow recorded.;returned=Missing;readback=Unknown;configuration_provenance=known[Apply status=Verified by device readback|Acknowledged application=Operator declaration];legacy_declarations=known[Loading mode=Pressure];inspection_notes=known[Inspection note=Configuration packet unavailable]",
+        "path=/records/run.mcap;format=MCAP;context_status=known;context=Recorded;context_fields=intent=research_declared;loading=shear;calibration=operator_declared_calibrated;skin_sample=known:silicone fixture;drift_rate=known:0.25@um/s;contact_force=known:12.5@raw_counts;contact_timing=known:150.5@ms;calibration_reference=known:cal-17;reference_channel=known:external-trigger:1;rig_identity=unknown;profile_identity=not_applicable;profile_sha256=unknown;notes=known:operator note;completion=verified;events=128;triggers=16;source_sha256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc;requested=Requested configuration recorded.;shadow=Application shadow recorded.;returned=Not recorded;readback=Unknown;configuration_provenance=known[Apply status=Verified by device readback|Acknowledged application=Operator declaration];legacy_declarations=known[Loading mode=Pressure];inspection_notes=known[Inspection note=Configuration packet unavailable]",
     )
     let unknown = ProvenanceSummary.unknown()
     unknown.validate()?
@@ -908,13 +908,13 @@ test "provenance summary validation and deterministic snapshots stay truthful" {
         render_provenance_record(unknown)?,
         "path=Unknown;format=Unknown;context_status=unknown;context=Unknown;completion=unknown;events=Unknown;triggers=Unknown;source_sha256=Unknown;requested=Unknown;shadow=Unknown;returned=Unknown;readback=Unknown;configuration_provenance=unknown[];legacy_declarations=unknown[];inspection_notes=unknown[]",
     )
-    assert ProvenanceValueStatus.Missing.label() == "Missing"
+    assert ProvenanceValueStatus.Missing.label() == "Not recorded"
     assert ProvenanceValueStatus.Unknown.label() == "Unknown"
     assert ProvenanceValueStatus.NotApplicable.label() == "Not applicable"
     assert ProvenanceValueStatus.LegacyUnknown.as_str() == "legacy_unknown"
     assert ProvenanceCountValue.known(4u64).label() == "4"
-    assert ProvenanceCountValue.missing().label() == "Missing"
-    assert ProvenanceCompletion.LegacyUnknown.label() == "Completion markers unavailable"
+    assert ProvenanceCountValue.missing().label() == "Not recorded"
+    assert ProvenanceCompletion.LegacyUnknown.label() == "Unavailable"
 
     let invalid_path = context_ui_test_provenance()
     invalid_path.path = ProvenanceTextValue.known("   ")
@@ -1088,7 +1088,7 @@ test "provenance inspector copies only inspected values and fences installs" {
     assert inspector.focus is ProvenanceFocusTarget.CopyPath
     std.test.expect(
         render_provenance_inspector_state(inspector),
-        "state=loaded;generation=1;focus=provenance.copy-path;outbox=0;load_generation=1;path=/records/run.mcap;summary=path=/records/run.mcap;format=MCAP;context_status=known;context=Recorded operator declaration;context_fields=intent=research_declared;loading=shear;calibration=operator_declared_calibrated;skin_sample=known:silicone fixture;drift_rate=known:0.25@um/s;contact_force=known:12.5@raw_counts;contact_timing=known:150.5@ms;calibration_reference=known:cal-17;reference_channel=known:external-trigger:1;rig_identity=unknown;profile_identity=not_applicable;profile_sha256=unknown;notes=known:operator note;completion=verified;events=128;triggers=16;source_sha256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc;requested=Requested configuration recorded.;shadow=Application shadow recorded.;returned=Missing;readback=Unknown;configuration_provenance=known[Apply status=Verified by device readback|Acknowledged application=Operator declaration];legacy_declarations=known[Loading mode=Pressure];inspection_notes=known[Inspection note=Configuration packet unavailable]",
+        "state=loaded;generation=1;focus=provenance.copy-path;outbox=0;load_generation=1;path=/records/run.mcap;summary=path=/records/run.mcap;format=MCAP;context_status=known;context=Recorded;context_fields=intent=research_declared;loading=shear;calibration=operator_declared_calibrated;skin_sample=known:silicone fixture;drift_rate=known:0.25@um/s;contact_force=known:12.5@raw_counts;contact_timing=known:150.5@ms;calibration_reference=known:cal-17;reference_channel=known:external-trigger:1;rig_identity=unknown;profile_identity=not_applicable;profile_sha256=unknown;notes=known:operator note;completion=verified;events=128;triggers=16;source_sha256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc;requested=Requested configuration recorded.;shadow=Application shadow recorded.;returned=Not recorded;readback=Unknown;configuration_provenance=known[Apply status=Verified by device readback|Acknowledged application=Operator declaration];legacy_declarations=known[Loading mode=Pressure];inspection_notes=known[Inspection note=Configuration packet unavailable]",
     )
     let path_copy = inspector.copy_path()
     match path_copy {

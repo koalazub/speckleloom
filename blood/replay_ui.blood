@@ -33,21 +33,21 @@ pub enum ReplayUiFailure {
 
 pub fn ReplayUiFailure.label(failure: ReplayUiFailure) -> str {
     match failure {
-        .SourceUnreadable => "Source unreadable",
-        .CorruptRecording => "Corrupt recording",
-        .IndexFailed => "Index failed",
-        .SeekRejected => "Seek rejected",
+        .SourceUnreadable => "Recording unreadable",
+        .CorruptRecording => "Recording damaged",
+        .IndexFailed => "Recording index unavailable",
+        .SeekRejected => "Seek failed",
         .ExportFailed => "Export failed",
     }
 }
 
 pub fn ReplayUiFailure.message(failure: ReplayUiFailure) -> str {
     match failure {
-        .SourceUnreadable => "The selected recording could not be read.",
-        .CorruptRecording => "The recording failed structural validation.",
-        .IndexFailed => "The replay index could not be built.",
-        .SeekRejected => "The replay core rejected the seek target.",
-        .ExportFailed => "The clip export did not complete.",
+        .SourceUnreadable => "The recording couldn't be read.",
+        .CorruptRecording => "The recording is damaged and can't be played.",
+        .IndexFailed => "The recording couldn't be opened.",
+        .SeekRejected => "Couldn't jump to that time. Choose a time inside the recording.",
+        .ExportFailed => "The clip export didn't complete.",
     }
 }
 
@@ -491,10 +491,10 @@ pub fn ReplayUiTransportAction.text(action: ReplayUiTransportAction) -> str {
     match action {
         .Play => "Play",
         .Pause => "Pause",
-        .PlayAgain => "Play Again",
+        .PlayAgain => "Play again",
         .Step => "Step",
-        .SetIn => "Set In",
-        .SetOut => "Set Out",
+        .SetIn => "Set loop start",
+        .SetOut => "Set loop end",
     }
 }
 
@@ -736,10 +736,10 @@ pub enum ReplayUiRangeError {
 
 pub fn ReplayUiRangeError.message(error: ReplayUiRangeError) -> str {
     match error {
-        .NotLoaded => "Load a recording before selecting a range.",
+        .NotLoaded => "Open a recording first.",
         .OutOfBounds => "Choose a time inside this recording.",
-        .OutNotAfterIn => "Set Out must be later than Set In.",
-        .InNotBeforeOut => "Set In must be earlier than Set Out.",
+        .OutNotAfterIn => "Set loop end must be later than loop start.",
+        .InNotBeforeOut => "Set loop start must be earlier than loop end.",
     }
 }
 
@@ -860,7 +860,7 @@ pub enum ReplayUiExportMode {
 pub fn ReplayUiExportMode.label(mode: ReplayUiExportMode) -> str {
     match mode {
         .OriginalEvents => "Original events",
-        .FilteredDerived => "Filtered derived",
+        .FilteredDerived => "Processed clip",
     }
 }
 
@@ -979,12 +979,27 @@ pub enum ReplayUiCommand {
     SetFiltersBypassed { bypassed: bool }
     Export { mode: ReplayUiExportMode, range: ReplayUiRange }
     CancelExport
+    Reset
+}
+
+pub fn replay_ui_tick_interval_ms(rate: Option<ReplayUiRate>) -> u64 {
+    match rate {
+        .Some(value) => match value {
+            ReplayUiRate.Tenth => 100u64
+            ReplayUiRate.Quarter => 40u64
+            ReplayUiRate.Half => 20u64
+            ReplayUiRate.Normal => 10u64
+            ReplayUiRate.Double => 5u64
+        }
+        .None => 10u64
+    }
 }
 
 pub enum ReplayUiMsg {
     Transport(ReplayUiTransportAction)
     ToggleLoop
     ClearRange
+    Reset
     SelectRate(ReplayUiRate)
     ToggleFilter(u64)
     ToggleBypass
@@ -1313,7 +1328,8 @@ pub fn ReplayUiModel.timecode_display(model: ReplayUiModel) -> str {
 }
 
 pub fn ReplayUiModel.timecode_button_label(model: ReplayUiModel) -> str {
-    "Replay timecode ${model.timecode_display()}"
+    let _ = model
+    "Edit timecode"
 }
 
 pub fn ReplayUiModel.timecode_edit_elapsed_us(model: ReplayUiModel) -> Option<u64> {
@@ -1704,6 +1720,11 @@ pub fn replay_ui_update(mut model: ReplayUiModel, move msg: ReplayUiMsg) -> Repl
         .ClearRange => {
             if replay_ui_clear_range_enabled(model) {
                 commands.push(ReplayUiCommand.ClearRange)
+            }
+        }
+        .Reset => {
+            if model.phase.is_interactive() && model.bounds is .Some(_) {
+                commands.push(ReplayUiCommand.Reset)
             }
         }
         .SelectRate(rate) => {

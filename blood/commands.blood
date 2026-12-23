@@ -1,7 +1,7 @@
 namespace prophesee_capture.commands
 
-pub const DISARM_SHAKER_LABEL: str = "Disarm Shaker (OUTPut OFF)"
-pub const EXIT_FOCUS_LABEL: str = "Exit Focus View"
+pub const DISARM_SHAKER_LABEL: str = "Disarm Shaker"
+pub const EXIT_FOCUS_LABEL: str = "Exit focus view"
 pub const COMMAND_PALETTE_MAX_QUERY_BYTES: u64 = 256u64
 pub const COMMAND_PALETTE_VISIBLE_ROWS: u64 = 8u64
 pub const COMMAND_PALETTE_WIDTH_REM: f32 = 34.0
@@ -27,10 +27,30 @@ pub enum HardwareCapability {
 pub fn HardwareCapability.label(capability: HardwareCapability) -> str {
     match capability {
         HardwareCapability.Camera => "camera"
+        HardwareCapability.Piezo => "piezo sensor"
+        HardwareCapability.Wavegen => "waveform generator"
+        HardwareCapability.Scope => "oscilloscope"
+        HardwareCapability.BenchDisplays => "bench displays"
+    }
+}
+
+pub fn HardwareCapability.key_name(capability: HardwareCapability) -> str {
+    match capability {
+        HardwareCapability.Camera => "camera"
         HardwareCapability.Piezo => "piezo"
         HardwareCapability.Wavegen => "wavegen"
         HardwareCapability.Scope => "scope"
         HardwareCapability.BenchDisplays => "bench_displays"
+    }
+}
+
+pub fn HardwareCapability.status_label(capability: HardwareCapability) -> str {
+    match capability {
+        HardwareCapability.Camera => "Camera"
+        HardwareCapability.Piezo => "Piezo sensor"
+        HardwareCapability.Wavegen => "Waveform generator"
+        HardwareCapability.Scope => "Oscilloscope"
+        HardwareCapability.BenchDisplays => "Bench display"
     }
 }
 
@@ -93,7 +113,7 @@ pub enum CommandSource {
 pub fn CommandSource.label(source: CommandSource) -> str {
     match source {
         CommandSource.Camera => "Camera"
-        CommandSource.Synthetic => "Synthetic"
+        CommandSource.Synthetic => "Test source"
         CommandSource.Replay => "Replay"
     }
 }
@@ -333,51 +353,51 @@ pub fn CommandId.provider(command: CommandId) -> CommandProvider {
 
 pub fn CommandId.title(command: CommandId) -> str {
     match command {
-        CommandId.SourceCamera => "Use Camera Source"
-        CommandId.SourceSynthetic => "Use Synthetic Source"
-        CommandId.SourceReplay => "Use Replay Source"
-        CommandId.SourceOpenRecording => "Open Recording..."
-        CommandId.RecordingStart => "Start Recording"
+        CommandId.SourceCamera => "Use camera source"
+        CommandId.SourceSynthetic => "Use test source"
+        CommandId.SourceReplay => "Use replay source"
+        CommandId.SourceOpenRecording => "Open recording…"
+        CommandId.RecordingStart => "Start recording"
         CommandId.RecordingStop => "Stop Recording"
-        CommandId.PreviewPause => "Pause Preview"
-        CommandId.PreviewResume => "Resume Preview"
-        CommandId.PreviewFit => "Fit Preview"
-        CommandId.ReplayPlayPause => "Replay Play / Pause"
-        CommandId.ReplaySeekBackward => "Replay Seek Back 5 s"
-        CommandId.ReplaySeekForward => "Replay Seek Forward 5 s"
-        CommandId.ReplaySeekBackwardLong => "Replay Seek Back 10 s"
-        CommandId.ReplaySeekForwardLong => "Replay Seek Forward 10 s"
-        CommandId.ReplayStepBackward => "Replay Step Back"
-        CommandId.ReplayStepForward => "Replay Step Forward"
-        CommandId.ReplayJumpStart => "Replay Jump to Start"
-        CommandId.ReplayJumpEnd => "Replay Jump to End"
-        CommandId.ReplaySpeedDown => "Replay Slower"
-        CommandId.ReplaySpeedUp => "Replay Faster"
-        CommandId.ReplayToggleLoop => "Replay Toggle Loop"
-        CommandId.ReplaySetInPoint => "Replay Set Loop In"
-        CommandId.ReplaySetOutPoint => "Replay Set Loop Out"
-        CommandId.ReplayClearRange => "Replay Clear Loop Range"
-        CommandId.SettingsOpen => "Open Settings"
-        CommandId.SettingsToggleTheme => "Toggle Window Theme"
-        CommandId.SettingsEditShortcuts => "Edit Playback Shortcuts"
-        CommandId.SettingsOpenShortcutMenu => "Open Shortcut Menu"
-        CommandId.SettingsOpenCommandPalette => "Open Command Palette"
+        CommandId.PreviewPause => "Pause preview"
+        CommandId.PreviewResume => "Resume preview"
+        CommandId.PreviewFit => "Fit preview"
+        CommandId.ReplayPlayPause => "Play or pause replay"
+        CommandId.ReplaySeekBackward => "Seek replay backward 5 s"
+        CommandId.ReplaySeekForward => "Seek replay forward 5 s"
+        CommandId.ReplaySeekBackwardLong => "Seek replay backward 10 s"
+        CommandId.ReplaySeekForwardLong => "Seek replay forward 10 s"
+        CommandId.ReplayStepBackward => "Step replay backward"
+        CommandId.ReplayStepForward => "Step replay forward"
+        CommandId.ReplayJumpStart => "Jump replay to start"
+        CommandId.ReplayJumpEnd => "Jump replay to end"
+        CommandId.ReplaySpeedDown => "Slow replay playback"
+        CommandId.ReplaySpeedUp => "Speed up replay playback"
+        CommandId.ReplayToggleLoop => "Toggle replay loop"
+        CommandId.ReplaySetInPoint => "Set replay loop in point"
+        CommandId.ReplaySetOutPoint => "Set replay loop out point"
+        CommandId.ReplayClearRange => "Clear replay loop range"
+        CommandId.SettingsOpen => "Open settings"
+        CommandId.SettingsToggleTheme => "Toggle window theme"
+        CommandId.SettingsEditShortcuts => "Edit playback shortcuts"
+        CommandId.SettingsOpenShortcutMenu => "Show keyboard shortcuts"
+        CommandId.SettingsOpenCommandPalette => "Open command palette"
         CommandId.SettingsToggleFocusView => "Toggle Focus View"
-        CommandId.SettingsOpenAbout => "Open About"
+        CommandId.SettingsOpenAbout => "About Prophesee Capture"
         CommandId.BenchReconnectAll => "Reconnect All Instruments"
-        CommandId.BenchRestoreDisplays => "Restore Bench Displays"
-        CommandId.BenchApplyPreset => "Apply Bench Preset"
+        CommandId.BenchRestoreDisplays => "Restore bench displays"
+        CommandId.BenchApplyPreset => "Apply bench preset"
         CommandId.SafetyDisarmShaker => DISARM_SHAKER_LABEL
-        CommandId.SafetyOpenStatus => "Show Shaker Safety Status"
-        CommandId.DiagnosticsCopy => "Copy Diagnostics"
-        CommandId.DiagnosticsOpen => "Open Diagnostics"
+        CommandId.SafetyOpenStatus => "Show shaker safety status"
+        CommandId.DiagnosticsCopy => "Copy diagnostics"
+        CommandId.DiagnosticsOpen => "Open diagnostics"
     }
 }
 
 pub fn CommandId.detail(command: CommandId) -> str {
     match command {
         CommandId.SourceCamera => "Select the live EVK4 camera source."
-        CommandId.SourceSynthetic => "Select the synthetic event generator source."
+        CommandId.SourceSynthetic => "Select the test event source for preview."
         CommandId.SourceReplay => "Select recorded events as the preview source."
         CommandId.SourceOpenRecording => "Open an MCAP recording for replay and provenance inspection."
         CommandId.RecordingStart => "Arm the bench and begin writing the raw event recording."
@@ -410,8 +430,8 @@ pub fn CommandId.detail(command: CommandId) -> str {
         CommandId.BenchReconnectAll => "Reconnect camera, piezo, waveform generator and oscilloscope."
         CommandId.BenchRestoreDisplays => "Restore darkened instrument front-panel displays."
         CommandId.BenchApplyPreset => "Apply the configured waveform generator and oscilloscope preset."
-        CommandId.SafetyDisarmShaker => "Command OUTPut OFF for the waveform generator shaker drive."
-        CommandId.SafetyOpenStatus => "Show truthful waveform generator output and interlock status."
+        CommandId.SafetyDisarmShaker => "Turn the waveform generator output off to disarm the shaker."
+        CommandId.SafetyOpenStatus => "Show waveform generator output and interlock status."
         CommandId.DiagnosticsCopy => "Copy the current grouped diagnostics report."
         CommandId.DiagnosticsOpen => "Open the grouped diagnostics panel."
     }
@@ -522,19 +542,25 @@ pub enum DisabledReason {
 
 pub fn DisabledReason.label(reason: DisabledReason) -> str {
     match reason {
-        DisabledReason.MissingHardware(capability) => "requires ${capability.label()}"
-        DisabledReason.HardwareUnknown(capability) => "hardware unknown: ${capability.label()}"
-        DisabledReason.RecordingAlreadyActive => "recording is already active"
-        DisabledReason.RecordingNotActive => "no recording is active"
-        DisabledReason.RecordingAlreadyStopping => "recording is already stopping"
-        DisabledReason.PreviewUnavailable => "preview is unavailable"
-        DisabledReason.PreviewNotRunning => "preview is not running"
-        DisabledReason.PreviewAlreadyPaused => "preview is already paused"
-        DisabledReason.PreviewAlreadyRunning => "preview is already running"
-        DisabledReason.ReplayUnavailable => "replay is unavailable"
-        DisabledReason.ReplayEmpty => "replay recording is empty"
-        DisabledReason.SupervisorUnavailable => "supervisor is unavailable"
-        DisabledReason.SafetyFaulted => "shaker safety interlock is faulted"
+        DisabledReason.MissingHardware(capability) => match capability {
+            HardwareCapability.Camera => "Connect a camera"
+            HardwareCapability.Piezo => "Connect a piezo sensor"
+            HardwareCapability.Wavegen => "Connect a waveform generator"
+            HardwareCapability.Scope => "Connect an oscilloscope"
+            HardwareCapability.BenchDisplays => "Connect bench displays"
+        }
+        DisabledReason.HardwareUnknown(capability) => "${capability.status_label()} status unknown — check connection"
+        DisabledReason.RecordingAlreadyActive => "Stop recording first"
+        DisabledReason.RecordingNotActive => "Start a recording first"
+        DisabledReason.RecordingAlreadyStopping => "Wait for recording to stop"
+        DisabledReason.PreviewUnavailable => "Select a preview source first"
+        DisabledReason.PreviewNotRunning => "Start preview first"
+        DisabledReason.PreviewAlreadyPaused => "Resume preview first"
+        DisabledReason.PreviewAlreadyRunning => "Pause preview first"
+        DisabledReason.ReplayUnavailable => "Open a recording first"
+        DisabledReason.ReplayEmpty => "Choose a recording with events"
+        DisabledReason.SupervisorUnavailable => "Connect hardware first"
+        DisabledReason.SafetyFaulted => "Resolve the shaker safety fault first"
     }
 }
 
@@ -647,11 +673,11 @@ pub fn ShakerSafetyState.name(state: ShakerSafetyState) -> str {
 
 pub fn ShakerSafetyState.banner_text(state: ShakerSafetyState) -> str {
     match state {
-        ShakerSafetyState.Unknown => "Wavegen output: Unknown (link unavailable — verify amplifier physically)"
-        ShakerSafetyState.ConfirmedOff => "Wavegen output: OFF (OUTPut OFF confirmed)"
-        ShakerSafetyState.ConfirmedOn => "SHAKER LIVE · OUTPut ON"
-        ShakerSafetyState.DisarmPending => "Disarm pending — confirming OUTPut OFF"
-        ShakerSafetyState.Faulted => "Disarm faulted — turn off the amplifier physically"
+        ShakerSafetyState.Unknown => "Shaker output unknown — verify the amplifier physically"
+        ShakerSafetyState.ConfirmedOff => "Shaker output off"
+        ShakerSafetyState.ConfirmedOn => "Shaker output on — shaker energized"
+        ShakerSafetyState.DisarmPending => "Turning off shaker output…"
+        ShakerSafetyState.Faulted => "Shaker output fault — verify the amplifier physically"
     }
 }
 
@@ -1130,6 +1156,7 @@ pub enum ShortcutAction {
     ToggleCommandPalette
     ToggleFocusView
     OpenShortcutMenu
+    OpenRecording
     DisarmShaker
     Playback(prophesee_capture.PlaybackAction)
 }
@@ -1139,6 +1166,7 @@ pub fn ShortcutAction.config_key(action: ShortcutAction) -> str {
         ShortcutAction.ToggleCommandPalette => "toggle_command_palette"
         ShortcutAction.ToggleFocusView => "toggle_focus_view"
         ShortcutAction.OpenShortcutMenu => "open_shortcut_menu"
+        ShortcutAction.OpenRecording => "open_recording"
         ShortcutAction.DisarmShaker => "disarm_shaker"
         ShortcutAction.Playback(playback) => {
             let out = "playback."
@@ -1150,9 +1178,10 @@ pub fn ShortcutAction.config_key(action: ShortcutAction) -> str {
 
 pub fn ShortcutAction.label(action: ShortcutAction) -> str {
     match action {
-        ShortcutAction.ToggleCommandPalette => "Toggle Command Palette"
+        ShortcutAction.ToggleCommandPalette => "Toggle command palette"
         ShortcutAction.ToggleFocusView => "Toggle Focus View"
-        ShortcutAction.OpenShortcutMenu => "Open Shortcut Menu"
+        ShortcutAction.OpenShortcutMenu => "Show keyboard shortcuts"
+        ShortcutAction.OpenRecording => "Open recording…"
         ShortcutAction.DisarmShaker => DISARM_SHAKER_LABEL
         ShortcutAction.Playback(playback) => playback.label()
     }
@@ -1176,15 +1205,16 @@ pub fn ShortcutSection.label(section: ShortcutSection) -> str {
 pub fn ShortcutAction.section(action: ShortcutAction) -> ShortcutSection {
     match action {
         ShortcutAction.DisarmShaker => ShortcutSection.Safety
-        ShortcutAction.ToggleCommandPalette | ShortcutAction.ToggleFocusView | ShortcutAction.OpenShortcutMenu => ShortcutSection.Global
+        ShortcutAction.ToggleCommandPalette | ShortcutAction.ToggleFocusView | ShortcutAction.OpenShortcutMenu | ShortcutAction.OpenRecording => ShortcutSection.Global
         ShortcutAction.Playback(_) => ShortcutSection.Playback
     }
 }
 
-pub const COMMAND_SHORTCUT_ACTIONS: [ShortcutAction; 4] = [
+pub const COMMAND_SHORTCUT_ACTIONS: [ShortcutAction; 5] = [
     ShortcutAction.ToggleCommandPalette,
     ShortcutAction.ToggleFocusView,
     ShortcutAction.OpenShortcutMenu,
+    ShortcutAction.OpenRecording,
     ShortcutAction.DisarmShaker,
 ]
 
@@ -1193,6 +1223,7 @@ pub struct CommandShortcuts {
     pub toggle_palette: Vec<str>
     pub toggle_focus_view: Vec<str>
     pub open_shortcut_menu: Vec<str>
+    pub open_recording: Vec<str>
     pub disarm_shaker: Vec<str>
 }
 
@@ -1201,6 +1232,7 @@ pub fn CommandShortcuts.new() -> CommandShortcuts {
         toggle_palette: ["cmd-k"]
         toggle_focus_view: ["shift-cmd-f"]
         open_shortcut_menu: ["shift-cmd-k"]
+        open_recording: ["cmd-o"]
         disarm_shaker: ["shift-cmd-d"]
     }
 }
@@ -1237,6 +1269,7 @@ pub fn ShortcutConfiguration.bindings(config: ShortcutConfiguration, action: Sho
         ShortcutAction.ToggleCommandPalette => config.commands.toggle_palette.clone()
         ShortcutAction.ToggleFocusView => config.commands.toggle_focus_view.clone()
         ShortcutAction.OpenShortcutMenu => config.commands.open_shortcut_menu.clone()
+        ShortcutAction.OpenRecording => config.commands.open_recording.clone()
         ShortcutAction.DisarmShaker => config.commands.disarm_shaker.clone()
         ShortcutAction.Playback(playback) => config.playback.bindings(playback)
     }
@@ -1321,6 +1354,7 @@ pub fn ShortcutConfiguration.set_binding(mut config: ShortcutConfiguration, acti
         ShortcutAction.ToggleCommandPalette => candidate.commands.toggle_palette = normalized,
         ShortcutAction.ToggleFocusView => candidate.commands.toggle_focus_view = normalized,
         ShortcutAction.OpenShortcutMenu => candidate.commands.open_shortcut_menu = normalized,
+        ShortcutAction.OpenRecording => candidate.commands.open_recording = normalized,
         ShortcutAction.DisarmShaker => candidate.commands.disarm_shaker = normalized,
         ShortcutAction.Playback(playback) => {
             try { candidate.playback.set_bindings_for_load(playback, normalized)? } catch {
@@ -1377,6 +1411,16 @@ pub struct ShortcutMenuRow {
     pub availability: CommandAvailability
 }
 
+pub fn shortcut_binding_error_message(error: ShortcutBindingError) -> str {
+    match error {
+        ShortcutBindingError.Settings { .. } => "Shortcuts couldn't be saved. Check the settings file, then try again."
+        ShortcutBindingError.InvalidKey { .. } => "That shortcut key isn't supported. Choose another."
+        ShortcutBindingError.UnsupportedUiKey { .. } => "That shortcut key isn't supported. Choose another."
+        ShortcutBindingError.MissingBinding { action } => "Choose a shortcut for ${action.label()}."
+        ShortcutBindingError.Conflict { existing, incoming, .. } => "That shortcut is already assigned to ${existing.label()}. Choose another for ${incoming.label()}."
+    }
+}
+
 pub fn shortcut_menu_rows(settings: prophesee_capture.Settings, shortcuts: CommandShortcuts, context: CommandContext) -> Vec<ShortcutMenuRow> fails { ShortcutBindingError } {
     let config = ShortcutConfiguration.from_settings(settings, shortcuts)
     config.validate()?
@@ -1394,7 +1438,7 @@ pub fn shortcut_menu_rows(settings: prophesee_capture.Settings, shortcuts: Comma
     for action in actions {
         let bindings = config.bindings(action)
         let joined = std.text.join(bindings, " or ")
-        let text = if joined.len() == 0u64 { "(unbound)" } else { joined }
+        let text = if joined.len() == 0u64 { "Not assigned" } else { joined }
         let availability = shortcut_action_availability(action, context)
         rows.push(ShortcutMenuRow {
             action
@@ -1411,6 +1455,7 @@ pub fn ShortcutAction.availability(action: ShortcutAction, context: CommandConte
     match action {
         ShortcutAction.DisarmShaker => CommandAvailability.Enabled
         ShortcutAction.ToggleCommandPalette | ShortcutAction.ToggleFocusView | ShortcutAction.OpenShortcutMenu => CommandAvailability.Enabled
+        ShortcutAction.OpenRecording => command_availability(CommandId.SourceOpenRecording, context)
         ShortcutAction.Playback(playback) => command_availability(playback_command_id(playback), context)
     }
 }
@@ -1931,6 +1976,13 @@ priv fn palette_activate(mut state: CommandsState, context: CommandContext) -> C
     }
 }
 
+priv fn dispatch_shortcut_command(command: CommandId, context: CommandContext) -> CommandOutcome {
+    match command_dispatch(command, context) {
+        CommandDecision.Disabled(reason) => CommandOutcome.CommandDisabled { command, reason }
+        CommandDecision.Allowed(effect) => CommandOutcome.CommandDispatched { command, effect }
+    }
+}
+
 priv fn apply_shortcut_action(mut state: CommandsState, action: ShortcutAction, context: CommandContext) -> CommandOutcome {
     match action {
         ShortcutAction.ToggleCommandPalette => if state.overlay is CommandOverlay.Palette {
@@ -1949,14 +2001,9 @@ priv fn apply_shortcut_action(mut state: CommandsState, action: ShortcutAction, 
             state.palette = PaletteState {}
             CommandOutcome.ShortcutMenuOpened
         }
+        ShortcutAction.OpenRecording => dispatch_shortcut_command(CommandId.SourceOpenRecording, context)
         ShortcutAction.DisarmShaker => request_shaker_disarm(mut state, DisarmRequestSource.Shortcut)
-        ShortcutAction.Playback(playback) => {
-            let command = playback_command_id(playback)
-            match command_dispatch(command, context) {
-                CommandDecision.Disabled(reason) => CommandOutcome.CommandDisabled { command, reason }
-                CommandDecision.Allowed(effect) => CommandOutcome.CommandDispatched { command, effect }
-            }
-        }
+        ShortcutAction.Playback(playback) => dispatch_shortcut_command(playback_command_id(playback), context)
     }
 }
 
@@ -2226,8 +2273,8 @@ pub fn draw_focus_view(mut v: ui.View<CommandMessage>, state: CommandsState, pal
         v.key(ui.KeyIn.Escape, ui.Mods {}, CommandMessage.Escape)
         draw_focus_safety_bar(mut v, state, palette, rem)
         v.col("focus-content-pane", ui.Box { w: .Fill, h: .Fill, style: pane_style, gap: rem * prophesee_capture.SECTION_GAP_REM }, |mut v| {
-            v.text("focus-title", "Focus View", heading)
-            v.text("focus-hint", "Toolbar, rails and timeline are hidden. Escape exits Focus View without changing shaker output.", body)
+            v.text("focus-title", "Focus view", heading)
+            v.text("focus-hint", "Escape exits focus view. Shaker output stays unchanged.", body)
             v.col("focus-workspace", ui.Box { w: .Fill, h: .Fill, style: content_bg }, |mut _v| {})
         })
     })
@@ -2353,7 +2400,7 @@ priv fn draw_palette_row(
     let key = "command-palette-row-${index}"
     let owner = v.scope_id().child(key)
     let availability = command_availability(command, context)
-    let base_label = "${command.category().label()} · ${command.title()}"
+    let base_label = command.title()
     match availability {
         CommandAvailability.Enabled => {
             let style = palette_row_style(mut v, owner, selected, true, palette, rem)
@@ -2416,7 +2463,7 @@ pub fn draw_command_palette(mut v: ui.View<CommandMessage>, state: CommandsState
             style: panel_style
             gap: rem * prophesee_capture.SECTION_GAP_REM
         }, |mut v| {
-            v.text("command-palette-title", "Command Palette", heading)
+            v.text("command-palette-title", "Search commands", heading)
             let field_owner = v.scope_id().child("command-palette-search")
             let field_style = v.style(ui.Style {
                 bg: .Some(palette.ui_color(prophesee_capture.PaletteToken.Bg))
@@ -2461,7 +2508,7 @@ pub fn draw_command_palette(mut v: ui.View<CommandMessage>, state: CommandsState
                 gap: rem * prophesee_capture.CONTROL_GAP_REM
             }, |mut v| {
                 if results.len() == 0u64 {
-                    v.text("command-palette-empty", "No commands match this search.", body)
+                    v.text("command-palette-empty", "No matching commands. Try a shorter search.", body)
                 } else {
                     for index in 0..results.len() {
                         match results.get_cloned(index) {
@@ -2471,7 +2518,7 @@ pub fn draw_command_palette(mut v: ui.View<CommandMessage>, state: CommandsState
                     }
                 }
             })
-            let footer = "Navigate: Up/Down/Home/End · Run: Enter · Close: Escape · ${results.len()} commands"
+            let footer = "↑↓ Navigate · ↵ Run · Esc Close"
             v.text_box(
                 "command-palette-footer",
                 footer,
@@ -2492,7 +2539,6 @@ priv fn draw_shortcut_menu_row(
 ) {
     let body = commands_body_style(mut v, palette, rem)
     let value = commands_value_style(mut v, palette, rem)
-    let section_style = commands_small_style(mut v, palette, rem)
     let label = match row.availability {
         CommandAvailability.Enabled => row.label.clone(),
         CommandAvailability.Disabled(reason) => "${row.label} — ${reason.label()}"
@@ -2504,11 +2550,21 @@ priv fn draw_shortcut_menu_row(
         gap: rem * prophesee_capture.CONTROL_GAP_REM
         align: .Center
     }, |mut v| {
-        v.text("section", row.section.label(), section_style)
         v.text("label", label, body)
         v.space()
         v.text("bindings", row.bindings, value)
     })
+}
+
+priv fn draw_shortcut_section_heading(
+    mut v: ui.View<CommandMessage>,
+    index: u64,
+    section: ShortcutSection,
+    palette: prophesee_capture.Palette,
+    rem: f32,
+) {
+    let style = commands_small_style(mut v, palette, rem)
+    v.text("shortcut-menu-section-${index}", section.label(), style)
 }
 
 pub fn draw_shortcut_menu(
@@ -2557,10 +2613,10 @@ pub fn draw_shortcut_menu(
             gap: rem * prophesee_capture.SECTION_GAP_REM
         }, |mut v| {
             v.key(ui.KeyIn.Escape, ui.Mods {}, CommandMessage.CloseShortcutMenu)
-            v.text("shortcut-menu-title", "Keyboard Shortcuts", heading)
+            v.text("shortcut-menu-title", "Keyboard shortcuts", heading)
             match defect {
                 .Some(error) => {
-                    v.text("shortcut-menu-error", "Shortcut configuration error: ${std.text.show(error)}", body)
+                    v.text("shortcut-menu-error", shortcut_binding_error_message(error), body)
                 }
                 .None => {
                     v.scroll("shortcut-menu-list", ui.Box {
@@ -2571,7 +2627,20 @@ pub fn draw_shortcut_menu(
                     }, |mut v| {
                         for index in 0..rows.len() {
                             match rows.get_cloned(index) {
-                                .Some(row) => draw_shortcut_menu_row(mut v, index, row, palette, rem),
+                                .Some(row) => {
+                                    let start_section = if index == 0u64 {
+                                        true
+                                    } else {
+                                        match rows.get_cloned(index - 1u64) {
+                                            .Some(previous) => previous.section != row.section,
+                                            .None => true
+                                        }
+                                    }
+                                    if start_section {
+                                        draw_shortcut_section_heading(mut v, index, row.section, palette, rem)
+                                    }
+                                    draw_shortcut_menu_row(mut v, index, row, palette, rem)
+                                }
                                 .None => ()
                             }
                         }
