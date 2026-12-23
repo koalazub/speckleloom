@@ -1,0 +1,1061 @@
+namespace prophesee_capture
+
+pub const EVENT_FILTER_MAX_FILTERS: u64 = 5u64
+pub const EVENT_FILTER_MAX_STATE_SENSOR_PIXELS: u64 = 2_097_152u64
+pub const EVENT_FILTER_MAX_STATE_BYTES: u64 = 50_331_648u64
+pub const EVENT_FILTER_MAX_NEIGHBOR_RADIUS: u8 = 4u8
+pub const EVENT_FILTER_MAX_SENSOR_EDGE: u32 = 65_536u32
+pub const EVENT_FILTER_MAX_SENSOR_PIXELS: u64 = 64_000_000u64
+pub const EVENT_FILTER_TIMESTAMP_BYTES: u64 = 8u64
+pub const EVENT_FILTER_FLAG_BYTES: u64 = 1u64
+
+@derive(Copy, Eq)
+pub enum EventFilterKind {
+    TemporalRange
+    SpatialRoi
+    Polarity
+    PerPixelRefractory
+    SpatiotemporalNeighbor
+}
+
+@derive(Copy, Eq)
+pub enum EventFilterError {
+    SensorGeometryOverflow
+    SensorGeometryOutOfBounds
+    FilterCountExceeded
+    DuplicateFilterKind { kind: EventFilterKind }
+    SensorStateLimitExceeded
+    FilterStateByteBudgetExceeded
+    InvalidTemporalRange
+    TemporalRangeOutsideReplay
+    InvalidSpatialRoi
+    SpatialRoiOutsideGeometry
+    ZeroRefractory
+    ZeroNeighborWindow
+    InvalidNeighborRadius
+    InvalidNeighborCount { maximum: u32 }
+    EventCoordinateOutsideGeometry { x: u16, y: u16 }
+    TemporalStateNotConfigured
+}
+
+@derive(Copy, Eq)
+pub enum EventFilterSpec {
+    TemporalRange {
+        start_us: u64
+        end_us_exclusive: Option<u64>
+    }
+    SpatialRoi {
+        x_min: u32
+        y_min: u32
+        x_max_exclusive: u32
+        y_max_exclusive: u32
+    }
+    Polarity {
+        include_on: bool
+        include_off: bool
+    }
+    PerPixelRefractory {
+        refractory_us: u64
+    }
+    SpatiotemporalNeighbor {
+        time_window_us: u64
+        radius_px: u8
+        min_neighbors: u16
+    }
+}
+
+@derive(Copy, Eq)
+pub struct EventFilterGeometry {
+    pub width: u32
+    pub height: u32
+    pixels: u64
+}
+
+pub fn EventFilterGeometry.new(width: u32, height: u32) -> Result<EventFilterGeometry, EventFilterError> {
+    if width == 0u32 || height == 0u32 {
+        return .Err(EventFilterError.SensorGeometryOutOfBounds)
+    }
+    if width > EVENT_FILTER_MAX_SENSOR_EDGE || height > EVENT_FILTER_MAX_SENSOR_EDGE {
+        return .Err(EventFilterError.SensorGeometryOutOfBounds)
+    }
+    let pixels: u64 = width.to_u64() * height.to_u64()
+    if pixels > EVENT_FILTER_MAX_SENSOR_PIXELS {
+        return .Err(EventFilterError.SensorGeometryOutOfBounds)
+    }
+    .Ok(EventFilterGeometry {
+        width: width
+        height: height
+        pixels: pixels
+    })
+}
+
+pub fn EventFilterGeometry.pixel_count(geometry: EventFilterGeometry) -> u64 {
+    geometry.pixels
+}
+
+pub fn EventFilterGeometry.contains(geometry: EventFilterGeometry, x: u16, y: u16) -> bool {
+    x.to_u32() < geometry.width && y.to_u32() < geometry.height
+}
+
+pub fn EventFilterGeometry.pixel_index(geometry: EventFilterGeometry, x: u16, y: u16) -> Option<u64> {
+    if !geometry.contains(x, y) {
+        return .None
+    }
+    .Some(y.to_u64() * geometry.width.to_u64() + x.to_u64())
+}
+
+@derive(Copy, Eq)
+pub struct EventFilterTimeRange {
+    pub start_us: u64
+    pub end_us_exclusive: Option<u64>
+}
+
+pub fn EventFilterTimeRange.new(
+    start_us: u64,
+    end_us_exclusive: Option<u64>,
+) -> Result<EventFilterTimeRange, EventFilterError> {
+    match end_us_exclusive {
+        .Some(end) => {
+            if end <= start_us {
+                return .Err(EventFilterError.InvalidTemporalRange)
+            }
+        }
+        .None => {}
+    }
+    .Ok(EventFilterTimeRange {
+        start_us: start_us
+        end_us_exclusive: end_us_exclusive
+    })
+}
+
+pub fn EventFilterTimeRange.contains(range: EventFilterTimeRange, sensor_time_us: u64) -> bool {
+    if sensor_time_us < range.start_us {
+        return false
+    }
+    match range.end_us_exclusive {
+        .Some(end) => sensor_time_us < end
+        .None => true
+    }
+}
+
+priv fn event_filter_end_le(inner: Option<u64>, outer: Option<u64>) -> bool {
+    match outer {
+        .None => true
+        .Some(outer_end) => match inner {
+            .None => false
+            .Some(inner_end) => inner_end <= outer_end
+        }
+    }
+}
+
+pub fn EventFilterTimeRange.includes(range: EventFilterTimeRange, inner: EventFilterTimeRange) -> bool {
+    inner.start_us >= range.start_us && event_filter_end_le(inner.end_us_exclusive, range.end_us_exclusive)
+}
+
+pub fn EventFilterSpec.kind(spec: EventFilterSpec) -> EventFilterKind {
+    match spec {
+        .TemporalRange { .. } => EventFilterKind.TemporalRange
+        .SpatialRoi { .. } => EventFilterKind.SpatialRoi
+        .Polarity { .. } => EventFilterKind.Polarity
+        .PerPixelRefractory { .. } => EventFilterKind.PerPixelRefractory
+        .SpatiotemporalNeighbor { .. } => EventFilterKind.SpatiotemporalNeighbor
+    }
+}
+
+pub fn EventFilterSpec.validate_encoding(spec: EventFilterSpec) -> Result<(), EventFilterError> {
+    match spec {
+        .TemporalRange { start_us, end_us_exclusive } => {
+            match end_us_exclusive {
+                .Some(end) => {
+                    if end <= start_us {
+                        return .Err(EventFilterError.InvalidTemporalRange)
+                    }
+                }
+                .None => {}
+            }
+            .Ok(())
+        }
+        .SpatialRoi { x_min, y_min, x_max_exclusive, y_max_exclusive } => {
+            if x_max_exclusive <= x_min || y_max_exclusive <= y_min {
+                return .Err(EventFilterError.InvalidSpatialRoi)
+            }
+            .Ok(())
+        }
+        .Polarity { include_on: _, include_off: _ } => .Ok(())
+        .PerPixelRefractory { refractory_us } => {
+            if refractory_us == 0u64 {
+                return .Err(EventFilterError.ZeroRefractory)
+            }
+            .Ok(())
+        }
+        .SpatiotemporalNeighbor { time_window_us, radius_px, min_neighbors } => {
+            if time_window_us == 0u64 {
+                return .Err(EventFilterError.ZeroNeighborWindow)
+            }
+            if radius_px == 0u8 || radius_px > EVENT_FILTER_MAX_NEIGHBOR_RADIUS {
+                return .Err(EventFilterError.InvalidNeighborRadius)
+            }
+            let span: u32 = 2u32 * radius_px.to_u32() + 1u32
+            let limit: u32 = span * span - 1u32
+            if min_neighbors == 0u16 || min_neighbors.to_u32() > limit {
+                return .Err(EventFilterError.InvalidNeighborCount { maximum: limit })
+            }
+            .Ok(())
+        }
+    }
+}
+
+pub fn EventFilterSpec.validate(
+    spec: EventFilterSpec,
+    geometry: EventFilterGeometry,
+) -> Result<(), EventFilterError> {
+    match spec.validate_encoding() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    match spec {
+        .SpatialRoi { x_min: _, y_min: _, x_max_exclusive, y_max_exclusive } => {
+            if x_max_exclusive > geometry.width || y_max_exclusive > geometry.height {
+                return .Err(EventFilterError.SpatialRoiOutsideGeometry)
+            }
+        }
+        .TemporalRange { .. }
+        | .Polarity { .. }
+        | .PerPixelRefractory { .. }
+        | .SpatiotemporalNeighbor { .. } => {}
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+pub struct EventFilterRequirements {
+    pub has_refractory: bool
+    pub has_neighbor: bool
+}
+
+pub fn validate_event_filter_identity(filters: Vec<EventFilterSpec>) -> Result<(), EventFilterError> {
+    if filters.len() > EVENT_FILTER_MAX_FILTERS {
+        return .Err(EventFilterError.FilterCountExceeded)
+    }
+    let temporal_seen: bool = false
+    let spatial_seen: bool = false
+    let polarity_seen: bool = false
+    let refractory_seen: bool = false
+    let neighbor_seen: bool = false
+    for spec in filters {
+        match spec.kind() {
+            .TemporalRange => {
+                if temporal_seen {
+                    return .Err(EventFilterError.DuplicateFilterKind { kind: EventFilterKind.TemporalRange })
+                }
+                temporal_seen = true
+            }
+            .SpatialRoi => {
+                if spatial_seen {
+                    return .Err(EventFilterError.DuplicateFilterKind { kind: EventFilterKind.SpatialRoi })
+                }
+                spatial_seen = true
+            }
+            .Polarity => {
+                if polarity_seen {
+                    return .Err(EventFilterError.DuplicateFilterKind { kind: EventFilterKind.Polarity })
+                }
+                polarity_seen = true
+            }
+            .PerPixelRefractory => {
+                if refractory_seen {
+                    return .Err(EventFilterError.DuplicateFilterKind { kind: EventFilterKind.PerPixelRefractory })
+                }
+                refractory_seen = true
+            }
+            .SpatiotemporalNeighbor => {
+                if neighbor_seen {
+                    return .Err(EventFilterError.DuplicateFilterKind {
+                        kind: EventFilterKind.SpatiotemporalNeighbor
+                    })
+                }
+                neighbor_seen = true
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn validate_event_filter_chain(
+    filters: Vec<EventFilterSpec>,
+    geometry: EventFilterGeometry,
+    replay_bounds: Option<EventFilterTimeRange>,
+) -> Result<EventFilterRequirements, EventFilterError> {
+    match validate_event_filter_identity(filters) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    let has_refractory: bool = false
+    let has_neighbor: bool = false
+    for spec in filters {
+        match spec.validate(geometry) {
+            .Ok(()) => {}
+            .Err(error) => return .Err(error)
+        }
+        match spec {
+            .TemporalRange { start_us, end_us_exclusive } => {
+                match replay_bounds {
+                    .Some(bounds) => {
+                        let range: EventFilterTimeRange = match EventFilterTimeRange.new(start_us, end_us_exclusive) {
+                            .Ok(value) => value
+                            .Err(_) => return .Err(EventFilterError.InvalidTemporalRange)
+                        }
+                        if !bounds.includes(range) {
+                            return .Err(EventFilterError.TemporalRangeOutsideReplay)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .PerPixelRefractory { .. } => has_refractory = true
+            .SpatiotemporalNeighbor { .. } => has_neighbor = true
+            .SpatialRoi { .. } | .Polarity { .. } => {}
+        }
+    }
+    if (has_refractory || has_neighbor) && geometry.pixels > EVENT_FILTER_MAX_STATE_SENSOR_PIXELS {
+        return .Err(EventFilterError.SensorStateLimitExceeded)
+    }
+    let multiplier: u64 = (if has_refractory { 1u64 } else { 0u64 })
+        + 2u64 * (if has_neighbor { 1u64 } else { 0u64 })
+    let per_pixel: u64 = std.u64.saturating_add(EVENT_FILTER_TIMESTAMP_BYTES, EVENT_FILTER_FLAG_BYTES)
+    let state_bytes: u64 = std.u64.saturating_mul(
+        std.u64.saturating_mul(geometry.pixels, per_pixel),
+        multiplier,
+    )
+    if state_bytes > EVENT_FILTER_MAX_STATE_BYTES {
+        return .Err(EventFilterError.FilterStateByteBudgetExceeded)
+    }
+    .Ok(EventFilterRequirements {
+        has_refractory: has_refractory
+        has_neighbor: has_neighbor
+    })
+}
+
+@derive(Copy, Eq)
+pub struct EventFilterStageCounts {
+    pub kind: EventFilterKind
+    pub input_count: u64
+    pub retained_count: u64
+}
+
+pub fn EventFilterStageCounts.rejected_count(stage: EventFilterStageCounts) -> u64 {
+    std.u64.saturating_sub(stage.input_count, stage.retained_count)
+}
+
+@derive(Eq)
+pub struct EventFilterCounts {
+    pub input_count: u64
+    pub retained_count: u64
+    pub stages: Vec<EventFilterStageCounts>
+}
+
+pub fn EventFilterCounts.rejected_count(counts: EventFilterCounts) -> u64 {
+    std.u64.saturating_sub(counts.input_count, counts.retained_count)
+}
+
+pub struct EventFilterApplyResult {
+    pub events: Vec<PipelineEvent>
+    pub counts: EventFilterCounts
+}
+
+priv fn event_filter_set_u64(
+    mut values: Vec<u64>,
+    index: u64,
+    value: u64,
+) -> Result<(), EventFilterError> {
+    let applied: bool = try {
+        values.set(index, value)?
+        true
+    } catch {
+        std.NotFound {} => false
+    }
+    if applied {
+        .Ok(())
+    } else {
+        .Err(EventFilterError.SensorGeometryOutOfBounds)
+    }
+}
+
+priv struct EventFilterRefractoryState {
+    last: Vec<u64>
+    seen: Vec<u64>
+}
+
+priv fn EventFilterRefractoryState.empty() -> EventFilterRefractoryState {
+    let last: Vec<u64> = []
+    let seen: Vec<u64> = []
+    EventFilterRefractoryState {
+        last: move last
+        seen: move seen
+    }
+}
+
+priv fn EventFilterRefractoryState.new(pixels: u64) -> EventFilterRefractoryState {
+    let last: Vec<u64> = Vec.filled(pixels, 0u64)
+    let seen: Vec<u64> = Vec.filled(pixels, 0u64)
+    EventFilterRefractoryState {
+        last: move last
+        seen: move seen
+    }
+}
+
+priv fn EventFilterRefractoryState.reset(mut state: EventFilterRefractoryState) {
+    let pixels: u64 = state.last.len()
+    state.last = Vec.filled(pixels, 0u64)
+    state.seen = Vec.filled(pixels, 0u64)
+}
+
+priv fn EventFilterRefractoryState.apply(
+    mut state: EventFilterRefractoryState,
+    events: Vec<PipelineEvent>,
+    width: u64,
+    refractory_us: u64,
+) -> Result<Vec<PipelineEvent>, EventFilterError> {
+    let batch: Map<u64, u64> = Map.new()
+    let kept: Vec<PipelineEvent> = Vec.with_capacity<PipelineEvent>(events.len())
+    for event in events {
+        let pixel: u64 = event.y.to_u64() * width + event.x.to_u64()
+        if pixel >= state.last.len() {
+            return .Err(EventFilterError.EventCoordinateOutsideGeometry { x: event.x, y: event.y })
+        }
+        let batch_previous: Option<u64> = batch.get_cloned(pixel)
+        let previous: Option<u64> = match batch_previous {
+            .Some(timestamp) => .Some(timestamp)
+            .None => {
+                let seen_flag: u64 = match state.seen.get_cloned(pixel) {
+                    .Some(value) => value
+                    .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+                }
+                if seen_flag != 0u64 {
+                    match state.last.get_cloned(pixel) {
+                        .Some(timestamp) => .Some(timestamp)
+                        .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+                    }
+                } else {
+                    .None
+                }
+            }
+        }
+        batch.insert(pixel, event.t_us)
+        let keep: bool = match previous {
+            .None => true
+            .Some(timestamp) => std.u64.saturating_sub(event.t_us, timestamp) >= refractory_us
+        }
+        if keep {
+            kept.push(PipelineEvent {
+                t_us: event.t_us
+                x: event.x
+                y: event.y
+                on: event.on
+            })
+        }
+    }
+    let entries = batch.entries()
+    for entry in entries {
+        let (pixel, timestamp) = entry
+        let seen_flag: u64 = match state.seen.get_cloned(pixel) {
+            .Some(value) => value
+            .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+        }
+        let last_timestamp: u64 = match state.last.get_cloned(pixel) {
+            .Some(value) => value
+            .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+        }
+        if seen_flag == 0u64 || last_timestamp < timestamp {
+            match event_filter_set_u64(mut state.last, pixel, timestamp) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+            match event_filter_set_u64(mut state.seen, pixel, 1u64) {
+                .Ok(()) => {}
+                .Err(error) => return .Err(error)
+            }
+        }
+    }
+    .Ok(kept)
+}
+
+priv struct EventFilterNeighborState {
+    last: Vec<u64>
+    previous: Vec<u64>
+    seen: Vec<u64>
+    previous_seen: Vec<u64>
+}
+
+priv fn EventFilterNeighborState.empty() -> EventFilterNeighborState {
+    let last: Vec<u64> = []
+    let previous: Vec<u64> = []
+    let seen: Vec<u64> = []
+    let previous_seen: Vec<u64> = []
+    EventFilterNeighborState {
+        last: move last
+        previous: move previous
+        seen: move seen
+        previous_seen: move previous_seen
+    }
+}
+
+priv fn EventFilterNeighborState.new(pixels: u64) -> EventFilterNeighborState {
+    let last: Vec<u64> = Vec.filled(pixels, 0u64)
+    let previous: Vec<u64> = Vec.filled(pixels, 0u64)
+    let seen: Vec<u64> = Vec.filled(pixels, 0u64)
+    let previous_seen: Vec<u64> = Vec.filled(pixels, 0u64)
+    EventFilterNeighborState {
+        last: move last
+        previous: move previous
+        seen: move seen
+        previous_seen: move previous_seen
+    }
+}
+
+priv fn EventFilterNeighborState.reset(mut state: EventFilterNeighborState) {
+    let pixels: u64 = state.last.len()
+    state.last = Vec.filled(pixels, 0u64)
+    state.previous = Vec.filled(pixels, 0u64)
+    state.seen = Vec.filled(pixels, 0u64)
+    state.previous_seen = Vec.filled(pixels, 0u64)
+}
+
+priv fn event_filter_batch_timestamp(
+    batch: Map<u64, (u64, Option<u64>)>,
+    pixel: u64,
+    t_us: u64,
+) -> Option<u64> {
+    match batch.get_cloned(pixel) {
+        .Some(entry) => {
+            let (last_ts, previous_opt) = entry
+            if last_ts < t_us {
+                .Some(last_ts)
+            } else if last_ts == t_us {
+                match previous_opt {
+                    .Some(previous_ts) => {
+                        if previous_ts < t_us {
+                            .Some(previous_ts)
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn EventFilterNeighborState.apply(
+    mut state: EventFilterNeighborState,
+    events: Vec<PipelineEvent>,
+    width: u32,
+    height: u32,
+    time_window_us: u64,
+    radius_px: u8,
+    min_neighbors: u16,
+) -> Result<Vec<PipelineEvent>, EventFilterError> {
+    let width_u64: u64 = width.to_u64()
+    let height_u64: u64 = height.to_u64()
+    let radius_u64: u64 = radius_px.to_u64()
+    let radius_i64: i64 = radius_px.to_i64()
+    let width_i64: i64 = width.to_i64()
+    let height_i64: i64 = height.to_i64()
+    let span: u64 = 2u64 * radius_u64 + 1u64
+    let batch: Map<u64, (u64, Option<u64>)> = Map.new()
+    let kept: Vec<PipelineEvent> = Vec.with_capacity<PipelineEvent>(events.len())
+    for event in events {
+        if event.x.to_u32() >= width || event.y.to_u32() >= height {
+            return .Err(EventFilterError.EventCoordinateOutsideGeometry { x: event.x, y: event.y })
+        }
+        let x_i64: i64 = event.x.to_i64()
+        let y_i64: i64 = event.y.to_i64()
+        let neighbors: u32 = 0u32
+        let oy: u64 = 0u64
+        while oy < span {
+            let dy: i64 = oy.to_i64() - radius_i64
+            let ox: u64 = 0u64
+            while ox < span {
+                let dx: i64 = ox.to_i64() - radius_i64
+                if !(dx == 0i64 && dy == 0i64) {
+                    let nx: i64 = x_i64 + dx
+                    let ny: i64 = y_i64 + dy
+                    if nx >= 0i64 && ny >= 0i64 && nx < width_i64 && ny < height_i64 {
+                        let neighbor_pixel: u64 = ny.to_u64() * width_u64 + nx.to_u64()
+                        if neighbor_pixel >= state.last.len() {
+                            return .Err(EventFilterError.SensorGeometryOutOfBounds)
+                        }
+                        let batch_ts: Option<u64> = event_filter_batch_timestamp(
+                            batch,
+                            neighbor_pixel,
+                            event.t_us,
+                        )
+                        let has_neighbor: bool = match batch_ts {
+                            .Some(timestamp) => {
+                                std.u64.saturating_sub(event.t_us, timestamp) <= time_window_us
+                            }
+                            .None => false
+                        }
+                        if !has_neighbor {
+                            let seen_flag: u64 = match state.seen.get_cloned(neighbor_pixel) {
+                                .Some(value) => value
+                                .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+                            }
+                            if seen_flag != 0u64 {
+                                let last_ts: u64 = match state.last.get_cloned(neighbor_pixel) {
+                                    .Some(value) => value
+                                    .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+                                }
+                                let candidate: Option<u64> = if last_ts == event.t_us {
+                                    let previous_seen_flag: u64 = match state.previous_seen.get_cloned(neighbor_pixel) {
+                                        .Some(value) => value
+                                        .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+                                    }
+                                    if previous_seen_flag != 0u64 {
+                                        let previous_ts: u64 = match state.previous.get_cloned(neighbor_pixel) {
+                                            .Some(value) => value
+                                            .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+                                        }
+                                        if previous_ts < event.t_us {
+                                            .Some(previous_ts)
+                                        } else {
+                                            .None
+                                        }
+                                    } else {
+                                        .None
+                                    }
+                                } else {
+                                    .Some(last_ts)
+                                }
+                                match candidate {
+                                    .Some(timestamp) => {
+                                        has_neighbor = timestamp < event.t_us
+                                            && std.u64.saturating_sub(event.t_us, timestamp) <= time_window_us
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        if has_neighbor {
+                            neighbors = std.u32.saturating_add(neighbors, 1u32)
+                        }
+                    }
+                }
+                ox = std.u64.saturating_add(ox, 1u64)
+            }
+            oy = std.u64.saturating_add(oy, 1u64)
+        }
+        if neighbors >= min_neighbors.to_u32() {
+            kept.push(PipelineEvent {
+                t_us: event.t_us
+                x: event.x
+                y: event.y
+                on: event.on
+            })
+        }
+        let pixel: u64 = event.y.to_u64() * width_u64 + event.x.to_u64()
+        let prior_batch_last: Option<u64> = match batch.get_cloned(pixel) {
+            .Some(entry) => {
+                let (last_ts, _previous_opt) = entry
+                .Some(last_ts)
+            }
+            .None => .None
+        }
+        batch.insert(pixel, (event.t_us, prior_batch_last))
+    }
+    let entries = batch.entries()
+    for entry in entries {
+        let (pixel, value) = entry
+        let (last_ts, previous_opt) = value
+        let seen_flag: u64 = match state.seen.get_cloned(pixel) {
+            .Some(value) => value
+            .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+        }
+        let last_seen: u64 = match state.last.get_cloned(pixel) {
+            .Some(value) => value
+            .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+        }
+        if seen_flag != 0u64 && last_seen >= last_ts {
+            continue
+        }
+        let prior_last: Option<u64> = if seen_flag != 0u64 { .Some(last_seen) } else { .None }
+        let prior_previous_seen_flag: u64 = match state.previous_seen.get_cloned(pixel) {
+            .Some(value) => value
+            .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+        }
+        let prior_previous_value: u64 = match state.previous.get_cloned(pixel) {
+            .Some(value) => value
+            .None => return .Err(EventFilterError.SensorGeometryOutOfBounds)
+        }
+        let prior_previous: Option<u64> = if prior_previous_seen_flag != 0u64 {
+            .Some(prior_previous_value)
+        } else {
+            .None
+        }
+        let new_previous_value: u64 = match previous_opt {
+            .Some(value) => value
+            .None => match prior_last {
+                .Some(value) => value
+                .None => match prior_previous {
+                    .Some(value) => value
+                    .None => 0u64
+                }
+            }
+        }
+        let new_previous_seen_flag: u64 = if previous_opt is .Some(_) || prior_last is .Some(_) {
+            1u64
+        } else {
+            0u64
+        }
+        match event_filter_set_u64(mut state.previous, pixel, new_previous_value) {
+            .Ok(()) => {}
+            .Err(error) => return .Err(error)
+        }
+        match event_filter_set_u64(mut state.previous_seen, pixel, new_previous_seen_flag) {
+            .Ok(()) => {}
+            .Err(error) => return .Err(error)
+        }
+        match event_filter_set_u64(mut state.last, pixel, last_ts) {
+            .Ok(()) => {}
+            .Err(error) => return .Err(error)
+        }
+        match event_filter_set_u64(mut state.seen, pixel, 1u64) {
+            .Ok(()) => {}
+            .Err(error) => return .Err(error)
+        }
+    }
+    .Ok(kept)
+}
+
+@derive(Copy, Eq)
+priv enum EventFilterTemporalMode {
+    Stateless
+    RefractoryOnly
+    NeighborOnly
+    RefractoryAndNeighbor
+}
+
+priv struct EventFilterTemporalState {
+    mode: EventFilterTemporalMode
+    refractory: EventFilterRefractoryState
+    neighbor: EventFilterNeighborState
+}
+
+priv fn EventFilterTemporalState.new(
+    has_refractory: bool,
+    has_neighbor: bool,
+    pixels: u64,
+) -> EventFilterTemporalState {
+    if has_refractory && has_neighbor {
+        EventFilterTemporalState {
+            mode: EventFilterTemporalMode.RefractoryAndNeighbor
+            refractory: EventFilterRefractoryState.new(pixels)
+            neighbor: EventFilterNeighborState.new(pixels)
+        }
+    } else if has_refractory {
+        EventFilterTemporalState {
+            mode: EventFilterTemporalMode.RefractoryOnly
+            refractory: EventFilterRefractoryState.new(pixels)
+            neighbor: EventFilterNeighborState.empty()
+        }
+    } else if has_neighbor {
+        EventFilterTemporalState {
+            mode: EventFilterTemporalMode.NeighborOnly
+            refractory: EventFilterRefractoryState.empty()
+            neighbor: EventFilterNeighborState.new(pixels)
+        }
+    } else {
+        EventFilterTemporalState {
+            mode: EventFilterTemporalMode.Stateless
+            refractory: EventFilterRefractoryState.empty()
+            neighbor: EventFilterNeighborState.empty()
+        }
+    }
+}
+
+priv fn EventFilterTemporalState.reset(mut state: EventFilterTemporalState) {
+    match state.mode {
+        .Stateless => {}
+        .RefractoryOnly => state.refractory.reset()
+        .NeighborOnly => state.neighbor.reset()
+        .RefractoryAndNeighbor => {
+            state.refractory.reset()
+            state.neighbor.reset()
+        }
+    }
+}
+
+priv fn EventFilterTemporalState.apply_refractory(
+    mut state: EventFilterTemporalState,
+    events: Vec<PipelineEvent>,
+    width: u64,
+    refractory_us: u64,
+) -> Result<Vec<PipelineEvent>, EventFilterError> {
+    match state.mode {
+        .RefractoryOnly | .RefractoryAndNeighbor => {
+            state.refractory.apply(events, width, refractory_us)
+        }
+        .Stateless | .NeighborOnly => .Err(EventFilterError.TemporalStateNotConfigured)
+    }
+}
+
+priv fn EventFilterTemporalState.apply_neighbor(
+    mut state: EventFilterTemporalState,
+    events: Vec<PipelineEvent>,
+    width: u32,
+    height: u32,
+    time_window_us: u64,
+    radius_px: u8,
+    min_neighbors: u16,
+) -> Result<Vec<PipelineEvent>, EventFilterError> {
+    match state.mode {
+        .NeighborOnly | .RefractoryAndNeighbor => {
+            state.neighbor.apply(
+                events,
+                width,
+                height,
+                time_window_us,
+                radius_px,
+                min_neighbors,
+            )
+        }
+        .Stateless | .RefractoryOnly => .Err(EventFilterError.TemporalStateNotConfigured)
+    }
+}
+
+pub struct EventFilterPipeline {
+    geometry: EventFilterGeometry
+    filters: Vec<EventFilterSpec>
+    temporal: EventFilterTemporalState
+    last_input_us: Option<u64>
+    generation: Option<u64>
+}
+
+priv fn event_filter_prepare(
+    geometry: EventFilterGeometry,
+    filters: Vec<EventFilterSpec>,
+) -> Result<EventFilterTemporalState, EventFilterError> {
+    let requirements: EventFilterRequirements = match validate_event_filter_chain(
+        filters,
+        geometry,
+        .None,
+    ) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    .Ok(EventFilterTemporalState.new(
+        requirements.has_refractory,
+        requirements.has_neighbor,
+        geometry.pixels,
+    ))
+}
+
+pub fn EventFilterPipeline.new(
+    width: u32,
+    height: u32,
+    filters: Vec<EventFilterSpec>,
+) -> Result<EventFilterPipeline, EventFilterError> {
+    let geometry: EventFilterGeometry = match EventFilterGeometry.new(width, height) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let temporal: EventFilterTemporalState = match event_filter_prepare(geometry, filters) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let stored_filters: Vec<EventFilterSpec> = filters.clone()
+    .Ok(EventFilterPipeline {
+        geometry: geometry
+        filters: move stored_filters
+        temporal: move temporal
+        last_input_us: .None
+        generation: .None
+    })
+}
+
+pub fn EventFilterPipeline.geometry(pipeline: EventFilterPipeline) -> EventFilterGeometry {
+    pipeline.geometry
+}
+
+pub fn EventFilterPipeline.filters(pipeline: EventFilterPipeline) -> Vec<EventFilterSpec> {
+    pipeline.filters.clone()
+}
+
+pub fn EventFilterPipeline.configure(
+    mut pipeline: EventFilterPipeline,
+    filters: Vec<EventFilterSpec>,
+) -> Result<(), EventFilterError> {
+    let temporal: EventFilterTemporalState = match event_filter_prepare(pipeline.geometry, filters) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    let stored_filters: Vec<EventFilterSpec> = filters.clone()
+    pipeline.filters = move stored_filters
+    pipeline.temporal = move temporal
+    pipeline.reset()
+    .Ok(())
+}
+
+pub fn EventFilterPipeline.reset(mut pipeline: EventFilterPipeline) {
+    pipeline.last_input_us = .None
+    pipeline.generation = .None
+    pipeline.temporal.reset()
+}
+
+pub fn EventFilterPipeline.apply(
+    mut pipeline: EventFilterPipeline,
+    events: Vec<PipelineEvent>,
+    generation: u64,
+    seek: bool,
+) -> Result<EventFilterApplyResult, EventFilterError> {
+    let first_event: Option<PipelineEvent> = events.get_cloned(0u64)
+    let first_us: Option<u64> = match first_event {
+        .Some(event) => .Some(event.t_us)
+        .None => .None
+    }
+    let last_us: Option<u64> = if events.len() > 0u64 {
+        match events.get_cloned(events.len() - 1u64) {
+            .Some(event) => .Some(event.t_us)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let moved_backwards: bool = match first_us {
+        .Some(first) => match pipeline.last_input_us {
+            .Some(previous) => first < previous
+            .None => false
+        }
+        .None => false
+    }
+    let generation_changed: bool = match pipeline.generation {
+        .Some(current) => current != generation
+        .None => false
+    }
+    if seek || generation_changed || moved_backwards {
+        pipeline.reset()
+    }
+    pipeline.generation = .Some(generation)
+    for event in events {
+        if !pipeline.geometry.contains(event.x, event.y) {
+            return .Err(EventFilterError.EventCoordinateOutsideGeometry { x: event.x, y: event.y })
+        }
+    }
+    let input_count: u64 = events.len()
+    let current: Vec<PipelineEvent> = Vec.with_capacity<PipelineEvent>(events.len())
+    for event in events {
+        current.push(PipelineEvent {
+            t_us: event.t_us
+            x: event.x
+            y: event.y
+            on: event.on
+        })
+    }
+    let stages: Vec<EventFilterStageCounts> = Vec.with_capacity<EventFilterStageCounts>(pipeline.filters.len())
+    let index: u64 = 0u64
+    while index < pipeline.filters.len() {
+        let spec: EventFilterSpec = match pipeline.filters.get_cloned(index) {
+            .Some(value) => value
+            .None => return .Err(EventFilterError.FilterCountExceeded)
+        }
+        let stage_input: u64 = current.len()
+        match spec {
+            .TemporalRange { start_us, end_us_exclusive } => {
+                let kept: Vec<PipelineEvent> = Vec.with_capacity<PipelineEvent>(current.len())
+                for event in current {
+                    let after_start: bool = event.t_us >= start_us
+                    let before_end: bool = match end_us_exclusive {
+                        .Some(end) => event.t_us < end
+                        .None => true
+                    }
+                    if after_start && before_end {
+                        kept.push(PipelineEvent {
+                            t_us: event.t_us
+                            x: event.x
+                            y: event.y
+                            on: event.on
+                        })
+                    }
+                }
+                current = move kept
+            }
+            .SpatialRoi { x_min, y_min, x_max_exclusive, y_max_exclusive } => {
+                let kept: Vec<PipelineEvent> = Vec.with_capacity<PipelineEvent>(current.len())
+                for event in current {
+                    let x: u32 = event.x.to_u32()
+                    let y: u32 = event.y.to_u32()
+                    if x >= x_min && x < x_max_exclusive && y >= y_min && y < y_max_exclusive {
+                        kept.push(PipelineEvent {
+                            t_us: event.t_us
+                            x: event.x
+                            y: event.y
+                            on: event.on
+                        })
+                    }
+                }
+                current = move kept
+            }
+            .Polarity { include_on, include_off } => {
+                let kept: Vec<PipelineEvent> = Vec.with_capacity<PipelineEvent>(current.len())
+                for event in current {
+                    let keep: bool = if event.on { include_on } else { include_off }
+                    if keep {
+                        kept.push(PipelineEvent {
+                            t_us: event.t_us
+                            x: event.x
+                            y: event.y
+                            on: event.on
+                        })
+                    }
+                }
+                current = move kept
+            }
+            .PerPixelRefractory { refractory_us } => {
+                let next: Vec<PipelineEvent> = match pipeline.temporal.apply_refractory(
+                    current,
+                    pipeline.geometry.width.to_u64(),
+                    refractory_us,
+                ) {
+                    .Ok(value) => value
+                    .Err(error) => return .Err(error)
+                }
+                current = move next
+            }
+            .SpatiotemporalNeighbor { time_window_us, radius_px, min_neighbors } => {
+                let next: Vec<PipelineEvent> = match pipeline.temporal.apply_neighbor(
+                    current,
+                    pipeline.geometry.width,
+                    pipeline.geometry.height,
+                    time_window_us,
+                    radius_px,
+                    min_neighbors,
+                ) {
+                    .Ok(value) => value
+                    .Err(error) => return .Err(error)
+                }
+                current = move next
+            }
+        }
+        let stage_retained: u64 = current.len()
+        stages.push(EventFilterStageCounts {
+            kind: spec.kind()
+            input_count: stage_input
+            retained_count: stage_retained
+        })
+        index = std.u64.saturating_add(index, 1u64)
+    }
+    pipeline.last_input_us = last_us
+    let retained_count: u64 = current.len()
+    .Ok(EventFilterApplyResult {
+        events: move current
+        counts: EventFilterCounts {
+            input_count: input_count
+            retained_count: retained_count
+            stages: move stages
+        }
+    })
+}

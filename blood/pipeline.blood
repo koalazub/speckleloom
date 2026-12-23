@@ -1,0 +1,2835 @@
+namespace prophesee_capture
+
+pub const PIPELINE_EVENT_PAYLOAD_BYTES: u64 = 13u64
+pub const PIPELINE_TRIGGER_PAYLOAD_BYTES: u64 = 10u64
+pub const PIPELINE_PIEZO_SAMPLE_PAYLOAD_BYTES: u64 = 18u64
+pub const PIPELINE_LVDT_SAMPLE_PAYLOAD_BYTES: u64 = 16u64
+pub const PIPELINE_BATCH_HEADER_BYTES: u64 = 32u64
+pub const PIPELINE_PIEZO_BATCH_HEADER_BYTES: u64 = 16u64
+pub const PIPELINE_LVDT_BATCH_HEADER_BYTES: u64 = 24u64
+pub const PIPELINE_PREVIEW_HEADER_BYTES: u64 = 24u64
+pub const PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES: u64 = 16u64
+pub const PIPELINE_MAX_BATCH_EVENTS: u64 = 200_000u64
+pub const PIPELINE_DIAGNOSTIC_INTERVAL_US: u64 = 100_000u64
+pub const PIPELINE_DIAGNOSTICS_INTERVAL_US: u64 = 150_000u64
+pub const PIPELINE_DEFAULT_PAYLOAD_BYTES: u64 = 8_388_608u64
+pub const PIPELINE_DEFAULT_RAW_PIEZO_BYTES: u64 = 1_048_576u64
+pub const PIPELINE_DEFAULT_START_CONFIGURATION_BYTES: u64 = 8_388_608u64
+pub const PIPELINE_DEFAULT_CONTROL_LIMIT: u64 = 64u64
+pub const PIPELINE_DEFAULT_FAILURE_RESERVE: u64 = 3u64
+pub const PIPELINE_DEFAULT_MAX_ITEMS: u64 = 131_072u64
+pub const PIPELINE_DEFAULT_PREVIEW_BYTES: u64 = 67_108_864u64
+pub const PIPELINE_DEFAULT_PREVIEW_SAMPLING: u64 = 2048u64
+pub const PIPELINE_ERROR_BYTES_LIMIT: u64 = 1024u64
+pub const PIPELINE_RERUN_QUEUE_BYTES_LIMIT: u64 = 16_777_216u64
+
+@derive(Copy, Eq)
+pub struct PipelineEvent {
+    pub t_us: u64
+    pub x: u16
+    pub y: u16
+    pub on: bool
+}
+
+@derive(Copy, Eq)
+pub struct PipelineTrigger {
+    pub t_us: u64
+    pub id: u8
+    pub rising: bool
+}
+
+@derive(Copy, Eq)
+pub struct PipelineDriverHealth {
+    pub backlog_packets: u64
+    pub dropped_packets: Option<u64>
+    pub delivery_latency_us: u64
+}
+
+@derive(Eq)
+pub struct PipelineBatch {
+    pub events: Vec<PipelineEvent>
+    pub triggers: Vec<PipelineTrigger>
+    pub sensor_clock_us: u64
+    pub received_monotonic_ns: u64
+    pub health: Option<PipelineDriverHealth>
+}
+
+pub fn PipelineBatch.new(
+    move events: Vec<PipelineEvent>,
+    move triggers: Vec<PipelineTrigger>,
+    sensor_clock_us: u64,
+    received_monotonic_ns: u64,
+) -> PipelineBatch {
+    PipelineBatch {
+        events: move events
+        triggers: move triggers
+        sensor_clock_us: sensor_clock_us
+        received_monotonic_ns: received_monotonic_ns
+        health: .None
+    }
+}
+
+pub fn PipelineBatch.with_health(move batch: PipelineBatch, health: PipelineDriverHealth) -> PipelineBatch {
+    batch.health = .Some(health)
+    move batch
+}
+
+pub fn PipelineBatch.event_count(batch: PipelineBatch) -> u64 {
+    batch.events.len()
+}
+
+pub fn PipelineBatch.trigger_count(batch: PipelineBatch) -> u64 {
+    batch.triggers.len()
+}
+
+pub fn PipelineBatch.payload_bytes(batch: PipelineBatch) -> u64 {
+    let event_bytes: u64 = std.u64.saturating_mul(batch.events.len(), PIPELINE_EVENT_PAYLOAD_BYTES)
+    let trigger_bytes: u64 = std.u64.saturating_mul(batch.triggers.len(), PIPELINE_TRIGGER_PAYLOAD_BYTES)
+    std.u64.saturating_add(
+        PIPELINE_BATCH_HEADER_BYTES,
+        std.u64.saturating_add(event_bytes, trigger_bytes),
+    )
+}
+
+@derive(Copy, Eq)
+pub struct PipelinePiezoSample {
+    pub device_us: u64
+    pub raw: u16
+    pub host_mono_ns: u64
+}
+
+@derive(Eq)
+pub struct PipelinePiezoBatch {
+    pub samples: Vec<PipelinePiezoSample>
+}
+
+pub fn PipelinePiezoBatch.new(move samples: Vec<PipelinePiezoSample>) -> PipelinePiezoBatch {
+    PipelinePiezoBatch { samples: move samples }
+}
+
+pub fn PipelinePiezoBatch.sample_count(batch: PipelinePiezoBatch) -> u64 {
+    batch.samples.len()
+}
+
+pub fn PipelinePiezoBatch.payload_bytes(batch: PipelinePiezoBatch) -> u64 {
+    std.u64.saturating_add(
+        PIPELINE_PIEZO_BATCH_HEADER_BYTES,
+        std.u64.saturating_mul(batch.samples.len(), PIPELINE_PIEZO_SAMPLE_PAYLOAD_BYTES),
+    )
+}
+
+@derive(Copy, Eq)
+pub enum PipelineLvdtChannel {
+    One
+    Two
+    Three
+    Four
+}
+
+@derive(Copy)
+pub struct PipelineLvdtSample {
+    pub host_mono_ns: u64
+    pub voltage_v: f64
+}
+
+pub struct PipelineLvdtBatch {
+    pub channel: PipelineLvdtChannel
+    pub samples: Vec<PipelineLvdtSample>
+}
+
+pub fn PipelineLvdtBatch.new(channel: PipelineLvdtChannel, move samples: Vec<PipelineLvdtSample>) -> PipelineLvdtBatch {
+    PipelineLvdtBatch {
+        channel: channel
+        samples: move samples
+    }
+}
+
+pub fn PipelineLvdtBatch.sample_count(batch: PipelineLvdtBatch) -> u64 {
+    batch.samples.len()
+}
+
+pub fn PipelineLvdtBatch.payload_bytes(batch: PipelineLvdtBatch) -> u64 {
+    std.u64.saturating_add(
+        PIPELINE_LVDT_BATCH_HEADER_BYTES,
+        std.u64.saturating_mul(batch.samples.len(), PIPELINE_LVDT_SAMPLE_PAYLOAD_BYTES),
+    )
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PipelineChannel {
+    RawEvidence
+    DerivedMcap
+    PiezoSpool
+    Preview
+    Rerun
+    Diagnostics
+    Output
+    PiezoInput
+}
+
+pub fn PipelineChannel.label(channel: PipelineChannel) -> str {
+    match channel {
+        .RawEvidence => "raw_evidence"
+        .DerivedMcap => "derived_mcap"
+        .PiezoSpool => "piezo_spool"
+        .Preview => "preview"
+        .Rerun => "rerun"
+        .Diagnostics => "diagnostics"
+        .Output => "output"
+        .PiezoInput => "piezo_input"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineChannelState {
+    Healthy
+    Failed
+    Unavailable
+    Recovering
+}
+
+@derive(Copy, Eq)
+pub enum PipelineFailureCategory {
+    RecordingStart
+    RecordingSubmit
+    RecordingOverflow
+    RecordingFinish
+    RecordingDerivedOutput
+    RecordingAbort
+    RecordingRawFinalize
+    PreviewInit
+    PreviewSettings
+    PreviewUpdate
+    PreviewFrame
+    Visualization
+    PiezoSpool
+    Piezo
+    Output
+    Diagnostics
+    RawEvidence
+}
+
+pub fn PipelineFailureCategory.label(category: PipelineFailureCategory) -> str {
+    match category {
+        .RecordingStart => "recording_start"
+        .RecordingSubmit => "recording_submit"
+        .RecordingOverflow => "recording_overflow"
+        .RecordingFinish => "recording_finish"
+        .RecordingDerivedOutput => "recording_derived_output"
+        .RecordingAbort => "recording_abort"
+        .RecordingRawFinalize => "recording_raw_finalize"
+        .PreviewInit => "preview_init"
+        .PreviewSettings => "preview_settings"
+        .PreviewUpdate => "preview_update"
+        .PreviewFrame => "preview_frame"
+        .Visualization => "visualization"
+        .PiezoSpool => "piezo_spool"
+        .Piezo => "piezo"
+        .Output => "output"
+        .Diagnostics => "diagnostics"
+        .RawEvidence => "raw_evidence"
+    }
+}
+
+pub struct PipelineFailureRecord {
+    pub category: PipelineFailureCategory
+    pub message: str
+    pub generation: u64
+}
+
+pub struct PipelineChannelHealth {
+    pub state: PipelineChannelState
+    pub failure: Option<PipelineFailureRecord>
+}
+
+pub fn PipelineChannelHealth.healthy() -> PipelineChannelHealth {
+    PipelineChannelHealth {
+        state: PipelineChannelState.Healthy
+        failure: .None
+    }
+}
+
+pub fn PipelineChannelHealth.failed(
+    category: PipelineFailureCategory,
+    message: str,
+    generation: u64,
+) -> PipelineChannelHealth {
+    PipelineChannelHealth {
+        state: PipelineChannelState.Failed
+        failure: .Some(PipelineFailureRecord {
+            category: category
+            message: message.clone()
+            generation: generation
+        })
+    }
+}
+
+pub struct PipelineChannelRegistry {
+    health_by_channel: Map<PipelineChannel, PipelineChannelHealth>
+    generations: Map<PipelineChannel, u64>
+}
+
+pub fn PipelineChannelRegistry.new() -> PipelineChannelRegistry {
+    let health_by_channel: Map<PipelineChannel, PipelineChannelHealth> = Map.new()
+    let generations: Map<PipelineChannel, u64> = Map.new()
+    health_by_channel.insert(.RawEvidence, PipelineChannelHealth.healthy())
+    health_by_channel.insert(.DerivedMcap, PipelineChannelHealth.healthy())
+    health_by_channel.insert(.PiezoSpool, PipelineChannelHealth.healthy())
+    health_by_channel.insert(.Preview, PipelineChannelHealth.healthy())
+    health_by_channel.insert(.Rerun, PipelineChannelHealth.healthy())
+    health_by_channel.insert(.Diagnostics, PipelineChannelHealth.healthy())
+    health_by_channel.insert(.Output, PipelineChannelHealth.healthy())
+    health_by_channel.insert(.PiezoInput, PipelineChannelHealth.healthy())
+    PipelineChannelRegistry {
+        health_by_channel: move health_by_channel
+        generations: move generations
+    }
+}
+
+pub fn PipelineChannelRegistry.health(registry: PipelineChannelRegistry, channel: PipelineChannel) -> PipelineChannelHealth {
+    match registry.health_by_channel.get_cloned(channel) {
+        .Some(health) => health
+        .None => PipelineChannelHealth.healthy()
+    }
+}
+
+pub fn PipelineChannelRegistry.state(registry: PipelineChannelRegistry, channel: PipelineChannel) -> PipelineChannelState {
+    let health: PipelineChannelHealth = registry.health(channel)
+    health.state
+}
+
+pub fn PipelineChannelRegistry.is_failed(registry: PipelineChannelRegistry, channel: PipelineChannel) -> bool {
+    registry.state(channel) is .Failed
+}
+
+pub fn PipelineChannelRegistry.failure(registry: PipelineChannelRegistry, channel: PipelineChannel) -> Option<PipelineFailureRecord> {
+    let health: PipelineChannelHealth = registry.health(channel)
+    health.failure
+}
+
+pub fn PipelineChannelRegistry.generation(registry: PipelineChannelRegistry, channel: PipelineChannel) -> u64 {
+    registry.generations.get_cloned(channel) ?? 0u64
+}
+
+pub fn PipelineChannelRegistry.latch_failure(
+    mut registry: PipelineChannelRegistry,
+    channel: PipelineChannel,
+    category: PipelineFailureCategory,
+    message: str,
+) -> PipelineFailureRecord {
+    let generation: u64 = registry.generation(channel)
+    let existing: PipelineChannelHealth = registry.health(channel)
+    match existing.failure {
+        .Some(record) => record
+        .None => {
+            registry.health_by_channel.insert(
+                channel,
+                PipelineChannelHealth.failed(category, message, generation),
+            )
+            PipelineFailureRecord {
+                category: category
+                message: message.clone()
+                generation: generation
+            }
+        }
+    }
+}
+
+pub fn PipelineChannelRegistry.mark_unavailable(mut registry: PipelineChannelRegistry, channel: PipelineChannel) {
+    registry.health_by_channel.insert(
+        channel,
+        PipelineChannelHealth {
+            state: PipelineChannelState.Unavailable
+            failure: .None
+        },
+    )
+}
+
+pub fn PipelineChannelRegistry.reset_for_new_recording(mut registry: PipelineChannelRegistry, channel: PipelineChannel) {
+    let generation: u64 = registry.generation(channel)
+    let next_generation: u64 = std.u64.saturating_add(generation, 1u64)
+    registry.generations.insert(channel, next_generation)
+    registry.health_by_channel.insert(channel, PipelineChannelHealth.healthy())
+}
+
+@derive(Copy, Eq)
+pub struct PipelineRecordEpoch {
+    pub sequence: u64
+}
+
+pub fn PipelineRecordEpoch.new(sequence: u64) -> PipelineRecordEpoch {
+    PipelineRecordEpoch { sequence: sequence }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineRecordingMembership {
+    Live
+    Unrecorded
+    RawEpoch(PipelineRecordEpoch)
+}
+
+pub fn PipelineRecordingMembership.epoch(membership: PipelineRecordingMembership) -> Option<PipelineRecordEpoch> {
+    match membership {
+        .Live => .None
+        .Unrecorded => .None
+        .RawEpoch(epoch) => .Some(epoch)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineQueueLifecycle {
+    Open
+    Closed
+}
+
+@derive(Copy, Eq)
+pub enum PipelineQueueError {
+    ControlEntryRequired
+    Closed
+    StartRejectedAfterFailure
+    StartAlreadyReserved
+    StartConfigurationExceeded
+    ItemCapacityFull
+    ControlCapacityFull
+    PendingBytesExceeded { limit: u64 }
+    PendingItemsExceeded { limit: u64 }
+    RawPiezoBytesExceeded { limit: u64 }
+    RawPiezoItemsExceeded { limit: u64 }
+    QueuedBytesExceeded { actual: u64, limit: u64 }
+    RawPiezoBytesInvariant { actual: u64, limit: u64 }
+    QueuedConfigurationExceeded
+    ItemCountExceeded
+    PayloadAccountingMismatch { expected: u64, recorded: u64 }
+    RawPiezoAccountingMismatch { expected: u64, recorded: u64 }
+    ConfigurationAccountingMismatch { expected: u64, recorded: u64 }
+    ErrorMessageExceeded { limit: u64 }
+}
+
+pub fn PipelineQueueError.label(error: PipelineQueueError) -> str {
+    match error {
+        .ControlEntryRequired => "recording queue requires a control entry"
+        .Closed => "recording queue is closed"
+        .StartRejectedAfterFailure => "recording start rejected after queue failure"
+        .StartAlreadyReserved => "a recording start is already pending or active"
+        .StartConfigurationExceeded => "recording start snapshots exceed the bounded queue budget"
+        .ItemCapacityFull => "recording queue item capacity is full"
+        .ControlCapacityFull => "recording control queue is full"
+        .PendingBytesExceeded { limit: _ } => "lossless recording pending data exceeded its byte budget"
+        .PendingItemsExceeded { limit: _ } => "lossless recording pending data exceeded its item bound"
+        .RawPiezoBytesExceeded { limit: _ } => "raw piezo spool pending data exceeded its byte budget"
+        .RawPiezoItemsExceeded { limit: _ } => "raw piezo spool pending data exceeded its item bound"
+        .QueuedBytesExceeded { actual: _, limit: _ } => "queued payload bytes exceed the limit"
+        .RawPiezoBytesInvariant { actual: _, limit: _ } => "raw piezo bytes exceed the limit"
+        .QueuedConfigurationExceeded => "queued configuration bytes exceed the limit"
+        .ItemCountExceeded => "queue item count exceeds the limit"
+        .PayloadAccountingMismatch { expected: _, recorded: _ } => "queued payload accounting mismatch"
+        .RawPiezoAccountingMismatch { expected: _, recorded: _ } => "raw piezo accounting mismatch"
+        .ConfigurationAccountingMismatch { expected: _, recorded: _ } => "configuration accounting mismatch"
+        .ErrorMessageExceeded { limit: _ } => "recording control error message exceeds its byte bound"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PipelineQueueLimits {
+    pub payload_bytes: u64
+    pub raw_piezo_bytes: u64
+    pub start_configuration_bytes: u64
+    pub control_limit: u64
+    pub failure_reserve: u64
+    pub max_items: u64
+}
+
+pub fn PipelineQueueLimits.default_limits() -> PipelineQueueLimits {
+    PipelineQueueLimits {
+        payload_bytes: PIPELINE_DEFAULT_PAYLOAD_BYTES
+        raw_piezo_bytes: PIPELINE_DEFAULT_RAW_PIEZO_BYTES
+        start_configuration_bytes: PIPELINE_DEFAULT_START_CONFIGURATION_BYTES
+        control_limit: PIPELINE_DEFAULT_CONTROL_LIMIT
+        failure_reserve: PIPELINE_DEFAULT_FAILURE_RESERVE
+        max_items: PIPELINE_DEFAULT_MAX_ITEMS
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineAdmissionFailure {
+    None
+    Pending(PipelineQueueError)
+    Reported(PipelineQueueError)
+}
+
+pub fn PipelineAdmissionFailure.error(failure: PipelineAdmissionFailure) -> Option<PipelineQueueError> {
+    match failure {
+        .None => .None
+        .Pending(error) => .Some(error)
+        .Reported(error) => .Some(error)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineRecordingEntryKind {
+    Start
+    Batch
+    Piezo
+    Lvdt
+    RawPiezo
+    Stop
+    Abort
+    Shutdown
+}
+
+pub enum PipelineRecordingEntry {
+    Start {
+        path: str
+        configuration_bytes: u64
+    }
+    Batch(PipelineBatch)
+    Piezo(PipelinePiezoBatch)
+    Lvdt(PipelineLvdtBatch)
+    RawPiezo {
+        epoch: PipelineRecordEpoch
+        batch: PipelinePiezoBatch
+    }
+    Stop
+    Abort {
+        message: str
+    }
+    Shutdown
+}
+
+priv enum PipelineQueueCharge {
+    Control { configuration_bytes: u64 }
+    Payload { payload_bytes: u64 }
+    RawPiezo { payload_bytes: u64 }
+}
+
+priv struct PipelineQueuedItem {
+    entry: PipelineRecordingEntry
+    kind: PipelineRecordingEntryKind
+    charge: PipelineQueueCharge
+}
+
+@derive(Copy, Eq)
+pub struct PipelineQueueSnapshot {
+    pub items: u64
+    pub payload_bytes: u64
+    pub raw_piezo_bytes: u64
+    pub pending_bytes: u64
+    pub configuration_bytes: u64
+    pub pending_control_operations: u64
+    pub recording_start_reserved: bool
+    pub lifecycle: PipelineQueueLifecycle
+    pub admission_failure: Option<PipelineQueueError>
+    pub raw_fatal_failure: Option<PipelineQueueError>
+    pub high_water_payload_bytes: u64
+    pub high_water_raw_piezo_bytes: u64
+    pub overflow_aborts: u64
+    pub total_payload_items: u64
+    pub total_raw_piezo_items: u64
+    pub total_control_items: u64
+}
+
+pub struct PipelineRecordingQueue {
+    items: Vec<PipelineQueuedItem>
+    payload_bytes: u64
+    raw_piezo_bytes: u64
+    configuration_bytes: u64
+    recording_start_reserved: bool
+    pending_control_operations: u64
+    admission_failure: PipelineAdmissionFailure
+    raw_fatal_failure: Option<PipelineQueueError>
+    lifecycle: PipelineQueueLifecycle
+    limits: PipelineQueueLimits
+    high_water_payload_bytes: u64
+    high_water_raw_piezo_bytes: u64
+    overflow_aborts: u64
+    total_payload_items: u64
+    total_raw_piezo_items: u64
+    total_control_items: u64
+}
+
+pub fn PipelineRecordingQueue.new() -> PipelineRecordingQueue {
+    PipelineRecordingQueue.with_limits(PipelineQueueLimits.default_limits())
+}
+
+pub fn PipelineRecordingQueue.with_limits(limits: PipelineQueueLimits) -> PipelineRecordingQueue {
+    let items: Vec<PipelineQueuedItem> = []
+    PipelineRecordingQueue {
+        items: move items
+        payload_bytes: 0u64
+        raw_piezo_bytes: 0u64
+        configuration_bytes: 0u64
+        recording_start_reserved: false
+        pending_control_operations: 0u64
+        admission_failure: PipelineAdmissionFailure.None
+        raw_fatal_failure: .None
+        lifecycle: PipelineQueueLifecycle.Open
+        limits: limits
+        high_water_payload_bytes: 0u64
+        high_water_raw_piezo_bytes: 0u64
+        overflow_aborts: 0u64
+        total_payload_items: 0u64
+        total_raw_piezo_items: 0u64
+        total_control_items: 0u64
+    }
+}
+
+pub fn PipelineRecordingQueue.limits(queue: PipelineRecordingQueue) -> PipelineQueueLimits {
+    queue.limits
+}
+
+pub fn PipelineRecordingQueue.lifecycle(queue: PipelineRecordingQueue) -> PipelineQueueLifecycle {
+    queue.lifecycle
+}
+
+pub fn PipelineRecordingQueue.len(queue: PipelineRecordingQueue) -> u64 {
+    queue.items.len()
+}
+
+pub fn PipelineRecordingQueue.is_empty(queue: PipelineRecordingQueue) -> bool {
+    queue.items.is_empty()
+}
+
+pub fn PipelineRecordingQueue.payload_bytes(queue: PipelineRecordingQueue) -> u64 {
+    queue.payload_bytes
+}
+
+pub fn PipelineRecordingQueue.raw_piezo_bytes(queue: PipelineRecordingQueue) -> u64 {
+    queue.raw_piezo_bytes
+}
+
+pub fn PipelineRecordingQueue.pending_bytes(queue: PipelineRecordingQueue) -> u64 {
+    std.u64.saturating_add(queue.payload_bytes, queue.raw_piezo_bytes)
+}
+
+pub fn PipelineRecordingQueue.configuration_bytes(queue: PipelineRecordingQueue) -> u64 {
+    queue.configuration_bytes
+}
+
+pub fn PipelineRecordingQueue.pending_control_operations(queue: PipelineRecordingQueue) -> u64 {
+    queue.pending_control_operations
+}
+
+pub fn PipelineRecordingQueue.recording_start_reserved(queue: PipelineRecordingQueue) -> bool {
+    queue.recording_start_reserved
+}
+
+pub fn PipelineRecordingQueue.overflow_aborts(queue: PipelineRecordingQueue) -> u64 {
+    queue.overflow_aborts
+}
+
+pub fn PipelineRecordingQueue.admission_failure(queue: PipelineRecordingQueue) -> Option<PipelineQueueError> {
+    queue.admission_failure.error()
+}
+
+pub fn PipelineRecordingQueue.snapshot(queue: PipelineRecordingQueue) -> PipelineQueueSnapshot {
+    PipelineQueueSnapshot {
+        items: queue.items.len()
+        payload_bytes: queue.payload_bytes
+        raw_piezo_bytes: queue.raw_piezo_bytes
+        pending_bytes: std.u64.saturating_add(queue.payload_bytes, queue.raw_piezo_bytes)
+        configuration_bytes: queue.configuration_bytes
+        pending_control_operations: queue.pending_control_operations
+        recording_start_reserved: queue.recording_start_reserved
+        lifecycle: queue.lifecycle
+        admission_failure: queue.admission_failure.error()
+        raw_fatal_failure: queue.raw_fatal_failure
+        high_water_payload_bytes: queue.high_water_payload_bytes
+        high_water_raw_piezo_bytes: queue.high_water_raw_piezo_bytes
+        overflow_aborts: queue.overflow_aborts
+        total_payload_items: queue.total_payload_items
+        total_raw_piezo_items: queue.total_raw_piezo_items
+        total_control_items: queue.total_control_items
+    }
+}
+
+pub fn PipelineRecordingQueue.push_batch(
+    mut queue: PipelineRecordingQueue,
+    move batch: PipelineBatch,
+) -> Result<(), PipelineQueueError> {
+    let bytes: u64 = std.u64.saturating_add(batch.payload_bytes(), PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let entry: PipelineRecordingEntry = PipelineRecordingEntry.Batch(move batch)
+    queue.push_payload_entry(move entry, PipelineRecordingEntryKind.Batch, bytes)
+}
+
+pub fn PipelineRecordingQueue.push_piezo(
+    mut queue: PipelineRecordingQueue,
+    move batch: PipelinePiezoBatch,
+) -> Result<(), PipelineQueueError> {
+    let bytes: u64 = std.u64.saturating_add(batch.payload_bytes(), PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let entry: PipelineRecordingEntry = PipelineRecordingEntry.Piezo(move batch)
+    queue.push_payload_entry(move entry, PipelineRecordingEntryKind.Piezo, bytes)
+}
+
+pub fn PipelineRecordingQueue.push_lvdt(
+    mut queue: PipelineRecordingQueue,
+    move batch: PipelineLvdtBatch,
+) -> Result<(), PipelineQueueError> {
+    let bytes: u64 = std.u64.saturating_add(batch.payload_bytes(), PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let entry: PipelineRecordingEntry = PipelineRecordingEntry.Lvdt(move batch)
+    queue.push_payload_entry(move entry, PipelineRecordingEntryKind.Lvdt, bytes)
+}
+
+pub fn PipelineRecordingQueue.push_raw_piezo(
+    mut queue: PipelineRecordingQueue,
+    epoch: PipelineRecordEpoch,
+    move batch: PipelinePiezoBatch,
+) -> Result<(), PipelineQueueError> {
+    let bytes: u64 = std.u64.saturating_add(batch.payload_bytes(), PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let entry: PipelineRecordingEntry = PipelineRecordingEntry.RawPiezo {
+        epoch: epoch
+        batch: move batch
+    }
+    queue.push_raw_entry(move entry, bytes)
+}
+
+pub fn PipelineRecordingQueue.push_control(
+    mut queue: PipelineRecordingQueue,
+    move entry: PipelineRecordingEntry,
+) -> Result<(), PipelineQueueError> {
+    match move entry {
+        .Start { path, configuration_bytes } => {
+            let config_bytes: u64 = std.u64.saturating_add(path.len(), configuration_bytes)
+            queue.push_control_entry(
+                PipelineRecordingEntry.Start {
+                    path: move path
+                    configuration_bytes: configuration_bytes
+                },
+                PipelineRecordingEntryKind.Start,
+                config_bytes,
+            )
+        }
+        .Stop => queue.push_control_entry(PipelineRecordingEntry.Stop, PipelineRecordingEntryKind.Stop, 0u64)
+        .Abort { message } => {
+            if message.len() > PIPELINE_ERROR_BYTES_LIMIT {
+                return .Err(PipelineQueueError.ErrorMessageExceeded { limit: PIPELINE_ERROR_BYTES_LIMIT })
+            }
+            queue.push_control_entry(
+                PipelineRecordingEntry.Abort { message: move message },
+                PipelineRecordingEntryKind.Abort,
+                0u64,
+            )
+        }
+        .Shutdown => queue.push_control_entry(PipelineRecordingEntry.Shutdown, PipelineRecordingEntryKind.Shutdown, 0u64)
+        .Batch(_) | .Piezo(_) | .Lvdt(_) | .RawPiezo { .. } => .Err(PipelineQueueError.ControlEntryRequired)
+    }
+}
+
+pub fn PipelineRecordingQueue.push_stop(mut queue: PipelineRecordingQueue) -> Result<(), PipelineQueueError> {
+    queue.push_control_entry(PipelineRecordingEntry.Stop, PipelineRecordingEntryKind.Stop, 0u64)
+}
+
+pub fn PipelineRecordingQueue.push_start(
+    mut queue: PipelineRecordingQueue,
+    path: str,
+    configuration_bytes: u64,
+) -> Result<(), PipelineQueueError> {
+    let config_bytes: u64 = std.u64.saturating_add(path.len(), configuration_bytes)
+    queue.push_control_entry(
+        PipelineRecordingEntry.Start {
+            path: path.clone()
+            configuration_bytes: configuration_bytes
+        },
+        PipelineRecordingEntryKind.Start,
+        config_bytes,
+    )
+}
+
+pub fn PipelineRecordingQueue.push_shutdown_control(mut queue: PipelineRecordingQueue) -> Result<(), PipelineQueueError> {
+    queue.push_control_entry(PipelineRecordingEntry.Shutdown, PipelineRecordingEntryKind.Shutdown, 0u64)
+}
+
+priv fn PipelineRecordingQueue.push_control_entry(
+    mut queue: PipelineRecordingQueue,
+    move entry: PipelineRecordingEntry,
+    kind: PipelineRecordingEntryKind,
+    configuration_bytes: u64,
+) -> Result<(), PipelineQueueError> {
+    if queue.lifecycle is .Closed {
+        return .Err(PipelineQueueError.Closed)
+    }
+    if kind is .Start {
+        if queue.admission_failure.error() is .Some(_) {
+            return .Err(PipelineQueueError.StartRejectedAfterFailure)
+        }
+        if queue.recording_start_reserved {
+            return .Err(PipelineQueueError.StartAlreadyReserved)
+        }
+        let remaining_configuration: u64 = std.u64.saturating_sub(
+            queue.limits.start_configuration_bytes,
+            queue.configuration_bytes,
+        )
+        if configuration_bytes > remaining_configuration {
+            return .Err(PipelineQueueError.StartConfigurationExceeded)
+        }
+    }
+    if queue.items.len() >= queue.limits.max_items {
+        return .Err(PipelineQueueError.ItemCapacityFull)
+    }
+    let terminal: bool = kind is .Stop | .Shutdown
+    let terminal_after_failure: bool = queue.admission_failure.error() is .Some(_)
+        && terminal
+        && queue.pending_control_operations
+            < std.u64.saturating_add(queue.limits.control_limit, queue.limits.failure_reserve)
+    if queue.pending_control_operations >= queue.limits.control_limit && !terminal_after_failure {
+        return .Err(PipelineQueueError.ControlCapacityFull)
+    }
+    queue.pending_control_operations = std.u64.saturating_add(queue.pending_control_operations, 1u64)
+    queue.configuration_bytes = std.u64.saturating_add(queue.configuration_bytes, configuration_bytes)
+    if kind is .Start {
+        queue.recording_start_reserved = true
+    }
+    queue.items.push(PipelineQueuedItem {
+        entry: move entry
+        kind: kind
+        charge: PipelineQueueCharge.Control { configuration_bytes: configuration_bytes }
+    })
+    queue.total_control_items = std.u64.saturating_add(queue.total_control_items, 1u64)
+    .Ok(())
+}
+
+priv fn PipelineRecordingQueue.push_payload_entry(
+    mut queue: PipelineRecordingQueue,
+    move entry: PipelineRecordingEntry,
+    kind: PipelineRecordingEntryKind,
+    payload_bytes: u64,
+) -> Result<(), PipelineQueueError> {
+    if queue.lifecycle is .Closed {
+        return .Err(PipelineQueueError.Closed)
+    }
+    match queue.admission_failure {
+        .Pending(error) => return .Err(error)
+        .Reported(error) => return .Err(error)
+        .None => {}
+    }
+    let over_bytes: bool = payload_bytes > queue.limits.payload_bytes
+        || std.u64.saturating_add(queue.payload_bytes, payload_bytes) > queue.limits.payload_bytes
+    if over_bytes {
+        return queue.abort_admission(PipelineQueueError.PendingBytesExceeded { limit: queue.limits.payload_bytes })
+    }
+    if queue.items.len() >= queue.limits.max_items {
+        return queue.abort_admission(PipelineQueueError.PendingItemsExceeded { limit: queue.limits.max_items })
+    }
+    queue.payload_bytes = std.u64.saturating_add(queue.payload_bytes, payload_bytes)
+    if queue.payload_bytes > queue.high_water_payload_bytes {
+        queue.high_water_payload_bytes = queue.payload_bytes
+    }
+    queue.items.push(PipelineQueuedItem {
+        entry: move entry
+        kind: kind
+        charge: PipelineQueueCharge.Payload { payload_bytes: payload_bytes }
+    })
+    queue.total_payload_items = std.u64.saturating_add(queue.total_payload_items, 1u64)
+    .Ok(())
+}
+
+priv fn PipelineRecordingQueue.push_raw_entry(
+    mut queue: PipelineRecordingQueue,
+    move entry: PipelineRecordingEntry,
+    payload_bytes: u64,
+) -> Result<(), PipelineQueueError> {
+    if queue.lifecycle is .Closed {
+        return .Err(PipelineQueueError.Closed)
+    }
+    let over_bytes: bool = payload_bytes > queue.limits.raw_piezo_bytes
+        || std.u64.saturating_add(queue.raw_piezo_bytes, payload_bytes) > queue.limits.raw_piezo_bytes
+    if over_bytes {
+        return .Err(PipelineQueueError.RawPiezoBytesExceeded { limit: queue.limits.raw_piezo_bytes })
+    }
+    if queue.items.len() >= queue.limits.max_items {
+        return .Err(PipelineQueueError.RawPiezoItemsExceeded { limit: queue.limits.max_items })
+    }
+    queue.raw_piezo_bytes = std.u64.saturating_add(queue.raw_piezo_bytes, payload_bytes)
+    if queue.raw_piezo_bytes > queue.high_water_raw_piezo_bytes {
+        queue.high_water_raw_piezo_bytes = queue.raw_piezo_bytes
+    }
+    queue.items.push(PipelineQueuedItem {
+        entry: move entry
+        kind: PipelineRecordingEntryKind.RawPiezo
+        charge: PipelineQueueCharge.RawPiezo { payload_bytes: payload_bytes }
+    })
+    queue.total_raw_piezo_items = std.u64.saturating_add(queue.total_raw_piezo_items, 1u64)
+    .Ok(())
+}
+
+priv fn PipelineRecordingQueue.abort_admission(
+    mut queue: PipelineRecordingQueue,
+    error: PipelineQueueError,
+) -> Result<(), PipelineQueueError> {
+    queue.admission_failure = PipelineAdmissionFailure.Pending(error)
+    let message: str = error.label()
+    if queue.items.len() < queue.limits.max_items {
+        queue.items.push(PipelineQueuedItem {
+            entry: PipelineRecordingEntry.Abort { message: move message }
+            kind: PipelineRecordingEntryKind.Abort
+            charge: PipelineQueueCharge.Control { configuration_bytes: 0u64 }
+        })
+        queue.pending_control_operations = std.u64.saturating_add(queue.pending_control_operations, 1u64)
+        queue.total_control_items = std.u64.saturating_add(queue.total_control_items, 1u64)
+    }
+    queue.overflow_aborts = std.u64.saturating_add(queue.overflow_aborts, 1u64)
+    .Err(error)
+}
+
+pub fn PipelineRecordingQueue.pop(mut queue: PipelineRecordingQueue) -> Option<PipelineRecordingEntry> {
+    match queue.items.try_remove(0u64) {
+        .Some(item) => {
+            let PipelineQueuedItem { entry, kind: _, charge: _ } = move item
+            .Some(entry)
+        }
+        .None => .None
+    }
+}
+
+pub fn PipelineRecordingQueue.complete_batch_operation(mut queue: PipelineRecordingQueue, bytes: u64) {
+    queue.payload_bytes = std.u64.saturating_sub(queue.payload_bytes, bytes)
+}
+
+pub fn PipelineRecordingQueue.complete_raw_piezo_operation(mut queue: PipelineRecordingQueue, bytes: u64) {
+    queue.raw_piezo_bytes = std.u64.saturating_sub(queue.raw_piezo_bytes, bytes)
+}
+
+pub fn PipelineRecordingQueue.complete_start_operation(mut queue: PipelineRecordingQueue, started: bool) {
+    queue.configuration_bytes = 0u64
+    queue.recording_start_reserved = started
+    queue.pending_control_operations = std.u64.saturating_sub(queue.pending_control_operations, 1u64)
+}
+
+pub fn PipelineRecordingQueue.release_recording_start(mut queue: PipelineRecordingQueue) {
+    queue.recording_start_reserved = false
+}
+
+pub fn PipelineRecordingQueue.has_pending_control_operations(queue: PipelineRecordingQueue) -> bool {
+    queue.pending_control_operations != 0u64
+}
+
+pub fn PipelineRecordingQueue.complete_control_operation(mut queue: PipelineRecordingQueue) {
+    queue.pending_control_operations = std.u64.saturating_sub(queue.pending_control_operations, 1u64)
+}
+
+pub fn PipelineRecordingQueue.complete_entry(
+    mut queue: PipelineRecordingQueue,
+    move entry: PipelineRecordingEntry,
+) -> Result<(), PipelineQueueError> {
+    match move entry {
+        .Batch(batch) => {
+            let bytes: u64 = std.u64.saturating_add(batch.payload_bytes(), PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+            queue.complete_batch_operation(bytes)
+            .Ok(())
+        }
+        .Piezo(batch) => {
+            let bytes: u64 = std.u64.saturating_add(batch.payload_bytes(), PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+            queue.complete_batch_operation(bytes)
+            .Ok(())
+        }
+        .Lvdt(batch) => {
+            let bytes: u64 = std.u64.saturating_add(batch.payload_bytes(), PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+            queue.complete_batch_operation(bytes)
+            .Ok(())
+        }
+        .RawPiezo { epoch: _, batch } => {
+            let bytes: u64 = std.u64.saturating_add(batch.payload_bytes(), PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+            queue.complete_raw_piezo_operation(bytes)
+            .Ok(())
+        }
+        .Start { path: _, configuration_bytes: _ } => {
+            queue.complete_start_operation(false)
+            .Ok(())
+        }
+        .Stop => {
+            queue.complete_control_operation()
+            .Ok(())
+        }
+        .Abort { message: _ } => {
+            queue.complete_control_operation()
+            .Ok(())
+        }
+        .Shutdown => {
+            queue.complete_control_operation()
+            .Ok(())
+        }
+    }
+}
+
+pub fn PipelineRecordingQueue.latch_failure(
+    mut queue: PipelineRecordingQueue,
+    error: PipelineQueueError,
+) -> (PipelineQueueError, bool) {
+    match queue.admission_failure {
+        .None => {
+            queue.admission_failure = PipelineAdmissionFailure.Reported(error)
+            (error, true)
+        }
+        .Pending(existing) => {
+            queue.admission_failure = PipelineAdmissionFailure.Reported(existing)
+            (existing, true)
+        }
+        .Reported(existing) => (existing, false)
+    }
+}
+
+pub fn PipelineRecordingQueue.take_unreported_failure(mut queue: PipelineRecordingQueue) -> Option<PipelineQueueError> {
+    match queue.admission_failure {
+        .Pending(error) => {
+            queue.admission_failure = PipelineAdmissionFailure.Reported(error)
+            .Some(error)
+        }
+        .None | .Reported(_) => .None
+    }
+}
+
+pub fn PipelineRecordingQueue.request_raw_fatal_failure(
+    mut queue: PipelineRecordingQueue,
+    error: PipelineQueueError,
+) {
+    match queue.raw_fatal_failure {
+        .Some(_) => {}
+        .None => queue.raw_fatal_failure = .Some(error)
+    }
+}
+
+pub fn PipelineRecordingQueue.take_raw_fatal_failure(mut queue: PipelineRecordingQueue) -> Option<PipelineQueueError> {
+    queue.raw_fatal_failure.take()
+}
+
+pub fn PipelineRecordingQueue.close_for_shutdown(
+    mut queue: PipelineRecordingQueue,
+    error: Option<PipelineQueueError>,
+) {
+    if queue.lifecycle is .Closed {
+        return
+    }
+    match error {
+        .Some(cause) => {
+            if queue.admission_failure.error() is .None {
+                queue.admission_failure = PipelineAdmissionFailure.Pending(cause)
+            }
+            let message: str = match queue.admission_failure.error() {
+                .Some(existing) => existing.label()
+                .None => "recording shutdown failed"
+            }
+            queue.items.push(PipelineQueuedItem {
+                entry: PipelineRecordingEntry.Abort { message: move message }
+                kind: PipelineRecordingEntryKind.Abort
+                charge: PipelineQueueCharge.Control { configuration_bytes: 0u64 }
+            })
+        }
+        .None => {
+            queue.items.push(PipelineQueuedItem {
+                entry: PipelineRecordingEntry.Shutdown
+                kind: PipelineRecordingEntryKind.Shutdown
+                charge: PipelineQueueCharge.Control { configuration_bytes: 0u64 }
+            })
+        }
+    }
+    queue.pending_control_operations = std.u64.saturating_add(queue.pending_control_operations, 1u64)
+    queue.total_control_items = std.u64.saturating_add(queue.total_control_items, 1u64)
+    queue.lifecycle = PipelineQueueLifecycle.Closed
+}
+
+pub fn PipelineRecordingQueue.close(mut queue: PipelineRecordingQueue) {
+    queue.lifecycle = PipelineQueueLifecycle.Closed
+}
+
+pub fn PipelineRecordingQueue.verify_invariants(queue: PipelineRecordingQueue) -> Result<(), PipelineQueueError> {
+    if queue.payload_bytes > queue.limits.payload_bytes {
+        return .Err(PipelineQueueError.QueuedBytesExceeded {
+            actual: queue.payload_bytes
+            limit: queue.limits.payload_bytes
+        })
+    }
+    if queue.raw_piezo_bytes > queue.limits.raw_piezo_bytes {
+        return .Err(PipelineQueueError.RawPiezoBytesInvariant {
+            actual: queue.raw_piezo_bytes
+            limit: queue.limits.raw_piezo_bytes
+        })
+    }
+    if queue.configuration_bytes > queue.limits.start_configuration_bytes {
+        return .Err(PipelineQueueError.QueuedConfigurationExceeded)
+    }
+    if queue.items.len() > queue.limits.max_items {
+        return .Err(PipelineQueueError.ItemCountExceeded)
+    }
+    let payload_sum: u64 = 0u64
+    let raw_sum: u64 = 0u64
+    let configuration_sum: u64 = 0u64
+    for item in queue.items {
+        match item.charge {
+            .Payload { payload_bytes } => payload_sum = std.u64.saturating_add(payload_sum, payload_bytes)
+            .RawPiezo { payload_bytes } => raw_sum = std.u64.saturating_add(raw_sum, payload_bytes)
+            .Control { configuration_bytes } => {
+                configuration_sum = std.u64.saturating_add(configuration_sum, configuration_bytes)
+            }
+        }
+    }
+    if payload_sum != queue.payload_bytes {
+        return .Err(PipelineQueueError.PayloadAccountingMismatch {
+            expected: payload_sum
+            recorded: queue.payload_bytes
+        })
+    }
+    if raw_sum != queue.raw_piezo_bytes {
+        return .Err(PipelineQueueError.RawPiezoAccountingMismatch {
+            expected: raw_sum
+            recorded: queue.raw_piezo_bytes
+        })
+    }
+    if configuration_sum != queue.configuration_bytes {
+        return .Err(PipelineQueueError.ConfigurationAccountingMismatch {
+            expected: configuration_sum
+            recorded: queue.configuration_bytes
+        })
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+pub enum PipelinePreviewState {
+    Open
+    Paused
+    Failed
+    Closed
+}
+
+pub struct PipelinePreviewFrame {
+    pub sequence: u64
+    pub sensor_clock_us: u64
+    pub events: Vec<PipelineEvent>
+    pub total_events: u64
+    pub sampled_events: u64
+}
+
+pub fn PipelinePreviewFrame.payload_bytes(frame: PipelinePreviewFrame) -> u64 {
+    std.u64.saturating_add(
+        PIPELINE_PREVIEW_HEADER_BYTES,
+        std.u64.saturating_mul(frame.events.len(), PIPELINE_EVENT_PAYLOAD_BYTES),
+    )
+}
+
+@derive(Copy, Eq)
+pub enum PipelinePreviewOutcome {
+    Published
+    Replaced
+    SkippedPaused
+    SkippedFailed
+    Rejected { bytes: u64, limit: u64 }
+}
+
+@derive(Copy, Eq)
+pub struct PipelinePreviewLimits {
+    pub byte_limit: u64
+    pub sampling_limit: u64
+}
+
+pub fn PipelinePreviewLimits.default_limits() -> PipelinePreviewLimits {
+    PipelinePreviewLimits {
+        byte_limit: PIPELINE_DEFAULT_PREVIEW_BYTES
+        sampling_limit: PIPELINE_DEFAULT_PREVIEW_SAMPLING
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PipelinePreviewSnapshot {
+    pub state: PipelinePreviewState
+    pub sequence: u64
+    pub pending_events: u64
+    pub pending_bytes: u64
+    pub byte_limit: u64
+    pub sampling_limit: u64
+    pub publications: u64
+    pub replacements: u64
+    pub takes: u64
+    pub rejected: u64
+    pub skipped_paused: u64
+    pub skipped_failed: u64
+    pub sampled_events: u64
+    pub omitted_events: u64
+    pub high_water_bytes: u64
+}
+
+pub struct PipelinePreviewQueue {
+    state: PipelinePreviewState
+    pending: Option<PipelinePreviewFrame>
+    limits: PipelinePreviewLimits
+    sequence: u64
+    pending_events: u64
+    pending_bytes: u64
+    publications: u64
+    replacements: u64
+    takes: u64
+    rejected: u64
+    skipped_paused: u64
+    skipped_failed: u64
+    sampled_events: u64
+    omitted_events: u64
+    high_water_bytes: u64
+}
+
+pub fn PipelinePreviewQueue.new(limits: PipelinePreviewLimits) -> PipelinePreviewQueue {
+    PipelinePreviewQueue {
+        state: PipelinePreviewState.Open
+        pending: .None
+        limits: limits
+        sequence: 0u64
+        pending_events: 0u64
+        pending_bytes: 0u64
+        publications: 0u64
+        replacements: 0u64
+        takes: 0u64
+        rejected: 0u64
+        skipped_paused: 0u64
+        skipped_failed: 0u64
+        sampled_events: 0u64
+        omitted_events: 0u64
+        high_water_bytes: 0u64
+    }
+}
+
+pub fn PipelinePreviewQueue.state(queue: PipelinePreviewQueue) -> PipelinePreviewState {
+    queue.state
+}
+
+pub fn PipelinePreviewQueue.snapshot(queue: PipelinePreviewQueue) -> PipelinePreviewSnapshot {
+    PipelinePreviewSnapshot {
+        state: queue.state
+        sequence: queue.sequence
+        pending_events: queue.pending_events
+        pending_bytes: queue.pending_bytes
+        byte_limit: queue.limits.byte_limit
+        sampling_limit: queue.limits.sampling_limit
+        publications: queue.publications
+        replacements: queue.replacements
+        takes: queue.takes
+        rejected: queue.rejected
+        skipped_paused: queue.skipped_paused
+        skipped_failed: queue.skipped_failed
+        sampled_events: queue.sampled_events
+        omitted_events: queue.omitted_events
+        high_water_bytes: queue.high_water_bytes
+    }
+}
+
+pub fn PipelinePreviewQueue.pause(mut queue: PipelinePreviewQueue) -> bool {
+    match queue.state {
+        .Open => {
+            queue.state = PipelinePreviewState.Paused
+            true
+        }
+        .Paused | .Failed | .Closed => false
+    }
+}
+
+pub fn PipelinePreviewQueue.resume(mut queue: PipelinePreviewQueue) -> bool {
+    match queue.state {
+        .Paused => {
+            queue.state = PipelinePreviewState.Open
+            true
+        }
+        .Open | .Failed | .Closed => false
+    }
+}
+
+pub fn PipelinePreviewQueue.fail(mut queue: PipelinePreviewQueue) {
+    queue.state = PipelinePreviewState.Failed
+    queue.pending = .None
+    queue.pending_events = 0u64
+    queue.pending_bytes = 0u64
+}
+
+pub fn PipelinePreviewQueue.close(mut queue: PipelinePreviewQueue) {
+    queue.state = PipelinePreviewState.Closed
+    queue.pending = .None
+    queue.pending_events = 0u64
+    queue.pending_bytes = 0u64
+}
+
+pub fn PipelinePreviewQueue.recover(mut queue: PipelinePreviewQueue) -> bool {
+    match queue.state {
+        .Failed => {
+            queue.state = PipelinePreviewState.Open
+            true
+        }
+        .Open | .Paused | .Closed => false
+    }
+}
+
+pub fn PipelinePreviewQueue.publish(mut queue: PipelinePreviewQueue, batch: PipelineBatch) -> PipelinePreviewOutcome {
+    match queue.state {
+        .Paused => {
+            queue.skipped_paused = std.u64.saturating_add(queue.skipped_paused, 1u64)
+            return .SkippedPaused
+        }
+        .Failed | .Closed => {
+            queue.skipped_failed = std.u64.saturating_add(queue.skipped_failed, 1u64)
+            return .SkippedFailed
+        }
+        .Open => {}
+    }
+    let total_events: u64 = batch.events.len()
+    let target: u64 = if total_events < queue.limits.sampling_limit {
+        total_events
+    } else {
+        queue.limits.sampling_limit
+    }
+    let sampled: Vec<PipelineEvent> = Vec.with_capacity<PipelineEvent>(target)
+    if target > 0u64 {
+        let stride: u64 = total_events / target
+        let index: u64 = 0u64
+        for event in batch.events {
+            if sampled.len() < target && index % stride == 0u64 {
+                sampled.push(PipelineEvent {
+                    t_us: event.t_us
+                    x: event.x
+                    y: event.y
+                    on: event.on
+                })
+            }
+            index = std.u64.saturating_add(index, 1u64)
+        }
+    }
+    let sampled_count: u64 = sampled.len()
+    let frame_bytes: u64 = std.u64.saturating_add(
+        PIPELINE_PREVIEW_HEADER_BYTES,
+        std.u64.saturating_mul(sampled_count, PIPELINE_EVENT_PAYLOAD_BYTES),
+    )
+    if frame_bytes > queue.limits.byte_limit {
+        queue.rejected = std.u64.saturating_add(queue.rejected, 1u64)
+        return .Rejected { bytes: frame_bytes, limit: queue.limits.byte_limit }
+    }
+    let sequence: u64 = std.u64.saturating_add(queue.sequence, 1u64)
+    queue.sequence = sequence
+    let replaced: bool = queue.pending is .Some(_)
+    queue.pending = .Some(PipelinePreviewFrame {
+        sequence: sequence
+        sensor_clock_us: batch.sensor_clock_us
+        events: move sampled
+        total_events: total_events
+        sampled_events: sampled_count
+    })
+    queue.pending_events = sampled_count
+    queue.pending_bytes = frame_bytes
+    if frame_bytes > queue.high_water_bytes {
+        queue.high_water_bytes = frame_bytes
+    }
+    queue.publications = std.u64.saturating_add(queue.publications, 1u64)
+    queue.sampled_events = std.u64.saturating_add(queue.sampled_events, sampled_count)
+    queue.omitted_events = std.u64.saturating_add(
+        queue.omitted_events,
+        std.u64.saturating_sub(total_events, sampled_count),
+    )
+    if replaced {
+        queue.replacements = std.u64.saturating_add(queue.replacements, 1u64)
+        .Replaced
+    } else {
+        .Published
+    }
+}
+
+pub fn PipelinePreviewQueue.take(mut queue: PipelinePreviewQueue) -> Option<PipelinePreviewFrame> {
+    let frame: Option<PipelinePreviewFrame> = queue.pending.take()
+    match frame {
+        .Some(value) => {
+            queue.pending_events = 0u64
+            queue.pending_bytes = 0u64
+            queue.takes = std.u64.saturating_add(queue.takes, 1u64)
+            .Some(value)
+        }
+        .None => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineCancellationState {
+    Active
+    Cancelled
+}
+
+@derive(Copy, Eq)
+pub struct PipelineDeadline {
+    pub expires_at_us: u64
+}
+
+pub fn PipelineDeadline.new(expires_at_us: u64) -> PipelineDeadline {
+    PipelineDeadline { expires_at_us: expires_at_us }
+}
+
+pub fn PipelineDeadline.expired(deadline: PipelineDeadline, now_us: u64) -> bool {
+    now_us >= deadline.expires_at_us
+}
+
+@derive(Copy, Eq)
+pub struct PipelineGate {
+    pub cancellation: PipelineCancellationState
+    pub deadline: Option<PipelineDeadline>
+}
+
+pub fn PipelineGate.open() -> PipelineGate {
+    PipelineGate {
+        cancellation: PipelineCancellationState.Active
+        deadline: .None
+    }
+}
+
+pub fn PipelineGate.cancelled() -> PipelineGate {
+    PipelineGate {
+        cancellation: PipelineCancellationState.Cancelled
+        deadline: .None
+    }
+}
+
+pub fn PipelineGate.with_deadline(deadline: PipelineDeadline) -> PipelineGate {
+    PipelineGate {
+        cancellation: PipelineCancellationState.Active
+        deadline: .Some(deadline)
+    }
+}
+
+pub fn PipelineGate.cancel(gate: PipelineGate) -> PipelineGate {
+    PipelineGate {
+        cancellation: PipelineCancellationState.Cancelled
+        deadline: gate.deadline
+    }
+}
+
+pub fn PipelineGate.set_deadline(gate: PipelineGate, deadline: PipelineDeadline) -> PipelineGate {
+    PipelineGate {
+        cancellation: gate.cancellation
+        deadline: .Some(deadline)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineGateState {
+    Open
+    Cancelled
+    DeadlineExceeded
+}
+
+pub fn PipelineGate.evaluate(gate: PipelineGate, now_us: u64) -> PipelineGateState {
+    match gate.cancellation {
+        .Cancelled => return PipelineGateState.Cancelled
+        .Active => {}
+    }
+    match gate.deadline {
+        .Some(deadline) => {
+            if deadline.expired(now_us) {
+                PipelineGateState.DeadlineExceeded
+            } else {
+                PipelineGateState.Open
+            }
+        }
+        .None => PipelineGateState.Open
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineRecordingPhase {
+    Idle
+    Starting
+    Recording
+    Flushing
+    Completed
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum PipelineRecordingOutcome {
+    Unknown
+    Completed
+    FailedIncomplete
+    OperatorAbort
+    SupervisionAbort
+}
+
+@derive(Copy, Eq)
+pub enum PipelineRecordingLifecycle {
+    Idle
+    Starting { generation: u64 }
+    Recording { generation: u64, epoch: PipelineRecordEpoch }
+    Flushing { generation: u64, epoch: PipelineRecordEpoch }
+    Completed { generation: u64, epoch: PipelineRecordEpoch }
+    Failed {
+        generation: Option<u64>
+        epoch: Option<PipelineRecordEpoch>
+        phase: PipelineRecordingPhase
+        outcome: PipelineRecordingOutcome
+    }
+}
+
+pub fn PipelineRecordingLifecycle.phase(lifecycle: PipelineRecordingLifecycle) -> PipelineRecordingPhase {
+    match lifecycle {
+        .Idle => PipelineRecordingPhase.Idle
+        .Starting { .. } => PipelineRecordingPhase.Starting
+        .Recording { .. } => PipelineRecordingPhase.Recording
+        .Flushing { .. } => PipelineRecordingPhase.Flushing
+        .Completed { .. } => PipelineRecordingPhase.Completed
+        .Failed { .. } => PipelineRecordingPhase.Failed
+    }
+}
+
+pub fn PipelineRecordingLifecycle.generation(lifecycle: PipelineRecordingLifecycle) -> Option<u64> {
+    match lifecycle {
+        .Idle => .None
+        .Starting { generation } => .Some(generation)
+        .Recording { generation, .. } => .Some(generation)
+        .Flushing { generation, .. } => .Some(generation)
+        .Completed { generation, .. } => .Some(generation)
+        .Failed { generation, .. } => generation
+    }
+}
+
+pub fn PipelineRecordingLifecycle.epoch(lifecycle: PipelineRecordingLifecycle) -> Option<PipelineRecordEpoch> {
+    match lifecycle {
+        .Idle | .Starting { .. } => .None
+        .Recording { epoch, .. } => .Some(epoch)
+        .Flushing { epoch, .. } => .Some(epoch)
+        .Completed { epoch, .. } => .Some(epoch)
+        .Failed { epoch, .. } => epoch
+    }
+}
+
+pub fn PipelineRecordingLifecycle.recording_active(lifecycle: PipelineRecordingLifecycle) -> bool {
+    lifecycle is .Recording { .. }
+}
+
+pub fn PipelineRecordingLifecycle.finalized(lifecycle: PipelineRecordingLifecycle) -> bool {
+    lifecycle is .Completed { .. }
+}
+
+pub fn pipeline_recording_transition_legal(
+    from: PipelineRecordingPhase,
+    to: PipelineRecordingPhase,
+) -> bool {
+    match from {
+        .Idle => to is .Idle | .Starting
+        .Starting => to is .Recording | .Failed
+        .Recording => to is .Recording | .Flushing | .Failed
+        .Flushing => to is .Completed | .Failed
+        .Completed => to is .Idle | .Starting
+        .Failed => to is .Idle | .Starting
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PipelineRecordingStartTicket {
+    pub generation: u64
+}
+
+@derive(Copy, Eq)
+pub struct PipelineRecordingStopTicket {
+    pub generation: u64
+}
+
+@derive(Copy, Eq)
+pub enum PipelineRecordingError {
+    IllegalTransition {
+        from: PipelineRecordingPhase
+        to: PipelineRecordingPhase
+    }
+    StaleGeneration {
+        expected: u64
+        actual: u64
+    }
+    AdmissionLatched {
+        channel: PipelineChannel
+    }
+    Queue {
+        source: PipelineQueueError
+    }
+    QueueClosed
+}
+
+pub struct PipelineRecordingModel {
+    lifecycle: PipelineRecordingLifecycle
+    next_generation: u64
+    last_failure: Option<PipelineRecordingOutcome>
+}
+
+pub fn PipelineRecordingModel.new() -> PipelineRecordingModel {
+    PipelineRecordingModel {
+        lifecycle: PipelineRecordingLifecycle.Idle
+        next_generation: 0u64
+        last_failure: .None
+    }
+}
+
+pub fn PipelineRecordingModel.lifecycle(model: PipelineRecordingModel) -> PipelineRecordingLifecycle {
+    model.lifecycle
+}
+
+pub fn PipelineRecordingModel.phase(model: PipelineRecordingModel) -> PipelineRecordingPhase {
+    model.lifecycle.phase()
+}
+
+pub fn PipelineRecordingModel.last_failure(model: PipelineRecordingModel) -> Option<PipelineRecordingOutcome> {
+    model.last_failure
+}
+
+pub fn PipelineRecordingModel.can_request_start(model: PipelineRecordingModel) -> bool {
+    let phase: PipelineRecordingPhase = model.lifecycle.phase()
+    pipeline_recording_transition_legal(phase, PipelineRecordingPhase.Starting)
+}
+
+pub fn PipelineRecordingModel.request_start(
+    mut model: PipelineRecordingModel,
+) -> Result<PipelineRecordingStartTicket, PipelineRecordingError> {
+    let from: PipelineRecordingPhase = model.lifecycle.phase()
+    if !pipeline_recording_transition_legal(from, PipelineRecordingPhase.Starting) {
+        return .Err(PipelineRecordingError.IllegalTransition {
+            from: from
+            to: PipelineRecordingPhase.Starting
+        })
+    }
+    let generation: u64 = std.u64.saturating_add(model.next_generation, 1u64)
+    model.next_generation = generation
+    model.lifecycle = PipelineRecordingLifecycle.Starting { generation: generation }
+    model.last_failure = .None
+    .Ok(PipelineRecordingStartTicket { generation: generation })
+}
+
+pub fn PipelineRecordingModel.confirm_start(
+    mut model: PipelineRecordingModel,
+    ticket: PipelineRecordingStartTicket,
+    epoch: PipelineRecordEpoch,
+) -> Result<(), PipelineRecordingError> {
+    match model.lifecycle.generation() {
+        .Some(current) => {
+            if current != ticket.generation {
+                return .Err(PipelineRecordingError.StaleGeneration {
+                    expected: current
+                    actual: ticket.generation
+                })
+            }
+        }
+        .None => {}
+    }
+    match model.lifecycle {
+        .Starting { generation } => {
+            if generation != ticket.generation {
+                return .Err(PipelineRecordingError.StaleGeneration {
+                    expected: generation
+                    actual: ticket.generation
+                })
+            }
+            model.lifecycle = PipelineRecordingLifecycle.Recording {
+                generation: generation
+                epoch: epoch
+            }
+            .Ok(())
+        }
+        other => {
+            let from: PipelineRecordingPhase = other.phase()
+            .Err(PipelineRecordingError.IllegalTransition {
+                from: from
+                to: PipelineRecordingPhase.Recording
+            })
+        }
+    }
+}
+
+pub fn PipelineRecordingModel.can_request_stop(
+    model: PipelineRecordingModel,
+    generation: u64,
+) -> bool {
+    match model.lifecycle {
+        .Recording { generation: active, .. } => active == generation
+        .Idle | .Starting { .. } | .Flushing { .. } | .Completed { .. } | .Failed { .. } => false
+    }
+}
+
+pub fn PipelineRecordingModel.request_stop(
+    mut model: PipelineRecordingModel,
+    generation: u64,
+) -> Result<PipelineRecordingStopTicket, PipelineRecordingError> {
+    match model.lifecycle.generation() {
+        .Some(current) => {
+            if current != generation {
+                return .Err(PipelineRecordingError.StaleGeneration {
+                    expected: current
+                    actual: generation
+                })
+            }
+        }
+        .None => {}
+    }
+    match model.lifecycle {
+        .Recording { generation: active, epoch } => {
+            if active != generation {
+                return .Err(PipelineRecordingError.StaleGeneration {
+                    expected: active
+                    actual: generation
+                })
+            }
+            model.lifecycle = PipelineRecordingLifecycle.Flushing {
+                generation: active
+                epoch: epoch
+            }
+            .Ok(PipelineRecordingStopTicket { generation: active })
+        }
+        other => {
+            let from: PipelineRecordingPhase = other.phase()
+            .Err(PipelineRecordingError.IllegalTransition {
+                from: from
+                to: PipelineRecordingPhase.Flushing
+            })
+        }
+    }
+}
+
+pub fn PipelineRecordingModel.confirm_stop(
+    mut model: PipelineRecordingModel,
+    ticket: PipelineRecordingStopTicket,
+    outcome: PipelineRecordingOutcome,
+) -> Result<(), PipelineRecordingError> {
+    match model.lifecycle.generation() {
+        .Some(current) => {
+            if current != ticket.generation {
+                return .Err(PipelineRecordingError.StaleGeneration {
+                    expected: current
+                    actual: ticket.generation
+                })
+            }
+        }
+        .None => {}
+    }
+    match model.lifecycle {
+        .Flushing { generation, epoch } => {
+            if generation != ticket.generation {
+                return .Err(PipelineRecordingError.StaleGeneration {
+                    expected: generation
+                    actual: ticket.generation
+                })
+            }
+            match outcome {
+                .Completed => {
+                    model.lifecycle = PipelineRecordingLifecycle.Completed {
+                        generation: generation
+                        epoch: epoch
+                    }
+                }
+                .Unknown | .FailedIncomplete | .OperatorAbort | .SupervisionAbort => {
+                    model.lifecycle = PipelineRecordingLifecycle.Failed {
+                        generation: .Some(generation)
+                        epoch: .Some(epoch)
+                        phase: PipelineRecordingPhase.Flushing
+                        outcome: outcome
+                    }
+                    model.last_failure = .Some(outcome)
+                }
+            }
+            .Ok(())
+        }
+        other => {
+            let from: PipelineRecordingPhase = other.phase()
+            .Err(PipelineRecordingError.IllegalTransition {
+                from: from
+                to: PipelineRecordingPhase.Completed
+            })
+        }
+    }
+}
+
+pub fn PipelineRecordingModel.fail_start(
+    mut model: PipelineRecordingModel,
+    ticket: PipelineRecordingStartTicket,
+    outcome: PipelineRecordingOutcome,
+) -> Result<(), PipelineRecordingError> {
+    match model.lifecycle.generation() {
+        .Some(current) => {
+            if current != ticket.generation {
+                return .Err(PipelineRecordingError.StaleGeneration {
+                    expected: current
+                    actual: ticket.generation
+                })
+            }
+        }
+        .None => {}
+    }
+    match model.lifecycle {
+        .Starting { generation } => {
+            if generation != ticket.generation {
+                return .Err(PipelineRecordingError.StaleGeneration {
+                    expected: generation
+                    actual: ticket.generation
+                })
+            }
+            model.lifecycle = PipelineRecordingLifecycle.Failed {
+                generation: .Some(generation)
+                epoch: .None
+                phase: PipelineRecordingPhase.Starting
+                outcome: outcome
+            }
+            model.last_failure = .Some(outcome)
+            .Ok(())
+        }
+        other => {
+            let from: PipelineRecordingPhase = other.phase()
+            .Err(PipelineRecordingError.IllegalTransition {
+                from: from
+                to: PipelineRecordingPhase.Failed
+            })
+        }
+    }
+}
+
+pub fn PipelineRecordingModel.fail_active(
+    mut model: PipelineRecordingModel,
+    generation: u64,
+    outcome: PipelineRecordingOutcome,
+) -> Result<(), PipelineRecordingError> {
+    match model.lifecycle.generation() {
+        .Some(current) => {
+            if current != generation {
+                return .Err(PipelineRecordingError.StaleGeneration {
+                    expected: current
+                    actual: generation
+                })
+            }
+        }
+        .None => {
+            return .Err(PipelineRecordingError.IllegalTransition {
+                from: PipelineRecordingPhase.Idle
+                to: PipelineRecordingPhase.Failed
+            })
+        }
+    }
+    match model.lifecycle {
+        .Starting { generation: active } => {
+            model.lifecycle = PipelineRecordingLifecycle.Failed {
+                generation: .Some(active)
+                epoch: .None
+                phase: PipelineRecordingPhase.Starting
+                outcome: outcome
+            }
+            model.last_failure = .Some(outcome)
+            .Ok(())
+        }
+        .Recording { generation: active, epoch } => {
+            model.lifecycle = PipelineRecordingLifecycle.Failed {
+                generation: .Some(active)
+                epoch: .Some(epoch)
+                phase: PipelineRecordingPhase.Recording
+                outcome: outcome
+            }
+            model.last_failure = .Some(outcome)
+            .Ok(())
+        }
+        .Flushing { generation: active, epoch } => {
+            model.lifecycle = PipelineRecordingLifecycle.Failed {
+                generation: .Some(active)
+                epoch: .Some(epoch)
+                phase: PipelineRecordingPhase.Flushing
+                outcome: outcome
+            }
+            model.last_failure = .Some(outcome)
+            .Ok(())
+        }
+        .Idle | .Completed { .. } | .Failed { .. } => {
+            let from: PipelineRecordingPhase = model.lifecycle.phase()
+            .Err(PipelineRecordingError.IllegalTransition {
+                from: from
+                to: PipelineRecordingPhase.Failed
+            })
+        }
+    }
+}
+
+pub fn PipelineRecordingModel.return_to_idle(mut model: PipelineRecordingModel) -> Result<(), PipelineRecordingError> {
+    let from: PipelineRecordingPhase = model.lifecycle.phase()
+    if !pipeline_recording_transition_legal(from, PipelineRecordingPhase.Idle) {
+        return .Err(PipelineRecordingError.IllegalTransition {
+            from: from
+            to: PipelineRecordingPhase.Idle
+        })
+    }
+    model.lifecycle = PipelineRecordingLifecycle.Idle
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+pub struct PipelineCounters {
+    pub sensor_clock_us: u64
+    pub first_sensor_clock_us: Option<u64>
+    pub total_events: u64
+    pub positive_events: u64
+    pub negative_events: u64
+    pub driver_health: Option<PipelineDriverHealth>
+}
+
+pub fn PipelineCounters.empty() -> PipelineCounters {
+    PipelineCounters {
+        sensor_clock_us: 0u64
+        first_sensor_clock_us: .None
+        total_events: 0u64
+        positive_events: 0u64
+        negative_events: 0u64
+        driver_health: .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineBatchRejection {
+    InvalidBatch { event_count: u64, limit: u64 }
+    ClockRegression { previous_us: u64, current_us: u64 }
+}
+
+@derive(Copy, Eq)
+pub struct PipelineAcceptedBatch {
+    pub event_count: u64
+    pub positive_events: u64
+    pub negative_events: u64
+    pub preview_routed: bool
+    pub diagnostics_requested: bool
+}
+
+pub struct PipelineRoutingState {
+    counters: PipelineCounters
+    last_diagnostic_clock_us: u64
+    diagnostics_requested: u64
+    preview_routed_batches: u64
+}
+
+pub fn PipelineRoutingState.new() -> PipelineRoutingState {
+    PipelineRoutingState {
+        counters: PipelineCounters.empty()
+        last_diagnostic_clock_us: 0u64
+        diagnostics_requested: 0u64
+        preview_routed_batches: 0u64
+    }
+}
+
+pub fn PipelineRoutingState.counters(routing: PipelineRoutingState) -> PipelineCounters {
+    routing.counters
+}
+
+pub fn PipelineRoutingState.last_diagnostic_clock_us(routing: PipelineRoutingState) -> u64 {
+    routing.last_diagnostic_clock_us
+}
+
+pub fn PipelineRoutingState.diagnostics_requested(routing: PipelineRoutingState) -> u64 {
+    routing.diagnostics_requested
+}
+
+pub fn PipelineRoutingState.preview_routed_batches(routing: PipelineRoutingState) -> u64 {
+    routing.preview_routed_batches
+}
+
+pub fn PipelineRoutingState.route(
+    mut routing: PipelineRoutingState,
+    batch: PipelineBatch,
+    preview_paused: bool,
+) -> Result<PipelineAcceptedBatch, PipelineBatchRejection> {
+    let event_count: u64 = batch.events.len()
+    if event_count > PIPELINE_MAX_BATCH_EVENTS {
+        return .Err(PipelineBatchRejection.InvalidBatch {
+            event_count: event_count
+            limit: PIPELINE_MAX_BATCH_EVENTS
+        })
+    }
+    let sensor_clock_us: u64 = batch.sensor_clock_us
+    let clock_floor: u64 = routing.counters.sensor_clock_us
+    match routing.counters.first_sensor_clock_us {
+        .Some(first) => {
+            if first > clock_floor {
+                clock_floor = first
+            }
+        }
+        .None => {}
+    }
+    if routing.counters.first_sensor_clock_us is .Some(_) && sensor_clock_us < clock_floor {
+        return .Err(PipelineBatchRejection.ClockRegression {
+            previous_us: routing.counters.sensor_clock_us
+            current_us: sensor_clock_us
+        })
+    }
+    let positive_events: u64 = 0u64
+    for event in batch.events {
+        if event.on {
+            positive_events = std.u64.saturating_add(positive_events, 1u64)
+        }
+    }
+    let negative_events: u64 = std.u64.saturating_sub(event_count, positive_events)
+    routing.counters.sensor_clock_us = sensor_clock_us
+    match routing.counters.first_sensor_clock_us {
+        .Some(_) => {}
+        .None => routing.counters.first_sensor_clock_us = .Some(sensor_clock_us)
+    }
+    routing.counters.total_events = std.u64.saturating_add(routing.counters.total_events, event_count)
+    routing.counters.positive_events = std.u64.saturating_add(routing.counters.positive_events, positive_events)
+    routing.counters.negative_events = std.u64.saturating_add(routing.counters.negative_events, negative_events)
+    match batch.health {
+        .Some(health) => routing.counters.driver_health = .Some(health)
+        .None => routing.counters.driver_health = .None
+    }
+    let preview_routed: bool = !preview_paused
+    if preview_routed {
+        routing.preview_routed_batches = std.u64.saturating_add(routing.preview_routed_batches, 1u64)
+    }
+    let since_diagnostic: u64 = std.u64.saturating_sub(sensor_clock_us, routing.last_diagnostic_clock_us)
+    let diagnostics_requested: bool = since_diagnostic >= PIPELINE_DIAGNOSTIC_INTERVAL_US
+    if diagnostics_requested {
+        routing.last_diagnostic_clock_us = sensor_clock_us
+        routing.diagnostics_requested = std.u64.saturating_add(routing.diagnostics_requested, 1u64)
+    }
+    .Ok(PipelineAcceptedBatch {
+        event_count: event_count
+        positive_events: positive_events
+        negative_events: negative_events
+        preview_routed: preview_routed
+        diagnostics_requested: diagnostics_requested
+    })
+}
+
+@derive(Copy, Eq)
+pub enum PipelineRecordingRoute {
+    Skipped
+    Queued {
+        epoch: PipelineRecordEpoch
+        events: u64
+        triggers: u64
+    }
+    Overflow {
+        error: PipelineQueueError
+        published: bool
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineBatchRouting {
+    RejectedClockRegression {
+        previous_us: u64
+        current_us: u64
+    }
+    RejectedInvalidBatch {
+        event_count: u64
+        limit: u64
+    }
+    Cancelled
+    DeadlineExceeded
+    Accepted {
+        recording: PipelineRecordingRoute
+        preview: PipelinePreviewOutcome
+        visualization: PipelinePreviewOutcome
+        diagnostics_requested: bool
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelinePiezoRouting {
+    Ignored
+    Cancelled
+    DeadlineExceeded
+    RawQueued {
+        epoch: PipelineRecordEpoch
+        samples: u64
+    }
+    RawQueueOverflow {
+        epoch: PipelineRecordEpoch
+        error: PipelineQueueError
+    }
+    DerivedQueued {
+        samples: u64
+    }
+    DerivedQueueOverflow {
+        error: PipelineQueueError
+        published: bool
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PipelineLvdtRouting {
+    Ignored
+    Cancelled
+    DeadlineExceeded
+    Queued {
+        epoch: PipelineRecordEpoch
+        channel: PipelineLvdtChannel
+        samples: u64
+    }
+    Overflow {
+        error: PipelineQueueError
+        published: bool
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PipelineRouterStats {
+    pub batches_accepted: u64
+    pub batches_rejected: u64
+    pub batches_cancelled: u64
+    pub batches_deadline_exceeded: u64
+    pub events_routed: u64
+    pub triggers_routed: u64
+    pub positive_events: u64
+    pub negative_events: u64
+    pub piezo_samples_routed: u64
+    pub lvdt_samples_routed: u64
+    pub diagnostics_requested: u64
+    pub preview_routed_batches: u64
+    pub recording_queued_batches: u64
+    pub recording_overflows: u64
+    pub raw_piezo_queued: u64
+    pub raw_piezo_overflows: u64
+    pub lvdt_queued: u64
+    pub lvdt_overflows: u64
+    pub preview_replaced: u64
+    pub preview_skipped: u64
+    pub visualization_replaced: u64
+    pub visualization_skipped: u64
+}
+
+pub fn PipelineRouterStats.empty() -> PipelineRouterStats {
+    PipelineRouterStats {
+        batches_accepted: 0u64
+        batches_rejected: 0u64
+        batches_cancelled: 0u64
+        batches_deadline_exceeded: 0u64
+        events_routed: 0u64
+        triggers_routed: 0u64
+        positive_events: 0u64
+        negative_events: 0u64
+        piezo_samples_routed: 0u64
+        lvdt_samples_routed: 0u64
+        diagnostics_requested: 0u64
+        preview_routed_batches: 0u64
+        recording_queued_batches: 0u64
+        recording_overflows: 0u64
+        raw_piezo_queued: 0u64
+        raw_piezo_overflows: 0u64
+        lvdt_queued: 0u64
+        lvdt_overflows: 0u64
+        preview_replaced: 0u64
+        preview_skipped: 0u64
+        visualization_replaced: 0u64
+        visualization_skipped: 0u64
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PipelineRouterConfig {
+    pub queue: PipelineQueueLimits
+    pub preview: PipelinePreviewLimits
+    pub visualization: PipelinePreviewLimits
+}
+
+pub fn PipelineRouterConfig.default_config() -> PipelineRouterConfig {
+    PipelineRouterConfig {
+        queue: PipelineQueueLimits.default_limits()
+        preview: PipelinePreviewLimits.default_limits()
+        visualization: PipelinePreviewLimits {
+            byte_limit: PIPELINE_RERUN_QUEUE_BYTES_LIMIT
+            sampling_limit: PIPELINE_DEFAULT_PREVIEW_SAMPLING
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PipelineRouterSnapshot {
+    pub queue: PipelineQueueSnapshot
+    pub preview: PipelinePreviewSnapshot
+    pub visualization: PipelinePreviewSnapshot
+    pub counters: PipelineCounters
+    pub stats: PipelineRouterStats
+    pub lifecycle: PipelineRecordingLifecycle
+    pub diagnostics_requested: u64
+    pub preview_routed_batches: u64
+}
+
+pub struct PipelineRouter {
+    pub queue: PipelineRecordingQueue
+    pub channels: PipelineChannelRegistry
+    pub routing: PipelineRoutingState
+    pub preview: PipelinePreviewQueue
+    pub visualization: PipelinePreviewQueue
+    pub recording: PipelineRecordingModel
+    pub stats: PipelineRouterStats
+}
+
+pub fn PipelineRouter.new(config: PipelineRouterConfig) -> PipelineRouter {
+    let queue: PipelineRecordingQueue = PipelineRecordingQueue.with_limits(config.queue)
+    let preview: PipelinePreviewQueue = PipelinePreviewQueue.new(config.preview)
+    let visualization: PipelinePreviewQueue = PipelinePreviewQueue.new(config.visualization)
+    PipelineRouter {
+        queue: move queue
+        channels: PipelineChannelRegistry.new()
+        routing: PipelineRoutingState.new()
+        preview: move preview
+        visualization: move visualization
+        recording: PipelineRecordingModel.new()
+        stats: PipelineRouterStats.empty()
+    }
+}
+
+pub fn PipelineRouter.stats(router: PipelineRouter) -> PipelineRouterStats {
+    router.stats
+}
+
+pub fn PipelineRouter.counters(router: PipelineRouter) -> PipelineCounters {
+    router.routing.counters()
+}
+
+pub fn PipelineRouter.snapshot(router: PipelineRouter) -> PipelineRouterSnapshot {
+    PipelineRouterSnapshot {
+        queue: router.queue.snapshot()
+        preview: router.preview.snapshot()
+        visualization: router.visualization.snapshot()
+        counters: router.routing.counters()
+        stats: router.stats
+        lifecycle: router.recording.lifecycle()
+        diagnostics_requested: router.routing.diagnostics_requested()
+        preview_routed_batches: router.routing.preview_routed_batches()
+    }
+}
+
+pub fn PipelineRouter.channel_state(router: PipelineRouter, channel: PipelineChannel) -> PipelineChannelState {
+    router.channels.state(channel)
+}
+
+pub fn PipelineRouter.channel_failure(router: PipelineRouter, channel: PipelineChannel) -> Option<PipelineFailureRecord> {
+    router.channels.failure(channel)
+}
+
+pub fn PipelineRouter.latch_channel_failure(
+    mut router: PipelineRouter,
+    channel: PipelineChannel,
+    category: PipelineFailureCategory,
+    message: str,
+) -> PipelineFailureRecord {
+    let record: PipelineFailureRecord = router.channels.latch_failure(channel, category, message)
+    match channel {
+        .Preview => router.preview.fail()
+        .Rerun => router.visualization.fail()
+        .RawEvidence | .DerivedMcap | .PiezoSpool | .Diagnostics | .Output | .PiezoInput => {}
+    }
+    record
+}
+
+pub fn PipelineRouter.fail_preview(mut router: PipelineRouter, message: str) -> PipelineFailureRecord {
+    router.latch_channel_failure(.Preview, .PreviewUpdate, message)
+}
+
+pub fn PipelineRouter.fail_visualization(mut router: PipelineRouter, message: str) -> PipelineFailureRecord {
+    router.latch_channel_failure(.Rerun, .Visualization, message)
+}
+
+pub fn PipelineRouter.begin_recording(
+    mut router: PipelineRouter,
+    path: str,
+    configuration_bytes: u64,
+) -> Result<PipelineRecordingStartTicket, PipelineRecordingError> {
+    if !router.recording.can_request_start() {
+        let from: PipelineRecordingPhase = router.recording.phase()
+        return .Err(PipelineRecordingError.IllegalTransition {
+            from: from
+            to: PipelineRecordingPhase.Starting
+        })
+    }
+    if router.queue.admission_failure() is .Some(_) {
+        return .Err(PipelineRecordingError.AdmissionLatched { channel: PipelineChannel.DerivedMcap })
+    }
+    if router.queue.lifecycle() is .Closed {
+        return .Err(PipelineRecordingError.QueueClosed)
+    }
+    match router.queue.push_start(path, configuration_bytes) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(PipelineRecordingError.Queue { source: error })
+    }
+    match router.recording.request_start() {
+        .Ok(ticket) => {
+            router.channels.reset_for_new_recording(.RawEvidence)
+            router.channels.reset_for_new_recording(.DerivedMcap)
+            router.channels.reset_for_new_recording(.PiezoSpool)
+            .Ok(ticket)
+        }
+        .Err(error) => {
+            router.queue.close_for_shutdown(.Some(PipelineQueueError.StartRejectedAfterFailure))
+            .Err(error)
+        }
+    }
+}
+
+pub fn PipelineRouter.confirm_recording_start(
+    mut router: PipelineRouter,
+    ticket: PipelineRecordingStartTicket,
+    epoch: PipelineRecordEpoch,
+) -> Result<(), PipelineRecordingError> {
+    router.recording.confirm_start(ticket, epoch)
+}
+
+pub fn PipelineRouter.request_recording_stop(
+    mut router: PipelineRouter,
+    generation: u64,
+) -> Result<PipelineRecordingStopTicket, PipelineRecordingError> {
+    if !router.recording.can_request_stop(generation) {
+        match router.recording.lifecycle().generation() {
+            .Some(current) => {
+                if current != generation {
+                    return .Err(PipelineRecordingError.StaleGeneration {
+                        expected: current
+                        actual: generation
+                    })
+                }
+            }
+            .None => {}
+        }
+        let from: PipelineRecordingPhase = router.recording.phase()
+        return .Err(PipelineRecordingError.IllegalTransition {
+            from: from
+            to: PipelineRecordingPhase.Flushing
+        })
+    }
+    match router.queue.push_stop() {
+        .Ok(()) => {}
+        .Err(error) => return .Err(PipelineRecordingError.Queue { source: error })
+    }
+    router.recording.request_stop(generation)
+}
+
+pub fn PipelineRouter.confirm_recording_stop(
+    mut router: PipelineRouter,
+    ticket: PipelineRecordingStopTicket,
+    outcome: PipelineRecordingOutcome,
+) -> Result<(), PipelineRecordingError> {
+    router.recording.confirm_stop(ticket, outcome)
+}
+
+pub fn PipelineRouter.accepts_membership(
+    router: PipelineRouter,
+    membership: PipelineRecordingMembership,
+) -> bool {
+    match router.recording.lifecycle() {
+        .Recording { epoch, .. } => match membership {
+            .Live => true
+            .RawEpoch(member_epoch) => member_epoch == epoch
+            .Unrecorded => false
+        }
+        .Idle | .Starting { .. } | .Flushing { .. } | .Completed { .. } | .Failed { .. } => false
+    }
+}
+
+pub fn PipelineRouter.route_batch(
+    mut router: PipelineRouter,
+    move batch: PipelineBatch,
+    membership: PipelineRecordingMembership,
+    gate: PipelineGate,
+    now_us: u64,
+) -> PipelineBatchRouting {
+    match gate.evaluate(now_us) {
+        .Cancelled => {
+            router.stats.batches_cancelled = std.u64.saturating_add(router.stats.batches_cancelled, 1u64)
+            return .Cancelled
+        }
+        .DeadlineExceeded => {
+            router.stats.batches_deadline_exceeded = std.u64.saturating_add(
+                router.stats.batches_deadline_exceeded,
+                1u64,
+            )
+            return .DeadlineExceeded
+        }
+        .Open => {}
+    }
+    let preview_paused: bool = router.preview.state() is .Paused
+    let accepted: PipelineAcceptedBatch = match router.routing.route(batch, preview_paused) {
+        .Ok(value) => value
+        .Err(PipelineBatchRejection.InvalidBatch { event_count, limit }) => {
+            router.stats.batches_rejected = std.u64.saturating_add(router.stats.batches_rejected, 1u64)
+            return .RejectedInvalidBatch { event_count: event_count, limit: limit }
+        }
+        .Err(PipelineBatchRejection.ClockRegression { previous_us, current_us }) => {
+            router.stats.batches_rejected = std.u64.saturating_add(router.stats.batches_rejected, 1u64)
+            return .RejectedClockRegression { previous_us: previous_us, current_us: current_us }
+        }
+    }
+    let preview_outcome: PipelinePreviewOutcome = router.preview.publish(batch)
+    match preview_outcome {
+        .Rejected { .. } => {
+            router.latch_channel_failure(.Preview, .PreviewUpdate, "preview frame exceeded byte limit")
+            router.stats.preview_skipped = std.u64.saturating_add(router.stats.preview_skipped, 1u64)
+        }
+        .Replaced => {
+            router.stats.preview_replaced = std.u64.saturating_add(router.stats.preview_replaced, 1u64)
+        }
+        .Published => {}
+        .SkippedPaused | .SkippedFailed => {
+            router.stats.preview_skipped = std.u64.saturating_add(router.stats.preview_skipped, 1u64)
+        }
+    }
+    let visualization_outcome: PipelinePreviewOutcome = router.visualization.publish(batch)
+    match visualization_outcome {
+        .Rejected { .. } => {
+            router.latch_channel_failure(.Rerun, .Visualization, "visualization frame exceeded byte limit")
+            router.stats.visualization_skipped = std.u64.saturating_add(router.stats.visualization_skipped, 1u64)
+        }
+        .Replaced => {
+            router.stats.visualization_replaced = std.u64.saturating_add(router.stats.visualization_replaced, 1u64)
+        }
+        .Published => {}
+        .SkippedPaused | .SkippedFailed => {
+            router.stats.visualization_skipped = std.u64.saturating_add(router.stats.visualization_skipped, 1u64)
+        }
+    }
+    let events: u64 = batch.events.len()
+    let triggers: u64 = batch.triggers.len()
+    let recording_route: PipelineRecordingRoute = if !router.accepts_membership(membership) {
+        PipelineRecordingRoute.Skipped
+    } else {
+        match membership.epoch() {
+            .Some(epoch) => match router.queue.push_batch(move batch) {
+                .Ok(()) => {
+                    router.stats.recording_queued_batches = std.u64.saturating_add(
+                        router.stats.recording_queued_batches,
+                        1u64,
+                    )
+                    PipelineRecordingRoute.Queued {
+                        epoch: epoch
+                        events: events
+                        triggers: triggers
+                    }
+                }
+                .Err(error) => {
+                    router.stats.recording_overflows = std.u64.saturating_add(
+                        router.stats.recording_overflows,
+                        1u64,
+                    )
+                    let reported: Option<PipelineQueueError> = router.queue.take_unreported_failure()
+                    let published: bool = reported is .Some(_)
+                    router.channels.latch_failure(.DerivedMcap, .RecordingOverflow, error.label())
+                    PipelineRecordingRoute.Overflow { error: error, published: published }
+                }
+            }
+            .None => match router.recording.lifecycle().epoch() {
+                .Some(epoch) => match router.queue.push_batch(move batch) {
+                    .Ok(()) => {
+                        router.stats.recording_queued_batches = std.u64.saturating_add(
+                            router.stats.recording_queued_batches,
+                            1u64,
+                        )
+                        PipelineRecordingRoute.Queued {
+                            epoch: epoch
+                            events: events
+                            triggers: triggers
+                        }
+                    }
+                    .Err(error) => {
+                        router.stats.recording_overflows = std.u64.saturating_add(
+                            router.stats.recording_overflows,
+                            1u64,
+                        )
+                        let reported: Option<PipelineQueueError> = router.queue.take_unreported_failure()
+                        let published: bool = reported is .Some(_)
+                        router.channels.latch_failure(.DerivedMcap, .RecordingOverflow, error.label())
+                        PipelineRecordingRoute.Overflow { error: error, published: published }
+                    }
+                }
+                .None => PipelineRecordingRoute.Skipped
+            }
+        }
+    }
+    router.stats.batches_accepted = std.u64.saturating_add(router.stats.batches_accepted, 1u64)
+    router.stats.events_routed = std.u64.saturating_add(router.stats.events_routed, accepted.event_count)
+    router.stats.positive_events = std.u64.saturating_add(router.stats.positive_events, accepted.positive_events)
+    router.stats.negative_events = std.u64.saturating_add(router.stats.negative_events, accepted.negative_events)
+    router.stats.triggers_routed = std.u64.saturating_add(router.stats.triggers_routed, triggers)
+    if accepted.diagnostics_requested {
+        router.stats.diagnostics_requested = std.u64.saturating_add(router.stats.diagnostics_requested, 1u64)
+    }
+    if accepted.preview_routed {
+        router.stats.preview_routed_batches = std.u64.saturating_add(router.stats.preview_routed_batches, 1u64)
+    }
+    .Accepted {
+        recording: recording_route
+        preview: preview_outcome
+        visualization: visualization_outcome
+        diagnostics_requested: accepted.diagnostics_requested
+    }
+}
+
+pub fn PipelineRouter.route_piezo(
+    mut router: PipelineRouter,
+    move batch: PipelinePiezoBatch,
+    gate: PipelineGate,
+    now_us: u64,
+) -> PipelinePiezoRouting {
+    match gate.evaluate(now_us) {
+        .Cancelled => return .Cancelled
+        .DeadlineExceeded => return .DeadlineExceeded
+        .Open => {}
+    }
+    let samples: u64 = batch.samples.len()
+    match router.recording.lifecycle() {
+        .Recording { epoch, .. } => match router.queue.push_raw_piezo(epoch, move batch) {
+            .Ok(()) => {
+                router.stats.piezo_samples_routed = std.u64.saturating_add(
+                    router.stats.piezo_samples_routed,
+                    samples,
+                )
+                router.stats.raw_piezo_queued = std.u64.saturating_add(router.stats.raw_piezo_queued, samples)
+                PipelinePiezoRouting.RawQueued { epoch: epoch, samples: samples }
+            }
+            .Err(error) => {
+                router.stats.raw_piezo_overflows = std.u64.saturating_add(router.stats.raw_piezo_overflows, 1u64)
+                router.queue.request_raw_fatal_failure(error)
+                router.channels.latch_failure(.PiezoSpool, .PiezoSpool, error.label())
+                PipelinePiezoRouting.RawQueueOverflow { epoch: epoch, error: error }
+            }
+        }
+        .Idle | .Starting { .. } | .Flushing { .. } | .Completed { .. } | .Failed { .. } => {
+            PipelinePiezoRouting.Ignored
+        }
+    }
+}
+
+pub fn PipelineRouter.route_derived_piezo(
+    mut router: PipelineRouter,
+    move batch: PipelinePiezoBatch,
+    gate: PipelineGate,
+    now_us: u64,
+) -> PipelinePiezoRouting {
+    match gate.evaluate(now_us) {
+        .Cancelled => return .Cancelled
+        .DeadlineExceeded => return .DeadlineExceeded
+        .Open => {}
+    }
+    let samples: u64 = batch.samples.len()
+    match router.recording.lifecycle() {
+        .Recording { .. } => match router.queue.push_piezo(move batch) {
+            .Ok(()) => {
+                router.stats.piezo_samples_routed = std.u64.saturating_add(
+                    router.stats.piezo_samples_routed,
+                    samples,
+                )
+                PipelinePiezoRouting.DerivedQueued { samples: samples }
+            }
+            .Err(error) => {
+                router.stats.recording_overflows = std.u64.saturating_add(router.stats.recording_overflows, 1u64)
+                let reported: Option<PipelineQueueError> = router.queue.take_unreported_failure()
+                let published: bool = reported is .Some(_)
+                router.channels.latch_failure(.DerivedMcap, .RecordingOverflow, error.label())
+                PipelinePiezoRouting.DerivedQueueOverflow { error: error, published: published }
+            }
+        }
+        .Idle | .Starting { .. } | .Flushing { .. } | .Completed { .. } | .Failed { .. } => {
+            PipelinePiezoRouting.Ignored
+        }
+    }
+}
+
+pub fn PipelineRouter.route_lvdt(
+    mut router: PipelineRouter,
+    move batch: PipelineLvdtBatch,
+    gate: PipelineGate,
+    now_us: u64,
+) -> PipelineLvdtRouting {
+    match gate.evaluate(now_us) {
+        .Cancelled => return .Cancelled
+        .DeadlineExceeded => return .DeadlineExceeded
+        .Open => {}
+    }
+    let channel: PipelineLvdtChannel = batch.channel
+    let samples: u64 = batch.samples.len()
+    match router.recording.lifecycle() {
+        .Recording { epoch, .. } => match router.queue.push_lvdt(move batch) {
+            .Ok(()) => {
+                router.stats.lvdt_samples_routed = std.u64.saturating_add(
+                    router.stats.lvdt_samples_routed,
+                    samples,
+                )
+                router.stats.lvdt_queued = std.u64.saturating_add(router.stats.lvdt_queued, samples)
+                PipelineLvdtRouting.Queued {
+                    epoch: epoch
+                    channel: channel
+                    samples: samples
+                }
+            }
+            .Err(error) => {
+                router.stats.lvdt_overflows = std.u64.saturating_add(router.stats.lvdt_overflows, 1u64)
+                let reported: Option<PipelineQueueError> = router.queue.take_unreported_failure()
+                let published: bool = reported is .Some(_)
+                router.channels.latch_failure(.DerivedMcap, .RecordingOverflow, error.label())
+                PipelineLvdtRouting.Overflow { error: error, published: published }
+            }
+        }
+        .Idle | .Starting { .. } | .Flushing { .. } | .Completed { .. } | .Failed { .. } => {
+            PipelineLvdtRouting.Ignored
+        }
+    }
+}
+
+pub fn PipelineRouter.shutdown_recording(mut router: PipelineRouter) -> bool {
+    match router.recording.lifecycle() {
+        .Recording { generation, .. } => {
+            match router.recording.fail_active(generation, .SupervisionAbort) {
+                .Ok(()) => {}
+                .Err(_) => return false
+            }
+        }
+        .Starting { generation } => {
+            match router.recording.fail_active(generation, .SupervisionAbort) {
+                .Ok(()) => {}
+                .Err(_) => return false
+            }
+        }
+        .Flushing { generation, .. } => {
+            match router.recording.fail_active(generation, .SupervisionAbort) {
+                .Ok(()) => {}
+                .Err(_) => return false
+            }
+        }
+        .Idle | .Completed { .. } | .Failed { .. } => {}
+    }
+    router.preview.close()
+    router.visualization.close()
+    router.queue.close_for_shutdown(.None)
+    true
+}
+
+@derive(Copy, Eq)
+pub enum PipelineDiagnosticsPriority {
+    Coalesced
+    Forced
+}
+
+@derive(Copy, Eq)
+pub struct PipelineDiagnosticsCounters {
+    pub requested: u64
+    pub published: u64
+    pub coalesced: u64
+    pub forced: u64
+}
+
+pub fn PipelineDiagnosticsCounters.empty() -> PipelineDiagnosticsCounters {
+    PipelineDiagnosticsCounters {
+        requested: 0u64
+        published: 0u64
+        coalesced: 0u64
+        forced: 0u64
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PipelineDiagnosticsTicket {
+    pub generation: u64
+    pub forced: bool
+}
+
+@derive(Copy, Eq)
+pub struct PipelineDiagnosticsScheduled {
+    pub due_at_us: u64
+    pub forced: bool
+}
+
+@derive(Copy, Eq)
+priv struct PipelinePendingDiagnostics {
+    forced: bool
+    due_at_us: u64
+}
+
+@derive(Copy, Eq)
+priv enum PipelineDiagnosticsSchedule {
+    Idle
+    Pending { pending: PipelinePendingDiagnostics }
+    InFlight {
+        generation: u64
+        pending: Option<PipelinePendingDiagnostics>
+    }
+}
+
+pub struct PipelineDiagnosticsCoalescer {
+    schedule: PipelineDiagnosticsSchedule
+    requested_generation: u64
+    last_published_us: Option<u64>
+    counters: PipelineDiagnosticsCounters
+}
+
+pub fn PipelineDiagnosticsCoalescer.new() -> PipelineDiagnosticsCoalescer {
+    PipelineDiagnosticsCoalescer {
+        schedule: PipelineDiagnosticsSchedule.Idle
+        requested_generation: 0u64
+        last_published_us: .None
+        counters: PipelineDiagnosticsCounters.empty()
+    }
+}
+
+priv fn pipeline_diagnostics_open_at(last_published_us: Option<u64>, now_us: u64) -> u64 {
+    match last_published_us {
+        .Some(previous) => {
+            let deadline: u64 = std.u64.saturating_add(previous, PIPELINE_DIAGNOSTICS_INTERVAL_US)
+            if deadline > now_us { deadline } else { now_us }
+        }
+        .None => now_us
+    }
+}
+
+pub fn PipelineDiagnosticsCoalescer.request(
+    mut state: PipelineDiagnosticsCoalescer,
+    now_us: u64,
+    priority: PipelineDiagnosticsPriority,
+) {
+    state.requested_generation = std.u64.saturating_add(state.requested_generation, 1u64)
+    state.counters.requested = std.u64.saturating_add(state.counters.requested, 1u64)
+    let forced: bool = priority is .Forced
+    let last_published: Option<u64> = state.last_published_us
+    match state.schedule {
+        .Idle => {
+            let due_at_us: u64 = if forced { now_us } else { pipeline_diagnostics_open_at(last_published, now_us) }
+            state.schedule = PipelineDiagnosticsSchedule.Pending {
+                pending: PipelinePendingDiagnostics { forced: forced, due_at_us: due_at_us }
+            }
+        }
+        .Pending { pending } => {
+            state.counters.coalesced = std.u64.saturating_add(state.counters.coalesced, 1u64)
+            let next_forced: bool = pending.forced || forced
+            let next_due: u64 = if forced { now_us } else { pending.due_at_us }
+            state.schedule = PipelineDiagnosticsSchedule.Pending {
+                pending: PipelinePendingDiagnostics { forced: next_forced, due_at_us: next_due }
+            }
+        }
+        .InFlight { generation, pending } => match pending {
+            .Some(existing) => {
+                state.counters.coalesced = std.u64.saturating_add(state.counters.coalesced, 1u64)
+                let next_forced: bool = existing.forced || forced
+                let next_due: u64 = if forced { now_us } else { existing.due_at_us }
+                state.schedule = PipelineDiagnosticsSchedule.InFlight {
+                    generation: generation
+                    pending: .Some(PipelinePendingDiagnostics { forced: next_forced, due_at_us: next_due })
+                }
+            }
+            .None => {
+                state.schedule = PipelineDiagnosticsSchedule.InFlight {
+                    generation: generation
+                    pending: .Some(PipelinePendingDiagnostics { forced: forced, due_at_us: now_us })
+                }
+            }
+        }
+    }
+}
+
+pub fn PipelineDiagnosticsCoalescer.take(
+    mut state: PipelineDiagnosticsCoalescer,
+    now_us: u64,
+) -> Option<PipelineDiagnosticsTicket> {
+    match state.schedule {
+        .Pending { pending } => {
+            if now_us < pending.due_at_us {
+                return .None
+            }
+            let ticket: PipelineDiagnosticsTicket = PipelineDiagnosticsTicket {
+                generation: state.requested_generation
+                forced: pending.forced
+            }
+            state.schedule = PipelineDiagnosticsSchedule.InFlight {
+                generation: ticket.generation
+                pending: .None
+            }
+            .Some(ticket)
+        }
+        .Idle | .InFlight { .. } => .None
+    }
+}
+
+pub fn PipelineDiagnosticsCoalescer.complete(
+    mut state: PipelineDiagnosticsCoalescer,
+    now_us: u64,
+    ticket: PipelineDiagnosticsTicket,
+) {
+    match state.schedule {
+        .InFlight { generation, pending } => {
+            if generation != ticket.generation {
+                return
+            }
+            state.counters.published = std.u64.saturating_add(state.counters.published, 1u64)
+            if ticket.forced {
+                state.counters.forced = std.u64.saturating_add(state.counters.forced, 1u64)
+            }
+            state.last_published_us = .Some(now_us)
+            match pending {
+                .Some(existing) => {
+                    let due_at_us: u64 = if existing.forced {
+                        existing.due_at_us
+                    } else {
+                        pipeline_diagnostics_open_at(.Some(now_us), now_us)
+                    }
+                    state.schedule = PipelineDiagnosticsSchedule.Pending {
+                        pending: PipelinePendingDiagnostics {
+                            forced: existing.forced
+                            due_at_us: due_at_us
+                        }
+                    }
+                }
+                .None => state.schedule = PipelineDiagnosticsSchedule.Idle
+            }
+        }
+        .Idle | .Pending { .. } => {}
+    }
+}
+
+pub fn PipelineDiagnosticsCoalescer.next_deadline(
+    state: PipelineDiagnosticsCoalescer,
+    now_us: u64,
+) -> Option<u64> {
+    let due_at: u64 = match state.schedule {
+        .Idle => return .None
+        .Pending { pending } => pending.due_at_us
+        .InFlight { pending, .. } => match pending {
+            .Some(value) => value.due_at_us
+            .None => return .None
+        }
+    }
+    if due_at > now_us {
+        .Some(due_at)
+    } else {
+        .None
+    }
+}
+
+pub fn PipelineDiagnosticsCoalescer.scheduled(
+    state: PipelineDiagnosticsCoalescer,
+) -> Option<PipelineDiagnosticsScheduled> {
+    match state.schedule {
+        .Idle => .None
+        .Pending { pending } => .Some(PipelineDiagnosticsScheduled {
+            due_at_us: pending.due_at_us
+            forced: pending.forced
+        })
+        .InFlight { pending, .. } => match pending {
+            .Some(value) => .Some(PipelineDiagnosticsScheduled {
+                due_at_us: value.due_at_us
+                forced: value.forced
+            })
+            .None => .None
+        }
+    }
+}
+
+pub fn PipelineDiagnosticsCoalescer.flush(mut state: PipelineDiagnosticsCoalescer, now_us: u64) {
+    match state.schedule {
+        .Pending { pending } => {
+            state.schedule = PipelineDiagnosticsSchedule.Pending {
+                pending: PipelinePendingDiagnostics {
+                    forced: pending.forced
+                    due_at_us: now_us
+                }
+            }
+        }
+        .InFlight { generation, pending } => match pending {
+            .Some(existing) => {
+                state.schedule = PipelineDiagnosticsSchedule.InFlight {
+                    generation: generation
+                    pending: .Some(PipelinePendingDiagnostics {
+                        forced: existing.forced
+                        due_at_us: now_us
+                    })
+                }
+            }
+            .None => {}
+        }
+        .Idle => {}
+    }
+}
+
+pub fn PipelineDiagnosticsCoalescer.clear(mut state: PipelineDiagnosticsCoalescer) {
+    state.schedule = PipelineDiagnosticsSchedule.Idle
+}
+
+pub fn PipelineDiagnosticsCoalescer.counters(state: PipelineDiagnosticsCoalescer) -> PipelineDiagnosticsCounters {
+    state.counters
+}
