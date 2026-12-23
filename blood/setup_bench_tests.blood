@@ -1,0 +1,753 @@
+namespace prophesee_capture
+
+priv fn same_rail_msg(move msg: SetupBenchMsg) -> SetupBenchMsg {
+    msg
+}
+
+priv fn harness_on(mut s: SetupBenchState, move msg: SetupBenchMsg, move cmds: ui.Cmds<SetupBenchMsg>) -> ui.Cmds<SetupBenchMsg> {
+    match s.on(move msg) {
+        SetupBenchEffect.Command(_) => {}
+        SetupBenchEffect.None | SetupBenchEffect.Rejected(_) => {}
+    }
+    cmds
+}
+
+priv fn draw_setup_harness(s: SetupBenchState, mut v: ui.View<SetupBenchMsg>) {
+    let theme = ui.Theme.dark()
+    let rem = 14.0
+    v.stack("setup-harness", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("setup-harness-slot", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(rem * 0.25) }, |mut v| {
+            draw_setup_pane(mut v, s, theme, rem, true, same_rail_msg)
+        })
+        draw_setup_bench_notice(mut v, s, theme, rem, same_rail_msg)
+    })
+}
+
+priv fn draw_bench_harness(s: SetupBenchState, mut v: ui.View<SetupBenchMsg>) {
+    let theme = ui.Theme.dark()
+    let rem = 14.0
+    v.stack("bench-harness", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("bench-harness-slot", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(rem * 0.25) }, |mut v| {
+            draw_bench_pane(mut v, s, theme, rem, true, same_rail_msg)
+        })
+        draw_setup_bench_notice(mut v, s, theme, rem, same_rail_msg)
+    })
+}
+
+priv fn draw_bench_rail_harness(s: SetupBenchState, mut v: ui.View<SetupBenchMsg>) {
+    let theme = ui.Theme.light()
+    let rem = 14.0
+    v.row("bench-rail-harness", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.col("bench-rail-slot", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(rem * 0.25) }, |mut v| {
+            draw_bench_pane(mut v, s, theme, rem, false, same_rail_msg)
+        })
+    })
+}
+
+priv fn known_envelope() -> WavegenEnvelope {
+    WavegenEnvelope {
+        min_amplitude_vpp: LimitValue.Known(0.001)
+        max_amplitude_vpp: LimitValue.Known(10.0)
+        max_abs_offset_v: LimitValue.Known(5.0)
+        min_frequency_hz: LimitValue.Known(0.000001)
+        max_frequency_hz: LimitValue.Known(30_000_000.0)
+        required_load_ohm: LimitValue.Known(50.0)
+        shaker_max_amplitude_vpp: LimitValue.Known(0.36)
+        shaker_max_abs_offset_v: LimitValue.Known(0.18)
+        shaker_max_frequency_hz: LimitValue.Known(0.5)
+        guard_authority: GuardAuthority.NominalGuard
+    }
+}
+
+priv fn known_scope_limits() -> ScopeLimits {
+    ScopeLimits {
+        min_scale_v_per_div: LimitValue.Known(0.001)
+        max_scale_v_per_div: LimitValue.Known(10.0)
+        min_timebase_s_per_div: LimitValue.Known(0.000000002)
+        max_timebase_s_per_div: LimitValue.Known(50.0)
+    }
+}
+
+priv fn valid_wavegen_settings() -> WavegenSettings {
+    WavegenSettings {
+        function: WavegenFunction.Sine
+        amplitude_vpp: Option.Some(0.36)
+        offset_v: Option.Some(0.0)
+        frequency_hz: Option.Some(0.5)
+        load: WavegenLoad.Ohm50
+        sync: SyncRequest.On
+    }
+}
+
+priv fn valid_scope_settings() -> ScopeSettings {
+    ScopeSettings {
+        channel: ScopeChannel.Four
+        coupling: ScopeCoupling.Dc
+        scale_v_per_div: 0.2
+        timebase_s_per_div: 0.5
+    }
+}
+
+priv fn ready_bench_state() -> SetupBenchState {
+    let st = SetupBenchState {}
+    st.bench.control = DeviceCheck.Ready
+    st.bench.wavegen = DeviceCheck.Ready
+    st.bench.wavegen_envelope = known_envelope()
+    st.bench.scope = DeviceCheck.Ready
+    st.bench.scope_limits = known_scope_limits()
+    st.bench.needle_calibration = NeedleCalibrationReading.Supplied { zero_voltage_v: 2.5, volts_per_mm: 1.25 }
+    st.bench.display_restore = DisplayRestoreState.Restorable
+    st
+}
+
+priv fn fill_valid_wavegen_draft(mut s: SetupBenchState) {
+    let _ = s.on(SetupBenchMsg.SelectWavegenFunction(WavegenFunction.Sine))
+    let _ = s.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenAmplitudeVpp, text: "0.36" })
+    let _ = s.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenOffsetV, text: "0" })
+    let _ = s.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenFrequencyHz, text: "0.5" })
+    let _ = s.on(SetupBenchMsg.SelectWavegenLoad(WavegenLoad.Ohm50))
+    let _ = s.on(SetupBenchMsg.SelectWavegenSync(SyncRequest.On))
+}
+
+priv fn fill_valid_scope_draft(mut s: SetupBenchState) {
+    let _ = s.on(SetupBenchMsg.SelectScopeChannel(ScopeChannel.Four))
+    let _ = s.on(SetupBenchMsg.SelectScopeCoupling(ScopeCoupling.Dc))
+    let _ = s.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.ScopeScaleVPerDiv, text: "0.2" })
+    let _ = s.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.ScopeTimebaseSPerDiv, text: "0.5" })
+}
+
+test "setup outline snapshots keep unknown and supplied values truthful" {
+    let st = SetupBenchState {}
+    std.test.expect(
+        st.setup_outline(),
+        "Setup\nsource=Unknown\ncamera=Unknown\ndestination=Unknown\ncontext.intent=Unknown\ncontext.loading=Unknown\ncontext.calibration=Unknown\nprovenance=Unknown\ntoggle.auto_connect_camera=Unknown\ntoggle.auto_calibrate_hot_pixels=Unknown\ntoggle.darken_displays=Unknown\ntoggle.auto_setup_bench=Unknown\ntoggle.wavegen_target=Unknown\ntoggle.scope_target=Unknown",
+    )
+    assert st.setup.camera is DeviceCheck.Unknown
+    assert st.setup.destination.is_configured() == false
+    assert !st.setup_outline().contains("ON")
+    assert !st.setup_outline().contains("OFF")
+
+    let state = SetupBenchState {}
+    state.setup.camera = DeviceCheck.Unavailable { reason: RailReason.DeviceAbsent(HardwareDomain.Camera) }
+    state.setup.source = SourceSelection.Replay
+    state.setup.destination = DestinationFolder.Configured { path: "/recordings" }
+    state.setup.context = ContextEntry.Supplied {
+        declaration: RecordingDeclaration {
+            intent: RecordingLockIntent.ResearchDeclared
+            loading: RecordingLoading.Pressure
+            calibration: RecordingCalibration.Uncalibrated
+        }
+    }
+    state.setup.provenance = ProvenanceEntry.Available
+    state.setup.requirements = RequirementsEntry.Supplied {
+        requirements: HardwareRequirements {
+            auto_connect_camera: true
+            calibrate_hot_pixels: false
+            darken_displays: true
+            bench_enabled: true
+            bench_targets: BenchTargets.Both
+        }
+    }
+    std.test.expect(
+        state.setup_outline(),
+        "Setup\nsource=Replay\ncamera=Unavailable — Camera is not connected\ndestination=/recordings\ncontext.intent=Research declared\ncontext.loading=Pressure\ncontext.calibration=Uncalibrated\nprovenance=Available\ntoggle.auto_connect_camera=On\ntoggle.auto_calibrate_hot_pixels=Off\ntoggle.darken_displays=On\ntoggle.auto_setup_bench=On\ntoggle.wavegen_target=On\ntoggle.scope_target=On",
+    )
+    state.setup.destination = DestinationFolder.Unavailable { reason: RailReason.DestinationUnavailable }
+    assert state.setup.destination.display() == "Unavailable — Destination folder is unavailable"
+    state.setup.context = ContextEntry.Unavailable { reason: RailReason.ContextUnavailable }
+    assert state.setup.context.intent_label() == "Unavailable"
+    assert state.setup.context.loading_label() == "Unavailable"
+    assert state.setup.context.calibration_label() == "Unavailable"
+    assert ProvenanceEntry.Unknown.label() == "Unknown"
+    assert ProvenanceEntry.Available.label() == "Available"
+}
+
+test "bench outline snapshot keeps unknown values off zero and off" {
+    let st = SetupBenchState {}
+    std.test.expect(
+        st.bench_outline(),
+        "Bench\noutput=Wavegen output: Unknown — link unavailable; verify amplifier physically\nsync=Unknown\npiezo=Unknown\nwavegen=Unknown\nwavegen.function=Unknown\nwavegen.amplitude=Unknown\nwavegen.offset=Unknown\nwavegen.frequency=Unknown\nwavegen.load=Unknown\nenvelope.amplitude_min=Unknown\nenvelope.amplitude_max=Unknown\nenvelope.offset_max=Unknown\nenvelope.frequency_min=Unknown\nenvelope.frequency_max=Unknown\nenvelope.load=Unknown\nenvelope.shaker_amplitude=Unknown\nenvelope.shaker_offset=Unknown\nenvelope.shaker_frequency=Unknown\nenvelope.guard=Nominal guard 0.36 Vpp / 0.18 V offset / 0.5 Hz\nscope=Unknown\nscope.channel=Unknown\nscope.scale=Unknown\nscope.timebase=Unknown\nscope.coupling=Unknown\nneedle.calibration=Unknown\nneedle.zero_voltage=Unknown\nneedle.volts_per_mm=Unknown\nneedle.soft_limits=Unknown\nneedle.half_travel=Unknown\ndisplay.restore=Unknown",
+    )
+    assert !st.bench_outline().contains("Wavegen output: OFF")
+    assert !st.bench_outline().contains("sync=OFF")
+    assert !st.bench_outline().contains("wavegen.load=50")
+    assert !st.bench_outline().contains("needle.zero_voltage=0")
+
+    let state = SetupBenchState {}
+    state.bench.wavegen = DeviceCheck.Unavailable { reason: RailReason.DeviceUnavailable(HardwareDomain.WaveformGenerator) }
+    state.bench.wavegen_parameters = WavegenParameters.Supplied {
+        function: WavegenFunction.Square
+        amplitude_vpp: 0.36
+        offset_v: 0.18
+        frequency_hz: 0.5
+    }
+    state.bench.wavegen_load = LoadReadback.FiftyOhm
+    state.bench.wavegen_sync = SyncReadback.On
+    state.bench.wavegen_envelope = known_envelope()
+    state.bench.scope_readback = ScopeReadback.Supplied {
+        channel: ScopeChannel.Four
+        scale_v_per_div: 0.2
+        timebase_s_per_div: 0.5
+        coupling: ScopeCoupling.Dc
+    }
+    state.bench.needle_calibration = NeedleCalibrationReading.Supplied { zero_voltage_v: 2.5, volts_per_mm: 1.25 }
+    state.bench.needle_soft_limits = NeedleLimitsReading.Configured { min_mm: -1.5, max_mm: 1.5 }
+    state.bench.needle_half_travel_mm = LimitValue.Known(2.0)
+    state.bench.display_restore = DisplayRestoreState.Restorable
+    let outline = state.bench_outline()
+    assert outline.contains("wavegen=Unavailable — Wavegen is unavailable")
+    assert outline.contains("wavegen.function=Square")
+    assert outline.contains("wavegen.amplitude=0.36 Vpp")
+    assert outline.contains("wavegen.offset=0.18 V")
+    assert outline.contains("wavegen.frequency=0.5 Hz")
+    assert outline.contains("wavegen.load=50 Ω")
+    assert outline.contains("sync=ON")
+    assert outline.contains("envelope.amplitude_max=10.0 Vpp")
+    assert outline.contains("envelope.load=50.0 Ω")
+    assert outline.contains("scope.scale=0.2 V/div")
+    assert outline.contains("scope.coupling=DC")
+    assert outline.contains("needle.calibration=Supplied")
+    assert outline.contains("needle.zero_voltage=2.5 V")
+    assert outline.contains("needle.volts_per_mm=1.25 V/mm")
+    assert outline.contains("needle.soft_limits=-1.5 mm to 1.5 mm")
+    assert outline.contains("needle.half_travel=2.0 mm")
+    assert outline.contains("display.restore=Restorable")
+    assert outline.contains("output=Wavegen output: Unknown — link unavailable; verify amplifier physically")
+}
+
+test "setup local form state changes without commands or notices" {
+    let st = SetupBenchState {}
+    let effect = st.on(SetupBenchMsg.ToggleStartup(SetupToggle.AutoSetupBench))
+    assert effect == SetupBenchEffect.None
+    assert st.startup_choice(SetupToggle.AutoSetupBench) is ToggleChoice.On
+    assert st.notice is Option.None
+    let effect2 = st.on(SetupBenchMsg.ToggleStartup(SetupToggle.AutoSetupBench))
+    assert effect2 == SetupBenchEffect.None
+    assert st.startup_choice(SetupToggle.AutoSetupBench) is ToggleChoice.Off
+    let effect3 = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenAmplitudeVpp, text: "0.25" })
+    assert effect3 == SetupBenchEffect.None
+    assert st.number_text(BenchNumberField.WavegenAmplitudeVpp) == "0.25"
+    assert st.notice is Option.None
+
+    let cmds: ui.Cmds<SetupBenchCommand> = ui.Cmds.new()
+    setup_bench_on(mut st, SetupBenchMsg.SelectWavegenFunction(WavegenFunction.Ramp), mut cmds)
+    assert cmds.len() == 0u64
+    assert st.wavegen.function == Option.Some(WavegenFunction.Ramp)
+    assert st.notice is Option.None
+    assert st.setup.camera is DeviceCheck.Unknown
+    assert st.bench.wavegen_output is ShakerOutput.Unknown
+    assert st.on(SetupBenchMsg.DismissNotice) == SetupBenchEffect.None
+}
+
+test "setup actions route typed commands and fail closed without capabilities" {
+    let st = SetupBenchState {}
+    let cmds: ui.Cmds<SetupBenchCommand> = ui.Cmds.new()
+    setup_bench_on(mut st, SetupBenchMsg.CheckCamera, mut cmds)
+    assert cmds.len() == 0u64
+    assert st.setup.control is DeviceCheck.Unknown
+    let notice = match st.notice {
+        Option.Some(value) => value
+        Option.None => { assert false; return }
+    }
+    assert notice.operation is SetupBenchOperation.CheckCamera
+    assert notice.rejection == SetupBenchRejection.Unavailable(RailReason.SupervisorUnknown)
+    assert notice.kind() is SetupBenchNoticeKind.ActionableError
+    assert notice.title().contains("unavailable")
+    assert notice.remedy().contains("Wait for the supervisor")
+    assert !notice.remedy().contains("BridgeRequired")
+
+    assert st.on(SetupBenchMsg.OpenRecordingContext) == SetupBenchEffect.Command(SetupBenchCommand.OpenRecordingContext)
+    assert st.notice is Option.None
+    assert st.on(SetupBenchMsg.OpenProvenance) == SetupBenchEffect.Command(SetupBenchCommand.OpenProvenance)
+    assert st.on(SetupBenchMsg.ChooseDestinationFolder) == SetupBenchEffect.Command(SetupBenchCommand.ChooseDestinationFolder)
+    let open_missing = st.on(SetupBenchMsg.OpenDestinationFolder)
+    assert open_missing == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.OpenDestinationFolder
+        rejection: SetupBenchRejection.Validation(RailValidation.DestinationNotConfigured)
+    })
+    st.setup.destination = DestinationFolder.Configured { path: "/recordings" }
+    assert st.on(SetupBenchMsg.OpenDestinationFolder) == SetupBenchEffect.Command(SetupBenchCommand.OpenDestinationFolder)
+
+    st.setup.control = DeviceCheck.Ready
+    assert st.on(SetupBenchMsg.CheckCamera) == SetupBenchEffect.Command(SetupBenchCommand.CheckCamera)
+    let camera_missing = st.on(SetupBenchMsg.SelectSource(Source.Camera))
+    assert camera_missing == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.SelectSource
+        rejection: SetupBenchRejection.Unavailable(RailReason.DeviceUnknown(HardwareDomain.Camera))
+    })
+    assert st.on(SetupBenchMsg.SelectSource(Source.Synthetic)) == SetupBenchEffect.Command(SetupBenchCommand.SelectSource(Source.Synthetic))
+    assert st.on(SetupBenchMsg.SelectSource(Source.Replay)) == SetupBenchEffect.Command(SetupBenchCommand.SelectSource(Source.Replay))
+    st.setup.camera = DeviceCheck.Ready
+    assert st.on(SetupBenchMsg.SelectSource(Source.Camera)) == SetupBenchEffect.Command(SetupBenchCommand.SelectSource(Source.Camera))
+
+    let unknown_toggle = st.on(SetupBenchMsg.ApplyStartupRequirements)
+    assert unknown_toggle == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ApplyStartupRequirements
+        rejection: SetupBenchRejection.Validation(RailValidation.ToggleUnknown(SetupToggle.AutoConnectCamera))
+    })
+    st.startup = StartupDraft {
+        auto_connect_camera: ToggleChoice.On
+        auto_calibrate_hot_pixels: ToggleChoice.Off
+        darken_displays: ToggleChoice.On
+        auto_setup_bench: ToggleChoice.On
+        wavegen_target: ToggleChoice.On
+        scope_target: ToggleChoice.Off
+    }
+    assert st.on(SetupBenchMsg.ToggleStartup(SetupToggle.ScopeTarget)) == SetupBenchEffect.None
+    assert st.startup_choice(SetupToggle.ScopeTarget) is ToggleChoice.On
+    assert st.on(SetupBenchMsg.ToggleStartup(SetupToggle.AutoSetupBench)) == SetupBenchEffect.None
+    assert st.startup_choice(SetupToggle.AutoSetupBench) is ToggleChoice.Off
+    assert st.on(SetupBenchMsg.ToggleStartup(SetupToggle.AutoSetupBench)) == SetupBenchEffect.None
+    assert st.startup_choice(SetupToggle.AutoSetupBench) is ToggleChoice.On
+    st.setup.control = DeviceCheck.Unknown
+    let unavailable_startup = st.on(SetupBenchMsg.ApplyStartupRequirements)
+    assert unavailable_startup == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ApplyStartupRequirements
+        rejection: SetupBenchRejection.Unavailable(RailReason.SupervisorUnknown)
+    })
+    st.setup.control = DeviceCheck.Ready
+    let applied = st.on(SetupBenchMsg.ApplyStartupRequirements)
+    assert applied == SetupBenchEffect.Command(SetupBenchCommand.ApplyStartupRequirements(HardwareRequirements {
+        auto_connect_camera: true
+        calibrate_hot_pixels: false
+        darken_displays: true
+        bench_enabled: true
+        bench_targets: BenchTargets.Both
+    }))
+
+    let routed: ui.Cmds<SetupBenchMsg> = ui.Cmds.new()
+    route_setup_bench_effect(
+        SetupBenchEffect.Command(SetupBenchCommand.CheckCamera),
+        |move _command| SetupBenchMsg.CheckCamera,
+        mut routed,
+    )
+    assert routed.len() == 1u64
+    let empty_route: ui.Cmds<SetupBenchMsg> = ui.Cmds.new()
+    route_setup_bench_effect(SetupBenchEffect.None, |move _command| SetupBenchMsg.CheckCamera, mut empty_route)
+    assert empty_route.len() == 0u64
+}
+
+test "bench hardware actions fail closed with actionable typed reasons" {
+    let st = SetupBenchState {}
+    let cmds: ui.Cmds<SetupBenchCommand> = ui.Cmds.new()
+    setup_bench_on(mut st, SetupBenchMsg.DisarmShaker, mut cmds)
+    assert cmds.len() == 0u64
+    let notice = match st.notice {
+        Option.Some(value) => value
+        Option.None => { assert false; return }
+    }
+    assert notice.operation is SetupBenchOperation.DisarmShaker
+    assert notice.rejection == SetupBenchRejection.Unavailable(RailReason.SupervisorUnknown)
+    assert notice.remedy().contains("power amplifier")
+    assert notice.remedy().contains("front-panel output")
+    assert notice.remedy().contains("OUTPut OFF")
+    assert !notice.remedy().contains("BridgeRequired")
+
+    st.bench.control = DeviceCheck.Ready
+    let disarm_unknown = st.on(SetupBenchMsg.DisarmShaker)
+    assert disarm_unknown == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.DisarmShaker
+        rejection: SetupBenchRejection.Unavailable(RailReason.DeviceUnknown(HardwareDomain.WaveformGenerator))
+    })
+    st.bench.wavegen = DeviceCheck.Ready
+    assert st.on(SetupBenchMsg.DisarmShaker) == SetupBenchEffect.Command(SetupBenchCommand.DisarmShaker)
+    assert st.bench.wavegen_output is ShakerOutput.Unknown
+    assert st.bench.wavegen_sync is SyncReadback.Unknown
+
+    assert st.on(SetupBenchMsg.ReconnectPiezo) == SetupBenchEffect.Command(SetupBenchCommand.ReconnectPiezo)
+    assert st.on(SetupBenchMsg.RestoreBenchDisplays) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.RestoreBenchDisplays
+        rejection: SetupBenchRejection.Unavailable(RailReason.DisplayRestoreUnknown)
+    })
+    st.bench.display_restore = DisplayRestoreState.Restorable
+    assert st.on(SetupBenchMsg.RestoreBenchDisplays) == SetupBenchEffect.Command(SetupBenchCommand.RestoreBenchDisplays)
+    assert st.on(SetupBenchMsg.CalibrateNeedle) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.CalibrateNeedle
+        rejection: SetupBenchRejection.Unavailable(RailReason.DeviceUnknown(HardwareDomain.Oscilloscope))
+    })
+    st.bench.scope = DeviceCheck.Ready
+    assert st.on(SetupBenchMsg.CalibrateNeedle) == SetupBenchEffect.Command(SetupBenchCommand.CalibrateNeedle)
+
+    st.bench.wavegen_envelope = known_envelope()
+    fill_valid_wavegen_draft(mut st)
+    let configure = st.on(SetupBenchMsg.ConfigureWavegen)
+    assert configure == SetupBenchEffect.Command(SetupBenchCommand.ConfigureWavegen(WavegenSettings {
+        function: WavegenFunction.Sine
+        amplitude_vpp: Option.Some(0.36)
+        offset_v: Option.Some(0.0)
+        frequency_hz: Option.Some(0.5)
+        load: WavegenLoad.Ohm50
+        sync: SyncRequest.On
+    }))
+    let arm = st.on(SetupBenchMsg.ArmWavegenShaker)
+    assert arm == SetupBenchEffect.Command(SetupBenchCommand.ArmWavegenShaker(WavegenSettings {
+        function: WavegenFunction.Sine
+        amplitude_vpp: Option.Some(0.36)
+        offset_v: Option.Some(0.0)
+        frequency_hz: Option.Some(0.5)
+        load: WavegenLoad.Ohm50
+        sync: SyncRequest.On
+    }))
+    assert st.bench.wavegen_output is ShakerOutput.Unknown
+    assert st.notice is Option.None
+}
+
+test "wavegen validation enforces device limits shaker caps and nominal guard" {
+    let settings = valid_wavegen_settings()
+    let envelope = known_envelope()
+    assert validate_wavegen(settings, envelope).is_ok()
+
+    let low_amp = WavegenSettings { amplitude_vpp: Option.Some(0.0005), ..settings }
+    assert validate_wavegen(low_amp, envelope).err() == Option.Some(RailValidation.BelowMinimum(BoundKind.AmplitudeMin))
+    let high_amp = WavegenSettings { amplitude_vpp: Option.Some(11.0), offset_v: Option.Some(0.0), ..settings }
+    assert validate_wavegen(high_amp, envelope).err() == Option.Some(RailValidation.AboveMaximum(BoundKind.AmplitudeMax))
+    let shaker_amp = WavegenSettings { amplitude_vpp: Option.Some(0.37), ..settings }
+    assert validate_wavegen(shaker_amp, envelope).err() == Option.Some(RailValidation.ShakerGuardExceeded(BoundKind.ShakerAmplitude))
+    let loose_nominal = WavegenEnvelope {
+        shaker_max_amplitude_vpp: LimitValue.Known(1.0)
+        shaker_max_abs_offset_v: LimitValue.Known(1.0)
+        shaker_max_frequency_hz: LimitValue.Known(1.0)
+        ..envelope
+    }
+    assert validate_wavegen(shaker_amp, loose_nominal).err() == Option.Some(RailValidation.NominalGuardExceeded(BoundKind.ShakerAmplitude))
+    let tight_env = WavegenEnvelope { shaker_max_amplitude_vpp: LimitValue.Known(0.30), ..envelope }
+    assert validate_wavegen(settings, tight_env).err() == Option.Some(RailValidation.ShakerGuardExceeded(BoundKind.ShakerAmplitude))
+    let nominal_offset = WavegenSettings { amplitude_vpp: Option.Some(0.1), offset_v: Option.Some(0.19), ..settings }
+    assert validate_wavegen(nominal_offset, envelope).err() == Option.Some(RailValidation.ShakerGuardExceeded(BoundKind.ShakerOffset))
+    assert validate_wavegen(nominal_offset, loose_nominal).err() == Option.Some(RailValidation.NominalGuardExceeded(BoundKind.ShakerOffset))
+    let nominal_freq = WavegenSettings { amplitude_vpp: Option.Some(0.1), frequency_hz: Option.Some(0.6), ..settings }
+    assert validate_wavegen(nominal_freq, envelope).err() == Option.Some(RailValidation.ShakerGuardExceeded(BoundKind.ShakerFrequency))
+    assert validate_wavegen(nominal_freq, loose_nominal).err() == Option.Some(RailValidation.NominalGuardExceeded(BoundKind.ShakerFrequency))
+    let slow_freq = WavegenSettings { amplitude_vpp: Option.Some(0.1), frequency_hz: Option.Some(0.0000005), ..settings }
+    assert validate_wavegen(slow_freq, envelope).err() == Option.Some(RailValidation.BelowMinimum(BoundKind.FrequencyMin))
+    let fast_freq = WavegenSettings { amplitude_vpp: Option.Some(0.1), frequency_hz: Option.Some(31_000_000.0), ..settings }
+    assert validate_wavegen(fast_freq, envelope).err() == Option.Some(RailValidation.AboveMaximum(BoundKind.FrequencyMax))
+    let high_offset = WavegenSettings { amplitude_vpp: Option.Some(0.1), offset_v: Option.Some(6.0), ..settings }
+    assert validate_wavegen(high_offset, envelope).err() == Option.Some(RailValidation.AboveMaximum(BoundKind.OffsetMax))
+
+    let override_env = WavegenEnvelope {
+        shaker_max_amplitude_vpp: LimitValue.Known(1.0)
+        shaker_max_abs_offset_v: LimitValue.Known(0.5)
+        shaker_max_frequency_hz: LimitValue.Known(1.0)
+        guard_authority: GuardAuthority.OperatorOverride
+        ..envelope
+    }
+    let override_settings = WavegenSettings {
+        amplitude_vpp: Option.Some(0.5)
+        offset_v: Option.Some(0.19)
+        frequency_hz: Option.Some(0.6)
+        ..settings
+    }
+    assert validate_wavegen(override_settings, override_env).is_ok()
+    let combo_env = WavegenEnvelope {
+        max_amplitude_vpp: LimitValue.Known(0.36)
+        shaker_max_amplitude_vpp: LimitValue.Known(1.0)
+        shaker_max_abs_offset_v: LimitValue.Known(1.0)
+        shaker_max_frequency_hz: LimitValue.Known(1.0)
+        guard_authority: GuardAuthority.OperatorOverride
+        ..envelope
+    }
+    let combo_settings = WavegenSettings { amplitude_vpp: Option.Some(0.25), offset_v: Option.Some(0.1), frequency_hz: Option.Some(0.5), ..settings }
+    assert validate_wavegen(combo_settings, combo_env).err() == Option.Some(RailValidation.CombinationExceeded)
+
+    let unknown_env = WavegenEnvelope { shaker_max_amplitude_vpp: LimitValue.Unknown, ..envelope }
+    assert validate_wavegen(settings, unknown_env).err() == Option.Some(RailValidation.UnknownBound(BoundKind.ShakerAmplitude))
+    let invalid_env = WavegenEnvelope { max_frequency_hz: LimitValue.Known(0.0), ..envelope }
+    assert validate_wavegen(settings, invalid_env).err() == Option.Some(RailValidation.InvalidBound(BoundKind.FrequencyMax))
+    let bad_load_env = WavegenEnvelope { required_load_ohm: LimitValue.Known(100.0), ..envelope }
+    assert validate_wavegen(settings, bad_load_env).err() == Option.Some(RailValidation.InvalidBound(BoundKind.RequiredLoad))
+
+    let high_z = WavegenSettings { load: WavegenLoad.HighImpedance, ..settings }
+    assert validate_wavegen(high_z, envelope).err() == Option.Some(RailValidation.LoadNotFiftyOhm)
+    let dc_settings = WavegenSettings {
+        function: WavegenFunction.Dc
+        amplitude_vpp: Option.None
+        offset_v: Option.Some(0.18)
+        frequency_hz: Option.None
+        ..settings
+    }
+    assert validate_wavegen(dc_settings, envelope).is_ok()
+    let dc_high = WavegenSettings { offset_v: Option.Some(0.19), ..dc_settings }
+    assert validate_wavegen(dc_high, envelope).err() == Option.Some(RailValidation.ShakerGuardExceeded(BoundKind.ShakerOffset))
+    assert validate_wavegen(dc_high, loose_nominal).err() == Option.Some(RailValidation.NominalGuardExceeded(BoundKind.ShakerOffset))
+}
+
+test "wavegen draft transitions validate inputs and route configured settings" {
+    let st = ready_bench_state()
+    assert st.on(SetupBenchMsg.ConfigureWavegen) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ConfigureWavegen
+        rejection: SetupBenchRejection.Validation(RailValidation.FunctionMissing)
+    })
+    let _ = st.on(SetupBenchMsg.SelectWavegenFunction(WavegenFunction.Sine))
+    let _ = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenAmplitudeVpp, text: "abc" })
+    let _ = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenOffsetV, text: "0" })
+    let _ = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenFrequencyHz, text: "0.5" })
+    assert st.on(SetupBenchMsg.ConfigureWavegen) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ConfigureWavegen
+        rejection: SetupBenchRejection.Validation(RailValidation.InvalidNumber(BenchNumberField.WavegenAmplitudeVpp))
+    })
+    let _ = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenAmplitudeVpp, text: "nan" })
+    assert st.on(SetupBenchMsg.ConfigureWavegen) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ConfigureWavegen
+        rejection: SetupBenchRejection.Validation(RailValidation.NonFiniteNumber(BenchNumberField.WavegenAmplitudeVpp))
+    })
+    let _ = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenAmplitudeVpp, text: "" })
+    assert st.on(SetupBenchMsg.ConfigureWavegen) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ConfigureWavegen
+        rejection: SetupBenchRejection.Validation(RailValidation.Missing(BenchNumberField.WavegenAmplitudeVpp))
+    })
+    let _ = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenAmplitudeVpp, text: "0.36" })
+    assert st.on(SetupBenchMsg.ConfigureWavegen) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ConfigureWavegen
+        rejection: SetupBenchRejection.Validation(RailValidation.LoadMissing)
+    })
+    let _ = st.on(SetupBenchMsg.SelectWavegenLoad(WavegenLoad.HighImpedance))
+    let _ = st.on(SetupBenchMsg.SelectWavegenSync(SyncRequest.On))
+    assert st.on(SetupBenchMsg.ConfigureWavegen) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ConfigureWavegen
+        rejection: SetupBenchRejection.Validation(RailValidation.LoadNotFiftyOhm)
+    })
+    let _ = st.on(SetupBenchMsg.SelectWavegenLoad(WavegenLoad.Ohm50))
+    let _ = st.on(SetupBenchMsg.SelectWavegenSync(SyncRequest.On))
+    assert st.on(SetupBenchMsg.ConfigureWavegen) == SetupBenchEffect.Command(SetupBenchCommand.ConfigureWavegen(WavegenSettings {
+        function: WavegenFunction.Sine
+        amplitude_vpp: Option.Some(0.36)
+        offset_v: Option.Some(0.0)
+        frequency_hz: Option.Some(0.5)
+        load: WavegenLoad.Ohm50
+        sync: SyncRequest.On
+    }))
+    assert st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.WavegenFrequencyHz, text: "0.6" }) == SetupBenchEffect.None
+    assert st.on(SetupBenchMsg.ArmWavegenShaker) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ArmWavegenShaker
+        rejection: SetupBenchRejection.Validation(RailValidation.ShakerGuardExceeded(BoundKind.ShakerFrequency))
+    })
+    st.bench.wavegen_envelope = WavegenEnvelope { shaker_max_frequency_hz: LimitValue.Unknown, ..known_envelope() }
+    assert st.on(SetupBenchMsg.ConfigureWavegen) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ConfigureWavegen
+        rejection: SetupBenchRejection.Validation(RailValidation.UnknownBound(BoundKind.ShakerFrequency))
+    })
+    assert st.bench.wavegen_output is ShakerOutput.Unknown
+}
+
+test "scope needle limits and display restore stay bounded and fail closed" {
+    let settings = valid_scope_settings()
+    let limits = known_scope_limits()
+    assert validate_scope(settings, limits).is_ok()
+    let low_scale = ScopeSettings { scale_v_per_div: 0.0005, ..settings }
+    assert validate_scope(low_scale, limits).err() == Option.Some(RailValidation.BelowMinimum(BoundKind.ScopeScaleMin))
+    let high_scale = ScopeSettings { scale_v_per_div: 11.0, ..settings }
+    assert validate_scope(high_scale, limits).err() == Option.Some(RailValidation.AboveMaximum(BoundKind.ScopeScaleMax))
+    let low_time = ScopeSettings { timebase_s_per_div: 0.000000001, ..settings }
+    assert validate_scope(low_time, limits).err() == Option.Some(RailValidation.BelowMinimum(BoundKind.ScopeTimebaseMin))
+    let high_time = ScopeSettings { timebase_s_per_div: 51.0, ..settings }
+    assert validate_scope(high_time, limits).err() == Option.Some(RailValidation.AboveMaximum(BoundKind.ScopeTimebaseMax))
+    let unknown_limits = ScopeLimits { min_scale_v_per_div: LimitValue.Unknown, ..limits }
+    assert validate_scope(settings, unknown_limits).err() == Option.Some(RailValidation.UnknownBound(BoundKind.ScopeScaleMin))
+    let bad_limits = ScopeLimits { min_timebase_s_per_div: LimitValue.Known(0.0), ..limits }
+    assert validate_scope(settings, bad_limits).err() == Option.Some(RailValidation.InvalidBound(BoundKind.ScopeTimebaseMax))
+
+    let st = ready_bench_state()
+    fill_valid_scope_draft(mut st)
+    assert st.on(SetupBenchMsg.ConfigureScope) == SetupBenchEffect.Command(SetupBenchCommand.ConfigureScope(valid_scope_settings()))
+    assert st.bench.scope_readback is ScopeReadback.Unknown
+    assert st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.ScopeScaleVPerDiv, text: "11" }) == SetupBenchEffect.None
+    assert st.on(SetupBenchMsg.ConfigureScope) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ConfigureScope
+        rejection: SetupBenchRejection.Validation(RailValidation.AboveMaximum(BoundKind.ScopeScaleMax))
+    })
+    assert st.bench.needle_soft_limits is NeedleLimitsReading.Unknown
+    assert st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.NeedleMinMm, text: "2" }) == SetupBenchEffect.None
+    assert st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.NeedleMaxMm, text: "1" }) == SetupBenchEffect.None
+    assert st.on(SetupBenchMsg.ApplyNeedleSoftLimits) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ApplyNeedleSoftLimits
+        rejection: SetupBenchRejection.Validation(RailValidation.SoftLimitOrder)
+    })
+    let _ = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.NeedleMinMm, text: "0" })
+    let _ = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.NeedleMaxMm, text: "1.5" })
+    assert st.on(SetupBenchMsg.ApplyNeedleSoftLimits) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ApplyNeedleSoftLimits
+        rejection: SetupBenchRejection.Validation(RailValidation.SoftLimitMustBracketZero)
+    })
+    let _ = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.NeedleMinMm, text: "-1.5" })
+    assert st.on(SetupBenchMsg.ApplyNeedleSoftLimits) == SetupBenchEffect.Command(SetupBenchCommand.ApplyNeedleSoftLimits(NeedleLimits { min_mm: -1.5, max_mm: 1.5 }))
+    assert st.bench.needle_soft_limits is NeedleLimitsReading.Unknown
+    assert st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.NeedleMaxMm, text: "" }) == SetupBenchEffect.None
+    assert st.on(SetupBenchMsg.ApplyNeedleSoftLimits) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ApplyNeedleSoftLimits
+        rejection: SetupBenchRejection.Validation(RailValidation.Missing(BenchNumberField.NeedleMaxMm))
+    })
+    st.bench.needle_calibration = NeedleCalibrationReading.Unknown
+    let _ = st.on(SetupBenchMsg.SetNumberText { field: BenchNumberField.NeedleMaxMm, text: "1.5" })
+    assert st.on(SetupBenchMsg.ApplyNeedleSoftLimits) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ApplyNeedleSoftLimits
+        rejection: SetupBenchRejection.Unavailable(RailReason.CalibrationUnknown)
+    })
+
+    let st2 = SetupBenchState {}
+    st2.bench.control = DeviceCheck.Ready
+    st2.bench.display_restore = DisplayRestoreState.Unavailable { reason: RailReason.DisplayRestoreUnavailable }
+    assert st2.on(SetupBenchMsg.RestoreBenchDisplays) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.RestoreBenchDisplays
+        rejection: SetupBenchRejection.Unavailable(RailReason.DisplayRestoreUnavailable)
+    })
+    fill_valid_wavegen_draft(mut st2)
+    assert st2.on(SetupBenchMsg.ArmWavegenShaker) == SetupBenchEffect.Rejected(SetupBenchNotice {
+        operation: SetupBenchOperation.ArmWavegenShaker
+        rejection: SetupBenchRejection.Unavailable(RailReason.DeviceUnknown(HardwareDomain.WaveformGenerator))
+    })
+}
+
+test "rendered panes expose accessible focusable controls and non-layout notices" {
+    let st = SetupBenchState {}
+    let w = ui.Scene.open<SetupBenchMsg>(512u64, 960.0, 1500.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw_setup_harness)
+    let setup_pane = ui.key("setup-harness").child("setup-harness-slot").child("setup-rail-pane")
+    let setup_content = setup_pane.child("setup-content")
+    let check_id = setup_content.child("setup-sources").child("setup-check-camera")
+    assert w.rect_of(check_id) is Option.Some(_)
+    let check_speech = w.a11y.speak(check_id)
+    assert check_speech.contains("Check Camera, button")
+    assert check_speech.contains("Supervisor control is unknown")
+    assert check_speech.contains("dimmed")
+    let remove_id = setup_content.child("setup-content-absent")
+    assert w.rect_of(remove_id) is Option.None
+    let toggle_id = setup_content.child("setup-startup-section").child("setup-toggle-auto-connect-camera")
+    assert w.rect_of(toggle_id) is Option.Some(_)
+    let toggle_speech = w.a11y.speak(toggle_id)
+    assert toggle_speech.contains("Auto-connect EVK4 on launch: Unknown, switch")
+    assert !toggle_speech.contains("checked")
+    w.input_with(mut st, ui.Input.Focus { id: toggle_id }, draw_setup_harness, harness_on)
+    let _ = w.step_with(st, mut sh, text, draw_setup_harness)
+    assert w.focus_visible()
+    w.input_with(mut st, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw_setup_harness, harness_on)
+    assert st.startup_choice(SetupToggle.AutoConnectCamera) is ToggleChoice.On
+    assert st.notice is Option.None
+    let _ = w.step_with(st, mut sh, text, draw_setup_harness)
+    let toggled_speech = w.a11y.speak(toggle_id)
+    assert toggled_speech.contains("Auto-connect EVK4 on launch: On, switch, checked")
+    let dest_id = setup_content.child("setup-destination-section").child("setup-destination-actions").child("setup-open-destination")
+    let dest_speech = w.a11y.speak(dest_id)
+    assert dest_speech.contains("Open Destination Folder, button")
+    assert dest_speech.contains("Destination folder is not configured")
+    assert dest_speech.contains("dimmed")
+
+    let bench_state = SetupBenchState {}
+    let bw = ui.Scene.open<SetupBenchMsg>(1024u64, 960.0, 3000.0)
+    let bsh = ui.FakeShell {}
+    let btext = ui.OutlineText { advance: 8.5 }
+    let _ = bw.step_with(bench_state, mut bsh, btext, draw_bench_harness)
+    let bench_pane = ui.key("bench-harness").child("bench-harness-slot").child("bench-rail-pane")
+    let safety = bench_pane.child("bench-safety")
+    let disarm_id = safety.child("bench-disarm-shaker")
+    let output_id = safety.child("bench-output-state")
+    let pane_before = bw.rect_of(bench_pane)
+    let disarm_before = bw.rect_of(disarm_id)
+    assert pane_before is Option.Some(_)
+    assert disarm_before is Option.Some(_)
+    let output_speech = bw.a11y.speak(output_id)
+    assert output_speech.contains("Wavegen output: Unknown")
+    assert output_speech.contains("verify amplifier physically")
+    assert !output_speech.contains("Wavegen output: OFF")
+    let disarm_speech = bw.a11y.speak(disarm_id)
+    assert disarm_speech == "Disarm Shaker (OUTPut OFF), button"
+    let disarm_node = match bw.a11y.node(disarm_id) {
+        Option.Some(value) => value
+        Option.None => { assert false; return }
+    }
+    assert (disarm_node.flags & ui.DISABLED) == 0u8
+    let reconnect_id = bench_pane.child("bench-content").child("bench-piezo-section").child("bench-piezo-reconnect")
+    let reconnect_speech = bw.a11y.speak(reconnect_id)
+    assert reconnect_speech.contains("Reconnect Piezo, button")
+    assert reconnect_speech.contains("Supervisor control is unknown")
+    assert reconnect_speech.contains("dimmed")
+
+    bw.input_with(mut bench_state, ui.Input.Focus { id: disarm_id }, draw_bench_harness, harness_on)
+    let _ = bw.step_with(bench_state, mut bsh, btext, draw_bench_harness)
+    assert bw.focus_visible()
+    bw.input_with(mut bench_state, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, draw_bench_harness, harness_on)
+    assert bench_state.notice is Option.Some(_)
+    let _ = bw.step_with(bench_state, mut bsh, btext, draw_bench_harness)
+    let notice_card = ui.key("bench-harness").child("setup-bench-notice-layer").child("setup-bench-notice")
+    assert bw.rect_of(notice_card) is Option.Some(_)
+    assert bw.rect_of(bench_pane) == pane_before
+    assert bw.rect_of(disarm_id) == disarm_before
+    let notice_title = notice_card.child("setup-bench-notice-title")
+    assert bw.a11y.speak(notice_title).contains("Disarm Shaker unavailable")
+    let notice_remedy = notice_card.child("setup-bench-notice-remedy")
+    assert bw.a11y.speak(notice_remedy).contains("front-panel output")
+    let notice = match bench_state.notice {
+        Option.Some(value) => value
+        Option.None => { assert false; return }
+    }
+    assert notice.rejection == SetupBenchRejection.Unavailable(RailReason.SupervisorUnknown)
+    assert notice.kind() is SetupBenchNoticeKind.ActionableError
+}
+
+test "bench pane renders in rails mode without nested layout collapse" {
+    let st = ready_bench_state()
+    let w = ui.Scene.open<SetupBenchMsg>(512u64, 320.0, 760.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(st, mut sh, text, draw_bench_rail_harness)
+    let slot = ui.key("bench-rail-harness").child("bench-rail-slot")
+    let pane = slot.child("bench-rail-pane")
+    let safety = pane.child("bench-safety")
+    let content = pane.child("bench-content")
+    let .Some(slot_rect) = w.rect_of(slot) else { assert false; return }
+    let .Some(pane_rect) = w.rect_of(pane) else { assert false; return }
+    let .Some(safety_rect) = w.rect_of(safety) else { assert false; return }
+    let .Some(content_rect) = w.rect_of(content) else { assert false; return }
+    assert pane_rect.w > 0.0 && pane_rect.h > 0.0
+    assert safety_rect.y >= pane_rect.y
+    assert content_rect.y >= safety_rect.y
+    assert pane_rect.w <= slot_rect.w
+    assert w.rect_of(pane.child("bench-safety").child("bench-disarm-shaker")) is Option.Some(_)
+}
+
+test "render does not mutate hardware snapshots or create notices" {
+    let st = ready_bench_state()
+    st.setup.control = DeviceCheck.Ready
+    st.setup.camera = DeviceCheck.Ready
+    st.setup.source = SourceSelection.Camera
+    st.setup.destination = DestinationFolder.Configured { path: "/recordings" }
+    st.bench.wavegen_parameters = WavegenParameters.Supplied {
+        function: WavegenFunction.Sine
+        amplitude_vpp: 0.36
+        offset_v: 0.18
+        frequency_hz: 0.5
+    }
+    st.bench.wavegen_load = LoadReadback.FiftyOhm
+    st.bench.wavegen_sync = SyncReadback.On
+    st.bench.needle_soft_limits = NeedleLimitsReading.Configured { min_mm: -1.5, max_mm: 1.5 }
+    st.bench.needle_half_travel_mm = LimitValue.Known(2.0)
+    st.bench.wavegen_output = ShakerOutput.ConfirmedOff
+    let setup_before = st.setup
+    let bench_before = st.bench
+    let w = ui.Scene.open<SetupBenchMsg>(512u64, 960.0, 1500.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.5 }
+    for _i in 0..4u64 {
+        let _ = w.step_with(st, mut sh, text, draw_setup_harness)
+    }
+    let bw = ui.Scene.open<SetupBenchMsg>(1024u64, 960.0, 3000.0)
+    let bsh = ui.FakeShell {}
+    for _i in 0..4u64 {
+        let _ = bw.step_with(st, mut bsh, text, draw_bench_harness)
+    }
+    assert st.setup == setup_before
+    assert st.bench == bench_before
+    assert st.bench.wavegen_output is ShakerOutput.ConfirmedOff
+    assert st.notice is Option.None
+    assert st.bench.wavegen_output.caption() == "Wavegen output: OFF — readback confirmed"
+    assert ShakerOutput.Unknown.caption().contains("verify amplifier physically")
+    assert !ShakerOutput.Unknown.caption().contains(": OFF")
+    assert ShakerOutput.ConfirmedOn.caption().contains("SHAKER LIVE · OUTPut ON")
+    assert ShakerOutput.DisarmPending.caption().contains("Disarm pending")
+    assert ShakerOutput.Faulted.caption().contains("verify amplifier physically")
+    assert ShakerOutput.from_wavegen_output(WavegenOutputState.Unknown) is ShakerOutput.Unknown
+    assert ShakerOutput.from_wavegen_output(WavegenOutputState.ConfirmedOn) is ShakerOutput.ConfirmedOn
+    assert ShakerOutput.from_wavegen_output(WavegenOutputState.ConfirmedOff) is ShakerOutput.ConfirmedOff
+}
