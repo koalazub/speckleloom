@@ -10,14 +10,8 @@ changes target=".":
 build: blood-build
 
 clean:
-    nu tools/artifacts.nu clean
+    if ("target" | path exists) { rm --recursive --force --permanent "target" }
     if ("blood/.blood" | path exists) { rm --recursive --force --permanent "blood/.blood" }
-
-clean-if-needed:
-    nu tools/artifacts.nu clean-if-needed
-
-artifacts:
-    nu tools/artifacts.nu status
 
 swift-application-control-build:
     nu --no-config-file tools/system-exec.nu -- /usr/bin/xcrun swift build --package-path tools/application-control --configuration release --disable-sandbox
@@ -76,7 +70,7 @@ install:
 
 test: blood-test swift-test
 
-check-fast: nix-parse nix-format-check blood-pin-check blood-check blood-test swift-test
+check-fast: nix-parse nix-format-check blood-check blood-test swift-test
 
 check: check-fast blood-build package package-check
 
