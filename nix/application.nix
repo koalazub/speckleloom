@@ -1,7 +1,7 @@
 {
   pkgs,
   source,
-  binaries,
+  bloodApplication,
   rerunApplication,
   appkitBridge,
   version,
@@ -11,6 +11,7 @@ let
 
   applicationName = "Prophesee Capture";
   bundleIdentifier = "me.cokoala.prophesee-capture";
+  executableName = "prophesee-capture";
   bundleName = "${applicationName}.app";
   applicationRoot = "Applications/${bundleName}";
 
@@ -27,8 +28,8 @@ let
     builtins.toJSON {
       inherit version;
       format = "nix-managed-application-v1";
-      source = toString source;
-      binaries = toString binaries;
+      runtime = "blood";
+      executable = executableName;
       rerunViewer = "Contents/Resources/Rerun.app";
       inherit bundleIdentifier;
     }
@@ -37,15 +38,9 @@ let
   bundle = {
     name = applicationName;
     identifier = bundleIdentifier;
-    version = version;
-    executable = "prophesee-capture";
-    executables = [
-      "prophesee-capture"
-      "capture_native"
-      "capture_replay"
-      "prophesee-events"
-      "rerun-importer-prophesee"
-    ];
+    inherit version;
+    executable = executableName;
+    executables = [ executableName ];
     icon = "AppIcon";
     rerun = {
       bundle = "Rerun.app";
@@ -59,7 +54,6 @@ let
       "AppIcon.icns" = source + "/nix/AppIcon.icns";
       "THIRD_PARTY_NOTICES.md" = source + "/THIRD_PARTY_NOTICES.md";
       "build.json" = manifest;
-      "neuromorphic_drivers.LICENSE" = source + "/neuromorphic_drivers.LICENSE";
     };
   };
 
@@ -98,7 +92,7 @@ let
     applicationArgument:
     "nu ${./check-bundle.nu} -- --application ${applicationArgument} ${lib.escapeShellArgs checkArguments}";
 
-  applicationControl = pkgs.stdenv.mkDerivation {
+  applicationControl = pkgs.stdenvNoCC.mkDerivation {
     pname = "prophesee-application-control";
     inherit version;
     src = source;
@@ -142,15 +136,13 @@ let
       runHook preInstall
       app="$out/${applicationRoot}"
       install -d "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
-      ${lib.concatMapStringsSep "\n" (name: ''
-        install -m755 ${lib.escapeShellArg "${binaries}/bin/${name}"} "$app/Contents/MacOS/${name}"
-        for rpath in $(/usr/bin/otool -l "$app/Contents/MacOS/${name}" | /usr/bin/sed -n 's/^ *path \([^ ]*\).*/\1/p'); do
-          case "$rpath" in
-            @executable_path/*|@loader_path/*) ;;
-            *) /usr/bin/install_name_tool -delete_rpath "$rpath" "$app/Contents/MacOS/${name}" ;;
-          esac
-        done
-      '') bundle.executables}
+      install -m755 ${lib.escapeShellArg "${bloodApplication}/bin/${bundle.executable}"} "$app/Contents/MacOS/${bundle.executable}"
+      for rpath in $(/usr/bin/otool -l "$app/Contents/MacOS/${bundle.executable}" | /usr/bin/sed -n 's/^ *path \([^ ]*\).*/\1/p'); do
+        case "$rpath" in
+          @executable_path/*|@loader_path/*) ;;
+          *) /usr/bin/install_name_tool -delete_rpath "$rpath" "$app/Contents/MacOS/${bundle.executable}" ;;
+        esac
+      done
       install -m755 ${lib.escapeShellArg "${appkitBridge}/lib/${bundle.library.file}"} "$app/${bridgeLibraryPath}"
       cp -R ${lib.escapeShellArg "${rerunApplication}/Rerun.app"} "$app/${rerunBundlePath}"
       chmod -R u+w "$app/${rerunBundlePath}"
@@ -162,9 +154,7 @@ let
     '';
 
     postFixup = ''
-      ${lib.concatMapStringsSep "\n" (name: ''
-        /usr/bin/codesign --force --sign - --timestamp=none "$out/${applicationRoot}/Contents/MacOS/${name}"
-      '') bundle.executables}
+      /usr/bin/codesign --force --sign - --timestamp=none "$out/${applicationRoot}/Contents/MacOS/${bundle.executable}"
       /usr/bin/codesign --force --sign - --timestamp=none "$out/${applicationRoot}/${bridgeLibraryPath}"
       /usr/bin/codesign --force --sign - --timestamp=none --deep "$out/${applicationRoot}/${rerunBundlePath}"
       /usr/bin/codesign --force --sign - --timestamp=none "$out/${applicationRoot}"
