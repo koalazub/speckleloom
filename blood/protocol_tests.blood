@@ -1,0 +1,855 @@
+namespace prophesee_capture
+
+priv fn protocol_test_error(bytes: [u8]) -> Option<ProtocolError> {
+    try {
+        let _ = decode_envelope(bytes)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn protocol_test_flatbuffer_error(bytes: [u8]) -> Option<ProtocolError> {
+    try {
+        let _ = decode_flatbuffer_envelope(bytes)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn protocol_test_control_error(message: ControlMessage, sequence: u64) -> Option<ProtocolError> {
+    try {
+        let _ = encode_control_packet(message, sequence)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn protocol_test_decode_control_error(bytes: [u8]) -> Option<ProtocolError> {
+    try {
+        let _ = decode_control_packet(bytes)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn protocol_test_context_error(context: RecordingContext) -> Option<ProtocolError> {
+    try {
+        let _ = encode_recording_context_bytes(context)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn protocol_test_context_decode_error(bytes: [u8]) -> Option<ProtocolError> {
+    try {
+        let _ = decode_recording_context_bytes(bytes)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn protocol_test_prefix(declared: u64) -> Vec<u8> {
+    let out = std.bytes.Writer.with_capacity(4u64)
+    out.push_u32_le(declared.to_u32())
+    out.into_vec()
+}
+
+priv fn protocol_test_packet(
+    identifier: str,
+    version: u16,
+    payload_type: u8,
+    flags: u8,
+    sequence: u64,
+    payload: [u8],
+) -> Vec<u8> {
+    let body = std.bytes.Writer.with_capacity(HEADER_BYTES + payload.len())
+    body.push_bytes(identifier)
+    body.push_u16_le(version)
+    body.push_u8(payload_type)
+    body.push_u8(flags)
+    body.push_u64_le(sequence)
+    body.push_bytes(payload)
+    let packet = std.bytes.Writer.with_capacity(body.len() + 4u64)
+    packet.push_u32_le(body.len().to_u32())
+    packet.push_bytes(body.view_of())
+    packet.into_vec()
+}
+
+priv fn protocol_test_flatbuffer_fixture(identifier: str, version: u16, type_code: u8) -> Vec<u8> {
+    let body = std.bytes.Writer.with_capacity(40u64)
+    body.push_u32_le(20u32)
+    body.push_bytes(identifier)
+    body.push_u16_le(10u16)
+    body.push_u16_le(12u16)
+    body.push_u16_le(4u16)
+    body.push_u16_le(6u16)
+    body.push_u16_le(8u16)
+    body.push_u16_le(0u16)
+    body.push_u32_le(12u32)
+    body.push_u16_le(version)
+    body.push_u8(type_code)
+    body.push_u8(0u8)
+    body.push_u32_le(4u32)
+    body.push_u32_le(4_294_967_292u32)
+    body.push_u16_le(4u16)
+    body.push_u16_le(4u16)
+    let packet = std.bytes.Writer.with_capacity(body.len() + 4u64)
+    packet.push_u32_le(body.len().to_u32())
+    packet.push_bytes(body.view_of())
+    packet.into_vec()
+}
+
+priv fn protocol_test_sha() -> str {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+
+priv fn protocol_test_research_context() -> RecordingContext {
+    let context = RecordingContext.new()
+    context.intent = RecordingIntent.ResearchDeclared
+    context.loading_mode = LoadingMode.Shear
+    context.skin_sample = ContextText.Known("silicone fixture")
+    context.drift_rate = QuantityValue.Unknown
+    context.contact_force = QuantityValue.Known(ContextQuantity {
+        value: 12.5
+        unit: ContextUnit.RawCounts
+    })
+    context.contact_timing = QuantityValue.NotApplicable
+    context.calibration_status = CalibrationStatus.OperatorDeclaredCalibrated
+    context.calibration_reference = ContextText.Known("reference-17")
+    context.reference_channel = ContextText.Known("external-trigger:1")
+    context.rig_identity = ContextText.NotApplicable
+    context.profile_identity = ContextText.Unknown
+    context.profile_sha256 = ContextText.Known(protocol_test_sha())
+    context.notes = ContextText.NotApplicable
+    context
+}
+
+priv fn protocol_test_frame_packet(sequence: u64, width: u32, height: u32) -> FramePacket {
+    let pixels: Vec<u8> = []
+    let count = width.to_u64() * height.to_u64()
+    let i = 0u64
+    while i < count {
+        pixels.push(0u8)
+        i += 1u64
+    }
+    FramePacket {
+        sequence: sequence
+        geometry: FrameGeometry {
+            width: width
+            height: height
+            sensor_width: 1_280u32
+            sensor_height: 720u32
+        }
+        sensor_clock_us: 500u64
+        pixels: pixels
+    }
+}
+
+test "protocol envelope validates prefix identifier version payload type flags and sequence" {
+    let encoded = encode_envelope(PayloadType.Command, 1u64, b"abc")?
+    let envelope = decode_envelope(encoded.view_of())?
+    assert envelope.payload_type is PayloadType.Command
+    assert envelope.sequence == 1u64
+    assert std.bytes.eq(envelope.payload.view_of(), b"abc")
+
+    assert protocol_test_error(b"PC") == .Some(ProtocolError.TruncatedPrefix)
+    let short_prefix = protocol_test_prefix(1u64)
+    assert protocol_test_error(short_prefix.view_of()) == .Some(ProtocolError.InvalidLength { length: 1u64 })
+    let mismatch_prefix = protocol_test_prefix(20u64)
+    assert protocol_test_error(mismatch_prefix.view_of()) == .Some(ProtocolError.LengthMismatch {
+        declared: 20u64
+        actual: 0u64
+    })
+    let oversized = protocol_test_prefix(MAX_ENVELOPE_BYTES + 1u64)
+    assert protocol_test_error(oversized.view_of()) == .Some(ProtocolError.TooLarge {
+        bytes: MAX_ENVELOPE_BYTES + 1u64
+        limit: MAX_ENVELOPE_BYTES
+    })
+    let bad_identifier = protocol_test_packet("NOPE", PROTOCOL_VERSION, 7u8, 0u8, 1u64, b"")
+    assert protocol_test_error(bad_identifier.view_of()) == .Some(ProtocolError.InvalidIdentifier)
+    let bad_version = protocol_test_packet("PCAP", 2u16, 7u8, 0u8, 1u64, b"")
+    assert protocol_test_error(bad_version.view_of()) == .Some(ProtocolError.UnsupportedVersion { version: 2u16 })
+    let bad_type = protocol_test_packet("PCAP", PROTOCOL_VERSION, 99u8, 0u8, 1u64, b"")
+    assert protocol_test_error(bad_type.view_of()) == .Some(ProtocolError.UnsupportedPayload { raw: 99u8 })
+    let bad_flags = protocol_test_packet("PCAP", PROTOCOL_VERSION, 7u8, 1u8, 1u64, b"")
+    assert protocol_test_error(bad_flags.view_of()) == .Some(ProtocolError.UnsupportedFlags { flags: 1u8 })
+    let zero_sequence = protocol_test_packet("PCAP", PROTOCOL_VERSION, 7u8, 0u8, 0u64, b"")
+    assert protocol_test_error(zero_sequence.view_of()) == .Some(ProtocolError.InvalidSequence {
+        previous: 0u64
+        received: 0u64
+    })
+}
+
+test "protocol envelope rejects payloads above the four mebibyte bound" {
+    let payload: Vec<u8> = Vec.zeroed_u8(MAX_ENVELOPE_BYTES)
+    let error: Option<ProtocolError> = try {
+        let _ = encode_envelope(PayloadType.SessionError, 1u64, payload.view_of())?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert error == .Some(ProtocolError.TooLarge {
+        bytes: MAX_ENVELOPE_BYTES + HEADER_BYTES
+        limit: MAX_ENVELOPE_BYTES
+    })
+}
+
+test "protocol flatbuffer envelope header validates capture fields" {
+    let valid = protocol_test_flatbuffer_fixture("PCAP", PROTOCOL_VERSION, 1u8)
+    let header = decode_flatbuffer_envelope(valid.view_of())?
+    assert header.version == PROTOCOL_VERSION
+    assert header.payload_type is PayloadType.DeviceList
+    assert header.root_table_offset == 24u64
+    assert header.payload_table_offset == 36u64
+    assert header.packet_bytes == 44u64
+
+    let bad_identifier = protocol_test_flatbuffer_fixture("NOPE", PROTOCOL_VERSION, 1u8)
+    assert protocol_test_flatbuffer_error(bad_identifier.view_of()) == .Some(ProtocolError.InvalidIdentifier)
+    let bad_version = protocol_test_flatbuffer_fixture("PCAP", 2u16, 1u8)
+    assert protocol_test_flatbuffer_error(bad_version.view_of()) == .Some(ProtocolError.UnsupportedVersion { version: 2u16 })
+    let bad_type = protocol_test_flatbuffer_fixture("PCAP", PROTOCOL_VERSION, 0u8)
+    assert protocol_test_flatbuffer_error(bad_type.view_of()) == .Some(ProtocolError.UnsupportedPayload { raw: 0u8 })
+    assert protocol_test_flatbuffer_error(b"PC") == .Some(ProtocolError.TruncatedPrefix)
+    let oversized = protocol_test_prefix(MAX_ENVELOPE_BYTES + 1u64)
+    assert protocol_test_flatbuffer_error(oversized.view_of()) == .Some(ProtocolError.TooLarge {
+        bytes: MAX_ENVELOPE_BYTES + 1u64
+        limit: MAX_ENVELOPE_BYTES
+    })
+    let mismatch = protocol_test_prefix(40u64)
+    assert protocol_test_flatbuffer_error(mismatch.view_of()) == .Some(ProtocolError.LengthMismatch {
+        declared: 40u64
+        actual: 0u64
+    })
+}
+
+test "protocol recording context roundtrip preserves units and unknowns" {
+    let context = protocol_test_research_context()
+    context.validate()?
+    let encoded = encode_recording_context_bytes(context)?
+    let decoded = decode_recording_context_bytes(encoded.view_of())?
+    assert decoded.schema_version == CONTEXT_SCHEMA_VERSION
+    assert decoded.intent is RecordingIntent.ResearchDeclared
+    assert decoded.loading_mode is LoadingMode.Shear
+    assert decoded.skin_sample.state() is ContextValueState.Known
+    assert ContextText.value_text(decoded.skin_sample) == "silicone fixture"
+    assert decoded.drift_rate.state() is ContextValueState.Unknown
+    let .Some(force) = QuantityValue.value_quantity(decoded.contact_force) else { assert false; return }
+    assert force.value == 12.5
+    assert force.unit is ContextUnit.RawCounts
+    assert decoded.contact_timing.state() is ContextValueState.NotApplicable
+    assert decoded.notes.state() is ContextValueState.NotApplicable
+    assert decoded.profile_sha256.state() is ContextValueState.Known
+    assert decoded.profile_identity.state() is ContextValueState.Unknown
+    let missing = decoded.missing_research_fields()
+    assert !missing.contains("contact_force")
+    assert !missing.contains("contact_timing")
+    assert missing.contains("drift_rate")
+    assert missing.contains("profile_identity")
+    let reencoded = encode_recording_context_bytes(decoded)?
+    assert std.bytes.eq(encoded.view_of(), reencoded.view_of())
+
+    let invalid_sha = protocol_test_research_context()
+    invalid_sha.profile_sha256 = ContextText.Known("not-a-sha")
+    assert protocol_test_context_error(invalid_sha) == .Some(ProtocolError.InvalidContextText {
+        field: TextField.ProfileSha256
+        defect: TextDefect.InvalidSha256
+    })
+    let bad_unit = protocol_test_research_context()
+    bad_unit.contact_force = QuantityValue.Known(ContextQuantity {
+        value: 1.0
+        unit: ContextUnit.Seconds
+    })
+    assert protocol_test_context_error(bad_unit) == .Some(ProtocolError.InvalidQuantity {
+        field: QuantityField.ContactForce
+        defect: QuantityDefect.IncompatibleUnit(ContextUnit.Seconds)
+    })
+    let negative_timing = protocol_test_research_context()
+    negative_timing.contact_timing = QuantityValue.Known(ContextQuantity {
+        value: -1.0
+        unit: ContextUnit.Milliseconds
+    })
+    assert protocol_test_context_error(negative_timing) == .Some(ProtocolError.InvalidQuantity {
+        field: QuantityField.ContactTiming
+        defect: QuantityDefect.NegativeContactTiming
+    })
+    let missing_reference = protocol_test_research_context()
+    missing_reference.calibration_reference = ContextText.Unknown
+    assert protocol_test_context_error(missing_reference) == .Some(ProtocolError.MissingCalibrationReference)
+    let unsupported_schema = protocol_test_research_context()
+    unsupported_schema.schema_version = 2u16
+    assert protocol_test_context_error(unsupported_schema) == .Some(ProtocolError.UnsupportedContextSchema {
+        version: 2u16
+    })
+}
+
+test "protocol recording context decoder rejects bad discriminants and schema" {
+    let bytes = std.bytes.Writer.with_capacity(4u64)
+    bytes.push_u16_le(1u16)
+    bytes.push_u8(9u8)
+    assert protocol_test_context_decode_error(bytes.view_of()) == .Some(ProtocolError.InvalidEnumDiscriminant {
+        enum_name: "RecordingIntent"
+        value: 9u8
+    })
+    let schema = std.bytes.Writer.with_capacity(2u64)
+    schema.push_u16_le(2u16)
+    assert protocol_test_context_decode_error(schema.view_of()) == .Some(ProtocolError.UnsupportedContextSchema {
+        version: 2u16
+    })
+    let empty = std.bytes.Writer.with_capacity(0u64)
+    assert protocol_test_context_decode_error(empty.view_of()) == .Some(ProtocolError.TruncatedPayload)
+}
+
+test "protocol command frame configuration replay and batch messages roundtrip" {
+    let context = protocol_test_research_context()
+    let command = CommandPacket {
+        kind: CommandKind.StartRecording
+        path: "/tmp/recording.mcap"
+        accumulation_ms: 50u32
+        recording_context: .Some(context)
+        baseline_generation: 0u64
+    }
+    let encoded_command = encode_control_packet(ControlMessage.Command(command), 3u64)?
+    let decoded_command = decode_control_packet_after(encoded_command.view_of(), 2u64)?
+    assert decoded_command.sequence == 3u64
+    match decoded_command.message {
+        ControlMessage.Command(decoded) => {
+            assert decoded.kind is CommandKind.StartRecording
+            assert decoded.path == "/tmp/recording.mcap"
+            assert decoded.accumulation_ms == 50u32
+            assert decoded.baseline_generation == 0u64
+            let .Some(decoded_context) = decoded.recording_context else { assert false; return }
+            assert decoded_context.intent is RecordingIntent.ResearchDeclared
+            assert ContextText.value_text(decoded_context.skin_sample) == "silicone fixture"
+        }
+        _ => assert false
+    }
+    assert protocol_test_decode_control_error(encoded_command.view_of()) is .None
+
+    let frame = protocol_test_frame_packet(4u64, 2u32, 2u32)
+    let encoded_frame = encode_control_packet(ControlMessage.Frame(frame), 4u64)?
+    let decoded_frame = decode_control_packet(encoded_frame.view_of())?
+    match decoded_frame.message {
+        ControlMessage.Frame(decoded) => {
+            assert decoded.sequence == 4u64
+            assert decoded.geometry.width == 2u32
+            assert decoded.geometry.height == 2u32
+            assert decoded.pixels.len() == 4u64
+            assert decoded.sensor_clock_us == 500u64
+        }
+        _ => assert false
+    }
+
+    let frame_wrong_sequence = protocol_test_frame_packet(5u64, 2u32, 2u32)
+    assert protocol_test_control_error(ControlMessage.Frame(frame_wrong_sequence), 6u64) == .Some(ProtocolError.SequenceMismatch {
+        envelope: 6u64
+        payload: 5u64
+    })
+    let frame_bad_dimensions = protocol_test_frame_packet(7u64, 0u32, 2u32)
+    assert protocol_test_control_error(ControlMessage.Frame(frame_bad_dimensions), 7u64) == .Some(ProtocolError.InvalidFrameGeometry {
+        width: 0u32
+        height: 2u32
+        sensor_width: 1_280u32
+        sensor_height: 720u32
+    })
+    let frame_too_wide = protocol_test_frame_packet(8u64, 1_300u32, 700u32)
+    assert protocol_test_control_error(ControlMessage.Frame(frame_too_wide), 8u64) == .Some(ProtocolError.InvalidFrameGeometry {
+        width: 1_300u32
+        height: 700u32
+        sensor_width: 1_280u32
+        sensor_height: 720u32
+    })
+    let frame_exceeds_sensor = FramePacket {
+        sequence: 9u64
+        geometry: FrameGeometry {
+            width: 640u32
+            height: 480u32
+            sensor_width: 320u32
+            sensor_height: 240u32
+        }
+        sensor_clock_us: 0u64
+        pixels: Vec.zeroed_u8(307_200u64)
+    }
+    assert protocol_test_control_error(ControlMessage.Frame(frame_exceeds_sensor), 9u64) == .Some(ProtocolError.FrameExceedsSensor {
+        width: 640u32
+        height: 480u32
+        sensor_width: 320u32
+        sensor_height: 240u32
+    })
+    let frame_bad_pixels = FramePacket {
+        sequence: 10u64
+        geometry: FrameGeometry {
+            width: 2u32
+            height: 2u32
+            sensor_width: 1_280u32
+            sensor_height: 720u32
+        }
+        sensor_clock_us: 0u64
+        pixels: [3u8]
+    }
+    assert protocol_test_control_error(ControlMessage.Frame(frame_bad_pixels), 10u64) == .Some(ProtocolError.InvalidPixelLength {
+        expected: 4u64
+        actual: 1u64
+    })
+    let frame_bad_pixel_value = FramePacket {
+        sequence: 11u64
+        geometry: FrameGeometry {
+            width: 2u32
+            height: 2u32
+            sensor_width: 1_280u32
+            sensor_height: 720u32
+        }
+        sensor_clock_us: 0u64
+        pixels: [0u8, 1u8, 2u8, 3u8]
+    }
+    assert protocol_test_control_error(ControlMessage.Frame(frame_bad_pixel_value), 11u64) == .Some(ProtocolError.InvalidFramePixel {
+        value: 3u8
+    })
+
+    let configuration = ConfigurationPacket.new()
+    configuration.model = DeviceModel.PropheseeEvk4
+    configuration.session_generation = 5u64
+    configuration.request_id = 6u64
+    configuration.apply_status = ApplyStatus.AppliedUnverified
+    configuration.readback_mode = ReadbackMode.DeviceReadback
+    configuration.acknowledged_request_id = 4u64
+    configuration.visualization.target_fps = 60u16
+    configuration.visualization.accumulation_ms = 20u32
+    configuration.visualization.sampling_policy = VisualizationSamplingPolicy.FixedRate
+    configuration.visualization.display_mode = DisplayMode.Automatic
+    configuration.visualization.display_preset = DisplayPreset.Detail
+    configuration.error = "shadow only"
+    let encoded_config = encode_control_packet(ControlMessage.Configuration(configuration), 11u64)?
+    let decoded_config = decode_control_packet(encoded_config.view_of())?
+    match decoded_config.message {
+        ControlMessage.Configuration(decoded) => {
+            assert decoded.model is DeviceModel.PropheseeEvk4
+            assert decoded.configuration_schema_version == CONFIGURATION_SCHEMA_VERSION
+            assert decoded.session_generation == 5u64
+            assert decoded.request_id == 6u64
+            assert decoded.apply_status is ApplyStatus.AppliedUnverified
+            assert decoded.readback_mode is ReadbackMode.DeviceReadback
+            assert decoded.acknowledged_request_id == 4u64
+            assert decoded.visualization.target_fps == 60u16
+            assert decoded.visualization.accumulation_ms == 20u32
+            assert decoded.visualization.sampling_policy is VisualizationSamplingPolicy.FixedRate
+            assert decoded.visualization.display_mode is DisplayMode.Automatic
+            assert decoded.visualization.display_preset is DisplayPreset.Detail
+            assert decoded.error == "shadow only"
+        }
+        _ => assert false
+    }
+
+    let replay = ReplayAnalysisPacket.new()
+    replay.generation = 4u64
+    replay.request_id = 9u64
+    replay.input_path = "/data/capture.mcap"
+    replay.operation = ReplayOperation.ExportClip
+    replay.playing = true
+    replay.sensor_time_us = 500u64
+    replay.from_sensor_time_us = 100u64
+    replay.to_sensor_time_us = 500u64
+    replay.range_start_us = 100u64
+    replay.range_end_us = 500u64
+    replay.preserve_original_events = true
+    replay.reset_temporal_state = false
+    replay.bypassed = false
+    replay.clip_mode = ClipExportMode.FilteredDerived
+    replay.output_path = "/data/clip.mcap"
+    replay.source_generation = 4u64
+    replay.rate = 2.0
+    let encoded_replay = encode_control_packet(ControlMessage.ReplayAnalysis(replay), 12u64)?
+    let decoded_replay = decode_control_packet(encoded_replay.view_of())?
+    match decoded_replay.message {
+        ControlMessage.ReplayAnalysis(decoded) => {
+            assert decoded.generation == 4u64
+            assert decoded.request_id == 9u64
+            assert decoded.input_path == "/data/capture.mcap"
+            assert decoded.operation is ReplayOperation.ExportClip
+            assert decoded.playing
+            assert decoded.to_sensor_time_us == 500u64
+            assert decoded.preserve_original_events
+            assert decoded.clip_mode is ClipExportMode.FilteredDerived
+            assert decoded.output_path == "/data/clip.mcap"
+            assert decoded.rate == 2.0
+        }
+        _ => assert false
+    }
+    let replay_zero_rate = ReplayAnalysisPacket.new()
+    replay_zero_rate.input_path = "/data/capture.mcap"
+    replay_zero_rate.rate = 0.0
+    assert protocol_test_control_error(ControlMessage.ReplayAnalysis(replay_zero_rate), 12u64) == .Some(ProtocolError.InvalidReplayRate {
+        rate_bits: std.f64.to_bits(0.0)
+    })
+
+    let batch = BatchPacket.new(BatchKind.ReplayLvdt)
+    batch.generation = 4u64
+    batch.sequence = 13u64
+    batch.channel = 2u8
+    batch.reset = true
+    batch.lvdt_status = ReplayLvdtStatus.Aligned
+    batch.samples = [BatchSample {
+        sensor_time_us: 300u64
+        host_mono_ns: 900u64
+        raw: 12u16
+        voltage_v: 1.25
+    }]
+    let encoded_batch = encode_control_packet(ControlMessage.Batch(batch), 13u64)?
+    let decoded_batch = decode_control_packet(encoded_batch.view_of())?
+    match decoded_batch.message {
+        ControlMessage.Batch(decoded) => {
+            assert decoded.kind is BatchKind.ReplayLvdt
+            assert decoded.generation == 4u64
+            assert decoded.sequence == 13u64
+            assert decoded.channel == 2u8
+            assert decoded.reset
+            assert decoded.lvdt_status is ReplayLvdtStatus.Aligned
+            assert decoded.samples.len() == 1u64
+            let .Some(sample) = decoded.samples.get_view(0) else { assert false; return }
+            assert sample.sensor_time_us == 300u64
+            assert sample.host_mono_ns == 900u64
+            assert sample.raw == 12u16
+            assert sample.voltage_v == 1.25
+        }
+        _ => assert false
+    }
+
+    let devices = DeviceListPacket {
+        devices: [DeviceDescriptor {
+            name: "Prophesee EVK4"
+            serial: "000123"
+            width: 1_280u32
+            height: 720u32
+            error: .None
+        }, DeviceDescriptor {
+            name: "Prophesee EVK4"
+            serial: "000124"
+            width: 0u32
+            height: 0u32
+            error: .Some("disconnected")
+        }]
+    }
+    let encoded_devices = encode_control_packet(ControlMessage.DeviceList(devices), 14u64)?
+    let decoded_devices = decode_control_packet(encoded_devices.view_of())?
+    match decoded_devices.message {
+        ControlMessage.DeviceList(decoded) => {
+            assert decoded.devices.len() == 2u64
+            let .Some(first) = decoded.devices.get_view(0) else { assert false; return }
+            assert first.name == "Prophesee EVK4"
+            assert first.serial == "000123"
+            assert first.width == 1_280u32
+            let .Some(second) = decoded.devices.get_view(1) else { assert false; return }
+            assert second.serial == "000124"
+            match second.error {
+                .Some(message) => assert message == "disconnected",
+                .None => assert false,
+            }
+        }
+        _ => assert false
+    }
+    let attachment = DeviceAttachmentPacket {
+        source: Source.Replay
+        device: DeviceDescriptor {
+            name: "Prophesee EVK4"
+            serial: "000124"
+            width: 1_280u32
+            height: 720u32
+            error: .None
+        }
+        sensor_clock_us: 123_456u64
+    }
+    let encoded_attachment = encode_control_packet(ControlMessage.DeviceAttachment(attachment), 15u64)?
+    let decoded_attachment = decode_control_packet(encoded_attachment.view_of())?
+    match decoded_attachment.message {
+        ControlMessage.DeviceAttachment(decoded) => {
+            assert decoded.source is Source.Replay
+            assert decoded.sensor_clock_us == 123_456u64
+            assert decoded.device.serial == "000124"
+        }
+        _ => assert false
+    }
+}
+
+test "protocol command validation rejects mismatched fields and bad paths" {
+    let empty_path = CommandPacket {
+        kind: CommandKind.StartRecording
+        path: ""
+        accumulation_ms: 50u32
+        recording_context: .None
+        baseline_generation: 0u64
+    }
+    assert protocol_test_control_error(ControlMessage.Command(empty_path), 1u64) == .Some(ProtocolError.InvalidRecordingPath {
+        defect: PathDefect.Empty
+    })
+    let too_long_path = CommandPacket {
+        kind: CommandKind.StartRecording
+        path: protocol_test_long_path()
+        accumulation_ms: 50u32
+        recording_context: .None
+        baseline_generation: 0u64
+    }
+    assert protocol_test_control_error(ControlMessage.Command(too_long_path), 1u64) == .Some(ProtocolError.InvalidRecordingPath {
+        defect: PathDefect.TooLong
+    })
+    let bad_accumulation = CommandPacket {
+        kind: CommandKind.StartRecording
+        path: "/tmp/out.mcap"
+        accumulation_ms: 10_001u32
+        recording_context: .None
+        baseline_generation: 0u64
+    }
+    assert protocol_test_control_error(ControlMessage.Command(bad_accumulation), 1u64) == .Some(ProtocolError.InvalidRecordingAccumulation {
+        accumulation_ms: 10_001u32
+    })
+    let stop_with_path = CommandPacket {
+        kind: CommandKind.StopRecording
+        path: "/tmp/out.mcap"
+        accumulation_ms: 0u32
+        recording_context: .None
+        baseline_generation: 0u64
+    }
+    assert protocol_test_control_error(ControlMessage.Command(stop_with_path), 1u64) == .Some(ProtocolError.InvalidCommandField {
+        kind: CommandKind.StopRecording
+        field: CommandField.Path
+    })
+    let hot_pixel_without_generation = CommandPacket {
+        kind: CommandKind.StartHotPixelBaseline
+        path: ""
+        accumulation_ms: 0u32
+        recording_context: .None
+        baseline_generation: 0u64
+    }
+    assert protocol_test_control_error(ControlMessage.Command(hot_pixel_without_generation), 1u64) == .Some(ProtocolError.InvalidCommandField {
+        kind: CommandKind.StartHotPixelBaseline
+        field: CommandField.BaselineGeneration
+    })
+    let reconnect = CommandPacket {
+        kind: CommandKind.ReconnectPiezo
+        path: ""
+        accumulation_ms: 0u32
+        recording_context: .None
+        baseline_generation: 0u64
+    }
+    let encoded = encode_control_packet(ControlMessage.Command(reconnect), 1u64)?
+    let decoded = decode_control_packet(encoded.view_of())?
+    match decoded.message {
+        ControlMessage.Command(decoded) => assert decoded.kind is CommandKind.ReconnectPiezo,
+        _ => assert false,
+    }
+}
+
+priv fn protocol_test_long_path() -> str {
+    let path = ""
+    let i = 0u64
+    while i < MAX_RECORDING_PATH_BYTES + 1u64 {
+        path.push("a")
+        i += 1u64
+    }
+    path
+}
+
+test "protocol sequence tracker enforces strictly increasing sequences" {
+    let tracker = SequenceTracker.new()
+    assert tracker.accept(1u64)? == 1u64
+    assert tracker.accept(4u64)? == 4u64
+    let zero_error: Option<ProtocolError> = try {
+        let _ = tracker.accept(0u64)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert zero_error == .Some(ProtocolError.InvalidSequence { previous: 4u64, received: 0u64 })
+    let duplicate_error: Option<ProtocolError> = try {
+        let _ = tracker.accept(4u64)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert duplicate_error == .Some(ProtocolError.InvalidSequence { previous: 4u64, received: 4u64 })
+    let skipped_error: Option<ProtocolError> = try {
+        let _ = decode_control_packet_after(b"", 0u64)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert skipped_error == .Some(ProtocolError.TruncatedPrefix)
+}
+
+test "protocol enum parsing covers every typed variant" {
+    for source in [Source.Camera, Source.Synthetic, Source.Replay] {
+        assert Source.parse(source.as_str()) == .Some(source)
+        assert Source.from_wire(source.wire_code()) == .Some(source)
+        assert source.label().len() > 0u64
+    }
+    assert Source.parse("CAMERA") == .None
+    for kind in [
+        CommandKind.StartRecording,
+        CommandKind.StopRecording,
+        CommandKind.PausePreview,
+        CommandKind.ResumePreview,
+        CommandKind.Shutdown,
+        CommandKind.EnableRerun,
+        CommandKind.DisableRerun,
+        CommandKind.StartHotPixelBaseline,
+        CommandKind.StopHotPixelBaseline,
+        CommandKind.ReconnectPiezo,
+    ] {
+        assert CommandKind.from_wire(kind.wire_code()) == .Some(kind)
+        assert kind.label().len() > 0u64
+    }
+    assert CommandKind.from_wire(255u8) == .None
+    for intent in [RecordingIntent.Bench, RecordingIntent.ResearchDeclared] {
+        assert RecordingIntent.parse(intent.as_str()) == .Some(intent)
+        assert RecordingIntent.from_wire(intent.wire_code()) == .Some(intent)
+    }
+    for mode in [
+        LoadingMode.Unknown,
+        LoadingMode.NotApplicable,
+        LoadingMode.NoContact,
+        LoadingMode.Pressure,
+        LoadingMode.Shear,
+        LoadingMode.Combined,
+    ] {
+        assert LoadingMode.parse(mode.as_str()) == .Some(mode)
+        assert LoadingMode.from_wire(mode.wire_code()) == .Some(mode)
+    }
+    for status in [
+        CalibrationStatus.Unknown,
+        CalibrationStatus.NotApplicable,
+        CalibrationStatus.Uncalibrated,
+        CalibrationStatus.OperatorDeclaredCalibrated,
+    ] {
+        assert CalibrationStatus.parse(status.as_str()) == .Some(status)
+        assert CalibrationStatus.from_wire(status.wire_code()) == .Some(status)
+    }
+    for state in [ContextValueState.Unknown, ContextValueState.NotApplicable, ContextValueState.Known] {
+        assert ContextValueState.parse(state.as_str()) == .Some(state)
+    }
+    for unit in [
+        ContextUnit.Unspecified,
+        ContextUnit.MicrometersPerSecond,
+        ContextUnit.MillimetersPerSecond,
+        ContextUnit.NewtonsPerSecond,
+        ContextUnit.Newtons,
+        ContextUnit.Millinewtons,
+        ContextUnit.RawCounts,
+        ContextUnit.Seconds,
+        ContextUnit.Milliseconds,
+        ContextUnit.Microseconds,
+    ] {
+        assert ContextUnit.parse(unit.as_str()) == .Some(unit)
+        assert ContextUnit.from_wire(unit.wire_code()) == .Some(unit)
+    }
+    for operation in [
+        ReplayOperation.Unknown,
+        ReplayOperation.SetPlayback,
+        ReplayOperation.Seek,
+        ReplayOperation.StepBackward,
+        ReplayOperation.StepForward,
+        ReplayOperation.SetInPoint,
+        ReplayOperation.SetOutPoint,
+        ReplayOperation.SetRange,
+        ReplayOperation.SetFilters,
+        ReplayOperation.SetBypass,
+        ReplayOperation.ResetFilters,
+        ReplayOperation.ExportClip,
+        ReplayOperation.SetRate,
+        ReplayOperation.RelocateSource,
+        ReplayOperation.SetPlaybackLoop,
+        ReplayOperation.SelectRange,
+    ] {
+        assert ReplayOperation.parse(operation.as_str()) == .Some(operation)
+        assert ReplayOperation.from_wire(operation.wire_code()) == .Some(operation)
+    }
+    for mode in [ClipExportMode.OriginalEvents, ClipExportMode.FilteredDerived] {
+        assert ClipExportMode.parse(mode.as_str()) == .Some(mode)
+        assert ClipExportMode.from_wire(mode.wire_code()) == .Some(mode)
+    }
+    for mode in [DisplayMode.Manual, DisplayMode.Automatic] {
+        assert DisplayMode.parse(mode.as_str()) == .Some(mode)
+        assert DisplayMode.from_wire(mode.wire_code()) == .Some(mode)
+    }
+    for policy in [VisualizationSamplingPolicy.ReplaceLatest, VisualizationSamplingPolicy.FixedRate] {
+        assert VisualizationSamplingPolicy.parse(policy.as_str()) == .Some(policy)
+        assert VisualizationSamplingPolicy.from_wire(policy.wire_code()) == .Some(policy)
+    }
+    for preset in [DisplayPreset.Balanced, DisplayPreset.Detail, DisplayPreset.Context] {
+        assert DisplayPreset.parse(preset.as_str()) == .Some(preset)
+        assert DisplayPreset.from_wire(preset.wire_code()) == .Some(preset)
+    }
+    for model in [DeviceModel.Unknown, DeviceModel.PropheseeEvk4, DeviceModel.PropheseeEvk3Hd] {
+        assert DeviceModel.parse(model.as_str()) == .Some(model)
+        assert DeviceModel.from_wire(model.wire_code()) == .Some(model)
+    }
+    for status in [
+        ApplyStatus.NotRequested,
+        ApplyStatus.Pending,
+        ApplyStatus.Rejected,
+        ApplyStatus.Submitted,
+        ApplyStatus.DriverCallReturned,
+        ApplyStatus.AppliedUnverified,
+        ApplyStatus.VerifiedReadback,
+        ApplyStatus.Failed,
+    ] {
+        assert ApplyStatus.parse(status.as_str()) == .Some(status)
+        assert ApplyStatus.from_wire(status.wire_code()) == .Some(status)
+    }
+    for mode in [
+        ReadbackMode.Unknown,
+        ReadbackMode.DeviceReadback,
+        ReadbackMode.ApplicationShadow,
+        ReadbackMode.Unavailable,
+    ] {
+        assert ReadbackMode.parse(mode.as_str()) == .Some(mode)
+        assert ReadbackMode.from_wire(mode.wire_code()) == .Some(mode)
+    }
+    for status in [ReplayLvdtStatus.Absent, ReplayLvdtStatus.Unanchored, ReplayLvdtStatus.Aligned] {
+        assert ReplayLvdtStatus.parse(status.as_str()) == .Some(status)
+        assert ReplayLvdtStatus.from_wire(status.wire_code()) == .Some(status)
+    }
+    for kind in [BatchKind.Piezo, BatchKind.Lvdt, BatchKind.ReplayLvdt] {
+        assert BatchKind.parse(kind.as_str()) == .Some(kind)
+        match kind {
+            BatchKind.Piezo => assert kind.payload_type() is PayloadType.PiezoBatch,
+            BatchKind.Lvdt => assert kind.payload_type() is PayloadType.LvdtBatch,
+            BatchKind.ReplayLvdt => assert kind.payload_type() is PayloadType.ReplayLvdtBatch,
+        }
+    }
+    for code in 1u8..=19u8 {
+        let .Some(payload_type) = PayloadType.from_wire(code) else { assert false; return }
+        assert payload_type.wire_code() == code
+        assert payload_type.name().len() > 0u64
+    }
+    assert PayloadType.from_wire(0u8) == .None
+    assert PayloadType.from_wire(20u8) == .None
+    assert TextField.SkinSample.key() == "skin_sample"
+    assert TextField.Notes.key() == "notes"
+    assert QuantityField.ContactTiming.key() == "contact_timing"
+    assert ContextField.Text(TextField.RigIdentity).key() == "rig_identity"
+    assert ContextField.Quantity(QuantityField.DriftRate).key() == "drift_rate"
+}
+
+test "protocol unsupported known payload type is rejected without consuming" {
+    let encoded = encode_envelope(PayloadType.Diagnostics, 1u64, b"")?
+    assert protocol_test_decode_control_error(encoded.view_of()) == .Some(ProtocolError.UnsupportedPayloadType {
+        payload_type: PayloadType.Diagnostics
+    })
+    let truncated_command = encode_envelope(PayloadType.Command, 2u64, b"")?
+    assert protocol_test_decode_control_error(truncated_command.view_of()) == .Some(ProtocolError.TruncatedPayload)
+    let payload = std.bytes.Writer.with_capacity(19u64)
+    payload.push_u8(2u8)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    payload.push_u8(0u8)
+    payload.push_u64_le(0u64)
+    payload.push_u8(0u8)
+    let trailing = encode_envelope(PayloadType.Command, 3u64, payload.view_of())?
+    assert protocol_test_decode_control_error(trailing.view_of()) == .Some(ProtocolError.InvalidTrailingBytes {
+        extra: 1u64
+    })
+}

@@ -1,0 +1,2719 @@
+namespace prophesee_capture
+
+pub const PROTOCOL_VERSION: u16 = 1u16
+pub const ENVELOPE_IDENTIFIER: str = "PCAP"
+pub const ENVELOPE_PREFIX_BYTES: u64 = 4u64
+pub const HEADER_BYTES: u64 = 16u64
+pub const MAX_ENVELOPE_BYTES: u64 = 4_194_304u64
+pub const MAX_ENVELOPE_PACKET_BYTES: u64 = 4_194_308u64
+pub const MIN_ENVELOPE_BYTES: u64 = 16u64
+pub const MIN_ENVELOPE_PACKET_BYTES: u64 = 20u64
+pub const MIN_FLATBUFFER_BYTES: u64 = 8u64
+pub const MAX_SENSOR_EDGE_PX: u32 = 65_536u32
+pub const MAX_SENSOR_PIXELS: u64 = 64_000_000u64
+pub const MAX_PREVIEW_EDGE_PX: u32 = 1_280u32
+pub const MAX_RECORDING_PATH_BYTES: u64 = 4_096u64
+pub const MAX_REPLAY_PATH_BYTES: u64 = 4_096u64
+pub const MAX_RECORDING_ACCUMULATION_MS: u32 = 10_000u32
+pub const MAX_VISUALIZATION_ACCUMULATION_MS: u32 = 10_000u32
+pub const MIN_VISUALIZATION_ACCUMULATION_MS: u32 = 1u32
+pub const MAX_VISUALIZATION_TARGET_FPS: u16 = 240u16
+pub const MIN_VISUALIZATION_TARGET_FPS: u16 = 1u16
+pub const MAX_CONTEXT_TEXT_BYTES: u64 = 512u64
+pub const MAX_DEVICE_LIST_ENTRIES: u64 = 64u64
+pub const MAX_DEVICE_TEXT_BYTES: u64 = 256u64
+pub const MAX_SESSION_TEXT_BYTES: u64 = 1_024u64
+pub const MAX_CONFIGURATION_ERROR_BYTES: u64 = 512u64
+pub const MAX_BATCH_SAMPLES: u64 = 65_536u64
+pub const MAX_REPLAY_RATE: f64 = 100.0
+pub const CONTEXT_SCHEMA_VERSION: u16 = 1u16
+pub const CONFIGURATION_SCHEMA_VERSION: u16 = 1u16
+
+@derive(Copy, Eq, Show)
+pub enum Source { Camera, Synthetic, Replay }
+
+pub fn Source.parse(value: str) -> Option<Source> {
+    match value {
+        "camera" => .Some(Source.Camera),
+        "synthetic" => .Some(Source.Synthetic),
+        "replay" => .Some(Source.Replay),
+        _ => .None,
+    }
+}
+
+pub fn Source.as_str(source: Source) -> str {
+    match source {
+        Source.Camera => "camera",
+        Source.Synthetic => "synthetic",
+        Source.Replay => "replay",
+    }
+}
+
+pub fn Source.label(source: Source) -> str {
+    match source {
+        Source.Camera => "Camera",
+        Source.Synthetic => "Synthetic demo",
+        Source.Replay => "Replay",
+    }
+}
+
+pub fn Source.wire_code(source: Source) -> u8 {
+    match source {
+        Source.Camera => 0u8,
+        Source.Synthetic => 1u8,
+        Source.Replay => 2u8,
+    }
+}
+
+pub fn Source.from_wire(code: u8) -> Option<Source> {
+    match code {
+        0u8 => .Some(Source.Camera),
+        1u8 => .Some(Source.Synthetic),
+        2u8 => .Some(Source.Replay),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PayloadType {
+    DeviceList
+    SessionReady
+    Diagnostics
+    Frame
+    SessionError
+    SessionFinished
+    Command
+    DeviceCapabilities
+    ConfigurationState
+    ReplayAnalysisReady
+    ReplayAnalysisRequest
+    ReplayAnalysisResult
+    ReplayAnalysisProgressEvent
+    ReplayExportCancelRequest
+    CameraReconnectRequest
+    HotPixelBaselineReport
+    PiezoBatch
+    LvdtBatch
+    ReplayLvdtBatch
+}
+
+pub fn PayloadType.name(payload_type: PayloadType) -> str {
+    match payload_type {
+        PayloadType.DeviceList => "DeviceList",
+        PayloadType.SessionReady => "SessionReady",
+        PayloadType.Diagnostics => "Diagnostics",
+        PayloadType.Frame => "Frame",
+        PayloadType.SessionError => "SessionError",
+        PayloadType.SessionFinished => "SessionFinished",
+        PayloadType.Command => "Command",
+        PayloadType.DeviceCapabilities => "DeviceCapabilities",
+        PayloadType.ConfigurationState => "ConfigurationState",
+        PayloadType.ReplayAnalysisReady => "ReplayAnalysisReady",
+        PayloadType.ReplayAnalysisRequest => "ReplayAnalysisRequest",
+        PayloadType.ReplayAnalysisResult => "ReplayAnalysisResult",
+        PayloadType.ReplayAnalysisProgressEvent => "ReplayAnalysisProgressEvent",
+        PayloadType.ReplayExportCancelRequest => "ReplayExportCancelRequest",
+        PayloadType.CameraReconnectRequest => "CameraReconnectRequest",
+        PayloadType.HotPixelBaselineReport => "HotPixelBaselineReport",
+        PayloadType.PiezoBatch => "PiezoBatch",
+        PayloadType.LvdtBatch => "LvdtBatch",
+        PayloadType.ReplayLvdtBatch => "ReplayLvdtBatch",
+    }
+}
+
+pub fn PayloadType.wire_code(payload_type: PayloadType) -> u8 {
+    match payload_type {
+        PayloadType.DeviceList => 1u8,
+        PayloadType.SessionReady => 2u8,
+        PayloadType.Diagnostics => 3u8,
+        PayloadType.Frame => 4u8,
+        PayloadType.SessionError => 5u8,
+        PayloadType.SessionFinished => 6u8,
+        PayloadType.Command => 7u8,
+        PayloadType.DeviceCapabilities => 8u8,
+        PayloadType.ConfigurationState => 9u8,
+        PayloadType.ReplayAnalysisReady => 10u8,
+        PayloadType.ReplayAnalysisRequest => 11u8,
+        PayloadType.ReplayAnalysisResult => 12u8,
+        PayloadType.ReplayAnalysisProgressEvent => 13u8,
+        PayloadType.ReplayExportCancelRequest => 14u8,
+        PayloadType.CameraReconnectRequest => 15u8,
+        PayloadType.HotPixelBaselineReport => 16u8,
+        PayloadType.PiezoBatch => 17u8,
+        PayloadType.LvdtBatch => 18u8,
+        PayloadType.ReplayLvdtBatch => 19u8,
+    }
+}
+
+pub fn PayloadType.from_wire(code: u8) -> Option<PayloadType> {
+    match code {
+        1u8 => .Some(PayloadType.DeviceList),
+        2u8 => .Some(PayloadType.SessionReady),
+        3u8 => .Some(PayloadType.Diagnostics),
+        4u8 => .Some(PayloadType.Frame),
+        5u8 => .Some(PayloadType.SessionError),
+        6u8 => .Some(PayloadType.SessionFinished),
+        7u8 => .Some(PayloadType.Command),
+        8u8 => .Some(PayloadType.DeviceCapabilities),
+        9u8 => .Some(PayloadType.ConfigurationState),
+        10u8 => .Some(PayloadType.ReplayAnalysisReady),
+        11u8 => .Some(PayloadType.ReplayAnalysisRequest),
+        12u8 => .Some(PayloadType.ReplayAnalysisResult),
+        13u8 => .Some(PayloadType.ReplayAnalysisProgressEvent),
+        14u8 => .Some(PayloadType.ReplayExportCancelRequest),
+        15u8 => .Some(PayloadType.CameraReconnectRequest),
+        16u8 => .Some(PayloadType.HotPixelBaselineReport),
+        17u8 => .Some(PayloadType.PiezoBatch),
+        18u8 => .Some(PayloadType.LvdtBatch),
+        19u8 => .Some(PayloadType.ReplayLvdtBatch),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandKind {
+    StartRecording
+    StopRecording
+    PausePreview
+    ResumePreview
+    Shutdown
+    EnableRerun
+    DisableRerun
+    StartHotPixelBaseline
+    StopHotPixelBaseline
+    ReconnectPiezo
+}
+
+pub fn CommandKind.label(kind: CommandKind) -> str {
+    match kind {
+        CommandKind.StartRecording => "Start recording",
+        CommandKind.StopRecording => "Stop recording",
+        CommandKind.PausePreview => "Pause preview",
+        CommandKind.ResumePreview => "Resume preview",
+        CommandKind.Shutdown => "Shutdown",
+        CommandKind.EnableRerun => "Open in Rerun",
+        CommandKind.DisableRerun => "Disconnect Rerun",
+        CommandKind.StartHotPixelBaseline => "Measure hot pixels",
+        CommandKind.StopHotPixelBaseline => "Finish hot-pixel measurement",
+        CommandKind.ReconnectPiezo => "Reconnect piezo",
+    }
+}
+
+pub fn CommandKind.wire_code(kind: CommandKind) -> u8 {
+    match kind {
+        CommandKind.StartRecording => 0u8,
+        CommandKind.StopRecording => 1u8,
+        CommandKind.PausePreview => 2u8,
+        CommandKind.ResumePreview => 3u8,
+        CommandKind.Shutdown => 4u8,
+        CommandKind.EnableRerun => 5u8,
+        CommandKind.DisableRerun => 6u8,
+        CommandKind.StartHotPixelBaseline => 7u8,
+        CommandKind.StopHotPixelBaseline => 8u8,
+        CommandKind.ReconnectPiezo => 9u8,
+    }
+}
+
+pub fn CommandKind.from_wire(code: u8) -> Option<CommandKind> {
+    match code {
+        0u8 => .Some(CommandKind.StartRecording),
+        1u8 => .Some(CommandKind.StopRecording),
+        2u8 => .Some(CommandKind.PausePreview),
+        3u8 => .Some(CommandKind.ResumePreview),
+        4u8 => .Some(CommandKind.Shutdown),
+        5u8 => .Some(CommandKind.EnableRerun),
+        6u8 => .Some(CommandKind.DisableRerun),
+        7u8 => .Some(CommandKind.StartHotPixelBaseline),
+        8u8 => .Some(CommandKind.StopHotPixelBaseline),
+        9u8 => .Some(CommandKind.ReconnectPiezo),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordingIntent { Bench, ResearchDeclared }
+
+pub fn RecordingIntent.as_str(intent: RecordingIntent) -> str {
+    match intent {
+        RecordingIntent.Bench => "bench",
+        RecordingIntent.ResearchDeclared => "research_declared",
+    }
+}
+
+pub fn RecordingIntent.parse(value: str) -> Option<RecordingIntent> {
+    match value {
+        "bench" => .Some(RecordingIntent.Bench),
+        "research_declared" => .Some(RecordingIntent.ResearchDeclared),
+        _ => .None,
+    }
+}
+
+pub fn RecordingIntent.wire_code(intent: RecordingIntent) -> u8 {
+    match intent {
+        RecordingIntent.Bench => 0u8,
+        RecordingIntent.ResearchDeclared => 1u8,
+    }
+}
+
+pub fn RecordingIntent.from_wire(code: u8) -> Option<RecordingIntent> {
+    match code {
+        0u8 => .Some(RecordingIntent.Bench),
+        1u8 => .Some(RecordingIntent.ResearchDeclared),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoadingMode { Unknown, NotApplicable, NoContact, Pressure, Shear, Combined }
+
+pub fn LoadingMode.as_str(mode: LoadingMode) -> str {
+    match mode {
+        LoadingMode.Unknown => "unknown",
+        LoadingMode.NotApplicable => "not_applicable",
+        LoadingMode.NoContact => "no_contact",
+        LoadingMode.Pressure => "pressure",
+        LoadingMode.Shear => "shear",
+        LoadingMode.Combined => "combined",
+    }
+}
+
+pub fn LoadingMode.parse(value: str) -> Option<LoadingMode> {
+    match value {
+        "unknown" => .Some(LoadingMode.Unknown),
+        "not_applicable" => .Some(LoadingMode.NotApplicable),
+        "no_contact" => .Some(LoadingMode.NoContact),
+        "pressure" => .Some(LoadingMode.Pressure),
+        "shear" => .Some(LoadingMode.Shear),
+        "combined" => .Some(LoadingMode.Combined),
+        _ => .None,
+    }
+}
+
+pub fn LoadingMode.wire_code(mode: LoadingMode) -> u8 {
+    match mode {
+        LoadingMode.Unknown => 0u8,
+        LoadingMode.NotApplicable => 1u8,
+        LoadingMode.NoContact => 2u8,
+        LoadingMode.Pressure => 3u8,
+        LoadingMode.Shear => 4u8,
+        LoadingMode.Combined => 5u8,
+    }
+}
+
+pub fn LoadingMode.from_wire(code: u8) -> Option<LoadingMode> {
+    match code {
+        0u8 => .Some(LoadingMode.Unknown),
+        1u8 => .Some(LoadingMode.NotApplicable),
+        2u8 => .Some(LoadingMode.NoContact),
+        3u8 => .Some(LoadingMode.Pressure),
+        4u8 => .Some(LoadingMode.Shear),
+        5u8 => .Some(LoadingMode.Combined),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CalibrationStatus { Unknown, NotApplicable, Uncalibrated, OperatorDeclaredCalibrated }
+
+pub fn CalibrationStatus.as_str(status: CalibrationStatus) -> str {
+    match status {
+        CalibrationStatus.Unknown => "unknown",
+        CalibrationStatus.NotApplicable => "not_applicable",
+        CalibrationStatus.Uncalibrated => "uncalibrated",
+        CalibrationStatus.OperatorDeclaredCalibrated => "operator_declared_calibrated",
+    }
+}
+
+pub fn CalibrationStatus.parse(value: str) -> Option<CalibrationStatus> {
+    match value {
+        "unknown" => .Some(CalibrationStatus.Unknown),
+        "not_applicable" => .Some(CalibrationStatus.NotApplicable),
+        "uncalibrated" => .Some(CalibrationStatus.Uncalibrated),
+        "operator_declared_calibrated" => .Some(CalibrationStatus.OperatorDeclaredCalibrated),
+        _ => .None,
+    }
+}
+
+pub fn CalibrationStatus.wire_code(status: CalibrationStatus) -> u8 {
+    match status {
+        CalibrationStatus.Unknown => 0u8,
+        CalibrationStatus.NotApplicable => 1u8,
+        CalibrationStatus.Uncalibrated => 2u8,
+        CalibrationStatus.OperatorDeclaredCalibrated => 3u8,
+    }
+}
+
+pub fn CalibrationStatus.from_wire(code: u8) -> Option<CalibrationStatus> {
+    match code {
+        0u8 => .Some(CalibrationStatus.Unknown),
+        1u8 => .Some(CalibrationStatus.NotApplicable),
+        2u8 => .Some(CalibrationStatus.Uncalibrated),
+        3u8 => .Some(CalibrationStatus.OperatorDeclaredCalibrated),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextValueState { Unknown, NotApplicable, Known }
+
+pub fn ContextValueState.as_str(state: ContextValueState) -> str {
+    match state {
+        ContextValueState.Unknown => "unknown",
+        ContextValueState.NotApplicable => "not_applicable",
+        ContextValueState.Known => "known",
+    }
+}
+
+pub fn ContextValueState.parse(value: str) -> Option<ContextValueState> {
+    match value {
+        "unknown" => .Some(ContextValueState.Unknown),
+        "not_applicable" => .Some(ContextValueState.NotApplicable),
+        "known" => .Some(ContextValueState.Known),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextUnit {
+    Unspecified
+    MicrometersPerSecond
+    MillimetersPerSecond
+    NewtonsPerSecond
+    Newtons
+    Millinewtons
+    RawCounts
+    Seconds
+    Milliseconds
+    Microseconds
+}
+
+pub fn ContextUnit.as_str(unit: ContextUnit) -> str {
+    match unit {
+        ContextUnit.Unspecified => "unspecified",
+        ContextUnit.MicrometersPerSecond => "um/s",
+        ContextUnit.MillimetersPerSecond => "mm/s",
+        ContextUnit.NewtonsPerSecond => "N/s",
+        ContextUnit.Newtons => "N",
+        ContextUnit.Millinewtons => "mN",
+        ContextUnit.RawCounts => "raw_counts",
+        ContextUnit.Seconds => "s",
+        ContextUnit.Milliseconds => "ms",
+        ContextUnit.Microseconds => "us",
+    }
+}
+
+pub fn ContextUnit.parse(value: str) -> Option<ContextUnit> {
+    match value {
+        "unspecified" => .Some(ContextUnit.Unspecified),
+        "um/s" => .Some(ContextUnit.MicrometersPerSecond),
+        "mm/s" => .Some(ContextUnit.MillimetersPerSecond),
+        "N/s" => .Some(ContextUnit.NewtonsPerSecond),
+        "N" => .Some(ContextUnit.Newtons),
+        "mN" => .Some(ContextUnit.Millinewtons),
+        "raw_counts" => .Some(ContextUnit.RawCounts),
+        "s" => .Some(ContextUnit.Seconds),
+        "ms" => .Some(ContextUnit.Milliseconds),
+        "us" => .Some(ContextUnit.Microseconds),
+        _ => .None,
+    }
+}
+
+pub fn ContextUnit.wire_code(unit: ContextUnit) -> u8 {
+    match unit {
+        ContextUnit.Unspecified => 0u8,
+        ContextUnit.MicrometersPerSecond => 1u8,
+        ContextUnit.MillimetersPerSecond => 2u8,
+        ContextUnit.NewtonsPerSecond => 3u8,
+        ContextUnit.Newtons => 4u8,
+        ContextUnit.Millinewtons => 5u8,
+        ContextUnit.RawCounts => 6u8,
+        ContextUnit.Seconds => 7u8,
+        ContextUnit.Milliseconds => 8u8,
+        ContextUnit.Microseconds => 9u8,
+    }
+}
+
+pub fn ContextUnit.from_wire(code: u8) -> Option<ContextUnit> {
+    match code {
+        0u8 => .Some(ContextUnit.Unspecified),
+        1u8 => .Some(ContextUnit.MicrometersPerSecond),
+        2u8 => .Some(ContextUnit.MillimetersPerSecond),
+        3u8 => .Some(ContextUnit.NewtonsPerSecond),
+        4u8 => .Some(ContextUnit.Newtons),
+        5u8 => .Some(ContextUnit.Millinewtons),
+        6u8 => .Some(ContextUnit.RawCounts),
+        7u8 => .Some(ContextUnit.Seconds),
+        8u8 => .Some(ContextUnit.Milliseconds),
+        9u8 => .Some(ContextUnit.Microseconds),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextField {
+    SkinSample
+    CalibrationReference
+    ReferenceChannel
+    RigIdentity
+    ProfileIdentity
+    ProfileSha256
+    Notes
+}
+
+pub fn TextField.key(field: TextField) -> str {
+    match field {
+        TextField.SkinSample => "skin_sample",
+        TextField.CalibrationReference => "calibration_reference",
+        TextField.ReferenceChannel => "reference_channel",
+        TextField.RigIdentity => "rig_identity",
+        TextField.ProfileIdentity => "profile_identity",
+        TextField.ProfileSha256 => "profile_sha256",
+        TextField.Notes => "notes",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuantityField { DriftRate, ContactForce, ContactTiming }
+
+pub fn QuantityField.key(field: QuantityField) -> str {
+    match field {
+        QuantityField.DriftRate => "drift_rate",
+        QuantityField.ContactForce => "contact_force",
+        QuantityField.ContactTiming => "contact_timing",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContextField {
+    Text(TextField)
+    Quantity(QuantityField)
+}
+
+pub fn ContextField.key(field: ContextField) -> str {
+    match field {
+        ContextField.Text(text_field) => text_field.key(),
+        ContextField.Quantity(quantity_field) => quantity_field.key(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayOperation {
+    Unknown
+    SetPlayback
+    Seek
+    StepBackward
+    StepForward
+    SetInPoint
+    SetOutPoint
+    SetRange
+    SetFilters
+    SetBypass
+    ResetFilters
+    ExportClip
+    SetRate
+    RelocateSource
+    SetPlaybackLoop
+    SelectRange
+}
+
+pub fn ReplayOperation.as_str(operation: ReplayOperation) -> str {
+    match operation {
+        ReplayOperation.Unknown => "unknown",
+        ReplayOperation.SetPlayback => "set_playback",
+        ReplayOperation.Seek => "seek",
+        ReplayOperation.StepBackward => "step_backward",
+        ReplayOperation.StepForward => "step_forward",
+        ReplayOperation.SetInPoint => "set_in_point",
+        ReplayOperation.SetOutPoint => "set_out_point",
+        ReplayOperation.SetRange => "set_range",
+        ReplayOperation.SetFilters => "set_filters",
+        ReplayOperation.SetBypass => "set_bypass",
+        ReplayOperation.ResetFilters => "reset_filters",
+        ReplayOperation.ExportClip => "export_clip",
+        ReplayOperation.SetRate => "set_rate",
+        ReplayOperation.RelocateSource => "relocate_source",
+        ReplayOperation.SetPlaybackLoop => "set_playback_loop",
+        ReplayOperation.SelectRange => "select_range",
+    }
+}
+
+pub fn ReplayOperation.parse(value: str) -> Option<ReplayOperation> {
+    match value {
+        "unknown" => .Some(ReplayOperation.Unknown),
+        "set_playback" => .Some(ReplayOperation.SetPlayback),
+        "seek" => .Some(ReplayOperation.Seek),
+        "step_backward" => .Some(ReplayOperation.StepBackward),
+        "step_forward" => .Some(ReplayOperation.StepForward),
+        "set_in_point" => .Some(ReplayOperation.SetInPoint),
+        "set_out_point" => .Some(ReplayOperation.SetOutPoint),
+        "set_range" => .Some(ReplayOperation.SetRange),
+        "set_filters" => .Some(ReplayOperation.SetFilters),
+        "set_bypass" => .Some(ReplayOperation.SetBypass),
+        "reset_filters" => .Some(ReplayOperation.ResetFilters),
+        "export_clip" => .Some(ReplayOperation.ExportClip),
+        "set_rate" => .Some(ReplayOperation.SetRate),
+        "relocate_source" => .Some(ReplayOperation.RelocateSource),
+        "set_playback_loop" => .Some(ReplayOperation.SetPlaybackLoop),
+        "select_range" => .Some(ReplayOperation.SelectRange),
+        _ => .None,
+    }
+}
+
+pub fn ReplayOperation.wire_code(operation: ReplayOperation) -> u8 {
+    match operation {
+        ReplayOperation.Unknown => 0u8,
+        ReplayOperation.SetPlayback => 1u8,
+        ReplayOperation.Seek => 2u8,
+        ReplayOperation.StepBackward => 3u8,
+        ReplayOperation.StepForward => 4u8,
+        ReplayOperation.SetInPoint => 5u8,
+        ReplayOperation.SetOutPoint => 6u8,
+        ReplayOperation.SetRange => 7u8,
+        ReplayOperation.SetFilters => 8u8,
+        ReplayOperation.SetBypass => 9u8,
+        ReplayOperation.ResetFilters => 10u8,
+        ReplayOperation.ExportClip => 11u8,
+        ReplayOperation.SetRate => 12u8,
+        ReplayOperation.RelocateSource => 13u8,
+        ReplayOperation.SetPlaybackLoop => 14u8,
+        ReplayOperation.SelectRange => 15u8,
+    }
+}
+
+pub fn ReplayOperation.from_wire(code: u8) -> Option<ReplayOperation> {
+    match code {
+        0u8 => .Some(ReplayOperation.Unknown),
+        1u8 => .Some(ReplayOperation.SetPlayback),
+        2u8 => .Some(ReplayOperation.Seek),
+        3u8 => .Some(ReplayOperation.StepBackward),
+        4u8 => .Some(ReplayOperation.StepForward),
+        5u8 => .Some(ReplayOperation.SetInPoint),
+        6u8 => .Some(ReplayOperation.SetOutPoint),
+        7u8 => .Some(ReplayOperation.SetRange),
+        8u8 => .Some(ReplayOperation.SetFilters),
+        9u8 => .Some(ReplayOperation.SetBypass),
+        10u8 => .Some(ReplayOperation.ResetFilters),
+        11u8 => .Some(ReplayOperation.ExportClip),
+        12u8 => .Some(ReplayOperation.SetRate),
+        13u8 => .Some(ReplayOperation.RelocateSource),
+        14u8 => .Some(ReplayOperation.SetPlaybackLoop),
+        15u8 => .Some(ReplayOperation.SelectRange),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClipExportMode { OriginalEvents, FilteredDerived }
+
+pub fn ClipExportMode.as_str(mode: ClipExportMode) -> str {
+    match mode {
+        ClipExportMode.OriginalEvents => "original_events",
+        ClipExportMode.FilteredDerived => "filtered_derived",
+    }
+}
+
+pub fn ClipExportMode.parse(value: str) -> Option<ClipExportMode> {
+    match value {
+        "original_events" => .Some(ClipExportMode.OriginalEvents),
+        "filtered_derived" => .Some(ClipExportMode.FilteredDerived),
+        _ => .None,
+    }
+}
+
+pub fn ClipExportMode.wire_code(mode: ClipExportMode) -> u8 {
+    match mode {
+        ClipExportMode.OriginalEvents => 0u8,
+        ClipExportMode.FilteredDerived => 1u8,
+    }
+}
+
+pub fn ClipExportMode.from_wire(code: u8) -> Option<ClipExportMode> {
+    match code {
+        0u8 => .Some(ClipExportMode.OriginalEvents),
+        1u8 => .Some(ClipExportMode.FilteredDerived),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisplayMode { Manual, Automatic }
+
+pub fn DisplayMode.as_str(mode: DisplayMode) -> str {
+    match mode {
+        DisplayMode.Manual => "manual",
+        DisplayMode.Automatic => "automatic",
+    }
+}
+
+pub fn DisplayMode.parse(value: str) -> Option<DisplayMode> {
+    match value {
+        "manual" => .Some(DisplayMode.Manual),
+        "automatic" => .Some(DisplayMode.Automatic),
+        _ => .None,
+    }
+}
+
+pub fn DisplayMode.wire_code(mode: DisplayMode) -> u8 {
+    match mode {
+        DisplayMode.Manual => 0u8,
+        DisplayMode.Automatic => 1u8,
+    }
+}
+
+pub fn DisplayMode.from_wire(code: u8) -> Option<DisplayMode> {
+    match code {
+        0u8 => .Some(DisplayMode.Manual),
+        1u8 => .Some(DisplayMode.Automatic),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VisualizationSamplingPolicy { ReplaceLatest, FixedRate }
+
+pub fn VisualizationSamplingPolicy.as_str(policy: VisualizationSamplingPolicy) -> str {
+    match policy {
+        VisualizationSamplingPolicy.ReplaceLatest => "replace_latest",
+        VisualizationSamplingPolicy.FixedRate => "fixed_rate",
+    }
+}
+
+pub fn VisualizationSamplingPolicy.parse(value: str) -> Option<VisualizationSamplingPolicy> {
+    match value {
+        "replace_latest" => .Some(VisualizationSamplingPolicy.ReplaceLatest),
+        "fixed_rate" => .Some(VisualizationSamplingPolicy.FixedRate),
+        _ => .None,
+    }
+}
+
+pub fn VisualizationSamplingPolicy.wire_code(policy: VisualizationSamplingPolicy) -> u8 {
+    match policy {
+        VisualizationSamplingPolicy.ReplaceLatest => 0u8,
+        VisualizationSamplingPolicy.FixedRate => 1u8,
+    }
+}
+
+pub fn VisualizationSamplingPolicy.from_wire(code: u8) -> Option<VisualizationSamplingPolicy> {
+    match code {
+        0u8 => .Some(VisualizationSamplingPolicy.ReplaceLatest),
+        1u8 => .Some(VisualizationSamplingPolicy.FixedRate),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisplayPreset { Balanced, Detail, Context }
+
+pub fn DisplayPreset.as_str(preset: DisplayPreset) -> str {
+    match preset {
+        DisplayPreset.Balanced => "balanced",
+        DisplayPreset.Detail => "detail",
+        DisplayPreset.Context => "context",
+    }
+}
+
+pub fn DisplayPreset.parse(value: str) -> Option<DisplayPreset> {
+    match value {
+        "balanced" => .Some(DisplayPreset.Balanced),
+        "detail" => .Some(DisplayPreset.Detail),
+        "context" => .Some(DisplayPreset.Context),
+        _ => .None,
+    }
+}
+
+pub fn DisplayPreset.wire_code(preset: DisplayPreset) -> u8 {
+    match preset {
+        DisplayPreset.Balanced => 0u8,
+        DisplayPreset.Detail => 1u8,
+        DisplayPreset.Context => 2u8,
+    }
+}
+
+pub fn DisplayPreset.from_wire(code: u8) -> Option<DisplayPreset> {
+    match code {
+        0u8 => .Some(DisplayPreset.Balanced),
+        1u8 => .Some(DisplayPreset.Detail),
+        2u8 => .Some(DisplayPreset.Context),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeviceModel { Unknown, PropheseeEvk4, PropheseeEvk3Hd }
+
+pub fn DeviceModel.as_str(model: DeviceModel) -> str {
+    match model {
+        DeviceModel.Unknown => "unknown",
+        DeviceModel.PropheseeEvk4 => "prophesee_evk4",
+        DeviceModel.PropheseeEvk3Hd => "prophesee_evk3_hd",
+    }
+}
+
+pub fn DeviceModel.parse(value: str) -> Option<DeviceModel> {
+    match value {
+        "unknown" => .Some(DeviceModel.Unknown),
+        "prophesee_evk4" => .Some(DeviceModel.PropheseeEvk4),
+        "prophesee_evk3_hd" => .Some(DeviceModel.PropheseeEvk3Hd),
+        _ => .None,
+    }
+}
+
+pub fn DeviceModel.wire_code(model: DeviceModel) -> u8 {
+    match model {
+        DeviceModel.Unknown => 0u8,
+        DeviceModel.PropheseeEvk4 => 1u8,
+        DeviceModel.PropheseeEvk3Hd => 2u8,
+    }
+}
+
+pub fn DeviceModel.from_wire(code: u8) -> Option<DeviceModel> {
+    match code {
+        0u8 => .Some(DeviceModel.Unknown),
+        1u8 => .Some(DeviceModel.PropheseeEvk4),
+        2u8 => .Some(DeviceModel.PropheseeEvk3Hd),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApplyStatus {
+    NotRequested
+    Pending
+    Rejected
+    Submitted
+    DriverCallReturned
+    AppliedUnverified
+    VerifiedReadback
+    Failed
+}
+
+pub fn ApplyStatus.as_str(status: ApplyStatus) -> str {
+    match status {
+        ApplyStatus.NotRequested => "not_requested",
+        ApplyStatus.Pending => "pending",
+        ApplyStatus.Rejected => "rejected",
+        ApplyStatus.Submitted => "submitted",
+        ApplyStatus.DriverCallReturned => "driver_call_returned",
+        ApplyStatus.AppliedUnverified => "applied_unverified",
+        ApplyStatus.VerifiedReadback => "verified_readback",
+        ApplyStatus.Failed => "failed",
+    }
+}
+
+pub fn ApplyStatus.parse(value: str) -> Option<ApplyStatus> {
+    match value {
+        "not_requested" => .Some(ApplyStatus.NotRequested),
+        "pending" => .Some(ApplyStatus.Pending),
+        "rejected" => .Some(ApplyStatus.Rejected),
+        "submitted" => .Some(ApplyStatus.Submitted),
+        "driver_call_returned" => .Some(ApplyStatus.DriverCallReturned),
+        "applied_unverified" => .Some(ApplyStatus.AppliedUnverified),
+        "verified_readback" => .Some(ApplyStatus.VerifiedReadback),
+        "failed" => .Some(ApplyStatus.Failed),
+        _ => .None,
+    }
+}
+
+pub fn ApplyStatus.wire_code(status: ApplyStatus) -> u8 {
+    match status {
+        ApplyStatus.NotRequested => 0u8,
+        ApplyStatus.Pending => 1u8,
+        ApplyStatus.Rejected => 2u8,
+        ApplyStatus.Submitted => 3u8,
+        ApplyStatus.DriverCallReturned => 4u8,
+        ApplyStatus.AppliedUnverified => 5u8,
+        ApplyStatus.VerifiedReadback => 6u8,
+        ApplyStatus.Failed => 7u8,
+    }
+}
+
+pub fn ApplyStatus.from_wire(code: u8) -> Option<ApplyStatus> {
+    match code {
+        0u8 => .Some(ApplyStatus.NotRequested),
+        1u8 => .Some(ApplyStatus.Pending),
+        2u8 => .Some(ApplyStatus.Rejected),
+        3u8 => .Some(ApplyStatus.Submitted),
+        4u8 => .Some(ApplyStatus.DriverCallReturned),
+        5u8 => .Some(ApplyStatus.AppliedUnverified),
+        6u8 => .Some(ApplyStatus.VerifiedReadback),
+        7u8 => .Some(ApplyStatus.Failed),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReadbackMode { Unknown, DeviceReadback, ApplicationShadow, Unavailable }
+
+pub fn ReadbackMode.as_str(mode: ReadbackMode) -> str {
+    match mode {
+        ReadbackMode.Unknown => "unknown",
+        ReadbackMode.DeviceReadback => "device_readback",
+        ReadbackMode.ApplicationShadow => "application_shadow",
+        ReadbackMode.Unavailable => "unavailable",
+    }
+}
+
+pub fn ReadbackMode.parse(value: str) -> Option<ReadbackMode> {
+    match value {
+        "unknown" => .Some(ReadbackMode.Unknown),
+        "device_readback" => .Some(ReadbackMode.DeviceReadback),
+        "application_shadow" => .Some(ReadbackMode.ApplicationShadow),
+        "unavailable" => .Some(ReadbackMode.Unavailable),
+        _ => .None,
+    }
+}
+
+pub fn ReadbackMode.wire_code(mode: ReadbackMode) -> u8 {
+    match mode {
+        ReadbackMode.Unknown => 0u8,
+        ReadbackMode.DeviceReadback => 1u8,
+        ReadbackMode.ApplicationShadow => 2u8,
+        ReadbackMode.Unavailable => 3u8,
+    }
+}
+
+pub fn ReadbackMode.from_wire(code: u8) -> Option<ReadbackMode> {
+    match code {
+        0u8 => .Some(ReadbackMode.Unknown),
+        1u8 => .Some(ReadbackMode.DeviceReadback),
+        2u8 => .Some(ReadbackMode.ApplicationShadow),
+        3u8 => .Some(ReadbackMode.Unavailable),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayLvdtStatus { Absent, Unanchored, Aligned }
+
+pub fn ReplayLvdtStatus.as_str(status: ReplayLvdtStatus) -> str {
+    match status {
+        ReplayLvdtStatus.Absent => "absent",
+        ReplayLvdtStatus.Unanchored => "unanchored",
+        ReplayLvdtStatus.Aligned => "aligned",
+    }
+}
+
+pub fn ReplayLvdtStatus.parse(value: str) -> Option<ReplayLvdtStatus> {
+    match value {
+        "absent" => .Some(ReplayLvdtStatus.Absent),
+        "unanchored" => .Some(ReplayLvdtStatus.Unanchored),
+        "aligned" => .Some(ReplayLvdtStatus.Aligned),
+        _ => .None,
+    }
+}
+
+pub fn ReplayLvdtStatus.wire_code(status: ReplayLvdtStatus) -> u8 {
+    match status {
+        ReplayLvdtStatus.Absent => 0u8,
+        ReplayLvdtStatus.Unanchored => 1u8,
+        ReplayLvdtStatus.Aligned => 2u8,
+    }
+}
+
+pub fn ReplayLvdtStatus.from_wire(code: u8) -> Option<ReplayLvdtStatus> {
+    match code {
+        0u8 => .Some(ReplayLvdtStatus.Absent),
+        1u8 => .Some(ReplayLvdtStatus.Unanchored),
+        2u8 => .Some(ReplayLvdtStatus.Aligned),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BatchKind { Piezo, Lvdt, ReplayLvdt }
+
+pub fn BatchKind.as_str(kind: BatchKind) -> str {
+    match kind {
+        BatchKind.Piezo => "piezo",
+        BatchKind.Lvdt => "lvdt",
+        BatchKind.ReplayLvdt => "replay_lvdt",
+    }
+}
+
+pub fn BatchKind.parse(value: str) -> Option<BatchKind> {
+    match value {
+        "piezo" => .Some(BatchKind.Piezo),
+        "lvdt" => .Some(BatchKind.Lvdt),
+        "replay_lvdt" => .Some(BatchKind.ReplayLvdt),
+        _ => .None,
+    }
+}
+
+pub fn BatchKind.payload_type(kind: BatchKind) -> PayloadType {
+    match kind {
+        BatchKind.Piezo => PayloadType.PiezoBatch,
+        BatchKind.Lvdt => PayloadType.LvdtBatch,
+        BatchKind.ReplayLvdt => PayloadType.ReplayLvdtBatch,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextDefect { Empty, ControlCharacter, InvalidSha256 }
+
+@derive(Copy, Eq, Show)
+pub enum QuantityDefect { NonFiniteOrTooLarge, IncompatibleUnit(ContextUnit), NegativeContactTiming }
+
+@derive(Copy, Eq, Show)
+pub enum PathDefect { Empty, TooLong, ControlCharacter }
+
+@derive(Copy, Eq, Show)
+pub enum CommandField { Path, AccumulationMs, RecordingContext, BaselineGeneration }
+
+@derive(Copy, Eq, Show)
+pub enum OptionalField { DeviceError, CommandRecordingContext, SessionFinishedError }
+
+@derive(Copy, Eq, Show)
+pub enum DeviceField { Name, Serial, Error, Dimensions }
+
+@derive(Copy, Eq, Show)
+pub enum VisualizationField { TargetFps, AccumulationMs }
+
+@derive(Copy, Eq, Show)
+pub enum ConfigurationField { Error, Visualization }
+
+@derive(Copy, Eq, Show)
+pub enum ReplayField { Generation, RequestId, InputPath, OutputPath, Range, Request }
+
+@derive(Copy, Eq, Show)
+pub enum BatchField { SampleCount, Channel, SampleVoltage }
+
+@derive(Copy, Eq, Show)
+pub enum SessionField { Category, Message, ElapsedSeconds, Error }
+
+@derive(Eq, Show)
+pub enum ProtocolError {
+    TruncatedPrefix
+    InvalidLength { length: u64 }
+    TooLarge { bytes: u64, limit: u64 }
+    LengthMismatch { declared: u64, actual: u64 }
+    InvalidIdentifier
+    UnsupportedVersion { version: u16 }
+    UnsupportedPayload { raw: u8 }
+    UnsupportedPayloadType { payload_type: PayloadType }
+    UnsupportedFlags { flags: u8 }
+    TruncatedPayload
+    InvalidTrailingBytes { extra: u64 }
+    InvalidTextEncoding
+    TextTooLong { length: u64, limit: u64 }
+    InvalidFlatbuffer
+    InvalidRootOffset
+    InvalidVtable
+    InvalidTable
+    InvalidField
+    UnknownUnion
+    InvalidSequence { previous: u64, received: u64 }
+    SequenceMismatch { envelope: u64, payload: u64 }
+    InvalidEnumDiscriminant { enum_name: str, value: u8 }
+    InvalidBoolean { value: u8 }
+    InvalidOptionalFlag { field: OptionalField, value: u8 }
+    UnsupportedContextSchema { version: u16 }
+    InvalidContextText { field: TextField, defect: TextDefect }
+    InvalidContextTextLength { field: TextField, bytes: u64, limit: u64 }
+    InvalidContextUnit { field: QuantityField, unit: u8 }
+    InvalidQuantity { field: QuantityField, defect: QuantityDefect }
+    InvalidQuantityState { field: QuantityField, state: u8 }
+    MissingCalibrationReference
+    InvalidCommandField { kind: CommandKind, field: CommandField }
+    InvalidRecordingPath { defect: PathDefect }
+    InvalidRecordingAccumulation { accumulation_ms: u32 }
+    InvalidDevice { field: DeviceField, bytes: u64 }
+    TooManyDevices { count: u64, limit: u64 }
+    InvalidSensorGeometry { width: u32, height: u32 }
+    InvalidFrameGeometry { width: u32, height: u32, sensor_width: u32, sensor_height: u32 }
+    FrameExceedsSensor { width: u32, height: u32, sensor_width: u32, sensor_height: u32 }
+    InvalidPixelLength { expected: u64, actual: u64 }
+    InvalidFramePixel { value: u8 }
+    InvalidVisualization { field: VisualizationField }
+    UnsupportedConfigurationSchema { version: u16 }
+    InvalidConfiguration { field: ConfigurationField }
+    InvalidReplay { field: ReplayField }
+    InvalidReplayRate { rate_bits: u64 }
+    TooManyBatchSamples { count: u64, limit: u64 }
+    InvalidBatch { field: BatchField }
+    InvalidBatchStatus
+    InvalidSession { field: SessionField }
+}
+
+pub struct ContextQuantity {
+    pub value: f64
+    pub unit: ContextUnit
+}
+
+pub enum ContextText {
+    Unknown
+    NotApplicable
+    Known(str)
+}
+
+pub enum QuantityValue {
+    Unknown
+    NotApplicable
+    Known(ContextQuantity)
+}
+
+pub fn ContextText.state(value: ContextText) -> ContextValueState {
+    match value {
+        ContextText.Unknown => ContextValueState.Unknown,
+        ContextText.NotApplicable => ContextValueState.NotApplicable,
+        ContextText.Known(_) => ContextValueState.Known,
+    }
+}
+
+pub fn QuantityValue.state(value: QuantityValue) -> ContextValueState {
+    match value {
+        QuantityValue.Unknown => ContextValueState.Unknown,
+        QuantityValue.NotApplicable => ContextValueState.NotApplicable,
+        QuantityValue.Known(_) => ContextValueState.Known,
+    }
+}
+
+pub fn ContextText.is_known(value: ContextText) -> bool {
+    match value {
+        ContextText.Known(_) => true,
+        ContextText.Unknown | ContextText.NotApplicable => false,
+    }
+}
+
+pub fn ContextText.value_text(value: ContextText) -> str {
+    match value {
+        ContextText.Known(text) => text.clone(),
+        ContextText.Unknown | ContextText.NotApplicable => "",
+    }
+}
+
+pub fn QuantityValue.value_quantity(value: QuantityValue) -> Option<ContextQuantity> {
+    match value {
+        QuantityValue.Known(quantity) => .Some(ContextQuantity {
+            value: quantity.value
+            unit: quantity.unit
+        }),
+        QuantityValue.Unknown | QuantityValue.NotApplicable => .None,
+    }
+}
+
+pub struct RecordingContext {
+    pub schema_version: u16
+    pub intent: RecordingIntent
+    pub loading_mode: LoadingMode
+    pub skin_sample: ContextText
+    pub drift_rate: QuantityValue
+    pub contact_force: QuantityValue
+    pub contact_timing: QuantityValue
+    pub calibration_status: CalibrationStatus
+    pub calibration_reference: ContextText
+    pub reference_channel: ContextText
+    pub rig_identity: ContextText
+    pub profile_identity: ContextText
+    pub profile_sha256: ContextText
+    pub notes: ContextText
+}
+
+pub fn RecordingContext.new() -> RecordingContext {
+    RecordingContext {
+        schema_version: 1u16
+        intent: RecordingIntent.Bench
+        loading_mode: LoadingMode.Unknown
+        skin_sample: ContextText.Unknown
+        drift_rate: QuantityValue.Unknown
+        contact_force: QuantityValue.Unknown
+        contact_timing: QuantityValue.Unknown
+        calibration_status: CalibrationStatus.Unknown
+        calibration_reference: ContextText.Unknown
+        reference_channel: ContextText.Unknown
+        rig_identity: ContextText.Unknown
+        profile_identity: ContextText.Unknown
+        profile_sha256: ContextText.Unknown
+        notes: ContextText.Unknown
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SensorGeometry {
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameGeometry {
+    pub width: u32
+    pub height: u32
+    pub sensor_width: u32
+    pub sensor_height: u32
+}
+
+pub struct DeviceDescriptor {
+    pub name: str
+    pub serial: str
+    pub width: u32
+    pub height: u32
+    pub error: Option<str>
+}
+
+pub struct DeviceListPacket {
+    pub devices: Vec<DeviceDescriptor>
+}
+
+pub struct DeviceAttachmentPacket {
+    pub source: Source
+    pub device: DeviceDescriptor
+    pub sensor_clock_us: u64
+}
+
+pub struct FramePacket {
+    pub sequence: u64
+    pub geometry: FrameGeometry
+    pub sensor_clock_us: u64
+    pub pixels: Vec<u8>
+}
+
+pub struct CommandPacket {
+    pub kind: CommandKind
+    pub path: str
+    pub accumulation_ms: u32
+    pub recording_context: Option<RecordingContext>
+    pub baseline_generation: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct VisualizationSettings {
+    pub target_fps: u16 = 30u16
+    pub accumulation_ms: u32 = 50u32
+    pub sampling_policy: VisualizationSamplingPolicy = VisualizationSamplingPolicy.ReplaceLatest
+    pub display_mode: DisplayMode = DisplayMode.Manual
+    pub display_preset: DisplayPreset = DisplayPreset.Balanced
+}
+
+pub struct ConfigurationPacket {
+    pub model: DeviceModel
+    pub configuration_schema_version: u16
+    pub session_generation: u64
+    pub request_id: u64
+    pub apply_status: ApplyStatus
+    pub readback_mode: ReadbackMode
+    pub acknowledged_request_id: u64
+    pub visualization: VisualizationSettings
+    pub error: str
+}
+
+pub fn ConfigurationPacket.new() -> ConfigurationPacket {
+    ConfigurationPacket {
+        model: DeviceModel.Unknown
+        configuration_schema_version: 1u16
+        session_generation: 0u64
+        request_id: 0u64
+        apply_status: ApplyStatus.NotRequested
+        readback_mode: ReadbackMode.Unknown
+        acknowledged_request_id: 0u64
+        visualization: VisualizationSettings {}
+        error: ""
+    }
+}
+
+pub struct ReplayAnalysisPacket {
+    pub generation: u64
+    pub request_id: u64
+    pub input_path: str
+    pub operation: ReplayOperation
+    pub playing: bool
+    pub sensor_time_us: u64
+    pub from_sensor_time_us: u64
+    pub to_sensor_time_us: u64
+    pub range_start_us: u64
+    pub range_end_us: u64
+    pub preserve_original_events: bool
+    pub reset_temporal_state: bool
+    pub bypassed: bool
+    pub clip_mode: ClipExportMode
+    pub output_path: str
+    pub source_generation: u64
+    pub rate: f64
+}
+
+pub fn ReplayAnalysisPacket.new() -> ReplayAnalysisPacket {
+    ReplayAnalysisPacket {
+        generation: 1u64
+        request_id: 1u64
+        input_path: ""
+        operation: ReplayOperation.Unknown
+        playing: false
+        sensor_time_us: 0u64
+        from_sensor_time_us: 0u64
+        to_sensor_time_us: 0u64
+        range_start_us: 0u64
+        range_end_us: 0u64
+        preserve_original_events: false
+        reset_temporal_state: false
+        bypassed: false
+        clip_mode: ClipExportMode.OriginalEvents
+        output_path: ""
+        source_generation: 0u64
+        rate: 1.0
+    }
+}
+
+pub struct BatchSample {
+    pub sensor_time_us: u64
+    pub host_mono_ns: u64
+    pub raw: u16
+    pub voltage_v: f64
+}
+
+pub struct BatchPacket {
+    pub kind: BatchKind
+    pub generation: u64
+    pub sequence: u64
+    pub channel: u8
+    pub reset: bool
+    pub lvdt_status: ReplayLvdtStatus
+    pub samples: Vec<BatchSample>
+}
+
+pub fn BatchPacket.new(kind: BatchKind) -> BatchPacket {
+    BatchPacket {
+        kind: kind
+        generation: 0u64
+        sequence: 0u64
+        channel: 0u8
+        reset: false
+        lvdt_status: ReplayLvdtStatus.Absent
+        samples: []
+    }
+}
+
+pub struct SessionErrorMessage {
+    pub category: str
+    pub message: str
+}
+
+pub struct SessionFinishedMessage {
+    pub total_events: u64
+    pub elapsed_seconds: f64
+    pub error: Option<str>
+}
+
+pub enum ControlMessage {
+    DeviceList(DeviceListPacket)
+    DeviceAttachment(DeviceAttachmentPacket)
+    Frame(FramePacket)
+    Command(CommandPacket)
+    Configuration(ConfigurationPacket)
+    ReplayAnalysis(ReplayAnalysisPacket)
+    Batch(BatchPacket)
+    SessionError(SessionErrorMessage)
+    SessionFinished(SessionFinishedMessage)
+}
+
+pub struct Envelope {
+    pub payload_type: PayloadType
+    pub sequence: u64
+    pub payload: Vec<u8>
+}
+
+pub struct ControlPacket {
+    pub sequence: u64
+    pub message: ControlMessage
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlatbufferEnvelopeHeader {
+    pub version: u16
+    pub payload_type: PayloadType
+    pub root_table_offset: u64
+    pub payload_table_offset: u64
+    pub packet_bytes: u64
+}
+
+pub fn SensorGeometry.pixel_count(geometry: SensorGeometry) -> u64 {
+    geometry.width.to_u64() * geometry.height.to_u64()
+}
+
+pub fn SensorGeometry.validate(geometry: SensorGeometry) -> () fails { ProtocolError } {
+    if geometry.width == 0u32 || geometry.height == 0u32
+        || geometry.width > MAX_SENSOR_EDGE_PX
+        || geometry.height > MAX_SENSOR_EDGE_PX
+        || geometry.pixel_count() > MAX_SENSOR_PIXELS
+    {
+        fail ProtocolError.InvalidSensorGeometry { width: geometry.width, height: geometry.height }
+    }
+}
+
+pub fn FrameGeometry.pixel_count(geometry: FrameGeometry) -> u64 {
+    geometry.width.to_u64() * geometry.height.to_u64()
+}
+
+pub fn FrameGeometry.validate(geometry: FrameGeometry) -> () fails { ProtocolError } {
+    let sensor = SensorGeometry { width: geometry.sensor_width, height: geometry.sensor_height }
+    sensor.validate()?
+    if geometry.width == 0u32 || geometry.height == 0u32
+        || geometry.width > MAX_PREVIEW_EDGE_PX
+        || geometry.height > MAX_PREVIEW_EDGE_PX
+    {
+        fail ProtocolError.InvalidFrameGeometry {
+            width: geometry.width
+            height: geometry.height
+            sensor_width: geometry.sensor_width
+            sensor_height: geometry.sensor_height
+        }
+    }
+    if geometry.width > geometry.sensor_width || geometry.height > geometry.sensor_height {
+        fail ProtocolError.FrameExceedsSensor {
+            width: geometry.width
+            height: geometry.height
+            sensor_width: geometry.sensor_width
+            sensor_height: geometry.sensor_height
+        }
+    }
+}
+
+pub fn RecordingContext.validate(context: RecordingContext) -> () fails { ProtocolError } {
+    if context.schema_version != CONTEXT_SCHEMA_VERSION {
+        fail ProtocolError.UnsupportedContextSchema { version: context.schema_version }
+    }
+    validate_context_text(TextField.SkinSample, context.skin_sample)?
+    validate_context_text(TextField.CalibrationReference, context.calibration_reference)?
+    validate_context_text(TextField.ReferenceChannel, context.reference_channel)?
+    validate_context_text(TextField.RigIdentity, context.rig_identity)?
+    validate_context_text(TextField.ProfileIdentity, context.profile_identity)?
+    validate_context_text(TextField.ProfileSha256, context.profile_sha256)?
+    validate_context_text(TextField.Notes, context.notes)?
+    validate_context_quantity(QuantityField.DriftRate, context.drift_rate)?
+    validate_context_quantity(QuantityField.ContactForce, context.contact_force)?
+    validate_context_quantity(QuantityField.ContactTiming, context.contact_timing)?
+    if context.calibration_status is CalibrationStatus.OperatorDeclaredCalibrated
+        && !context.calibration_reference.is_known()
+    {
+        fail ProtocolError.MissingCalibrationReference
+    }
+}
+
+pub fn RecordingContext.is_complete(context: RecordingContext) -> bool {
+    context.missing_research_fields().is_empty()
+}
+
+pub fn RecordingContext.missing_research_fields(context: RecordingContext) -> Vec<str> {
+    let missing: Vec<str> = []
+    if context.loading_mode is LoadingMode.Unknown {
+        missing.push("loading_mode")
+    }
+    if context.skin_sample.state() is ContextValueState.Unknown {
+        missing.push("skin_sample")
+    }
+    if context.drift_rate.state() is ContextValueState.Unknown {
+        missing.push("drift_rate")
+    }
+    if context.contact_force.state() is ContextValueState.Unknown {
+        missing.push("contact_force")
+    }
+    if context.contact_timing.state() is ContextValueState.Unknown {
+        missing.push("contact_timing")
+    }
+    if context.calibration_reference.state() is ContextValueState.Unknown {
+        missing.push("calibration_reference")
+    }
+    if context.reference_channel.state() is ContextValueState.Unknown {
+        missing.push("reference_channel")
+    }
+    if context.rig_identity.state() is ContextValueState.Unknown {
+        missing.push("rig_identity")
+    }
+    if context.profile_identity.state() is ContextValueState.Unknown {
+        missing.push("profile_identity")
+    }
+    if context.profile_sha256.state() is ContextValueState.Unknown {
+        missing.push("profile_sha256")
+    }
+    if context.calibration_status is CalibrationStatus.Unknown {
+        missing.push("calibration_status")
+    }
+    missing
+}
+
+pub fn VisualizationSettings.validate(settings: VisualizationSettings) -> () fails { ProtocolError } {
+    if settings.target_fps < MIN_VISUALIZATION_TARGET_FPS
+        || settings.target_fps > MAX_VISUALIZATION_TARGET_FPS
+    {
+        fail ProtocolError.InvalidVisualization { field: VisualizationField.TargetFps }
+    }
+    if settings.accumulation_ms < MIN_VISUALIZATION_ACCUMULATION_MS
+        || settings.accumulation_ms > MAX_VISUALIZATION_ACCUMULATION_MS
+    {
+        fail ProtocolError.InvalidVisualization { field: VisualizationField.AccumulationMs }
+    }
+}
+
+pub fn CommandPacket.validate(command: CommandPacket) -> () fails { ProtocolError } {
+    match command.kind {
+        CommandKind.StartRecording => {
+            validate_recording_path(command.path)?
+            if command.accumulation_ms > MAX_RECORDING_ACCUMULATION_MS {
+                fail ProtocolError.InvalidRecordingAccumulation { accumulation_ms: command.accumulation_ms }
+            }
+            if command.baseline_generation != 0u64 {
+                fail ProtocolError.InvalidCommandField {
+                    kind: command.kind
+                    field: CommandField.BaselineGeneration
+                }
+            }
+        }
+        CommandKind.StartHotPixelBaseline | CommandKind.StopHotPixelBaseline => {
+            validate_absent_command_fields(command)?
+            if command.baseline_generation == 0u64 {
+                fail ProtocolError.InvalidCommandField {
+                    kind: command.kind
+                    field: CommandField.BaselineGeneration
+                }
+            }
+        }
+        CommandKind.StopRecording
+        | CommandKind.PausePreview
+        | CommandKind.ResumePreview
+        | CommandKind.Shutdown
+        | CommandKind.EnableRerun
+        | CommandKind.DisableRerun
+        | CommandKind.ReconnectPiezo => {
+            validate_absent_command_fields(command)?
+            if command.baseline_generation != 0u64 {
+                fail ProtocolError.InvalidCommandField {
+                    kind: command.kind
+                    field: CommandField.BaselineGeneration
+                }
+            }
+        }
+    }
+}
+
+pub fn ConfigurationPacket.validate(packet: ConfigurationPacket) -> () fails { ProtocolError } {
+    if packet.configuration_schema_version != CONFIGURATION_SCHEMA_VERSION {
+        fail ProtocolError.UnsupportedConfigurationSchema { version: packet.configuration_schema_version }
+    }
+    if packet.error.len() > MAX_CONFIGURATION_ERROR_BYTES || text_has_control(packet.error) {
+        fail ProtocolError.InvalidConfiguration { field: ConfigurationField.Error }
+    }
+    packet.visualization.validate()?
+}
+
+pub fn ReplayAnalysisPacket.validate(packet: ReplayAnalysisPacket) -> () fails { ProtocolError } {
+    if packet.generation == 0u64 {
+        fail ProtocolError.InvalidReplay { field: ReplayField.Generation }
+    }
+    if packet.request_id == 0u64 {
+        fail ProtocolError.InvalidReplay { field: ReplayField.RequestId }
+    }
+    if packet.input_path.len() == 0u64
+        || packet.input_path.len() > MAX_REPLAY_PATH_BYTES
+        || text_has_control(packet.input_path)
+    {
+        fail ProtocolError.InvalidReplay { field: ReplayField.InputPath }
+    }
+    if packet.output_path.len() > MAX_REPLAY_PATH_BYTES || text_has_control(packet.output_path) {
+        fail ProtocolError.InvalidReplay { field: ReplayField.OutputPath }
+    }
+    if packet.to_sensor_time_us < packet.from_sensor_time_us
+        || packet.range_end_us < packet.range_start_us
+    {
+        fail ProtocolError.InvalidReplay { field: ReplayField.Range }
+    }
+    if !std.f64.is_finite(packet.rate) || packet.rate <= 0.0 || packet.rate > MAX_REPLAY_RATE {
+        fail ProtocolError.InvalidReplayRate { rate_bits: std.f64.to_bits(packet.rate) }
+    }
+}
+
+pub fn BatchPacket.validate(packet: BatchPacket) -> () fails { ProtocolError } {
+    let count = packet.samples.len()
+    if count > MAX_BATCH_SAMPLES {
+        fail ProtocolError.TooManyBatchSamples { count: count, limit: MAX_BATCH_SAMPLES }
+    }
+    if packet.kind is BatchKind.Piezo {
+        match packet.lvdt_status {
+            ReplayLvdtStatus.Absent => ()
+            _ => fail ProtocolError.InvalidBatchStatus
+        }
+    }
+    for sample in packet.samples {
+        if !std.f64.is_finite(sample.voltage_v) {
+            fail ProtocolError.InvalidBatch { field: BatchField.SampleVoltage }
+        }
+    }
+}
+
+pub fn DeviceDescriptor.validate(device: DeviceDescriptor) -> () fails { ProtocolError } {
+    validate_device_text(DeviceField.Name, device.name)?
+    validate_device_text(DeviceField.Serial, device.serial)?
+    let error_opt = device.error.clone()
+    match move error_opt {
+        .Some(message) => {
+            if message.len() > MAX_SESSION_TEXT_BYTES || text_has_control(message) {
+                fail ProtocolError.InvalidDevice { field: DeviceField.Error, bytes: message.len() }
+            }
+        }
+        .None => ()
+    }
+    let has_width = device.width != 0u32
+    let has_height = device.height != 0u32
+    if has_width != has_height {
+        fail ProtocolError.InvalidDevice { field: DeviceField.Dimensions, bytes: 0u64 }
+    }
+    if has_width {
+        let geometry = SensorGeometry { width: device.width, height: device.height }
+        geometry.validate()?
+    }
+}
+
+pub fn SequenceTracker.new() -> SequenceTracker {
+    SequenceTracker { last_sequence: 0u64 }
+}
+
+pub struct SequenceTracker {
+    pub last_sequence: u64
+}
+
+pub fn SequenceTracker.accept(mut tracker: SequenceTracker, sequence: u64) -> u64 fails { ProtocolError } {
+    let accepted = validate_sequence(tracker.last_sequence, sequence)?
+    tracker.last_sequence = accepted
+    accepted
+}
+
+pub fn validate_sequence(previous: u64, received: u64) -> u64 fails { ProtocolError } {
+    if received == 0u64 || received <= previous {
+        fail ProtocolError.InvalidSequence { previous: previous, received: received }
+    }
+    received
+}
+
+pub fn encode_recording_context_bytes(context: RecordingContext) -> Vec<u8> fails { ProtocolError } {
+    let out = std.bytes.Writer.with_capacity(256u64)
+    write_recording_context(mut out, context)?
+    out.into_vec()
+}
+
+pub fn decode_recording_context_bytes(bytes: [u8]) -> RecordingContext fails { ProtocolError } {
+    let reader = std.bytes.Reader.new(bytes)
+    let context = read_recording_context(mut reader)?
+    if !reader.is_empty() {
+        fail ProtocolError.InvalidTrailingBytes { extra: reader.remaining() }
+    }
+    context
+}
+
+pub fn encode_envelope(payload_type: PayloadType, sequence: u64, payload: [u8]) -> Vec<u8> fails { ProtocolError } {
+    validate_sequence(0u64, sequence)?
+    let payload_len = payload.len()
+    if payload_len > MAX_ENVELOPE_BYTES {
+        fail ProtocolError.TooLarge { bytes: payload_len, limit: MAX_ENVELOPE_BYTES }
+    }
+    let body_len = HEADER_BYTES + payload_len
+    if body_len > MAX_ENVELOPE_BYTES {
+        fail ProtocolError.TooLarge { bytes: body_len, limit: MAX_ENVELOPE_BYTES }
+    }
+    let body = std.bytes.Writer.with_capacity(body_len)
+    body.push_bytes(b"PCAP")
+    body.push_u16_le(PROTOCOL_VERSION)
+    body.push_u8(payload_type.wire_code())
+    body.push_u8(0u8)
+    body.push_u64_le(sequence)
+    body.push_bytes(payload)
+    let packet = std.bytes.Writer.with_capacity(body_len + ENVELOPE_PREFIX_BYTES)
+    packet.push_u32_le(body.len().to_u32())
+    packet.push_bytes(body.view_of())
+    packet.into_vec()
+}
+
+pub fn decode_envelope(bytes: [u8]) -> Envelope fails { ProtocolError } {
+    if bytes.len() < ENVELOPE_PREFIX_BYTES {
+        fail ProtocolError.TruncatedPrefix
+    }
+    let reader = std.bytes.Reader.new(bytes)
+    let .Some(declared_u32) = reader.u32_le() else { fail ProtocolError.TruncatedPrefix }
+    let declared = declared_u32.to_u64()
+    if declared < MIN_ENVELOPE_BYTES {
+        fail ProtocolError.InvalidLength { length: declared }
+    }
+    if declared > MAX_ENVELOPE_BYTES {
+        fail ProtocolError.TooLarge { bytes: declared, limit: MAX_ENVELOPE_BYTES }
+    }
+    let actual = bytes.len() - ENVELOPE_PREFIX_BYTES
+    if declared != actual {
+        fail ProtocolError.LengthMismatch { declared: declared, actual: actual }
+    }
+    let .Some(identifier) = reader.take(4u64) else { fail ProtocolError.TruncatedPayload }
+    if !std.bytes.eq(identifier, b"PCAP") {
+        fail ProtocolError.InvalidIdentifier
+    }
+    let .Some(version) = reader.u16_le() else { fail ProtocolError.TruncatedPayload }
+    if version != PROTOCOL_VERSION {
+        fail ProtocolError.UnsupportedVersion { version: version }
+    }
+    let .Some(type_code) = reader.u8() else { fail ProtocolError.TruncatedPayload }
+    let .Some(payload_type) = PayloadType.from_wire(type_code) else {
+        fail ProtocolError.UnsupportedPayload { raw: type_code }
+    }
+    let .Some(flags) = reader.u8() else { fail ProtocolError.TruncatedPayload }
+    if flags != 0u8 {
+        fail ProtocolError.UnsupportedFlags { flags: flags }
+    }
+    let .Some(sequence) = reader.u64_le() else { fail ProtocolError.TruncatedPayload }
+    validate_sequence(0u64, sequence)?
+    let payload_len = reader.remaining()
+    let .Some(payload_slice) = reader.take(payload_len) else { fail ProtocolError.TruncatedPayload }
+    Envelope {
+        payload_type: payload_type
+        sequence: sequence
+        payload: std.slice.to_vec(payload_slice)
+    }
+}
+
+pub fn decode_flatbuffer_envelope(packet: [u8]) -> FlatbufferEnvelopeHeader fails { ProtocolError } {
+    if packet.len() < ENVELOPE_PREFIX_BYTES {
+        fail ProtocolError.TruncatedPrefix
+    }
+    let reader = std.bytes.Reader.new(packet)
+    let .Some(prefix_u32) = reader.u32_le() else { fail ProtocolError.TruncatedPrefix }
+    let declared = prefix_u32.to_u64()
+    if declared < MIN_FLATBUFFER_BYTES {
+        fail ProtocolError.InvalidLength { length: declared }
+    }
+    if declared > MAX_ENVELOPE_BYTES {
+        fail ProtocolError.TooLarge { bytes: declared, limit: MAX_ENVELOPE_BYTES }
+    }
+    let actual = packet.len() - ENVELOPE_PREFIX_BYTES
+    if declared != actual {
+        fail ProtocolError.LengthMismatch { declared: declared, actual: actual }
+    }
+    if !flatbuffer_identifier_ok(packet) {
+        fail ProtocolError.InvalidIdentifier
+    }
+    let body_end = ENVELOPE_PREFIX_BYTES + declared
+    let .Some(root_offset_u32) = flatbuffer_u32_le(packet, 4u64) else { fail ProtocolError.InvalidRootOffset }
+    let root_offset = root_offset_u32.to_u64()
+    if root_offset == 0u64 {
+        fail ProtocolError.InvalidRootOffset
+    }
+    let root_table = ENVELOPE_PREFIX_BYTES + root_offset
+    let .Some(root_soffset) = flatbuffer_i32_le(packet, root_table) else { fail ProtocolError.InvalidTable }
+    let vtable_i64: i64 = root_table.to_i64() - root_soffset.to_i64()
+    if vtable_i64 < 4i64 || vtable_i64 + 4i64 > body_end.to_i64() {
+        fail ProtocolError.InvalidVtable
+    }
+    let vtable = vtable_i64.to_u64()
+    let .Some(vtable_len_u16) = flatbuffer_u16_le(packet, vtable) else { fail ProtocolError.InvalidVtable }
+    let .Some(table_len_u16) = flatbuffer_u16_le(packet, vtable + 2u64) else { fail ProtocolError.InvalidVtable }
+    let vtable_len = vtable_len_u16.to_u64()
+    let table_len = table_len_u16.to_u64()
+    if vtable_len < 4u64 || (vtable_len % 2u64) != 0u64 || vtable + vtable_len > body_end {
+        fail ProtocolError.InvalidVtable
+    }
+    if table_len < 4u64 || root_table + table_len > body_end {
+        fail ProtocolError.InvalidTable
+    }
+    let field_count = (vtable_len - 4u64) / 2u64
+    let version = flatbuffer_table_u16(packet, vtable, root_table, table_len, field_count, 0u64, PROTOCOL_VERSION)?
+    if version != PROTOCOL_VERSION {
+        fail ProtocolError.UnsupportedVersion { version: version }
+    }
+    let version_present = field_count > 0u64
+    if version_present {
+        let .Some(offset_u16) = flatbuffer_u16_le(packet, vtable + 4u64) else { fail ProtocolError.InvalidVtable }
+        let offset = offset_u16.to_u64()
+        if offset != 0u64 && (offset < 2u64 || offset + 2u64 > table_len) {
+            fail ProtocolError.InvalidField
+        }
+    }
+    let type_code = flatbuffer_union_type(packet, vtable, root_table, table_len, field_count)?
+    let .Some(payload_type) = PayloadType.from_wire(type_code) else {
+        fail ProtocolError.UnsupportedPayload { raw: type_code }
+    }
+    if field_count <= 2u64 {
+        fail ProtocolError.UnknownUnion
+    }
+    let .Some(payload_offset_u16) = flatbuffer_u16_le(packet, vtable + 8u64) else { fail ProtocolError.InvalidVtable }
+    let payload_offset = payload_offset_u16.to_u64()
+    if payload_offset == 0u64 {
+        fail ProtocolError.UnknownUnion
+    }
+    if payload_offset < 4u64 || payload_offset + 4u64 > table_len {
+        fail ProtocolError.InvalidField
+    }
+    let field_position = root_table + payload_offset
+    let .Some(relative_u32) = flatbuffer_u32_le(packet, field_position) else { fail ProtocolError.InvalidField }
+    let relative = relative_u32.to_u64()
+    if relative == 0u64 {
+        fail ProtocolError.UnknownUnion
+    }
+    let payload_table = field_position + relative
+    if payload_table < 4u64 || payload_table + 4u64 > body_end {
+        fail ProtocolError.InvalidTable
+    }
+    let .Some(payload_soffset) = flatbuffer_i32_le(packet, payload_table) else { fail ProtocolError.InvalidTable }
+    let payload_vtable_i64: i64 = payload_table.to_i64() - payload_soffset.to_i64()
+    if payload_vtable_i64 < 4i64 || payload_vtable_i64 + 4i64 > body_end.to_i64() {
+        fail ProtocolError.InvalidVtable
+    }
+    let payload_vtable = payload_vtable_i64.to_u64()
+    let .Some(payload_vtable_len_u16) = flatbuffer_u16_le(packet, payload_vtable) else {
+        fail ProtocolError.InvalidVtable
+    }
+    let .Some(payload_table_len_u16) = flatbuffer_u16_le(packet, payload_vtable + 2u64) else {
+        fail ProtocolError.InvalidVtable
+    }
+    let payload_vtable_len = payload_vtable_len_u16.to_u64()
+    let payload_table_len = payload_table_len_u16.to_u64()
+    if payload_vtable_len < 4u64
+        || payload_vtable + payload_vtable_len > body_end
+        || payload_table_len < 4u64
+        || payload_table + payload_table_len > body_end
+    {
+        fail ProtocolError.InvalidVtable
+    }
+    FlatbufferEnvelopeHeader {
+        version: version
+        payload_type: payload_type
+        root_table_offset: root_table
+        payload_table_offset: payload_table
+        packet_bytes: packet.len()
+    }
+}
+
+pub fn encode_control_packet(message: ControlMessage, sequence: u64) -> Vec<u8> fails { ProtocolError } {
+    validate_sequence(0u64, sequence)?
+    check_message_sequence(message, sequence)?
+    let payload = std.bytes.Writer.with_capacity(128u64)
+    match message {
+        ControlMessage.DeviceList(packet) => write_device_list(mut payload, packet)?,
+        ControlMessage.DeviceAttachment(packet) => write_device_attachment(mut payload, packet)?,
+        ControlMessage.Frame(packet) => write_frame_packet(mut payload, packet)?,
+        ControlMessage.Command(packet) => write_command_packet(mut payload, packet)?,
+        ControlMessage.Configuration(packet) => write_configuration_packet(mut payload, packet)?,
+        ControlMessage.ReplayAnalysis(packet) => write_replay_analysis_packet(mut payload, packet)?,
+        ControlMessage.Batch(packet) => write_batch_packet(mut payload, packet)?,
+        ControlMessage.SessionError(packet) => write_session_error(mut payload, packet)?,
+        ControlMessage.SessionFinished(packet) => write_session_finished(mut payload, packet)?,
+    }
+    encode_envelope(message.payload_type(), sequence, payload.view_of())?
+}
+
+pub fn decode_control_packet(bytes: [u8]) -> ControlPacket fails { ProtocolError } {
+    let envelope = decode_envelope(bytes)?
+    decode_control_from_envelope(envelope)?
+}
+
+pub fn decode_control_packet_after(bytes: [u8], previous_sequence: u64) -> ControlPacket fails { ProtocolError } {
+    let envelope = decode_envelope(bytes)?
+    validate_sequence(previous_sequence, envelope.sequence)?
+    decode_control_from_envelope(envelope)?
+}
+
+pub fn ControlMessage.payload_type(message: ControlMessage) -> PayloadType {
+    match message {
+        ControlMessage.DeviceList(_) => PayloadType.DeviceList,
+        ControlMessage.DeviceAttachment(_) => PayloadType.SessionReady,
+        ControlMessage.Frame(_) => PayloadType.Frame,
+        ControlMessage.Command(_) => PayloadType.Command,
+        ControlMessage.Configuration(_) => PayloadType.ConfigurationState,
+        ControlMessage.ReplayAnalysis(_) => PayloadType.ReplayAnalysisRequest,
+        ControlMessage.Batch(packet) => packet.kind.payload_type(),
+        ControlMessage.SessionError(_) => PayloadType.SessionError,
+        ControlMessage.SessionFinished(_) => PayloadType.SessionFinished,
+    }
+}
+
+priv fn text_has_control(text: str) -> bool {
+    for code in text.chars() {
+        if code < 32u32 || code == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_context_text(field: TextField, value: ContextText) -> () fails { ProtocolError } {
+    if ContextText.is_known(value) {
+        let text = ContextText.value_text(value)
+        if text.len() > MAX_CONTEXT_TEXT_BYTES {
+            fail ProtocolError.InvalidContextTextLength {
+                field: field
+                bytes: text.len()
+                limit: MAX_CONTEXT_TEXT_BYTES
+            }
+        }
+        if text.trim().len() == 0u64 {
+            fail ProtocolError.InvalidContextText { field: field, defect: TextDefect.Empty }
+        }
+        if text_has_control(text) {
+            fail ProtocolError.InvalidContextText { field: field, defect: TextDefect.ControlCharacter }
+        }
+        if field is TextField.ProfileSha256 && !valid_lower_hex_sha256(text) {
+            fail ProtocolError.InvalidContextText { field: field, defect: TextDefect.InvalidSha256 }
+        }
+    }
+}
+
+priv fn valid_lower_hex_sha256(text: str) -> bool {
+    if text.len() != 64u64 {
+        return false
+    }
+    for code in text.chars() {
+        if !((code >= '0' && code <= '9') || (code >= 'a' && code <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn quantity_field_accepts_unit(field: QuantityField, unit: ContextUnit) -> bool {
+    match field {
+        QuantityField.DriftRate => match unit {
+            ContextUnit.MicrometersPerSecond
+            | ContextUnit.MillimetersPerSecond
+            | ContextUnit.NewtonsPerSecond => true,
+            _ => false,
+        },
+        QuantityField.ContactForce => match unit {
+            ContextUnit.Newtons | ContextUnit.Millinewtons | ContextUnit.RawCounts => true,
+            _ => false,
+        },
+        QuantityField.ContactTiming => match unit {
+            ContextUnit.Seconds | ContextUnit.Milliseconds | ContextUnit.Microseconds => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn validate_context_quantity(field: QuantityField, value: QuantityValue) -> () fails { ProtocolError } {
+    let .Some(quantity) = QuantityValue.value_quantity(value) else { return }
+    if !std.f64.is_finite(quantity.value) || quantity.value.abs() > 1e12 {
+        fail ProtocolError.InvalidQuantity {
+            field: field
+            defect: QuantityDefect.NonFiniteOrTooLarge
+        }
+    }
+    if !quantity_field_accepts_unit(field, quantity.unit) {
+        fail ProtocolError.InvalidQuantity {
+            field: field
+            defect: QuantityDefect.IncompatibleUnit(quantity.unit)
+        }
+    }
+    if field is QuantityField.ContactTiming && quantity.value < 0.0 {
+        fail ProtocolError.InvalidQuantity {
+            field: field
+            defect: QuantityDefect.NegativeContactTiming
+        }
+    }
+}
+
+priv fn validate_recording_path(path: str) -> () fails { ProtocolError } {
+    if path.len() == 0u64 {
+        fail ProtocolError.InvalidRecordingPath { defect: PathDefect.Empty }
+    }
+    if path.len() > MAX_RECORDING_PATH_BYTES {
+        fail ProtocolError.InvalidRecordingPath { defect: PathDefect.TooLong }
+    }
+    if text_has_control(path) {
+        fail ProtocolError.InvalidRecordingPath { defect: PathDefect.ControlCharacter }
+    }
+}
+
+priv fn validate_absent_command_fields(command: CommandPacket) -> () fails { ProtocolError } {
+    if command.path.len() != 0u64 {
+        fail ProtocolError.InvalidCommandField { kind: command.kind, field: CommandField.Path }
+    }
+    if command.accumulation_ms != 0u32 {
+        fail ProtocolError.InvalidCommandField { kind: command.kind, field: CommandField.AccumulationMs }
+    }
+    match command.recording_context {
+        .Some(_) => fail ProtocolError.InvalidCommandField {
+            kind: command.kind
+            field: CommandField.RecordingContext
+        },
+        .None => ()
+    }
+}
+
+priv fn validate_device_text(field: DeviceField, text: str) -> () fails { ProtocolError } {
+    if text.len() > MAX_DEVICE_TEXT_BYTES || text_has_control(text) {
+        fail ProtocolError.InvalidDevice { field: field, bytes: text.len() }
+    }
+}
+
+priv fn required_u8(mut reader: std.bytes.Reader) -> u8 fails { ProtocolError } {
+    let .Some(value) = reader.u8() else { fail ProtocolError.TruncatedPayload }
+    value
+}
+
+priv fn required_u16(mut reader: std.bytes.Reader) -> u16 fails { ProtocolError } {
+    let .Some(value) = reader.u16_le() else { fail ProtocolError.TruncatedPayload }
+    value
+}
+
+priv fn required_u32(mut reader: std.bytes.Reader) -> u32 fails { ProtocolError } {
+    let .Some(value) = reader.u32_le() else { fail ProtocolError.TruncatedPayload }
+    value
+}
+
+priv fn required_u64(mut reader: std.bytes.Reader) -> u64 fails { ProtocolError } {
+    let .Some(value) = reader.u64_le() else { fail ProtocolError.TruncatedPayload }
+    value
+}
+
+priv fn required_bool(mut reader: std.bytes.Reader) -> bool fails { ProtocolError } {
+    let value = required_u8(mut reader)?
+    match value {
+        0u8 => false,
+        1u8 => true,
+        _ => fail ProtocolError.InvalidBoolean { value: value },
+    }
+}
+
+priv fn required_text(mut reader: std.bytes.Reader, limit: u64) -> str fails { ProtocolError } {
+    let length = required_u32(mut reader)?.to_u64()
+    if length > limit {
+        fail ProtocolError.TextTooLong { length: length, limit: limit }
+    }
+    if length > reader.remaining() {
+        fail ProtocolError.TruncatedPayload
+    }
+    let .Some(raw) = reader.take(length) else { fail ProtocolError.TruncatedPayload }
+    try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => fail ProtocolError.InvalidTextEncoding }
+}
+
+priv fn required_u8_vec(mut reader: std.bytes.Reader, length: u64) -> Vec<u8> fails { ProtocolError } {
+    if length > reader.remaining() {
+        fail ProtocolError.TruncatedPayload
+    }
+    let .Some(raw) = reader.take(length) else { fail ProtocolError.TruncatedPayload }
+    std.slice.to_vec(raw)
+}
+
+priv fn write_bounded_text(mut out: std.bytes.Writer, text: str, limit: u64) fails { ProtocolError } {
+    if text.len() > limit {
+        fail ProtocolError.TextTooLong { length: text.len(), limit: limit }
+    }
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(text)
+}
+
+priv fn write_optional_text(mut out: std.bytes.Writer, value: Option<str>) fails { ProtocolError } {
+    let option_value = value.clone()
+    match move option_value {
+        .None => out.push_u8(0u8),
+        .Some(text) => {
+            out.push_u8(1u8)
+            write_bounded_text(mut out, text, MAX_SESSION_TEXT_BYTES)?
+        }
+    }
+}
+
+priv fn read_optional_text(mut reader: std.bytes.Reader, field: OptionalField, limit: u64) -> Option<str> fails { ProtocolError } {
+    let flag = required_u8(mut reader)?
+    match flag {
+        0u8 => .None,
+        1u8 => .Some(required_text(mut reader, limit)?),
+        _ => fail ProtocolError.InvalidOptionalFlag { field: field, value: flag },
+    }
+}
+
+priv fn write_recording_context(mut out: std.bytes.Writer, context: RecordingContext) fails { ProtocolError } {
+    context.validate()?
+    out.push_u16_le(context.schema_version)
+    out.push_u8(context.intent.wire_code())
+    out.push_u8(context.loading_mode.wire_code())
+    out.push_u8(context.calibration_status.wire_code())
+    write_context_text(mut out, context.skin_sample)
+    write_context_quantity(mut out, context.drift_rate)
+    write_context_quantity(mut out, context.contact_force)
+    write_context_quantity(mut out, context.contact_timing)
+    write_context_text(mut out, context.calibration_reference)
+    write_context_text(mut out, context.reference_channel)
+    write_context_text(mut out, context.rig_identity)
+    write_context_text(mut out, context.profile_identity)
+    write_context_text(mut out, context.profile_sha256)
+    write_context_text(mut out, context.notes)
+}
+
+priv fn read_recording_context(mut reader: std.bytes.Reader) -> RecordingContext fails { ProtocolError } {
+    let schema_version = required_u16(mut reader)?
+    if schema_version != CONTEXT_SCHEMA_VERSION {
+        fail ProtocolError.UnsupportedContextSchema { version: schema_version }
+    }
+    let intent_code = required_u8(mut reader)?
+    let .Some(intent) = RecordingIntent.from_wire(intent_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "RecordingIntent", value: intent_code }
+    }
+    let loading_code = required_u8(mut reader)?
+    let .Some(loading_mode) = LoadingMode.from_wire(loading_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "LoadingMode", value: loading_code }
+    }
+    let calibration_code = required_u8(mut reader)?
+    let .Some(calibration_status) = CalibrationStatus.from_wire(calibration_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant {
+            enum_name: "CalibrationStatus"
+            value: calibration_code
+        }
+    }
+    let skin_sample = read_context_text(mut reader, TextField.SkinSample)?
+    let drift_rate = read_context_quantity(mut reader, QuantityField.DriftRate)?
+    let contact_force = read_context_quantity(mut reader, QuantityField.ContactForce)?
+    let contact_timing = read_context_quantity(mut reader, QuantityField.ContactTiming)?
+    let calibration_reference = read_context_text(mut reader, TextField.CalibrationReference)?
+    let reference_channel = read_context_text(mut reader, TextField.ReferenceChannel)?
+    let rig_identity = read_context_text(mut reader, TextField.RigIdentity)?
+    let profile_identity = read_context_text(mut reader, TextField.ProfileIdentity)?
+    let profile_sha256 = read_context_text(mut reader, TextField.ProfileSha256)?
+    let notes = read_context_text(mut reader, TextField.Notes)?
+    let context = RecordingContext {
+        schema_version: schema_version
+        intent: intent
+        loading_mode: loading_mode
+        skin_sample: skin_sample
+        drift_rate: drift_rate
+        contact_force: contact_force
+        contact_timing: contact_timing
+        calibration_status: calibration_status
+        calibration_reference: calibration_reference
+        reference_channel: reference_channel
+        rig_identity: rig_identity
+        profile_identity: profile_identity
+        profile_sha256: profile_sha256
+        notes: notes
+    }
+    context.validate()?
+    context
+}
+
+priv fn context_state_code(state: ContextValueState) -> u8 {
+    match state {
+        ContextValueState.Unknown => 0u8,
+        ContextValueState.NotApplicable => 1u8,
+        ContextValueState.Known => 2u8,
+    }
+}
+
+priv fn write_context_text(mut out: std.bytes.Writer, value: ContextText) {
+    let state = ContextText.state(value)
+    if state is ContextValueState.Known {
+        let text = ContextText.value_text(value)
+        out.push_u8(2u8)
+        out.push_u32_le(text.len().to_u32())
+        out.push_bytes(text)
+    } else {
+        out.push_u8(context_state_code(state))
+    }
+}
+
+priv fn read_context_text(mut reader: std.bytes.Reader, field: TextField) -> ContextText fails { ProtocolError } {
+    let state_code = required_u8(mut reader)?
+    match state_code {
+        0u8 => ContextText.Unknown,
+        1u8 => ContextText.NotApplicable,
+        2u8 => {
+            let length = required_u32(mut reader)?.to_u64()
+            if length > MAX_CONTEXT_TEXT_BYTES {
+                fail ProtocolError.InvalidContextTextLength {
+                    field: field
+                    bytes: length
+                    limit: MAX_CONTEXT_TEXT_BYTES
+                }
+            }
+            if length > reader.remaining() {
+                fail ProtocolError.TruncatedPayload
+            }
+            let .Some(raw) = reader.take(length) else { fail ProtocolError.TruncatedPayload }
+            let text = try { std.bytes.to_str(raw)? } catch {
+                std.Malformed { .. } => fail ProtocolError.InvalidTextEncoding
+            }
+            ContextText.Known(text)
+        }
+        _ => fail ProtocolError.InvalidEnumDiscriminant { enum_name: "ContextValueState", value: state_code },
+    }
+}
+
+priv fn write_context_quantity(mut out: std.bytes.Writer, value: QuantityValue) {
+    let .Some(quantity) = QuantityValue.value_quantity(value) else {
+        out.push_u8(context_state_code(QuantityValue.state(value)))
+        return
+    }
+    out.push_u8(2u8)
+    out.push_u64_le(std.f64.to_bits(quantity.value))
+    out.push_u8(quantity.unit.wire_code())
+}
+
+priv fn read_context_quantity(mut reader: std.bytes.Reader, field: QuantityField) -> QuantityValue fails { ProtocolError } {
+    let state_code = required_u8(mut reader)?
+    match state_code {
+        0u8 => QuantityValue.Unknown,
+        1u8 => QuantityValue.NotApplicable,
+        2u8 => {
+            let value_bits = required_u64(mut reader)?
+            let unit_code = required_u8(mut reader)?
+            let .Some(unit) = ContextUnit.from_wire(unit_code) else {
+                fail ProtocolError.InvalidContextUnit { field: field, unit: unit_code }
+            }
+            let quantity = ContextQuantity { value: std.f64.from_bits(value_bits), unit: unit }
+            QuantityValue.Known(quantity)
+        }
+        _ => fail ProtocolError.InvalidQuantityState { field: field, state: state_code },
+    }
+}
+
+priv fn write_device_descriptor(mut out: std.bytes.Writer, device: DeviceDescriptor) fails { ProtocolError } {
+    device.validate()?
+    write_bounded_text(mut out, device.name, MAX_DEVICE_TEXT_BYTES)?
+    write_bounded_text(mut out, device.serial, MAX_DEVICE_TEXT_BYTES)?
+    out.push_u32_le(device.width)
+    out.push_u32_le(device.height)
+    write_optional_text(mut out, device.error)?
+}
+
+priv fn read_device_descriptor(mut reader: std.bytes.Reader) -> DeviceDescriptor fails { ProtocolError } {
+    let name = required_text(mut reader, MAX_DEVICE_TEXT_BYTES)?
+    let serial = required_text(mut reader, MAX_DEVICE_TEXT_BYTES)?
+    let width = required_u32(mut reader)?
+    let height = required_u32(mut reader)?
+    let error = read_optional_text(mut reader, OptionalField.DeviceError, MAX_SESSION_TEXT_BYTES)?
+    let device = DeviceDescriptor {
+        name: name
+        serial: serial
+        width: width
+        height: height
+        error: error
+    }
+    device.validate()?
+    device
+}
+
+priv fn write_device_list(mut out: std.bytes.Writer, packet: DeviceListPacket) fails { ProtocolError } {
+    let count = packet.devices.len()
+    if count > MAX_DEVICE_LIST_ENTRIES {
+        fail ProtocolError.TooManyDevices { count: count, limit: MAX_DEVICE_LIST_ENTRIES }
+    }
+    out.push_u32_le(count.to_u32())
+    for device in packet.devices {
+        write_device_descriptor(mut out, device)?
+    }
+}
+
+priv fn read_device_list(mut reader: std.bytes.Reader) -> DeviceListPacket fails { ProtocolError } {
+    let count = required_u32(mut reader)?.to_u64()
+    if count > MAX_DEVICE_LIST_ENTRIES {
+        fail ProtocolError.TooManyDevices { count: count, limit: MAX_DEVICE_LIST_ENTRIES }
+    }
+    let devices: Vec<DeviceDescriptor> = []
+    let i = 0u64
+    while i < count {
+        devices.push(read_device_descriptor(mut reader)?)
+        i += 1u64
+    }
+    DeviceListPacket { devices: devices }
+}
+
+priv fn write_device_attachment(mut out: std.bytes.Writer, packet: DeviceAttachmentPacket) fails { ProtocolError } {
+    out.push_u8(packet.source.wire_code())
+    write_device_descriptor(mut out, packet.device)?
+    out.push_u64_le(packet.sensor_clock_us)
+}
+
+priv fn read_device_attachment(mut reader: std.bytes.Reader) -> DeviceAttachmentPacket fails { ProtocolError } {
+    let source_code = required_u8(mut reader)?
+    let .Some(source) = Source.from_wire(source_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "Source", value: source_code }
+    }
+    let device = read_device_descriptor(mut reader)?
+    let sensor_clock_us = required_u64(mut reader)?
+    DeviceAttachmentPacket { source: source, device: device, sensor_clock_us: sensor_clock_us }
+}
+
+priv fn write_frame_packet(mut out: std.bytes.Writer, packet: FramePacket) fails { ProtocolError } {
+    packet.geometry.validate()?
+    let expected = packet.geometry.pixel_count()
+    if packet.pixels.len() != expected {
+        fail ProtocolError.InvalidPixelLength { expected: expected, actual: packet.pixels.len() }
+    }
+    for pixel in packet.pixels {
+        if pixel > 2u8 {
+            fail ProtocolError.InvalidFramePixel { value: pixel }
+        }
+    }
+    out.push_u64_le(packet.sequence)
+    out.push_u32_le(packet.geometry.width)
+    out.push_u32_le(packet.geometry.height)
+    out.push_u32_le(packet.geometry.sensor_width)
+    out.push_u32_le(packet.geometry.sensor_height)
+    out.push_u64_le(packet.sensor_clock_us)
+    out.push_u32_le(packet.pixels.len().to_u32())
+    out.push_bytes(packet.pixels)
+}
+
+priv fn read_frame_packet(mut reader: std.bytes.Reader) -> FramePacket fails { ProtocolError } {
+    let sequence = required_u64(mut reader)?
+    let width = required_u32(mut reader)?
+    let height = required_u32(mut reader)?
+    let sensor_width = required_u32(mut reader)?
+    let sensor_height = required_u32(mut reader)?
+    let sensor_clock_us = required_u64(mut reader)?
+    let pixel_length = required_u32(mut reader)?.to_u64()
+    let geometry = FrameGeometry {
+        width: width
+        height: height
+        sensor_width: sensor_width
+        sensor_height: sensor_height
+    }
+    geometry.validate()?
+    let expected = geometry.pixel_count()
+    if pixel_length != expected {
+        fail ProtocolError.InvalidPixelLength { expected: expected, actual: pixel_length }
+    }
+    if pixel_length > MAX_ENVELOPE_BYTES {
+        fail ProtocolError.TooLarge { bytes: pixel_length, limit: MAX_ENVELOPE_BYTES }
+    }
+    let pixels = required_u8_vec(mut reader, pixel_length)?
+    for pixel in pixels {
+        if pixel > 2u8 {
+            fail ProtocolError.InvalidFramePixel { value: pixel }
+        }
+    }
+    FramePacket {
+        sequence: sequence
+        geometry: geometry
+        sensor_clock_us: sensor_clock_us
+        pixels: pixels
+    }
+}
+
+priv fn write_command_packet(mut out: std.bytes.Writer, packet: CommandPacket) fails { ProtocolError } {
+    packet.validate()?
+    out.push_u8(packet.kind.wire_code())
+    write_bounded_text(mut out, packet.path, MAX_RECORDING_PATH_BYTES)?
+    out.push_u32_le(packet.accumulation_ms)
+    match packet.recording_context {
+        .Some(context) => {
+            out.push_u8(1u8)
+            write_recording_context(mut out, context)?
+        }
+        .None => out.push_u8(0u8),
+    }
+    out.push_u64_le(packet.baseline_generation)
+}
+
+priv fn read_command_packet(mut reader: std.bytes.Reader) -> CommandPacket fails { ProtocolError } {
+    let kind_code = required_u8(mut reader)?
+    let .Some(kind) = CommandKind.from_wire(kind_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "CommandKind", value: kind_code }
+    }
+    let path = required_text(mut reader, MAX_RECORDING_PATH_BYTES)?
+    let accumulation_ms = required_u32(mut reader)?
+    let context_flag = required_u8(mut reader)?
+    let recording_context: Option<RecordingContext> = match context_flag {
+        0u8 => .None,
+        1u8 => .Some(read_recording_context(mut reader)?),
+        _ => fail ProtocolError.InvalidOptionalFlag {
+            field: OptionalField.CommandRecordingContext
+            value: context_flag
+        },
+    }
+    let baseline_generation = required_u64(mut reader)?
+    let packet = CommandPacket {
+        kind: kind
+        path: path
+        accumulation_ms: accumulation_ms
+        recording_context: recording_context
+        baseline_generation: baseline_generation
+    }
+    packet.validate()?
+    packet
+}
+
+priv fn write_visualization(mut out: std.bytes.Writer, settings: VisualizationSettings) fails { ProtocolError } {
+    settings.validate()?
+    out.push_u16_le(settings.target_fps)
+    out.push_u32_le(settings.accumulation_ms)
+    out.push_u8(settings.sampling_policy.wire_code())
+    out.push_u8(settings.display_mode.wire_code())
+    out.push_u8(settings.display_preset.wire_code())
+}
+
+priv fn read_visualization(mut reader: std.bytes.Reader) -> VisualizationSettings fails { ProtocolError } {
+    let target_fps = required_u16(mut reader)?
+    let accumulation_ms = required_u32(mut reader)?
+    let policy_code = required_u8(mut reader)?
+    let .Some(sampling_policy) = VisualizationSamplingPolicy.from_wire(policy_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant {
+            enum_name: "VisualizationSamplingPolicy"
+            value: policy_code
+        }
+    }
+    let mode_code = required_u8(mut reader)?
+    let .Some(display_mode) = DisplayMode.from_wire(mode_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "DisplayMode", value: mode_code }
+    }
+    let preset_code = required_u8(mut reader)?
+    let .Some(display_preset) = DisplayPreset.from_wire(preset_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "DisplayPreset", value: preset_code }
+    }
+    let settings = VisualizationSettings {
+        target_fps: target_fps
+        accumulation_ms: accumulation_ms
+        sampling_policy: sampling_policy
+        display_mode: display_mode
+        display_preset: display_preset
+    }
+    settings.validate()?
+    settings
+}
+
+priv fn write_configuration_packet(mut out: std.bytes.Writer, packet: ConfigurationPacket) fails { ProtocolError } {
+    packet.validate()?
+    out.push_u8(packet.model.wire_code())
+    out.push_u16_le(packet.configuration_schema_version)
+    out.push_u64_le(packet.session_generation)
+    out.push_u64_le(packet.request_id)
+    out.push_u8(packet.apply_status.wire_code())
+    out.push_u8(packet.readback_mode.wire_code())
+    out.push_u64_le(packet.acknowledged_request_id)
+    write_visualization(mut out, packet.visualization)?
+    write_bounded_text(mut out, packet.error, MAX_CONFIGURATION_ERROR_BYTES)?
+}
+
+priv fn read_configuration_packet(mut reader: std.bytes.Reader) -> ConfigurationPacket fails { ProtocolError } {
+    let model_code = required_u8(mut reader)?
+    let .Some(model) = DeviceModel.from_wire(model_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "DeviceModel", value: model_code }
+    }
+    let schema_version = required_u16(mut reader)?
+    let session_generation = required_u64(mut reader)?
+    let request_id = required_u64(mut reader)?
+    let apply_code = required_u8(mut reader)?
+    let .Some(apply_status) = ApplyStatus.from_wire(apply_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "ApplyStatus", value: apply_code }
+    }
+    let readback_code = required_u8(mut reader)?
+    let .Some(readback_mode) = ReadbackMode.from_wire(readback_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "ReadbackMode", value: readback_code }
+    }
+    let acknowledged_request_id = required_u64(mut reader)?
+    let visualization = read_visualization(mut reader)?
+    let error = required_text(mut reader, MAX_CONFIGURATION_ERROR_BYTES)?
+    let packet = ConfigurationPacket {
+        model: model
+        configuration_schema_version: schema_version
+        session_generation: session_generation
+        request_id: request_id
+        apply_status: apply_status
+        readback_mode: readback_mode
+        acknowledged_request_id: acknowledged_request_id
+        visualization: visualization
+        error: error
+    }
+    packet.validate()?
+    packet
+}
+
+priv fn write_replay_analysis_packet(mut out: std.bytes.Writer, packet: ReplayAnalysisPacket) fails { ProtocolError } {
+    packet.validate()?
+    out.push_u64_le(packet.generation)
+    out.push_u64_le(packet.request_id)
+    write_bounded_text(mut out, packet.input_path, MAX_REPLAY_PATH_BYTES)?
+    out.push_u8(packet.operation.wire_code())
+    out.push_u8(if packet.playing { 1u8 } else { 0u8 })
+    out.push_u64_le(packet.sensor_time_us)
+    out.push_u64_le(packet.from_sensor_time_us)
+    out.push_u64_le(packet.to_sensor_time_us)
+    out.push_u64_le(packet.range_start_us)
+    out.push_u64_le(packet.range_end_us)
+    out.push_u8(if packet.preserve_original_events { 1u8 } else { 0u8 })
+    out.push_u8(if packet.reset_temporal_state { 1u8 } else { 0u8 })
+    out.push_u8(if packet.bypassed { 1u8 } else { 0u8 })
+    out.push_u8(packet.clip_mode.wire_code())
+    write_bounded_text(mut out, packet.output_path, MAX_REPLAY_PATH_BYTES)?
+    out.push_u64_le(packet.source_generation)
+    out.push_u64_le(std.f64.to_bits(packet.rate))
+}
+
+priv fn read_replay_analysis_packet(mut reader: std.bytes.Reader) -> ReplayAnalysisPacket fails { ProtocolError } {
+    let generation = required_u64(mut reader)?
+    let request_id = required_u64(mut reader)?
+    let input_path = required_text(mut reader, MAX_REPLAY_PATH_BYTES)?
+    let operation_code = required_u8(mut reader)?
+    let .Some(operation) = ReplayOperation.from_wire(operation_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "ReplayOperation", value: operation_code }
+    }
+    let playing = required_bool(mut reader)?
+    let sensor_time_us = required_u64(mut reader)?
+    let from_sensor_time_us = required_u64(mut reader)?
+    let to_sensor_time_us = required_u64(mut reader)?
+    let range_start_us = required_u64(mut reader)?
+    let range_end_us = required_u64(mut reader)?
+    let preserve_original_events = required_bool(mut reader)?
+    let reset_temporal_state = required_bool(mut reader)?
+    let bypassed = required_bool(mut reader)?
+    let clip_code = required_u8(mut reader)?
+    let .Some(clip_mode) = ClipExportMode.from_wire(clip_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "ClipExportMode", value: clip_code }
+    }
+    let output_path = required_text(mut reader, MAX_REPLAY_PATH_BYTES)?
+    let source_generation = required_u64(mut reader)?
+    let rate_bits = required_u64(mut reader)?
+    let packet = ReplayAnalysisPacket {
+        generation: generation
+        request_id: request_id
+        input_path: input_path
+        operation: operation
+        playing: playing
+        sensor_time_us: sensor_time_us
+        from_sensor_time_us: from_sensor_time_us
+        to_sensor_time_us: to_sensor_time_us
+        range_start_us: range_start_us
+        range_end_us: range_end_us
+        preserve_original_events: preserve_original_events
+        reset_temporal_state: reset_temporal_state
+        bypassed: bypassed
+        clip_mode: clip_mode
+        output_path: output_path
+        source_generation: source_generation
+        rate: std.f64.from_bits(rate_bits)
+    }
+    packet.validate()?
+    packet
+}
+
+priv fn write_batch_packet(mut out: std.bytes.Writer, packet: BatchPacket) fails { ProtocolError } {
+    packet.validate()?
+    out.push_u64_le(packet.generation)
+    out.push_u64_le(packet.sequence)
+    out.push_u8(packet.channel)
+    out.push_u8(if packet.reset { 1u8 } else { 0u8 })
+    out.push_u8(packet.lvdt_status.wire_code())
+    out.push_u32_le(packet.samples.len().to_u32())
+    for sample in packet.samples {
+        out.push_u64_le(sample.sensor_time_us)
+        out.push_u64_le(sample.host_mono_ns)
+        out.push_u16_le(sample.raw)
+        out.push_u64_le(std.f64.to_bits(sample.voltage_v))
+    }
+}
+
+priv fn read_batch_packet(mut reader: std.bytes.Reader, kind: BatchKind) -> BatchPacket fails { ProtocolError } {
+    let generation = required_u64(mut reader)?
+    let sequence = required_u64(mut reader)?
+    let channel = required_u8(mut reader)?
+    let reset = required_bool(mut reader)?
+    let status_code = required_u8(mut reader)?
+    let .Some(lvdt_status) = ReplayLvdtStatus.from_wire(status_code) else {
+        fail ProtocolError.InvalidEnumDiscriminant { enum_name: "ReplayLvdtStatus", value: status_code }
+    }
+    let count = required_u32(mut reader)?.to_u64()
+    if count > MAX_BATCH_SAMPLES {
+        fail ProtocolError.TooManyBatchSamples { count: count, limit: MAX_BATCH_SAMPLES }
+    }
+    let samples: Vec<BatchSample> = []
+    let i = 0u64
+    while i < count {
+        let sensor_time_us = required_u64(mut reader)?
+        let host_mono_ns = required_u64(mut reader)?
+        let raw = required_u16(mut reader)?
+        let voltage_bits = required_u64(mut reader)?
+        samples.push(BatchSample {
+            sensor_time_us: sensor_time_us
+            host_mono_ns: host_mono_ns
+            raw: raw
+            voltage_v: std.f64.from_bits(voltage_bits)
+        })
+        i += 1u64
+    }
+    let packet = BatchPacket {
+        kind: kind
+        generation: generation
+        sequence: sequence
+        channel: channel
+        reset: reset
+        lvdt_status: lvdt_status
+        samples: samples
+    }
+    packet.validate()?
+    packet
+}
+
+priv fn write_session_error(mut out: std.bytes.Writer, packet: SessionErrorMessage) fails { ProtocolError } {
+    if packet.category.len() > MAX_DEVICE_TEXT_BYTES || text_has_control(packet.category) {
+        fail ProtocolError.InvalidSession { field: SessionField.Category }
+    }
+    if packet.message.len() > MAX_SESSION_TEXT_BYTES {
+        fail ProtocolError.InvalidSession { field: SessionField.Message }
+    }
+    write_bounded_text(mut out, packet.category, MAX_DEVICE_TEXT_BYTES)?
+    write_bounded_text(mut out, packet.message, MAX_SESSION_TEXT_BYTES)?
+}
+
+priv fn read_session_error(mut reader: std.bytes.Reader) -> SessionErrorMessage fails { ProtocolError } {
+    let category = required_text(mut reader, MAX_DEVICE_TEXT_BYTES)?
+    let message = required_text(mut reader, MAX_SESSION_TEXT_BYTES)?
+    let packet = SessionErrorMessage { category: category, message: message }
+    if text_has_control(packet.category) {
+        fail ProtocolError.InvalidSession { field: SessionField.Category }
+    }
+    packet
+}
+
+priv fn write_session_finished(mut out: std.bytes.Writer, packet: SessionFinishedMessage) fails { ProtocolError } {
+    if !std.f64.is_finite(packet.elapsed_seconds) || packet.elapsed_seconds < 0.0 {
+        fail ProtocolError.InvalidSession { field: SessionField.ElapsedSeconds }
+    }
+    out.push_u64_le(packet.total_events)
+    out.push_u64_le(std.f64.to_bits(packet.elapsed_seconds))
+    write_optional_text(mut out, packet.error)?
+}
+
+priv fn read_session_finished(mut reader: std.bytes.Reader) -> SessionFinishedMessage fails { ProtocolError } {
+    let total_events = required_u64(mut reader)?
+    let elapsed_bits = required_u64(mut reader)?
+    let error = read_optional_text(mut reader, OptionalField.SessionFinishedError, MAX_SESSION_TEXT_BYTES)?
+    let elapsed_seconds = std.f64.from_bits(elapsed_bits)
+    if !std.f64.is_finite(elapsed_seconds) || elapsed_seconds < 0.0 {
+        fail ProtocolError.InvalidSession { field: SessionField.ElapsedSeconds }
+    }
+    SessionFinishedMessage {
+        total_events: total_events
+        elapsed_seconds: elapsed_seconds
+        error: error
+    }
+}
+
+priv fn check_message_sequence(message: ControlMessage, sequence: u64) fails { ProtocolError } {
+    match message {
+        ControlMessage.Frame(frame) => {
+            if frame.sequence != sequence {
+                fail ProtocolError.SequenceMismatch { envelope: sequence, payload: frame.sequence }
+            }
+        }
+        ControlMessage.Batch(batch) => {
+            if batch.sequence != sequence {
+                fail ProtocolError.SequenceMismatch { envelope: sequence, payload: batch.sequence }
+            }
+        }
+        ControlMessage.DeviceList(_)
+        | ControlMessage.DeviceAttachment(_)
+        | ControlMessage.Command(_)
+        | ControlMessage.Configuration(_)
+        | ControlMessage.ReplayAnalysis(_)
+        | ControlMessage.SessionError(_)
+        | ControlMessage.SessionFinished(_) => ()
+    }
+}
+
+priv fn decode_control_from_envelope(envelope: Envelope) -> ControlPacket fails { ProtocolError } {
+    let payload_type = envelope.payload_type
+    let sequence = envelope.sequence
+    let reader = std.bytes.Reader.new(envelope.payload.view_of())
+    let message = match payload_type {
+        PayloadType.DeviceList => ControlMessage.DeviceList(read_device_list(mut reader)?),
+        PayloadType.SessionReady => ControlMessage.DeviceAttachment(read_device_attachment(mut reader)?),
+        PayloadType.Frame => ControlMessage.Frame(read_frame_packet(mut reader)?),
+        PayloadType.Command => ControlMessage.Command(read_command_packet(mut reader)?),
+        PayloadType.ConfigurationState => ControlMessage.Configuration(read_configuration_packet(mut reader)?),
+        PayloadType.ReplayAnalysisRequest => ControlMessage.ReplayAnalysis(read_replay_analysis_packet(mut reader)?),
+        PayloadType.PiezoBatch => ControlMessage.Batch(read_batch_packet(mut reader, BatchKind.Piezo)?),
+        PayloadType.LvdtBatch => ControlMessage.Batch(read_batch_packet(mut reader, BatchKind.Lvdt)?),
+        PayloadType.ReplayLvdtBatch => {
+            ControlMessage.Batch(read_batch_packet(mut reader, BatchKind.ReplayLvdt)?)
+        }
+        PayloadType.SessionError => ControlMessage.SessionError(read_session_error(mut reader)?),
+        PayloadType.SessionFinished => ControlMessage.SessionFinished(read_session_finished(mut reader)?),
+        PayloadType.Diagnostics
+        | PayloadType.DeviceCapabilities
+        | PayloadType.ReplayAnalysisReady
+        | PayloadType.ReplayAnalysisResult
+        | PayloadType.ReplayAnalysisProgressEvent
+        | PayloadType.ReplayExportCancelRequest
+        | PayloadType.CameraReconnectRequest
+        | PayloadType.HotPixelBaselineReport => {
+            fail ProtocolError.UnsupportedPayloadType { payload_type: payload_type }
+        }
+    }
+    check_message_sequence(message, sequence)?
+    if !reader.is_empty() {
+        fail ProtocolError.InvalidTrailingBytes { extra: reader.remaining() }
+    }
+    ControlPacket { sequence: sequence, message: message }
+}
+
+priv fn flatbuffer_identifier_ok(packet: [u8]) -> bool {
+    let reader = std.bytes.Reader.new(packet)
+    if reader.skip(8u64) is .None {
+        return false
+    }
+    let .Some(identifier) = reader.take(4u64) else { return false }
+    std.bytes.eq(identifier, b"PCAP")
+}
+
+priv fn flatbuffer_u16_le(packet: [u8], at: u64) -> Option<u16> {
+    let reader = std.bytes.Reader.new(packet)
+    reader.skip(at)?
+    reader.u16_le()
+}
+
+priv fn flatbuffer_u32_le(packet: [u8], at: u64) -> Option<u32> {
+    let reader = std.bytes.Reader.new(packet)
+    reader.skip(at)?
+    reader.u32_le()
+}
+
+priv fn flatbuffer_i32_le(packet: [u8], at: u64) -> Option<i32> {
+    let reader = std.bytes.Reader.new(packet)
+    reader.skip(at)?
+    reader.i32_le()
+}
+
+priv fn flatbuffer_table_u16(
+    packet: [u8],
+    vtable: u64,
+    table: u64,
+    table_len: u64,
+    field_count: u64,
+    field_index: u64,
+    fallback: u16,
+) -> u16 fails { ProtocolError } {
+    if field_index >= field_count {
+        return fallback
+    }
+    let .Some(offset_u16) = flatbuffer_u16_le(packet, vtable + 4u64 + field_index * 2u64) else {
+        fail ProtocolError.InvalidVtable
+    }
+    let offset = offset_u16.to_u64()
+    if offset == 0u64 {
+        return fallback
+    }
+    if offset < 2u64 || offset + 2u64 > table_len {
+        fail ProtocolError.InvalidField
+    }
+    let .Some(value) = flatbuffer_u16_le(packet, table + offset) else {
+        fail ProtocolError.InvalidField
+    }
+    value
+}
+
+priv fn flatbuffer_union_type(
+    packet: [u8],
+    vtable: u64,
+    table: u64,
+    table_len: u64,
+    field_count: u64,
+) -> u8 fails { ProtocolError } {
+    if field_count <= 1u64 {
+        fail ProtocolError.UnsupportedPayload { raw: 0u8 }
+    }
+    let .Some(offset_u16) = flatbuffer_u16_le(packet, vtable + 6u64) else {
+        fail ProtocolError.InvalidVtable
+    }
+    let offset = offset_u16.to_u64()
+    if offset == 0u64 {
+        fail ProtocolError.UnsupportedPayload { raw: 0u8 }
+    }
+    if offset + 1u64 > table_len {
+        fail ProtocolError.InvalidField
+    }
+    let reader = std.bytes.Reader.new(packet)
+    match reader.skip(table + offset) {
+        .Some(_) => ()
+        .None => fail ProtocolError.InvalidField
+    }
+    let .Some(value) = reader.u8() else { fail ProtocolError.InvalidField }
+    value
+}
