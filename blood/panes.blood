@@ -147,49 +147,27 @@ priv fn draw_replay_transport(mut v: ui.View<Msg>, model: ReplayUiModel, theme: 
                 }
             })
             interactive_value_row(mut v, "replay-filters", "Filters", model.filter_summary(), theme, rem)
-            if replay_ui_bypass_enabled(model) {
-                interactive_toggle_button(mut v, "replay-filter-bypass", model.bypass_toggle_label(), model.filters_bypassed, theme, rem, msg_replay_ui(ReplayUiMsg.ToggleBypass))
-            } else {
-                pane_disabled_button(mut v, "replay-filter-bypass", model.bypass_toggle_label(), "Open a recording to use filters.", theme, rem)
-            }
-            for i in 0..model.filters.len() {
-                let .Some(entry) = model.filters.get_cloned(i) else {
-                    continue
-                }
-                v.col_at("replay-filter", i, ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                    interactive_value_row(mut v, "summary", "${i + 1}. ${replay_ui_filter_kind_label(entry.kind())}", replay_ui_filter_entry_summary(entry), theme, rem)
-                    if replay_ui_filter_toggle_enabled(model) {
-                        interactive_toggle_button(mut v, "toggle", replay_ui_filter_toggle_label(i, entry), entry.enabled, theme, rem, msg_replay_ui(ReplayUiMsg.ToggleFilter(i)))
-                    } else {
-                        pane_disabled_button(mut v, "toggle", replay_ui_filter_toggle_label(i, entry), "Open a recording to use filters.", theme, rem)
-                    }
-                })
-            }
-            interactive_value_row(mut v, "replay-export-label", "Export", model.export_label(), theme, rem)
-            interactive_value_row(mut v, "replay-export-detail", "Export detail", model.export_detail(), theme, rem)
-            v.row("replay-export-modes", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                let enabled = replay_ui_export_mode_enabled(model)
-                let modes: [ReplayUiExportMode; 2] = [ReplayUiExportMode.OriginalEvents, ReplayUiExportMode.FilteredDerived]
-                for mode in modes {
-                    if enabled {
-                        interactive_selected_button(mut v, mode.button_key(), mode.label(), model.export_mode == mode, theme, rem, msg_replay_ui(ReplayUiMsg.SelectExportMode(mode)))
-                    } else {
-                        pane_disabled_button(mut v, mode.button_key(), mode.label(), "Open a recording to export.", theme, rem)
-                    }
-                }
-            })
-            v.row("replay-export-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
-                if replay_ui_export_enabled(model) {
-                    interactive_button(mut v, "replay-export-start", "Export clip", theme, rem, msg_replay_ui(ReplayUiMsg.ExportClip))
+            if model.filters.len() > 0u64 {
+                if replay_ui_bypass_enabled(model) {
+                    interactive_toggle_button(mut v, "replay-filter-bypass", model.bypass_toggle_label(), model.filters_bypassed, theme, rem, msg_replay_ui(ReplayUiMsg.ToggleBypass))
                 } else {
-                    pane_disabled_button(mut v, "replay-export-start", "Export clip", "Set a loop range first.", theme, rem)
+                    pane_disabled_button(mut v, "replay-filter-bypass", model.bypass_toggle_label(), "Open a recording to use filters.", theme, rem)
                 }
-                if replay_ui_cancel_export_enabled(model) {
-                    interactive_button(mut v, "replay-export-cancel", "Cancel export", theme, rem, msg_replay_ui(ReplayUiMsg.CancelExport))
-                } else {
-                    pane_disabled_button(mut v, "replay-export-cancel", "Cancel export", "No export is in progress.", theme, rem)
+                for i in 0..model.filters.len() {
+                    let .Some(entry) = model.filters.get_cloned(i) else {
+                        continue
+                    }
+                    v.col_at("replay-filter", i, ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+                        interactive_value_row(mut v, "summary", "${i + 1}. ${replay_ui_filter_kind_label(entry.kind())}", replay_ui_filter_entry_summary(entry), theme, rem)
+                        if replay_ui_filter_toggle_enabled(model) {
+                            interactive_toggle_button(mut v, "toggle", replay_ui_filter_toggle_label(i, entry), entry.enabled, theme, rem, msg_replay_ui(ReplayUiMsg.ToggleFilter(i)))
+                        } else {
+                            pane_disabled_button(mut v, "toggle", replay_ui_filter_toggle_label(i, entry), "Open a recording to use filters.", theme, rem)
+                        }
+                    })
                 }
-            })
+            }
+            interactive_value_row(mut v, "replay-export-label", "Export", "Not available yet", theme, rem)
         })
     })
 }
