@@ -1,0 +1,601 @@
+namespace prophesee_capture
+
+priv fn settings_test_context() -> RecordingContext {
+    let context = RecordingContext.new()
+    context.intent = RecordingIntent.ResearchDeclared
+    context.loading_mode = LoadingMode.Shear
+    context.skin_sample = ContextText.Known("silicone sample")
+    context.drift_rate = QuantityValue.Unknown
+    context.contact_force = QuantityValue.Known(ContextQuantity {
+        value: 12.5
+        unit: ContextUnit.RawCounts
+    })
+    context.contact_timing = QuantityValue.NotApplicable
+    context.calibration_status = CalibrationStatus.Uncalibrated
+    context.calibration_reference = ContextText.Known("cal-ref-1")
+    context.reference_channel = ContextText.Known("external-trigger:1")
+    context.rig_identity = ContextText.Unknown
+    context.profile_identity = ContextText.NotApplicable
+    context.profile_sha256 = ContextText.Unknown
+    context.notes = ContextText.NotApplicable
+    context
+}
+
+priv fn settings_test_sha() -> str {
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}
+
+priv fn settings_test_binding_error(value: str) -> Option<ShortcutError> {
+    try {
+        let _ = normalize_binding(value)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn settings_test_set_binding_error(
+    shortcuts: PlaybackShortcuts,
+    action: PlaybackAction,
+    bindings: Vec<str>,
+) -> Option<ShortcutError> {
+    let candidate = shortcuts.clone()
+    try {
+        candidate.set_bindings(action, bindings)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn settings_test_apply_error(settings: Settings, edit: SettingsEdit) -> Option<SettingsError> {
+    try {
+        let _ = settings.apply(edit)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn settings_test_policy_error(
+    mut policy: SettingsPolicy,
+    edits: Vec<SettingsEdit>,
+) -> Option<SettingsError> {
+    try {
+        let _ = policy.apply(edits)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn settings_test_save_error(path: str, settings: Settings) -> Option<SettingsStoreError> needs { std.sys.Fs } {
+    try {
+        save_settings(path, settings)?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn settings_test_provenance_error(snapshot: ProvenanceSnapshot) -> Option<SettingsError> {
+    try {
+        snapshot.validate()?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn settings_test_summary_error(summary: RecordingProvenanceSummary) -> Option<SettingsError> {
+    try {
+        summary.validate()?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+test "settings defaults and playback shortcuts normalize and validate" {
+    let settings = Settings.default()
+    settings.validate()?
+    assert settings.output_dir == DEFAULT_OUTPUT_DIR
+    assert settings.accumulation_ms == DEFAULT_ACCUMULATION_MS
+    assert settings.fit_to_window
+    assert settings.default_source is DefaultSource.Camera
+    assert settings.window_size is WindowSize.MatchDisplay
+    assert settings.theme is ThemeMode.Dark
+    assert settings.developer_mode == false
+    assert settings.default_centre_view is CentreView.Events
+    assert settings.darken_bench_displays == false
+    assert settings.voice_commands
+    assert settings.auto_setup_bench == false
+    assert settings.auto_setup_camera_connect
+    assert settings.auto_setup_hot_pixel_calibration == false
+    assert settings.auto_setup_wavegen
+    assert settings.auto_setup_scope
+    assert settings.needle_scope_channel is ScopeChannel.Four
+    assert settings.needle_calibration is .None
+    assert settings.needle_soft_limits.min_mm == DEFAULT_NEEDLE_SOFT_LIMIT_MIN_MM
+    assert settings.needle_soft_limits.max_mm == DEFAULT_NEEDLE_SOFT_LIMIT_MAX_MM
+    assert settings.bench_preset.wavegen.waveform is WaveformFunction.Sine
+    assert settings.bench_preset.wavegen.frequency_hz == DEFAULT_WAVEGEN_FREQUENCY_HZ
+    assert settings.bench_preset.scope.ch4_scale_v_per_div == DEFAULT_SCOPE_CH4_SCALE_V_PER_DIV
+
+    let shortcuts = settings.playback_shortcuts.clone()
+    assert shortcuts.bindings(PlaybackAction.TogglePlayback).len() == 2u64
+    assert shortcuts.bindings(PlaybackAction.TogglePlayback).get_cloned(0) == .Some("space")
+    assert shortcuts.bindings(PlaybackAction.TogglePlayback).get_cloned(1) == .Some("k")
+    for action in PLAYBACK_ACTIONS {
+        assert action.config_key().len() > 0u64
+        assert action.label().len() > 0u64
+        assert PlaybackAction.from_config_key(action.config_key()) == .Some(action)
+        assert shortcuts.bindings(action).len() > 0u64
+    }
+    assert PlaybackAction.from_config_key("missing_action") == .None
+    assert normalize_binding(" CMD-Shift-A ")? == "shift-cmd-a"
+    assert normalize_binding("Alt-Shift-Left")? == "alt-shift-left"
+    assert normalize_binding("K")? == "shift-k"
+    assert settings_test_binding_error("") == .Some(ShortcutError.EmptyBinding)
+    assert settings_test_binding_error("shift") == .Some(ShortcutError.ModifierOnly)
+    assert settings_test_binding_error("ctrl-a-b") == .Some(ShortcutError.InvalidKeystroke { binding: "ctrl-a-b" })
+    assert settings_test_binding_error("ctrl-notakey") == .Some(ShortcutError.UnsupportedKey { key: "notakey" })
+    let conflict_bindings: Vec<str> = ["left"]
+    let conflict = settings_test_set_binding_error(shortcuts, PlaybackAction.TogglePlayback, conflict_bindings)
+    assert conflict == .Some(ShortcutError.DuplicateBinding { binding: "left" })
+    let changed = shortcuts.clone()
+    let toggle_bindings: Vec<str> = ["shift-space"]
+    changed.set_bindings(PlaybackAction.TogglePlayback, toggle_bindings)?
+    assert changed.bindings(PlaybackAction.TogglePlayback).get_cloned(0) == .Some("shift-space")
+    changed.validate()?
+    assert shortcuts.bindings(PlaybackAction.TogglePlayback).get_cloned(0) == .Some("space")
+    assert changed.describe().contains("Play / pause: shift-space")
+}
+
+test "settings validation rejects invalid values and preserves bounds" {
+    let settings = Settings.default()
+    assert settings_test_apply_error(settings, SettingsEdit.SetAccumulationMs(0u32)) == .Some(SettingsError.AccumulationOutOfRange { value: 0u32 })
+    assert settings_test_apply_error(settings, SettingsEdit.SetAccumulationMs(2_001u32)) == .Some(SettingsError.AccumulationOutOfRange { value: 2_001u32 })
+    assert settings_test_apply_error(settings, SettingsEdit.SetOutputDir("   ")) == .Some(SettingsError.EmptyOutputDirectory)
+    assert settings_test_apply_error(settings, SettingsEdit.SetOutputDir("bad\npath")) == .Some(SettingsError.InvalidOutputDirectory {
+        defect: DirectoryDefect.ContainsControl
+    })
+    let bad_bench = BenchPreset.new()
+    bad_bench.wavegen.frequency_hz = 0.0
+    assert settings_test_apply_error(settings, SettingsEdit.SetBenchPreset(bad_bench)) == .Some(SettingsError.BenchPreset {
+        source: BenchPresetError.WavegenFrequencyRange
+    })
+    let bad_wave = WavegenPreset.new()
+    bad_wave.waveform = WaveformFunction.Dc
+    bad_wave.offset_v = 6.0
+    let bad_wave_preset = BenchPreset.new()
+    bad_wave_preset.wavegen = bad_wave
+    assert settings_test_apply_error(settings, SettingsEdit.SetBenchPreset(bad_wave_preset)) == .Some(SettingsError.BenchPreset {
+        source: BenchPresetError.WavegenOffsetRange
+    })
+    let bad_scope = ScopePreset.new()
+    bad_scope.ch4_scale_v_per_div = 20.0
+    let bad_scope_preset = BenchPreset.new()
+    bad_scope_preset.scope = bad_scope
+    assert settings_test_apply_error(settings, SettingsEdit.SetBenchPreset(bad_scope_preset)) == .Some(SettingsError.BenchPreset {
+        source: BenchPresetError.ScopeScaleRange
+    })
+    let bad_limits = NeedleSoftLimits.new()
+    bad_limits.min_mm = 1.0
+    bad_limits.max_mm = 2.0
+    assert settings_test_apply_error(settings, SettingsEdit.SetNeedleSoftLimits(bad_limits)) == .Some(SettingsError.NeedleSoftLimits {
+        source: NeedleError.SoftLimitsBracketZero
+    })
+    let bad_calibration = NeedleCalibration.new(0.0, 0.0, 1u64, "fixture")
+    assert settings_test_apply_error(settings, SettingsEdit.SetNeedleCalibration(.Some(bad_calibration))) == .Some(SettingsError.NeedleCalibration {
+        source: NeedleError.CalibrationSlopeInvalid
+    })
+    let updated = settings.apply(SettingsEdit.SetOutputDir("recordings/new trial"))?
+    assert updated.output_dir == "recordings/new trial"
+    assert settings.output_dir == DEFAULT_OUTPUT_DIR
+    let calibrated = settings.apply(SettingsEdit.SetNeedleCalibration(.Some(NeedleCalibration.new(0.4, 1.5, 99u64, "cal fixture"))))?
+    match calibrated.needle_calibration {
+        .Some(_) => ()
+        .None => assert false
+    }
+}
+
+test "settings changes are transactional and policy revisions only advance on success" {
+    let original = Settings.default()
+    let updated = original.apply(SettingsEdit.SetTheme(ThemeMode.Light))?
+    assert original.theme is ThemeMode.Dark
+    assert updated.theme is ThemeMode.Light
+    let rejected = settings_test_apply_error(updated, SettingsEdit.SetAccumulationMs(0u32))
+    assert rejected == .Some(SettingsError.AccumulationOutOfRange { value: 0u32 })
+    assert updated.theme is ThemeMode.Light
+    assert updated.accumulation_ms == DEFAULT_ACCUMULATION_MS
+
+    let policy = SettingsPolicy.new(Settings.default())
+    let theme_edits: Vec<SettingsEdit> = [SettingsEdit.SetTheme(ThemeMode.System)]
+    let revision = policy.apply(theme_edits)?
+    assert revision == 2u64
+    assert policy.settings.theme is ThemeMode.System
+    let before_revision = policy.revision
+    let invalid_edits: Vec<SettingsEdit> = [SettingsEdit.SetAccumulationMs(0u32)]
+    let failure = settings_test_policy_error(mut policy, invalid_edits)
+    assert failure == .Some(SettingsError.AccumulationOutOfRange { value: 0u32 })
+    assert policy.revision == before_revision
+    assert policy.settings.theme is ThemeMode.System
+}
+
+test "settings parser recovers missing unknown legacy and invalid values with typed issues" {
+    let missing = parse_settings("")
+    assert missing.clean()
+    assert missing.settings.theme is ThemeMode.Dark
+    assert missing.settings.accumulation_ms == DEFAULT_ACCUMULATION_MS
+    let text = "unknown_key=1\nauto_connect_camera=false\ntheme=neon\naccumulation_ms=5000\nvoice_commands=maybe\noutput_dir=\nshortcut.toggle_playback=not a shortcut\nno_equals_line\n"
+    let outcome = parse_settings(text)
+    assert !outcome.clean()
+    assert outcome.recovered_corrupt
+    assert outcome.settings.theme is ThemeMode.Dark
+    assert outcome.settings.accumulation_ms == DEFAULT_ACCUMULATION_MS
+    assert outcome.settings.auto_setup_camera_connect == false
+    assert outcome.settings.voice_commands
+    assert outcome.settings.output_dir == DEFAULT_OUTPUT_DIR
+    assert outcome.settings.playback_shortcuts.bindings(PlaybackAction.TogglePlayback).len() == 2u64
+    let unknown_found = false
+    let legacy_found = false
+    let invalid_theme = false
+    let invalid_accumulation = false
+    let invalid_voice = false
+    let malformed_found = false
+    let invalid_shortcut = false
+    for issue in outcome.issues {
+        match issue.kind {
+            SettingsIssueKind.UnknownKey { key, .. } => {
+                if key == "unknown_key" {
+                    unknown_found = true
+                }
+            }
+            SettingsIssueKind.LegacyKey { from, to, .. } => {
+                if from == "auto_connect_camera" && to == "auto_setup_camera_connect" {
+                    legacy_found = true
+                }
+            }
+            SettingsIssueKind.InvalidValue { key, .. } => {
+                if key == "theme" {
+                    invalid_theme = true
+                }
+                if key == "accumulation_ms" {
+                    invalid_accumulation = true
+                }
+                if key == "voice_commands" {
+                    invalid_voice = true
+                }
+            }
+            SettingsIssueKind.InvalidShortcut { key, .. } => {
+                if key == "shortcut.toggle_playback" {
+                    invalid_shortcut = true
+                }
+            }
+            SettingsIssueKind.MalformedLine { .. } => malformed_found = true,
+            SettingsIssueKind.DuplicateKey { .. }
+            | SettingsIssueKind.InvalidEncoding
+            | SettingsIssueKind.IncompleteNeedleCalibration { .. }
+            | SettingsIssueKind.InvalidBenchPreset { .. }
+            | SettingsIssueKind.InvalidNeedleSoftLimits { .. }
+            | SettingsIssueKind.InvalidNeedleCalibration { .. }
+            | SettingsIssueKind.ValidationFailed { .. } => ()
+        }
+    }
+    assert unknown_found && legacy_found && invalid_theme && invalid_accumulation
+    assert invalid_voice && malformed_found && invalid_shortcut
+
+    let duplicate = parse_settings("theme=dark\ntheme=light\n")
+    assert duplicate.settings.theme is ThemeMode.Light
+    let duplicate_found = false
+    for issue in duplicate.issues {
+        match issue.kind {
+            SettingsIssueKind.DuplicateKey { key, .. } => {
+                if key == "theme" {
+                    duplicate_found = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert duplicate_found
+
+    let incomplete = parse_settings("needle_lvdt_zero_voltage_v=0.5\nneedle_lvdt_volts_per_mm=1.0\n")
+    assert incomplete.settings.needle_calibration is .None
+    let missing_units = false
+    let missing_provenance = false
+    for issue in incomplete.issues {
+        match issue.kind {
+            SettingsIssueKind.IncompleteNeedleCalibration { missing } => {
+                if missing is NeedleCalibrationKey.CalibratedUnixMs {
+                    missing_units = true
+                }
+                if missing is NeedleCalibrationKey.Provenance {
+                    missing_provenance = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert missing_units && missing_provenance
+
+    let conflict = parse_settings("shortcut.toggle_playback=left\nshortcut.seek_backward=left\n")
+    assert conflict.settings.playback_shortcuts.bindings(PlaybackAction.TogglePlayback).get_cloned(0) == .Some("space")
+        let reset_found = false
+        for issue in conflict.issues {
+            match issue.kind {
+                SettingsIssueKind.InvalidShortcut { key, defect, .. } => {
+                    if key == "playback_shortcuts" {
+                        match defect {
+                            ShortcutError.DuplicateBinding { binding } => {
+                                if binding == "left" {
+                                    reset_found = true
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        assert reset_found
+
+    let recovered = parse_settings("accumulation_ms=75\noutput_dir=clips%25trial\nbench_wavegen_frequency_hz=not-a-number\n")
+    assert recovered.settings.accumulation_ms == 75u32
+    assert recovered.settings.output_dir == "clips%trial"
+    assert recovered.settings.bench_preset.wavegen.frequency_hz == DEFAULT_WAVEGEN_FREQUENCY_HZ
+    assert !recovered.clean()
+}
+
+test "settings persistence roundtrips and invalid saves leave old file intact" {
+    provide { std.sys.MemFs } {
+        let missing = load_settings("/settings.conf")?
+        assert missing.clean()
+        assert missing.settings.theme is ThemeMode.Dark
+        let settings = Settings.default()
+        settings.output_dir = "recordings/trial 100%"
+        settings.accumulation_ms = 80u32
+        settings.fit_to_window = false
+        settings.default_source = DefaultSource.Replay
+        settings.window_size = WindowSize.Compact
+        settings.theme = ThemeMode.Light
+        settings.developer_mode = true
+        settings.default_centre_view = CentreView.Needle
+        settings.darken_bench_displays = true
+        settings.voice_commands = false
+        settings.auto_setup_bench = true
+        settings.auto_setup_camera_connect = false
+        settings.auto_setup_hot_pixel_calibration = true
+        settings.auto_setup_wavegen = false
+        settings.auto_setup_scope = false
+        settings.bench_preset.wavegen.waveform = WaveformFunction.Square
+        settings.bench_preset.wavegen.frequency_hz = 12.5
+        settings.bench_preset.wavegen.amplitude_vpp = 1.25
+        settings.bench_preset.wavegen.offset_v = 0.1
+        settings.bench_preset.wavegen.phase_deg = 45.0
+        settings.bench_preset.wavegen.sync = false
+        settings.bench_preset.scope.ch4_scale_v_per_div = 0.5
+        settings.bench_preset.scope.timebase_scale_s_per_div = 0.01
+        settings.needle_scope_channel = ScopeChannel.Two
+        settings.needle_soft_limits.min_mm = -3.5
+        settings.needle_soft_limits.max_mm = 3.5
+        settings.needle_calibration = .Some(NeedleCalibration.new(0.5, 1.0, 123_456u64, "bench fixture"))
+        settings.playback_shortcuts.set_bindings(PlaybackAction.TogglePlayback, ["shift-space"])?
+        save_settings("/settings.conf", settings)?
+        assert std.sys.Fs.exists("/settings.conf")?
+        let loaded = load_settings("/settings.conf")?
+        assert loaded.clean()
+        let restored = loaded.settings
+        assert restored.output_dir == "recordings/trial 100%"
+        assert restored.accumulation_ms == 80u32
+        assert restored.fit_to_window == false
+        assert restored.default_source is DefaultSource.Replay
+        assert restored.window_size is WindowSize.Compact
+        assert restored.theme is ThemeMode.Light
+        assert restored.developer_mode
+        assert restored.default_centre_view is CentreView.Needle
+        assert restored.darken_bench_displays
+        assert restored.voice_commands == false
+        assert restored.auto_setup_bench
+        assert restored.auto_setup_camera_connect == false
+        assert restored.auto_setup_hot_pixel_calibration
+        assert restored.auto_setup_wavegen == false
+        assert restored.auto_setup_scope == false
+        assert restored.bench_preset.wavegen.waveform is WaveformFunction.Square
+        assert restored.bench_preset.wavegen.frequency_hz == 12.5
+        assert restored.bench_preset.wavegen.amplitude_vpp == 1.25
+        assert restored.bench_preset.wavegen.offset_v == 0.1
+        assert restored.bench_preset.wavegen.phase_deg == 45.0
+        assert restored.bench_preset.wavegen.sync == false
+        assert restored.bench_preset.scope.ch4_scale_v_per_div == 0.5
+        assert restored.bench_preset.scope.timebase_scale_s_per_div == 0.01
+        assert restored.needle_scope_channel is ScopeChannel.Two
+        assert restored.needle_soft_limits.min_mm == -3.5
+        assert restored.needle_soft_limits.max_mm == 3.5
+        let calibration = restored.needle_calibration.clone()
+        match move calibration {
+            .Some(value) => {
+                assert value.zero_voltage_v == 0.5
+                assert value.volts_per_mm == 1.0
+                assert value.calibrated_unix_ms == 123_456u64
+                assert value.provenance == "bench fixture"
+            }
+            .None => assert false
+        }
+        assert restored.playback_shortcuts.bindings(PlaybackAction.TogglePlayback).get_cloned(0) == .Some("shift-space")
+        assert render_settings(restored) == render_settings(settings)
+
+        let invalid = Settings.default()
+        invalid.accumulation_ms = 0u32
+        let failure = settings_test_save_error("/invalid.conf", invalid)
+        match failure {
+            .Some(SettingsStoreError.Validation { source }) => {
+                assert source == SettingsError.AccumulationOutOfRange { value: 0u32 }
+            }
+            _ => assert false
+        }
+        assert !std.sys.Fs.exists("/invalid.conf")?
+        let rejected_existing = settings_test_save_error("/settings.conf", invalid)
+        match rejected_existing {
+            .Some(SettingsStoreError.Validation { source }) => {
+                assert source == SettingsError.AccumulationOutOfRange { value: 0u32 }
+            }
+            _ => assert false
+        }
+        let intact = load_settings("/settings.conf")?
+        assert intact.clean()
+        assert intact.settings.output_dir == "recordings/trial 100%"
+        assert intact.settings.accumulation_ms == 80u32
+    }
+}
+
+test "settings recording context persistence and provenance summary stay explicit" {
+    provide { std.sys.MemFs } {
+        let loaded_missing = load_recording_context("/context.bin")?
+        match loaded_missing {
+            .None => (),
+            .Some(_) => assert false,
+        }
+        let context = settings_test_context()
+        save_recording_context("/context.bin", context)?
+        let loaded_context = load_recording_context("/context.bin")?
+        match loaded_context {
+            .Some(decoded) => {
+                assert decoded.intent is RecordingIntent.ResearchDeclared
+                assert decoded.loading_mode is LoadingMode.Shear
+                assert ContextText.value_text(decoded.skin_sample) == "silicone sample"
+                assert decoded.drift_rate.state() is ContextValueState.Unknown
+                let .Some(force) = QuantityValue.value_quantity(decoded.contact_force) else { assert false; return }
+                assert force.value == 12.5
+                assert force.unit is ContextUnit.RawCounts
+                assert decoded.contact_timing.state() is ContextValueState.NotApplicable
+                assert decoded.calibration_status is CalibrationStatus.Uncalibrated
+                assert decoded.notes.state() is ContextValueState.NotApplicable
+            }
+            .None => assert false,
+        }
+    }
+
+    assert escape_config_value("a%b\nc\rd") == "a%25b%0Ac%0Dd"
+    assert unescape_config_value("a%25b%0Ac%0Dd") == .Some("a%b\nc\rd")
+    assert unescape_config_value("bad%2") == .None
+    assert unescape_config_value("bad%zz") == .None
+
+    let context = settings_test_context()
+    let summary = RecordingProvenanceSummary {
+        configuration_state: ProvenanceSnapshot.available(settings_test_sha())
+        device_capabilities: ProvenanceSnapshot.unavailable(SnapshotMissingReason.NotAvailableAtRecordingStart)
+        acknowledged_application: ProvenanceStatus.Available
+        context: context
+    }
+    summary.validate()?
+    let rendered = render_provenance_summary(summary)?
+    assert rendered.contains("configuration_state_status=available")
+    assert rendered.contains("configuration_state_sha256=${settings_test_sha()}")
+    assert rendered.contains("configuration_state_missing_reason=not_applicable")
+    assert rendered.contains("configuration_acknowledged_application_status=available")
+    assert rendered.contains("device_capabilities_status=unavailable")
+    assert rendered.contains("device_capabilities_sha256=unavailable")
+    assert rendered.contains("device_capabilities_missing_reason=not_available_at_recording_start")
+    assert rendered.contains("qualification=operator_declaration_not_validation")
+    assert rendered.contains("intent=research_declared")
+    assert rendered.contains("loading_mode=shear")
+    assert rendered.contains("contact_force.state=known")
+    assert rendered.contains("contact_force.unit=raw_counts")
+    assert rendered.contains("contact_timing.state=not_applicable")
+    assert rendered.contains("drift_rate.state=unknown")
+    assert rendered.contains("notes.state=not_applicable")
+
+    let missing_sha = ProvenanceSnapshot {
+        status: ProvenanceStatus.Available
+        sha256: .None
+        missing_reason: SnapshotMissingReason.NotApplicable
+    }
+    assert settings_test_provenance_error(missing_sha) == .Some(SettingsError.Provenance {
+        defect: ProvenanceDefect.MissingSha256
+    })
+    let unexpected_sha = ProvenanceSnapshot {
+        status: ProvenanceStatus.Unavailable
+        sha256: .Some(settings_test_sha())
+        missing_reason: SnapshotMissingReason.NotDeclared
+    }
+    assert settings_test_provenance_error(unexpected_sha) == .Some(SettingsError.Provenance {
+        defect: ProvenanceDefect.UnexpectedSha256
+    })
+    let bad_reason = ProvenanceSnapshot {
+        status: ProvenanceStatus.Unavailable
+        sha256: .None
+        missing_reason: SnapshotMissingReason.NotApplicable
+    }
+    assert settings_test_provenance_error(bad_reason) == .Some(SettingsError.Provenance {
+        defect: ProvenanceDefect.MissingReasonMismatch
+    })
+    let invalid_sha = ProvenanceSnapshot.available("not-a-sha")
+    assert settings_test_provenance_error(invalid_sha) == .Some(SettingsError.Provenance {
+        defect: ProvenanceDefect.InvalidSha256
+    })
+    let invalid_summary = RecordingProvenanceSummary {
+        configuration_state: ProvenanceSnapshot.available(settings_test_sha())
+        device_capabilities: ProvenanceSnapshot.unavailable(SnapshotMissingReason.NotDeclared)
+        acknowledged_application: ProvenanceStatus.LegacyUnknown
+        context: settings_test_context()
+    }
+    assert settings_test_summary_error(invalid_summary) == .Some(SettingsError.Provenance {
+        defect: ProvenanceDefect.MissingReasonMismatch
+    })
+}
+
+test "settings enum parsing covers every typed variant" {
+    for source in [DefaultSource.Camera, DefaultSource.Replay] {
+        assert DefaultSource.parse(source.as_str()) == .Some(source)
+        assert source.label().len() > 0u64
+    }
+    assert DefaultSource.parse("synthetic") == .None
+    for mode in [ThemeMode.Dark, ThemeMode.Light, ThemeMode.System] {
+        assert ThemeMode.parse(mode.as_str()) == .Some(mode)
+        assert mode.label().len() > 0u64
+    }
+    for size in [WindowSize.MatchDisplay, WindowSize.Large, WindowSize.Medium, WindowSize.Compact] {
+        assert WindowSize.parse(size.as_str()) == .Some(size)
+        assert size.label().len() > 0u64
+    }
+    for view in [CentreView.Events, CentreView.Split, CentreView.Piezo, CentreView.Needle] {
+        assert CentreView.parse(view.as_str()) == .Some(view)
+        assert view.label().len() > 0u64
+    }
+    for function in [
+        WaveformFunction.Sine,
+        WaveformFunction.Square,
+        WaveformFunction.Ramp,
+        WaveformFunction.Pulse,
+        WaveformFunction.Noise,
+        WaveformFunction.Dc,
+    ] {
+        assert WaveformFunction.parse(function.as_str()) == .Some(function)
+        assert function.label().len() > 0u64
+    }
+    for channel in [ScopeChannel.One, ScopeChannel.Two, ScopeChannel.Three, ScopeChannel.Four] {
+        assert ScopeChannel.parse(channel.label()) == .Some(channel)
+        assert ScopeChannel.from_number(channel.number()) == .Some(channel)
+    }
+    assert ScopeChannel.parse("CH5") == .None
+    assert ScopeChannel.from_number(0u8) == .None
+    for status in [ProvenanceStatus.Available, ProvenanceStatus.Unavailable, ProvenanceStatus.LegacyUnknown] {
+        assert ProvenanceStatus.parse(status.as_str()) == .Some(status)
+        assert status.label().len() > 0u64
+    }
+    assert ProvenanceStatus.parse_declared("available") == .Some(ProvenanceStatus.Available)
+    assert ProvenanceStatus.parse_declared("legacy_unknown") == .None
+    for reason in [
+        SnapshotMissingReason.NotApplicable,
+        SnapshotMissingReason.NotAvailableAtRecordingStart,
+        SnapshotMissingReason.NotDeclared,
+    ] {
+        assert SnapshotMissingReason.parse(reason.as_str()) == .Some(reason)
+        assert reason.label().len() > 0u64
+    }
+    assert SnapshotMissingReason.parse("missing") == .None
+    assert unescape_config_value("%00") == .None
+}

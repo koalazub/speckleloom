@@ -1,0 +1,1929 @@
+namespace prophesee_capture
+
+pub const SETTINGS_SCHEMA_VERSION: u16 = 1u16
+pub const MIN_ACCUMULATION_MS: u32 = 1u32
+pub const MAX_ACCUMULATION_MS: u32 = 2_000u32
+pub const DEFAULT_ACCUMULATION_MS: u32 = 50u32
+pub const DEFAULT_OUTPUT_DIR: str = "recordings"
+pub const DEFAULT_NEEDLE_SOFT_LIMIT_MIN_MM: f64 = -2.0
+pub const DEFAULT_NEEDLE_SOFT_LIMIT_MAX_MM: f64 = 2.0
+pub const DEFAULT_SCOPE_CH4_SCALE_V_PER_DIV: f64 = 0.2
+pub const DEFAULT_SCOPE_TIMEBASE_S_PER_DIV: f64 = 0.5
+pub const DEFAULT_WAVEGEN_FREQUENCY_HZ: f64 = 0.5
+pub const DEFAULT_WAVEGEN_AMPLITUDE_VPP: f64 = 0.36
+pub const DEFAULT_WAVEGEN_OFFSET_V: f64 = 0.18
+pub const DEFAULT_WAVEGEN_PHASE_DEG: f64 = 0.0
+pub const MIN_SCOPE_CH4_SCALE_V_PER_DIV: f64 = 0.001
+pub const MAX_SCOPE_CH4_SCALE_V_PER_DIV: f64 = 10.0
+pub const MIN_SCOPE_TIMEBASE_S_PER_DIV: f64 = 2e-9
+pub const MAX_SCOPE_TIMEBASE_S_PER_DIV: f64 = 50.0
+pub const MIN_WAVEGEN_FREQUENCY_HZ: f64 = 1e-6
+pub const MAX_WAVEGEN_FREQUENCY_HZ: f64 = 30_000_000.0
+pub const MIN_WAVEGEN_AMPLITUDE_VPP: f64 = 0.001
+pub const MAX_WAVEGEN_VPP_INTO_50OHM: f64 = 10.0
+pub const MAX_WAVEGEN_DC_OFFSET_V: f64 = 5.0
+pub const MAX_NEEDLE_PROVENANCE_BYTES: u64 = 512u64
+pub const MAX_OUTPUT_DIR_BYTES: u64 = 1_024u64
+pub const SETTINGS_QUALIFICATION: str = "operator_declaration_not_validation"
+
+@derive(Copy, Eq, Show)
+pub enum DefaultSource { Camera, Replay }
+
+pub fn DefaultSource.as_str(source: DefaultSource) -> str {
+    match source {
+        DefaultSource.Camera => "camera",
+        DefaultSource.Replay => "replay",
+    }
+}
+
+pub fn DefaultSource.parse(value: str) -> Option<DefaultSource> {
+    match value {
+        "camera" => .Some(DefaultSource.Camera),
+        "replay" => .Some(DefaultSource.Replay),
+        _ => .None,
+    }
+}
+
+pub fn DefaultSource.label(source: DefaultSource) -> str {
+    match source {
+        DefaultSource.Camera => "Camera",
+        DefaultSource.Replay => "Replay",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThemeMode { Dark, Light, System }
+
+pub fn ThemeMode.as_str(mode: ThemeMode) -> str {
+    match mode {
+        ThemeMode.Dark => "dark",
+        ThemeMode.Light => "light",
+        ThemeMode.System => "system",
+    }
+}
+
+pub fn ThemeMode.parse(value: str) -> Option<ThemeMode> {
+    match value {
+        "dark" => .Some(ThemeMode.Dark),
+        "light" => .Some(ThemeMode.Light),
+        "system" => .Some(ThemeMode.System),
+        _ => .None,
+    }
+}
+
+pub fn ThemeMode.label(mode: ThemeMode) -> str {
+    match mode {
+        ThemeMode.Dark => "Dark",
+        ThemeMode.Light => "Light",
+        ThemeMode.System => "System",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WindowSize { MatchDisplay, Large, Medium, Compact }
+
+pub fn WindowSize.as_str(size: WindowSize) -> str {
+    match size {
+        WindowSize.MatchDisplay => "match_display",
+        WindowSize.Large => "large",
+        WindowSize.Medium => "medium",
+        WindowSize.Compact => "compact",
+    }
+}
+
+pub fn WindowSize.parse(value: str) -> Option<WindowSize> {
+    match value {
+        "match_display" => .Some(WindowSize.MatchDisplay),
+        "large" => .Some(WindowSize.Large),
+        "medium" => .Some(WindowSize.Medium),
+        "compact" => .Some(WindowSize.Compact),
+        _ => .None,
+    }
+}
+
+pub fn WindowSize.label(size: WindowSize) -> str {
+    match size {
+        WindowSize.MatchDisplay => "Match display",
+        WindowSize.Large => "Large",
+        WindowSize.Medium => "Medium",
+        WindowSize.Compact => "Compact",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CentreView { Events, Split, Piezo, Needle }
+
+pub fn CentreView.as_str(view: CentreView) -> str {
+    match view {
+        CentreView.Events => "events",
+        CentreView.Split => "split",
+        CentreView.Piezo => "piezo",
+        CentreView.Needle => "needle",
+    }
+}
+
+pub fn CentreView.parse(value: str) -> Option<CentreView> {
+    match value {
+        "events" => .Some(CentreView.Events),
+        "split" => .Some(CentreView.Split),
+        "piezo" => .Some(CentreView.Piezo),
+        "needle" => .Some(CentreView.Needle),
+        _ => .None,
+    }
+}
+
+pub fn CentreView.label(view: CentreView) -> str {
+    match view {
+        CentreView.Events => "Events",
+        CentreView.Split => "Split",
+        CentreView.Piezo => "Contact",
+        CentreView.Needle => "Needle",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WaveformFunction { Sine, Square, Ramp, Pulse, Noise, Dc }
+
+pub fn WaveformFunction.as_str(function: WaveformFunction) -> str {
+    match function {
+        WaveformFunction.Sine => "sine",
+        WaveformFunction.Square => "square",
+        WaveformFunction.Ramp => "ramp",
+        WaveformFunction.Pulse => "pulse",
+        WaveformFunction.Noise => "noise",
+        WaveformFunction.Dc => "dc",
+    }
+}
+
+pub fn WaveformFunction.parse(value: str) -> Option<WaveformFunction> {
+    match value {
+        "sine" => .Some(WaveformFunction.Sine),
+        "square" => .Some(WaveformFunction.Square),
+        "ramp" => .Some(WaveformFunction.Ramp),
+        "pulse" => .Some(WaveformFunction.Pulse),
+        "noise" => .Some(WaveformFunction.Noise),
+        "dc" => .Some(WaveformFunction.Dc),
+        _ => .None,
+    }
+}
+
+pub fn WaveformFunction.label(function: WaveformFunction) -> str {
+    match function {
+        WaveformFunction.Sine => "Sine",
+        WaveformFunction.Square => "Square",
+        WaveformFunction.Ramp => "Ramp",
+        WaveformFunction.Pulse => "Pulse",
+        WaveformFunction.Noise => "Noise",
+        WaveformFunction.Dc => "DC",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScopeChannel { One, Two, Three, Four }
+
+pub fn ScopeChannel.number(channel: ScopeChannel) -> u8 {
+    match channel {
+        ScopeChannel.One => 1u8,
+        ScopeChannel.Two => 2u8,
+        ScopeChannel.Three => 3u8,
+        ScopeChannel.Four => 4u8,
+    }
+}
+
+pub fn ScopeChannel.from_number(number: u8) -> Option<ScopeChannel> {
+    match number {
+        1u8 => .Some(ScopeChannel.One),
+        2u8 => .Some(ScopeChannel.Two),
+        3u8 => .Some(ScopeChannel.Three),
+        4u8 => .Some(ScopeChannel.Four),
+        _ => .None,
+    }
+}
+
+pub fn ScopeChannel.parse(value: str) -> Option<ScopeChannel> {
+    let digits = try { value.trim().strip_prefix("CH")? } catch { std.NotFound { .. } => value.trim() }
+    let parsed = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if parsed > 4u64 {
+        return .None
+    }
+    ScopeChannel.from_number(parsed.to_u8())
+}
+
+pub fn ScopeChannel.label(channel: ScopeChannel) -> str {
+    match channel {
+        ScopeChannel.One => "CH1",
+        ScopeChannel.Two => "CH2",
+        ScopeChannel.Three => "CH3",
+        ScopeChannel.Four => "CH4",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlaybackAction {
+    TogglePlayback
+    SeekBackward
+    SeekForward
+    SeekBackwardLong
+    SeekForwardLong
+    StepBackward
+    StepForward
+    JumpStart
+    JumpEnd
+    SpeedDown
+    SpeedUp
+    ToggleLoop
+    SetInPoint
+    SetOutPoint
+    ClearRange
+}
+
+pub const PLAYBACK_ACTIONS: [PlaybackAction; 15] = [
+    PlaybackAction.TogglePlayback,
+    PlaybackAction.SeekBackward,
+    PlaybackAction.SeekForward,
+    PlaybackAction.SeekBackwardLong,
+    PlaybackAction.SeekForwardLong,
+    PlaybackAction.StepBackward,
+    PlaybackAction.StepForward,
+    PlaybackAction.JumpStart,
+    PlaybackAction.JumpEnd,
+    PlaybackAction.SpeedDown,
+    PlaybackAction.SpeedUp,
+    PlaybackAction.ToggleLoop,
+    PlaybackAction.SetInPoint,
+    PlaybackAction.SetOutPoint,
+    PlaybackAction.ClearRange,
+]
+
+pub fn PlaybackAction.config_key(action: PlaybackAction) -> str {
+    match action {
+        PlaybackAction.TogglePlayback => "toggle_playback",
+        PlaybackAction.SeekBackward => "seek_backward",
+        PlaybackAction.SeekForward => "seek_forward",
+        PlaybackAction.SeekBackwardLong => "seek_backward_long",
+        PlaybackAction.SeekForwardLong => "seek_forward_long",
+        PlaybackAction.StepBackward => "step_backward",
+        PlaybackAction.StepForward => "step_forward",
+        PlaybackAction.JumpStart => "jump_start",
+        PlaybackAction.JumpEnd => "jump_end",
+        PlaybackAction.SpeedDown => "speed_down",
+        PlaybackAction.SpeedUp => "speed_up",
+        PlaybackAction.ToggleLoop => "toggle_loop",
+        PlaybackAction.SetInPoint => "set_in_point",
+        PlaybackAction.SetOutPoint => "set_out_point",
+        PlaybackAction.ClearRange => "clear_range",
+    }
+}
+
+pub fn PlaybackAction.from_config_key(value: str) -> Option<PlaybackAction> {
+    for action in PLAYBACK_ACTIONS {
+        if action.config_key() == value {
+            return .Some(action)
+        }
+    }
+    .None
+}
+
+pub fn PlaybackAction.label(action: PlaybackAction) -> str {
+    match action {
+        PlaybackAction.TogglePlayback => "Play / pause",
+        PlaybackAction.SeekBackward => "Seek back 5 s",
+        PlaybackAction.SeekForward => "Seek forward 5 s",
+        PlaybackAction.SeekBackwardLong => "Seek back 10 s",
+        PlaybackAction.SeekForwardLong => "Seek forward 10 s",
+        PlaybackAction.StepBackward => "Step back one event",
+        PlaybackAction.StepForward => "Step forward one event",
+        PlaybackAction.JumpStart => "Jump to start",
+        PlaybackAction.JumpEnd => "Jump to end",
+        PlaybackAction.SpeedDown => "Slower playback",
+        PlaybackAction.SpeedUp => "Faster playback",
+        PlaybackAction.ToggleLoop => "Toggle loop playback",
+        PlaybackAction.SetInPoint => "Set loop In point",
+        PlaybackAction.SetOutPoint => "Set loop Out point",
+        PlaybackAction.ClearRange => "Clear loop range",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum NeedleCalibrationKey { ZeroVoltage, VoltsPerMillimeter, CalibratedUnixMs, Provenance }
+
+pub const NEEDLE_CALIBRATION_KEYS: [NeedleCalibrationKey; 4] = [
+    NeedleCalibrationKey.ZeroVoltage,
+    NeedleCalibrationKey.VoltsPerMillimeter,
+    NeedleCalibrationKey.CalibratedUnixMs,
+    NeedleCalibrationKey.Provenance,
+]
+
+pub fn NeedleCalibrationKey.config_key(key: NeedleCalibrationKey) -> str {
+    match key {
+        NeedleCalibrationKey.ZeroVoltage => "needle_lvdt_zero_voltage_v",
+        NeedleCalibrationKey.VoltsPerMillimeter => "needle_lvdt_volts_per_mm",
+        NeedleCalibrationKey.CalibratedUnixMs => "needle_lvdt_calibrated_unix_ms",
+        NeedleCalibrationKey.Provenance => "needle_lvdt_provenance",
+    }
+}
+
+pub enum SettingsStoreError {
+    Read { path: str, kind: std.sys.IoKind }
+    Write { path: str, kind: std.sys.IoKind }
+    Validation { source: SettingsError }
+    Context { source: ProtocolError }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DirectoryDefect { ContainsControl, TooLong }
+
+@derive(Eq, Show)
+pub enum ShortcutError {
+    EmptyBinding
+    InvalidKeystroke { binding: str }
+    ModifierOnly
+    UnsupportedKey { key: str }
+    ActionMissingBinding { action: PlaybackAction }
+    DuplicateBinding { binding: str }
+    ConfigurationInvalid
+}
+
+@derive(Copy, Eq, Show)
+pub enum BenchPresetError {
+    WavegenNonFinite
+    WavegenPhaseRange
+    WavegenOffsetRange
+    WavegenFrequencyRange
+    WavegenAmplitudeRange
+    ScopeScaleRange
+    ScopeTimebaseRange
+}
+
+@derive(Copy, Eq, Show)
+pub enum NeedleError {
+    SoftLimitsNotFinite
+    SoftLimitsOrder
+    SoftLimitsBracketZero
+    CalibrationZeroNotFinite
+    CalibrationSlopeInvalid
+    ProvenanceEmpty
+    ProvenanceTooLong
+    ProvenanceControl
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceStatus { Available, Unavailable, LegacyUnknown }
+
+pub fn ProvenanceStatus.as_str(status: ProvenanceStatus) -> str {
+    match status {
+        ProvenanceStatus.Available => "available",
+        ProvenanceStatus.Unavailable => "unavailable",
+        ProvenanceStatus.LegacyUnknown => "legacy_unknown",
+    }
+}
+
+pub fn ProvenanceStatus.parse(value: str) -> Option<ProvenanceStatus> {
+    match value {
+        "available" => .Some(ProvenanceStatus.Available),
+        "unavailable" => .Some(ProvenanceStatus.Unavailable),
+        "legacy_unknown" => .Some(ProvenanceStatus.LegacyUnknown),
+        _ => .None,
+    }
+}
+
+pub fn ProvenanceStatus.parse_declared(value: str) -> Option<ProvenanceStatus> {
+    match value {
+        "available" => .Some(ProvenanceStatus.Available),
+        "unavailable" => .Some(ProvenanceStatus.Unavailable),
+        _ => .None,
+    }
+}
+
+pub fn ProvenanceStatus.label(status: ProvenanceStatus) -> str {
+    match status {
+        ProvenanceStatus.Available => "Available",
+        ProvenanceStatus.Unavailable => "Not recorded",
+        ProvenanceStatus.LegacyUnknown => "Legacy unknown",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnapshotMissingReason { NotApplicable, NotAvailableAtRecordingStart, NotDeclared }
+
+pub fn SnapshotMissingReason.as_str(reason: SnapshotMissingReason) -> str {
+    match reason {
+        SnapshotMissingReason.NotApplicable => "not_applicable",
+        SnapshotMissingReason.NotAvailableAtRecordingStart => "not_available_at_recording_start",
+        SnapshotMissingReason.NotDeclared => "not_declared",
+    }
+}
+
+pub fn SnapshotMissingReason.parse(value: str) -> Option<SnapshotMissingReason> {
+    match value {
+        "not_applicable" => .Some(SnapshotMissingReason.NotApplicable),
+        "not_available_at_recording_start" => .Some(SnapshotMissingReason.NotAvailableAtRecordingStart),
+        "not_declared" => .Some(SnapshotMissingReason.NotDeclared),
+        _ => .None,
+    }
+}
+
+pub fn SnapshotMissingReason.label(reason: SnapshotMissingReason) -> str {
+    match reason {
+        SnapshotMissingReason.NotApplicable => "Not applicable",
+        SnapshotMissingReason.NotAvailableAtRecordingStart => "Not available at recording start",
+        SnapshotMissingReason.NotDeclared => "Not declared",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProvenanceDefect {
+    MissingSha256
+    UnexpectedSha256
+    InvalidSha256
+    MissingReasonMismatch
+}
+
+@derive(Eq, Show)
+pub enum SettingsError {
+    AccumulationOutOfRange { value: u32 }
+    EmptyOutputDirectory
+    InvalidOutputDirectory { defect: DirectoryDefect }
+    Shortcut { source: ShortcutError }
+    BenchPreset { source: BenchPresetError }
+    NeedleSoftLimits { source: NeedleError }
+    NeedleCalibration { source: NeedleError }
+    Provenance { defect: ProvenanceDefect }
+    InvalidContext { source: ProtocolError }
+}
+
+pub enum SettingsEdit {
+    SetAccumulationMs(u32)
+    SetFitToWindow(bool)
+    SetOutputDir(str)
+    SetDefaultSource(DefaultSource)
+    SetWindowSize(WindowSize)
+    SetTheme(ThemeMode)
+    SetPlaybackShortcuts(PlaybackShortcuts)
+    SetDeveloperMode(bool)
+    SetDefaultCentreView(CentreView)
+    SetDarkenBenchDisplays(bool)
+    SetVoiceCommands(bool)
+    SetAutoSetupBench(bool)
+    SetAutoSetupCameraConnect(bool)
+    SetAutoSetupHotPixelCalibration(bool)
+    SetAutoSetupWavegen(bool)
+    SetAutoSetupScope(bool)
+    SetBenchPreset(BenchPreset)
+    SetNeedleScopeChannel(ScopeChannel)
+    SetNeedleCalibration(Option<NeedleCalibration>)
+    SetNeedleSoftLimits(NeedleSoftLimits)
+}
+
+pub struct SettingsIssue {
+    pub kind: SettingsIssueKind
+}
+
+pub enum SettingsIssueKind {
+    UnknownKey { line: u64, key: str }
+    LegacyKey { line: u64, from: str, to: str }
+    InvalidValue { line: u64, key: str, value: str }
+    InvalidShortcut { line: u64, key: str, defect: ShortcutError }
+    MalformedLine { line: u64 }
+    DuplicateKey { line: u64, key: str }
+    InvalidEncoding
+    IncompleteNeedleCalibration { missing: NeedleCalibrationKey }
+    InvalidBenchPreset { defect: BenchPresetError }
+    InvalidNeedleSoftLimits { defect: NeedleError }
+    InvalidNeedleCalibration { defect: NeedleError }
+    ValidationFailed { defect: SettingsError }
+}
+
+pub struct SettingsLoadOutcome {
+    pub settings: Settings
+    pub issues: Vec<SettingsIssue>
+    pub recovered_corrupt: bool
+}
+
+pub struct WavegenPreset {
+    pub waveform: WaveformFunction
+    pub frequency_hz: f64
+    pub amplitude_vpp: f64
+    pub offset_v: f64
+    pub phase_deg: f64
+    pub sync: bool
+}
+
+pub fn WavegenPreset.new() -> WavegenPreset {
+    WavegenPreset {
+        waveform: WaveformFunction.Sine
+        frequency_hz: DEFAULT_WAVEGEN_FREQUENCY_HZ
+        amplitude_vpp: DEFAULT_WAVEGEN_AMPLITUDE_VPP
+        offset_v: DEFAULT_WAVEGEN_OFFSET_V
+        phase_deg: DEFAULT_WAVEGEN_PHASE_DEG
+        sync: true
+    }
+}
+
+pub fn WavegenPreset.validate(preset: WavegenPreset) -> () fails { BenchPresetError } {
+    if !std.f64.is_finite(preset.frequency_hz)
+        || !std.f64.is_finite(preset.amplitude_vpp)
+        || !std.f64.is_finite(preset.offset_v)
+        || !std.f64.is_finite(preset.phase_deg)
+    {
+        fail BenchPresetError.WavegenNonFinite
+    }
+    if preset.phase_deg < -360.0 || preset.phase_deg > 360.0 {
+        fail BenchPresetError.WavegenPhaseRange
+    }
+    if preset.offset_v.abs() > MAX_WAVEGEN_DC_OFFSET_V + 1e-9 {
+        fail BenchPresetError.WavegenOffsetRange
+    }
+    if preset.waveform is WaveformFunction.Dc {
+        return
+    }
+    if preset.frequency_hz < MIN_WAVEGEN_FREQUENCY_HZ
+        || preset.frequency_hz > MAX_WAVEGEN_FREQUENCY_HZ
+    {
+        fail BenchPresetError.WavegenFrequencyRange
+    }
+    if preset.amplitude_vpp < MIN_WAVEGEN_AMPLITUDE_VPP {
+        fail BenchPresetError.WavegenAmplitudeRange
+    }
+    let limit = MAX_WAVEGEN_VPP_INTO_50OHM - 2.0 * preset.offset_v.abs()
+    if preset.amplitude_vpp > limit + 1e-9 {
+        fail BenchPresetError.WavegenAmplitudeRange
+    }
+}
+
+pub struct ScopePreset {
+    pub ch4_scale_v_per_div: f64
+    pub timebase_scale_s_per_div: f64
+}
+
+pub fn ScopePreset.new() -> ScopePreset {
+    ScopePreset {
+        ch4_scale_v_per_div: DEFAULT_SCOPE_CH4_SCALE_V_PER_DIV
+        timebase_scale_s_per_div: DEFAULT_SCOPE_TIMEBASE_S_PER_DIV
+    }
+}
+
+pub fn ScopePreset.validate(preset: ScopePreset) -> () fails { BenchPresetError } {
+    if !std.f64.is_finite(preset.ch4_scale_v_per_div)
+        || preset.ch4_scale_v_per_div < MIN_SCOPE_CH4_SCALE_V_PER_DIV
+        || preset.ch4_scale_v_per_div > MAX_SCOPE_CH4_SCALE_V_PER_DIV
+    {
+        fail BenchPresetError.ScopeScaleRange
+    }
+    if !std.f64.is_finite(preset.timebase_scale_s_per_div)
+        || preset.timebase_scale_s_per_div < MIN_SCOPE_TIMEBASE_S_PER_DIV
+        || preset.timebase_scale_s_per_div > MAX_SCOPE_TIMEBASE_S_PER_DIV
+    {
+        fail BenchPresetError.ScopeTimebaseRange
+    }
+}
+
+pub struct BenchPreset {
+    pub wavegen: WavegenPreset
+    pub scope: ScopePreset
+}
+
+pub fn BenchPreset.new() -> BenchPreset {
+    BenchPreset { wavegen: WavegenPreset.new(), scope: ScopePreset.new() }
+}
+
+pub fn BenchPreset.validate(preset: BenchPreset) -> () fails { BenchPresetError } {
+    preset.wavegen.validate()?
+    preset.scope.validate()?
+}
+
+pub struct NeedleSoftLimits {
+    pub min_mm: f64
+    pub max_mm: f64
+}
+
+pub fn NeedleSoftLimits.new() -> NeedleSoftLimits {
+    NeedleSoftLimits { min_mm: DEFAULT_NEEDLE_SOFT_LIMIT_MIN_MM, max_mm: DEFAULT_NEEDLE_SOFT_LIMIT_MAX_MM }
+}
+
+pub fn NeedleSoftLimits.validate(limits: NeedleSoftLimits) -> () fails { NeedleError } {
+    if !std.f64.is_finite(limits.min_mm) || !std.f64.is_finite(limits.max_mm) {
+        fail NeedleError.SoftLimitsNotFinite
+    }
+    if limits.min_mm >= limits.max_mm {
+        fail NeedleError.SoftLimitsOrder
+    }
+    if limits.min_mm >= 0.0 || limits.max_mm <= 0.0 {
+        fail NeedleError.SoftLimitsBracketZero
+    }
+}
+
+pub struct NeedleCalibration {
+    pub zero_voltage_v: f64
+    pub volts_per_mm: f64
+    pub calibrated_unix_ms: u64
+    pub provenance: str
+}
+
+pub fn NeedleCalibration.new(
+    zero_voltage_v: f64,
+    volts_per_mm: f64,
+    calibrated_unix_ms: u64,
+    provenance: str,
+) -> NeedleCalibration {
+    NeedleCalibration {
+        zero_voltage_v: zero_voltage_v
+        volts_per_mm: volts_per_mm
+        calibrated_unix_ms: calibrated_unix_ms
+        provenance: provenance.clone()
+    }
+}
+
+pub fn NeedleCalibration.validate(calibration: NeedleCalibration) -> () fails { NeedleError } {
+    if !std.f64.is_finite(calibration.zero_voltage_v) {
+        fail NeedleError.CalibrationZeroNotFinite
+    }
+    if !std.f64.is_finite(calibration.volts_per_mm) || calibration.volts_per_mm == 0.0 {
+        fail NeedleError.CalibrationSlopeInvalid
+    }
+    if calibration.provenance.trim().len() == 0u64 {
+        fail NeedleError.ProvenanceEmpty
+    }
+    if calibration.provenance.len() > MAX_NEEDLE_PROVENANCE_BYTES {
+        fail NeedleError.ProvenanceTooLong
+    }
+    if settings_text_has_control(calibration.provenance) {
+        fail NeedleError.ProvenanceControl
+    }
+}
+
+pub struct PlaybackShortcuts {
+    pub toggle_playback: Vec<str>
+    pub seek_backward: Vec<str>
+    pub seek_forward: Vec<str>
+    pub seek_backward_long: Vec<str>
+    pub seek_forward_long: Vec<str>
+    pub step_backward: Vec<str>
+    pub step_forward: Vec<str>
+    pub jump_start: Vec<str>
+    pub jump_end: Vec<str>
+    pub speed_down: Vec<str>
+    pub speed_up: Vec<str>
+    pub toggle_loop: Vec<str>
+    pub set_in_point: Vec<str>
+    pub set_out_point: Vec<str>
+    pub clear_range: Vec<str>
+}
+
+pub fn PlaybackShortcuts.new() -> PlaybackShortcuts {
+    PlaybackShortcuts {
+        toggle_playback: ["space", "k"]
+        seek_backward: ["left"]
+        seek_forward: ["right"]
+        seek_backward_long: ["j"]
+        seek_forward_long: ["l"]
+        step_backward: [","]
+        step_forward: ["."]
+        jump_start: ["home"]
+        jump_end: ["end"]
+        speed_down: ["<"]
+        speed_up: [">"]
+        toggle_loop: ["shift-l"]
+        set_in_point: ["i"]
+        set_out_point: ["o"]
+        clear_range: ["shift-o"]
+    }
+}
+
+pub fn PlaybackShortcuts.bindings(shortcuts: PlaybackShortcuts, action: PlaybackAction) -> Vec<str> {
+    match action {
+        PlaybackAction.TogglePlayback => shortcuts.toggle_playback.clone(),
+        PlaybackAction.SeekBackward => shortcuts.seek_backward.clone(),
+        PlaybackAction.SeekForward => shortcuts.seek_forward.clone(),
+        PlaybackAction.SeekBackwardLong => shortcuts.seek_backward_long.clone(),
+        PlaybackAction.SeekForwardLong => shortcuts.seek_forward_long.clone(),
+        PlaybackAction.StepBackward => shortcuts.step_backward.clone(),
+        PlaybackAction.StepForward => shortcuts.step_forward.clone(),
+        PlaybackAction.JumpStart => shortcuts.jump_start.clone(),
+        PlaybackAction.JumpEnd => shortcuts.jump_end.clone(),
+        PlaybackAction.SpeedDown => shortcuts.speed_down.clone(),
+        PlaybackAction.SpeedUp => shortcuts.speed_up.clone(),
+        PlaybackAction.ToggleLoop => shortcuts.toggle_loop.clone(),
+        PlaybackAction.SetInPoint => shortcuts.set_in_point.clone(),
+        PlaybackAction.SetOutPoint => shortcuts.set_out_point.clone(),
+        PlaybackAction.ClearRange => shortcuts.clear_range.clone(),
+    }
+}
+
+pub fn PlaybackShortcuts.set_bindings_for_load(
+    mut shortcuts: PlaybackShortcuts,
+    action: PlaybackAction,
+    bindings: Vec<str>,
+) -> () fails { ShortcutError } {
+    let normalized: Vec<str> = []
+    for binding in bindings {
+        normalized.push(normalize_binding(binding)?)
+    }
+    match action {
+        PlaybackAction.TogglePlayback => shortcuts.toggle_playback = normalized,
+        PlaybackAction.SeekBackward => shortcuts.seek_backward = normalized,
+        PlaybackAction.SeekForward => shortcuts.seek_forward = normalized,
+        PlaybackAction.SeekBackwardLong => shortcuts.seek_backward_long = normalized,
+        PlaybackAction.SeekForwardLong => shortcuts.seek_forward_long = normalized,
+        PlaybackAction.StepBackward => shortcuts.step_backward = normalized,
+        PlaybackAction.StepForward => shortcuts.step_forward = normalized,
+        PlaybackAction.JumpStart => shortcuts.jump_start = normalized,
+        PlaybackAction.JumpEnd => shortcuts.jump_end = normalized,
+        PlaybackAction.SpeedDown => shortcuts.speed_down = normalized,
+        PlaybackAction.SpeedUp => shortcuts.speed_up = normalized,
+        PlaybackAction.ToggleLoop => shortcuts.toggle_loop = normalized,
+        PlaybackAction.SetInPoint => shortcuts.set_in_point = normalized,
+        PlaybackAction.SetOutPoint => shortcuts.set_out_point = normalized,
+        PlaybackAction.ClearRange => shortcuts.clear_range = normalized,
+    }
+}
+
+pub fn PlaybackShortcuts.set_bindings(
+    mut shortcuts: PlaybackShortcuts,
+    action: PlaybackAction,
+    bindings: Vec<str>,
+) -> () fails { ShortcutError } {
+    let candidate = shortcuts.clone()
+    candidate.set_bindings_for_load(action, bindings)?
+    candidate.validate()?
+    shortcuts = candidate
+}
+
+pub fn PlaybackShortcuts.validate(shortcuts: PlaybackShortcuts) -> () fails { ShortcutError } {
+    let seen: Vec<str> = []
+    for action in PLAYBACK_ACTIONS {
+        let bindings = shortcuts.bindings(action)
+        if bindings.len() == 0u64 {
+            fail ShortcutError.ActionMissingBinding { action: action }
+        }
+        for binding in bindings {
+            let normalized = normalize_binding(binding)?
+            let duplicate = seen_has_binding(seen, normalized)
+            if duplicate {
+                fail ShortcutError.DuplicateBinding { binding: normalized }
+            }
+            seen.push(normalized)
+        }
+    }
+}
+
+pub fn PlaybackShortcuts.describe(shortcuts: PlaybackShortcuts) -> str {
+    let out = ""
+    for action in PLAYBACK_ACTIONS {
+        out.push(action.label())
+        out.push(": ")
+        out.push(shortcut_display_bindings(shortcuts.bindings(action)))
+        out.push("\n")
+    }
+    out
+}
+
+pub fn normalize_binding(value: str) -> str fails { ShortcutError } {
+    let trimmed = value.trim()
+    if trimmed.len() == 0u64 {
+        fail ShortcutError.EmptyBinding
+    }
+    let parts = trimmed.split("-")
+    let count = parts.len()
+    if count == 0u64 {
+        fail ShortcutError.InvalidKeystroke { binding: value.clone() }
+    }
+    let control = false
+    let alt = false
+    let shift = false
+    let platform = false
+    let function = false
+    let key = ""
+    let i = 0u64
+    while i < count {
+        let part = parts.get_cloned(i) ?? ""
+        let lower = std.text.ascii_lower_str(part)
+        if i + 1u64 == count {
+            if is_shortcut_modifier(lower) {
+                fail ShortcutError.ModifierOnly
+            }
+            if lower.len() == 0u64 {
+                fail ShortcutError.InvalidKeystroke { binding: value.clone() }
+            }
+            if part.len() == 1u64 {
+                let byte = part.byte(0u64)
+                if byte >= 'A' && byte <= 'Z' {
+                    shift = true
+                }
+            }
+            key = lower
+        } else {
+            match lower {
+                "ctrl" => control = true,
+                "alt" => alt = true,
+                "shift" => shift = true,
+                "fn" => function = true,
+                "secondary" | "cmd" | "super" | "win" => platform = true,
+                _ => fail ShortcutError.InvalidKeystroke { binding: value.clone() },
+            }
+        }
+        i += 1u64
+    }
+    if !valid_shortcut_key(key) {
+        fail ShortcutError.UnsupportedKey { key: key.clone() }
+    }
+    let binding = ""
+    if control {
+        binding.push("ctrl-")
+    }
+    if alt {
+        binding.push("alt-")
+    }
+    if shift {
+        binding.push("shift-")
+    }
+    if platform {
+        binding.push("cmd-")
+    }
+    if function {
+        binding.push("fn-")
+    }
+    binding.push(key)
+    binding
+}
+
+pub struct Settings {
+    pub output_dir: str
+    pub accumulation_ms: u32
+    pub fit_to_window: bool
+    pub default_source: DefaultSource
+    pub window_size: WindowSize
+    pub theme: ThemeMode
+    pub playback_shortcuts: PlaybackShortcuts
+    pub developer_mode: bool
+    pub default_centre_view: CentreView
+    pub darken_bench_displays: bool
+    pub voice_commands: bool
+    pub auto_setup_bench: bool
+    pub auto_setup_camera_connect: bool
+    pub auto_setup_hot_pixel_calibration: bool
+    pub auto_setup_wavegen: bool
+    pub auto_setup_scope: bool
+    pub bench_preset: BenchPreset
+    pub needle_scope_channel: ScopeChannel
+    pub needle_calibration: Option<NeedleCalibration>
+    pub needle_soft_limits: NeedleSoftLimits
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {
+        output_dir: DEFAULT_OUTPUT_DIR
+        accumulation_ms: DEFAULT_ACCUMULATION_MS
+        fit_to_window: true
+        default_source: DefaultSource.Camera
+        window_size: WindowSize.MatchDisplay
+        theme: ThemeMode.Dark
+        playback_shortcuts: PlaybackShortcuts.new()
+        developer_mode: false
+        default_centre_view: CentreView.Events
+        darken_bench_displays: false
+        voice_commands: true
+        auto_setup_bench: false
+        auto_setup_camera_connect: true
+        auto_setup_hot_pixel_calibration: false
+        auto_setup_wavegen: true
+        auto_setup_scope: true
+        bench_preset: BenchPreset.new()
+        needle_scope_channel: ScopeChannel.Four
+        needle_calibration: .None
+        needle_soft_limits: NeedleSoftLimits.new()
+    }
+}
+
+pub fn Settings.validate(settings: Settings) -> () fails { SettingsError } {
+    if settings.accumulation_ms < MIN_ACCUMULATION_MS
+        || settings.accumulation_ms > MAX_ACCUMULATION_MS
+    {
+        fail SettingsError.AccumulationOutOfRange { value: settings.accumulation_ms }
+    }
+    if settings.output_dir.trim().len() == 0u64 {
+        fail SettingsError.EmptyOutputDirectory
+    }
+    if settings.output_dir.len() > MAX_OUTPUT_DIR_BYTES {
+        fail SettingsError.InvalidOutputDirectory { defect: DirectoryDefect.TooLong }
+    }
+    if settings_text_has_control(settings.output_dir) {
+        fail SettingsError.InvalidOutputDirectory { defect: DirectoryDefect.ContainsControl }
+    }
+    try { settings.playback_shortcuts.validate()? } catch {
+        err => fail SettingsError.Shortcut { source: err }
+    }
+    try { settings.bench_preset.validate()? } catch {
+        err => fail SettingsError.BenchPreset { source: err }
+    }
+    try { settings.needle_soft_limits.validate()? } catch {
+        err => fail SettingsError.NeedleSoftLimits { source: err }
+    }
+    let calibration_opt = settings.needle_calibration.clone()
+    match move calibration_opt {
+        .Some(calibration) => {
+            try { calibration.validate()? } catch {
+                err => fail SettingsError.NeedleCalibration { source: err }
+            }
+        }
+        .None => ()
+    }
+}
+
+pub fn Settings.apply(settings: Settings, edit: SettingsEdit) -> Settings fails { SettingsError } {
+    let candidate = settings.clone()
+    match edit {
+        SettingsEdit.SetAccumulationMs(value) => candidate.accumulation_ms = value,
+        SettingsEdit.SetFitToWindow(value) => candidate.fit_to_window = value,
+        SettingsEdit.SetOutputDir(value) => candidate.output_dir = value.clone(),
+        SettingsEdit.SetDefaultSource(value) => candidate.default_source = value,
+        SettingsEdit.SetWindowSize(value) => candidate.window_size = value,
+        SettingsEdit.SetTheme(value) => candidate.theme = value,
+        SettingsEdit.SetPlaybackShortcuts(value) => {
+            candidate.playback_shortcuts = value.clone()
+        }
+        SettingsEdit.SetDeveloperMode(value) => candidate.developer_mode = value,
+        SettingsEdit.SetDefaultCentreView(value) => candidate.default_centre_view = value,
+        SettingsEdit.SetDarkenBenchDisplays(value) => candidate.darken_bench_displays = value,
+        SettingsEdit.SetVoiceCommands(value) => candidate.voice_commands = value,
+        SettingsEdit.SetAutoSetupBench(value) => candidate.auto_setup_bench = value,
+        SettingsEdit.SetAutoSetupCameraConnect(value) => {
+            candidate.auto_setup_camera_connect = value
+        }
+        SettingsEdit.SetAutoSetupHotPixelCalibration(value) => {
+            candidate.auto_setup_hot_pixel_calibration = value
+        }
+        SettingsEdit.SetAutoSetupWavegen(value) => candidate.auto_setup_wavegen = value,
+        SettingsEdit.SetAutoSetupScope(value) => candidate.auto_setup_scope = value,
+        SettingsEdit.SetBenchPreset(value) => candidate.bench_preset = value.clone(),
+        SettingsEdit.SetNeedleScopeChannel(value) => candidate.needle_scope_channel = value,
+        SettingsEdit.SetNeedleCalibration(value) => candidate.needle_calibration = value.clone(),
+        SettingsEdit.SetNeedleSoftLimits(value) => candidate.needle_soft_limits = value.clone(),
+    }
+    candidate.validate()?
+    candidate
+}
+
+pub fn apply_edits(settings: Settings, edits: Vec<SettingsEdit>) -> Settings fails { SettingsError } {
+    let candidate = settings.clone()
+    for edit in edits {
+        candidate = candidate.apply(edit)?
+    }
+    candidate
+}
+
+pub struct SettingsPolicy {
+    pub settings: Settings
+    pub revision: u64
+}
+
+pub fn SettingsPolicy.new(settings: Settings) -> SettingsPolicy {
+    SettingsPolicy { settings: settings.clone(), revision: 1u64 }
+}
+
+pub fn SettingsPolicy.apply(mut policy: SettingsPolicy, edits: Vec<SettingsEdit>) -> u64 fails { SettingsError } {
+    let candidate = apply_edits(policy.settings, edits)?
+    policy.settings = candidate
+    let next = policy.revision.wrapping_add(1u64)
+    policy.revision = if next == 0u64 { 1u64 } else { next }
+    policy.revision
+}
+
+pub fn escape_config_value(value: str) -> str {
+    value.replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
+}
+
+pub fn unescape_config_value(value: str) -> Option<str> {
+    let out = ""
+    let first = true
+    for part in value.split("%") {
+        if first {
+            out.push(part)
+            first = false
+        } else {
+            if part.len() < 2u64 {
+                return .None
+            }
+            if part.starts_with("25") {
+                out.push("%")
+                out.push(settings_strip_prefix(part, "25"))
+            } else if part.starts_with("0A") {
+                out.push("\n")
+                out.push(settings_strip_prefix(part, "0A"))
+            } else if part.starts_with("0a") {
+                out.push("\n")
+                out.push(settings_strip_prefix(part, "0a"))
+            } else if part.starts_with("0D") {
+                out.push("\r")
+                out.push(settings_strip_prefix(part, "0D"))
+            } else if part.starts_with("0d") {
+                out.push("\r")
+                out.push(settings_strip_prefix(part, "0d"))
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some(out)
+}
+
+pub fn render_settings(settings: Settings) -> str {
+    let out = ""
+    out.push("schema_version=1\n")
+    out.push("output_dir=")
+    out.push(escape_config_value(settings.output_dir))
+    out.push("\n")
+    out.push("accumulation_ms=${settings.accumulation_ms}\n")
+    out.push("fit_to_window=${settings.fit_to_window}\n")
+    out.push("default_source=${settings.default_source.as_str()}\n")
+    out.push("window_size=${settings.window_size.as_str()}\n")
+    out.push("theme=${settings.theme.as_str()}\n")
+    out.push("developer_mode=${settings.developer_mode}\n")
+    out.push("default_centre_view=${settings.default_centre_view.as_str()}\n")
+    out.push("darken_bench_displays=${settings.darken_bench_displays}\n")
+    out.push("voice_commands=${settings.voice_commands}\n")
+    out.push("auto_setup_bench=${settings.auto_setup_bench}\n")
+    out.push("auto_setup_camera_connect=${settings.auto_setup_camera_connect}\n")
+    out.push("auto_setup_hot_pixel_calibration=${settings.auto_setup_hot_pixel_calibration}\n")
+    out.push("auto_setup_wavegen=${settings.auto_setup_wavegen}\n")
+    out.push("auto_setup_scope=${settings.auto_setup_scope}\n")
+    out.push("bench_wavegen_waveform=${settings.bench_preset.wavegen.waveform.as_str()}\n")
+    push_float_setting(mut out, "bench_wavegen_frequency_hz", settings.bench_preset.wavegen.frequency_hz)
+    push_float_setting(mut out, "bench_wavegen_amplitude_vpp", settings.bench_preset.wavegen.amplitude_vpp)
+    push_float_setting(mut out, "bench_wavegen_offset_v", settings.bench_preset.wavegen.offset_v)
+    push_float_setting(mut out, "bench_wavegen_phase_deg", settings.bench_preset.wavegen.phase_deg)
+    out.push("bench_wavegen_sync=${settings.bench_preset.wavegen.sync}\n")
+    push_float_setting(
+        mut out,
+        "bench_scope_ch4_scale_v_per_div",
+        settings.bench_preset.scope.ch4_scale_v_per_div,
+    )
+    push_float_setting(
+        mut out,
+        "bench_scope_timebase_scale_s_per_div",
+        settings.bench_preset.scope.timebase_scale_s_per_div,
+    )
+    out.push("needle_scope_channel=${settings.needle_scope_channel.number()}\n")
+    push_float_setting(mut out, "needle_soft_limit_min_mm", settings.needle_soft_limits.min_mm)
+    push_float_setting(mut out, "needle_soft_limit_max_mm", settings.needle_soft_limits.max_mm)
+    let calibration_opt = settings.needle_calibration.clone()
+    match move calibration_opt {
+        .Some(calibration) => {
+            push_float_setting(mut out, "needle_lvdt_zero_voltage_v", calibration.zero_voltage_v)
+            push_float_setting(mut out, "needle_lvdt_volts_per_mm", calibration.volts_per_mm)
+            out.push("needle_lvdt_calibrated_unix_ms=${calibration.calibrated_unix_ms}\n")
+            out.push("needle_lvdt_provenance=")
+            out.push(escape_config_value(calibration.provenance))
+            out.push("\n")
+        }
+        .None => ()
+    }
+    for action in PLAYBACK_ACTIONS {
+        out.push("shortcut.")
+        out.push(action.config_key())
+        out.push("=")
+        let bindings = settings.playback_shortcuts.bindings(action)
+        out.push(std.text.join(bindings, ";"))
+        out.push("\n")
+    }
+    out
+}
+
+pub fn parse_settings(text: str) -> SettingsLoadOutcome {
+    let settings = Settings.default()
+    let issues: Vec<SettingsIssue> = []
+    let recovered_corrupt = false
+    let seen_keys: Vec<str> = []
+    let shortcuts_touched = false
+    let needle_zero_voltage_v: Option<f64> = .None
+    let needle_volts_per_mm: Option<f64> = .None
+    let needle_calibrated_unix_ms: Option<u64> = .None
+    let needle_provenance: Option<str> = .None
+    let line_index = 0u64
+    for raw_line in text.lines() {
+        let line = line_index + 1u64
+        line_index += 1u64
+        if settings_line_has_nul(raw_line) {
+            recovered_corrupt = true
+            issues.push(SettingsIssue {
+                kind: SettingsIssueKind.MalformedLine { line: line }
+            })
+            continue
+        }
+        let trimmed = raw_line.trim()
+        if trimmed.len() == 0u64 || trimmed.starts_with("#") {
+            continue
+        }
+        let pair_option: Option<std.text.Pair> = try { .Some(trimmed.split_once("=")?) } catch {
+            std.NotFound { .. } => .None
+        }
+        let .Some(pair) = pair_option else {
+            recovered_corrupt = true
+            issues.push(SettingsIssue {
+                kind: SettingsIssueKind.MalformedLine { line: line }
+            })
+            continue
+        }
+        let key = pair.before.trim()
+        let value = pair.after.trim()
+        if key.len() == 0u64 {
+            recovered_corrupt = true
+            issues.push(SettingsIssue {
+                kind: SettingsIssueKind.MalformedLine { line: line }
+            })
+            continue
+        }
+        let mapped = legacy_settings_key(key)
+        match move mapped {
+            .Some(new_key) => {
+                issues.push(SettingsIssue {
+                    kind: SettingsIssueKind.LegacyKey {
+                        line: line
+                        from: key.clone()
+                        to: new_key.clone()
+                    }
+                })
+                key = new_key
+            }
+            .None => ()
+        }
+        let duplicate = seen_has_binding(seen_keys, key)
+        if duplicate {
+            issues.push(SettingsIssue {
+                kind: SettingsIssueKind.DuplicateKey { line: line, key: key.clone() }
+            })
+        } else {
+            seen_keys.push(key.clone())
+        }
+        let shortcut_prefix = "shortcut."
+        if key.starts_with(shortcut_prefix) {
+            let action_key = try { key.strip_prefix(shortcut_prefix)? } catch {
+                std.NotFound { .. } => ""
+            }
+            match PlaybackAction.from_config_key(action_key) {
+                .Some(action) => {
+                    shortcuts_touched = true
+                    let bindings: Vec<str> = []
+                    for part in value.split(";") {
+                        let binding = part.trim()
+                        if binding.len() > 0u64 {
+                            bindings.push(binding)
+                        }
+                    }
+                    try { settings.playback_shortcuts.set_bindings_for_load(action, bindings)? } catch {
+                        err => issues.push(SettingsIssue {
+                            kind: SettingsIssueKind.InvalidShortcut {
+                                line: line
+                                key: key.clone()
+                                defect: err
+                            }
+                        })
+                    }
+                }
+                .None => issues.push(SettingsIssue {
+                    kind: SettingsIssueKind.UnknownKey { line: line, key: key.clone() }
+                }),
+            }
+            continue
+        }
+        match key {
+            "schema_version" => {
+                if value != "1" {
+                    issues.push(SettingsIssue {
+                        kind: SettingsIssueKind.InvalidValue {
+                            line: line
+                            key: key.clone()
+                            value: value.clone()
+                        }
+                    })
+                }
+            }
+            "output_dir" => match unescape_config_value(value) {
+                .Some(decoded) => settings.output_dir = decoded,
+                .None => issues.push(SettingsIssue {
+                    kind: SettingsIssueKind.InvalidValue {
+                        line: line
+                        key: key.clone()
+                        value: value.clone()
+                    }
+                }),
+            },
+            "accumulation_ms" => match parse_u32_setting(value) {
+                .Some(parsed) if parsed >= MIN_ACCUMULATION_MS && parsed <= MAX_ACCUMULATION_MS => {
+                    settings.accumulation_ms = parsed
+                }
+                _ => issues.push(SettingsIssue {
+                    kind: SettingsIssueKind.InvalidValue {
+                        line: line
+                        key: key.clone()
+                        value: value.clone()
+                    }
+                }),
+            },
+            "fit_to_window" => match parse_bool_setting(value) {
+                .Some(parsed) => settings.fit_to_window = parsed,
+                .None => issues.push(SettingsIssue {
+                    kind: SettingsIssueKind.InvalidValue {
+                        line: line
+                        key: key.clone()
+                        value: value.clone()
+                    }
+                }),
+            },
+            "default_source" => match DefaultSource.parse(value) {
+                .Some(parsed) => settings.default_source = parsed,
+                .None => issues.push(SettingsIssue {
+                    kind: SettingsIssueKind.InvalidValue {
+                        line: line
+                        key: key.clone()
+                        value: value.clone()
+                    }
+                }),
+            },
+            "window_size" => match WindowSize.parse(value) {
+                .Some(parsed) => settings.window_size = parsed,
+                .None => issues.push(SettingsIssue {
+                    kind: SettingsIssueKind.InvalidValue {
+                        line: line
+                        key: key.clone()
+                        value: value.clone()
+                    }
+                }),
+            },
+            "theme" => match ThemeMode.parse(value) {
+                .Some(parsed) => settings.theme = parsed,
+                .None => issues.push(SettingsIssue {
+                    kind: SettingsIssueKind.InvalidValue {
+                        line: line
+                        key: key.clone()
+                        value: value.clone()
+                    }
+                }),
+            },
+            "developer_mode" => match parse_bool_setting(value) {
+                .Some(parsed) => settings.developer_mode = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "default_centre_view" => match CentreView.parse(value) {
+                .Some(parsed) => settings.default_centre_view = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "darken_bench_displays" => match parse_bool_setting(value) {
+                .Some(parsed) => settings.darken_bench_displays = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "voice_commands" => match parse_bool_setting(value) {
+                .Some(parsed) => settings.voice_commands = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "auto_setup_bench" => match parse_bool_setting(value) {
+                .Some(parsed) => settings.auto_setup_bench = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "auto_setup_camera_connect" => match parse_bool_setting(value) {
+                .Some(parsed) => settings.auto_setup_camera_connect = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "auto_setup_hot_pixel_calibration" => match parse_bool_setting(value) {
+                .Some(parsed) => settings.auto_setup_hot_pixel_calibration = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "auto_setup_wavegen" => match parse_bool_setting(value) {
+                .Some(parsed) => settings.auto_setup_wavegen = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "auto_setup_scope" => match parse_bool_setting(value) {
+                .Some(parsed) => settings.auto_setup_scope = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "bench_wavegen_waveform" => match WaveformFunction.parse(value) {
+                .Some(parsed) => settings.bench_preset.wavegen.waveform = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "bench_wavegen_frequency_hz" => match parse_f64_setting(value) {
+                .Some(parsed) => settings.bench_preset.wavegen.frequency_hz = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "bench_wavegen_amplitude_vpp" => match parse_f64_setting(value) {
+                .Some(parsed) => settings.bench_preset.wavegen.amplitude_vpp = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "bench_wavegen_offset_v" => match parse_f64_setting(value) {
+                .Some(parsed) => settings.bench_preset.wavegen.offset_v = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "bench_wavegen_phase_deg" => match parse_f64_setting(value) {
+                .Some(parsed) => settings.bench_preset.wavegen.phase_deg = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "bench_wavegen_sync" => match parse_bool_setting(value) {
+                .Some(parsed) => settings.bench_preset.wavegen.sync = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "bench_scope_ch4_scale_v_per_div" => match parse_f64_setting(value) {
+                .Some(parsed) => settings.bench_preset.scope.ch4_scale_v_per_div = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "bench_scope_timebase_scale_s_per_div" => match parse_f64_setting(value) {
+                .Some(parsed) => settings.bench_preset.scope.timebase_scale_s_per_div = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "needle_scope_channel" => match ScopeChannel.parse(value) {
+                .Some(parsed) => settings.needle_scope_channel = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "needle_soft_limit_min_mm" => match parse_f64_setting(value) {
+                .Some(parsed) => settings.needle_soft_limits.min_mm = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "needle_soft_limit_max_mm" => match parse_f64_setting(value) {
+                .Some(parsed) => settings.needle_soft_limits.max_mm = parsed,
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "needle_lvdt_zero_voltage_v" => match parse_f64_setting(value) {
+                .Some(parsed) => needle_zero_voltage_v = .Some(parsed),
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "needle_lvdt_volts_per_mm" => match parse_f64_setting(value) {
+                .Some(parsed) => needle_volts_per_mm = .Some(parsed),
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "needle_lvdt_calibrated_unix_ms" => match parse_u64_setting(value) {
+                .Some(parsed) => needle_calibrated_unix_ms = .Some(parsed),
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            "needle_lvdt_provenance" => match unescape_config_value(value) {
+                .Some(parsed) => needle_provenance = .Some(parsed),
+                .None => invalid_setting_issue(mut issues, line, key, value),
+            },
+            _ => issues.push(SettingsIssue {
+                kind: SettingsIssueKind.UnknownKey { line: line, key: key.clone() }
+            }),
+        }
+    }
+    if shortcuts_touched {
+        let shortcut_defect: Option<ShortcutError> = try {
+            settings.playback_shortcuts.validate()?;
+            .None
+        } catch {
+            err => .Some(err)
+        }
+        match shortcut_defect {
+            .Some(defect) => {
+                settings.playback_shortcuts = PlaybackShortcuts.new()
+                issues.push(SettingsIssue {
+                    kind: SettingsIssueKind.InvalidShortcut {
+                        line: 0u64
+                        key: "playback_shortcuts"
+                        defect: defect
+                    }
+                })
+            }
+            .None => ()
+        }
+    }
+    if settings.output_dir.trim().len() == 0u64
+        || settings.output_dir.len() > MAX_OUTPUT_DIR_BYTES
+        || settings_text_has_control(settings.output_dir)
+    {
+        settings.output_dir = DEFAULT_OUTPUT_DIR
+        issues.push(SettingsIssue {
+            kind: SettingsIssueKind.InvalidValue {
+                line: 0u64
+                key: "output_dir"
+                value: ""
+            }
+        })
+    }
+    let bench_defect: Option<BenchPresetError> = try {
+        settings.bench_preset.validate()?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match bench_defect {
+        .Some(defect) => {
+            settings.bench_preset = BenchPreset.new()
+            issues.push(SettingsIssue {
+                kind: SettingsIssueKind.InvalidBenchPreset { defect: defect }
+            })
+        }
+        .None => ()
+    }
+    let limits_defect: Option<NeedleError> = try {
+        settings.needle_soft_limits.validate()?;
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    match limits_defect {
+        .Some(defect) => {
+            settings.needle_soft_limits = NeedleSoftLimits.new()
+            issues.push(SettingsIssue {
+                kind: SettingsIssueKind.InvalidNeedleSoftLimits { defect: defect }
+            })
+        }
+        .None => ()
+    }
+    let any_needle = needle_zero_voltage_v.is_some()
+        || needle_volts_per_mm.is_some()
+        || needle_calibrated_unix_ms.is_some()
+        || needle_provenance.is_some()
+    if any_needle {
+        match needle_zero_voltage_v {
+            .None => issues.push(SettingsIssue {
+                kind: SettingsIssueKind.IncompleteNeedleCalibration {
+                    missing: NeedleCalibrationKey.ZeroVoltage
+                }
+            }),
+            .Some(_) => ()
+        }
+        match needle_volts_per_mm {
+            .None => issues.push(SettingsIssue {
+                kind: SettingsIssueKind.IncompleteNeedleCalibration {
+                    missing: NeedleCalibrationKey.VoltsPerMillimeter
+                }
+            }),
+            .Some(_) => ()
+        }
+        match needle_calibrated_unix_ms {
+            .None => issues.push(SettingsIssue {
+                kind: SettingsIssueKind.IncompleteNeedleCalibration {
+                    missing: NeedleCalibrationKey.CalibratedUnixMs
+                }
+            }),
+            .Some(_) => ()
+        }
+        match needle_provenance {
+            .None => issues.push(SettingsIssue {
+                kind: SettingsIssueKind.IncompleteNeedleCalibration {
+                    missing: NeedleCalibrationKey.Provenance
+                }
+            }),
+            .Some(_) => ()
+        }
+        let complete = needle_zero_voltage_v.is_some()
+            && needle_volts_per_mm.is_some()
+            && needle_calibrated_unix_ms.is_some()
+            && needle_provenance.is_some()
+        if complete {
+            let calibration = NeedleCalibration {
+                zero_voltage_v: needle_zero_voltage_v ?? 0.0
+                volts_per_mm: needle_volts_per_mm ?? 0.0
+                calibrated_unix_ms: needle_calibrated_unix_ms ?? 0u64
+                provenance: needle_provenance ?? ""
+            }
+            let calibration_defect: Option<NeedleError> = try {
+                calibration.validate()?;
+                .None
+            } catch {
+                err => .Some(err)
+            }
+            match calibration_defect {
+                .Some(defect) => issues.push(SettingsIssue {
+                    kind: SettingsIssueKind.InvalidNeedleCalibration { defect: defect }
+                }),
+                .None => settings.needle_calibration = .Some(calibration),
+            }
+        }
+    }
+    let valid = try { settings.validate()?; true } catch {
+        err => {
+            issues.push(SettingsIssue {
+                kind: SettingsIssueKind.ValidationFailed { defect: err }
+            })
+            false
+        }
+    }
+    if valid {
+        SettingsLoadOutcome {
+            settings: settings
+            issues: issues
+            recovered_corrupt: recovered_corrupt
+        }
+    } else {
+        SettingsLoadOutcome {
+            settings: Settings.default()
+            issues: issues
+            recovered_corrupt: true
+        }
+    }
+}
+
+pub fn SettingsLoadOutcome.clean(outcome: SettingsLoadOutcome) -> bool {
+    outcome.issues.len() == 0u64 && !outcome.recovered_corrupt
+}
+
+pub fn save_settings(path: str, settings: Settings) -> () needs { std.sys.Fs } fails { SettingsStoreError } {
+    try { settings.validate()? } catch {
+        err => fail SettingsStoreError.Validation { source: err }
+    }
+    let text = render_settings(settings)
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { kind, path: failure_path } => fail SettingsStoreError.Write {
+            path: failure_path.clone()
+            kind: kind
+        }
+    }
+}
+
+pub fn load_settings(path: str) -> SettingsLoadOutcome needs { std.sys.Fs } fails { SettingsStoreError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, path: failure_path } => fail SettingsStoreError.Read {
+            path: failure_path.clone()
+            kind: kind
+        }
+    }
+    if !exists {
+        return SettingsLoadOutcome {
+            settings: Settings.default()
+            issues: []
+            recovered_corrupt: false
+        }
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, path: failure_path } => fail SettingsStoreError.Read {
+            path: failure_path.clone()
+            kind: kind
+        }
+    }
+    let text_option: Option<str> = try {
+        .Some(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match move text_option {
+        .Some(text) => parse_settings(text),
+        .None => SettingsLoadOutcome {
+            settings: Settings.default()
+            issues: [
+                SettingsIssue { kind: SettingsIssueKind.InvalidEncoding }
+            ]
+            recovered_corrupt: true
+        },
+    }
+}
+
+pub fn save_recording_context(
+    path: str,
+    context: RecordingContext,
+) -> () needs { std.sys.Fs } fails { SettingsStoreError } {
+    let bytes = try {
+        encode_recording_context_bytes(context)?
+    } catch {
+        err => fail SettingsStoreError.Context { source: err }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: failure_path } => fail SettingsStoreError.Write {
+            path: failure_path.clone()
+            kind: kind
+        }
+    }
+}
+
+pub fn load_recording_context(path: str) -> Option<RecordingContext> needs { std.sys.Fs } fails { SettingsStoreError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, path: failure_path } => fail SettingsStoreError.Read {
+            path: failure_path.clone()
+            kind: kind
+        }
+    }
+    if !exists {
+        return .None
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, path: failure_path } => fail SettingsStoreError.Read {
+            path: failure_path.clone()
+            kind: kind
+        }
+    }
+    let context = try {
+        decode_recording_context_bytes(bytes)?
+    } catch {
+        err => fail SettingsStoreError.Context { source: err }
+    }
+    return .Some(context)
+}
+
+pub struct ProvenanceSnapshot {
+    pub status: ProvenanceStatus
+    pub sha256: Option<str>
+    pub missing_reason: SnapshotMissingReason
+}
+
+pub fn ProvenanceSnapshot.available(sha256: str) -> ProvenanceSnapshot {
+    ProvenanceSnapshot {
+        status: ProvenanceStatus.Available
+        sha256: .Some(sha256.clone())
+        missing_reason: SnapshotMissingReason.NotApplicable
+    }
+}
+
+pub fn ProvenanceSnapshot.unavailable(reason: SnapshotMissingReason) -> ProvenanceSnapshot {
+    ProvenanceSnapshot {
+        status: ProvenanceStatus.Unavailable
+        sha256: .None
+        missing_reason: reason
+    }
+}
+
+pub fn ProvenanceSnapshot.legacy_unknown(reason: SnapshotMissingReason) -> ProvenanceSnapshot {
+    ProvenanceSnapshot {
+        status: ProvenanceStatus.LegacyUnknown
+        sha256: .None
+        missing_reason: reason
+    }
+}
+
+pub fn ProvenanceSnapshot.validate(snapshot: ProvenanceSnapshot) -> () fails { SettingsError } {
+    match snapshot.status {
+        ProvenanceStatus.Available => {
+            let sha = snapshot.sha256.clone()
+            match move sha {
+                .None => fail SettingsError.Provenance { defect: ProvenanceDefect.MissingSha256 },
+                .Some(sha256) => {
+                    if !settings_valid_sha256(sha256) {
+                        fail SettingsError.Provenance { defect: ProvenanceDefect.InvalidSha256 }
+                    }
+                }
+            }
+            match snapshot.missing_reason {
+                SnapshotMissingReason.NotApplicable => ()
+                _ => fail SettingsError.Provenance { defect: ProvenanceDefect.MissingReasonMismatch }
+            }
+        }
+        ProvenanceStatus.Unavailable | ProvenanceStatus.LegacyUnknown => {
+            match snapshot.sha256 {
+                .Some(_) => fail SettingsError.Provenance { defect: ProvenanceDefect.UnexpectedSha256 },
+                .None => ()
+            }
+            if snapshot.missing_reason is SnapshotMissingReason.NotApplicable {
+                fail SettingsError.Provenance { defect: ProvenanceDefect.MissingReasonMismatch }
+            }
+        }
+    }
+}
+
+pub struct RecordingProvenanceSummary {
+    pub configuration_state: ProvenanceSnapshot
+    pub device_capabilities: ProvenanceSnapshot
+    pub acknowledged_application: ProvenanceStatus
+    pub context: RecordingContext
+}
+
+pub fn RecordingProvenanceSummary.validate(summary: RecordingProvenanceSummary) -> () fails { SettingsError } {
+    summary.configuration_state.validate()?
+    summary.device_capabilities.validate()?
+    if summary.acknowledged_application is ProvenanceStatus.LegacyUnknown {
+        fail SettingsError.Provenance { defect: ProvenanceDefect.MissingReasonMismatch }
+    }
+    try { summary.context.validate()? } catch {
+        err => fail SettingsError.InvalidContext { source: err }
+    }
+}
+
+pub fn render_provenance_summary(summary: RecordingProvenanceSummary) -> str fails { SettingsError } {
+    summary.validate()?
+    let out = ""
+    push_provenance_snapshot(mut out, "configuration_state", summary.configuration_state)
+    out.push("configuration_acknowledged_application_status=${summary.acknowledged_application.as_str()}\n")
+    push_provenance_snapshot(mut out, "device_capabilities", summary.device_capabilities)
+    out.push("qualification=${SETTINGS_QUALIFICATION}\n")
+    out.push("intent=${summary.context.intent.as_str()}\n")
+    out.push("loading_mode=${summary.context.loading_mode.as_str()}\n")
+    out.push("calibration_status=${summary.context.calibration_status.as_str()}\n")
+    push_context_metadata_text(mut out, "skin_sample", summary.context.skin_sample)
+    push_context_metadata_quantity(mut out, "drift_rate", summary.context.drift_rate)
+    push_context_metadata_quantity(mut out, "contact_force", summary.context.contact_force)
+    push_context_metadata_quantity(mut out, "contact_timing", summary.context.contact_timing)
+    push_context_metadata_text(mut out, "calibration_reference", summary.context.calibration_reference)
+    push_context_metadata_text(mut out, "reference_channel", summary.context.reference_channel)
+    push_context_metadata_text(mut out, "rig_identity", summary.context.rig_identity)
+    push_context_metadata_text(mut out, "profile_identity", summary.context.profile_identity)
+    push_context_metadata_text(mut out, "profile_sha256", summary.context.profile_sha256)
+    push_context_metadata_text(mut out, "notes", summary.context.notes)
+    out
+}
+
+priv fn settings_strip_prefix(text: str, prefix: str) -> str {
+    try { text.strip_prefix(prefix)? } catch {
+        std.NotFound { .. } => ""
+    }
+}
+
+priv fn settings_text_has_control(text: str) -> bool {
+    for code in text.chars() {
+        if code < 32u32 || code == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn settings_line_has_nul(text: str) -> bool {
+    for code in text.chars() {
+        if code == 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn settings_valid_sha256(text: str) -> bool {
+    if text.len() != 64u64 {
+        return false
+    }
+    for code in text.chars() {
+        if !((code >= '0' && code <= '9') || (code >= 'a' && code <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_shortcut_modifier(value: str) -> bool {
+    match value {
+        "shift" | "control" | "ctrl" | "alt" | "cmd" | "super" | "win" | "secondary" | "fn" => true,
+        _ => false,
+    }
+}
+
+priv fn valid_shortcut_key(key: str) -> bool {
+    if std.text.char_count(key) == 1u64 {
+        return true
+    }
+    if key == "space"
+        || key == "tab"
+        || key == "enter"
+        || key == "escape"
+        || key == "backspace"
+        || key == "delete"
+        || key == "insert"
+        || key == "home"
+        || key == "end"
+        || key == "pageup"
+        || key == "pagedown"
+        || key == "up"
+        || key == "down"
+        || key == "left"
+        || key == "right"
+    {
+        return true
+    }
+    key.starts_with("f") && key.len() >= 2u64 && key.len() <= 3u64
+}
+
+priv fn seen_has_binding(seen: Vec<str>, value: str) -> bool {
+    for existing in seen {
+        if existing == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn shortcut_display_bindings(bindings: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for binding in bindings {
+        if !first {
+            out.push(" or ")
+        }
+        out.push(binding)
+        first = false
+    }
+    out
+}
+
+priv fn legacy_settings_key(key: str) -> Option<str> {
+    match key {
+        "auto_connect_camera" => .Some("auto_setup_camera_connect"),
+        "calibrate_hot_pixels" => .Some("auto_setup_hot_pixel_calibration"),
+        "darken_displays" => .Some("darken_bench_displays"),
+        _ => .None,
+    }
+}
+
+priv fn parse_bool_setting(value: str) -> Option<bool> {
+    match value {
+        "true" => .Some(true),
+        "false" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn parse_u32_setting(value: str) -> Option<u32> {
+    let parsed = try { std.num.parse_u64(value)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if parsed > 4_294_967_295u64 {
+        return .None
+    }
+    .Some(parsed.to_u32())
+}
+
+priv fn parse_u64_setting(value: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(value)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_f64_setting(value: str) -> Option<f64> {
+    let parsed = try { std.num.parse_f64(value)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if std.f64.is_finite(parsed) {
+        .Some(parsed)
+    } else {
+        .None
+    }
+}
+
+priv fn invalid_setting_issue(
+    mut issues: Vec<SettingsIssue>,
+    line: u64,
+    key: str,
+    value: str,
+) {
+    issues.push(SettingsIssue {
+        kind: SettingsIssueKind.InvalidValue {
+            line: line
+            key: key.clone()
+            value: value.clone()
+        }
+    })
+}
+
+priv fn push_float_setting(mut out: str, key: str, value: f64) {
+    out.push(key)
+    out.push("=")
+    out.push_f64_shortest(value)
+    out.push("\n")
+}
+
+priv fn push_provenance_snapshot(mut out: str, prefix: str, snapshot: ProvenanceSnapshot) {
+    out.push(prefix)
+    out.push("_status=")
+    out.push(snapshot.status.as_str())
+    out.push("\n")
+    out.push(prefix)
+    out.push("_sha256=")
+    let sha = snapshot.sha256.clone()
+    match move sha {
+        .Some(sha256) => out.push(sha256),
+        .None => out.push("unavailable"),
+    }
+    out.push("\n")
+    out.push(prefix)
+    out.push("_missing_reason=")
+    out.push(snapshot.missing_reason.as_str())
+    out.push("\n")
+}
+
+priv fn push_context_metadata_text(mut out: str, key: str, value: ContextText) {
+    out.push(key)
+    out.push(".state=")
+    out.push(value.state().as_str())
+    out.push("\n")
+    out.push(key)
+    out.push(".value=")
+    if ContextText.is_known(value) {
+        out.push(escape_config_value(ContextText.value_text(value)))
+    }
+    out.push("\n")
+}
+
+priv fn push_context_metadata_quantity(mut out: str, key: str, value: QuantityValue) {
+    out.push(key)
+    out.push(".state=")
+    out.push(value.state().as_str())
+    out.push("\n")
+    out.push(key)
+    out.push(".value=")
+    let .Some(quantity) = QuantityValue.value_quantity(value) else {
+        out.push("\n")
+        out.push(key)
+        out.push(".unit=unspecified\n")
+        return
+    }
+    out.push_f64_shortest(quantity.value)
+    out.push("\n")
+    out.push(key)
+    out.push(".unit=")
+    out.push(quantity.unit.as_str())
+    out.push("\n")
+}
