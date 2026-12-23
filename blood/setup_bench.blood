@@ -1,0 +1,2449 @@
+namespace prophesee_capture
+
+pub const SETUP_BENCH_CONTROL_PAD_Y_REM: f32 = 0.5
+pub const SETUP_BENCH_FIELD_HEIGHT_REM: f32 = 2.25
+pub const SHAKER_NOMINAL_GUARD_VPP: f64 = 0.36
+pub const SHAKER_NOMINAL_GUARD_OFFSET_V: f64 = 0.18
+pub const SHAKER_NOMINAL_GUARD_FREQUENCY_HZ: f64 = 0.5
+
+@derive(Copy, Eq)
+pub enum LimitValue {
+    Unknown
+    Known(f64)
+}
+
+pub fn LimitValue.is_known(limit: LimitValue) -> bool {
+    match limit {
+        LimitValue.Unknown => false
+        LimitValue.Known(_) => true
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DeviceCheck {
+    Unknown
+    Ready
+    Unavailable { reason: RailReason }
+}
+
+@derive(Copy, Eq)
+pub enum RailReason {
+    SupervisorUnknown
+    SupervisorUnavailable
+    DeviceUnknown(HardwareDomain)
+    DeviceAbsent(HardwareDomain)
+    DeviceUnavailable(HardwareDomain)
+    EnvelopeUnknown
+    EnvelopeUnavailable
+    DestinationUnknown
+    DestinationUnavailable
+    CalibrationUnknown
+    CalibrationUnavailable
+    LimitsUnknown
+    LimitsUnavailable
+    DisplayRestoreUnknown
+    DisplayRestoreUnavailable
+    ContextUnavailable
+    ProvenanceUnavailable
+}
+
+priv fn rail_domain_name(domain: HardwareDomain) -> str {
+    match domain {
+        HardwareDomain.Camera => "Camera"
+        HardwareDomain.Piezo => "Piezo"
+        HardwareDomain.Oscilloscope => "Oscilloscope"
+        HardwareDomain.WaveformGenerator => "Wavegen"
+        HardwareDomain.Display => "Bench displays"
+    }
+}
+
+pub fn RailReason.label(reason: RailReason) -> str {
+    match reason {
+        RailReason.SupervisorUnknown => "Supervisor control is unknown"
+        RailReason.SupervisorUnavailable => "Supervisor control is unavailable"
+        RailReason.DeviceUnknown(domain) => "${rail_domain_name(domain)} capability is unknown"
+        RailReason.DeviceAbsent(domain) => "${rail_domain_name(domain)} is not connected"
+        RailReason.DeviceUnavailable(domain) => "${rail_domain_name(domain)} is unavailable"
+        RailReason.EnvelopeUnknown => "Safety envelope is unknown"
+        RailReason.EnvelopeUnavailable => "Safety envelope is unavailable"
+        RailReason.DestinationUnknown => "Destination folder is unknown"
+        RailReason.DestinationUnavailable => "Destination folder is unavailable"
+        RailReason.CalibrationUnknown => "Needle calibration is unknown"
+        RailReason.CalibrationUnavailable => "Needle calibration is unavailable"
+        RailReason.LimitsUnknown => "Scope limits are unknown"
+        RailReason.LimitsUnavailable => "Scope limits are unavailable"
+        RailReason.DisplayRestoreUnknown => "Captured display settings are unknown"
+        RailReason.DisplayRestoreUnavailable => "Captured display settings are unavailable"
+        RailReason.ContextUnavailable => "Recording context is unavailable"
+        RailReason.ProvenanceUnavailable => "Provenance is unavailable"
+    }
+}
+
+pub fn RailReason.remedy(reason: RailReason) -> str {
+    match reason {
+        RailReason.SupervisorUnknown => "Wait for the supervisor to report readiness, then reconnect and retry."
+        RailReason.SupervisorUnavailable => "Reconnect the supervisor control channel, then retry."
+        RailReason.DeviceUnknown(domain) => rail_device_remedy(domain)
+        RailReason.DeviceAbsent(domain) => rail_device_remedy(domain)
+        RailReason.DeviceUnavailable(domain) => rail_device_remedy(domain)
+        RailReason.EnvelopeUnknown => "Supply verified device capabilities and shaker envelope bounds before applying or arming."
+        RailReason.EnvelopeUnavailable => "Query the device capabilities and shaker envelope from hardware provenance, then retry."
+        RailReason.DestinationUnknown => "Choose a destination folder in Setup, then retry."
+        RailReason.DestinationUnavailable => "Choose an accessible destination folder in Setup, then retry."
+        RailReason.CalibrationUnknown => "Complete LVDT needle calibration before applying soft limits."
+        RailReason.CalibrationUnavailable => "Reconnect the LVDT scope and complete needle calibration before applying soft limits."
+        RailReason.LimitsUnknown => "Query oscilloscope scale and timebase limits from hardware provenance before applying scope settings."
+        RailReason.LimitsUnavailable => "Reconnect the oscilloscope, query its limits, then retry."
+        RailReason.DisplayRestoreUnknown => "Enable bench display darkening in a session that captures display settings, or restore the instrument front panels manually."
+        RailReason.DisplayRestoreUnavailable => "Reconnect the instruments that captured display settings, or restore their front panels manually."
+        RailReason.ContextUnavailable => "Open Recording Context after the supervisor reports readiness."
+        RailReason.ProvenanceUnavailable => "Open a saved recording before inspecting provenance."
+    }
+}
+
+priv fn rail_device_remedy(domain: HardwareDomain) -> str {
+    match domain {
+        HardwareDomain.Camera => "Connect the EVK4 camera over USB, wait for readiness, and retry."
+        HardwareDomain.Piezo => "Connect the piezo USB CDC device, wait for readiness, and retry."
+        HardwareDomain.Oscilloscope => "Check the DSO-X 2024A USB connection and LVDT probe, then retry."
+        HardwareDomain.WaveformGenerator => "Check the 33521A USB connection, wait for readiness, and retry."
+        HardwareDomain.Display => "Check the bench instruments that captured display settings, then retry."
+    }
+}
+
+pub fn DeviceCheck.label(check: DeviceCheck) -> str {
+    match check {
+        DeviceCheck.Unknown => "Unknown"
+        DeviceCheck.Ready => "Ready"
+        DeviceCheck.Unavailable { reason: _ } => "Unavailable"
+    }
+}
+
+pub fn DeviceCheck.caption(check: DeviceCheck) -> str {
+    match check {
+        DeviceCheck.Unknown => "Unknown"
+        DeviceCheck.Ready => "Ready"
+        DeviceCheck.Unavailable { reason } => "Unavailable — ${reason.label()}"
+    }
+}
+
+priv fn control_reason(check: DeviceCheck) -> str {
+    match check {
+        DeviceCheck.Ready => ""
+        DeviceCheck.Unknown => "Supervisor control is unknown"
+        DeviceCheck.Unavailable { reason } => reason.label()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SourceSelection {
+    Unknown
+    Camera
+    Synthetic
+    Replay
+}
+
+pub fn SourceSelection.label(selection: SourceSelection) -> str {
+    match selection {
+        SourceSelection.Unknown => "Unknown"
+        SourceSelection.Camera => "Camera"
+        SourceSelection.Synthetic => "Synthetic"
+        SourceSelection.Replay => "Replay"
+    }
+}
+
+pub fn SourceSelection.source(selection: SourceSelection) -> Option<Source> {
+    match selection {
+        SourceSelection.Unknown => Option.None
+        SourceSelection.Camera => Option.Some(Source.Camera)
+        SourceSelection.Synthetic => Option.Some(Source.Synthetic)
+        SourceSelection.Replay => Option.Some(Source.Replay)
+    }
+}
+
+@derive(Eq)
+pub enum DestinationFolder {
+    Unknown
+    Unavailable { reason: RailReason }
+    Configured { path: str }
+}
+
+pub fn DestinationFolder.is_configured(folder: DestinationFolder) -> bool {
+    match folder {
+        DestinationFolder.Configured { path } => path.trim().len() > 0u64
+        DestinationFolder.Unknown | DestinationFolder.Unavailable { .. } => false
+    }
+}
+
+pub fn DestinationFolder.display(folder: DestinationFolder) -> str {
+    match folder {
+        DestinationFolder.Unknown => "Unknown"
+        DestinationFolder.Unavailable { reason } => "Unavailable — ${reason.label()}"
+        DestinationFolder.Configured { path } => if path.trim().len() == 0u64 { "Unknown" } else { path.clone() }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ContextEntry {
+    Unknown
+    Unavailable { reason: RailReason }
+    Supplied { declaration: RecordingDeclaration }
+}
+
+pub fn ContextEntry.intent_label(entry: ContextEntry) -> str {
+    match entry {
+        ContextEntry.Unknown => "Unknown"
+        ContextEntry.Unavailable { reason: _ } => "Unavailable"
+        ContextEntry.Supplied { declaration } => match declaration.intent {
+            RecordingLockIntent.Bench => "Bench"
+            RecordingLockIntent.ResearchDeclared => "Research declared"
+        }
+    }
+}
+
+pub fn ContextEntry.loading_label(entry: ContextEntry) -> str {
+    match entry {
+        ContextEntry.Unknown => "Unknown"
+        ContextEntry.Unavailable { reason: _ } => "Unavailable"
+        ContextEntry.Supplied { declaration } => match declaration.loading {
+            RecordingLoading.Unknown => "Unknown"
+            RecordingLoading.NotApplicable => "Not applicable"
+            RecordingLoading.NoContact => "No contact"
+            RecordingLoading.Pressure => "Pressure"
+            RecordingLoading.Shear => "Shear"
+            RecordingLoading.Combined => "Combined"
+        }
+    }
+}
+
+pub fn ContextEntry.calibration_label(entry: ContextEntry) -> str {
+    match entry {
+        ContextEntry.Unknown => "Unknown"
+        ContextEntry.Unavailable { reason: _ } => "Unavailable"
+        ContextEntry.Supplied { declaration } => match declaration.calibration {
+            RecordingCalibration.Unknown => "Unknown"
+            RecordingCalibration.NotApplicable => "Not applicable"
+            RecordingCalibration.Uncalibrated => "Uncalibrated"
+            RecordingCalibration.OperatorDeclaredCalibrated => "Operator declared calibrated"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ProvenanceEntry {
+    Unknown
+    Unavailable { reason: RailReason }
+    Available
+}
+
+pub fn ProvenanceEntry.label(entry: ProvenanceEntry) -> str {
+    match entry {
+        ProvenanceEntry.Unknown => "Unknown"
+        ProvenanceEntry.Unavailable { reason: _ } => "Unavailable"
+        ProvenanceEntry.Available => "Available"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RequirementsEntry {
+    Unknown
+    Unavailable { reason: RailReason }
+    Supplied { requirements: HardwareRequirements }
+}
+
+pub fn RequirementsEntry.label(entry: RequirementsEntry) -> str {
+    match entry {
+        RequirementsEntry.Unknown => "Unknown"
+        RequirementsEntry.Unavailable { reason: _ } => "Unavailable"
+        RequirementsEntry.Supplied { requirements: _ } => "Supplied"
+    }
+}
+
+@derive(Eq)
+pub struct SetupSnapshot {
+    pub control: DeviceCheck = DeviceCheck.Unknown
+    pub camera: DeviceCheck = DeviceCheck.Unknown
+    pub source: SourceSelection = SourceSelection.Unknown
+    pub destination: DestinationFolder = DestinationFolder.Unknown
+    pub context: ContextEntry = ContextEntry.Unknown
+    pub provenance: ProvenanceEntry = ProvenanceEntry.Unknown
+    pub requirements: RequirementsEntry = RequirementsEntry.Unknown
+}
+
+@derive(Copy, Eq)
+pub enum ToggleChoice {
+    Unknown
+    Off
+    On
+}
+
+pub fn ToggleChoice.label(choice: ToggleChoice) -> str {
+    match choice {
+        ToggleChoice.Unknown => "Unknown"
+        ToggleChoice.Off => "Off"
+        ToggleChoice.On => "On"
+    }
+}
+
+pub fn ToggleChoice.toggled(choice: ToggleChoice) -> ToggleChoice {
+    match choice {
+        ToggleChoice.Unknown => ToggleChoice.On
+        ToggleChoice.On => ToggleChoice.Off
+        ToggleChoice.Off => ToggleChoice.On
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SetupToggle {
+    AutoConnectCamera
+    AutoCalibrateHotPixels
+    DarkenDisplays
+    AutoSetupBench
+    WavegenTarget
+    ScopeTarget
+}
+
+pub fn SetupToggle.label(toggle: SetupToggle) -> str {
+    match toggle {
+        SetupToggle.AutoConnectCamera => "Auto-connect EVK4 on launch"
+        SetupToggle.AutoCalibrateHotPixels => "Pre-calibrate hot pixels"
+        SetupToggle.DarkenDisplays => "Darken bench displays"
+        SetupToggle.AutoSetupBench => "Auto-setup bench"
+        SetupToggle.WavegenTarget => "Bench target Wavegen 33521A"
+        SetupToggle.ScopeTarget => "Bench target oscilloscope"
+    }
+}
+
+pub fn SetupToggle.key(toggle: SetupToggle) -> str {
+    match toggle {
+        SetupToggle.AutoConnectCamera => "setup-toggle-auto-connect-camera"
+        SetupToggle.AutoCalibrateHotPixels => "setup-toggle-auto-calibrate-hot-pixels"
+        SetupToggle.DarkenDisplays => "setup-toggle-darken-displays"
+        SetupToggle.AutoSetupBench => "setup-toggle-auto-setup-bench"
+        SetupToggle.WavegenTarget => "setup-toggle-wavegen-target"
+        SetupToggle.ScopeTarget => "setup-toggle-scope-target"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct StartupDraft {
+    pub auto_connect_camera: ToggleChoice = ToggleChoice.Unknown
+    pub auto_calibrate_hot_pixels: ToggleChoice = ToggleChoice.Unknown
+    pub darken_displays: ToggleChoice = ToggleChoice.Unknown
+    pub auto_setup_bench: ToggleChoice = ToggleChoice.Unknown
+    pub wavegen_target: ToggleChoice = ToggleChoice.Unknown
+    pub scope_target: ToggleChoice = ToggleChoice.Unknown
+}
+
+@derive(Copy, Eq)
+pub enum BoundKind {
+    AmplitudeMin
+    AmplitudeMax
+    OffsetMax
+    FrequencyMin
+    FrequencyMax
+    RequiredLoad
+    ShakerAmplitude
+    ShakerOffset
+    ShakerFrequency
+    ScopeScaleMin
+    ScopeScaleMax
+    ScopeTimebaseMin
+    ScopeTimebaseMax
+}
+
+pub fn BoundKind.label(kind: BoundKind) -> str {
+    match kind {
+        BoundKind.AmplitudeMin => "wavegen amplitude minimum"
+        BoundKind.AmplitudeMax => "wavegen amplitude maximum"
+        BoundKind.OffsetMax => "wavegen offset maximum"
+        BoundKind.FrequencyMin => "wavegen frequency minimum"
+        BoundKind.FrequencyMax => "wavegen frequency maximum"
+        BoundKind.RequiredLoad => "required wavegen load"
+        BoundKind.ShakerAmplitude => "shaker amplitude cap"
+        BoundKind.ShakerOffset => "shaker offset cap"
+        BoundKind.ShakerFrequency => "shaker frequency cap"
+        BoundKind.ScopeScaleMin => "scope scale minimum"
+        BoundKind.ScopeScaleMax => "scope scale maximum"
+        BoundKind.ScopeTimebaseMin => "scope timebase minimum"
+        BoundKind.ScopeTimebaseMax => "scope timebase maximum"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BenchNumberField {
+    WavegenAmplitudeVpp
+    WavegenOffsetV
+    WavegenFrequencyHz
+    ScopeScaleVPerDiv
+    ScopeTimebaseSPerDiv
+    NeedleMinMm
+    NeedleMaxMm
+}
+
+pub fn BenchNumberField.label(field: BenchNumberField) -> str {
+    match field {
+        BenchNumberField.WavegenAmplitudeVpp => "Wavegen amplitude (Vpp)"
+        BenchNumberField.WavegenOffsetV => "Wavegen offset (V)"
+        BenchNumberField.WavegenFrequencyHz => "Wavegen frequency (Hz)"
+        BenchNumberField.ScopeScaleVPerDiv => "Scope scale (V/div)"
+        BenchNumberField.ScopeTimebaseSPerDiv => "Scope timebase (s/div)"
+        BenchNumberField.NeedleMinMm => "Needle soft limit minimum (mm)"
+        BenchNumberField.NeedleMaxMm => "Needle soft limit maximum (mm)"
+    }
+}
+
+pub fn BenchNumberField.key(field: BenchNumberField) -> str {
+    match field {
+        BenchNumberField.WavegenAmplitudeVpp => "bench-wavegen-amplitude"
+        BenchNumberField.WavegenOffsetV => "bench-wavegen-offset"
+        BenchNumberField.WavegenFrequencyHz => "bench-wavegen-frequency"
+        BenchNumberField.ScopeScaleVPerDiv => "bench-scope-scale"
+        BenchNumberField.ScopeTimebaseSPerDiv => "bench-scope-timebase"
+        BenchNumberField.NeedleMinMm => "bench-needle-min"
+        BenchNumberField.NeedleMaxMm => "bench-needle-max"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WavegenFunction {
+    Sine
+    Square
+    Ramp
+    Pulse
+    Noise
+    Dc
+}
+
+pub fn WavegenFunction.label(function: WavegenFunction) -> str {
+    match function {
+        WavegenFunction.Sine => "Sine"
+        WavegenFunction.Square => "Square"
+        WavegenFunction.Ramp => "Ramp"
+        WavegenFunction.Pulse => "Pulse"
+        WavegenFunction.Noise => "Noise"
+        WavegenFunction.Dc => "DC"
+    }
+}
+
+pub fn WavegenFunction.key(function: WavegenFunction) -> str {
+    match function {
+        WavegenFunction.Sine => "bench-fn-sine"
+        WavegenFunction.Square => "bench-fn-square"
+        WavegenFunction.Ramp => "bench-fn-ramp"
+        WavegenFunction.Pulse => "bench-fn-pulse"
+        WavegenFunction.Noise => "bench-fn-noise"
+        WavegenFunction.Dc => "bench-fn-dc"
+    }
+}
+
+pub fn WavegenFunction.uses_amplitude_and_frequency(function: WavegenFunction) -> bool {
+    match function {
+        WavegenFunction.Dc => false
+        WavegenFunction.Sine | WavegenFunction.Square | WavegenFunction.Ramp | WavegenFunction.Pulse | WavegenFunction.Noise => true
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WavegenLoad {
+    Ohm50
+    HighImpedance
+}
+
+pub fn WavegenLoad.label(load: WavegenLoad) -> str {
+    match load {
+        WavegenLoad.Ohm50 => "50 Ω"
+        WavegenLoad.HighImpedance => "High-Z"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SyncRequest {
+    Off
+    On
+}
+
+pub fn SyncRequest.label(request: SyncRequest) -> str {
+    match request {
+        SyncRequest.Off => "OFF"
+        SyncRequest.On => "ON"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SyncChoice {
+    Unset
+    Off
+    On
+}
+
+pub fn SyncChoice.label(choice: SyncChoice) -> str {
+    match choice {
+        SyncChoice.Unset => "Unknown"
+        SyncChoice.Off => "OFF"
+        SyncChoice.On => "ON"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WavegenParameters {
+    Unknown
+    Unavailable { reason: RailReason }
+    Supplied {
+        function: WavegenFunction
+        amplitude_vpp: f64
+        offset_v: f64
+        frequency_hz: f64
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LoadReadback {
+    Unknown
+    Unavailable { reason: RailReason }
+    FiftyOhm
+    HighImpedance
+}
+
+pub fn LoadReadback.label(readback: LoadReadback) -> str {
+    match readback {
+        LoadReadback.Unknown => "Unknown"
+        LoadReadback.Unavailable { reason: _ } => "Unavailable"
+        LoadReadback.FiftyOhm => "50 Ω"
+        LoadReadback.HighImpedance => "High-Z"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SyncReadback {
+    Unknown
+    Unavailable { reason: RailReason }
+    Off
+    On
+}
+
+pub fn SyncReadback.label(readback: SyncReadback) -> str {
+    match readback {
+        SyncReadback.Unknown => "Unknown"
+        SyncReadback.Unavailable { reason: _ } => "Unavailable"
+        SyncReadback.Off => "OFF"
+        SyncReadback.On => "ON"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ShakerOutput {
+    Unknown
+    ConfirmedOff
+    ConfirmedOn
+    DisarmPending
+    Faulted
+}
+
+pub fn ShakerOutput.from_wavegen_output(state: WavegenOutputState) -> ShakerOutput {
+    match state {
+        WavegenOutputState.Unknown => ShakerOutput.Unknown
+        WavegenOutputState.ConfirmedOn => ShakerOutput.ConfirmedOn
+        WavegenOutputState.ConfirmedOff => ShakerOutput.ConfirmedOff
+    }
+}
+
+pub fn ShakerOutput.label(output: ShakerOutput) -> str {
+    match output {
+        ShakerOutput.Unknown => "Unknown"
+        ShakerOutput.ConfirmedOff => "OFF"
+        ShakerOutput.ConfirmedOn => "SHAKER LIVE · OUTPut ON"
+        ShakerOutput.DisarmPending => "Disarm pending"
+        ShakerOutput.Faulted => "Faulted"
+    }
+}
+
+pub fn ShakerOutput.caption(output: ShakerOutput) -> str {
+    match output {
+        ShakerOutput.Unknown => "Wavegen output: Unknown — link unavailable; verify amplifier physically"
+        ShakerOutput.ConfirmedOff => "Wavegen output: OFF — readback confirmed"
+        ShakerOutput.ConfirmedOn => "Wavegen output: SHAKER LIVE · OUTPut ON"
+        ShakerOutput.DisarmPending => "Wavegen output: Disarm pending — OUTPut OFF unconfirmed"
+        ShakerOutput.Faulted => "Wavegen output: Faulted — verify amplifier physically"
+    }
+}
+
+pub fn ShakerOutput.requires_hazard_style(output: ShakerOutput) -> bool {
+    match output {
+        ShakerOutput.ConfirmedOff => false
+        ShakerOutput.Unknown | ShakerOutput.ConfirmedOn | ShakerOutput.DisarmPending | ShakerOutput.Faulted => true
+    }
+}
+
+@derive(Copy, Eq)
+pub enum GuardAuthority {
+    NominalGuard
+    OperatorOverride
+}
+
+pub fn GuardAuthority.label(authority: GuardAuthority) -> str {
+    match authority {
+        GuardAuthority.NominalGuard => "Nominal guard 0.36 Vpp / 0.18 V offset / 0.5 Hz"
+        GuardAuthority.OperatorOverride => "Operator override to supplied shaker caps"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct WavegenEnvelope {
+    pub min_amplitude_vpp: LimitValue = LimitValue.Unknown
+    pub max_amplitude_vpp: LimitValue = LimitValue.Unknown
+    pub max_abs_offset_v: LimitValue = LimitValue.Unknown
+    pub min_frequency_hz: LimitValue = LimitValue.Unknown
+    pub max_frequency_hz: LimitValue = LimitValue.Unknown
+    pub required_load_ohm: LimitValue = LimitValue.Unknown
+    pub shaker_max_amplitude_vpp: LimitValue = LimitValue.Unknown
+    pub shaker_max_abs_offset_v: LimitValue = LimitValue.Unknown
+    pub shaker_max_frequency_hz: LimitValue = LimitValue.Unknown
+    pub guard_authority: GuardAuthority = GuardAuthority.NominalGuard
+}
+
+@derive(Copy, Eq)
+pub struct WavegenSettings {
+    pub function: WavegenFunction
+    pub amplitude_vpp: Option<f64>
+    pub offset_v: Option<f64>
+    pub frequency_hz: Option<f64>
+    pub load: WavegenLoad
+    pub sync: SyncRequest
+}
+
+@derive(Eq)
+pub struct WavegenDraft {
+    pub function: Option<WavegenFunction> = Option.None
+    pub amplitude_text: str = ""
+    pub offset_text: str = ""
+    pub frequency_text: str = ""
+    pub load: Option<WavegenLoad> = Option.None
+    pub sync: SyncChoice = SyncChoice.Unset
+}
+
+@derive(Copy, Eq)
+pub enum ScopeChannel {
+    One
+    Two
+    Three
+    Four
+}
+
+pub fn ScopeChannel.label(channel: ScopeChannel) -> str {
+    match channel {
+        ScopeChannel.One => "CH1"
+        ScopeChannel.Two => "CH2"
+        ScopeChannel.Three => "CH3"
+        ScopeChannel.Four => "CH4"
+    }
+}
+
+pub fn ScopeChannel.key(channel: ScopeChannel) -> str {
+    match channel {
+        ScopeChannel.One => "bench-scope-channel-1"
+        ScopeChannel.Two => "bench-scope-channel-2"
+        ScopeChannel.Three => "bench-scope-channel-3"
+        ScopeChannel.Four => "bench-scope-channel-4"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ScopeCoupling {
+    Dc
+    Ac
+    Ground
+}
+
+pub fn ScopeCoupling.label(coupling: ScopeCoupling) -> str {
+    match coupling {
+        ScopeCoupling.Dc => "DC"
+        ScopeCoupling.Ac => "AC"
+        ScopeCoupling.Ground => "GND"
+    }
+}
+
+pub fn ScopeCoupling.key(coupling: ScopeCoupling) -> str {
+    match coupling {
+        ScopeCoupling.Dc => "bench-scope-coupling-dc"
+        ScopeCoupling.Ac => "bench-scope-coupling-ac"
+        ScopeCoupling.Ground => "bench-scope-coupling-ground"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ScopeReadback {
+    Unknown
+    Unavailable { reason: RailReason }
+    Supplied {
+        channel: ScopeChannel
+        scale_v_per_div: f64
+        timebase_s_per_div: f64
+        coupling: ScopeCoupling
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ScopeLimits {
+    pub min_scale_v_per_div: LimitValue = LimitValue.Unknown
+    pub max_scale_v_per_div: LimitValue = LimitValue.Unknown
+    pub min_timebase_s_per_div: LimitValue = LimitValue.Unknown
+    pub max_timebase_s_per_div: LimitValue = LimitValue.Unknown
+}
+
+@derive(Copy, Eq)
+pub struct ScopeSettings {
+    pub channel: ScopeChannel
+    pub coupling: ScopeCoupling
+    pub scale_v_per_div: f64
+    pub timebase_s_per_div: f64
+}
+
+@derive(Eq)
+pub struct ScopeDraft {
+    pub channel: Option<ScopeChannel> = Option.None
+    pub scaling_text: str = ""
+    pub timebase_text: str = ""
+    pub coupling: Option<ScopeCoupling> = Option.None
+}
+
+@derive(Copy, Eq)
+pub enum NeedleCalibrationReading {
+    Unknown
+    Unavailable { reason: RailReason }
+    Supplied { zero_voltage_v: f64, volts_per_mm: f64 }
+}
+
+@derive(Copy, Eq)
+pub enum NeedleLimitsReading {
+    Unknown
+    Unavailable { reason: RailReason }
+    Configured { min_mm: f64, max_mm: f64 }
+}
+
+@derive(Copy, Eq)
+pub struct NeedleLimits {
+    pub min_mm: f64
+    pub max_mm: f64
+}
+
+@derive(Eq)
+pub struct NeedleDraft {
+    pub min_text: str = ""
+    pub max_text: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum DisplayRestoreState {
+    Unknown
+    Unavailable { reason: RailReason }
+    Restorable
+}
+
+pub fn DisplayRestoreState.label(state: DisplayRestoreState) -> str {
+    match state {
+        DisplayRestoreState.Unknown => "Unknown"
+        DisplayRestoreState.Unavailable { reason: _ } => "Unavailable"
+        DisplayRestoreState.Restorable => "Restorable"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct BenchSnapshot {
+    pub control: DeviceCheck = DeviceCheck.Unknown
+    pub piezo: DeviceCheck = DeviceCheck.Unknown
+    pub wavegen: DeviceCheck = DeviceCheck.Unknown
+    pub wavegen_parameters: WavegenParameters = WavegenParameters.Unknown
+    pub wavegen_load: LoadReadback = LoadReadback.Unknown
+    pub wavegen_sync: SyncReadback = SyncReadback.Unknown
+    pub wavegen_output: ShakerOutput = ShakerOutput.Unknown
+    pub wavegen_envelope: WavegenEnvelope = WavegenEnvelope {}
+    pub scope: DeviceCheck = DeviceCheck.Unknown
+    pub scope_readback: ScopeReadback = ScopeReadback.Unknown
+    pub scope_limits: ScopeLimits = ScopeLimits {}
+    pub needle_calibration: NeedleCalibrationReading = NeedleCalibrationReading.Unknown
+    pub needle_soft_limits: NeedleLimitsReading = NeedleLimitsReading.Unknown
+    pub needle_half_travel_mm: LimitValue = LimitValue.Unknown
+    pub display_restore: DisplayRestoreState = DisplayRestoreState.Unknown
+}
+
+@derive(Copy, Eq)
+pub enum SetupBenchOperation {
+    CheckCamera
+    SelectSource
+    ChooseDestinationFolder
+    OpenDestinationFolder
+    OpenRecordingContext
+    OpenProvenance
+    ApplyStartupRequirements
+    ReconnectPiezo
+    ConfigureWavegen
+    ArmWavegenShaker
+    DisarmShaker
+    ConfigureScope
+    CalibrateNeedle
+    ApplyNeedleSoftLimits
+    RestoreBenchDisplays
+}
+
+pub fn SetupBenchOperation.title(operation: SetupBenchOperation) -> str {
+    match operation {
+        SetupBenchOperation.CheckCamera => "Camera check"
+        SetupBenchOperation.SelectSource => "Source selection"
+        SetupBenchOperation.ChooseDestinationFolder => "Choose destination folder"
+        SetupBenchOperation.OpenDestinationFolder => "Open destination folder"
+        SetupBenchOperation.OpenRecordingContext => "Recording Context"
+        SetupBenchOperation.OpenProvenance => "Provenance"
+        SetupBenchOperation.ApplyStartupRequirements => "Startup and bench settings"
+        SetupBenchOperation.ReconnectPiezo => "Piezo reconnect"
+        SetupBenchOperation.ConfigureWavegen => "Wavegen settings"
+        SetupBenchOperation.ArmWavegenShaker => "Shaker arming"
+        SetupBenchOperation.DisarmShaker => "Disarm Shaker"
+        SetupBenchOperation.ConfigureScope => "Scope settings"
+        SetupBenchOperation.CalibrateNeedle => "Needle calibration"
+        SetupBenchOperation.ApplyNeedleSoftLimits => "Needle soft limits"
+        SetupBenchOperation.RestoreBenchDisplays => "Bench display restore"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RailValidation {
+    Missing(BenchNumberField)
+    InvalidNumber(BenchNumberField)
+    NonFiniteNumber(BenchNumberField)
+    FunctionMissing
+    LoadMissing
+    LoadNotFiftyOhm
+    SyncMissing
+    UnknownBound(BoundKind)
+    InvalidBound(BoundKind)
+    BelowMinimum(BoundKind)
+    AboveMaximum(BoundKind)
+    ShakerGuardExceeded(BoundKind)
+    NominalGuardExceeded(BoundKind)
+    CombinationExceeded
+    ScopeChannelMissing
+    ScopeCouplingMissing
+    SoftLimitMustBracketZero
+    SoftLimitOrder
+    ToggleUnknown(SetupToggle)
+    BenchTargetsMissing
+    DestinationNotConfigured
+}
+
+pub fn RailValidation.label(validation: RailValidation) -> str {
+    match validation {
+        RailValidation.Missing(field) => "${field.label()} is required"
+        RailValidation.InvalidNumber(field) => "${field.label()} must be a valid number"
+        RailValidation.NonFiniteNumber(field) => "${field.label()} must be finite"
+        RailValidation.FunctionMissing => "Wavegen function is not selected"
+        RailValidation.LoadMissing => "Wavegen load is not selected"
+        RailValidation.LoadNotFiftyOhm => "Wavegen load must be 50 Ω"
+        RailValidation.SyncMissing => "Wavegen sync is not selected"
+        RailValidation.UnknownBound(kind) => "${kind.label()} is unknown"
+        RailValidation.InvalidBound(kind) => "${kind.label()} from provenance is invalid"
+        RailValidation.BelowMinimum(kind) => "Value is below ${kind.label()}"
+        RailValidation.AboveMaximum(kind) => "Value is above ${kind.label()}"
+        RailValidation.ShakerGuardExceeded(kind) => "Value exceeds ${kind.label()}"
+        RailValidation.NominalGuardExceeded(kind) => "Value exceeds nominal ${kind.label()}"
+        RailValidation.CombinationExceeded => "Amplitude plus twice the offset exceeds the wavegen Vpp limit"
+        RailValidation.ScopeChannelMissing => "Scope channel is not selected"
+        RailValidation.ScopeCouplingMissing => "Scope coupling is not selected"
+        RailValidation.SoftLimitMustBracketZero => "Soft limits must bracket zero millimetres"
+        RailValidation.SoftLimitOrder => "Minimum soft limit must be less than maximum"
+        RailValidation.ToggleUnknown(toggle) => "${toggle.label()} is unknown"
+        RailValidation.BenchTargetsMissing => "Auto-setup bench needs at least one bench target"
+        RailValidation.DestinationNotConfigured => "Destination folder is not configured"
+    }
+}
+
+pub fn RailValidation.remedy(validation: RailValidation) -> str {
+    match validation {
+        RailValidation.Missing(field) => "Enter a value for ${field.label()} before applying."
+        RailValidation.InvalidNumber(field) => "Correct ${field.label()} to a valid number before applying."
+        RailValidation.NonFiniteNumber(field) => "Enter a finite value for ${field.label()} before applying."
+        RailValidation.FunctionMissing => "Select a wavegen function before applying."
+        RailValidation.LoadMissing => "Select the 50 Ω load before applying."
+        RailValidation.LoadNotFiftyOhm => "Select the 50 Ω load; High-Z doubles the delivered amplifier voltage."
+        RailValidation.SyncMissing => "Select sync OFF or ON before applying."
+        RailValidation.UnknownBound(_) => "Refresh the hardware capability and shaker safety envelope provenance, then retry."
+        RailValidation.InvalidBound(_) => "Re-query valid device limits and shaker envelope bounds from hardware provenance, then retry."
+        RailValidation.BelowMinimum(_) => "Raise the parameter to stay inside the displayed safety envelope."
+        RailValidation.AboveMaximum(_) => "Lower the parameter to stay inside the displayed safety envelope."
+        RailValidation.ShakerGuardExceeded(_) => "Lower the parameter below the shaker cap before applying or arming."
+        RailValidation.NominalGuardExceeded(_) => "Lower the parameter below the nominal shaker guard or select an authorized operator envelope."
+        RailValidation.CombinationExceeded => "Reduce amplitude or offset so amplitude plus twice the offset stays within the Vpp limit."
+        RailValidation.ScopeChannelMissing => "Select an oscilloscope channel before applying."
+        RailValidation.ScopeCouplingMissing => "Select DC, AC or GND coupling before applying."
+        RailValidation.SoftLimitMustBracketZero => "Use a negative minimum and a positive maximum around zero millimetres."
+        RailValidation.SoftLimitOrder => "Make the minimum soft limit smaller than the maximum soft limit."
+        RailValidation.ToggleUnknown(_) => "Set every startup and bench toggle to On or Off before applying."
+        RailValidation.BenchTargetsMissing => "Enable a bench target or turn Auto-setup bench off before applying."
+        RailValidation.DestinationNotConfigured => "Choose a destination folder in Setup before opening it."
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SetupBenchRejection {
+    Unavailable(RailReason)
+    Validation(RailValidation)
+}
+
+pub fn SetupBenchRejection.label(rejection: SetupBenchRejection) -> str {
+    match rejection {
+        SetupBenchRejection.Unavailable(reason) => reason.label()
+        SetupBenchRejection.Validation(validation) => validation.label()
+    }
+}
+
+pub fn SetupBenchRejection.remedy(rejection: SetupBenchRejection) -> str {
+    match rejection {
+        SetupBenchRejection.Unavailable(reason) => reason.remedy()
+        SetupBenchRejection.Validation(validation) => validation.remedy()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SetupBenchNoticeKind {
+    Advisory
+    ActionableError
+}
+
+@derive(Copy, Eq)
+pub struct SetupBenchNotice {
+    pub operation: SetupBenchOperation
+    pub rejection: SetupBenchRejection
+}
+
+pub fn SetupBenchNotice.kind(notice: SetupBenchNotice) -> SetupBenchNoticeKind {
+    match notice.rejection {
+        SetupBenchRejection.Unavailable(_) => SetupBenchNoticeKind.ActionableError
+        SetupBenchRejection.Validation(_) => SetupBenchNoticeKind.Advisory
+    }
+}
+
+pub fn SetupBenchNotice.title(notice: SetupBenchNotice) -> str {
+    match notice.rejection {
+        SetupBenchRejection.Unavailable(_) => "${notice.operation.title()} unavailable"
+        SetupBenchRejection.Validation(_) => "${notice.operation.title()} rejected"
+    }
+}
+
+pub fn SetupBenchNotice.detail(notice: SetupBenchNotice) -> str {
+    notice.rejection.label()
+}
+
+pub fn SetupBenchNotice.remedy(notice: SetupBenchNotice) -> str {
+    if notice.operation is SetupBenchOperation.DisarmShaker {
+        match notice.rejection {
+            SetupBenchRejection.Unavailable(_) => {
+                return "Turn off the power amplifier and the 33521A front-panel output, verify the shaker is de-energized, then reconnect and retry Disarm Shaker (OUTPut OFF)."
+            }
+            SetupBenchRejection.Validation(_) => {}
+        }
+    }
+    notice.rejection.remedy()
+}
+
+@derive(Copy, Eq)
+pub enum SetupBenchCommand {
+    CheckCamera
+    SelectSource(Source)
+    ChooseDestinationFolder
+    OpenDestinationFolder
+    OpenRecordingContext
+    OpenProvenance
+    ApplyStartupRequirements(HardwareRequirements)
+    ReconnectPiezo
+    ConfigureWavegen(WavegenSettings)
+    ArmWavegenShaker(WavegenSettings)
+    DisarmShaker
+    ConfigureScope(ScopeSettings)
+    CalibrateNeedle
+    ApplyNeedleSoftLimits(NeedleLimits)
+    RestoreBenchDisplays
+}
+
+@derive(Eq)
+pub enum SetupBenchMsg {
+    ToggleStartup(SetupToggle)
+    SetNumberText { field: BenchNumberField, text: str }
+    SelectWavegenFunction(WavegenFunction)
+    SelectWavegenLoad(WavegenLoad)
+    SelectWavegenSync(SyncRequest)
+    SelectScopeChannel(ScopeChannel)
+    SelectScopeCoupling(ScopeCoupling)
+    DismissNotice
+    CheckCamera
+    SelectSource(Source)
+    ChooseDestinationFolder
+    OpenDestinationFolder
+    OpenRecordingContext
+    OpenProvenance
+    ApplyStartupRequirements
+    ReconnectPiezo
+    ConfigureWavegen
+    ArmWavegenShaker
+    DisarmShaker
+    ConfigureScope
+    CalibrateNeedle
+    ApplyNeedleSoftLimits
+    RestoreBenchDisplays
+}
+
+@derive(Copy, Eq)
+pub enum SetupBenchEffect {
+    None
+    Command(SetupBenchCommand)
+    Rejected(SetupBenchNotice)
+}
+
+pub struct SetupBenchState {
+    pub setup: SetupSnapshot = SetupSnapshot {}
+    pub bench: BenchSnapshot = BenchSnapshot {}
+    pub startup: StartupDraft = StartupDraft {}
+    pub wavegen: WavegenDraft = WavegenDraft {}
+    pub scope: ScopeDraft = ScopeDraft {}
+    pub needle: NeedleDraft = NeedleDraft {}
+    pub notice: Option<SetupBenchNotice> = Option.None
+}
+
+pub fn SetupBenchState.startup_choice(s: SetupBenchState, toggle: SetupToggle) -> ToggleChoice {
+    let draft: ToggleChoice = match toggle {
+        SetupToggle.AutoConnectCamera => s.startup.auto_connect_camera
+        SetupToggle.AutoCalibrateHotPixels => s.startup.auto_calibrate_hot_pixels
+        SetupToggle.DarkenDisplays => s.startup.darken_displays
+        SetupToggle.AutoSetupBench => s.startup.auto_setup_bench
+        SetupToggle.WavegenTarget => s.startup.wavegen_target
+        SetupToggle.ScopeTarget => s.startup.scope_target
+    }
+    if !(draft is ToggleChoice.Unknown) {
+        return draft
+    }
+    match s.setup.requirements {
+        RequirementsEntry.Supplied { requirements } => match toggle {
+            SetupToggle.AutoConnectCamera => if requirements.auto_connect_camera { ToggleChoice.On } else { ToggleChoice.Off }
+            SetupToggle.AutoCalibrateHotPixels => if requirements.calibrate_hot_pixels { ToggleChoice.On } else { ToggleChoice.Off }
+            SetupToggle.DarkenDisplays => if requirements.darken_displays { ToggleChoice.On } else { ToggleChoice.Off }
+            SetupToggle.AutoSetupBench => if requirements.bench_enabled { ToggleChoice.On } else { ToggleChoice.Off }
+            SetupToggle.WavegenTarget => if requirements.bench_targets.includes_wavegen() { ToggleChoice.On } else { ToggleChoice.Off }
+            SetupToggle.ScopeTarget => if requirements.bench_targets.includes_scope() { ToggleChoice.On } else { ToggleChoice.Off }
+        }
+        RequirementsEntry.Unknown | RequirementsEntry.Unavailable { .. } => ToggleChoice.Unknown
+    }
+}
+
+pub fn SetupBenchState.toggle_startup(mut s: SetupBenchState, toggle: SetupToggle) {
+    let next = s.startup_choice(toggle).toggled()
+    match toggle {
+        SetupToggle.AutoConnectCamera => s.startup.auto_connect_camera = next
+        SetupToggle.AutoCalibrateHotPixels => s.startup.auto_calibrate_hot_pixels = next
+        SetupToggle.DarkenDisplays => s.startup.darken_displays = next
+        SetupToggle.AutoSetupBench => s.startup.auto_setup_bench = next
+        SetupToggle.WavegenTarget => s.startup.wavegen_target = next
+        SetupToggle.ScopeTarget => s.startup.scope_target = next
+    }
+}
+
+pub fn SetupBenchState.startup_requirements(s: SetupBenchState) -> Result<HardwareRequirements, RailValidation> {
+    let camera = s.startup_choice(SetupToggle.AutoConnectCamera)
+    if camera is ToggleChoice.Unknown { return .Err(RailValidation.ToggleUnknown(SetupToggle.AutoConnectCamera)) }
+    let hot = s.startup_choice(SetupToggle.AutoCalibrateHotPixels)
+    if hot is ToggleChoice.Unknown { return .Err(RailValidation.ToggleUnknown(SetupToggle.AutoCalibrateHotPixels)) }
+    let darken = s.startup_choice(SetupToggle.DarkenDisplays)
+    if darken is ToggleChoice.Unknown { return .Err(RailValidation.ToggleUnknown(SetupToggle.DarkenDisplays)) }
+    let bench = s.startup_choice(SetupToggle.AutoSetupBench)
+    if bench is ToggleChoice.Unknown { return .Err(RailValidation.ToggleUnknown(SetupToggle.AutoSetupBench)) }
+    let wavegen = s.startup_choice(SetupToggle.WavegenTarget)
+    if wavegen is ToggleChoice.Unknown { return .Err(RailValidation.ToggleUnknown(SetupToggle.WavegenTarget)) }
+    let scope = s.startup_choice(SetupToggle.ScopeTarget)
+    if scope is ToggleChoice.Unknown { return .Err(RailValidation.ToggleUnknown(SetupToggle.ScopeTarget)) }
+    let bench_enabled: bool = bench is ToggleChoice.On
+    let wavegen_on: bool = wavegen is ToggleChoice.On
+    let scope_on: bool = scope is ToggleChoice.On
+    let targets: BenchTargets = if wavegen_on && scope_on {
+        BenchTargets.Both
+    } else if wavegen_on {
+        BenchTargets.WavegenOnly
+    } else if scope_on {
+        BenchTargets.ScopeOnly
+    } else {
+        BenchTargets.None
+    }
+    if bench_enabled && (targets is BenchTargets.None) {
+        return .Err(RailValidation.BenchTargetsMissing)
+    }
+    .Ok(HardwareRequirements {
+        auto_connect_camera: camera is ToggleChoice.On
+        calibrate_hot_pixels: hot is ToggleChoice.On
+        darken_displays: darken is ToggleChoice.On
+        bench_enabled
+        bench_targets: targets
+    })
+}
+
+pub fn SetupBenchState.number_text(s: SetupBenchState, field: BenchNumberField) -> str {
+    match field {
+        BenchNumberField.WavegenAmplitudeVpp => s.wavegen.amplitude_text.clone()
+        BenchNumberField.WavegenOffsetV => s.wavegen.offset_text.clone()
+        BenchNumberField.WavegenFrequencyHz => s.wavegen.frequency_text.clone()
+        BenchNumberField.ScopeScaleVPerDiv => s.scope.scaling_text.clone()
+        BenchNumberField.ScopeTimebaseSPerDiv => s.scope.timebase_text.clone()
+        BenchNumberField.NeedleMinMm => s.needle.min_text.clone()
+        BenchNumberField.NeedleMaxMm => s.needle.max_text.clone()
+    }
+}
+
+pub fn SetupBenchState.set_number_text(mut s: SetupBenchState, field: BenchNumberField, text: str) {
+    let stored = text.clone()
+    match field {
+        BenchNumberField.WavegenAmplitudeVpp => s.wavegen.amplitude_text = stored
+        BenchNumberField.WavegenOffsetV => s.wavegen.offset_text = stored
+        BenchNumberField.WavegenFrequencyHz => s.wavegen.frequency_text = stored
+        BenchNumberField.ScopeScaleVPerDiv => s.scope.scaling_text = stored
+        BenchNumberField.ScopeTimebaseSPerDiv => s.scope.timebase_text = stored
+        BenchNumberField.NeedleMinMm => s.needle.min_text = stored
+        BenchNumberField.NeedleMaxMm => s.needle.max_text = stored
+    }
+}
+
+priv fn rail_parse_number(field: BenchNumberField, text: str) -> Result<f64, RailValidation> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        return .Err(RailValidation.Missing(field))
+    }
+    let parsed: f64 = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => return .Err(RailValidation.InvalidNumber(field))
+    }
+    if !std.f64.is_finite(parsed) {
+        return .Err(RailValidation.NonFiniteNumber(field))
+    }
+    .Ok(parsed)
+}
+
+priv fn rail_parse_optional(field: BenchNumberField, text: str) -> Result<Option<f64>, RailValidation> {
+    if text.trim().len() == 0u64 {
+        return .Ok(Option.None)
+    }
+    match rail_parse_number(field, text) {
+        .Ok(value) => .Ok(Option.Some(value))
+        .Err(err) => .Err(err)
+    }
+}
+
+pub fn WavegenDraft.settings(draft: WavegenDraft) -> Result<WavegenSettings, RailValidation> {
+    let function = match draft.function {
+        Option.Some(value) => value
+        Option.None => return .Err(RailValidation.FunctionMissing)
+    }
+    let offset = match rail_parse_number(BenchNumberField.WavegenOffsetV, draft.offset_text) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let amplitude = if function.uses_amplitude_and_frequency() {
+        match rail_parse_number(BenchNumberField.WavegenAmplitudeVpp, draft.amplitude_text) {
+            .Ok(value) => Option.Some(value)
+            .Err(err) => return .Err(err)
+        }
+    } else {
+        match rail_parse_optional(BenchNumberField.WavegenAmplitudeVpp, draft.amplitude_text) {
+            .Ok(value) => value
+            .Err(err) => return .Err(err)
+        }
+    }
+    let frequency = if function.uses_amplitude_and_frequency() {
+        match rail_parse_number(BenchNumberField.WavegenFrequencyHz, draft.frequency_text) {
+            .Ok(value) => Option.Some(value)
+            .Err(err) => return .Err(err)
+        }
+    } else {
+        match rail_parse_optional(BenchNumberField.WavegenFrequencyHz, draft.frequency_text) {
+            .Ok(value) => value
+            .Err(err) => return .Err(err)
+        }
+    }
+    let load = match draft.load {
+        Option.Some(value) => value
+        Option.None => return .Err(RailValidation.LoadMissing)
+    }
+    let sync = match draft.sync {
+        SyncChoice.Unset => return .Err(RailValidation.SyncMissing)
+        SyncChoice.Off => SyncRequest.Off
+        SyncChoice.On => SyncRequest.On
+    }
+    .Ok(WavegenSettings {
+        function
+        amplitude_vpp: amplitude
+        offset_v: Option.Some(offset)
+        frequency_hz: frequency
+        load
+        sync
+    })
+}
+
+priv fn rail_require_bound(limit: LimitValue, kind: BoundKind) -> Result<f64, RailValidation> {
+    match limit {
+        LimitValue.Unknown => .Err(RailValidation.UnknownBound(kind))
+        LimitValue.Known(value) => if !std.f64.is_finite(value) { .Err(RailValidation.InvalidBound(kind)) } else { .Ok(value) }
+    }
+}
+
+pub fn validate_wavegen(settings: WavegenSettings, envelope: WavegenEnvelope) -> Result<(), RailValidation> {
+    if !(settings.load is WavegenLoad.Ohm50) {
+        return .Err(RailValidation.LoadNotFiftyOhm)
+    }
+    let min_amp = match rail_require_bound(envelope.min_amplitude_vpp, BoundKind.AmplitudeMin) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let max_amp = match rail_require_bound(envelope.max_amplitude_vpp, BoundKind.AmplitudeMax) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let max_offset = match rail_require_bound(envelope.max_abs_offset_v, BoundKind.OffsetMax) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let min_freq = match rail_require_bound(envelope.min_frequency_hz, BoundKind.FrequencyMin) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let max_freq = match rail_require_bound(envelope.max_frequency_hz, BoundKind.FrequencyMax) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let required_load = match rail_require_bound(envelope.required_load_ohm, BoundKind.RequiredLoad) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let shaker_amp = match rail_require_bound(envelope.shaker_max_amplitude_vpp, BoundKind.ShakerAmplitude) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let shaker_offset = match rail_require_bound(envelope.shaker_max_abs_offset_v, BoundKind.ShakerOffset) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let shaker_freq = match rail_require_bound(envelope.shaker_max_frequency_hz, BoundKind.ShakerFrequency) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    if !(min_amp > 0.0) || !(max_amp >= min_amp) {
+        return .Err(RailValidation.InvalidBound(BoundKind.AmplitudeMax))
+    }
+    if max_offset < 0.0 {
+        return .Err(RailValidation.InvalidBound(BoundKind.OffsetMax))
+    }
+    if min_freq < 0.0 || !(max_freq >= min_freq) {
+        return .Err(RailValidation.InvalidBound(BoundKind.FrequencyMax))
+    }
+    if (required_load - 50.0).abs() > 0.000000001 {
+        return .Err(RailValidation.InvalidBound(BoundKind.RequiredLoad))
+    }
+    if shaker_amp < 0.0 {
+        return .Err(RailValidation.InvalidBound(BoundKind.ShakerAmplitude))
+    }
+    if shaker_offset < 0.0 {
+        return .Err(RailValidation.InvalidBound(BoundKind.ShakerOffset))
+    }
+    if shaker_freq < 0.0 {
+        return .Err(RailValidation.InvalidBound(BoundKind.ShakerFrequency))
+    }
+    let offset = match settings.offset_v {
+        Option.Some(value) => value
+        Option.None => return .Err(RailValidation.Missing(BenchNumberField.WavegenOffsetV))
+    }
+    if !std.f64.is_finite(offset) {
+        return .Err(RailValidation.NonFiniteNumber(BenchNumberField.WavegenOffsetV))
+    }
+    let offset_abs = offset.abs()
+    if offset_abs > max_offset {
+        return .Err(RailValidation.AboveMaximum(BoundKind.OffsetMax))
+    }
+    if offset_abs > shaker_offset {
+        return .Err(RailValidation.ShakerGuardExceeded(BoundKind.ShakerOffset))
+    }
+    if envelope.guard_authority is GuardAuthority.NominalGuard && offset_abs > SHAKER_NOMINAL_GUARD_OFFSET_V {
+        return .Err(RailValidation.NominalGuardExceeded(BoundKind.ShakerOffset))
+    }
+    if settings.function.uses_amplitude_and_frequency() {
+        let amplitude = match settings.amplitude_vpp {
+            Option.Some(value) => value
+            Option.None => return .Err(RailValidation.Missing(BenchNumberField.WavegenAmplitudeVpp))
+        }
+        let frequency = match settings.frequency_hz {
+            Option.Some(value) => value
+            Option.None => return .Err(RailValidation.Missing(BenchNumberField.WavegenFrequencyHz))
+        }
+        if !std.f64.is_finite(amplitude) {
+            return .Err(RailValidation.NonFiniteNumber(BenchNumberField.WavegenAmplitudeVpp))
+        }
+        if !std.f64.is_finite(frequency) {
+            return .Err(RailValidation.NonFiniteNumber(BenchNumberField.WavegenFrequencyHz))
+        }
+        if amplitude < min_amp {
+            return .Err(RailValidation.BelowMinimum(BoundKind.AmplitudeMin))
+        }
+        if amplitude > max_amp {
+            return .Err(RailValidation.AboveMaximum(BoundKind.AmplitudeMax))
+        }
+        if amplitude > shaker_amp {
+            return .Err(RailValidation.ShakerGuardExceeded(BoundKind.ShakerAmplitude))
+        }
+        if envelope.guard_authority is GuardAuthority.NominalGuard && amplitude > SHAKER_NOMINAL_GUARD_VPP {
+            return .Err(RailValidation.NominalGuardExceeded(BoundKind.ShakerAmplitude))
+        }
+        if frequency < min_freq {
+            return .Err(RailValidation.BelowMinimum(BoundKind.FrequencyMin))
+        }
+        if frequency > max_freq {
+            return .Err(RailValidation.AboveMaximum(BoundKind.FrequencyMax))
+        }
+        if frequency > shaker_freq {
+            return .Err(RailValidation.ShakerGuardExceeded(BoundKind.ShakerFrequency))
+        }
+        if envelope.guard_authority is GuardAuthority.NominalGuard && frequency > SHAKER_NOMINAL_GUARD_FREQUENCY_HZ {
+            return .Err(RailValidation.NominalGuardExceeded(BoundKind.ShakerFrequency))
+        }
+        if amplitude + 2.0 * offset_abs > max_amp + 0.000000001 {
+            return .Err(RailValidation.CombinationExceeded)
+        }
+    }
+    .Ok(())
+}
+
+pub fn ScopeDraft.settings(draft: ScopeDraft) -> Result<ScopeSettings, RailValidation> {
+    let channel = match draft.channel {
+        Option.Some(value) => value
+        Option.None => return .Err(RailValidation.ScopeChannelMissing)
+    }
+    let coupling = match draft.coupling {
+        Option.Some(value) => value
+        Option.None => return .Err(RailValidation.ScopeCouplingMissing)
+    }
+    let scale = match rail_parse_number(BenchNumberField.ScopeScaleVPerDiv, draft.scaling_text) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let timebase = match rail_parse_number(BenchNumberField.ScopeTimebaseSPerDiv, draft.timebase_text) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    .Ok(ScopeSettings { channel, coupling, scale_v_per_div: scale, timebase_s_per_div: timebase })
+}
+
+pub fn validate_scope(settings: ScopeSettings, limits: ScopeLimits) -> Result<(), RailValidation> {
+    if !std.f64.is_finite(settings.scale_v_per_div) {
+        return .Err(RailValidation.NonFiniteNumber(BenchNumberField.ScopeScaleVPerDiv))
+    }
+    if !std.f64.is_finite(settings.timebase_s_per_div) {
+        return .Err(RailValidation.NonFiniteNumber(BenchNumberField.ScopeTimebaseSPerDiv))
+    }
+    let min_scale = match rail_require_bound(limits.min_scale_v_per_div, BoundKind.ScopeScaleMin) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let max_scale = match rail_require_bound(limits.max_scale_v_per_div, BoundKind.ScopeScaleMax) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let min_timebase = match rail_require_bound(limits.min_timebase_s_per_div, BoundKind.ScopeTimebaseMin) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let max_timebase = match rail_require_bound(limits.max_timebase_s_per_div, BoundKind.ScopeTimebaseMax) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    if !(min_scale > 0.0) || !(max_scale >= min_scale) {
+        return .Err(RailValidation.InvalidBound(BoundKind.ScopeScaleMax))
+    }
+    if !(min_timebase > 0.0) || !(max_timebase >= min_timebase) {
+        return .Err(RailValidation.InvalidBound(BoundKind.ScopeTimebaseMax))
+    }
+    if settings.scale_v_per_div < min_scale {
+        return .Err(RailValidation.BelowMinimum(BoundKind.ScopeScaleMin))
+    }
+    if settings.scale_v_per_div > max_scale {
+        return .Err(RailValidation.AboveMaximum(BoundKind.ScopeScaleMax))
+    }
+    if settings.timebase_s_per_div < min_timebase {
+        return .Err(RailValidation.BelowMinimum(BoundKind.ScopeTimebaseMin))
+    }
+    if settings.timebase_s_per_div > max_timebase {
+        return .Err(RailValidation.AboveMaximum(BoundKind.ScopeTimebaseMax))
+    }
+    .Ok(())
+}
+
+pub fn NeedleDraft.limits(draft: NeedleDraft) -> Result<NeedleLimits, RailValidation> {
+    let min_mm = match rail_parse_number(BenchNumberField.NeedleMinMm, draft.min_text) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let max_mm = match rail_parse_number(BenchNumberField.NeedleMaxMm, draft.max_text) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    .Ok(NeedleLimits { min_mm, max_mm })
+}
+
+pub fn validate_needle_limits(limits: NeedleLimits) -> Result<(), RailValidation> {
+    if !std.f64.is_finite(limits.min_mm) {
+        return .Err(RailValidation.NonFiniteNumber(BenchNumberField.NeedleMinMm))
+    }
+    if !std.f64.is_finite(limits.max_mm) {
+        return .Err(RailValidation.NonFiniteNumber(BenchNumberField.NeedleMaxMm))
+    }
+    if !(limits.min_mm < limits.max_mm) {
+        return .Err(RailValidation.SoftLimitOrder)
+    }
+    if !(limits.min_mm < 0.0) || !(limits.max_mm > 0.0) {
+        return .Err(RailValidation.SoftLimitMustBracketZero)
+    }
+    .Ok(())
+}
+
+priv fn require_setup_control(s: SetupBenchState) -> Result<(), SetupBenchRejection> {
+    match s.setup.control {
+        DeviceCheck.Ready => .Ok(())
+        DeviceCheck.Unknown => .Err(SetupBenchRejection.Unavailable(RailReason.SupervisorUnknown))
+        DeviceCheck.Unavailable { reason } => .Err(SetupBenchRejection.Unavailable(reason))
+    }
+}
+
+priv fn require_bench_control(s: SetupBenchState) -> Result<(), SetupBenchRejection> {
+    match s.bench.control {
+        DeviceCheck.Ready => .Ok(())
+        DeviceCheck.Unknown => .Err(SetupBenchRejection.Unavailable(RailReason.SupervisorUnknown))
+        DeviceCheck.Unavailable { reason } => .Err(SetupBenchRejection.Unavailable(reason))
+    }
+}
+
+priv fn require_camera(s: SetupBenchState) -> Result<(), SetupBenchRejection> {
+    match s.setup.camera {
+        DeviceCheck.Ready => .Ok(())
+        DeviceCheck.Unknown => .Err(SetupBenchRejection.Unavailable(RailReason.DeviceUnknown(HardwareDomain.Camera)))
+        DeviceCheck.Unavailable { reason } => .Err(SetupBenchRejection.Unavailable(reason))
+    }
+}
+
+priv fn require_bench_device(s: SetupBenchState, check: DeviceCheck, domain: HardwareDomain) -> Result<(), SetupBenchRejection> {
+    match require_bench_control(s) {
+        .Err(err) => .Err(err)
+        .Ok(()) => match check {
+            DeviceCheck.Ready => .Ok(())
+            DeviceCheck.Unknown => .Err(SetupBenchRejection.Unavailable(RailReason.DeviceUnknown(domain)))
+            DeviceCheck.Unavailable { reason } => .Err(SetupBenchRejection.Unavailable(reason))
+        }
+    }
+}
+
+priv enum WavegenCommit {
+    Configure
+    Arm
+}
+
+priv fn rail_validate_wavegen_action(mut s: SetupBenchState, operation: SetupBenchOperation, commit: WavegenCommit) -> SetupBenchEffect {
+    match require_bench_device(s, s.bench.wavegen, HardwareDomain.WaveformGenerator) {
+        .Err(rejection) => s.complete_action(operation, .Err(rejection))
+        .Ok(()) => match s.wavegen.settings() {
+            .Err(validation) => s.complete_action(operation, .Err(SetupBenchRejection.Validation(validation)))
+            .Ok(settings) => match validate_wavegen(settings, s.bench.wavegen_envelope) {
+                .Err(validation) => s.complete_action(operation, .Err(SetupBenchRejection.Validation(validation)))
+                .Ok(()) => {
+                    let command: SetupBenchCommand = match commit {
+                        WavegenCommit.Configure => SetupBenchCommand.ConfigureWavegen(settings)
+                        WavegenCommit.Arm => SetupBenchCommand.ArmWavegenShaker(settings)
+                    }
+                    s.complete_action(operation, .Ok(command))
+                }
+            }
+        }
+    }
+}
+
+pub fn SetupBenchState.unavailable_action(mut s: SetupBenchState, operation: SetupBenchOperation, rejection: SetupBenchRejection) -> SetupBenchEffect {
+    let notice = SetupBenchNotice { operation, rejection }
+    s.notice = Option.Some(notice)
+    SetupBenchEffect.Rejected(notice)
+}
+
+pub fn SetupBenchState.complete_action(mut s: SetupBenchState, operation: SetupBenchOperation, result: Result<SetupBenchCommand, SetupBenchRejection>) -> SetupBenchEffect {
+    match result {
+        .Ok(command) => {
+            s.notice = Option.None
+            SetupBenchEffect.Command(command)
+        }
+        .Err(rejection) => s.unavailable_action(operation, rejection)
+    }
+}
+
+pub fn SetupBenchState.on(mut s: SetupBenchState, move msg: SetupBenchMsg) -> SetupBenchEffect {
+    match move msg {
+        SetupBenchMsg.ToggleStartup(toggle) => {
+            s.toggle_startup(toggle)
+            SetupBenchEffect.None
+        }
+        SetupBenchMsg.SetNumberText { field, text } => {
+            s.set_number_text(field, text)
+            SetupBenchEffect.None
+        }
+        SetupBenchMsg.SelectWavegenFunction(function) => {
+            s.wavegen.function = Option.Some(function)
+            SetupBenchEffect.None
+        }
+        SetupBenchMsg.SelectWavegenLoad(load) => {
+            s.wavegen.load = Option.Some(load)
+            SetupBenchEffect.None
+        }
+        SetupBenchMsg.SelectWavegenSync(request) => {
+            s.wavegen.sync = match request {
+                SyncRequest.Off => SyncChoice.Off
+                SyncRequest.On => SyncChoice.On
+            }
+            SetupBenchEffect.None
+        }
+        SetupBenchMsg.SelectScopeChannel(channel) => {
+            s.scope.channel = Option.Some(channel)
+            SetupBenchEffect.None
+        }
+        SetupBenchMsg.SelectScopeCoupling(coupling) => {
+            s.scope.coupling = Option.Some(coupling)
+            SetupBenchEffect.None
+        }
+        SetupBenchMsg.DismissNotice => {
+            s.notice = Option.None
+            SetupBenchEffect.None
+        }
+        SetupBenchMsg.CheckCamera => {
+            let result: Result<SetupBenchCommand, SetupBenchRejection> = match require_setup_control(s) {
+                .Err(rejection) => .Err(rejection)
+                .Ok(()) => .Ok(SetupBenchCommand.CheckCamera)
+            }
+            s.complete_action(SetupBenchOperation.CheckCamera, result)
+        }
+        SetupBenchMsg.SelectSource(source) => {
+            let result: Result<SetupBenchCommand, SetupBenchRejection> = match require_setup_control(s) {
+                .Err(rejection) => .Err(rejection)
+                .Ok(()) => match source {
+                    Source.Camera => match require_camera(s) {
+                        .Err(rejection) => .Err(rejection)
+                        .Ok(()) => .Ok(SetupBenchCommand.SelectSource(source))
+                    }
+                    Source.Synthetic | Source.Replay => .Ok(SetupBenchCommand.SelectSource(source))
+                }
+            }
+            s.complete_action(SetupBenchOperation.SelectSource, result)
+        }
+        SetupBenchMsg.ChooseDestinationFolder => {
+            s.complete_action(SetupBenchOperation.ChooseDestinationFolder, .Ok(SetupBenchCommand.ChooseDestinationFolder))
+        }
+        SetupBenchMsg.OpenDestinationFolder => {
+            let result: Result<SetupBenchCommand, SetupBenchRejection> = if s.setup.destination.is_configured() {
+                .Ok(SetupBenchCommand.OpenDestinationFolder)
+            } else {
+                .Err(SetupBenchRejection.Validation(RailValidation.DestinationNotConfigured))
+            }
+            s.complete_action(SetupBenchOperation.OpenDestinationFolder, result)
+        }
+        SetupBenchMsg.OpenRecordingContext => {
+            s.complete_action(SetupBenchOperation.OpenRecordingContext, .Ok(SetupBenchCommand.OpenRecordingContext))
+        }
+        SetupBenchMsg.OpenProvenance => {
+            s.complete_action(SetupBenchOperation.OpenProvenance, .Ok(SetupBenchCommand.OpenProvenance))
+        }
+        SetupBenchMsg.ApplyStartupRequirements => {
+            let result: Result<SetupBenchCommand, SetupBenchRejection> = match require_setup_control(s) {
+                .Err(rejection) => .Err(rejection)
+                .Ok(()) => match s.startup_requirements() {
+                    .Ok(requirements) => .Ok(SetupBenchCommand.ApplyStartupRequirements(requirements))
+                    .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+                }
+            }
+            s.complete_action(SetupBenchOperation.ApplyStartupRequirements, result)
+        }
+        SetupBenchMsg.ReconnectPiezo => {
+            let result: Result<SetupBenchCommand, SetupBenchRejection> = match require_bench_control(s) {
+                .Err(rejection) => .Err(rejection)
+                .Ok(()) => .Ok(SetupBenchCommand.ReconnectPiezo)
+            }
+            s.complete_action(SetupBenchOperation.ReconnectPiezo, result)
+        }
+        SetupBenchMsg.ConfigureWavegen => {
+            rail_validate_wavegen_action(mut s, SetupBenchOperation.ConfigureWavegen, WavegenCommit.Configure)
+        }
+        SetupBenchMsg.ArmWavegenShaker => {
+            rail_validate_wavegen_action(mut s, SetupBenchOperation.ArmWavegenShaker, WavegenCommit.Arm)
+        }
+        SetupBenchMsg.DisarmShaker => {
+            let result: Result<SetupBenchCommand, SetupBenchRejection> = match require_bench_device(s, s.bench.wavegen, HardwareDomain.WaveformGenerator) {
+                .Err(rejection) => .Err(rejection)
+                .Ok(()) => .Ok(SetupBenchCommand.DisarmShaker)
+            }
+            s.complete_action(SetupBenchOperation.DisarmShaker, result)
+        }
+        SetupBenchMsg.ConfigureScope => {
+            let result: Result<SetupBenchCommand, SetupBenchRejection> = match require_bench_device(s, s.bench.scope, HardwareDomain.Oscilloscope) {
+                .Err(rejection) => .Err(rejection)
+                .Ok(()) => match s.scope.settings() {
+                    .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+                    .Ok(settings) => match validate_scope(settings, s.bench.scope_limits) {
+                        .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+                        .Ok(()) => .Ok(SetupBenchCommand.ConfigureScope(settings))
+                    }
+                }
+            }
+            s.complete_action(SetupBenchOperation.ConfigureScope, result)
+        }
+        SetupBenchMsg.CalibrateNeedle => {
+            let result: Result<SetupBenchCommand, SetupBenchRejection> = match require_bench_device(s, s.bench.scope, HardwareDomain.Oscilloscope) {
+                .Err(rejection) => .Err(rejection)
+                .Ok(()) => .Ok(SetupBenchCommand.CalibrateNeedle)
+            }
+            s.complete_action(SetupBenchOperation.CalibrateNeedle, result)
+        }
+        SetupBenchMsg.ApplyNeedleSoftLimits => {
+            let result: Result<SetupBenchCommand, SetupBenchRejection> = match require_bench_device(s, s.bench.scope, HardwareDomain.Oscilloscope) {
+                .Err(rejection) => .Err(rejection)
+                .Ok(()) => match s.bench.needle_calibration {
+                    NeedleCalibrationReading.Unknown => .Err(SetupBenchRejection.Unavailable(RailReason.CalibrationUnknown))
+                    NeedleCalibrationReading.Unavailable { reason } => .Err(SetupBenchRejection.Unavailable(reason))
+                    NeedleCalibrationReading.Supplied { .. } => match s.needle.limits() {
+                        .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+                        .Ok(limits) => match validate_needle_limits(limits) {
+                            .Err(validation) => .Err(SetupBenchRejection.Validation(validation))
+                            .Ok(()) => .Ok(SetupBenchCommand.ApplyNeedleSoftLimits(limits))
+                        }
+                    }
+                }
+            }
+            s.complete_action(SetupBenchOperation.ApplyNeedleSoftLimits, result)
+        }
+        SetupBenchMsg.RestoreBenchDisplays => {
+            let result: Result<SetupBenchCommand, SetupBenchRejection> = match require_bench_control(s) {
+                .Err(rejection) => .Err(rejection)
+                .Ok(()) => match s.bench.display_restore {
+                    DisplayRestoreState.Restorable => .Ok(SetupBenchCommand.RestoreBenchDisplays)
+                    DisplayRestoreState.Unknown => .Err(SetupBenchRejection.Unavailable(RailReason.DisplayRestoreUnknown))
+                    DisplayRestoreState.Unavailable { reason } => .Err(SetupBenchRejection.Unavailable(reason))
+                }
+            }
+            s.complete_action(SetupBenchOperation.RestoreBenchDisplays, result)
+        }
+    }
+}
+
+pub fn setup_bench_on(mut s: SetupBenchState, move msg: SetupBenchMsg, mut cmds: ui.Cmds<SetupBenchCommand>) {
+    match s.on(move msg) {
+        SetupBenchEffect.Command(command) => cmds.send(command)
+        SetupBenchEffect.None | SetupBenchEffect.Rejected(_) => {}
+    }
+}
+
+pub fn route_setup_bench_effect<Msg>(effect: SetupBenchEffect, wrap: fn(move SetupBenchCommand) -> Msg, mut cmds: ui.Cmds<Msg>) {
+    match effect {
+        SetupBenchEffect.Command(command) => cmds.send(wrap(command))
+        SetupBenchEffect.None | SetupBenchEffect.Rejected(_) => {}
+    }
+}
+
+priv fn rail_control_block(control: DeviceCheck) -> str {
+    control_reason(control)
+}
+
+priv fn rail_device_block(check: DeviceCheck, domain: HardwareDomain) -> str {
+    match check {
+        DeviceCheck.Ready => ""
+        DeviceCheck.Unknown => RailReason.DeviceUnknown(domain).label()
+        DeviceCheck.Unavailable { reason } => reason.label()
+    }
+}
+
+priv fn rail_camera_source_block(s: SetupBenchState) -> str {
+    if !(s.setup.control is DeviceCheck.Ready) {
+        return rail_control_block(s.setup.control)
+    }
+    rail_device_block(s.setup.camera, HardwareDomain.Camera)
+}
+
+priv fn rail_source_action_enabled(source: Source, s: SetupBenchState) -> bool {
+    match source {
+        Source.Camera => (s.setup.control is DeviceCheck.Ready) && (s.setup.camera is DeviceCheck.Ready)
+        Source.Synthetic | Source.Replay => s.setup.control is DeviceCheck.Ready
+    }
+}
+
+priv fn rail_source_action_reason(source: Source, s: SetupBenchState) -> str {
+    match source {
+        Source.Camera => rail_camera_source_block(s)
+        Source.Synthetic | Source.Replay => rail_control_block(s.setup.control)
+    }
+}
+
+priv fn rail_wavegen_function_selected(draft: WavegenDraft, function: WavegenFunction) -> bool {
+    match draft.function {
+        Option.Some(value) => value == function
+        Option.None => false
+    }
+}
+
+priv fn rail_wavegen_load_selected(draft: WavegenDraft, load: WavegenLoad) -> bool {
+    match draft.load {
+        Option.Some(value) => value == load
+        Option.None => false
+    }
+}
+
+priv fn rail_scope_channel_selected(draft: ScopeDraft, channel: ScopeChannel) -> bool {
+    match draft.channel {
+        Option.Some(value) => value == channel
+        Option.None => false
+    }
+}
+
+priv fn rail_scope_coupling_selected(draft: ScopeDraft, coupling: ScopeCoupling) -> bool {
+    match draft.coupling {
+        Option.Some(value) => value == coupling
+        Option.None => false
+    }
+}
+
+priv fn rail_wavegen_action_ready(s: SetupBenchState) -> (bool, str) {
+    if !(s.bench.control is DeviceCheck.Ready) {
+        return (false, rail_control_block(s.bench.control))
+    }
+    if !(s.bench.wavegen is DeviceCheck.Ready) {
+        return (false, rail_device_block(s.bench.wavegen, HardwareDomain.WaveformGenerator))
+    }
+    match s.wavegen.settings() {
+        .Err(validation) => (false, validation.label())
+        .Ok(settings) => match validate_wavegen(settings, s.bench.wavegen_envelope) {
+            .Err(validation) => (false, validation.label())
+            .Ok(()) => (true, "")
+        }
+    }
+}
+
+priv fn rail_scope_action_ready(s: SetupBenchState) -> (bool, str) {
+    if !(s.bench.control is DeviceCheck.Ready) {
+        return (false, rail_control_block(s.bench.control))
+    }
+    if !(s.bench.scope is DeviceCheck.Ready) {
+        return (false, rail_device_block(s.bench.scope, HardwareDomain.Oscilloscope))
+    }
+    match s.scope.settings() {
+        .Err(validation) => (false, validation.label())
+        .Ok(settings) => match validate_scope(settings, s.bench.scope_limits) {
+            .Err(validation) => (false, validation.label())
+            .Ok(()) => (true, "")
+        }
+    }
+}
+
+priv fn rail_needle_calibration_ready(s: SetupBenchState) -> (bool, str) {
+    if !(s.bench.control is DeviceCheck.Ready) {
+        return (false, rail_control_block(s.bench.control))
+    }
+    if !(s.bench.scope is DeviceCheck.Ready) {
+        return (false, rail_device_block(s.bench.scope, HardwareDomain.Oscilloscope))
+    }
+    match s.bench.needle_calibration {
+        NeedleCalibrationReading.Unknown => (false, RailReason.CalibrationUnknown.label())
+        NeedleCalibrationReading.Unavailable { reason } => (false, reason.label())
+        NeedleCalibrationReading.Supplied { .. } => match s.needle.limits() {
+            .Err(validation) => (false, validation.label())
+            .Ok(limits) => match validate_needle_limits(limits) {
+                .Err(validation) => (false, validation.label())
+                .Ok(()) => (true, "")
+            }
+        }
+    }
+}
+
+priv fn rail_needle_calibrate_ready(s: SetupBenchState) -> (bool, str) {
+    if !(s.bench.control is DeviceCheck.Ready) {
+        return (false, rail_control_block(s.bench.control))
+    }
+    if !(s.bench.scope is DeviceCheck.Ready) {
+        return (false, rail_device_block(s.bench.scope, HardwareDomain.Oscilloscope))
+    }
+    (true, "")
+}
+
+priv fn rail_display_ready(s: SetupBenchState) -> (bool, str) {
+    if !(s.bench.control is DeviceCheck.Ready) {
+        return (false, rail_control_block(s.bench.control))
+    }
+    match s.bench.display_restore {
+        DisplayRestoreState.Restorable => (true, "")
+        DisplayRestoreState.Unknown => (false, RailReason.DisplayRestoreUnknown.label())
+        DisplayRestoreState.Unavailable { reason } => (false, reason.label())
+    }
+}
+
+priv fn rail_startup_ready(s: SetupBenchState) -> (bool, str) {
+    if !(s.setup.control is DeviceCheck.Ready) {
+        return (false, rail_control_block(s.setup.control))
+    }
+    match s.startup_requirements() {
+        .Ok(_) => (true, "")
+        .Err(validation) => (false, validation.label())
+    }
+}
+
+priv fn rail_format_value(value: f64, unit: str) -> str {
+    if !std.f64.is_finite(value) {
+        return "Invalid"
+    }
+    let out: str = ""
+    out.push_f64_shortest(value)
+    if unit.len() > 0u64 {
+        out.push(" ")
+        out.push(unit)
+    }
+    out
+}
+
+priv fn rail_limit_text(limit: LimitValue, unit: str) -> str {
+    match limit {
+        LimitValue.Unknown => "Unknown"
+        LimitValue.Known(value) => rail_format_value(value, unit)
+    }
+}
+
+priv struct WavegenText {
+    function: str
+    amplitude: str
+    offset: str
+    frequency: str
+}
+
+priv fn rail_wavegen_text(params: WavegenParameters) -> WavegenText {
+    match params {
+        WavegenParameters.Unknown => WavegenText {
+            function: "Unknown"
+            amplitude: "Unknown"
+            offset: "Unknown"
+            frequency: "Unknown"
+        }
+        WavegenParameters.Unavailable { reason: _ } => WavegenText {
+            function: "Unavailable"
+            amplitude: "Unavailable"
+            offset: "Unavailable"
+            frequency: "Unavailable"
+        }
+        WavegenParameters.Supplied { function, amplitude_vpp, offset_v, frequency_hz } => WavegenText {
+            function: function.label()
+            amplitude: rail_format_value(amplitude_vpp, "Vpp")
+            offset: rail_format_value(offset_v, "V")
+            frequency: rail_format_value(frequency_hz, "Hz")
+        }
+    }
+}
+
+priv struct ScopeText {
+    channel: str
+    scale: str
+    timebase: str
+    coupling: str
+}
+
+priv fn rail_scope_text(readback: ScopeReadback) -> ScopeText {
+    match readback {
+        ScopeReadback.Unknown => ScopeText {
+            channel: "Unknown"
+            scale: "Unknown"
+            timebase: "Unknown"
+            coupling: "Unknown"
+        }
+        ScopeReadback.Unavailable { reason: _ } => ScopeText {
+            channel: "Unavailable"
+            scale: "Unavailable"
+            timebase: "Unavailable"
+            coupling: "Unavailable"
+        }
+        ScopeReadback.Supplied { channel, scale_v_per_div, timebase_s_per_div, coupling } => ScopeText {
+            channel: channel.label()
+            scale: rail_format_value(scale_v_per_div, "V/div")
+            timebase: rail_format_value(timebase_s_per_div, "s/div")
+            coupling: coupling.label()
+        }
+    }
+}
+
+priv fn rail_needle_calibration_text(reading: NeedleCalibrationReading) -> (str, str, str) {
+    match reading {
+        NeedleCalibrationReading.Unknown => ("Unknown", "Unknown", "Unknown")
+        NeedleCalibrationReading.Unavailable { reason: _ } => ("Unavailable", "Unavailable", "Unavailable")
+        NeedleCalibrationReading.Supplied { zero_voltage_v, volts_per_mm } => (
+            "Supplied",
+            rail_format_value(zero_voltage_v, "V"),
+            rail_format_value(volts_per_mm, "V/mm"),
+        )
+    }
+}
+
+priv fn rail_soft_limits_text(reading: NeedleLimitsReading) -> str {
+    match reading {
+        NeedleLimitsReading.Unknown => "Unknown"
+        NeedleLimitsReading.Unavailable { reason: _ } => "Unavailable"
+        NeedleLimitsReading.Configured { min_mm, max_mm } => "${rail_format_value(min_mm, "mm")} to ${rail_format_value(max_mm, "mm")}"
+    }
+}
+
+pub fn SetupBenchState.setup_outline(s: SetupBenchState) -> str {
+    let out: str = ""
+    rail_outline_line(mut out, "Setup")
+    rail_outline_line(mut out, "source=${s.setup.source.label()}")
+    rail_outline_line(mut out, "camera=${s.setup.camera.caption()}")
+    rail_outline_line(mut out, "destination=${s.setup.destination.display()}")
+    rail_outline_line(mut out, "context.intent=${s.setup.context.intent_label()}")
+    rail_outline_line(mut out, "context.loading=${s.setup.context.loading_label()}")
+    rail_outline_line(mut out, "context.calibration=${s.setup.context.calibration_label()}")
+    rail_outline_line(mut out, "provenance=${s.setup.provenance.label()}")
+    rail_outline_line(mut out, "toggle.auto_connect_camera=${s.startup_choice(SetupToggle.AutoConnectCamera).label()}")
+    rail_outline_line(mut out, "toggle.auto_calibrate_hot_pixels=${s.startup_choice(SetupToggle.AutoCalibrateHotPixels).label()}")
+    rail_outline_line(mut out, "toggle.darken_displays=${s.startup_choice(SetupToggle.DarkenDisplays).label()}")
+    rail_outline_line(mut out, "toggle.auto_setup_bench=${s.startup_choice(SetupToggle.AutoSetupBench).label()}")
+    rail_outline_line(mut out, "toggle.wavegen_target=${s.startup_choice(SetupToggle.WavegenTarget).label()}")
+    rail_outline_line(mut out, "toggle.scope_target=${s.startup_choice(SetupToggle.ScopeTarget).label()}")
+    out
+}
+
+pub fn SetupBenchState.bench_outline(s: SetupBenchState) -> str {
+    let out: str = ""
+    rail_outline_line(mut out, "Bench")
+    rail_outline_line(mut out, "output=${s.bench.wavegen_output.caption()}")
+    rail_outline_line(mut out, "sync=${s.bench.wavegen_sync.label()}")
+    rail_outline_line(mut out, "piezo=${s.bench.piezo.caption()}")
+    rail_outline_line(mut out, "wavegen=${s.bench.wavegen.caption()}")
+    let wavegen_text = rail_wavegen_text(s.bench.wavegen_parameters)
+    rail_outline_line(mut out, "wavegen.function=${wavegen_text.function}")
+    rail_outline_line(mut out, "wavegen.amplitude=${wavegen_text.amplitude}")
+    rail_outline_line(mut out, "wavegen.offset=${wavegen_text.offset}")
+    rail_outline_line(mut out, "wavegen.frequency=${wavegen_text.frequency}")
+    rail_outline_line(mut out, "wavegen.load=${s.bench.wavegen_load.label()}")
+    rail_outline_line(mut out, "envelope.amplitude_min=${rail_limit_text(s.bench.wavegen_envelope.min_amplitude_vpp, "Vpp")}")
+    rail_outline_line(mut out, "envelope.amplitude_max=${rail_limit_text(s.bench.wavegen_envelope.max_amplitude_vpp, "Vpp")}")
+    rail_outline_line(mut out, "envelope.offset_max=${rail_limit_text(s.bench.wavegen_envelope.max_abs_offset_v, "V")}")
+    rail_outline_line(mut out, "envelope.frequency_min=${rail_limit_text(s.bench.wavegen_envelope.min_frequency_hz, "Hz")}")
+    rail_outline_line(mut out, "envelope.frequency_max=${rail_limit_text(s.bench.wavegen_envelope.max_frequency_hz, "Hz")}")
+    rail_outline_line(mut out, "envelope.load=${rail_limit_text(s.bench.wavegen_envelope.required_load_ohm, "Ω")}")
+    rail_outline_line(mut out, "envelope.shaker_amplitude=${rail_limit_text(s.bench.wavegen_envelope.shaker_max_amplitude_vpp, "Vpp")}")
+    rail_outline_line(mut out, "envelope.shaker_offset=${rail_limit_text(s.bench.wavegen_envelope.shaker_max_abs_offset_v, "V")}")
+    rail_outline_line(mut out, "envelope.shaker_frequency=${rail_limit_text(s.bench.wavegen_envelope.shaker_max_frequency_hz, "Hz")}")
+    rail_outline_line(mut out, "envelope.guard=${s.bench.wavegen_envelope.guard_authority.label()}")
+    rail_outline_line(mut out, "scope=${s.bench.scope.caption()}")
+    let scope_text = rail_scope_text(s.bench.scope_readback)
+    rail_outline_line(mut out, "scope.channel=${scope_text.channel}")
+    rail_outline_line(mut out, "scope.scale=${scope_text.scale}")
+    rail_outline_line(mut out, "scope.timebase=${scope_text.timebase}")
+    rail_outline_line(mut out, "scope.coupling=${scope_text.coupling}")
+    let (calibration_state, zero_voltage, sensitivity) = rail_needle_calibration_text(s.bench.needle_calibration)
+    rail_outline_line(mut out, "needle.calibration=${calibration_state}")
+    rail_outline_line(mut out, "needle.zero_voltage=${zero_voltage}")
+    rail_outline_line(mut out, "needle.volts_per_mm=${sensitivity}")
+    rail_outline_line(mut out, "needle.soft_limits=${rail_soft_limits_text(s.bench.needle_soft_limits)}")
+    rail_outline_line(mut out, "needle.half_travel=${rail_limit_text(s.bench.needle_half_travel_mm, "mm")}")
+    rail_outline_line(mut out, "display.restore=${s.bench.display_restore.label()}")
+    out
+}
+
+priv fn rail_outline_line(mut out: str, line: str) {
+    if out.len() > 0u64 {
+        out.push("\n")
+    }
+    out.push(line)
+}
+
+priv fn rail_heading_style<Msg>(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(theme.text)
+        font: ui.Font.sized(rem * HEADING_FONT_REM, ui.FACE_SEMIBOLD)
+    })
+}
+
+priv fn rail_section_style<Msg>(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(theme.text)
+        font: ui.Font.sized(rem * SECTION_FONT_REM, ui.FACE_SEMIBOLD)
+    })
+}
+
+priv fn rail_body_style<Msg>(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(theme.muted)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_REGULAR)
+    })
+}
+
+priv fn rail_value_style<Msg>(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(theme.text)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_TABULAR_MONO)
+    })
+}
+
+priv fn rail_hazard_style<Msg>(mut v: ui.View<Msg>, theme: ui.Theme, rem: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(theme.accent.with_alpha(0.25))
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(theme.accent)
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * SETUP_BENCH_CONTROL_PAD_Y_REM)
+        color: .Some(theme.text)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_SEMIBOLD)
+    })
+}
+
+@inline
+priv fn rail_section<Msg>(mut v: ui.View<Msg>, key: str, title: str, detail: str, theme: ui.Theme, rem: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: rem * SECTION_GAP_REM }, |mut v| {
+        v.text("heading", title, rail_section_style(mut v, theme, rem))
+        if detail.len() > 0u64 {
+            v.text("detail", detail, rail_body_style(mut v, theme, rem))
+        }
+        body(mut v)
+    })
+}
+
+priv fn rail_value_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, theme: ui.Theme, rem: f32) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Baseline }, |mut v| {
+        v.text("label", label, rail_body_style(mut v, theme, rem))
+        v.space()
+        v.text("value", value, rail_value_style(mut v, theme, rem))
+    })
+}
+
+priv fn rail_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, reason: str, theme: ui.Theme, rem: f32, move msg: Msg) {
+    let owner = v.scope_id().child(key)
+    let border = if enabled { theme.muted } else { theme.subtle }
+    let ink = if enabled { theme.text } else { theme.muted }
+    let style = v.style(ui.Style {
+        bg: .Some(theme.bg)
+        hover_bg: .Some(theme.surface)
+        pressed_bg: .Some(theme.text.with_alpha(0.12))
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(border)
+        hover_border: .Some(theme.text)
+        pressed_border: .Some(theme.text)
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * SETUP_BENCH_CONTROL_PAD_Y_REM)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_MEDIUM)
+        color: .Some(ink)
+        focus_for: owner
+    })
+    v.button_styled(key, label, style, move msg)
+    if enabled {
+        v.describe(0u8, "")
+    } else {
+        v.describe(ui.DISABLED, reason)
+        v.text("${key}-disabled-reason", reason, rail_body_style(mut v, theme, rem))
+    }
+}
+
+priv fn rail_choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool, enabled: bool, reason: str, theme: ui.Theme, rem: f32, move msg: Msg) {
+    let owner = v.scope_id().child(key)
+    let fill = if selected { theme.text.with_alpha(0.14) } else if enabled { theme.bg } else { theme.surface }
+    let border = if selected { theme.text } else if enabled { theme.muted } else { theme.subtle }
+    let ink = if enabled { theme.text } else { theme.muted }
+    let style = v.style(ui.Style {
+        bg: .Some(fill)
+        hover_bg: .Some(theme.text.with_alpha(0.10))
+        pressed_bg: .Some(theme.text.with_alpha(0.18))
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(border)
+        hover_border: .Some(theme.text)
+        pressed_border: .Some(theme.text)
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * SETUP_BENCH_CONTROL_PAD_Y_REM)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_MEDIUM)
+        color: .Some(ink)
+        focus_for: owner
+    })
+    v.button_styled(key, label, style, move msg)
+    let flags: u8 = (if selected { ui.SELECTED } else { 0u8 }) | (if enabled { 0u8 } else { ui.DISABLED })
+    if enabled {
+        v.describe(flags, "")
+    } else {
+        v.describe(flags, reason)
+        v.text("${key}-disabled-reason", reason, rail_body_style(mut v, theme, rem))
+    }
+}
+
+priv fn rail_toggle<Msg>(mut v: ui.View<Msg>, key: str, base_label: str, choice: ToggleChoice, theme: ui.Theme, rem: f32, move msg: Msg) {
+    let owner = v.scope_id().child(key)
+    let checked: bool = choice is ToggleChoice.On
+    let fill = if checked { theme.text.with_alpha(0.14) } else { theme.bg }
+    let border = if checked { theme.text } else { theme.muted }
+    let label = "${base_label}: ${choice.label()}"
+    let style = v.style(ui.Style {
+        bg: .Some(fill)
+        hover_bg: .Some(theme.text.with_alpha(0.10))
+        pressed_bg: .Some(theme.text.with_alpha(0.18))
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(border)
+        hover_border: .Some(theme.text)
+        pressed_border: .Some(theme.text)
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * SETUP_BENCH_CONTROL_PAD_Y_REM)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_MEDIUM)
+        color: .Some(theme.text)
+        focus_for: owner
+    })
+    v.button_styled(key, label, style, move msg)
+    v.describe_switch(checked)
+}
+
+priv fn rail_danger_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, theme: ui.Theme, rem: f32, move msg: Msg) {
+    let owner = v.scope_id().child(key)
+    let style = v.style(ui.Style {
+        bg: .Some(theme.accent.with_alpha(0.25))
+        hover_bg: .Some(theme.accent.with_alpha(0.34))
+        pressed_bg: .Some(theme.accent.with_alpha(0.42))
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(theme.accent)
+        hover_border: .Some(theme.accent)
+        pressed_border: .Some(theme.accent)
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * SETUP_BENCH_CONTROL_PAD_Y_REM)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_SEMIBOLD)
+        color: .Some(theme.text)
+        focus_for: owner
+    })
+    v.button_styled(key, label, style, move msg)
+}
+
+priv fn rail_number_field<Msg>(mut v: ui.View<Msg>, field: BenchNumberField, value: str, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let key = field.key()
+    let label = field.label()
+    let field_style = v.style(ui.Style {
+        bg: .Some(theme.bg)
+        border_w: rem * BORDER_WIDTH_REM
+        border: .Some(theme.muted)
+        radius: rem * CONTROL_RADIUS_REM
+        pad: ui.Insets.xy(rem * CONTROL_PAD_X_REM, rem * CONTROL_PAD_Y_REM)
+        font: ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_TABULAR_MONO)
+        color: .Some(theme.text)
+    })
+    let spec = ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: rem * SETUP_BENCH_FIELD_HEIGHT_REM }
+        font: Option.Some(ui.Font.sized(rem * BODY_FONT_REM, ui.FACE_TABULAR_MONO))
+        style: field_style
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+        v.text("label", label, rail_body_style(mut v, theme, rem))
+        v.field("input", label, value, spec, |move text: str| -> Msg { wrap(SetupBenchMsg.SetNumberText { field, text: move text }) })
+    })
+}
+
+pub fn draw_setup_bench_disarm<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let output = s.bench.wavegen_output
+    let caption = output.caption()
+    v.col("bench-safety", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM }, |mut v| {
+        if output.requires_hazard_style() {
+            v.text("bench-output-state", caption, rail_hazard_style(mut v, theme, rem))
+        } else {
+            v.text("bench-output-state", caption, rail_value_style(mut v, theme, rem))
+        }
+        rail_danger_button(mut v, "bench-disarm-shaker", "Disarm Shaker (OUTPut OFF)", theme, rem, wrap(SetupBenchMsg.DisarmShaker))
+        v.text("bench-disarm-note", "Always available. If the wavegen link is unavailable the action fails closed with physical verification steps.", rail_body_style(mut v, theme, rem))
+    })
+}
+
+pub fn draw_setup_pane<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, stacked: bool, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let pane_height: ui.Sizing = if stacked { .Hug } else { .Fill }
+    v.col("setup-rail-pane", ui.Box { w: .Fill, h: pane_height, gap: rem * PANE_GAP_REM }, |mut v| {
+        v.text("setup-heading", "Setup", rail_heading_style(mut v, theme, rem))
+        v.text("setup-detail", "Source, destination and startup requirements. Unknown values remain unknown until supplied.", rail_body_style(mut v, theme, rem))
+        let g: ui.Group = if stacked {
+            v.open_col("setup-content", ui.Box { w: .Fill, h: .Hug, gap: rem * SECTION_GAP_REM })
+        } else {
+            v.open_scroll("setup-content", ui.Box { w: .Fill, h: .Fill, gap: rem * SECTION_GAP_REM })
+        }
+        defer v.end(move g)
+        draw_setup_sources(mut v, s, theme, rem, wrap)
+        draw_setup_destination(mut v, s, theme, rem, wrap)
+        draw_setup_context(mut v, s, theme, rem, wrap)
+        draw_setup_startup(mut v, s, theme, rem, wrap)
+    })
+}
+
+priv fn draw_setup_sources<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let camera_caption = s.setup.camera.caption()
+    let source_label = s.setup.source.label()
+    let check_ready: bool = s.setup.control is DeviceCheck.Ready
+    let check_reason = rail_control_block(s.setup.control)
+    let camera_enabled: bool = s.setup.source is SourceSelection.Camera
+    let synthetic_enabled: bool = s.setup.source is SourceSelection.Synthetic
+    let replay_enabled: bool = s.setup.source is SourceSelection.Replay
+    let camera_ok = rail_source_action_enabled(Source.Camera, s)
+    let camera_reason = rail_source_action_reason(Source.Camera, s)
+    let synthetic_ok = rail_source_action_enabled(Source.Synthetic, s)
+    let synthetic_reason = rail_source_action_reason(Source.Synthetic, s)
+    let replay_ok = rail_source_action_enabled(Source.Replay, s)
+    let replay_reason = rail_source_action_reason(Source.Replay, s)
+    rail_section(mut v, "setup-sources", "Source checks", "Camera and source availability come from the supervisor.", theme, rem, |mut v| {
+        rail_value_row(mut v, "setup-camera-state", "Camera", camera_caption, theme, rem)
+        rail_value_row(mut v, "setup-selected-source", "Selected source", source_label, theme, rem)
+        rail_button(mut v, "setup-check-camera", "Check Camera", check_ready, check_reason, theme, rem, wrap(SetupBenchMsg.CheckCamera))
+        v.row("setup-sources-row", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+            rail_choice(mut v, "setup-source-camera", "Camera", camera_enabled, camera_ok, camera_reason, theme, rem, wrap(SetupBenchMsg.SelectSource(Source.Camera)))
+            rail_choice(mut v, "setup-source-synthetic", "Synthetic", synthetic_enabled, synthetic_ok, synthetic_reason, theme, rem, wrap(SetupBenchMsg.SelectSource(Source.Synthetic)))
+            rail_choice(mut v, "setup-source-replay", "Replay", replay_enabled, replay_ok, replay_reason, theme, rem, wrap(SetupBenchMsg.SelectSource(Source.Replay)))
+        })
+    })
+}
+
+priv fn draw_setup_destination<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let destination_text = s.setup.destination.display()
+    let open_ready = s.setup.destination.is_configured()
+    let open_reason = if open_ready { "" } else { RailValidation.DestinationNotConfigured.label() }
+    rail_section(mut v, "setup-destination-section", "Destination", "Recording files stay in the destination supplied by the supervisor.", theme, rem, |mut v| {
+        rail_value_row(mut v, "setup-destination-path", "Destination folder", destination_text, theme, rem)
+        v.row("setup-destination-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+            rail_button(mut v, "setup-choose-destination", "Choose Destination Folder", true, "", theme, rem, wrap(SetupBenchMsg.ChooseDestinationFolder))
+            rail_button(mut v, "setup-open-destination", "Open Destination Folder", open_ready, open_reason, theme, rem, wrap(SetupBenchMsg.OpenDestinationFolder))
+        })
+    })
+}
+
+priv fn draw_setup_context<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let intent = s.setup.context.intent_label()
+    let loading = s.setup.context.loading_label()
+    let calibration = s.setup.context.calibration_label()
+    let provenance = s.setup.provenance.label()
+    rail_section(mut v, "setup-context-section", "Recording context and provenance", "Entry values are supplied from the current declaration or saved MCAP.", theme, rem, |mut v| {
+        rail_value_row(mut v, "setup-context-intent", "Recording intent", intent, theme, rem)
+        rail_value_row(mut v, "setup-context-loading", "Loading mode", loading, theme, rem)
+        rail_value_row(mut v, "setup-context-calibration", "Calibration status", calibration, theme, rem)
+        rail_value_row(mut v, "setup-context-provenance", "Provenance", provenance, theme, rem)
+        v.row("setup-context-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+            rail_button(mut v, "setup-open-context", "Recording Context", true, "", theme, rem, wrap(SetupBenchMsg.OpenRecordingContext))
+            rail_button(mut v, "setup-open-provenance", "Provenance", true, "", theme, rem, wrap(SetupBenchMsg.OpenProvenance))
+        })
+    })
+}
+
+priv fn draw_setup_startup<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let apply_state = rail_startup_ready(s)
+    rail_section(mut v, "setup-startup-section", "Startup and bench", "Toggles change local form state only; Apply routes one typed requirements update.", theme, rem, |mut v| {
+        rail_toggle(mut v, SetupToggle.AutoConnectCamera.key(), SetupToggle.AutoConnectCamera.label(), s.startup_choice(SetupToggle.AutoConnectCamera), theme, rem, wrap(SetupBenchMsg.ToggleStartup(SetupToggle.AutoConnectCamera)))
+        rail_toggle(mut v, SetupToggle.AutoCalibrateHotPixels.key(), SetupToggle.AutoCalibrateHotPixels.label(), s.startup_choice(SetupToggle.AutoCalibrateHotPixels), theme, rem, wrap(SetupBenchMsg.ToggleStartup(SetupToggle.AutoCalibrateHotPixels)))
+        rail_toggle(mut v, SetupToggle.DarkenDisplays.key(), SetupToggle.DarkenDisplays.label(), s.startup_choice(SetupToggle.DarkenDisplays), theme, rem, wrap(SetupBenchMsg.ToggleStartup(SetupToggle.DarkenDisplays)))
+        rail_toggle(mut v, SetupToggle.AutoSetupBench.key(), SetupToggle.AutoSetupBench.label(), s.startup_choice(SetupToggle.AutoSetupBench), theme, rem, wrap(SetupBenchMsg.ToggleStartup(SetupToggle.AutoSetupBench)))
+        rail_toggle(mut v, SetupToggle.WavegenTarget.key(), SetupToggle.WavegenTarget.label(), s.startup_choice(SetupToggle.WavegenTarget), theme, rem, wrap(SetupBenchMsg.ToggleStartup(SetupToggle.WavegenTarget)))
+        rail_toggle(mut v, SetupToggle.ScopeTarget.key(), SetupToggle.ScopeTarget.label(), s.startup_choice(SetupToggle.ScopeTarget), theme, rem, wrap(SetupBenchMsg.ToggleStartup(SetupToggle.ScopeTarget)))
+        rail_button(mut v, "setup-apply-startup", "Apply Startup and Bench Settings", apply_state.0, apply_state.1, theme, rem, wrap(SetupBenchMsg.ApplyStartupRequirements))
+    })
+}
+
+pub fn draw_bench_pane<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, stacked: bool, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let pane_height: ui.Sizing = if stacked { .Hug } else { .Fill }
+    v.col("bench-rail-pane", ui.Box { w: .Fill, h: pane_height, gap: rem * PANE_GAP_REM }, |mut v| {
+        v.text("bench-heading", "Bench", rail_heading_style(mut v, theme, rem))
+        draw_setup_bench_disarm(mut v, s, theme, rem, wrap)
+        let g: ui.Group = if stacked {
+            v.open_col("bench-content", ui.Box { w: .Fill, h: .Hug, gap: rem * SECTION_GAP_REM })
+        } else {
+            v.open_scroll("bench-content", ui.Box { w: .Fill, h: .Fill, gap: rem * SECTION_GAP_REM })
+        }
+        defer v.end(move g)
+        draw_bench_piezo(mut v, s, theme, rem, wrap)
+        draw_bench_wavegen(mut v, s, theme, rem, wrap)
+        draw_bench_scope(mut v, s, theme, rem, wrap)
+        draw_bench_needle(mut v, s, theme, rem, wrap)
+        draw_bench_display(mut v, s, theme, rem, wrap)
+    })
+}
+
+priv fn draw_bench_piezo<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let piezo_caption = s.bench.piezo.caption()
+    let reconnect_ready: bool = s.bench.control is DeviceCheck.Ready
+    let reconnect_reason = rail_control_block(s.bench.control)
+    rail_section(mut v, "bench-piezo-section", "Piezo contact", "Contact status is reported only from the connected piezo device.", theme, rem, |mut v| {
+        rail_value_row(mut v, "bench-piezo-state", "Piezo", piezo_caption, theme, rem)
+        rail_button(mut v, "bench-piezo-reconnect", "Reconnect Piezo", reconnect_ready, reconnect_reason, theme, rem, wrap(SetupBenchMsg.ReconnectPiezo))
+    })
+}
+
+priv fn draw_bench_wavegen<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let wavegen_text = rail_wavegen_text(s.bench.wavegen_parameters)
+    let wavegen_caption = s.bench.wavegen.caption()
+    let output_caption = s.bench.wavegen_output.caption()
+    let load_label = s.bench.wavegen_load.label()
+    let sync_label = s.bench.wavegen_sync.label()
+    let action_state = rail_wavegen_action_ready(s)
+    let envelope = s.bench.wavegen_envelope
+    let amp_min = rail_limit_text(envelope.min_amplitude_vpp, "Vpp")
+    let amp_max = rail_limit_text(envelope.max_amplitude_vpp, "Vpp")
+    let offset_max = rail_limit_text(envelope.max_abs_offset_v, "V")
+    let freq_min = rail_limit_text(envelope.min_frequency_hz, "Hz")
+    let freq_max = rail_limit_text(envelope.max_frequency_hz, "Hz")
+    let load_required = rail_limit_text(envelope.required_load_ohm, "Ω")
+    let shaker_amp = rail_limit_text(envelope.shaker_max_amplitude_vpp, "Vpp")
+    let shaker_offset = rail_limit_text(envelope.shaker_max_abs_offset_v, "V")
+    let shaker_freq = rail_limit_text(envelope.shaker_max_frequency_hz, "Hz")
+    let guard = envelope.guard_authority.label()
+    let amp_value = s.number_text(BenchNumberField.WavegenAmplitudeVpp)
+    let offset_value = s.number_text(BenchNumberField.WavegenOffsetV)
+    let freq_value = s.number_text(BenchNumberField.WavegenFrequencyHz)
+    let load_selected_50: bool = rail_wavegen_load_selected(s.wavegen, WavegenLoad.Ohm50)
+    let load_selected_high: bool = rail_wavegen_load_selected(s.wavegen, WavegenLoad.HighImpedance)
+    let sync_selected_off: bool = s.wavegen.sync is SyncChoice.Off
+    let sync_selected_on: bool = s.wavegen.sync is SyncChoice.On
+    rail_section(mut v, "bench-wavegen-section", "Wavegen 33521A", "Values come only from supplied hardware or provenance; blank draft fields stay unset.", theme, rem, |mut v| {
+        rail_value_row(mut v, "bench-wavegen-device", "Wavegen status", wavegen_caption, theme, rem)
+        rail_value_row(mut v, "bench-wavegen-function-readback", "Function readback", wavegen_text.function, theme, rem)
+        rail_value_row(mut v, "bench-wavegen-amplitude-readback", "Amplitude readback", wavegen_text.amplitude, theme, rem)
+        rail_value_row(mut v, "bench-wavegen-offset-readback", "Offset readback", wavegen_text.offset, theme, rem)
+        rail_value_row(mut v, "bench-wavegen-frequency-readback", "Frequency readback", wavegen_text.frequency, theme, rem)
+        rail_value_row(mut v, "bench-wavegen-output-readback", "Output readback", output_caption, theme, rem)
+        rail_value_row(mut v, "bench-wavegen-load-readback", "Load readback", load_label, theme, rem)
+        rail_value_row(mut v, "bench-wavegen-sync-readback", "Sync readback", sync_label, theme, rem)
+        rail_value_row(mut v, "bench-envelope-amplitude-min", "Envelope amplitude min", amp_min, theme, rem)
+        rail_value_row(mut v, "bench-envelope-amplitude-max", "Envelope amplitude max", amp_max, theme, rem)
+        rail_value_row(mut v, "bench-envelope-offset-max", "Envelope offset max", offset_max, theme, rem)
+        rail_value_row(mut v, "bench-envelope-frequency-min", "Envelope frequency min", freq_min, theme, rem)
+        rail_value_row(mut v, "bench-envelope-frequency-max", "Envelope frequency max", freq_max, theme, rem)
+        rail_value_row(mut v, "bench-envelope-load", "Envelope required load", load_required, theme, rem)
+        rail_value_row(mut v, "bench-envelope-shaker-amplitude", "Shaker amplitude cap", shaker_amp, theme, rem)
+        rail_value_row(mut v, "bench-envelope-shaker-offset", "Shaker offset cap", shaker_offset, theme, rem)
+        rail_value_row(mut v, "bench-envelope-shaker-frequency", "Shaker frequency cap", shaker_freq, theme, rem)
+        rail_value_row(mut v, "bench-envelope-guard", "Guard authority", guard, theme, rem)
+        v.text("bench-wavegen-function-label", "Function draft", rail_body_style(mut v, theme, rem))
+        v.row("bench-wavegen-functions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+            rail_choice(mut v, WavegenFunction.Sine.key(), WavegenFunction.Sine.label(), rail_wavegen_function_selected(s.wavegen, WavegenFunction.Sine), true, "", theme, rem, wrap(SetupBenchMsg.SelectWavegenFunction(WavegenFunction.Sine)))
+            rail_choice(mut v, WavegenFunction.Square.key(), WavegenFunction.Square.label(), rail_wavegen_function_selected(s.wavegen, WavegenFunction.Square), true, "", theme, rem, wrap(SetupBenchMsg.SelectWavegenFunction(WavegenFunction.Square)))
+            rail_choice(mut v, WavegenFunction.Ramp.key(), WavegenFunction.Ramp.label(), rail_wavegen_function_selected(s.wavegen, WavegenFunction.Ramp), true, "", theme, rem, wrap(SetupBenchMsg.SelectWavegenFunction(WavegenFunction.Ramp)))
+            rail_choice(mut v, WavegenFunction.Pulse.key(), WavegenFunction.Pulse.label(), rail_wavegen_function_selected(s.wavegen, WavegenFunction.Pulse), true, "", theme, rem, wrap(SetupBenchMsg.SelectWavegenFunction(WavegenFunction.Pulse)))
+            rail_choice(mut v, WavegenFunction.Noise.key(), WavegenFunction.Noise.label(), rail_wavegen_function_selected(s.wavegen, WavegenFunction.Noise), true, "", theme, rem, wrap(SetupBenchMsg.SelectWavegenFunction(WavegenFunction.Noise)))
+            rail_choice(mut v, WavegenFunction.Dc.key(), WavegenFunction.Dc.label(), rail_wavegen_function_selected(s.wavegen, WavegenFunction.Dc), true, "", theme, rem, wrap(SetupBenchMsg.SelectWavegenFunction(WavegenFunction.Dc)))
+        })
+        rail_number_field(mut v, BenchNumberField.WavegenAmplitudeVpp, amp_value, theme, rem, wrap)
+        rail_number_field(mut v, BenchNumberField.WavegenOffsetV, offset_value, theme, rem, wrap)
+        rail_number_field(mut v, BenchNumberField.WavegenFrequencyHz, freq_value, theme, rem, wrap)
+        v.text("bench-wavegen-load-label", "Load draft", rail_body_style(mut v, theme, rem))
+        v.row("bench-wavegen-load-choices", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+            rail_choice(mut v, "bench-load-50", "50 Ω", load_selected_50, true, "", theme, rem, wrap(SetupBenchMsg.SelectWavegenLoad(WavegenLoad.Ohm50)))
+            rail_choice(mut v, "bench-load-high-z", "High-Z", load_selected_high, true, "", theme, rem, wrap(SetupBenchMsg.SelectWavegenLoad(WavegenLoad.HighImpedance)))
+        })
+        v.text("bench-wavegen-sync-label", "Requested sync", rail_body_style(mut v, theme, rem))
+        v.row("bench-wavegen-sync-choices", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+            rail_choice(mut v, "bench-sync-off", "Sync OFF", sync_selected_off, true, "", theme, rem, wrap(SetupBenchMsg.SelectWavegenSync(SyncRequest.Off)))
+            rail_choice(mut v, "bench-sync-on", "Sync ON", sync_selected_on, true, "", theme, rem, wrap(SetupBenchMsg.SelectWavegenSync(SyncRequest.On)))
+        })
+        v.text("bench-wavegen-note", "Arming requires a 50 Ω load and verified envelopes; Disarm Shaker stays available above.", rail_body_style(mut v, theme, rem))
+        v.row("bench-wavegen-actions", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+            rail_button(mut v, "bench-wavegen-configure", "Apply Wavegen Settings", action_state.0, action_state.1, theme, rem, wrap(SetupBenchMsg.ConfigureWavegen))
+            rail_button(mut v, "bench-wavegen-arm", "Arm Shaker (OUTPut ON)", action_state.0, action_state.1, theme, rem, wrap(SetupBenchMsg.ArmWavegenShaker))
+        })
+    })
+}
+
+priv fn draw_bench_scope<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let scope_text = rail_scope_text(s.bench.scope_readback)
+    let scope_caption = s.bench.scope.caption()
+    let action_state = rail_scope_action_ready(s)
+    let limits = s.bench.scope_limits
+    let min_scale = rail_limit_text(limits.min_scale_v_per_div, "V/div")
+    let max_scale = rail_limit_text(limits.max_scale_v_per_div, "V/div")
+    let min_timebase = rail_limit_text(limits.min_timebase_s_per_div, "s/div")
+    let max_timebase = rail_limit_text(limits.max_timebase_s_per_div, "s/div")
+    let scale_value = s.number_text(BenchNumberField.ScopeScaleVPerDiv)
+    let timebase_value = s.number_text(BenchNumberField.ScopeTimebaseSPerDiv)
+    rail_section(mut v, "bench-scope-section", "Oscilloscope DSO-X 2024A", "Scope readbacks and limits are supplied by hardware provenance.", theme, rem, |mut v| {
+        rail_value_row(mut v, "bench-scope-device", "Scope status", scope_caption, theme, rem)
+        rail_value_row(mut v, "bench-scope-channel-readback", "Channel readback", scope_text.channel, theme, rem)
+        rail_value_row(mut v, "bench-scope-scale-readback", "Scale readback", scope_text.scale, theme, rem)
+        rail_value_row(mut v, "bench-scope-timebase-readback", "Timebase readback", scope_text.timebase, theme, rem)
+        rail_value_row(mut v, "bench-scope-coupling-readback", "Coupling readback", scope_text.coupling, theme, rem)
+        rail_value_row(mut v, "bench-scope-scale-min", "Scale minimum", min_scale, theme, rem)
+        rail_value_row(mut v, "bench-scope-scale-max", "Scale maximum", max_scale, theme, rem)
+        rail_value_row(mut v, "bench-scope-timebase-min", "Timebase minimum", min_timebase, theme, rem)
+        rail_value_row(mut v, "bench-scope-timebase-max", "Timebase maximum", max_timebase, theme, rem)
+        v.text("bench-scope-channel-label", "Channel draft", rail_body_style(mut v, theme, rem))
+        v.row("bench-scope-channels", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+            rail_choice(mut v, ScopeChannel.One.key(), ScopeChannel.One.label(), rail_scope_channel_selected(s.scope, ScopeChannel.One), true, "", theme, rem, wrap(SetupBenchMsg.SelectScopeChannel(ScopeChannel.One)))
+            rail_choice(mut v, ScopeChannel.Two.key(), ScopeChannel.Two.label(), rail_scope_channel_selected(s.scope, ScopeChannel.Two), true, "", theme, rem, wrap(SetupBenchMsg.SelectScopeChannel(ScopeChannel.Two)))
+            rail_choice(mut v, ScopeChannel.Three.key(), ScopeChannel.Three.label(), rail_scope_channel_selected(s.scope, ScopeChannel.Three), true, "", theme, rem, wrap(SetupBenchMsg.SelectScopeChannel(ScopeChannel.Three)))
+            rail_choice(mut v, ScopeChannel.Four.key(), ScopeChannel.Four.label(), rail_scope_channel_selected(s.scope, ScopeChannel.Four), true, "", theme, rem, wrap(SetupBenchMsg.SelectScopeChannel(ScopeChannel.Four)))
+        })
+        rail_number_field(mut v, BenchNumberField.ScopeScaleVPerDiv, scale_value, theme, rem, wrap)
+        rail_number_field(mut v, BenchNumberField.ScopeTimebaseSPerDiv, timebase_value, theme, rem, wrap)
+        v.text("bench-scope-coupling-label", "Coupling draft", rail_body_style(mut v, theme, rem))
+        v.row("bench-scope-couplings", ui.Box { w: .Fill, h: .Hug, gap: rem * CONTROL_GAP_REM, align: .Center }, |mut v| {
+            rail_choice(mut v, ScopeCoupling.Dc.key(), ScopeCoupling.Dc.label(), rail_scope_coupling_selected(s.scope, ScopeCoupling.Dc), true, "", theme, rem, wrap(SetupBenchMsg.SelectScopeCoupling(ScopeCoupling.Dc)))
+            rail_choice(mut v, ScopeCoupling.Ac.key(), ScopeCoupling.Ac.label(), rail_scope_coupling_selected(s.scope, ScopeCoupling.Ac), true, "", theme, rem, wrap(SetupBenchMsg.SelectScopeCoupling(ScopeCoupling.Ac)))
+            rail_choice(mut v, ScopeCoupling.Ground.key(), ScopeCoupling.Ground.label(), rail_scope_coupling_selected(s.scope, ScopeCoupling.Ground), true, "", theme, rem, wrap(SetupBenchMsg.SelectScopeCoupling(ScopeCoupling.Ground)))
+        })
+        rail_button(mut v, "bench-scope-apply", "Apply Scope Settings", action_state.0, action_state.1, theme, rem, wrap(SetupBenchMsg.ConfigureScope))
+    })
+}
+
+priv fn draw_bench_needle<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let (calibration_state, zero_voltage, sensitivity) = rail_needle_calibration_text(s.bench.needle_calibration)
+    let soft_limits = rail_soft_limits_text(s.bench.needle_soft_limits)
+    let half_travel = rail_limit_text(s.bench.needle_half_travel_mm, "mm")
+    let calibrate_state = rail_needle_calibrate_ready(s)
+    let apply_state = rail_needle_calibration_ready(s)
+    let min_value = s.number_text(BenchNumberField.NeedleMinMm)
+    let max_value = s.number_text(BenchNumberField.NeedleMaxMm)
+    rail_section(mut v, "bench-needle-section", "LVDT needle", "Calibration and soft limits appear only from supplied provenance; blank drafts stay unset.", theme, rem, |mut v| {
+        rail_value_row(mut v, "bench-needle-calibration", "Calibration", calibration_state, theme, rem)
+        rail_value_row(mut v, "bench-needle-zero", "Zero voltage", zero_voltage, theme, rem)
+        rail_value_row(mut v, "bench-needle-slope", "Sensitivity", sensitivity, theme, rem)
+        rail_value_row(mut v, "bench-needle-half-travel", "Half travel", half_travel, theme, rem)
+        rail_value_row(mut v, "bench-needle-soft-limits", "Soft limits", soft_limits, theme, rem)
+        rail_number_field(mut v, BenchNumberField.NeedleMinMm, min_value, theme, rem, wrap)
+        rail_number_field(mut v, BenchNumberField.NeedleMaxMm, max_value, theme, rem, wrap)
+        rail_button(mut v, "bench-needle-calibrate", "Calibrate Needle (LVDT)", calibrate_state.0, calibrate_state.1, theme, rem, wrap(SetupBenchMsg.CalibrateNeedle))
+        rail_button(mut v, "bench-needle-apply-limits", "Apply Needle Soft Limits", apply_state.0, apply_state.1, theme, rem, wrap(SetupBenchMsg.ApplyNeedleSoftLimits))
+    })
+}
+
+priv fn draw_bench_display<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let restore_label = s.bench.display_restore.label()
+    let restore_state = rail_display_ready(s)
+    rail_section(mut v, "bench-display-section", "Bench displays", "Restore returns the 33521A and DSO-X 2024A front panels to captured display settings.", theme, rem, |mut v| {
+        rail_value_row(mut v, "bench-display-restore-state", "Display restore", restore_label, theme, rem)
+        rail_button(mut v, "bench-restore-displays", "Restore Bench Displays", restore_state.0, restore_state.1, theme, rem, wrap(SetupBenchMsg.RestoreBenchDisplays))
+    })
+}
+
+pub fn draw_setup_bench_notice<Msg>(mut v: ui.View<Msg>, s: SetupBenchState, theme: ui.Theme, rem: f32, wrap: fn(move SetupBenchMsg) -> Msg) {
+    let notice = match s.notice {
+        Option.Some(value) => value
+        Option.None => return
+    }
+    let layer_style = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("setup-bench-notice-layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: layer_style
+        justify: .End
+        align: .End
+        pad: ui.Insets.all(rem * VIEWPORT_INSET_REM)
+    }, |mut v| {
+        let card_style = v.style(ui.Style {
+            overlay: true
+            blocks_input: true
+            bg: .Some(theme.surface)
+            border_w: rem * BORDER_WIDTH_REM
+            border: .Some(theme.muted)
+            radius: rem * PANE_RADIUS_REM
+            pad: ui.Insets.xy(rem * PANE_PAD_REM, rem * PANE_PAD_REM)
+        })
+        let title = notice.title()
+        let detail = notice.detail()
+        let remedy = notice.remedy()
+        v.col("setup-bench-notice", ui.Box { w: .Hug, h: .Hug, style: card_style, gap: rem * SECTION_GAP_REM }, |mut v| {
+            v.text("setup-bench-notice-title", title, rail_section_style(mut v, theme, rem))
+            v.text("setup-bench-notice-detail", detail, rail_body_style(mut v, theme, rem))
+            v.text("setup-bench-notice-remedy", remedy, rail_value_style(mut v, theme, rem))
+            rail_button(mut v, "setup-bench-notice-dismiss", "Dismiss", true, "", theme, rem, wrap(SetupBenchMsg.DismissNotice))
+        })
+    })
+}
