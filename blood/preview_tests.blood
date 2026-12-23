@@ -1,0 +1,236 @@
+namespace prophesee_capture
+
+priv fn preview_pixel_is(pixels: [u8], width: u64, x: u64, y: u64, rgba: [u8; 4]) -> bool {
+    let at: u64 = (y * width + x) * 4u64
+    pixels[at] == rgba[0]
+        && pixels[at + 1u64] == rgba[1]
+        && pixels[at + 2u64] == rgba[2]
+        && pixels[at + 3u64] == rgba[3]
+}
+
+test "truth fixture renders exact palette pixels and background counts" {
+    assert Preview.truth_check()
+    let frame: Vec<u8> = Vec.filled<u8>(1_280u64 * 720u64 * 4u64, 0u8)
+    let view: [u8] = frame.view_of_mut()
+    assert Preview.write_truth_frame(mut view)
+    assert PREVIEW_BACKGROUND_RGBA[0] == 0u8 && PREVIEW_BACKGROUND_RGBA[1] == 0u8 && PREVIEW_BACKGROUND_RGBA[2] == 0u8 && PREVIEW_BACKGROUND_RGBA[3] == 255u8
+    assert PREVIEW_POSITIVE_RGBA[0] == 255u8 && PREVIEW_POSITIVE_RGBA[1] == 205u8 && PREVIEW_POSITIVE_RGBA[2] == 0u8 && PREVIEW_POSITIVE_RGBA[3] == 255u8
+    assert PREVIEW_NEGATIVE_RGBA[0] == 0u8 && PREVIEW_NEGATIVE_RGBA[1] == 184u8 && PREVIEW_NEGATIVE_RGBA[2] == 255u8 && PREVIEW_NEGATIVE_RGBA[3] == 255u8
+    assert preview_pixel_is(view, 1_280u64, 0u64, 0u64, PREVIEW_POSITIVE_RGBA)
+    assert preview_pixel_is(view, 1_280u64, 1_279u64, 0u64, PREVIEW_NEGATIVE_RGBA)
+    assert preview_pixel_is(view, 1_280u64, 0u64, 719u64, PREVIEW_NEGATIVE_RGBA)
+    assert preview_pixel_is(view, 1_280u64, 1_279u64, 719u64, PREVIEW_POSITIVE_RGBA)
+    assert preview_pixel_is(view, 1_280u64, 1u64, 1u64, PREVIEW_POSITIVE_RGBA)
+    assert preview_pixel_is(view, 1_280u64, 2u64, 2u64, PREVIEW_NEGATIVE_RGBA)
+    assert preview_pixel_is(view, 1_280u64, 640u64, 360u64, PREVIEW_BACKGROUND_RGBA)
+    assert preview_pixel_is(view, 1_280u64, 3u64, 3u64, PREVIEW_BACKGROUND_RGBA)
+    let background: u64 = 0u64
+    let positive: u64 = 0u64
+    let negative: u64 = 0u64
+    let other: u64 = 0u64
+    let cells: u64 = 1_280u64 * 720u64
+    let cell: u64 = 0u64
+    while cell < cells {
+        let at: u64 = cell * 4u64
+        let r: u8 = view[at]
+        let g: u8 = view[at + 1u64]
+        let b: u8 = view[at + 2u64]
+        let a: u8 = view[at + 3u64]
+        if r == 0u8 && g == 0u8 && b == 0u8 && a == 255u8 {
+            background += 1u64
+        } else if r == 255u8 && g == 205u8 && b == 0u8 && a == 255u8 {
+            positive += 1u64
+        } else if r == 0u8 && g == 184u8 && b == 255u8 && a == 255u8 {
+            negative += 1u64
+        } else {
+            other += 1u64
+        }
+        cell += 1u64
+    }
+    assert background == 921_594u64
+    assert positive == 3u64 && negative == 3u64 && other == 0u64
+}
+
+test "preview construction rejects invalid dimensions accumulation and memory bounds" {
+    let .Err(err0) = try { Preview.new(4u32, 2u32, 0u32)? } else { assert false; return }
+    assert err0 == PreviewError.AccumulationOutOfRange { accumulation_ms: 0u32 }
+    let .Err(err1) = try { Preview.new(4u32, 2u32, 10_001u32)? } else { assert false; return }
+    assert err1 == PreviewError.AccumulationOutOfRange { accumulation_ms: 10_001u32 }
+    let .Err(err2) = try { Preview.new(0u32, 2u32, 10u32)? } else { assert false; return }
+    assert err2 == PreviewError.DimensionsNotPositive { width: 0u32, height: 2u32 }
+    let .Err(err3) = try { Preview.new(4u32, 0u32, 10u32)? } else { assert false; return }
+    assert err3 == PreviewError.DimensionsNotPositive { width: 4u32, height: 0u32 }
+    let .Err(err4) = try { Preview.new(65_537u32, 1u32, 10u32)? } else { assert false; return }
+    assert err4 == PreviewError.DimensionsOutOfRange { width: 65_537u32, height: 1u32 }
+    let .Err(err5) = try { Preview.new(1u32, 65_537u32, 10u32)? } else { assert false; return }
+    assert err5 == PreviewError.DimensionsOutOfRange { width: 1u32, height: 65_537u32 }
+    let .Err(err6) = try { Preview.new(10_000u32, 7_000u32, 10u32)? } else { assert false; return }
+    assert err6 == PreviewError.PixelLimitExceeded { pixels: 70_000_000u64 }
+    let .Err(err7) = try { Preview.new(4_096u32, 4_096u32, 10u32)? } else { assert false; return }
+    match err7 {
+        .MemoryLimitExceeded { required_bytes } => {
+            assert required_bytes > MAX_PREVIEW_MEMORY_BYTES
+        }
+        _ => assert false,
+    }
+}
+
+test "preview rejects invalid buffers parameters and batch events" {
+    let p = Preview.new(2u32, 1u32, 10u32)?
+    let no_batch: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let no_batch_view: [u8] = no_batch.view_of_mut()
+    let .Err(err0) = try { p.render_rgba(mut no_batch_view)? } else { assert false; return }
+    assert err0 == PreviewError.NoBatch
+    let small: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    let small_view: [u8] = small.view_of_mut()
+    let .Err(err1) = try { p.step_synthetic(0u64, 1u64, 1_000u64, mut small_view)? } else { assert false; return }
+    assert err1 == PreviewError.OutputBufferTooSmall { required: 8u64, available: 4u64 }
+    let out: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let view: [u8] = out.view_of_mut()
+    let .Err(err2) = try { p.step_synthetic(0u64, 0u64, 1_000u64, mut view)? } else { assert false; return }
+    assert err2 == PreviewError.EventsPerFrameZero
+    let .Err(err3) = try { p.step_synthetic(0u64, 200_001u64, 1_000u64, mut view)? } else { assert false; return }
+    assert err3 == PreviewError.EventsPerFrameExceedsBatchLimit
+    let .Err(err4) = try { p.step_synthetic(0u64, 1u64, 0u64, mut view)? } else { assert false; return }
+    assert err4 == PreviewError.FrameIntervalZero
+    let bad_coord: [PreviewEvent; 1] = [PreviewEvent { t_us: 1_000u64, x: 2u32, y: 0u32, on: true }]
+    let .Err(err5) = try { p.accumulate_batch(1_000u64, bad_coord)? } else { assert false; return }
+    assert err5 == PreviewError.EventCoordinateOutOfRange
+    let before = p.stats()
+    assert before.events_processed == 0u64 && before.frames_built == 0u64
+    let ok: [PreviewEvent; 1] = [PreviewEvent { t_us: 1_000u64, x: 1u32, y: 0u32, on: true }]
+    p.accumulate_batch(1_000u64, ok)?
+    let after_ok = p.stats()
+    assert after_ok.events_processed == 1u64 && after_ok.frames_built == 0u64
+    let regressed_clock: [PreviewEvent; 1] = [PreviewEvent { t_us: 1_000u64, x: 0u32, y: 0u32, on: true }]
+    let .Err(err6) = try { p.accumulate_batch(999u64, regressed_clock)? } else { assert false; return }
+    assert err6 == PreviewError.SensorClockRegressed
+    let regressed_time: [PreviewEvent; 1] = [PreviewEvent { t_us: 999u64, x: 0u32, y: 0u32, on: true }]
+    let .Err(err7) = try { p.accumulate_batch(1_000u64, regressed_time)? } else { assert false; return }
+    assert err7 == PreviewError.EventTimestampRegressed
+    let exceeds: [PreviewEvent; 1] = [PreviewEvent { t_us: 1_001u64, x: 0u32, y: 0u32, on: true }]
+    let .Err(err8) = try { p.accumulate_batch(1_000u64, exceeds)? } else { assert false; return }
+    assert err8 == PreviewError.EventTimestampExceedsBatchClock
+    let after_errors = p.stats()
+    assert after_errors.events_processed == 1u64 && after_errors.frames_built == 0u64
+}
+
+test "signed balance renders neutral positive and negative pixels" {
+    let p = Preview.new(1u32, 1u32, 10u32)?
+    let out: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    let view: [u8] = out.view_of_mut()
+    let neutral: [PreviewEvent; 2] = [
+        PreviewEvent { t_us: 1_000u64, x: 0u32, y: 0u32, on: true },
+        PreviewEvent { t_us: 2_000u64, x: 0u32, y: 0u32, on: false },
+    ]
+    p.accumulate_batch(3_000u64, neutral)?
+    assert p.render_rgba(mut view)? == 1u64
+    assert preview_pixel_is(view, 1u64, 0u64, 0u64, PREVIEW_BACKGROUND_RGBA)
+    let negative: [PreviewEvent; 1] = [PreviewEvent { t_us: 3_000u64, x: 0u32, y: 0u32, on: false }]
+    p.accumulate_batch(3_000u64, negative)?
+    assert p.render_rgba(mut view)? == 2u64
+    assert preview_pixel_is(view, 1u64, 0u64, 0u64, PREVIEW_NEGATIVE_RGBA)
+    let positive: [PreviewEvent; 2] = [
+        PreviewEvent { t_us: 3_000u64, x: 0u32, y: 0u32, on: true },
+        PreviewEvent { t_us: 3_000u64, x: 0u32, y: 0u32, on: true },
+    ]
+    p.accumulate_batch(3_000u64, positive)?
+    assert p.render_rgba(mut view)? == 3u64
+    assert preview_pixel_is(view, 1u64, 0u64, 0u64, PREVIEW_POSITIVE_RGBA)
+}
+
+test "bucket aging clears expired slots and clears all on full window advance" {
+    let p = Preview.new(2u32, 1u32, 10u32)?
+    let out: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let view: [u8] = out.view_of_mut()
+    let first: [PreviewEvent; 1] = [PreviewEvent { t_us: 1_000u64, x: 0u32, y: 0u32, on: true }]
+    p.accumulate_batch(1_000u64, first)?
+    assert p.render_rgba(mut view)? == 1u64
+    assert preview_pixel_is(view, 2u64, 0u64, 0u64, PREVIEW_POSITIVE_RGBA)
+    assert preview_pixel_is(view, 2u64, 1u64, 0u64, PREVIEW_BACKGROUND_RGBA)
+    let second: [PreviewEvent; 1] = [PreviewEvent { t_us: 5_000u64, x: 1u32, y: 0u32, on: true }]
+    p.accumulate_batch(5_000u64, second)?
+    assert p.render_rgba(mut view)? == 2u64
+    assert preview_pixel_is(view, 2u64, 0u64, 0u64, PREVIEW_POSITIVE_RGBA)
+    assert preview_pixel_is(view, 2u64, 1u64, 0u64, PREVIEW_POSITIVE_RGBA)
+    let empty: [PreviewEvent; 0] = []
+    p.accumulate_batch(12_000u64, empty)?
+    assert p.render_rgba(mut view)? == 3u64
+    assert preview_pixel_is(view, 2u64, 0u64, 0u64, PREVIEW_BACKGROUND_RGBA)
+    assert preview_pixel_is(view, 2u64, 1u64, 0u64, PREVIEW_POSITIVE_RGBA)
+    p.accumulate_batch(22_000u64, empty)?
+    assert p.render_rgba(mut view)? == 4u64
+    assert preview_pixel_is(view, 2u64, 0u64, 0u64, PREVIEW_BACKGROUND_RGBA)
+    assert preview_pixel_is(view, 2u64, 1u64, 0u64, PREVIEW_BACKGROUND_RGBA)
+}
+
+test "synthetic generator matches deterministic sequence and step renders palette" {
+    let (clock, events) = synthetic_events(2u64, 4u64, 1_000u64, 4u32, 2u32)?
+    assert clock == 3_000u64
+    assert events.len() == 4u64
+    assert events[0u64].t_us == 2_000u64 && events[0u64].x == 3u32 && events[0u64].y == 1u32 && !events[0u64].on
+    assert events[1u64].t_us == 2_249u64 && events[1u64].x == 0u32 && events[1u64].y == 0u32 && !events[1u64].on
+    assert events[2u64].t_us == 2_499u64 && events[2u64].x == 2u32 && events[2u64].y == 1u32 && !events[2u64].on
+    assert events[3u64].t_us == 2_749u64 && events[3u64].x == 3u32 && events[3u64].y == 1u32 && events[3u64].on
+    let p = Preview.new(4u32, 2u32, 10u32)?
+    let out: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    let view: [u8] = out.view_of_mut()
+    assert p.step_synthetic(2u64, 4u64, 1_000u64, mut view)? == 1u64
+    assert preview_pixel_is(view, 4u64, 0u64, 0u64, PREVIEW_NEGATIVE_RGBA)
+    assert preview_pixel_is(view, 4u64, 2u64, 1u64, PREVIEW_NEGATIVE_RGBA)
+    assert preview_pixel_is(view, 4u64, 3u64, 1u64, PREVIEW_BACKGROUND_RGBA)
+    let background: u64 = 0u64
+    let positive: u64 = 0u64
+    let negative: u64 = 0u64
+    let other: u64 = 0u64
+    let cell: u64 = 0u64
+    while cell < 8u64 {
+        let at: u64 = cell * 4u64
+        let r: u8 = view[at]
+        let g: u8 = view[at + 1u64]
+        let b: u8 = view[at + 2u64]
+        let a: u8 = view[at + 3u64]
+        if r == 0u8 && g == 0u8 && b == 0u8 && a == 255u8 {
+            background += 1u64
+        } else if r == 255u8 && g == 205u8 && b == 0u8 && a == 255u8 {
+            positive += 1u64
+        } else if r == 0u8 && g == 184u8 && b == 255u8 && a == 255u8 {
+            negative += 1u64
+        } else {
+            other += 1u64
+        }
+        cell += 1u64
+    }
+    assert background == 6u64 && positive == 0u64 && negative == 2u64 && other == 0u64
+    let second = Preview.new(4u32, 2u32, 10u32)?
+    let out2: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    let view2: [u8] = out2.view_of_mut()
+    assert second.step_synthetic(2u64, 4u64, 1_000u64, mut view2)? == 1u64
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert view[i] == view2[i]
+        i += 1u64
+    }
+}
+
+test "preview stats account events frames and retained capacity" {
+    let p = Preview.new(2u32, 1u32, 10u32)?
+    let initial = p.stats()
+    assert initial.events_processed == 0u64 && initial.frames_built == 0u64 && initial.retained_bytes == 160u64
+    let out: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let view: [u8] = out.view_of_mut()
+    assert p.step_synthetic(0u64, 3u64, 1_000u64, mut view)? == 1u64
+    let after_step = p.stats()
+    assert after_step.events_processed == 3u64 && after_step.frames_built == 1u64 && after_step.retained_bytes == 160u64
+    let batch: [PreviewEvent; 2] = [
+        PreviewEvent { t_us: 2_000u64, x: 0u32, y: 0u32, on: true },
+        PreviewEvent { t_us: 2_500u64, x: 1u32, y: 0u32, on: false },
+    ]
+    p.accumulate_batch(3_000u64, batch)?
+    let after_batch = p.stats()
+    assert after_batch.events_processed == 5u64 && after_batch.frames_built == 1u64 && after_batch.retained_bytes == 160u64
+    assert p.step_synthetic(3u64, 3u64, 1_000u64, mut view)? == 2u64
+    let after_second = p.stats()
+    assert after_second.events_processed == 8u64 && after_second.frames_built == 2u64 && after_second.retained_bytes == 160u64
+    p.close()
+}

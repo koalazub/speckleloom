@@ -10,7 +10,8 @@ Beads is the task system. Read the epic and the owning task through the tracker 
 
 Documentation is not a deliverable. Beads carries decisions, evidence and acceptance. Do not create Markdown design notes, audit reports, migration summaries or architecture records; put the contract in types, tests, schemas and the owning bead. Keep only legal attribution, operator instructions that cannot live in the UI, and protocol contracts consumed outside this repository.
 
-- `pcap-w8j`: Direct pure Blood migration epic and three-cohort benchmark. Owner `parent`.
+- `pcap-w8j`: Direct pure Blood migration epic and three-cohort benchmark. Owner `parent`. Swarm molecule `pcap-1yl` orchestrates `.5`-`.13`.
+  - `pcap-9vy`: Blood UI, interactivity, macOS host and physical shaker safety audit. Children `.1`-`.6` block `pcap-w8j.12` cutover until shaker disarm/E-stop, quit interception, accessibility/contrast/focus and Stacked layout collapse are resolved.
   - `pcap-w8j.5`: Pure Blood MCAP/replay benchmark and decoder. Owns `blood/mcap.blood`, `blood/replay.blood`, `blood/replay_tests.blood`, `blood/cli.blood`.
   - `pcap-w8j.6`: Pure Blood preview accumulator, truth fixture and event-render benchmark. Owns `blood/preview.blood`, `blood/preview_tests.blood`, `blood/bench.blood`.
   - `pcap-w8j.7`: Pure Blood recording core, truthful state/panes and recording tests. Owns `blood/recording.blood`, `blood/recording_tests.blood`, `blood/state.blood`, `blood/panes.blood`, `blood/shell_tests.blood`.

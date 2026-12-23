@@ -39,7 +39,7 @@ pub struct BenchReport {
     pub backend_frames_built: u64
     pub backend_retained_bytes: u64
     pub truth_cpu_ok: bool
-    pub truth_metal_ok: bool
+    pub truth_ui_render_ok: bool
     pub backend_step_p50_us: u64
     pub backend_step_p95_us: u64
     pub texture_upload_p50_us: u64
@@ -208,7 +208,8 @@ pub fn bench_json(report: BenchReport) -> str {
     out.push("  \"fixture\": \"synthetic_evk4_shaped_not_live_hardware\",\n")
     out.push("  \"cohort\": \"blood\",\n")
     out.push("  \"window\": \"1100x800@2x\",\n")
-    out.push("  \"backend_use_metal\": true,\n")
+    out.push("  \"backend_use_metal\": false,\n")
+    out.push("  \"preview_accumulator\": \"blood_cpu_histogram\",\n")
     out.push("  \"width\": ${report.width},\n")
     out.push("  \"height\": ${report.height},\n")
     out.push("  \"accumulation_ms\": ${report.accumulation_ms},\n")
@@ -220,7 +221,7 @@ pub fn bench_json(report: BenchReport) -> str {
     out.push("  \"backend_frames_built\": ${report.backend_frames_built},\n")
     out.push("  \"backend_retained_bytes\": ${report.backend_retained_bytes},\n")
     out.push("  \"truth_cpu_ok\": ${report.truth_cpu_ok},\n")
-    out.push("  \"truth_metal_ok\": ${report.truth_metal_ok},\n")
+    out.push("  \"truth_ui_render_ok\": ${report.truth_ui_render_ok},\n")
     out.push("  \"backend_step_p50_us\": ${report.backend_step_p50_us},\n")
     out.push("  \"backend_step_p95_us\": ${report.backend_step_p95_us},\n")
     out.push("  \"texture_upload_p50_us\": ${report.texture_upload_p50_us},\n")
@@ -252,9 +253,8 @@ pub fn bench_json(report: BenchReport) -> str {
     out
 }
 
-pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64) -> u8 needs { Backend, ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let truth_cpu_ok: bool = Backend.preview_truth_check(0u32) == 0i32
-    let truth_metal_ok: bool = Backend.preview_truth_check(1u32) == 0i32
+pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let truth_cpu_ok: bool = Preview.truth_check()
 
     let width: u32 = BENCH_WIDTH
     let height: u32 = BENCH_HEIGHT
@@ -264,10 +264,11 @@ pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64
     let rgba_len: u64 = width.to_u64() * height.to_u64() * 4u64
     let events_total: u64 = frames * events_per_frame
 
-    let handle = Backend.preview_open(width, height, accumulation_ms, 1u32)
-    if handle == 0u64 {
-        std.sys.Stdio.eprintln("failed to open Metal preview accumulator for benchmark")
-        return 1u8
+    let preview = try { Preview.new(width, height, accumulation_ms)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to open Blood preview accumulator: ${std.text.show(err)}")
+            return 1u8
+        }
     }
     let sh = ui.Window.open(
         1100.0,
@@ -277,7 +278,6 @@ pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64
         ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
     )
     if !sh.is_open() {
-        let _ = Backend.preview_close(handle)
         std.sys.Stdio.eprintln("failed to open headless benchmark window")
         return 1u8
     }
@@ -285,7 +285,6 @@ pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64
     defer {
         if !closed {
             sh.close()
-            let _ = Backend.preview_close(handle)
         }
     }
 
@@ -306,15 +305,18 @@ pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64
     while frame_index < frames {
         let frame_start_ns: u64 = std.sys.Clock.now()
         let backend_start_ns: u64 = std.sys.Clock.now()
-        let seq: i64 = {
+        let seq: u64 = {
             let out_slice: [u8] = std.buf.slice_u8_mut(mut rgba_buf, 0u64, rgba_len)
-            Backend.preview_step_synthetic(handle, frame_index, events_per_frame, frame_interval_us, mut out_slice)
+            try {
+                preview.step_synthetic(frame_index, events_per_frame, frame_interval_us, mut out_slice)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("preview step failed at frame ${frame_index}: ${std.text.show(err)}")
+                    return 1u8
+                }
+            }
         }
         let backend_end_ns: u64 = std.sys.Clock.now()
-        if seq <= 0i64 {
-            std.sys.Stdio.eprintln("preview_step_synthetic failed at frame ${frame_index} with status ${seq}")
-            return 1u8
-        }
         let upload_start_ns: u64 = std.sys.Clock.now()
         let uploaded: bool = {
             let rgba_view: [u8] = std.buf.slice_u8(rgba_buf, 0u64, rgba_len)
@@ -326,7 +328,7 @@ pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64
             return 1u8
         }
         let ui_start_ns: u64 = std.sys.Clock.now()
-        state.preview_sequence = seq.to_u64()
+        state.preview_sequence = seq
         state.preview_sensor_clock_us = (frame_index + 1u64) * frame_interval_us
         state.preview_image = ui.ImageId.external(slot)
         w.invalidate()
@@ -346,24 +348,19 @@ pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64
     let bench_end_ns: u64 = std.sys.Clock.now()
     let ui_elapsed_ns: u64 = if bench_end_ns > bench_start_ns { bench_end_ns - bench_start_ns } else { 0u64 }
 
-    let stats: [u64; 3] = [0u64; 3]
-    let stats_status: i32 = Backend.preview_stats(handle, mut stats)
-    if stats_status != 0i32 {
-        std.sys.Stdio.eprintln("preview_stats failed with status ${stats_status}")
-        return 1u8
-    }
-    let backend_events_processed: u64 = stats[0u64]
-    let backend_frames_built: u64 = stats[1u64]
-    let backend_retained_bytes: u64 = stats[2u64]
+    let stats: PreviewStats = preview.stats()
+    let backend_events_processed: u64 = stats.events_processed
+    let backend_frames_built: u64 = stats.frames_built
+    let backend_retained_bytes: u64 = stats.retained_bytes
     let screenshot_saved: bool = sh.screenshot(screenshot_png)
-    let _ = Backend.preview_close(handle)
+    preview.close()
     sh.close()
     closed = true
 
     let truth_buf: buf<u8> = std.buf.filled<u8>(rgba_len, 0u8)
     let truth_frame_ok: bool = {
         let out_slice: [u8] = std.buf.slice_u8_mut(mut truth_buf, 0u64, rgba_len)
-        Backend.truth_frame(width, height, mut out_slice) == 0i32
+        Preview.write_truth_frame(mut out_slice)
     }
     let truth_render: TruthRenderReport = if truth_frame_ok {
         let truth_view: [u8] = std.buf.slice_u8(truth_buf, 0u64, rgba_len)
@@ -385,6 +382,7 @@ pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64
         && truth_render.readback_ok
         && palette_ok
         && truth_render.comparison.mismatches == 0u64
+    let truth_ui_render_ok: bool = rendered_truth_ok
     let ui_millions_events_per_s_milli: u64 = if ui_elapsed_ns > 0u64 {
         std.u64.saturating_mul(events_total, 1_000_000u64) / ui_elapsed_ns
     } else {
@@ -413,7 +411,7 @@ pub fn run_bench_event_render(output_json: str, screenshot_png: str, frames: u64
         backend_frames_built
         backend_retained_bytes
         truth_cpu_ok
-        truth_metal_ok
+        truth_ui_render_ok
         backend_step_p50_us: backend_step_p50_us
         backend_step_p95_us: backend_step_p95_us
         texture_upload_p50_us: texture_upload_p50_us

@@ -24,9 +24,14 @@ test "rem and shell layout preserve the Rune responsive contract" {
 
 test "theme and hardware labels stay truthful" {
     assert HardwareState.Unknown.label() == "Unknown"
-    assert HardwareState.Ready.amplifier_caption() == "Wavegen output: ON"
-    assert HardwareState.Unavailable.amplifier_caption() == "Wavegen output: OFF"
-    assert HardwareState.Unknown.amplifier_caption() == "Wavegen output: Unknown"
+    assert HardwareState.Ready.label() == "Ready"
+    assert HardwareState.Unavailable.label() == "Unavailable"
+    assert WavegenOutputState.Unknown.label() == "Unknown"
+    assert WavegenOutputState.ConfirmedOn.label() == "ON"
+    assert WavegenOutputState.ConfirmedOff.label() == "OFF"
+    assert WavegenOutputState.Unknown.amplifier_caption() == "Wavegen output: Unknown"
+    assert WavegenOutputState.ConfirmedOn.amplifier_caption() == "Wavegen output: ON"
+    assert WavegenOutputState.ConfirmedOff.amplifier_caption() == "Wavegen output: OFF"
     assert BenchTab.Source.label() == "Source"
     assert BenchTab.Setup.label() == "Setup"
     assert BenchTab.Bench.label() == "Bench"
@@ -228,7 +233,28 @@ test "surface and replay labels stay explicit and default status is truthful" {
     assert st.wavegen_output is .Unknown
     assert st.scope_state is .Unknown
     assert st.recording_phase is .Idle
+    assert st.wavegen_output is .Unknown
     assert st.preview_image.is_none()
+    assert !st.show_notice
+    assert st.notice == "This action requires the native supervisor; no hardware action was taken."
+}
+
+test "native supervisor notices stay truthful and bridge-required actions change no hardware state" {
+    let st = AppState {}
+    assert st.notice == "This action requires the native supervisor; no hardware action was taken."
+    assert !st.notice.contains("Rust")
+    assert !st.notice.contains("bridge")
+    assert !st.show_notice
+    st.on(Msg.BridgeRequired)
+    assert st.show_notice
+    assert st.camera_state is .Unknown
+    assert st.piezo_state is .Unknown
+    assert st.wavegen_state is .Unknown
+    assert st.wavegen_output is .Unknown
+    assert st.scope_state is .Unknown
+    assert st.recording_phase is .Idle
+    st.on(Msg.DismissNotification)
+    assert !st.show_notice
 }
 
 test "surface navigation opens each secondary pane and returns to capture" {
@@ -416,7 +442,12 @@ test "secondary panes stay responsive in stacked layout" {
     let body = ui.key("capture-root").child("capture-shell").child("capture-body")
     let .Some(left) = w.rect_of(body.child("left-rail")) else { assert false; return }
     let .Some(pane) = w.rect_of(body.child("settings-surface")) else { assert false; return }
+    let .Some(scroll) = w.rect_of(body.child("settings-surface").child("settings-scroll")) else { assert false; return }
+    let .Some(section) = w.rect_of(body.child("settings-surface").child("settings-scroll").child("settings-startup")) else { assert false; return }
     assert pane.y > left.y
     assert pane.w >= 800.0
     assert left.w >= 800.0
+    assert scroll.h > 0.0
+    assert section.h > 0.0
+    assert section.y >= scroll.y
 }

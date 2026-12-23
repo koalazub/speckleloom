@@ -4,6 +4,9 @@ namespace prophesee_capture
 pub enum HardwareState { Unknown, Ready, Unavailable }
 
 @derive(Copy, Eq, Show)
+pub enum WavegenOutputState { Unknown, ConfirmedOn, ConfirmedOff }
+
+@derive(Copy, Eq, Show)
 pub enum RecordingPhase { Idle, Starting, Recording, Flushing, Completed, Failed }
 
 @derive(Copy, Eq, Show)
@@ -59,9 +62,9 @@ pub struct AppState {
     pub camera_state: HardwareState = HardwareState.Unknown
     pub piezo_state: HardwareState = HardwareState.Unknown
     pub wavegen_state: HardwareState = HardwareState.Unknown
-    pub wavegen_output: HardwareState = HardwareState.Unknown
+    pub wavegen_output: WavegenOutputState = WavegenOutputState.Unknown
     pub scope_state: HardwareState = HardwareState.Unknown
-    pub notice: str = "This action requires the Rust supervisor bridge; no hardware action was taken."
+    pub notice: str = "This action requires the native supervisor; no hardware action was taken."
     pub show_notice: bool = false
 }
 
@@ -120,11 +123,19 @@ pub fn HardwareState.label(state: HardwareState) -> str {
     }
 }
 
-pub fn HardwareState.amplifier_caption(state: HardwareState) -> str {
+pub fn WavegenOutputState.label(state: WavegenOutputState) -> str {
     match state {
-        HardwareState.Unknown => "Wavegen output: Unknown",
-        HardwareState.Ready => "Wavegen output: ON",
-        HardwareState.Unavailable => "Wavegen output: OFF",
+        WavegenOutputState.Unknown => "Unknown"
+        WavegenOutputState.ConfirmedOn => "ON"
+        WavegenOutputState.ConfirmedOff => "OFF"
+    }
+}
+
+pub fn WavegenOutputState.amplifier_caption(state: WavegenOutputState) -> str {
+    match state {
+        WavegenOutputState.Unknown => "Wavegen output: Unknown"
+        WavegenOutputState.ConfirmedOn => "Wavegen output: ON"
+        WavegenOutputState.ConfirmedOff => "Wavegen output: OFF"
     }
 }
 

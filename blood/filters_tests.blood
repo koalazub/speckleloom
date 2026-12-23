@@ -1,0 +1,436 @@
+namespace prophesee_capture
+
+priv fn event_filter_test_event(t_us: u64, x: u16, y: u16, on: bool) -> PipelineEvent {
+    PipelineEvent {
+        t_us: t_us
+        x: x
+        y: y
+        on: on
+    }
+}
+
+priv fn event_filter_test_pipeline(
+    width: u32,
+    height: u32,
+    filters: Vec<EventFilterSpec>,
+) -> Result<EventFilterPipeline, EventFilterError> {
+    EventFilterPipeline.new(width, height, filters)
+}
+
+priv fn event_filter_test_unit_error(result: Result<(), EventFilterError>) -> Option<EventFilterError> {
+    match result {
+        .Ok(()) => .None
+        .Err(error) => .Some(error)
+    }
+}
+
+priv fn event_filter_test_same_events(a: Vec<PipelineEvent>, b: Vec<PipelineEvent>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let left = a.get_cloned(i)
+        let right = b.get_cloned(i)
+        let .Some(left_event) = left else { return false }
+        let .Some(right_event) = right else { return false }
+        if left_event != right_event {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+test "filter chain temporal spatial polarity preserves order and source immutability" {
+    let filters: Vec<EventFilterSpec> = []
+    filters.push(EventFilterSpec.TemporalRange {
+        start_us: 10u64
+        end_us_exclusive: .Some(30u64)
+    })
+    filters.push(EventFilterSpec.SpatialRoi {
+        x_min: 1u32
+        y_min: 0u32
+        x_max_exclusive: 3u32
+        y_max_exclusive: 2u32
+    })
+    filters.push(EventFilterSpec.Polarity {
+        include_on: true
+        include_off: false
+    })
+    let pipeline = match event_filter_test_pipeline(4u32, 3u32, filters) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let source: Vec<PipelineEvent> = []
+    source.push(event_filter_test_event(5u64, 1u16, 0u16, true))
+    source.push(event_filter_test_event(10u64, 1u16, 0u16, true))
+    source.push(event_filter_test_event(20u64, 2u16, 1u16, true))
+    source.push(event_filter_test_event(25u64, 2u16, 1u16, false))
+    source.push(event_filter_test_event(30u64, 1u16, 0u16, true))
+    let result = pipeline.apply(source, 1u64, false)
+    let .Ok(applied) = result else { assert false; return }
+    assert source.len() == 5u64
+    let .Some(source_first) = source.get_cloned(0u64) else { assert false; return }
+    assert source_first.t_us == 5u64
+    assert applied.counts.input_count == 5u64
+    assert applied.counts.retained_count == 2u64
+    assert applied.counts.rejected_count() == 3u64
+    assert applied.counts.stages.len() == 3u64
+    assert applied.events.len() == 2u64
+    let .Some(retained_first) = applied.events.get_cloned(0u64) else { assert false; return }
+    let .Some(retained_second) = applied.events.get_cloned(1u64) else { assert false; return }
+    assert retained_first == event_filter_test_event(10u64, 1u16, 0u16, true)
+    assert retained_second == event_filter_test_event(20u64, 2u16, 1u16, true)
+    let .Some(stage_zero) = applied.counts.stages.get_cloned(0u64) else { assert false; return }
+    let .Some(stage_one) = applied.counts.stages.get_cloned(1u64) else { assert false; return }
+    let .Some(stage_two) = applied.counts.stages.get_cloned(2u64) else { assert false; return }
+    assert stage_zero.kind is .TemporalRange
+    assert stage_zero.input_count == 5u64
+    assert stage_zero.retained_count == 3u64
+    assert stage_one.kind is .SpatialRoi
+    assert stage_one.input_count == 3u64
+    assert stage_one.retained_count == 3u64
+    assert stage_two.kind is .Polarity
+    assert stage_two.input_count == 3u64
+    assert stage_two.retained_count == 2u64
+    assert stage_two.rejected_count() == 1u64
+}
+
+test "filter refractory drops events within window and advances state on rejected" {
+    let filters: Vec<EventFilterSpec> = []
+    filters.push(EventFilterSpec.PerPixelRefractory { refractory_us: 10u64 })
+    let pipeline = match event_filter_test_pipeline(4u32, 3u32, filters) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let first: Vec<PipelineEvent> = []
+    first.push(event_filter_test_event(0u64, 1u16, 1u16, true))
+    first.push(event_filter_test_event(3u64, 2u16, 1u16, false))
+    first.push(event_filter_test_event(5u64, 1u16, 1u16, true))
+    first.push(event_filter_test_event(10u64, 1u16, 1u16, true))
+    let first_result = pipeline.apply(first, 1u64, false)
+    let .Ok(first_applied) = first_result else { assert false; return }
+    assert first.len() == 4u64
+    assert first_applied.counts.retained_count == 2u64
+    assert first_applied.events.len() == 2u64
+    let .Some(first_zero) = first_applied.events.get_cloned(0u64) else { assert false; return }
+    let .Some(first_one) = first_applied.events.get_cloned(1u64) else { assert false; return }
+    assert first_zero.t_us == 0u64
+    assert first_one.t_us == 3u64
+    let second: Vec<PipelineEvent> = []
+    second.push(event_filter_test_event(12u64, 1u16, 1u16, true))
+    second.push(event_filter_test_event(13u64, 2u16, 1u16, true))
+    let second_result = pipeline.apply(second, 1u64, false)
+    let .Ok(second_applied) = second_result else { assert false; return }
+    assert second_applied.counts.retained_count == 1u64
+    let .Some(second_retained) = second_applied.events.get_cloned(0u64) else { assert false; return }
+    assert second_retained.t_us == 13u64
+    assert second_retained.x == 2u16
+}
+
+test "filter neighbor requires nearby events and excludes same timestamp" {
+    let filters: Vec<EventFilterSpec> = []
+    filters.push(EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 10u64
+        radius_px: 1u8
+        min_neighbors: 2u16
+    })
+    let pipeline = match event_filter_test_pipeline(4u32, 3u32, filters) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let events: Vec<PipelineEvent> = []
+    events.push(event_filter_test_event(100u64, 1u16, 1u16, true))
+    events.push(event_filter_test_event(101u64, 0u16, 1u16, true))
+    events.push(event_filter_test_event(102u64, 2u16, 1u16, true))
+    events.push(event_filter_test_event(105u64, 1u16, 1u16, false))
+    let result = pipeline.apply(events, 1u64, false)
+    let .Ok(applied) = result else { assert false; return }
+    assert applied.counts.retained_count == 1u64
+    let .Some(retained) = applied.events.get_cloned(0u64) else { assert false; return }
+    assert retained == event_filter_test_event(105u64, 1u16, 1u16, false)
+    assert events.len() == 4u64
+}
+
+test "filter seek generation change and timestamp regression reset temporal state" {
+    let filters: Vec<EventFilterSpec> = []
+    filters.push(EventFilterSpec.PerPixelRefractory { refractory_us: 50u64 })
+    let pipeline = match event_filter_test_pipeline(4u32, 3u32, filters) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let batch_one: Vec<PipelineEvent> = []
+    batch_one.push(event_filter_test_event(100u64, 0u16, 0u16, true))
+    let .Ok(result_one) = pipeline.apply(batch_one, 1u64, false) else { assert false; return }
+    assert result_one.counts.retained_count == 1u64
+    let batch_two: Vec<PipelineEvent> = []
+    batch_two.push(event_filter_test_event(120u64, 0u16, 0u16, true))
+    let .Ok(result_two) = pipeline.apply(batch_two, 1u64, false) else { assert false; return }
+    assert result_two.counts.retained_count == 0u64
+    let batch_three: Vec<PipelineEvent> = []
+    batch_three.push(event_filter_test_event(120u64, 0u16, 0u16, true))
+    let .Ok(result_three) = pipeline.apply(batch_three, 1u64, true) else { assert false; return }
+    assert result_three.counts.retained_count == 1u64
+    let batch_four: Vec<PipelineEvent> = []
+    batch_four.push(event_filter_test_event(130u64, 0u16, 0u16, true))
+    let .Ok(result_four) = pipeline.apply(batch_four, 2u64, false) else { assert false; return }
+    assert result_four.counts.retained_count == 1u64
+    let batch_five: Vec<PipelineEvent> = []
+    batch_five.push(event_filter_test_event(100u64, 0u16, 0u16, true))
+    let .Ok(result_five) = pipeline.apply(batch_five, 2u64, false) else { assert false; return }
+    assert result_five.counts.retained_count == 1u64
+}
+
+test "filter validation rejects duplicate kinds invalid roi geometry bounds and state budget" {
+    let duplicate_filters: Vec<EventFilterSpec> = []
+    duplicate_filters.push(EventFilterSpec.Polarity {
+        include_on: true
+        include_off: false
+    })
+    duplicate_filters.push(EventFilterSpec.Polarity {
+        include_on: false
+        include_off: true
+    })
+    let duplicate_result = EventFilterPipeline.new(4u32, 3u32, duplicate_filters)
+    let .Err(duplicate_error) = duplicate_result else { assert false; return }
+    assert duplicate_error == EventFilterError.DuplicateFilterKind { kind: EventFilterKind.Polarity }
+    let roi_filters: Vec<EventFilterSpec> = []
+    roi_filters.push(EventFilterSpec.SpatialRoi {
+        x_min: 0u32
+        y_min: 0u32
+        x_max_exclusive: 5u32
+        y_max_exclusive: 3u32
+    })
+    let roi_result = EventFilterPipeline.new(4u32, 3u32, roi_filters)
+    let .Err(roi_error) = roi_result else { assert false; return }
+    assert roi_error == EventFilterError.SpatialRoiOutsideGeometry
+    let temporal_spec = EventFilterSpec.TemporalRange {
+        start_us: 30u64
+        end_us_exclusive: .Some(30u64)
+    }
+    assert event_filter_test_unit_error(temporal_spec.validate_encoding()) == Option.Some(
+        EventFilterError.InvalidTemporalRange,
+    )
+    let refractory_spec = EventFilterSpec.PerPixelRefractory { refractory_us: 0u64 }
+    assert event_filter_test_unit_error(refractory_spec.validate_encoding()) == Option.Some(
+        EventFilterError.ZeroRefractory,
+    )
+    let neighbor_window_spec = EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 0u64
+        radius_px: 1u8
+        min_neighbors: 1u16
+    }
+    assert event_filter_test_unit_error(neighbor_window_spec.validate_encoding()) == Option.Some(
+        EventFilterError.ZeroNeighborWindow,
+    )
+    let neighbor_radius_spec = EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 10u64
+        radius_px: 0u8
+        min_neighbors: 1u16
+    }
+    assert event_filter_test_unit_error(neighbor_radius_spec.validate_encoding()) == Option.Some(
+        EventFilterError.InvalidNeighborRadius,
+    )
+    let neighbor_radius_high = EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 10u64
+        radius_px: 5u8
+        min_neighbors: 1u16
+    }
+    assert event_filter_test_unit_error(neighbor_radius_high.validate_encoding()) == Option.Some(
+        EventFilterError.InvalidNeighborRadius,
+    )
+    let neighbor_count_zero = EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 10u64
+        radius_px: 1u8
+        min_neighbors: 0u16
+    }
+    assert event_filter_test_unit_error(neighbor_count_zero.validate_encoding()) == Option.Some(
+        EventFilterError.InvalidNeighborCount { maximum: 8u32 },
+    )
+    let neighbor_count_high = EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 10u64
+        radius_px: 1u8
+        min_neighbors: 9u16
+    }
+    assert event_filter_test_unit_error(neighbor_count_high.validate_encoding()) == Option.Some(
+        EventFilterError.InvalidNeighborCount { maximum: 8u32 },
+    )
+    let too_many: Vec<EventFilterSpec> = []
+    too_many.push(EventFilterSpec.Polarity {
+        include_on: true
+        include_off: false
+    })
+    too_many.push(EventFilterSpec.Polarity {
+        include_on: true
+        include_off: false
+    })
+    too_many.push(EventFilterSpec.PerPixelRefractory { refractory_us: 1u64 })
+    too_many.push(EventFilterSpec.PerPixelRefractory { refractory_us: 2u64 })
+    too_many.push(EventFilterSpec.PerPixelRefractory { refractory_us: 3u64 })
+    too_many.push(EventFilterSpec.PerPixelRefractory { refractory_us: 4u64 })
+    assert event_filter_test_unit_error(validate_event_filter_identity(too_many)) == Option.Some(
+        EventFilterError.FilterCountExceeded,
+    )
+    let .Ok(geometry) = EventFilterGeometry.new(1280u32, 720u32) else { assert false; return }
+    let .Ok(bounds) = EventFilterTimeRange.new(100u64, .Some(301u64)) else { assert false; return }
+    let inside_range = EventFilterSpec.TemporalRange {
+        start_us: 120u64
+        end_us_exclusive: .Some(300u64)
+    }
+    let inside_filters: Vec<EventFilterSpec> = []
+    inside_filters.push(inside_range)
+    let inside_result = validate_event_filter_chain(inside_filters, geometry, .Some(bounds))
+    let .Ok(requirements) = inside_result else { assert false; return }
+    assert requirements == EventFilterRequirements {
+        has_refractory: false
+        has_neighbor: false
+    }
+    let outside_range = EventFilterSpec.TemporalRange {
+        start_us: 100u64
+        end_us_exclusive: .Some(302u64)
+    }
+    let outside_filters: Vec<EventFilterSpec> = []
+    outside_filters.push(outside_range)
+    let outside_result = validate_event_filter_chain(outside_filters, geometry, .Some(bounds))
+    let .Err(outside_error) = outside_result else { assert false; return }
+    assert outside_error == EventFilterError.TemporalRangeOutsideReplay
+    let .Err(zero_width_error) = EventFilterGeometry.new(0u32, 720u32) else { assert false; return }
+    assert zero_width_error == EventFilterError.SensorGeometryOutOfBounds
+    let .Err(wide_error) = EventFilterGeometry.new(65537u32, 1u32) else { assert false; return }
+    assert wide_error == EventFilterError.SensorGeometryOutOfBounds
+    let .Ok(large_geometry) = EventFilterGeometry.new(2048u32, 1024u32) else { assert false; return }
+    let large_filters: Vec<EventFilterSpec> = []
+    large_filters.push(EventFilterSpec.PerPixelRefractory { refractory_us: 25u64 })
+    large_filters.push(EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 30u64
+        radius_px: 1u8
+        min_neighbors: 1u16
+    })
+    let large_result = validate_event_filter_chain(large_filters, large_geometry, .None)
+    let .Err(large_error) = large_result else { assert false; return }
+    assert large_error == EventFilterError.FilterStateByteBudgetExceeded
+    let .Ok(too_large_geometry) = EventFilterGeometry.new(2049u32, 1024u32) else { assert false; return }
+    let too_large_filters: Vec<EventFilterSpec> = []
+    too_large_filters.push(EventFilterSpec.PerPixelRefractory { refractory_us: 25u64 })
+    let too_large_result = validate_event_filter_chain(too_large_filters, too_large_geometry, .None)
+    let .Err(too_large_error) = too_large_result else { assert false; return }
+    assert too_large_error == EventFilterError.SensorStateLimitExceeded
+}
+
+test "filters are deterministic across seeded runs and order sensitive" {
+    let chain_a_filters: Vec<EventFilterSpec> = []
+    chain_a_filters.push(EventFilterSpec.PerPixelRefractory { refractory_us: 10u64 })
+    chain_a_filters.push(EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 10u64
+        radius_px: 1u8
+        min_neighbors: 1u16
+    })
+    let chain_b_filters: Vec<EventFilterSpec> = []
+    chain_b_filters.push(EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 10u64
+        radius_px: 1u8
+        min_neighbors: 1u16
+    })
+    chain_b_filters.push(EventFilterSpec.PerPixelRefractory { refractory_us: 10u64 })
+    let pipeline_a = match event_filter_test_pipeline(4u32, 3u32, chain_a_filters) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let pipeline_b = match event_filter_test_pipeline(4u32, 3u32, chain_b_filters) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let order_source: Vec<PipelineEvent> = []
+    order_source.push(event_filter_test_event(100u64, 0u16, 0u16, true))
+    order_source.push(event_filter_test_event(100u64, 1u16, 0u16, true))
+    order_source.push(event_filter_test_event(105u64, 0u16, 0u16, true))
+    order_source.push(event_filter_test_event(106u64, 0u16, 0u16, true))
+    let result_a = pipeline_a.apply(order_source, 1u64, false)
+    let .Ok(applied_a) = result_a else { assert false; return }
+    let result_b = pipeline_b.apply(order_source, 1u64, false)
+    let .Ok(applied_b) = result_b else { assert false; return }
+    assert applied_a.counts.retained_count == 0u64
+    assert applied_b.counts.retained_count == 1u64
+    let .Some(order_kept) = applied_b.events.get_cloned(0u64) else { assert false; return }
+    assert order_kept.t_us == 105u64
+    assert order_source.len() == 4u64
+    let seeded_filters: Vec<EventFilterSpec> = []
+    seeded_filters.push(EventFilterSpec.TemporalRange {
+        start_us: 0u64
+        end_us_exclusive: .Some(120u64)
+    })
+    seeded_filters.push(EventFilterSpec.SpatialRoi {
+        x_min: 0u32
+        y_min: 0u32
+        x_max_exclusive: 4u32
+        y_max_exclusive: 3u32
+    })
+    seeded_filters.push(EventFilterSpec.Polarity {
+        include_on: true
+        include_off: false
+    })
+    seeded_filters.push(EventFilterSpec.PerPixelRefractory { refractory_us: 5u64 })
+    seeded_filters.push(EventFilterSpec.SpatiotemporalNeighbor {
+        time_window_us: 8u64
+        radius_px: 1u8
+        min_neighbors: 1u16
+    })
+    let seeded_pipeline_one = match event_filter_test_pipeline(4u32, 3u32, seeded_filters) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let seeded_pipeline_two = match event_filter_test_pipeline(4u32, 3u32, seeded_filters) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let seeded_source: Vec<PipelineEvent> = []
+    let state: u64 = 0x9e3779b97f4a7c15u64
+    let index: u64 = 0u64
+    while index < 64u64 {
+        state = std.u64.wrapping_add(
+            std.u64.wrapping_mul(state, 6364136223846793005u64),
+            1442695040888963407u64,
+        )
+        let t_us: u64 = index * 2u64 + (state % 2u64)
+        let x: u16 = ((state >> 3u64) % 4u64).to_u16()
+        let y: u16 = ((state >> 7u64) % 3u64).to_u16()
+        let on: bool = (state >> 11u64) % 2u64 == 0u64
+        seeded_source.push(event_filter_test_event(t_us, x, y, on))
+        index = index + 1u64
+    }
+    let seeded_one = seeded_pipeline_one.apply(seeded_source, 1u64, false)
+    let .Ok(seeded_applied_one) = seeded_one else { assert false; return }
+    let seeded_two = seeded_pipeline_two.apply(seeded_source, 1u64, false)
+    let .Ok(seeded_applied_two) = seeded_two else { assert false; return }
+    assert seeded_applied_one.counts == seeded_applied_two.counts
+    assert event_filter_test_same_events(seeded_applied_one.events, seeded_applied_two.events)
+    assert seeded_applied_one.counts.stages.len() == 5u64
+    assert seeded_source.len() == 64u64
+    assert seeded_applied_one.counts.input_count == 64u64
+    assert seeded_applied_one.counts.retained_count < 64u64
+}

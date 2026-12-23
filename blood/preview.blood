@@ -1,0 +1,519 @@
+namespace prophesee_capture
+
+pub const PREVIEW_TIME_BUCKETS: u64 = 10u64
+pub const MAX_ACCUMULATION_MS: u32 = 10_000u32
+pub const MAX_PREVIEW_EDGE_PX: u32 = 65_536u32
+pub const MAX_PREVIEW_PIXELS: u64 = 64_000_000u64
+pub const MAX_PREVIEW_BATCH_EVENTS: u64 = 200_000u64
+pub const MAX_PREVIEW_MEMORY_BYTES: u64 = 201_326_592u64
+
+pub const PREVIEW_BACKGROUND_RGBA: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+pub const PREVIEW_POSITIVE_RGBA: [u8; 4] = [255u8, 205u8, 0u8, 255u8]
+pub const PREVIEW_NEGATIVE_RGBA: [u8; 4] = [0u8, 184u8, 255u8, 255u8]
+
+const TRUTH_WIDTH: u32 = 1_280u32
+const TRUTH_HEIGHT: u32 = 720u32
+const TRUTH_ACCUMULATION_MS: u32 = 10u32
+const TRUTH_CLOCK_US: u64 = 10_000u64
+
+@derive(Copy, Eq, Show)
+pub enum PreviewError {
+    AccumulationOutOfRange { accumulation_ms: u32 }
+    DimensionsNotPositive { width: u32, height: u32 }
+    DimensionsOutOfRange { width: u32, height: u32 }
+    PixelLimitExceeded { pixels: u64 }
+    MemoryLimitExceeded { required_bytes: u64 }
+    OutputBufferTooSmall { required: u64, available: u64 }
+    EventsPerFrameZero
+    EventsPerFrameExceedsBatchLimit
+    FrameIntervalZero
+    SensorClockRegressed
+    EventTimestampRegressed
+    EventTimestampExceedsBatchClock
+    EventCoordinateOutOfRange
+    NoBatch
+    FrameSequenceExhausted
+    ArithmeticOverflow
+}
+
+@derive(Copy, Eq, Show)
+pub struct PreviewEvent {
+    pub t_us: u64
+    pub x: u32
+    pub y: u32
+    pub on: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct PreviewStats {
+    pub events_processed: u64
+    pub frames_built: u64
+    pub retained_bytes: u64
+}
+
+@derive(Copy, Eq)
+priv enum BatchState {
+    Empty
+    ActiveWithoutEvent { last_sensor_clock_us: u64, last_bucket: u64 }
+    ActiveWithEvent { last_sensor_clock_us: u64, last_bucket: u64, last_event_t_us: u64 }
+}
+
+pub struct Preview {
+    priv width: u32
+    priv height: u32
+    priv accumulation_ms: u32
+    priv bucket_us: u64
+    priv bucket_count: u64
+    priv cells: u64
+    priv positive: Vec<u32>
+    priv negative: Vec<u32>
+    priv state: BatchState
+    priv sequence: u64
+    priv events_processed: u64
+    priv frames_built: u64
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    try {
+        .Some(a.checked_add(b)?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    try {
+        .Some(a.checked_mul(b)?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn synthetic_mix(sequence: u64) -> u64 {
+    sequence * 6_364_136_223_846_793_005u64 + 1_442_695_040_888_963_407u64
+}
+
+priv fn clear_histogram(mut values: Vec<u32>) {
+    let view: [u32] = values.view_of_mut()
+    std.slice.fill(mut view, 0u32)
+}
+
+priv fn synthetic_events(
+    frame_index: u64,
+    events_per_frame: u64,
+    frame_interval_us: u64,
+    width: u32,
+    height: u32,
+) -> (u64, Vec<PreviewEvent>) fails { PreviewError } {
+    if events_per_frame == 0u64 {
+        fail .EventsPerFrameZero
+    }
+    if events_per_frame > MAX_PREVIEW_BATCH_EVENTS {
+        fail .EventsPerFrameExceedsBatchLimit
+    }
+    if frame_interval_us == 0u64 {
+        fail .FrameIntervalZero
+    }
+    if width == 0u32 || height == 0u32 {
+        fail .DimensionsNotPositive { width, height }
+    }
+    let frame_start: u64 = match checked_mul_u64(frame_index, frame_interval_us) {
+        .Some(value) => value,
+        .None => fail .ArithmeticOverflow,
+    }
+    let sensor_clock_us: u64 = match checked_add_u64(frame_start, frame_interval_us) {
+        .Some(value) => value,
+        .None => fail .ArithmeticOverflow,
+    }
+    let base_sequence: u64 = match checked_mul_u64(frame_index, events_per_frame) {
+        .Some(value) => value,
+        .None => fail .ArithmeticOverflow,
+    }
+    let interval_span: u64 = frame_interval_us - 1u64
+    let width_divisor: u64 = width.to_u64()
+    let height_divisor: u64 = height.to_u64()
+    let events: Vec<PreviewEvent> = Vec.with_capacity<PreviewEvent>(events_per_frame)
+    let index: u64 = 0u64
+    while index < events_per_frame {
+        let sequence: u64 = match checked_add_u64(base_sequence, index) {
+            .Some(value) => value,
+            .None => fail .ArithmeticOverflow,
+        }
+        let mixed: u64 = synthetic_mix(sequence)
+        let x: u32 = ((mixed >> 16u64) % width_divisor).to_u32()
+        let y: u32 = ((mixed >> 32u64) % height_divisor).to_u32()
+        let span: u64 = match checked_mul_u64(index, interval_span) {
+            .Some(value) => value,
+            .None => fail .ArithmeticOverflow,
+        }
+        let offset_us: u64 = span / events_per_frame
+        let t_us: u64 = match checked_add_u64(frame_start, offset_us) {
+            .Some(value) => value,
+            .None => fail .ArithmeticOverflow,
+        }
+        let on: bool = ((mixed >> 48u64) & 1u64) == 0u64
+        events.push(PreviewEvent { t_us, x, y, on })
+        index += 1u64
+    }
+    (sensor_clock_us, events)
+}
+
+pub fn Preview.new(width: u32, height: u32, accumulation_ms: u32) -> Preview fails { PreviewError } {
+    if accumulation_ms == 0u32 || accumulation_ms > MAX_ACCUMULATION_MS {
+        fail .AccumulationOutOfRange { accumulation_ms }
+    }
+    if width == 0u32 || height == 0u32 {
+        fail .DimensionsNotPositive { width, height }
+    }
+    if width > MAX_PREVIEW_EDGE_PX || height > MAX_PREVIEW_EDGE_PX {
+        fail .DimensionsOutOfRange { width, height }
+    }
+    let cells: u64 = width.to_u64() * height.to_u64()
+    if cells > MAX_PREVIEW_PIXELS {
+        fail .PixelLimitExceeded { pixels: cells }
+    }
+    let window_us: u64 = accumulation_ms.to_u64() * 1_000u64
+    let raw_bucket_us: u64 = window_us / PREVIEW_TIME_BUCKETS
+    let bucket_us: u64 = if raw_bucket_us >= 1u64 { raw_bucket_us } else { 1u64 }
+    let bucket_count: u64 = (window_us + bucket_us - 1u64) / bucket_us
+    let entries: u64 = cells * bucket_count
+    let histogram_bytes: u64 = entries * 4u64 * 2u64
+    let mapping_bytes: u64 = width.to_u64() * 4u64 + height.to_u64() * 4u64
+    let required_bytes: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(histogram_bytes, cells),
+        mapping_bytes,
+    )
+    if required_bytes > MAX_PREVIEW_MEMORY_BYTES {
+        fail .MemoryLimitExceeded { required_bytes }
+    }
+    let positive: Vec<u32> = Vec.filled<u32>(entries, 0u32)
+    let negative: Vec<u32> = Vec.filled<u32>(entries, 0u32)
+    Preview {
+        width
+        height
+        accumulation_ms
+        bucket_us
+        bucket_count
+        cells
+        positive
+        negative
+        state: BatchState.Empty
+        sequence: 0u64
+        events_processed: 0u64
+        frames_built: 0u64
+    }
+}
+
+pub fn Preview.close(_p: Preview) {}
+
+pub fn Preview.stats(p: Preview) -> PreviewStats {
+    let positive_bytes: u64 = std.u64.saturating_mul(p.positive.cap(), 4u64)
+    let negative_bytes: u64 = std.u64.saturating_mul(p.negative.cap(), 4u64)
+    PreviewStats {
+        events_processed: p.events_processed
+        frames_built: p.frames_built
+        retained_bytes: std.u64.saturating_add(positive_bytes, negative_bytes)
+    }
+}
+
+pub fn Preview.accumulate_batch(mut p: Preview, sensor_clock_us: u64, events: [PreviewEvent]) fails { PreviewError } {
+    let event_count: u64 = events.len()
+    if event_count > MAX_PREVIEW_BATCH_EVENTS {
+        fail .EventsPerFrameExceedsBatchLimit
+    }
+    let previous_clock: Option<u64> = match p.state {
+        BatchState.Empty => .None,
+        BatchState.ActiveWithoutEvent { last_sensor_clock_us, .. } => .Some(last_sensor_clock_us),
+        BatchState.ActiveWithEvent { last_sensor_clock_us, .. } => .Some(last_sensor_clock_us),
+    }
+    if previous_clock is .Some(previous) && sensor_clock_us < previous {
+        fail .SensorClockRegressed
+    }
+    let previous_event_t_us: Option<u64> = match p.state {
+        BatchState.ActiveWithEvent { last_event_t_us, .. } => .Some(last_event_t_us),
+        _ => .None,
+    }
+    let i: u64 = 0u64
+    while i < event_count {
+        let event: PreviewEvent = events[i]
+        if event.x >= p.width || event.y >= p.height {
+            fail .EventCoordinateOutOfRange
+        }
+        if previous_event_t_us is .Some(previous_t) && event.t_us < previous_t {
+            fail .EventTimestampRegressed
+        }
+        if event.t_us > sensor_clock_us {
+            fail .EventTimestampExceedsBatchClock
+        }
+        previous_event_t_us = .Some(event.t_us)
+        i += 1u64
+    }
+    let current_bucket: u64 = sensor_clock_us / p.bucket_us
+    let oldest_bucket: u64 = std.u64.saturating_sub(current_bucket, p.bucket_count - 1u64)
+    let window_start_us: u64 = std.u64.saturating_mul(oldest_bucket, p.bucket_us)
+    let last_bucket: Option<u64> = match p.state {
+        BatchState.Empty => .None,
+        BatchState.ActiveWithoutEvent { last_bucket, .. } => .Some(last_bucket),
+        BatchState.ActiveWithEvent { last_bucket, .. } => .Some(last_bucket),
+    }
+    let advance: u64 = 0u64
+    if last_bucket is .Some(last) {
+        let delta: u64 = std.u64.saturating_sub(current_bucket, last)
+        advance = if delta > p.bucket_count { p.bucket_count } else { delta }
+    }
+    let clear_all: bool = advance == p.bucket_count
+    let clear_start_slot: u64 = match last_bucket {
+        .Some(last) => {
+            if !clear_all && advance > 0u64 {
+                std.u64.saturating_add(last, 1u64) % p.bucket_count
+            } else {
+                0u64
+            }
+        }
+        .None => 0u64,
+    }
+    if advance > 0u64 {
+        if clear_all {
+            clear_histogram(mut p.positive)
+            clear_histogram(mut p.negative)
+        } else {
+            let step: u64 = 0u64
+            while step < advance {
+                let slot: u64 = (clear_start_slot + step) % p.bucket_count
+                let start: u64 = slot * p.cells
+                let end: u64 = start + p.cells
+                let j: u64 = start
+                while j < end {
+                    p.positive[j] = 0u32
+                    p.negative[j] = 0u32
+                    j += 1u64
+                }
+                step += 1u64
+            }
+        }
+    }
+    let width: u64 = p.width.to_u64()
+    let bucket_count: u64 = p.bucket_count
+    let cells: u64 = p.cells
+    let bucket_us: u64 = p.bucket_us
+    let k: u64 = 0u64
+    while k < event_count {
+        let event: PreviewEvent = events[k]
+        if event.t_us >= window_start_us {
+            let bucket: u64 = event.t_us / bucket_us
+            let slot: u64 = (bucket % bucket_count) * cells
+            let cell: u64 = event.y.to_u64() * width + event.x.to_u64()
+            let index: u64 = slot + cell
+            if event.on {
+                let current: u32 = p.positive[index]
+                p.positive[index] = std.u32.saturating_add(current, 1u32)
+            } else {
+                let current: u32 = p.negative[index]
+                p.negative[index] = std.u32.saturating_add(current, 1u32)
+            }
+        }
+        k += 1u64
+    }
+    let next_last_bucket: u64 = match last_bucket {
+        .Some(last) => if last >= current_bucket { last } else { current_bucket },
+        .None => current_bucket,
+    }
+    p.state = match previous_event_t_us {
+        .Some(last_event) => BatchState.ActiveWithEvent {
+            last_sensor_clock_us: sensor_clock_us
+            last_bucket: next_last_bucket
+            last_event_t_us: last_event
+        },
+        .None => BatchState.ActiveWithoutEvent {
+            last_sensor_clock_us: sensor_clock_us
+            last_bucket: next_last_bucket
+        },
+    }
+    p.events_processed = std.u64.saturating_add(p.events_processed, event_count)
+}
+
+pub fn Preview.render_rgba(mut p: Preview, mut out_rgba: [u8]) -> u64 fails { PreviewError } {
+    match p.state {
+        BatchState.Empty => fail .NoBatch,
+        _ => ()
+    }
+    let required_bytes: u64 = p.cells * 4u64
+    let available: u64 = out_rgba.len()
+    if available < required_bytes {
+        fail .OutputBufferTooSmall { required: required_bytes, available }
+    }
+    if p.sequence == std.u64.MAX {
+        fail .FrameSequenceExhausted
+    }
+    let next_sequence: u64 = p.sequence + 1u64
+    p.sequence = next_sequence
+    p.frames_built = std.u64.saturating_add(p.frames_built, 1u64)
+    let cells: u64 = p.cells
+    let buckets: u64 = p.bucket_count
+    let positive: [u32] = p.positive.view_of()
+    let negative: [u32] = p.negative.view_of()
+    let cell: u64 = 0u64
+    let out_index: u64 = 0u64
+    while cell < cells {
+        let balance: i64 = 0i64
+        let index: u64 = cell
+        let bucket: u64 = 0u64
+        while bucket < buckets {
+            balance = balance + positive[index].to_i64() - negative[index].to_i64()
+            index += cells
+            bucket += 1u64
+        }
+        if balance > 0i64 {
+            out_rgba[out_index] = 255u8
+            out_rgba[out_index + 1u64] = 205u8
+            out_rgba[out_index + 2u64] = 0u8
+            out_rgba[out_index + 3u64] = 255u8
+        } else if balance < 0i64 {
+            out_rgba[out_index] = 0u8
+            out_rgba[out_index + 1u64] = 184u8
+            out_rgba[out_index + 2u64] = 255u8
+            out_rgba[out_index + 3u64] = 255u8
+        } else {
+            out_rgba[out_index] = 0u8
+            out_rgba[out_index + 1u64] = 0u8
+            out_rgba[out_index + 2u64] = 0u8
+            out_rgba[out_index + 3u64] = 255u8
+        }
+        cell += 1u64
+        out_index += 4u64
+    }
+    next_sequence
+}
+
+pub fn Preview.step_synthetic(
+    mut p: Preview,
+    frame_index: u64,
+    events_per_frame: u64,
+    frame_interval_us: u64,
+    mut out_rgba: [u8],
+) -> u64 fails { PreviewError } {
+    if events_per_frame == 0u64 {
+        fail .EventsPerFrameZero
+    }
+    if events_per_frame > MAX_PREVIEW_BATCH_EVENTS {
+        fail .EventsPerFrameExceedsBatchLimit
+    }
+    if frame_interval_us == 0u64 {
+        fail .FrameIntervalZero
+    }
+    let required_bytes: u64 = p.cells * 4u64
+    let available: u64 = out_rgba.len()
+    if available < required_bytes {
+        fail .OutputBufferTooSmall { required: required_bytes, available }
+    }
+    let (sensor_clock_us, events) = synthetic_events(
+        frame_index,
+        events_per_frame,
+        frame_interval_us,
+        p.width,
+        p.height,
+    )?
+    p.accumulate_batch(sensor_clock_us, events.view_of())?
+    let sequence: u64 = p.render_rgba(mut out_rgba)?
+    sequence
+}
+
+priv fn truth_preview() -> Preview fails { PreviewError } {
+    let p = Preview.new(TRUTH_WIDTH, TRUTH_HEIGHT, TRUTH_ACCUMULATION_MS)?
+    let events: [PreviewEvent; 12] = [
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 0u32, y: 0u32, on: true },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 1_279u32, y: 0u32, on: false },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 0u32, y: 719u32, on: false },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 1_279u32, y: 719u32, on: true },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 640u32, y: 360u32, on: true },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 640u32, y: 360u32, on: false },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 1u32, y: 1u32, on: false },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 1u32, y: 1u32, on: true },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 1u32, y: 1u32, on: true },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 2u32, y: 2u32, on: true },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 2u32, y: 2u32, on: false },
+        PreviewEvent { t_us: TRUTH_CLOCK_US, x: 2u32, y: 2u32, on: false },
+    ]
+    p.accumulate_batch(TRUTH_CLOCK_US, events)?
+    p
+}
+
+priv fn truth_pixel_is(pixels: [u8], x: u64, y: u64, rgba: [u8; 4]) -> bool {
+    let at: u64 = (y * TRUTH_WIDTH.to_u64() + x) * 4u64
+    pixels[at] == rgba[0]
+        && pixels[at + 1u64] == rgba[1]
+        && pixels[at + 2u64] == rgba[2]
+        && pixels[at + 3u64] == rgba[3]
+}
+
+pub fn Preview.write_truth_frame(mut out_rgba: [u8]) -> bool {
+    try {
+        let p = truth_preview()?
+        let sequence: u64 = p.render_rgba(mut out_rgba)?
+        sequence == 1u64
+    } catch {
+        PreviewError.AccumulationOutOfRange { .. } => false,
+        PreviewError.DimensionsNotPositive { .. } => false,
+        PreviewError.DimensionsOutOfRange { .. } => false,
+        PreviewError.PixelLimitExceeded { .. } => false,
+        PreviewError.MemoryLimitExceeded { .. } => false,
+        PreviewError.OutputBufferTooSmall { .. } => false,
+        PreviewError.EventsPerFrameZero => false,
+        PreviewError.EventsPerFrameExceedsBatchLimit => false,
+        PreviewError.FrameIntervalZero => false,
+        PreviewError.SensorClockRegressed => false,
+        PreviewError.EventTimestampRegressed => false,
+        PreviewError.EventTimestampExceedsBatchClock => false,
+        PreviewError.EventCoordinateOutOfRange => false,
+        PreviewError.NoBatch => false,
+        PreviewError.FrameSequenceExhausted => false,
+        PreviewError.ArithmeticOverflow => false,
+    }
+}
+
+pub fn Preview.truth_check() -> bool {
+    let width: u64 = TRUTH_WIDTH.to_u64()
+    let height: u64 = TRUTH_HEIGHT.to_u64()
+    let cells: u64 = width * height
+    let required: u64 = cells * 4u64
+    let pixels: Vec<u8> = Vec.filled<u8>(required, 0u8)
+    let view: [u8] = pixels.view_of_mut()
+    if !Preview.write_truth_frame(mut view) {
+        return false
+    }
+    let background: u64 = 0u64
+    let positive: u64 = 0u64
+    let negative: u64 = 0u64
+    let other: u64 = 0u64
+    let cell: u64 = 0u64
+    while cell < cells {
+        let at: u64 = cell * 4u64
+        let r: u8 = view[at]
+        let g: u8 = view[at + 1u64]
+        let b: u8 = view[at + 2u64]
+        let a: u8 = view[at + 3u64]
+        if r == 0u8 && g == 0u8 && b == 0u8 && a == 255u8 {
+            background += 1u64
+        } else if r == 255u8 && g == 205u8 && b == 0u8 && a == 255u8 {
+            positive += 1u64
+        } else if r == 0u8 && g == 184u8 && b == 255u8 && a == 255u8 {
+            negative += 1u64
+        } else {
+            other += 1u64
+        }
+        cell += 1u64
+    }
+    background == cells - 6u64
+        && positive == 3u64
+        && negative == 3u64
+        && other == 0u64
+        && truth_pixel_is(view, 0u64, 0u64, PREVIEW_POSITIVE_RGBA)
+        && truth_pixel_is(view, 1_279u64, 0u64, PREVIEW_NEGATIVE_RGBA)
+        && truth_pixel_is(view, 0u64, 719u64, PREVIEW_NEGATIVE_RGBA)
+        && truth_pixel_is(view, 1_279u64, 719u64, PREVIEW_POSITIVE_RGBA)
+        && truth_pixel_is(view, 1u64, 1u64, PREVIEW_POSITIVE_RGBA)
+        && truth_pixel_is(view, 2u64, 2u64, PREVIEW_NEGATIVE_RGBA)
+        && truth_pixel_is(view, 640u64, 360u64, PREVIEW_BACKGROUND_RGBA)
+        && truth_pixel_is(view, 3u64, 3u64, PREVIEW_BACKGROUND_RGBA)
+}

@@ -1,0 +1,663 @@
+namespace prophesee_capture
+
+priv fn pipeline_test_batch(sensor_clock_us: u64, event_count: u64, trigger_count: u64) -> PipelineBatch {
+    let events: Vec<PipelineEvent> = []
+    for i in 0..event_count {
+        events.push(PipelineEvent {
+            t_us: sensor_clock_us + i
+            x: (i % 8u64).to_u16()
+            y: 2u16
+            on: i % 2u64 == 0u64
+        })
+    }
+    let triggers: Vec<PipelineTrigger> = []
+    for i in 0..trigger_count {
+        triggers.push(PipelineTrigger {
+            t_us: sensor_clock_us
+            id: i.to_u8()
+            rising: true
+        })
+    }
+    PipelineBatch.new(move events, move triggers, sensor_clock_us, sensor_clock_us * 1000u64)
+}
+
+priv fn pipeline_test_piezo_batch(sample_count: u64) -> PipelinePiezoBatch {
+    let samples: Vec<PipelinePiezoSample> = []
+    for i in 0..sample_count {
+        samples.push(PipelinePiezoSample {
+            device_us: i * 10u64
+            raw: 400u16
+            host_mono_ns: i * 1000u64
+        })
+    }
+    PipelinePiezoBatch.new(move samples)
+}
+
+priv fn pipeline_test_lvdt_batch(
+    channel: PipelineLvdtChannel,
+    sample_count: u64,
+) -> PipelineLvdtBatch {
+    let samples: Vec<PipelineLvdtSample> = []
+    for i in 0..sample_count {
+        samples.push(PipelineLvdtSample {
+            host_mono_ns: i * 1000u64
+            voltage_v: 1.5
+        })
+    }
+    PipelineLvdtBatch.new(channel, move samples)
+}
+
+priv fn pipeline_test_limits(payload_bytes: u64, raw_piezo_bytes: u64) -> PipelineQueueLimits {
+    PipelineQueueLimits {
+        payload_bytes: payload_bytes
+        raw_piezo_bytes: raw_piezo_bytes
+        start_configuration_bytes: 4096u64
+        control_limit: 4u64
+        failure_reserve: 2u64
+        max_items: 16u64
+    }
+}
+
+priv fn pipeline_test_activate_recording(
+    mut router: PipelineRouter,
+    epoch_sequence: u64,
+) -> Result<u64, PipelineRecordingError> {
+    let ticket: PipelineRecordingStartTicket = match router.begin_recording("trial.mcap", 0u64) {
+        .Ok(value) => value
+        .Err(error) => return .Err(error)
+    }
+    match router.confirm_recording_start(ticket, PipelineRecordEpoch.new(epoch_sequence)) {
+        .Ok(()) => {}
+        .Err(error) => return .Err(error)
+    }
+    .Ok(ticket.generation)
+}
+
+test "pipeline batch payload accounting charges every event and trigger byte" {
+    let batch = pipeline_test_batch(100u64, 4u64, 2u64)
+    let payload: u64 = batch.payload_bytes()
+    let expected: u64 = PIPELINE_BATCH_HEADER_BYTES
+        + 4u64 * PIPELINE_EVENT_PAYLOAD_BYTES
+        + 2u64 * PIPELINE_TRIGGER_PAYLOAD_BYTES
+    assert payload == expected
+    assert payload > PIPELINE_BATCH_HEADER_BYTES
+    let entry_bytes: u64 = payload + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES
+    let queue = PipelineRecordingQueue.with_limits(pipeline_test_limits(entry_bytes, 128u64))
+    let .Ok(()) = queue.push_batch(move batch) else { assert false; return }
+    let snap = queue.snapshot()
+    assert snap.items == 1u64
+    assert snap.payload_bytes == entry_bytes
+    assert snap.pending_bytes == entry_bytes
+    assert snap.high_water_payload_bytes == entry_bytes
+    let .Ok(()) = queue.verify_invariants() else { assert false; return }
+    let overflow_batch = pipeline_test_batch(200u64, 8u64, 0u64)
+    let .Err(error) = queue.push_batch(move overflow_batch) else { assert false; return }
+    assert error == PipelineQueueError.PendingBytesExceeded { limit: entry_bytes }
+    let snap_after = queue.snapshot()
+    assert snap_after.overflow_aborts == 1u64
+    assert snap_after.admission_failure is .Some(_)
+    let .Ok(()) = queue.verify_invariants() else { assert false; return }
+    let .Some(entry) = queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Batch(popped_batch) = entry else { assert false; return }
+    assert popped_batch.events.len() == 4u64
+    assert popped_batch.triggers.len() == 2u64
+    queue.complete_batch_operation(popped_batch.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let .Some(abort_entry) = queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Abort { message: _ } = abort_entry else { assert false; return }
+    queue.complete_control_operation()
+    let .Ok(()) = queue.verify_invariants() else { assert false; return }
+    assert queue.pending_bytes() == 0u64
+    assert queue.is_empty()
+}
+
+test "raw piezo spool budget stays independent from recording payload" {
+    let payload_batch = pipeline_test_batch(100u64, 4u64, 0u64)
+    let entry_bytes: u64 = payload_batch.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES
+    let raw_batch = pipeline_test_piezo_batch(2u64)
+    let raw_entry_bytes: u64 = raw_batch.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES
+    let queue = PipelineRecordingQueue.with_limits(pipeline_test_limits(entry_bytes, raw_entry_bytes))
+    let .Ok(()) = queue.push_batch(move payload_batch) else { assert false; return }
+    let overflow_batch = pipeline_test_batch(200u64, 8u64, 0u64)
+    let .Err(_) = queue.push_batch(move overflow_batch) else { assert false; return }
+    let epoch = PipelineRecordEpoch.new(7u64)
+    let .Ok(()) = queue.push_raw_piezo(epoch, move raw_batch) else { assert false; return }
+    let snap = queue.snapshot()
+    assert snap.payload_bytes == entry_bytes
+    assert snap.raw_piezo_bytes == raw_entry_bytes
+    assert snap.pending_bytes == entry_bytes + raw_entry_bytes
+    assert snap.raw_fatal_failure is .None
+    let large_raw = pipeline_test_piezo_batch(5u64)
+    let .Err(raw_error) = queue.push_raw_piezo(epoch, move large_raw) else { assert false; return }
+    assert raw_error == PipelineQueueError.RawPiezoBytesExceeded { limit: raw_entry_bytes }
+    let .Ok(()) = queue.verify_invariants() else { assert false; return }
+    let fatal = PipelineQueueError.RawPiezoBytesExceeded { limit: raw_entry_bytes }
+    queue.request_raw_fatal_failure(fatal)
+    let taken = queue.take_raw_fatal_failure()
+    let .Some(taken_value) = taken else { assert false; return }
+    assert taken_value == fatal
+    assert queue.take_raw_fatal_failure() is .None
+    let .Some(first) = queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Batch(first_batch) = first else { assert false; return }
+    queue.complete_batch_operation(first_batch.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let .Some(second) = queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Abort { message: _ } = second else { assert false; return }
+    queue.complete_control_operation()
+    let .Some(third) = queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.RawPiezo { epoch: raw_epoch, batch: raw_popped } = third else { assert false; return }
+    assert raw_epoch == epoch
+    assert raw_popped.samples.len() == 2u64
+    queue.complete_raw_piezo_operation(raw_popped.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let .Ok(()) = queue.verify_invariants() else { assert false; return }
+    assert queue.pending_bytes() == 0u64
+    assert queue.is_empty()
+}
+
+test "queue control backpressure uses failure reserve and typed errors" {
+    let queue = PipelineRecordingQueue.with_limits(PipelineQueueLimits {
+        payload_bytes: 256u64
+        raw_piezo_bytes: 128u64
+        start_configuration_bytes: 64u64
+        control_limit: 2u64
+        failure_reserve: 1u64
+        max_items: 16u64
+    })
+    let .Ok(()) = queue.push_stop() else { assert false; return }
+    let .Ok(()) = queue.push_stop() else { assert false; return }
+    let .Err(full_error) = queue.push_stop() else { assert false; return }
+    assert full_error == PipelineQueueError.ControlCapacityFull
+    let latched = PipelineQueueError.PendingBytesExceeded { limit: 16u64 }
+    let (first_error, first_published) = queue.latch_failure(latched)
+    assert first_error == latched
+    assert first_published
+    let (repeated_error, repeated_published) = queue.latch_failure(PipelineQueueError.Closed)
+    assert repeated_error == latched
+    assert !repeated_published
+    let .Ok(()) = queue.push_stop() else { assert false; return }
+    let .Err(reserve_error) = queue.push_stop() else { assert false; return }
+    assert reserve_error == PipelineQueueError.ControlCapacityFull
+    let .Err(start_error) = queue.push_start("trial.mcap", 0u64) else { assert false; return }
+    assert start_error == PipelineQueueError.StartRejectedAfterFailure
+    assert queue.take_unreported_failure() is .None
+    assert queue.snapshot().admission_failure is .Some(_)
+    let pending_queue = PipelineRecordingQueue.with_limits(pipeline_test_limits(16u64, 16u64))
+    let huge_batch = pipeline_test_batch(100u64, 4u64, 0u64)
+    let .Err(pending_error) = pending_queue.push_batch(move huge_batch) else { assert false; return }
+    assert pending_error == PipelineQueueError.PendingBytesExceeded { limit: 16u64 }
+    let unreported_result = pending_queue.take_unreported_failure()
+    let .Some(unreported) = unreported_result else { assert false; return }
+    assert unreported == pending_error
+    assert pending_queue.take_unreported_failure() is .None
+    let start_batch = pipeline_test_batch(100u64, 1u64, 0u64)
+    let .Err(latched_push) = queue.push_batch(move start_batch) else { assert false; return }
+    assert latched_push == latched
+    queue.close()
+    let after_close = pipeline_test_batch(200u64, 1u64, 0u64)
+    let .Err(closed_error) = queue.push_batch(move after_close) else { assert false; return }
+    assert closed_error == PipelineQueueError.Closed
+    let .Ok(()) = queue.verify_invariants() else { assert false; return }
+}
+
+test "preview replace-latest applies explicit sampling limit and keeps latest frame" {
+    let limits = PipelinePreviewLimits {
+        byte_limit: 256u64
+        sampling_limit: 2u64
+    }
+    let preview = PipelinePreviewQueue.new(limits)
+    let batch_a = pipeline_test_batch(100u64, 5u64, 0u64)
+    let outcome_a = preview.publish(batch_a)
+    assert outcome_a is .Published
+    let batch_b = pipeline_test_batch(200u64, 3u64, 0u64)
+    let outcome_b = preview.publish(batch_b)
+    assert outcome_b is .Replaced
+    let snap = preview.snapshot()
+    assert snap.sequence == 2u64
+    assert snap.pending_events == 2u64
+    assert snap.publications == 2u64
+    assert snap.replacements == 1u64
+    assert snap.sampled_events == 4u64
+    assert snap.omitted_events == 4u64
+    assert snap.pending_bytes <= limits.byte_limit
+    let frame = preview.take()
+    let .Some(latest) = frame else { assert false; return }
+    assert latest.sequence == 2u64
+    assert latest.sensor_clock_us == 200u64
+    assert latest.total_events == 3u64
+    assert latest.sampled_events == 2u64
+    assert latest.events.len() == 2u64
+    let .Some(first_event) = latest.events.get_cloned(0u64) else { assert false; return }
+    let .Some(second_event) = latest.events.get_cloned(1u64) else { assert false; return }
+    assert first_event.t_us == 200u64
+    assert second_event.t_us == 201u64
+    assert preview.take() is .None
+    assert preview.snapshot().takes == 1u64
+    assert preview.snapshot().pending_bytes == 0u64
+    let reject_limits = PipelinePreviewLimits {
+        byte_limit: PIPELINE_PREVIEW_HEADER_BYTES
+        sampling_limit: 1u64
+    }
+    let rejecting = PipelinePreviewQueue.new(reject_limits)
+    let batch_c = pipeline_test_batch(300u64, 4u64, 0u64)
+    let outcome_c = rejecting.publish(batch_c)
+    let .Rejected { bytes: rejected_bytes, limit: rejected_limit } = outcome_c else {
+        assert false
+        return
+    }
+    assert rejected_bytes == PIPELINE_PREVIEW_HEADER_BYTES + PIPELINE_EVENT_PAYLOAD_BYTES
+    assert rejected_limit == PIPELINE_PREVIEW_HEADER_BYTES
+    assert rejecting.snapshot().rejected == 1u64
+    assert rejecting.snapshot().pending_events == 0u64
+    assert rejecting.take() is .None
+    let state_limits = PipelinePreviewLimits.default_limits()
+    let stated = PipelinePreviewQueue.new(state_limits)
+    assert stated.pause()
+    let paused_batch = pipeline_test_batch(400u64, 2u64, 0u64)
+    assert stated.publish(paused_batch) is .SkippedPaused
+    assert stated.snapshot().skipped_paused == 1u64
+    assert stated.resume()
+    let resumed_batch = pipeline_test_batch(500u64, 2u64, 0u64)
+    assert stated.publish(resumed_batch) is .Published
+    stated.fail()
+    let failed_batch = pipeline_test_batch(600u64, 2u64, 0u64)
+    assert stated.publish(failed_batch) is .SkippedFailed
+    assert stated.snapshot().skipped_failed == 1u64
+    assert stated.recover()
+    assert stated.snapshot().state is .Open
+}
+
+test "failed visualization consumer never drops recording events or blocks" {
+    let config = PipelineRouterConfig {
+        queue: pipeline_test_limits(4096u64, 512u64)
+        preview: PipelinePreviewLimits {
+            byte_limit: 1024u64
+            sampling_limit: 4u64
+        }
+        visualization: PipelinePreviewLimits {
+            byte_limit: 1024u64
+            sampling_limit: 1u64
+        }
+    }
+    let router = PipelineRouter.new(config)
+    let generation: u64 = match pipeline_test_activate_recording(mut router, 42u64) {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert generation == 1u64
+    let .Some(start_entry) = router.queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Start { path: _, configuration_bytes: _ } = start_entry else {
+        assert false
+        return
+    }
+    router.queue.complete_start_operation(true)
+    let failure = router.fail_visualization("rerun failed")
+    assert failure.category is .Visualization
+    assert router.channel_state(.Rerun) is .Failed
+    assert router.channel_state(.RawEvidence) is .Healthy
+    assert router.channel_state(.DerivedMcap) is .Healthy
+    let gate = PipelineGate.open()
+    let batch_one = pipeline_test_batch(100u64, 3u64, 1u64)
+    let routing_one = router.route_batch(move batch_one, .Live, gate, 1000u64)
+    let .Accepted { recording: route_one, preview: preview_one, visualization: visualization_one, diagnostics_requested: _ } = routing_one else {
+        assert false
+        return
+    }
+    assert visualization_one is .SkippedFailed
+    assert preview_one is .Published
+    let .Queued { epoch: epoch_one, events: events_one, triggers: triggers_one } = route_one else {
+        assert false
+        return
+    }
+    assert epoch_one == PipelineRecordEpoch.new(42u64)
+    assert events_one == 3u64
+    assert triggers_one == 1u64
+    assert router.channel_state(.DerivedMcap) is .Healthy
+    assert router.channel_state(.RawEvidence) is .Healthy
+    assert router.recording.phase() is .Recording
+    let batch_two = pipeline_test_batch(200u64, 4u64, 2u64)
+    let routing_two = router.route_batch(move batch_two, .Live, gate, 2000u64)
+    let .Accepted { recording: route_two, preview: preview_two, visualization: visualization_two, diagnostics_requested: _ } = routing_two else {
+        assert false
+        return
+    }
+    assert visualization_two is .SkippedFailed
+    assert preview_two is .Replaced
+    let .Queued { epoch: epoch_two, events: events_two, triggers: triggers_two } = route_two else {
+        assert false
+        return
+    }
+    assert epoch_two == PipelineRecordEpoch.new(42u64)
+    assert events_two == 4u64
+    assert triggers_two == 2u64
+    let snap = router.snapshot()
+    assert snap.queue.items == 2u64
+    assert snap.queue.total_payload_items == 2u64
+    assert snap.stats.events_routed == 7u64
+    assert snap.stats.triggers_routed == 3u64
+    assert snap.stats.visualization_skipped == 2u64
+    assert snap.visualization.pending_events == 0u64
+    assert snap.preview.pending_events == 4u64
+    let .Some(first_entry) = router.queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Batch(first_batch) = first_entry else { assert false; return }
+    assert first_batch.events.len() == 3u64
+    assert first_batch.triggers.len() == 1u64
+    router.queue.complete_batch_operation(first_batch.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let .Some(second_entry) = router.queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Batch(second_batch) = second_entry else { assert false; return }
+    assert second_batch.events.len() == 4u64
+    assert second_batch.triggers.len() == 2u64
+    router.queue.complete_batch_operation(second_batch.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let .Ok(()) = router.queue.verify_invariants() else { assert false; return }
+    assert router.queue.pending_bytes() == 0u64
+    assert router.recording.phase() is .Recording
+}
+
+test "router preserves events triggers piezo and lvdt channels" {
+    let config = PipelineRouterConfig {
+        queue: pipeline_test_limits(8192u64, 1024u64)
+        preview: PipelinePreviewLimits {
+            byte_limit: 2048u64
+            sampling_limit: 8u64
+        }
+        visualization: PipelinePreviewLimits {
+            byte_limit: 2048u64
+            sampling_limit: 8u64
+        }
+    }
+    let router = PipelineRouter.new(config)
+    let .Ok(_) = pipeline_test_activate_recording(mut router, 7u64) else { assert false; return }
+    let .Some(start_entry) = router.queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Start { path: _, configuration_bytes: _ } = start_entry else {
+        assert false
+        return
+    }
+    router.queue.complete_start_operation(true)
+    let gate = PipelineGate.open()
+    let batch = pipeline_test_batch(100u64, 2u64, 1u64)
+    let routing = router.route_batch(move batch, .Live, gate, 1000u64)
+    let .Accepted { recording: batch_route, preview: _, visualization: _, diagnostics_requested: _ } = routing else {
+        assert false
+        return
+    }
+    let .Queued { epoch: batch_epoch, events, triggers } = batch_route else {
+        assert false
+        return
+    }
+    assert batch_epoch == PipelineRecordEpoch.new(7u64)
+    assert events == 2u64
+    assert triggers == 1u64
+    let piezo = pipeline_test_piezo_batch(2u64)
+    let piezo_route = router.route_piezo(move piezo, gate, 1100u64)
+    let .RawQueued { epoch: piezo_epoch, samples: piezo_samples } = piezo_route else {
+        assert false
+        return
+    }
+    assert piezo_epoch == PipelineRecordEpoch.new(7u64)
+    assert piezo_samples == 2u64
+    let derived_piezo = pipeline_test_piezo_batch(1u64)
+    let derived_route = router.route_derived_piezo(move derived_piezo, gate, 1200u64)
+    assert derived_route is .DerivedQueued { samples: 1u64 }
+    let lvdt = pipeline_test_lvdt_batch(PipelineLvdtChannel.Two, 3u64)
+    let lvdt_route = router.route_lvdt(move lvdt, gate, 1300u64)
+    let .Queued { epoch: lvdt_epoch, channel: lvdt_channel, samples: lvdt_samples } = lvdt_route else {
+        assert false
+        return
+    }
+    assert lvdt_epoch == PipelineRecordEpoch.new(7u64)
+    assert lvdt_channel is .Two
+    assert lvdt_samples == 3u64
+    let .Some(first_entry) = router.queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Batch(first_batch) = first_entry else { assert false; return }
+    assert first_batch.events.len() == 2u64
+    assert first_batch.triggers.len() == 1u64
+    router.queue.complete_batch_operation(first_batch.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let .Some(second_entry) = router.queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.RawPiezo { epoch: raw_epoch, batch: raw_piezo } = second_entry else {
+        assert false
+        return
+    }
+    assert raw_epoch == PipelineRecordEpoch.new(7u64)
+    assert raw_piezo.samples.len() == 2u64
+    router.queue.complete_raw_piezo_operation(raw_piezo.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let .Some(third_entry) = router.queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Piezo(derived) = third_entry else { assert false; return }
+    assert derived.samples.len() == 1u64
+    router.queue.complete_batch_operation(derived.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let .Some(fourth_entry) = router.queue.pop() else { assert false; return }
+    let PipelineRecordingEntry.Lvdt(lvdt_popped) = fourth_entry else { assert false; return }
+    assert lvdt_popped.channel is .Two
+    assert lvdt_popped.samples.len() == 3u64
+    router.queue.complete_batch_operation(lvdt_popped.payload_bytes() + PIPELINE_QUEUE_ENTRY_HANDOFF_BYTES)
+    let .Ok(()) = router.queue.verify_invariants() else { assert false; return }
+    let stats = router.stats()
+    assert stats.events_routed == 2u64
+    assert stats.triggers_routed == 1u64
+    assert stats.piezo_samples_routed == 3u64
+    assert stats.lvdt_samples_routed == 3u64
+    assert stats.raw_piezo_queued == 2u64
+    assert stats.lvdt_queued == 3u64
+    let stale_batch = pipeline_test_batch(300u64, 2u64, 0u64)
+    let stale = router.route_batch(move stale_batch, .RawEpoch(PipelineRecordEpoch.new(99u64)), gate, 3000u64)
+    let .Accepted { recording: stale_route, preview: _, visualization: _, diagnostics_requested: _ } = stale else {
+        assert false
+        return
+    }
+    assert stale_route is .Skipped
+    assert router.queue.is_empty()
+    let unrecorded_batch = pipeline_test_batch(400u64, 2u64, 0u64)
+    let unrecorded = router.route_batch(move unrecorded_batch, .Unrecorded, gate, 4000u64)
+    let .Accepted { recording: unrecorded_route, preview: _, visualization: _, diagnostics_requested: _ } = unrecorded else {
+        assert false
+        return
+    }
+    assert unrecorded_route is .Skipped
+}
+
+test "recording lifecycle rejects illegal and stale transitions transactionally" {
+    let model = PipelineRecordingModel.new()
+    assert model.phase() is .Idle
+    assert pipeline_recording_transition_legal(.Idle, .Starting)
+    assert pipeline_recording_transition_legal(.Recording, .Flushing)
+    assert pipeline_recording_transition_legal(.Failed, .Starting)
+    assert !pipeline_recording_transition_legal(.Idle, .Completed)
+    assert !pipeline_recording_transition_legal(.Completed, .Recording)
+    let invalid_start = model.confirm_start(PipelineRecordingStartTicket { generation: 1u64 }, PipelineRecordEpoch.new(1u64))
+    let .Err(illegal_first) = invalid_start else { assert false; return }
+    assert illegal_first == PipelineRecordingError.IllegalTransition {
+        from: PipelineRecordingPhase.Idle
+        to: PipelineRecordingPhase.Recording
+    }
+    let .Ok(ticket_one) = model.request_start() else { assert false; return }
+    assert ticket_one.generation == 1u64
+    assert model.phase() is .Starting
+    let .Err(illegal_second) = model.request_start() else { assert false; return }
+    assert illegal_second == PipelineRecordingError.IllegalTransition {
+        from: PipelineRecordingPhase.Starting
+        to: PipelineRecordingPhase.Starting
+    }
+    let .Err(stale_confirm) = model.confirm_start(
+        PipelineRecordingStartTicket { generation: 2u64 },
+        PipelineRecordEpoch.new(9u64),
+    ) else {
+        assert false
+        return
+    }
+    assert stale_confirm == PipelineRecordingError.StaleGeneration { expected: 1u64, actual: 2u64 }
+    assert model.phase() is .Starting
+    let .Ok(()) = model.confirm_start(ticket_one, PipelineRecordEpoch.new(9u64)) else { assert false; return }
+    let recording = model.lifecycle()
+    assert recording is .Recording { generation: 1u64, epoch: PipelineRecordEpoch { sequence: 9u64 } }
+    let .Err(stale_stop) = model.request_stop(2u64) else { assert false; return }
+    assert stale_stop == PipelineRecordingError.StaleGeneration { expected: 1u64, actual: 2u64 }
+    assert model.phase() is .Recording
+    let .Ok(stop_ticket) = model.request_stop(1u64) else { assert false; return }
+    assert model.phase() is .Flushing
+    let .Err(stale_finish) = model.confirm_stop(
+        PipelineRecordingStopTicket { generation: 2u64 },
+        PipelineRecordingOutcome.Completed,
+    ) else {
+        assert false
+        return
+    }
+    assert stale_finish == PipelineRecordingError.StaleGeneration { expected: 1u64, actual: 2u64 }
+    assert model.phase() is .Flushing
+    let .Ok(()) = model.confirm_stop(stop_ticket, PipelineRecordingOutcome.Completed) else { assert false; return }
+    assert model.phase() is .Completed
+    assert model.lifecycle().finalized()
+    let late_confirm = model.confirm_start(ticket_one, PipelineRecordEpoch.new(10u64))
+    let .Err(late_error) = late_confirm else { assert false; return }
+    assert late_error == PipelineRecordingError.IllegalTransition {
+        from: PipelineRecordingPhase.Completed
+        to: PipelineRecordingPhase.Recording
+    }
+    let .Ok(ticket_two) = model.request_start() else { assert false; return }
+    assert ticket_two.generation == 2u64
+    assert model.phase() is .Starting
+    let stale_after_restart = model.confirm_start(ticket_one, PipelineRecordEpoch.new(10u64))
+    let .Err(stale_after_error) = stale_after_restart else { assert false; return }
+    assert stale_after_error == PipelineRecordingError.StaleGeneration { expected: 2u64, actual: 1u64 }
+    assert model.phase() is .Starting
+    let .Ok(()) = model.fail_start(ticket_two, PipelineRecordingOutcome.FailedIncomplete) else { assert false; return }
+    assert model.phase() is .Failed
+    let failed_confirm = model.confirm_start(ticket_two, PipelineRecordEpoch.new(10u64))
+    let .Err(failed_confirm_error) = failed_confirm else { assert false; return }
+    assert failed_confirm_error == PipelineRecordingError.IllegalTransition {
+        from: PipelineRecordingPhase.Failed
+        to: PipelineRecordingPhase.Recording
+    }
+    let .Ok(ticket_three) = model.request_start() else { assert false; return }
+    assert ticket_three.generation == 3u64
+    let .Ok(()) = model.confirm_start(ticket_three, PipelineRecordEpoch.new(10u64)) else { assert false; return }
+    let .Ok(_) = model.fail_active(3u64, PipelineRecordingOutcome.OperatorAbort) else { assert false; return }
+    assert model.phase() is .Failed
+    let last_failure = model.last_failure()
+    let .Some(failure_outcome) = last_failure else { assert false; return }
+    assert failure_outcome is .OperatorAbort
+    let .Ok(()) = model.return_to_idle() else { assert false; return }
+    assert model.phase() is .Idle
+    let illegal_stop = model.request_stop(9u64)
+    let .Err(illegal_stop_error) = illegal_stop else { assert false; return }
+    assert illegal_stop_error == PipelineRecordingError.IllegalTransition {
+        from: PipelineRecordingPhase.Idle
+        to: PipelineRecordingPhase.Flushing
+    }
+    let illegal_finish = model.confirm_stop(
+        PipelineRecordingStopTicket { generation: 9u64 },
+        PipelineRecordingOutcome.Completed,
+    )
+    let .Err(illegal_finish_error) = illegal_finish else { assert false; return }
+    assert illegal_finish_error == PipelineRecordingError.IllegalTransition {
+        from: PipelineRecordingPhase.Idle
+        to: PipelineRecordingPhase.Completed
+    }
+}
+
+test "cancellation and deadline gates reject transactionally without sleeps" {
+    let config = PipelineRouterConfig {
+        queue: pipeline_test_limits(4096u64, 512u64)
+        preview: PipelinePreviewLimits {
+            byte_limit: 1024u64
+            sampling_limit: 8u64
+        }
+        visualization: PipelinePreviewLimits {
+            byte_limit: 1024u64
+            sampling_limit: 8u64
+        }
+    }
+    let router = PipelineRouter.new(config)
+    let cancelled_gate = PipelineGate.cancelled()
+    let batch_one = pipeline_test_batch(100u64, 3u64, 1u64)
+    let cancelled = router.route_batch(move batch_one, .Live, cancelled_gate, 100u64)
+    assert cancelled is .Cancelled
+    let snap_one = router.snapshot()
+    assert snap_one.queue.items == 0u64
+    assert snap_one.stats.batches_cancelled == 1u64
+    assert snap_one.stats.batches_accepted == 0u64
+    assert snap_one.counters.total_events == 0u64
+    let deadline_gate = PipelineGate.with_deadline(PipelineDeadline.new(1000u64))
+    let batch_two = pipeline_test_batch(200u64, 3u64, 1u64)
+    let expired = router.route_batch(move batch_two, .Live, deadline_gate, 1000u64)
+    assert expired is .DeadlineExceeded
+    let snap_two = router.snapshot()
+    assert snap_two.queue.items == 0u64
+    assert snap_two.stats.batches_deadline_exceeded == 1u64
+    assert snap_two.counters.total_events == 0u64
+    let priority_gate = deadline_gate.cancel()
+    let batch_three = pipeline_test_batch(250u64, 2u64, 0u64)
+    let cancelled_first = router.route_batch(move batch_three, .Live, priority_gate, 2000u64)
+    assert cancelled_first is .Cancelled
+    assert router.snapshot().stats.batches_cancelled == 2u64
+    let batch_four = pipeline_test_batch(300u64, 2u64, 0u64)
+    let before_deadline = router.route_batch(move batch_four, .Live, deadline_gate, 999u64)
+    let .Accepted { recording: recording_four, preview: _, visualization: _, diagnostics_requested: _ } = before_deadline else {
+        assert false
+        return
+    }
+    assert recording_four is .Skipped
+    let snap_three = router.snapshot()
+    assert snap_three.stats.batches_accepted == 1u64
+    assert snap_three.counters.total_events == 2u64
+    let batch_five = pipeline_test_batch(200u64, 1u64, 0u64)
+    let regression = router.route_batch(move batch_five, .Live, PipelineGate.open(), 1000u64)
+    let .RejectedClockRegression { previous_us, current_us } = regression else {
+        assert false
+        return
+    }
+    assert previous_us == 300u64
+    assert current_us == 200u64
+    assert router.snapshot().stats.batches_rejected == 1u64
+    assert router.snapshot().counters.total_events == 2u64
+}
+
+test "diagnostics coalescer bounds requests with injected clock" {
+    let coalescer = PipelineDiagnosticsCoalescer.new()
+    coalescer.request(0u64, .Coalesced)
+    let first_ticket = coalescer.take(0u64)
+    let .Some(ticket_one) = first_ticket else { assert false; return }
+    assert !ticket_one.forced
+    coalescer.complete(0u64, ticket_one)
+    assert coalescer.next_deadline(0u64) is .None
+    coalescer.request(20_000u64, .Coalesced)
+    assert coalescer.take(20_000u64) is .None
+    let scheduled = coalescer.scheduled()
+    let .Some(entry) = scheduled else { assert false; return }
+    assert entry.due_at_us == PIPELINE_DIAGNOSTICS_INTERVAL_US
+    assert !entry.forced
+    let next_due = coalescer.next_deadline(20_000u64)
+    let .Some(next_due_us) = next_due else { assert false; return }
+    assert next_due_us == PIPELINE_DIAGNOSTICS_INTERVAL_US
+    coalescer.request(20_000u64, .Coalesced)
+    coalescer.request(20_000u64, .Forced)
+    let forced_ticket = coalescer.take(20_000u64)
+    let .Some(ticket_two) = forced_ticket else { assert false; return }
+    assert ticket_two.forced
+    coalescer.complete(20_000u64, ticket_two)
+    let counters = coalescer.counters()
+    assert counters.requested == 4u64
+    assert counters.published == 2u64
+    assert counters.coalesced == 2u64
+    assert counters.forced == 1u64
+    let rate = PipelineDiagnosticsCoalescer.new()
+    let clock_us: u64 = 0u64
+    let publications: u64 = 0u64
+    let tick: u64 = 0u64
+    while tick < 600u64 {
+        rate.request(clock_us, .Coalesced)
+        let due = rate.take(clock_us)
+        let .Some(rate_ticket) = due else {
+            tick = tick + 1u64
+            clock_us = clock_us + 1000u64
+            continue
+        }
+        rate.complete(clock_us, rate_ticket)
+        publications = publications + 1u64
+        tick = tick + 1u64
+        clock_us = clock_us + 1000u64
+    }
+    assert publications >= 3u64 && publications <= 6u64
+    let rate_counters = rate.counters()
+    assert rate_counters.requested == 600u64
+    assert rate_counters.published == publications
+    assert rate_counters.coalesced > 500u64
+}

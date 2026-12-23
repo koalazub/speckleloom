@@ -92,9 +92,9 @@ The application directly controls physical laboratory robotics hardware via SCPI
    - Render a distinct, always-enabled **`Disarm Shaker (OUTPut OFF)`** button in the top bar (and keep a persistent safety badge + Disarm control mounted even in **Focus View**).
    - Bind a dedicated keyboard shortcut, menu item, palette command, and voice phrase (`"disarm shaker"` / `"output off"`).
    - Never render `ConfirmedOn` in green (`success_color`); use a high-contrast energized-hazard color + icon + text (`"SHAKER LIVE · OUTPut ON"`).
-4. **Hardware Safety Envelope & Load-Impedance Verification:**
-   - Add configurable shaker/amplifier safe envelope bounds (amplitude Vpp, DC offset V, frequency Hz) far tighter than raw 33521A electrical limits (`10 Vpp`, `±5 V`, `30 MHz`).
-   - Explicitly command and read back `OUTPut:LOAD 50` (preventing 2× voltage overdrive if front panel is on High-Z `INF`) and hardware `VOLTage:LIMit:LOW`, `VOLTage:LIMit:HIGH`, `VOLTage:LIMit:STATe ON` before every `OUTPut ON`.
+4. **Hardware Safety Envelope & Load-Impedance Verification (No Invented Bounds):**
+   - Never fabricate or hard-code unverified physical shaker force/voltage limits; derive device bounds from hardware capability/provenance readback and operator-configured limits, keeping unverified/unqueried bounds explicitly `Unknown` (fail-closed if required for arming).
+   - Explicitly command and read back `OUTPut:LOAD` matching the documented hardware impedance (preventing 2× voltage overdrive if front panel is on High-Z `INF`) and program/read back hardware `VOLTage:LIMit:LOW`, `VOLTage:LIMit:HIGH`, `VOLTage:LIMit:STATe ON` before every `OUTPut ON`.
 5. **Continuous LVDT Soft-Limit Interlock, Unsuppressed USB Alerts & Display Recovery:**
    - Poll LVDT continuously during active recording / `ConfirmedOn` regardless of which centre view tab is open; on `LimitProximity::Exceeded`, fire an urgent alert and disarm Wavegen.
    - Stop suppressing `AlertTone::Warning` for `NotificationKind::BenchInstruments` when Wavegen is armed or output state transitions to Unknown.
@@ -184,7 +184,29 @@ Every visual finding below was directly observed in the rendered PNG/JPEG files 
 
 ---
 
-## 7. Verification Status
+## 7. Offline vs. On-Premises Verification Split & Default Recordings Corpus
+
+The physical test shaker and lab bench rig cannot be attached until the operator returns to the premises (aligned with the post-2026-01-05 hardware gate). Verification therefore splits cleanly into two phases:
+
+### Phase A — Executable Now (Away from Premises, Once Compilation Resumes)
+1. **Pure-Blood software & headless UI verification** (no physical hardware needed):
+   - Transactional `WavegenOutputState` transitions, disarm command emission on stop/failure/quit/`SessionEnd`/source-switch/toggle-off, always-visible `Disarm Shaker` & Focus View safety badge, hardware-capability-derived envelope handling (unknown stays `Unknown`, never fabricated), LVDT soft-limit interlock transitions, quit-intercepting event loop, quiescent idle sleep, WCAG 2.2 contrast/focus/VoiceOver semantics, and `Stacked`/responsive layout non-clipping assertions.
+2. **Real-recording Replay, Plot & Provenance validation (strictly read-only)** against the 6 paired `.mcap` + `.evt3` recordings present in the default directory `~/Movies/Prophesee Capture/` (~1.7 GiB total):
+   - **Fast replay / transport / scrubber / filter / timeline iteration:** `capture-1797155696-590913000-51927-9.mcap` (11 MiB) + `.evt3` (15 MiB) and `capture-1797152448-241235000-57803-6.mcap` (48 MiB) + `.evt3` (65 MiB).
+   - **Piezo Contact & Split view plots (axes, units, legends, onset markers):** `piezo_pressure.mcap` (203 MiB) + `.evt3` (237 MiB) and `piezo_shear.mcap` (220 MiB) + `.evt3` (314 MiB).
+   - **Provenance inspector & `.evt3` read-only recovery verification:** `pressure_calibrated_with_cap.mcap` (60 MiB) + `.evt3` (75 MiB) and `shear_clibrated_with_lens_cap.mcap` (188 MiB) + `.evt3` (228 MiB).
+   - *Invariant:* Replay and provenance inspection MUST keep all recordings in `~/Movies/Prophesee Capture/` strictly immutable (no in-place writes, no capture files created).
+
+### Phase B — Premises-Gated Physical Hardware Acceptance (Back at Premises / Post-2026-01-05)
+- Live Keysight `33521A` + power amplifier + test shaker disarm readback (`OUTPut OFF`, `OUTPut:SYNC OFF`) across stop, abort, `Cmd+Q`, window close, `SessionEnd`, and USB disconnect.
+- Live `OUTPut:LOAD` and `VOLTage:LIMit` hardware capability query/readback verification.
+- Live Keysight `DSO-X 2024A` LVDT continuous soft-limit interlock and needle full-stroke calibration.
+- Live instrument front-panel darkening and manual/crash-recovery restore.
+- Live EVK4 camera visual/performance acceptance and unified 4-device USB hotplug storm test.
+
+---
+
+## 8. Verification Status
 
 | Check / Evidence | Method | Observed Result |
 | --- | --- | --- |
@@ -201,7 +223,7 @@ Every visual finding below was directly observed in the rendered PNG/JPEG files 
 
 ---
 
-## 8. Ordered Action Plan & Beads Cross-Reference
+## 9. Ordered Action Plan & Beads Cross-Reference
 
 Execute remediation in this exact dependency order once compilation resumes:
 
@@ -214,6 +236,6 @@ Execute remediation in this exact dependency order once compilation resumes:
 
 ---
 
-## 9. Verdict
+## 10. Verdict
 
 **`Block`** — Multiple P0 physical-safety (`pcap-9vy.1`), quit-interception/quiescence (`pcap-9vy.2`), WCAG 2.2 accessibility/contrast/focus (`pcap-9vy.3`), and Blood responsive layout-collapse (`pcap-9vy.4`) blockers remain unresolved. Do not run live shaker trials on unpatched code or cut over `pcap-w8j.12` until `pcap-9vy.1`–`pcap-9vy.5` are implemented and independently verified.
