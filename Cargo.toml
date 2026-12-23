@@ -23,6 +23,7 @@ members = [
     "crates/native-recording",
     "crates/native-raw-evt3",
     "crates/native-replay",
+    "crates/blood-backend",
     "crates/prophesee-events",
     "crates/event-filters",
     "crates/neuromorphic-drivers",
@@ -43,6 +44,7 @@ let_underscore_must_use = "deny"
 [workspace.dependencies]
 anyhow = "=1.0.104"
 app-service-core = { path = "crates/app-service-core" }
+blood-backend = { path = "crates/blood-backend" }
 bytemuck = { version = "=1.25.2", features = ["min_const_generics"] }
 capture-protocol = { path = "crates/capture-protocol" }
 event-filters = { path = "crates/event-filters" }

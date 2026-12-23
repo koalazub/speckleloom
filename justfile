@@ -103,13 +103,16 @@ rune-pin-check:
 blood-pin-check:
     nu --no-config-file tools/blood-pin-check.nu
 
-blood-check: blood-pin-check
+blood-backend-build:
+    cargo build -p blood-backend --release --locked
+
+blood-check: blood-pin-check blood-backend-build
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- check
 
-blood-test: blood-pin-check
+blood-test: blood-pin-check blood-backend-build
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- test
 
-blood-build: blood-pin-check
+blood-build: blood-pin-check blood-backend-build
     cd blood; nix run 'path:{{justfile_directory()}}#blood' -- build prophesee_capture.main -o ../target/blood-prophesee-capture
 
 rune-headless:
