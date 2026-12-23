@@ -1,0 +1,602 @@
+namespace prophesee_capture.app_loop
+
+pub const IDLE_WAIT_MS: u64 = 86_400_000u64
+pub const SHUTDOWN_TOTAL_BUDGET_MS: u64 = 8_000u64
+pub const SHUTDOWN_FLUSH_TIMEOUT_MS: u64 = 3_000u64
+pub const SHUTDOWN_DISARM_TIMEOUT_MS: u64 = 2_000u64
+pub const SHUTDOWN_DISPLAY_TIMEOUT_MS: u64 = 1_500u64
+pub const SHUTDOWN_REAP_TIMEOUT_MS: u64 = 1_500u64
+pub const SHUTDOWN_MIN_RETRY_MS: u64 = 1u64
+
+@derive(Copy, Eq, Show)
+pub enum ShutdownTrigger {
+    AppQuit
+    WindowClose
+}
+
+pub fn ShutdownTrigger.label(trigger: ShutdownTrigger) -> str {
+    match trigger {
+        ShutdownTrigger.AppQuit => "Quit"
+        ShutdownTrigger.WindowClose => "Close Window"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShutdownStage {
+    FlushRecording
+    DisarmWavegen
+    RestoreDisplays
+    ReapWorkers
+}
+
+pub fn ShutdownStage.sequence() -> [ShutdownStage; 4] {
+    [
+        ShutdownStage.FlushRecording,
+        ShutdownStage.DisarmWavegen,
+        ShutdownStage.RestoreDisplays,
+        ShutdownStage.ReapWorkers,
+    ]
+}
+
+pub fn ShutdownStage.label(stage: ShutdownStage) -> str {
+    match stage {
+        ShutdownStage.FlushRecording => "Finalize MCAP recording"
+        ShutdownStage.DisarmWavegen => "Disarm Wavegen output"
+        ShutdownStage.RestoreDisplays => "Restore bench displays"
+        ShutdownStage.ReapWorkers => "Reap worker processes"
+    }
+}
+
+pub fn ShutdownStage.timeout_ms(stage: ShutdownStage) -> u64 {
+    match stage {
+        ShutdownStage.FlushRecording => SHUTDOWN_FLUSH_TIMEOUT_MS
+        ShutdownStage.DisarmWavegen => SHUTDOWN_DISARM_TIMEOUT_MS
+        ShutdownStage.RestoreDisplays => SHUTDOWN_DISPLAY_TIMEOUT_MS
+        ShutdownStage.ReapWorkers => SHUTDOWN_REAP_TIMEOUT_MS
+    }
+}
+
+pub fn ShutdownStage.next(stage: ShutdownStage) -> Option<ShutdownStage> {
+    match stage {
+        ShutdownStage.FlushRecording => .Some(ShutdownStage.DisarmWavegen)
+        ShutdownStage.DisarmWavegen => .Some(ShutdownStage.RestoreDisplays)
+        ShutdownStage.RestoreDisplays => .Some(ShutdownStage.ReapWorkers)
+        ShutdownStage.ReapWorkers => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShutdownFault {
+    RecordingFlushFailed
+    WavegenDisarmFailed
+    DisplayRestoreFailed
+    WorkerReapFailed
+    TimedOut { stage: ShutdownStage }
+}
+
+pub fn ShutdownFault.label(fault: ShutdownFault) -> str {
+    match fault {
+        ShutdownFault.RecordingFlushFailed => "MCAP finalization failed"
+        ShutdownFault.WavegenDisarmFailed => "Wavegen disarm failed; turn off the amplifier physically"
+        ShutdownFault.DisplayRestoreFailed => "Bench display restore failed"
+        ShutdownFault.WorkerReapFailed => "Worker process reap failed"
+        ShutdownFault.TimedOut { stage } => "Timed out during ${stage.label()}"
+    }
+}
+
+pub fn ShutdownFault.retryable(fault: ShutdownFault) -> bool {
+    match fault {
+        ShutdownFault.RecordingFlushFailed => true
+        ShutdownFault.WavegenDisarmFailed => true
+        ShutdownFault.DisplayRestoreFailed => true
+        ShutdownFault.WorkerReapFailed => true
+        ShutdownFault.TimedOut { stage: _ } => true
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShutdownStageOutcome {
+    Confirmed
+    Pending { retry_at_ns: u64 }
+    Failed { fault: ShutdownFault }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShutdownProgress {
+    pub trigger: ShutdownTrigger
+    pub stage: ShutdownStage
+    pub stage_deadline_ns: u64
+    pub overall_deadline_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShutdownState {
+    Running
+    Requested(ShutdownProgress)
+    Waiting { progress: ShutdownProgress, retry_ns: u64 }
+    Blocked { trigger: ShutdownTrigger, stage: ShutdownStage, fault: ShutdownFault }
+    Ready(ShutdownTrigger)
+    Closed(ShutdownTrigger)
+}
+
+priv fn ms_to_ns(ms: u64) -> u64 {
+    std.u64.saturating_mul(ms, 1_000_000u64)
+}
+
+priv fn sat_add_ns(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn shutdown_progress(trigger: ShutdownTrigger, stage: ShutdownStage, now_ns: u64, overall_deadline_ns: u64) -> ShutdownProgress {
+    let stage_deadline_ns = min_u64(
+        sat_add_ns(now_ns, ms_to_ns(stage.timeout_ms())),
+        overall_deadline_ns,
+    )
+    ShutdownProgress {
+        trigger
+        stage
+        stage_deadline_ns
+        overall_deadline_ns
+    }
+}
+
+priv fn shutdown_deadline_reached(p: ShutdownProgress, now_ns: u64) -> bool {
+    now_ns >= p.stage_deadline_ns || now_ns >= p.overall_deadline_ns
+}
+
+pub fn ShutdownState.new() -> ShutdownState {
+    ShutdownState.Running
+}
+
+pub fn ShutdownState.is_running(s: ShutdownState) -> bool {
+    s is .Running
+}
+
+pub fn ShutdownState.is_stopping(s: ShutdownState) -> bool {
+    match s {
+        ShutdownState.Requested(_) | ShutdownState.Waiting { .. } => true
+        ShutdownState.Running
+        | ShutdownState.Blocked { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => false
+    }
+}
+
+pub fn ShutdownState.is_blocked(s: ShutdownState) -> bool {
+    s is .Blocked { .. }
+}
+
+pub fn ShutdownState.should_close(s: ShutdownState) -> bool {
+    s is .Ready(_)
+}
+
+pub fn ShutdownState.is_closed(s: ShutdownState) -> bool {
+    s is .Closed(_)
+}
+
+pub fn ShutdownState.trigger(s: ShutdownState) -> Option<ShutdownTrigger> {
+    match s {
+        ShutdownState.Running => .None
+        ShutdownState.Requested(p) => .Some(p.trigger)
+        ShutdownState.Waiting { progress: p, .. } => .Some(p.trigger)
+        ShutdownState.Blocked { trigger, .. } => .Some(trigger)
+        ShutdownState.Ready(trigger) | ShutdownState.Closed(trigger) => .Some(trigger)
+    }
+}
+
+pub fn ShutdownState.progress(s: ShutdownState) -> Option<ShutdownProgress> {
+    match s {
+        ShutdownState.Requested(p) => .Some(p)
+        ShutdownState.Waiting { progress: p, .. } => .Some(p)
+        ShutdownState.Running
+        | ShutdownState.Blocked { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => .None
+    }
+}
+
+pub fn ShutdownState.requested_progress(s: ShutdownState) -> Option<ShutdownProgress> {
+    match s {
+        ShutdownState.Requested(p) => .Some(p)
+        ShutdownState.Waiting { .. }
+        | ShutdownState.Running
+        | ShutdownState.Blocked { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => .None
+    }
+}
+
+pub fn ShutdownState.current_stage(s: ShutdownState) -> Option<ShutdownStage> {
+    match s {
+        ShutdownState.Requested(p) => .Some(p.stage)
+        ShutdownState.Waiting { progress: p, .. } => .Some(p.stage)
+        ShutdownState.Blocked { stage, .. } => .Some(stage)
+        ShutdownState.Running
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => .None
+    }
+}
+
+pub fn ShutdownState.fault(s: ShutdownState) -> Option<ShutdownFault> {
+    match s {
+        ShutdownState.Blocked { fault, .. } => .Some(fault)
+        ShutdownState.Running
+        | ShutdownState.Requested(_)
+        | ShutdownState.Waiting { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => .None
+    }
+}
+
+pub fn ShutdownState.deadline_ns(s: ShutdownState) -> Option<u64> {
+    match s {
+        ShutdownState.Requested(p) => .Some(min_u64(p.stage_deadline_ns, p.overall_deadline_ns))
+        ShutdownState.Waiting { progress: p, retry_ns } => .Some(min_u64(retry_ns, min_u64(p.stage_deadline_ns, p.overall_deadline_ns)))
+        ShutdownState.Running
+        | ShutdownState.Blocked { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => .None
+    }
+}
+
+pub fn ShutdownState.request(mut s: ShutdownState, trigger: ShutdownTrigger, now_ns: u64) -> bool {
+    let stage: ShutdownStage = match s {
+        ShutdownState.Running => ShutdownStage.FlushRecording
+        ShutdownState.Blocked { stage, .. } => stage
+        ShutdownState.Requested(_)
+        | ShutdownState.Waiting { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => return false
+    }
+    let overall_deadline_ns = sat_add_ns(now_ns, ms_to_ns(SHUTDOWN_TOTAL_BUDGET_MS))
+    s = ShutdownState.Requested(shutdown_progress(trigger, stage, now_ns, overall_deadline_ns))
+    true
+}
+
+pub fn ShutdownState.retry(mut s: ShutdownState, now_ns: u64) -> bool {
+    let active: (ShutdownTrigger, ShutdownStage) = match s {
+        ShutdownState.Blocked { trigger, stage, .. } => (trigger, stage),
+        ShutdownState.Running
+        | ShutdownState.Requested(_)
+        | ShutdownState.Waiting { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => return false
+    }
+    let overall_deadline_ns = sat_add_ns(now_ns, ms_to_ns(SHUTDOWN_TOTAL_BUDGET_MS))
+    s = ShutdownState.Requested(shutdown_progress(active.0, active.1, now_ns, overall_deadline_ns))
+    true
+}
+
+pub fn ShutdownState.tick(mut s: ShutdownState, now_ns: u64) -> bool {
+    match s {
+        ShutdownState.Requested(p) => {
+            if shutdown_deadline_reached(p, now_ns) {
+                s = ShutdownState.Blocked {
+                    trigger: p.trigger
+                    stage: p.stage
+                    fault: ShutdownFault.TimedOut { stage: p.stage }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        ShutdownState.Waiting { progress: p, retry_ns } => {
+            if shutdown_deadline_reached(p, now_ns) {
+                s = ShutdownState.Blocked {
+                    trigger: p.trigger
+                    stage: p.stage
+                    fault: ShutdownFault.TimedOut { stage: p.stage }
+                }
+                true
+            } else if now_ns >= retry_ns {
+                s = ShutdownState.Requested(p)
+                true
+            } else {
+                false
+            }
+        }
+        ShutdownState.Running
+        | ShutdownState.Blocked { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => false
+    }
+}
+
+priv fn advance_after_confirmed(mut s: ShutdownState, p: ShutdownProgress, now_ns: u64) -> bool {
+    match p.stage.next() {
+        .Some(next_stage) => {
+            if now_ns >= p.overall_deadline_ns {
+                s = ShutdownState.Blocked {
+                    trigger: p.trigger
+                    stage: next_stage
+                    fault: ShutdownFault.TimedOut { stage: next_stage }
+                }
+            } else {
+                s = ShutdownState.Requested(shutdown_progress(p.trigger, next_stage, now_ns, p.overall_deadline_ns))
+            }
+        }
+        .None => {
+            s = ShutdownState.Ready(p.trigger)
+        }
+    }
+    true
+}
+
+pub fn ShutdownState.apply_confirmed(mut s: ShutdownState, now_ns: u64) -> bool {
+    let p = match s {
+        ShutdownState.Requested(p) => p,
+        ShutdownState.Waiting { progress: p, .. } => p,
+        ShutdownState.Running
+        | ShutdownState.Blocked { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => return false
+    }
+    advance_after_confirmed(mut s, p, now_ns)
+}
+
+pub fn ShutdownState.apply_pending(mut s: ShutdownState, retry_at_ns: u64, now_ns: u64) -> bool {
+    let p = match s {
+        ShutdownState.Requested(p) => p,
+        ShutdownState.Waiting { progress: p, .. } => p,
+        ShutdownState.Running
+        | ShutdownState.Blocked { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => return false
+    }
+    let earliest = sat_add_ns(now_ns, ms_to_ns(SHUTDOWN_MIN_RETRY_MS))
+    let requested_retry = if retry_at_ns < earliest { earliest } else { retry_at_ns }
+    let stage_deadline = min_u64(p.stage_deadline_ns, p.overall_deadline_ns)
+    let retry_ns = min_u64(requested_retry, stage_deadline)
+    match s {
+        ShutdownState.Waiting { retry_ns: current_retry, .. } if current_retry == retry_ns => false,
+        _ => {
+            s = ShutdownState.Waiting { progress: p, retry_ns }
+            true
+        }
+    }
+}
+
+pub fn ShutdownState.apply_failed(mut s: ShutdownState, fault: ShutdownFault) -> bool {
+    let active: (ShutdownTrigger, ShutdownStage) = match s {
+        ShutdownState.Requested(p) => (p.trigger, p.stage),
+        ShutdownState.Waiting { progress: p, .. } => (p.trigger, p.stage),
+        ShutdownState.Running
+        | ShutdownState.Blocked { .. }
+        | ShutdownState.Ready(_)
+        | ShutdownState.Closed(_) => return false
+    }
+    s = ShutdownState.Blocked { trigger: active.0, stage: active.1, fault }
+    true
+}
+
+pub fn ShutdownState.apply_outcome(mut s: ShutdownState, outcome: ShutdownStageOutcome, now_ns: u64) -> bool {
+    match outcome {
+        ShutdownStageOutcome.Confirmed => s.apply_confirmed(now_ns)
+        ShutdownStageOutcome.Pending { retry_at_ns } => s.apply_pending(retry_at_ns, now_ns)
+        ShutdownStageOutcome.Failed { fault } => s.apply_failed(fault)
+    }
+}
+
+pub fn ShutdownState.finish_close(mut s: ShutdownState) -> bool {
+    match s {
+        ShutdownState.Ready(trigger) => {
+            s = ShutdownState.Closed(trigger)
+            true
+        }
+        ShutdownState.Running
+        | ShutdownState.Requested(_)
+        | ShutdownState.Waiting { .. }
+        | ShutdownState.Blocked { .. }
+        | ShutdownState.Closed(_) => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostEventAction {
+    Quit { trigger: ShutdownTrigger }
+    Reopen { visible: bool }
+    Resize { width_pts: f32, height_pts: f32 }
+    Route
+}
+
+pub fn classify_host_event(ev: ui.engine.HostEvent) -> HostEventAction {
+    if ev.kind == ui.engine.EV_QUIT {
+        let trigger: ShutdownTrigger = if (ev.mods & ui.QUIT_APP) != 0u32 {
+            ShutdownTrigger.AppQuit
+        } else {
+            ShutdownTrigger.WindowClose
+        }
+        return HostEventAction.Quit { trigger }
+    }
+    if ev.kind == ui.EV_REOPEN {
+        return HostEventAction.Reopen { visible: ev.a != 0 }
+    }
+    if ev.kind == ui.engine.EV_RESIZE {
+        return HostEventAction.Resize {
+            width_pts: ui.nonneg_f32(ev.a.to_f32() / 16.0)
+            height_pts: ui.nonneg_f32(ev.b.to_f32() / 16.0)
+        }
+    }
+    HostEventAction.Route
+}
+
+pub fn loop_wakeup<Msg>(w: ui.Scene<Msg>, shutdown: ShutdownState) -> ui.Wakeup {
+    let scene_wakeup = if w.wants_frame_now() {
+        ui.Wakeup.Now
+    } else {
+        match w.next_deadline_ns() {
+            .Some(deadline_ns) => ui.Wakeup.At { deadline_ns }
+            .None => ui.Wakeup.Idle
+        }
+    }
+    match shutdown.deadline_ns() {
+        .Some(deadline_ns) => ui.Wakeup.join(scene_wakeup, ui.Wakeup.At { deadline_ns }),
+        .None => scene_wakeup,
+    }
+}
+
+pub fn poll_wait_ms(wakeup: ui.Wakeup, shutdown_deadline_ns: Option<u64>, display_link_active: bool, now_ns: u64) -> u64 {
+    let base = match wakeup {
+        ui.Wakeup.Now => if display_link_active { IDLE_WAIT_MS } else { 0u64 },
+        ui.Wakeup.At { .. } => ui.Wakeup.wait_ms(wakeup, now_ns, IDLE_WAIT_MS),
+        ui.Wakeup.Idle => IDLE_WAIT_MS,
+    }
+    match shutdown_deadline_ns {
+        .Some(deadline_ns) => ui.Wakeup.wait_ms(ui.Wakeup.At { deadline_ns }, now_ns, base),
+        .None => base,
+    }
+}
+
+priv fn current_now(last_event_ns: u64) -> u64 needs { ui.WindowHost } {
+    let host_now = ui.WindowHost.now_ns()
+    if host_now > last_event_ns { host_now } else { last_event_ns }
+}
+
+pub fn run_app<S, Msg: std.Clone + std.Storable>(
+    title: str,
+    width: f32,
+    height: f32,
+    move state: S,
+    request_quit_msg: Msg,
+    request_close_msg: Msg,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { on },
+    cleanup: |mut S, ShutdownStage| -> ShutdownStageOutcome from { cleanup },
+) -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(width, height, title, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    let w = ui.Scene.new<Msg>(width, height)
+    drive_window(mut sh, mut w, mut state, request_quit_msg, request_close_msg, draw, on, cleanup)
+}
+
+pub fn drive_window<S, Msg: std.Clone + std.Storable>(
+    mut sh: ui.Window,
+    mut w: ui.Scene<Msg>,
+    mut state: S,
+    request_quit_msg: Msg,
+    request_close_msg: Msg,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { on },
+    cleanup: |mut S, ShutdownStage| -> ShutdownStageOutcome from { cleanup },
+) -> u8 needs { ui.WindowHost } {
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let empty_event = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_event)
+    let text = ui.OutlineText {}
+    let shutdown = ShutdownState.new()
+    let need_step = true
+    let last_present_active = false
+    let last_event_ns = 0u64
+    let keep_running = true
+    while keep_running {
+        if !sh.is_open() { break }
+        let now = current_now(last_event_ns)
+        if shutdown.tick(now) {
+            w.invalidate()
+            need_step = true
+        }
+        if shutdown.should_close() {
+            let _ = shutdown.finish_close()
+            break
+        }
+        if need_step {
+            let kind = w.step_host_with(state, mut sh, draw)
+            let active = w.wants_frame_now()
+            if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || (last_present_active && !active) {
+                let _ = sh.present(mut w, kind, active)
+                last_present_active = active
+            }
+            need_step = false
+        }
+        let progressed = false
+        loop {
+            let progress = match shutdown.requested_progress() {
+                .Some(p) => p
+                .None => break
+            }
+            let outcome = cleanup(mut state, progress.stage)
+            let changed = shutdown.apply_outcome(outcome, current_now(last_event_ns))
+            if changed { progressed = true }
+            match outcome {
+                ShutdownStageOutcome.Confirmed => {
+                    if shutdown.should_close() { break }
+                }
+                ShutdownStageOutcome.Pending { .. } => break
+                ShutdownStageOutcome.Failed { .. } => break
+            }
+        }
+        if progressed {
+            w.invalidate()
+            need_step = true
+        }
+        if shutdown.should_close() {
+            let _ = shutdown.finish_close()
+            break
+        }
+        if need_step { continue }
+        let wakeup = loop_wakeup(w, shutdown)
+        let now_wait = current_now(last_event_ns)
+        let wait_ms = poll_wait_ms(wakeup, shutdown.deadline_ns(), last_present_active, now_wait)
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        let n = sh.poll_window(wait_ms, mut into, mut w, text, false)
+        if n == 0u64 {
+            let now_wake = current_now(last_event_ns)
+            if shutdown.tick(now_wake) {
+                w.invalidate()
+                need_step = true
+            }
+            if w.next_deadline_ns() is .Some(due_ns) {
+                if due_ns <= now_wake {
+                    w.input_with(mut state, ui.Input.Tick { now_ns: now_wake }, draw, on)
+                    need_step = true
+                }
+            }
+            continue
+        }
+        let batch_changed = false
+        for i in 0..n {
+            let ev = into[i]
+            if ev.t_ns > last_event_ns { last_event_ns = ev.t_ns }
+            let ev_now = current_now(last_event_ns)
+            if shutdown.tick(ev_now) {
+                w.invalidate()
+                batch_changed = true
+            }
+            if shutdown.should_close() { break }
+            match classify_host_event(ev) {
+                HostEventAction.Quit { trigger } => {
+                    let msg = match trigger {
+                        ShutdownTrigger.AppQuit => request_quit_msg.clone()
+                        ShutdownTrigger.WindowClose => request_close_msg.clone()
+                    }
+                    if shutdown.request(trigger, ev_now) {
+                        ui.dispatch_with(mut w, mut state, msg, draw, on)
+                        batch_changed = true
+                    }
+                }
+                HostEventAction.Reopen { visible } => {
+                    if !visible { sh.set_visible(true) }
+                    w.invalidate()
+                    batch_changed = true
+                }
+                HostEventAction.Resize { .. } | HostEventAction.Route => {
+                    let alive = sh.route_event_with(ev, mut w, mut state, draw, on)
+                    batch_changed = true
+                    if !alive {
+                        let _ = shutdown.request(ShutdownTrigger.AppQuit, ev_now)
+                    }
+                }
+            }
+        }
+        if batch_changed { need_step = true }
+        if shutdown.should_close() { break }
+    }
+    if shutdown.should_close() { let _ = shutdown.finish_close() }
+    0u8
+}

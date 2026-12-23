@@ -1,0 +1,418 @@
+namespace prophesee_capture
+
+priv fn responsive_test_fixed2(value: f32) -> str {
+    std.text.fmt_f32_fixed(value, 2u64)
+}
+
+priv fn responsive_test_fixed1(value: f32) -> str {
+    std.text.fmt_f32_fixed(value, 1u64)
+}
+
+priv fn responsive_test_mode_name(mode: ShellMode) -> str {
+    match mode {
+        ShellMode.Rails => "Rails"
+        ShellMode.Stacked => "Stacked"
+    }
+}
+
+priv fn responsive_test_recording_name(layout: ResponsiveActionLayout) -> str {
+    match layout {
+        ResponsiveActionLayout.Row => "Row"
+        ResponsiveActionLayout.Stack => "Stack"
+    }
+}
+
+priv fn responsive_test_plan_snapshot(plan: ResponsiveLayoutPlan) -> str {
+    let mode: str = responsive_test_mode_name(plan.mode)
+    let recording: str = responsive_test_recording_name(plan.recording_actions.arrangement)
+    let fits: str = if plan.fits { "yes" } else { "no" }
+    let rem_text: str = responsive_test_fixed1(plan.rem_size)
+    let toolbar_text: str = responsive_test_fixed1(plan.toolbar.height_pts)
+    let preview_width: str = responsive_test_fixed1(plan.preview.image_width_pts)
+    let preview_height: str = responsive_test_fixed1(plan.preview.image_height_pts)
+    let scroll_extent: str = responsive_test_fixed1(plan.body_scroll_extent_pts)
+    let recording_height: str = responsive_test_fixed1(plan.recording_actions.height_pts)
+    "mode=${mode};rem=${rem_text};rows=${plan.toolbar.wrap.row_count};toolbar_h=${toolbar_text};preview=${preview_width}x${preview_height};scroll_extent=${scroll_extent};recording=${recording};recording_h=${recording_height};fits=${fits}"
+}
+
+test "responsive rem tokens snapshot stays pinned" {
+    let got: str = "hit=${responsive_test_fixed2(RESPONSIVE_CONTROL_HIT_HEIGHT_REM)};hit_pad=${responsive_test_fixed2(RESPONSIVE_CONTROL_HIT_PAD_Y_REM)};toolbar_row=${responsive_test_fixed2(RESPONSIVE_TOOLBAR_ROW_HEIGHT_REM)};toolbar_pad=${responsive_test_fixed2(RESPONSIVE_TOOLBAR_PAD_Y_REM)};toolbar_gap=${responsive_test_fixed2(RESPONSIVE_TOOLBAR_GAP_REM)};preview_aspect=${responsive_test_fixed2(RESPONSIVE_PREVIEW_ASPECT_WIDTH)}x${responsive_test_fixed2(RESPONSIVE_PREVIEW_ASPECT_HEIGHT)};preview_inset=${responsive_test_fixed2(RESPONSIVE_PREVIEW_FRAME_INSET_REM)};preview_header=${responsive_test_fixed2(RESPONSIVE_PREVIEW_HEADER_HEIGHT_REM)};preview_clearance=${responsive_test_fixed2(RESPONSIVE_PREVIEW_CLEARANCE_REM)};preview_min=${responsive_test_fixed2(RESPONSIVE_PREVIEW_MIN_HEIGHT_REM)};pane_min=${responsive_test_fixed2(RESPONSIVE_PANE_MIN_HEIGHT_REM)};rail_button=${responsive_test_fixed2(RESPONSIVE_RAIL_RECORDING_BUTTON_MIN_WIDTH_REM)};left_intrinsic=${responsive_test_fixed2(RESPONSIVE_LEFT_RAIL_INTRINSIC_HEIGHT_REM)};right_intrinsic=${responsive_test_fixed2(RESPONSIVE_RIGHT_RAIL_INTRINSIC_HEIGHT_REM)}"
+    std.test.expect(
+        got,
+        "hit=2.50;hit_pad=0.75;toolbar_row=2.50;toolbar_pad=0.50;toolbar_gap=0.50;preview_aspect=16.00x9.00;preview_inset=1.75;preview_header=1.50;preview_clearance=0.25;preview_min=16.00;pane_min=8.00;rail_button=8.50;left_intrinsic=26.00;right_intrinsic=14.00",
+    )
+}
+
+test "responsive supported viewport model snapshots stay pinned" {
+    let compact = responsive_layout_plan(640.0, 480.0)
+    std.test.expect(
+        responsive_test_plan_snapshot(compact),
+        "mode=Stacked;rem=14.0;rows=2;toolbar_h=91.0;preview=594.5x334.4;scroll_extent=634.9;recording=Row;recording_h=35.0;fits=yes",
+    )
+    let compact_tall = responsive_layout_plan(900.0, 700.0)
+    std.test.expect(
+        responsive_test_plan_snapshot(compact_tall),
+        "mode=Stacked;rem=14.0;rows=2;toolbar_h=91.0;preview=854.5x480.7;scroll_extent=561.2;recording=Row;recording_h=35.0;fits=yes",
+    )
+    let short_wide = responsive_layout_plan(1440.0, 480.0)
+    std.test.expect(
+        responsive_test_plan_snapshot(short_wide),
+        "mode=Rails;rem=16.0;rows=1;toolbar_h=56.0;preview=526.2x296.0;scroll_extent=0.0;recording=Stack;recording_h=84.0;fits=yes",
+    )
+    let default_window = responsive_layout_plan(1100.0, 800.0)
+    std.test.expect(
+        responsive_test_plan_snapshot(default_window),
+        "mode=Rails;rem=14.7;rows=1;toolbar_h=51.3;preview=520.7x292.9;scroll_extent=0.0;recording=Stack;recording_h=77.0;fits=yes",
+    )
+    let wide_window = responsive_layout_plan(1440.0, 900.0)
+    std.test.expect(
+        responsive_test_plan_snapshot(wide_window),
+        "mode=Rails;rem=16.0;rows=1;toolbar_h=56.0;preview=808.0x454.5;scroll_extent=0.0;recording=Stack;recording_h=84.0;fits=yes",
+    )
+}
+
+test "responsive viewport modes preserve rails and stacked invariants" {
+    for pair in [(640.0f32, 480.0f32), (900.0f32, 700.0f32)] {
+        let (w, h) = pair
+        let plan = responsive_layout_plan(w, h)
+        assert plan.mode is ShellMode.Stacked
+        assert plan.body_scrolls
+        assert !plan.shell.docks_rails()
+        assert plan.fits
+        assert !plan.fills_inside_scroll
+        assert plan.rem_size == rem_size_for_width(w)
+        assert plan.toolbar.wrap.fits && plan.toolbar.wrap.row_count >= 2u64
+        assert plan.recording_actions.fits
+        assert plan.recording_actions.arrangement is ResponsiveActionLayout.Row
+        assert plan.left_rail.inside_vertical_scroll
+        assert plan.preview_pane.inside_vertical_scroll
+        assert plan.right_rail.inside_vertical_scroll
+        assert plan.left_rail.height_sizing is ResponsiveSizing.Hug
+        assert plan.preview_pane.height_sizing is ResponsiveSizing.Hug
+        assert plan.right_rail.height_sizing is ResponsiveSizing.Hug
+        assert plan.left_rail.non_shrinking && plan.preview_pane.non_shrinking && plan.right_rail.non_shrinking
+        assert plan.left_rail.height_pts >= plan.left_rail.min_height_pts
+        assert plan.preview_pane.height_pts >= plan.preview_pane.min_height_pts
+        assert plan.right_rail.height_pts >= plan.right_rail.min_height_pts
+        assert plan.left_rail.width_pts <= plan.body_inner_width_pts + 0.01
+        assert plan.preview_pane.width_pts <= plan.body_inner_width_pts + 0.01
+        assert plan.right_rail.width_pts <= plan.body_inner_width_pts + 0.01
+        assert plan.preview.fits
+        assert plan.body_scroll_content_height_pts > plan.body_inner_height_pts
+        assert plan.body_scroll_extent_pts > 0.0
+    }
+    for pair in [(1440.0f32, 480.0f32), (1100.0f32, 800.0f32), (1440.0f32, 900.0f32)] {
+        let (w, h) = pair
+        let plan = responsive_layout_plan(w, h)
+        assert plan.mode is ShellMode.Rails
+        assert !plan.body_scrolls
+        assert plan.shell.docks_rails()
+        assert plan.fits
+        assert !plan.fills_inside_scroll
+        assert plan.toolbar.wrap.fits
+        assert plan.recording_actions.fits
+        assert plan.recording_actions.arrangement is ResponsiveActionLayout.Stack
+        assert !plan.left_rail.inside_vertical_scroll
+        assert !plan.preview_pane.inside_vertical_scroll
+        assert !plan.right_rail.inside_vertical_scroll
+        assert plan.left_rail.height_sizing is ResponsiveSizing.Fill
+        assert plan.preview_pane.height_sizing is ResponsiveSizing.Fill
+        assert plan.right_rail.height_sizing is ResponsiveSizing.Fill
+        assert plan.left_rail.non_shrinking && plan.preview_pane.non_shrinking && plan.right_rail.non_shrinking
+        assert plan.left_rail.height_pts <= plan.body_inner_height_pts + 0.01
+        assert plan.preview_pane.height_pts <= plan.body_inner_height_pts + 0.01
+        assert plan.right_rail.height_pts <= plan.body_inner_height_pts + 0.01
+        assert plan.body_scroll_extent_pts == 0.0
+        let width_total: f32 = plan.shell.left_width_pts
+            + plan.shell.centre_width_pts
+            + plan.shell.right_width_pts
+            + 2.0 * COLUMN_GUTTER_WIDTH_REM * plan.rem_size
+        assert width_total <= plan.body_inner_width_pts + 0.05
+        assert plan.preview.fits
+    }
+}
+
+test "preview image fit preserves aspect and guards zero or negative bounds" {
+    let height_bound = responsive_preview_image_size(800.0, 300.0)
+    assert height_bound.w > 0.0 && height_bound.h > 0.0
+    assert height_bound.w <= 800.0 + 0.001
+    assert height_bound.h <= 300.0 + 0.001
+    let height_aspect: f32 = height_bound.w / height_bound.h
+    assert height_aspect > 1.77 && height_aspect < 1.78
+    assert height_bound.h > 299.9 && height_bound.h < 300.1
+    let width_bound = responsive_preview_image_size(500.0, 1000.0)
+    assert width_bound.w > 499.99 && width_bound.w < 500.01
+    assert width_bound.h > 281.24 && width_bound.h < 281.26
+    let width_aspect: f32 = width_bound.w / width_bound.h
+    assert width_aspect > 1.777 && width_aspect < 1.778
+    let zero_width = responsive_preview_image_size(0.0, 300.0)
+    assert zero_width.w == 0.0 && zero_width.h == 0.0
+    let negative_width = responsive_preview_image_size(-10.0, 300.0)
+    assert negative_width.w == 0.0 && negative_width.h == 0.0
+    let zero_height = responsive_preview_image_size(800.0, 0.0)
+    assert zero_height.w == 0.0 && zero_height.h == 0.0
+    let negative_height = responsive_preview_image_size(800.0, -5.0)
+    assert negative_height.w == 0.0 && negative_height.h == 0.0
+    let short_wide = responsive_layout_plan(1440.0, 480.0)
+    assert short_wide.preview.fits
+    assert short_wide.preview.image_height_pts <= short_wide.preview.available_height_pts + 0.01
+    assert short_wide.preview.image_width_pts <= short_wide.preview.available_width_pts + 0.01
+    assert short_wide.preview.image_height_pts <= 296.1
+    assert short_wide.preview.image_width_pts < short_wide.preview.available_width_pts
+    let stacked = responsive_layout_plan(640.0, 480.0)
+    assert stacked.preview.fits
+    assert stacked.preview.image_width_pts <= stacked.preview.available_width_pts + 0.01
+    assert stacked.preview.image_height_pts <= stacked.preview.available_height_pts + 0.01
+    assert stacked.preview_pane.height_pts + 0.01 >= stacked.preview.vertical_chrome_pts + stacked.preview.image_height_pts
+}
+
+test "responsive toolbar hugs wrapped rows without horizontal overflow" {
+    let compact = responsive_toolbar_metrics(640.0, 14.0)
+    assert compact.height_sizing is ResponsiveSizing.Hug
+    assert compact.wrap.row_count == 2u64
+    assert compact.wrap.item_count == 7u64
+    assert compact.wrap.fits
+    assert compact.wrap.overflow_pts == 0.0
+    assert compact.wrap.widest_row_pts <= compact.wrap.available_width_pts + 0.001
+    assert compact.height_pts > 3.5 * 14.0
+    assert compact.height_pts >= 2.0 * RESPONSIVE_CONTROL_HIT_HEIGHT_REM * 14.0
+    let wide = responsive_toolbar_metrics(1440.0, 16.0)
+    assert wide.height_sizing is ResponsiveSizing.Hug
+    assert wide.wrap.row_count == 1u64
+    assert wide.wrap.fits && wide.wrap.overflow_pts == 0.0
+    assert wide.height_pts == 56.0
+    let widths: [f32; 3] = [50.0, 50.0, 50.0]
+    let wrapped = responsive_wrap_metrics(120.0, widths, 20.0, 10.0, 5.0)
+    assert wrapped.row_count == 2u64
+    assert wrapped.height_pts == 60.0
+    assert wrapped.widest_row_pts == 110.0
+    assert wrapped.overflow_pts == 0.0 && wrapped.fits
+    let too_wide: [f32; 1] = [200.0]
+    let overflow = responsive_wrap_metrics(120.0, too_wide, 20.0, 10.0, 5.0)
+    assert overflow.row_count == 1u64
+    assert overflow.overflow_pts == 80.0
+    assert !overflow.fits
+}
+
+test "rail recording actions stack at narrow widths and never clip" {
+    let default_rail: f32 = RAIL_DEFAULT_WIDTH_REM * 14.0
+    assert default_rail > 244.9 && default_rail < 245.1
+    let narrow = responsive_recording_actions(default_rail, 14.0)
+    assert narrow.arrangement is ResponsiveActionLayout.Stack
+    assert narrow.fits
+    assert narrow.button_width_pts == narrow.inner_width_pts
+    assert narrow.button_height_pts >= 32.0
+    assert narrow.height_pts == 2.0 * narrow.button_height_pts + narrow.gap_pts
+    assert narrow.button_width_pts >= RESPONSIVE_RAIL_RECORDING_BUTTON_MIN_WIDTH_REM * 14.0
+    let wide_rail: f32 = 20.0 * 14.0
+    let wide = responsive_recording_actions(wide_rail, 14.0)
+    assert wide.arrangement is ResponsiveActionLayout.Row
+    assert wide.fits
+    assert wide.height_pts == wide.button_height_pts
+    assert 2.0 * wide.button_width_pts + wide.gap_pts <= wide.inner_width_pts + 0.001
+    assert wide.button_width_pts >= RESPONSIVE_RAIL_RECORDING_BUTTON_MIN_WIDTH_REM * 14.0
+    let tiny = responsive_recording_actions(8.0 * 14.0, 14.0)
+    assert tiny.arrangement is ResponsiveActionLayout.Stack
+    assert !tiny.fits
+    for pair in [(640.0f32, 480.0f32), (900.0f32, 700.0f32), (1440.0f32, 480.0f32), (1100.0f32, 800.0f32), (1440.0f32, 900.0f32)] {
+        let (w, h) = pair
+        let plan = responsive_layout_plan(w, h)
+        assert plan.recording_actions.fits
+        assert plan.recording_actions.button_height_pts == plan.controls.hit_height_pts
+    }
+}
+
+test "nested scroll consumes wheel and preserves horizontal momentum fields" {
+    let horizontal = contain_nested_scroll_wheel(
+        ScrollContainmentState.Idle,
+        ResponsiveWheelEvent {
+            dx: 12.5
+            dy: 0.0
+            phase: ui.ScrollPhase.Began
+            momentum_phase: ui.ScrollPhase.None
+            precise: true
+        },
+    )
+    assert horizontal.consumed
+    assert !horizontal.bubbles_to_ancestor
+    assert horizontal.state is .Direct
+    assert horizontal.forwarded.dx == 12.5
+    assert horizontal.forwarded.dy == 0.0
+    assert horizontal.forwarded.phase is .Began
+    assert horizontal.forwarded.momentum_phase is .None
+    assert horizontal.forwarded.precise
+    assert horizontal.horizontal_motion
+    assert !horizontal.momentum
+    let momentum = contain_nested_scroll_wheel(
+        horizontal.state,
+        ResponsiveWheelEvent {
+            dx: -3.25
+            dy: 4.5
+            phase: ui.ScrollPhase.Ended
+            momentum_phase: ui.ScrollPhase.Changed
+            precise: true
+        },
+    )
+    assert momentum.consumed && !momentum.bubbles_to_ancestor
+    assert momentum.state is .Momentum
+    assert momentum.forwarded.dx == -3.25
+    assert momentum.forwarded.dy == 4.5
+    assert momentum.forwarded.phase is .Ended
+    assert momentum.forwarded.momentum_phase is .Changed
+    assert momentum.forwarded.precise
+    assert momentum.momentum && momentum.horizontal_motion
+    let coasting = contain_nested_scroll_wheel(
+        ScrollContainmentState.Direct,
+        ResponsiveWheelEvent {
+            dx: 0.0
+            dy: -2.0
+            phase: ui.ScrollPhase.None
+            momentum_phase: ui.ScrollPhase.Began
+            precise: true
+        },
+    )
+    assert coasting.consumed && !coasting.bubbles_to_ancestor
+    assert coasting.state is .Momentum
+    assert coasting.forwarded.momentum_phase is .Began
+    assert coasting.forwarded.precise
+    let ended = contain_nested_scroll_wheel(
+        momentum.state,
+        ResponsiveWheelEvent {
+            dx: 0.0
+            dy: 0.0
+            phase: ui.ScrollPhase.None
+            momentum_phase: ui.ScrollPhase.Ended
+            precise: true
+        },
+    )
+    assert ended.consumed && !ended.bubbles_to_ancestor
+    assert ended.state is .Ended
+    assert ended.forwarded.momentum_phase is .Ended
+    assert ended.forwarded.precise
+    assert ended.momentum
+    let cancelled = contain_nested_scroll_wheel(
+        ScrollContainmentState.Direct,
+        ResponsiveWheelEvent {
+            dx: 0.0
+            dy: 0.0
+            phase: ui.ScrollPhase.Cancelled
+            momentum_phase: ui.ScrollPhase.None
+            precise: false
+        },
+    )
+    assert cancelled.consumed && !cancelled.bubbles_to_ancestor
+    assert cancelled.state is .Ended
+    let zero = contain_nested_scroll_wheel(
+        ScrollContainmentState.Direct,
+        ResponsiveWheelEvent {
+            dx: 0.0
+            dy: 0.0
+            phase: ui.ScrollPhase.None
+            momentum_phase: ui.ScrollPhase.None
+            precise: false
+        },
+    )
+    assert zero.consumed && !zero.bubbles_to_ancestor
+    assert zero.state is .Direct
+    assert !zero.horizontal_motion
+}
+
+test "stacked panes hug inside vertical scroll and never fill or shrink" {
+    let fill_sizing = ResponsiveSizing.Fill
+    assert fill_sizing.is_fill()
+    let coerced_fill = derive_scroll_pane_sizing(ResponsiveSizing.Fill, true)
+    assert coerced_fill is .Hug
+    assert coerced_fill.is_hug()
+    let hug_preferred = derive_scroll_pane_sizing(ResponsiveSizing.Hug, true)
+    assert hug_preferred is .Hug
+    let rails_fill = derive_scroll_pane_sizing(ResponsiveSizing.Fill, false)
+    assert rails_fill is .Fill
+    let fixed = derive_scroll_pane_sizing(ResponsiveSizing.Fixed { pt: 120.0 }, true)
+    match fixed {
+        .Fixed { pt } => assert pt == 120.0
+        _ => assert false
+    }
+    for pair in [(640.0f32, 480.0f32), (900.0f32, 700.0f32)] {
+        let (w, h) = pair
+        let plan = responsive_layout_plan(w, h)
+        assert plan.body_scrolls
+        assert !plan.fills_inside_scroll
+        assert !plan.left_rail.height_sizing.is_fill()
+        assert !plan.preview_pane.height_sizing.is_fill()
+        assert !plan.right_rail.height_sizing.is_fill()
+        assert plan.left_rail.height_sizing.is_hug()
+        assert plan.preview_pane.height_sizing.is_hug()
+        assert plan.right_rail.height_sizing.is_hug()
+        assert plan.left_rail.non_shrinking
+        assert plan.preview_pane.non_shrinking
+        assert plan.right_rail.non_shrinking
+        assert plan.left_rail.height_pts >= plan.left_rail.min_height_pts
+        assert plan.preview_pane.height_pts >= plan.preview_pane.min_height_pts
+        assert plan.right_rail.height_pts >= plan.right_rail.min_height_pts
+        assert plan.body_scroll_content_height_pts >= plan.left_rail.height_pts + plan.preview_pane.height_pts + plan.right_rail.height_pts
+        assert plan.body_scroll_extent_pts > 0.0
+    }
+}
+
+test "responsive control hit heights and rem formula stay pinned" {
+    assert rem_size_for_width(640.0) == 14.0
+    assert rem_size_for_width(1050.0) == 14.0
+    assert rem_size_for_width(1125.0) == 15.0
+    assert rem_size_for_width(1200.0) == 16.0
+    assert rem_size_for_width(2560.0) == 16.0
+    assert rem_size_for_width(0.0) == MIN_REM
+    assert rem_size_for_width(-20.0) == MIN_REM
+    assert RESPONSIVE_CONTROL_HIT_HEIGHT_REM * MIN_REM >= 32.0
+    assert RESPONSIVE_CONTROL_HIT_HEIGHT_REM * MAX_REM <= 40.0
+    for rem in [14.0f32, 14.5f32, 15.0f32, 15.5f32, 16.0f32] {
+        let controls = responsive_control_metrics(rem)
+        assert controls.rem_size == rem
+        assert controls.hit_height_pts >= 24.0
+        assert controls.hit_height_pts >= 32.0
+        assert controls.hit_height_pts <= 40.0
+        assert controls.pad_y_pts > 0.0
+        assert controls.hit_height_pts == RESPONSIVE_CONTROL_HIT_HEIGHT_REM * rem
+    }
+    for pair in [(640.0f32, 480.0f32), (900.0f32, 700.0f32), (1440.0f32, 480.0f32), (1100.0f32, 800.0f32), (1440.0f32, 900.0f32)] {
+        let (w, h) = pair
+        let plan = responsive_layout_plan(w, h)
+        assert plan.rem_size == rem_size_for_width(w)
+        assert plan.controls.hit_height_pts >= 24.0
+        assert plan.controls.hit_height_pts >= 32.0
+        assert plan.controls.hit_height_pts <= 40.0
+        assert plan.left_rail.min_height_pts == plan.rem_size * RESPONSIVE_PANE_MIN_HEIGHT_REM
+        assert plan.right_rail.min_height_pts == plan.rem_size * RESPONSIVE_PANE_MIN_HEIGHT_REM
+        assert plan.preview_pane.min_height_pts == plan.rem_size * RESPONSIVE_PREVIEW_MIN_HEIGHT_REM
+        assert plan.preview.pane_min_height_pts == plan.preview_pane.min_height_pts
+        assert plan.left_rail.height_pts >= plan.left_rail.min_height_pts
+        assert plan.preview_pane.height_pts >= plan.preview_pane.min_height_pts
+        assert plan.right_rail.height_pts >= plan.right_rail.min_height_pts
+        assert plan.left_rail.non_shrinking
+        assert plan.preview_pane.non_shrinking
+        assert plan.right_rail.non_shrinking
+    }
+}
+
+test "responsive contracts leave hardware state and surface labels truthful" {
+    let state = AppState {}
+    assert state.camera_state is .Unknown
+    assert state.piezo_state is .Unknown
+    assert state.wavegen_state is .Unknown
+    assert state.wavegen_output is .Unknown
+    assert state.scope_state is .Unknown
+    assert state.recording_phase is .Idle
+    assert state.bridge_state is .Unavailable
+    assert state.source_label() == "Camera"
+    assert ShellSurface.Capture.label() == "Capture"
+    assert ShellSurface.Settings.label() == "Settings"
+    assert ShellSurface.DeviceControls.label() == "Camera Controls"
+    assert ShellSurface.DeviceControls.label() != state.source_label()
+    assert ShellSurface.RecordingContext.label() == "Recording Context"
+    assert ShellSurface.Provenance.label() == "Provenance"
+    assert ShellSurface.About.label() == "About"
+    assert ShellSurface.Replay.label() == "Replay"
+    let plan = responsive_layout_plan(640.0, 480.0)
+    assert plan.fits
+    assert state.camera_state is .Unknown
+    assert state.wavegen_output is .Unknown
+}

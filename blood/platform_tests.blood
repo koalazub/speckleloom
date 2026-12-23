@@ -1,0 +1,360 @@
+namespace prophesee_capture.platform_tests
+
+priv fn stage_code(stage: prophesee_capture.app_loop.ShutdownStage) -> u64 {
+    match stage {
+        prophesee_capture.app_loop.ShutdownStage.FlushRecording => 1u64
+        prophesee_capture.app_loop.ShutdownStage.DisarmWavegen => 2u64
+        prophesee_capture.app_loop.ShutdownStage.RestoreDisplays => 3u64
+        prophesee_capture.app_loop.ShutdownStage.ReapWorkers => 4u64
+    }
+}
+
+test "shutdown coordinator orders stages, deduplicates quit, and closes only after confirmation" {
+    let s = prophesee_capture.app_loop.ShutdownState.new()
+    assert s.is_running() && !s.should_close()
+    assert s.request(.AppQuit, 100u64)
+    assert s.is_stopping()
+    assert s.current_stage() == .Some(.FlushRecording)
+    assert !s.request(.WindowClose, 110u64)
+    assert s.trigger() == .Some(.AppQuit)
+    assert s.deadline_ns() == .Some(100u64 + 3_000u64 * 1_000_000u64)
+
+    assert s.apply_outcome(.Confirmed, 200u64)
+    assert s.current_stage() == .Some(.DisarmWavegen)
+    assert s.apply_outcome(.Confirmed, 300u64)
+    assert s.current_stage() == .Some(.RestoreDisplays)
+    assert !s.should_close()
+    assert s.apply_outcome(.Confirmed, 400u64)
+    assert s.current_stage() == .Some(.ReapWorkers)
+    assert !s.should_close()
+    assert s.apply_outcome(.Confirmed, 500u64)
+    assert s.should_close()
+    assert s.current_stage() is .None
+    assert s.finish_close()
+    assert s.is_closed() && !s.should_close()
+}
+
+test "shutdown stage sequence is complete and policy deadlines stay within the total budget" {
+    let sequence = prophesee_capture.app_loop.ShutdownStage.sequence()
+    assert sequence.len() == 4u64
+    assert stage_code(sequence[0]) == 1u64
+    assert stage_code(sequence[1]) == 2u64
+    assert stage_code(sequence[2]) == 3u64
+    assert stage_code(sequence[3]) == 4u64
+    let total = 0u64
+    for stage in sequence {
+        assert stage.timeout_ms() > 0u64
+        total += stage.timeout_ms()
+    }
+    assert total == prophesee_capture.app_loop.SHUTDOWN_TOTAL_BUDGET_MS
+    assert prophesee_capture.app_loop.ShutdownStage.ReapWorkers.next() is .None
+    assert prophesee_capture.app_loop.ShutdownStage.FlushRecording.next() == .Some(.DisarmWavegen)
+}
+
+test "shutdown failures and timeouts block close and retry from the failed stage" {
+    let s = prophesee_capture.app_loop.ShutdownState.new()
+    assert !s.apply_confirmed(0u64)
+    assert s.request(.WindowClose, 1_000_000u64)
+    assert s.apply_failed(.RecordingFlushFailed)
+    assert s.is_blocked() && !s.should_close()
+    assert s.current_stage() == .Some(.FlushRecording)
+    assert s.fault() == .Some(.RecordingFlushFailed)
+    assert s.retry(1_500_000u64)
+    assert s.current_stage() == .Some(.FlushRecording)
+    assert s.apply_confirmed(1_500_000u64)
+    assert s.current_stage() == .Some(.DisarmWavegen)
+    assert s.apply_failed(.WavegenDisarmFailed)
+    assert s.current_stage() == .Some(.DisarmWavegen)
+    assert s.fault() == .Some(.WavegenDisarmFailed)
+    assert s.request(.WindowClose, 2_000_000u64)
+    assert s.current_stage() == .Some(.DisarmWavegen)
+    assert s.apply_confirmed(2_000_000u64)
+    assert s.current_stage() == .Some(.RestoreDisplays)
+    let deadline = 2_000_000u64 + 1_500u64 * 1_000_000u64
+    assert !s.tick(deadline - 1u64)
+    assert s.tick(deadline)
+    assert s.is_blocked()
+    assert s.fault() == .Some(.TimedOut { stage: .RestoreDisplays })
+    assert s.current_stage() == .Some(.RestoreDisplays)
+}
+
+test "shutdown pending outcome schedules a bounded retry wakeup" {
+    let s = prophesee_capture.app_loop.ShutdownState.new()
+    assert s.request(.AppQuit, 0u64)
+    assert s.apply_outcome(.Pending { retry_at_ns: 5_000_000u64 }, 0u64)
+    assert s.is_stopping() && !s.should_close()
+    assert s.deadline_ns() == .Some(5_000_000u64)
+    assert !s.tick(4_000_000u64)
+    assert s.tick(5_000_000u64)
+    assert s.current_stage() == .Some(.FlushRecording)
+    assert s.requested_progress() is .Some(_)
+    assert s.apply_pending(0u64, 5_000_000u64)
+    assert s.deadline_ns() == .Some(5_000_000u64 + 1_000_000u64)
+}
+
+test "host events classify app quit, window close, reopen and resize without routing quit" {
+    let app_quit = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: ui.QUIT_APP, a: 0, b: 0, t_ns: 1u64 }
+    let window_close = ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 2u64 }
+    let reopen = ui.engine.HostEvent { kind: ui.EV_REOPEN, mods: 0u32, a: 0, b: 0, t_ns: 3u64 }
+    let resize = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 320 * 16, b: 200 * 16, t_ns: 4u64 }
+    let key = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 27, b: 0, t_ns: 5u64 }
+    assert prophesee_capture.app_loop.classify_host_event(app_quit) is .Quit { trigger: .AppQuit }
+    assert prophesee_capture.app_loop.classify_host_event(window_close) is .Quit { trigger: .WindowClose }
+    assert prophesee_capture.app_loop.classify_host_event(reopen) is .Reopen { visible: false }
+    let .Resize { width_pts: rw, height_pts: rh } = prophesee_capture.app_loop.classify_host_event(resize) else { assert false; return }
+    assert rw == 320.0 && rh == 200.0
+    assert prophesee_capture.app_loop.classify_host_event(key) is .Route
+}
+
+@derive(Copy, Eq)
+enum LoopMsg {
+    RequestQuit
+    RequestClose
+    Noop
+}
+
+@derive(Copy)
+struct LoopState {
+    quit_requests: u64 = 0u64
+    close_requests: u64 = 0u64
+    cleanup_calls: u64 = 0u64
+    stage_mask: u64 = 0u64
+    pending_once: bool = false
+}
+
+priv fn loop_draw(s: LoopState, mut v: ui.View<LoopMsg>) {
+    let vp = prophesee_capture.platform.viewport_snapshot(v)
+    let label = if s.quit_requests > 0u64 { "closing" } else if vp.width_pts > 0.0 { "open" } else { "collapsed" }
+    v.col("root", ui.Box {}, |mut v| {
+        v.text("status", label, ui.StyleId.none())
+    })
+}
+
+priv fn loop_on(mut s: LoopState, move msg: LoopMsg, move cmds: ui.Cmds<LoopMsg>) -> ui.Cmds<LoopMsg> {
+    match msg {
+        LoopMsg.RequestQuit => s.quit_requests += 1u64
+        LoopMsg.RequestClose => s.close_requests += 1u64
+        LoopMsg.Noop => {}
+    }
+    cmds
+}
+
+priv fn loop_cleanup(mut s: LoopState, stage: prophesee_capture.app_loop.ShutdownStage) -> prophesee_capture.app_loop.ShutdownStageOutcome {
+    s.cleanup_calls += 1u64
+    if s.pending_once && s.cleanup_calls == 1u64 {
+        return .Pending { retry_at_ns: 0u64 }
+    }
+    let bit = stage_code(stage) - 1u64
+    s.stage_mask = s.stage_mask | (1u64 << bit)
+    prophesee_capture.app_loop.ShutdownStageOutcome.Confirmed
+}
+
+priv fn plain_draw(_s: u64, mut v: ui.View<u64>) {
+    v.text("hello", "Hello", ui.StyleId.none())
+}
+
+priv fn plain_on(mut _s: u64, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+priv fn timer_draw(_s: u64, mut v: ui.View<u64>) {
+    v.text("timer", "Timer", ui.StyleId.none())
+}
+
+priv fn timer_on(mut _s: u64, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    if msg == 1u64 {
+        cmds.after(std.time.millis(500i64), 2u64)
+    }
+    cmds
+}
+
+test "idle wakeup blocks on OS events instead of 16ms polling and honors deadlines" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.new<u64>(320.0, 200.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(0u64, mut sh, text, plain_draw)
+    let idle_shutdown = prophesee_capture.app_loop.ShutdownState.new()
+    let wakeup = prophesee_capture.app_loop.loop_wakeup(w, idle_shutdown)
+    assert wakeup is .Idle
+    assert prophesee_capture.app_loop.poll_wait_ms(wakeup, .None, false, 1_000u64) == prophesee_capture.app_loop.IDLE_WAIT_MS
+    assert prophesee_capture.app_loop.IDLE_WAIT_MS >= 60_000u64
+    assert prophesee_capture.app_loop.IDLE_WAIT_MS != 16u64
+    assert prophesee_capture.app_loop.poll_wait_ms(.Now, .None, false, 1_000u64) == 0u64
+    assert prophesee_capture.app_loop.poll_wait_ms(.Now, .None, true, 1_000u64) == prophesee_capture.app_loop.IDLE_WAIT_MS
+    assert prophesee_capture.app_loop.poll_wait_ms(.Now, .Some(1_000u64 + 100_000_000u64), true, 1_000u64) == 100u64
+    assert prophesee_capture.app_loop.poll_wait_ms(.At { deadline_ns: 1_000u64 + 2_500_000u64 }, .None, false, 1_000u64) == 3u64
+
+    let w2 = ui.Scene.new<u64>(320.0, 200.0)
+    w2.prefer(.Instant)
+    let timer_app = 0u64
+    ui.dispatch_with(mut w2, mut timer_app, 1u64, timer_draw, timer_on)
+    let _ = w2.step_with(timer_app, mut sh, text, timer_draw)
+    let due = w2.next_deadline_ns()
+    assert due is .Some(_)
+    let .Some(due_ns) = due else { assert false; return }
+    let wake2 = prophesee_capture.app_loop.loop_wakeup(w2, idle_shutdown)
+    assert wake2 == .At { deadline_ns: due_ns }
+    assert prophesee_capture.app_loop.poll_wait_ms(wake2, .None, false, due_ns - 1_500_000u64) == 2u64
+    assert prophesee_capture.app_loop.poll_wait_ms(wake2, .None, false, due_ns + 1u64) == 0u64
+}
+
+@derive(Copy)
+struct VpCleanApp {}
+
+priv fn vp_clean_draw(_s: VpCleanApp, mut v: ui.View<u64>) {
+    let vp = prophesee_capture.platform.viewport_snapshot(v)
+    let h = if vp.height_pts >= 0.0 { 20.0 } else { 10.0 }
+    v.rect("r", ui.Box { w: .Fill, h: .Fixed(h) })
+}
+
+priv fn vp_clean_on(mut _s: VpCleanApp, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+@derive(Copy)
+struct VpTaintedApp {}
+
+priv fn vp_tainted_draw(_s: VpTaintedApp, mut v: ui.View<u64>) {
+    let _ = v.width()
+    v.text("t", "Tainted", ui.StyleId.none())
+}
+
+priv fn vp_tainted_on(mut _s: VpTaintedApp, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+test "viewport snapshot reads non-marking vp so resize relayouts synchronously" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let clean = VpCleanApp {}
+    let w = ui.Scene.new<u64>(300.0, 200.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(clean, mut sh, text, vp_clean_draw)
+    assert !w.reads_viewport()
+    assert ui.lint_viewport_read(w) is .None
+    w.input_with(mut clean, ui.Input.Resize { width: 420.0, height: 260.0 }, vp_clean_draw, vp_clean_on)
+    assert w.step_with(clean, mut sh, text, vp_clean_draw) is .Relayout
+    assert !w.reads_viewport()
+
+    let tainted = VpTaintedApp {}
+    let wt = ui.Scene.new<u64>(300.0, 200.0)
+    wt.prefer(.Instant)
+    let _ = wt.step_with(tainted, mut sh, text, vp_tainted_draw)
+    assert wt.reads_viewport()
+    wt.input_with(mut tainted, ui.Input.Resize { width: 420.0, height: 260.0 }, vp_tainted_draw, vp_tainted_on)
+    assert wt.step_with(tainted, mut sh, text, vp_tainted_draw) is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport }
+}
+
+test "platform status codes, display refresh clamp, appearance and accessibility resolve truthfully" {
+    assert prophesee_capture.platform.PlatformStatus.Success.code() == 0i32
+    assert prophesee_capture.platform.platform_status_from_code(2i32) is .NotMainThread
+    assert prophesee_capture.platform.platform_status_from_code(99i32) is .Failed
+    assert prophesee_capture.platform.PlatformStatus.PermissionDenied.is_ok() == false
+    assert prophesee_capture.platform.clamp_display_refresh_hz(120u32, 120u32) == 120u32
+    assert prophesee_capture.platform.clamp_display_refresh_hz(240u32, 120u32) == 120u32
+    assert prophesee_capture.platform.clamp_display_refresh_hz(240u32, 360u32) == 240u32
+    assert prophesee_capture.platform.clamp_display_refresh_hz(0u32, 120u32) == 120u32
+    assert prophesee_capture.platform.clamp_display_refresh_hz(0u32, 0u32) == prophesee_capture.platform.DEFAULT_DISPLAY_REFRESH_HZ
+    assert prophesee_capture.platform.clamp_display_refresh_hz(30u32, 120u32) == 30u32
+    assert prophesee_capture.platform.resolve_theme(.System, .Light) is .Light
+    assert prophesee_capture.platform.resolve_theme(.System, .Dark) is .Dark
+    assert prophesee_capture.platform.resolve_theme(.Light, .Dark) is .Light
+    assert prophesee_capture.platform.resolve_theme(.Dark, .Light) is .Dark
+    let prefs = prophesee_capture.platform.SystemPreferences { appearance: .Light, increase_contrast: true, reduce_motion: true, reduce_transparency: true }
+    assert prophesee_capture.platform.resolve_motion(prefs) is .Reduced
+    assert prophesee_capture.platform.resolve_contrast(prefs) is .Increased
+    assert prophesee_capture.platform.resolve_transparency(prefs) is .Reduced
+    let defaults = prophesee_capture.platform.SystemPreferences.defaults()
+    assert prophesee_capture.platform.resolve_motion(defaults) is .Full
+    assert prophesee_capture.platform.resolve_contrast(defaults) is .Standard
+    assert prophesee_capture.platform.resolve_transparency(defaults) is .Full
+}
+
+test "platform keep-awake, dialogs, menus and USB reconciliation stay typed" {
+    let idle = prophesee_capture.platform.KeepAwakeInputs {}
+    assert !prophesee_capture.platform.keep_awake_request(idle).is_holding()
+    let recording = prophesee_capture.platform.KeepAwakeInputs { recording_active: true, bench_arming: true, bench_displays_darkened: true }
+    assert prophesee_capture.platform.keep_awake_request(recording) is .Hold { reason: .Recording }
+    let arming = prophesee_capture.platform.KeepAwakeInputs { bench_arming: true }
+    assert prophesee_capture.platform.keep_awake_request(arming) is .Hold { reason: .BenchArming }
+    let darkened = prophesee_capture.platform.KeepAwakeInputs { bench_displays_darkened: true }
+    assert prophesee_capture.platform.keep_awake_request(darkened) is .Hold { reason: .BenchDisplaysDarkened }
+
+    let open_spec = prophesee_capture.platform.FileDialogSpec.for_kind(.OpenRecording)
+    assert open_spec.mode is .Open && !open_spec.allows_multiple
+    let save_spec = prophesee_capture.platform.FileDialogSpec.for_kind(.SaveDerived)
+    assert save_spec.mode is .Save
+    assert prophesee_capture.platform.file_dialog_outcome(true, .Success) is .Selected
+    assert prophesee_capture.platform.file_dialog_outcome(false, .Success) is .Cancelled
+    assert prophesee_capture.platform.file_dialog_outcome(true, .PermissionDenied) is .Failed { status: .PermissionDenied }
+
+    let commands = prophesee_capture.platform.default_menu_commands()
+    assert prophesee_capture.platform.menu_contains(commands, .Quit)
+    assert prophesee_capture.platform.menu_contains(commands, .DisarmShaker)
+    assert prophesee_capture.platform.MenuCommand.Quit.section() is .Application
+    assert prophesee_capture.platform.MenuCommand.DisarmShaker.section() is .Safety
+    assert prophesee_capture.platform.MenuCommand.Quit.label() == "Quit Prophesee Capture"
+
+    let classes = prophesee_capture.platform.usb_matching_classes()
+    assert classes.len() == 2u64
+    assert classes[0] is .UsbHostDevice && classes[1] is .LegacyUsbDevice
+    assert prophesee_capture.platform.usb_notification_from_byte(1u8) == .Some(.Attached)
+    assert prophesee_capture.platform.usb_notification_from_byte(2u8) == .Some(.Detached)
+    assert prophesee_capture.platform.usb_notification_from_byte(0u8) is .None
+    let requirements = prophesee_capture.platform.HardwareRequirements { camera_enabled: true, piezo_enabled: true, wavegen_enabled: true, scope_enabled: true }
+    let plan = prophesee_capture.platform.usb_reconcile_plan(requirements, .Attached)
+    assert plan.notification is .Attached && plan.target_count() == 4u64
+    assert plan.includes(.Camera) && plan.includes(.Piezo) && plan.includes(.Wavegen) && plan.includes(.Scope)
+    let partial = prophesee_capture.platform.usb_reconcile_plan(prophesee_capture.platform.HardwareRequirements { camera_enabled: true, wavegen_enabled: true }, .Detached)
+    assert partial.target_count() == 2u64 && partial.includes(.Camera) && !partial.includes(.Piezo)
+}
+
+test "event texture requests nearest sampling and sRGB8 without claiming the upstream fix" {
+    let pinned = prophesee_capture.platform.pinned_host_event_texture_plan()
+    assert pinned.requested_sampler is .Nearest
+    assert pinned.effective_sampler is .Bilinear
+    assert !pinned.nearest_neighbor_available
+    assert pinned.srgb8_swapchain_required && pinned.srgb8_swapchain_confirmed
+    assert pinned.integration_gap
+    let exposed = prophesee_capture.platform.event_texture_plan(true, true)
+    assert exposed.effective_sampler is .Nearest && !exposed.integration_gap
+    let no_srgb = prophesee_capture.platform.event_texture_plan(true, false)
+    assert no_srgb.integration_gap && no_srgb.srgb8_swapchain_required
+}
+
+test "headless native window intercepts EV_QUIT, dispatches request, runs cleanup, then closes" {
+    provide { ui.WindowHost } {
+        assert !ui.host_capabilities().is_empty()
+        let sh = ui.Window.open(320.0, 200.0, "app-loop-quit-test", ui.tokens.Theme.Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        assert sh.post_event(ui.engine.EV_QUIT, ui.QUIT_APP, 0, 0)
+        let w = ui.Scene.new<LoopMsg>(320.0, 200.0)
+        w.prefer(.Instant)
+        let st = LoopState {}
+        let rc = prophesee_capture.app_loop.drive_window(mut sh, mut w, mut st, LoopMsg.RequestQuit, LoopMsg.RequestClose, loop_draw, loop_on, loop_cleanup)
+        assert rc == 0u8
+        assert !sh.is_open()
+        assert st.quit_requests == 1u64 && st.close_requests == 0u64
+        assert st.cleanup_calls == 4u64
+        assert st.stage_mask == 15u64
+    }
+}
+
+test "headless native window maps window close and completes after a bounded pending retry" {
+    provide { ui.WindowHost } {
+        assert !ui.host_capabilities().is_empty()
+        let sh = ui.Window.open(320.0, 200.0, "app-loop-close-test", ui.tokens.Theme.Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        assert sh.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        let w = ui.Scene.new<LoopMsg>(320.0, 200.0)
+        w.prefer(.Instant)
+        let st = LoopState { pending_once: true }
+        let rc = prophesee_capture.app_loop.drive_window(mut sh, mut w, mut st, LoopMsg.RequestQuit, LoopMsg.RequestClose, loop_draw, loop_on, loop_cleanup)
+        assert rc == 0u8
+        assert !sh.is_open()
+        assert st.quit_requests == 0u64 && st.close_requests == 1u64
+        assert st.cleanup_calls == 5u64
+        assert st.stage_mask == 15u64
+    }
+}
