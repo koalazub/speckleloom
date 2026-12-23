@@ -1515,6 +1515,7 @@ pub fn run_worker(
             let message = "capture child exited without an observable status";
             replay.fail_pending_request(message);
             set(&inner, &notifications, |snapshot| {
+                snapshot.replay_analysis_ready = None;
                 snapshot.phase = Phase::Error;
                 snapshot.completion_reason = Some(CompletionReason::Failed);
                 snapshot.message = message.into();

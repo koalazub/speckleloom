@@ -1008,33 +1008,44 @@ fn replay_analysis_ready_message(generation: u64, source_path: &str) -> Vec<u8> 
     builder.finished_data().to_vec()
 }
 
-fn wait_for_replay_result(
+fn replay_result_from_events(
+    events: &[ReplayAnalysisEvent],
+    generation: u64,
+    request_id: u64,
+) -> Option<ReplayAnalysisResult> {
+    events.iter().find_map(|event| match event {
+        ReplayAnalysisEvent::Result(result)
+            if result.generation.0 == generation && result.request_id.0 == request_id =>
+        {
+            Some(result.as_ref().clone())
+        }
+        _ => None,
+    })
+}
+
+fn wait_for_replay_result_events(
     supervisor: &Supervisor,
     subscription: &SnapshotSubscription,
     generation: u64,
     request_id: u64,
     deadline: Instant,
-) -> ReplayAnalysisResult {
+) -> (ReplayAnalysisResult, Vec<ReplayAnalysisEvent>) {
     loop {
-        if let Some(result) = supervisor
-            .take_replay_analysis_events()
-            .into_iter()
-            .find_map(|event| match event {
-                ReplayAnalysisEvent::Result(result)
-                    if result.generation.0 == generation && result.request_id.0 == request_id =>
-                {
-                    Some(*result)
-                }
-                _ => None,
-            })
-        {
-            return result;
+        let events = supervisor.take_replay_analysis_events();
+        if let Some(result) = replay_result_from_events(&events, generation, request_id) {
+            return (result, events);
         }
         let snapshot = supervisor.snapshot();
-        assert!(
-            !matches!(snapshot.phase, Phase::Completed | Phase::Error),
-            "replay acknowledgement {generation}/{request_id} ended without a result: {snapshot:?}"
-        );
+        if matches!(snapshot.phase, Phase::Completed | Phase::Error) {
+            let trailing = supervisor.take_replay_analysis_events();
+            if let Some(result) = replay_result_from_events(&trailing, generation, request_id) {
+                return (result, trailing);
+            }
+            assert!(
+                !matches!(snapshot.phase, Phase::Completed | Phase::Error),
+                "replay acknowledgement {generation}/{request_id} ended without a result: {snapshot:?}; trailing events: {trailing:?}"
+            );
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
             !remaining.is_zero(),
@@ -1047,6 +1058,23 @@ fn wait_for_replay_result(
             supervisor.snapshot()
         );
     }
+}
+
+fn wait_for_replay_result(
+    supervisor: &Supervisor,
+    subscription: &SnapshotSubscription,
+    generation: u64,
+    request_id: u64,
+    deadline: Instant,
+) -> ReplayAnalysisResult {
+    let (result, _events) = wait_for_replay_result_events(
+        supervisor,
+        subscription,
+        generation,
+        request_id,
+        deadline,
+    );
+    result
 }
 
 #[test]
@@ -1500,7 +1528,7 @@ fn replay_child_exit_rejects_pending_analysis_request() {
             operation: ReplayOperation::SetPlayback { playing: false },
         })
         .expect("process supervisor test operation");
-    let result = wait_for_replay_result(
+    let (result, drained_events) = wait_for_replay_result_events(
         &supervisor,
         &subscription,
         ready.generation.0,
@@ -1518,6 +1546,21 @@ fn replay_child_exit_rejects_pending_analysis_request() {
     }
     .expect("replay worker exit must reject the pending request");
     assert!(!reason.is_empty());
+    let same_batch_results = drained_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                ReplayAnalysisEvent::Result(candidate)
+                    if candidate.generation == ready.generation
+                        && candidate.request_id == crate::replay_analysis::ReplayRequestId(1)
+            )
+        })
+        .count();
+    assert_eq!(
+        same_batch_results, 1,
+        "replay rejection must appear exactly once in its drained batch: {drained_events:?}"
+    );
     let terminal = wait_for_event(
         &supervisor,
         &subscription,
